@@ -68,7 +68,7 @@ Nothing to act on.
 ## All good
 
 - D4 Commit pressure (Setup): The commit charge \(the memory programs reserved\) stayed below 90 % of the commit limit \(the RAM plus the page file\) over 1.1 h of memory data.
-- D6 SMR hard disk and SATA link (Setup): No known SMR hard disk and no SATA link CRC error.
+- D6 SMR hard disk and SATA link (Setup): No known SMR hard disk and no SATA link error.
 
 ## Not enough data
 
@@ -76,7 +76,7 @@ Nothing to act on.
 - D2 Memory profile (Setup): No memory module is in the inventory. Decided once Perfy reads inventory memory.\<i\>.part\_number; inventory memory.\<i\>.configured\_speed.
 - D3 Resizable BAR (Setup): No GPU is in the inventory. Decided once Perfy reads inventory gpu.\<i\>.bar\_max; inventory gpu.\<i\>.resizable\_bar.
 - D7 Network link (Setup): No network telemetry is stored. Decided once Perfy reads telemetry network \(net.rx, net.tx, net.wifi.rssi, NET episodes\).
-- D8 PATH folder permissions (Setup): The machine PATH hygiene is not in the inventory. Decided once Perfy reads inventory path.\<nnn\>.acl.
+- D8 PATH folder permissions (Setup): The permissions of the machine PATH folders are not in the inventory. Decided once Perfy reads inventory path.\<nnn\>.acl.
 - D9 Memory slot population (Setup): No memory module is in the inventory. Decided once Perfy reads inventory memory.\<i\>.bank or memory.\<i\>.locator.
 - D10 OEM update tool (Setup): The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies. Decided once Perfy reads inventory system.manufacturer.
 - D12 Integrated graphics memory (Setup): No GPU is in the inventory. Decided once Perfy reads inventory gpu.\<i\>.kind; inventory gpu.\<i\>.vram.

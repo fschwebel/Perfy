@@ -203,18 +203,31 @@ fn model_line(vendor: Vendor, inv: Inv<'_>, facts: &PlatformFacts) -> Line {
 
 /// 250: a Dell model's line from its product name: Latitude, OptiPlex, Precision and Vostro are business models
 /// (Dell Command | Update); Inspiron, XPS, Alienware and the Dell G series are consumer models (SupportAssist).
+/// Item 383 (T2-25): the names Dell gives new models since January 2025: "Dell Pro" and "Dell Pro Max" (successors
+/// of Latitude and Precision) are business models; "Dell" followed by a screen size, "Dell Plus" and "Dell Premium"
+/// are consumer models. The product name is taken as "Dell Pro 14 PC14250" *(unverified on a real system: the
+/// DMTF product registry and Dell's listings name the model so)*.
 fn dell_line(product: &str) -> Line {
     let p = product.to_ascii_uppercase();
     let has = |w: &str| p.split_whitespace().any(|t| t == w);
+    let words: Vec<&str> = p.split_whitespace().collect();
+    let new_business = matches!(words.as_slice(), ["DELL", "PRO", ..]);
+    let new_consumer = match words.as_slice() {
+        ["DELL", "PLUS" | "PREMIUM", ..] => true,
+        ["DELL", size, ..] => !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
     if ["LATITUDE", "OPTIPLEX", "PRECISION", "VOSTRO"]
         .iter()
         .any(|w| has(w))
+        || new_business
     {
         Line::Business
     } else if ["INSPIRON", "XPS", "ALIENWARE"].iter().any(|w| has(w))
         || p.starts_with("DELL G")
         || p.starts_with("G15")
         || p.starts_with("G16")
+        || new_consumer
     {
         Line::Consumer
     } else {
@@ -233,13 +246,67 @@ fn undetectable(vendor: Vendor, line: Line) -> bool {
     }
 }
 
+/// Item 383 (T2-27, T2-44): how the collector finds the tools (each at its documented install path, never from the
+/// list of installed programs), for the certainty reasons.
+const LOOKED_FOR: &str = "the tools are looked for at their install paths";
+
+/// Item 383 (T2-26): the summary when none of the tools Perfy looks for is there and the tool of this model line is
+/// one Perfy cannot see.
+fn unseen_summary(vendor: Vendor, line: Line) -> String {
+    let found = format!(
+        "Perfy found no {} update tool in the folders it installs to",
+        vendor.name()
+    );
+    match (vendor, line) {
+        (Vendor::Dell, Line::Consumer) => format!(
+            "{found}; Dell's consumer models ship with Dell SupportAssist, which Perfy does not look for."
+        ),
+        (Vendor::Dell, _) => format!(
+            "{found}; the tool of this model may be Dell SupportAssist, which Perfy does not look for."
+        ),
+        (Vendor::Hp, Line::Business) => format!(
+            "{found}; HP's business models use HP Image Assistant, which Perfy cannot detect."
+        ),
+        (Vendor::Hp, _) => format!(
+            "{found}; the tool of this model may be HP Image Assistant, which Perfy cannot detect."
+        ),
+        (Vendor::Lenovo, _) => format!("{found}."),
+    }
+}
+
+/// Item 383 (T2-48): an advisory ID as what it is ("Dell security advisory DSA-2026-309"), unless the facts already
+/// name the vendor.
+fn advisory_text(vendor: Vendor, advisory: &str) -> String {
+    if advisory
+        .to_ascii_lowercase()
+        .starts_with(&vendor.name().to_ascii_lowercase())
+    {
+        return advisory.to_owned();
+    }
+    let kind = match vendor {
+        Vendor::Hp => "security bulletin",
+        Vendor::Dell | Vendor::Lenovo => "security advisory",
+    };
+    format!("{} {kind} {advisory}", vendor.name())
+}
+
+/// "A", "A and B", "A, B and C".
+fn join_and(parts: &[&str]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 /// The action when no tool is installed, and a note when Perfy cannot see the tool it advises.
 fn install_advice(vendor: Vendor, line: Line) -> (String, Option<String>) {
     const WHY: &str = "to receive BIOS and driver updates";
+    // Item 383 (T2-26): this note shows where no advice is given (the tool cannot be detected), so it explains why.
     let hpia_note = || {
         Some(
-            "Perfy cannot see HP Image Assistant: it runs from the folder it is extracted to, without an install \
-             path. Ignore this advice if it is already in use."
+            "Perfy cannot detect HP Image Assistant: it runs from the folder it is extracted to, without an \
+             install path."
                 .to_owned(),
         )
     };
@@ -253,11 +320,8 @@ fn install_advice(vendor: Vendor, line: Line) -> (String, Option<String>) {
                 "Install Dell SupportAssist (consumer models) or Dell Command | Update (business models) from Dell's \
                  support site {WHY}."
             ),
-            Some(
-                "Perfy does not look for Dell SupportAssist, which Dell's consumer models ship with: ignore this if \
-                 it is installed."
-                    .to_owned(),
-            ),
+            // Item 383 (T2-26): the summary says that Perfy does not look for Dell SupportAssist.
+            None,
         ),
         (Vendor::Hp, Line::Consumer) => (
             format!("Install HP Support Assistant from HP's support site {WHY}."),
@@ -378,29 +442,26 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         let (action, note) = install_advice(vendor, line);
         // 250 (AR-11): a tool Perfy cannot see may be installed: a note, not advice that never clears.
         if undetectable(vendor, line) {
-            let mut item = new(
-                State::Ok,
-                &format!(
-                    "No {} update tool that Perfy can see is installed; the tool for this model may be one Perfy \
-                     cannot see.",
-                    vendor.name()
-                ),
-            );
+            let mut item = new(State::Ok, &unseen_summary(vendor, line));
             item.confidence = Some(ConfidenceClass::Medium);
-            item.why = Some(
-                "the installed programs are read from Windows, but the tool for this model is not one Perfy looks \
-                 for"
-                .to_owned(),
-            );
+            item.why = Some(format!(
+                "{LOOKED_FOR}, but the tool for this model is one Perfy {}",
+                if vendor == Vendor::Hp {
+                    "cannot detect"
+                } else {
+                    "does not look for"
+                }
+            ));
             item.notes
                 .push(format!("If no update tool is installed: {action}"));
             item.notes.extend(note);
             return g.finish(item);
         }
+        // Item 383 (T2-44): the collector looks for each tool in its install folder only.
         let mut item = new(
             State::Advised,
             &format!(
-                "No {} update tool is installed{}.",
+                "Perfy found no {} update tool in the folders it installs to{}.",
                 vendor.name(),
                 if behind {
                     ", and the BIOS is older than a release the vendor lists for this system"
@@ -414,15 +475,14 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         } else {
             ConfidenceClass::Medium
         });
-        item.why = Some(
-            if behind {
-                "the installed programs are read from Windows, and the vendor's BIOS release from the facts file"
-            } else {
-                "the installed programs are read from Windows; without a newer BIOS in the facts file, Perfy cannot \
-                 tell whether the tool has an update to bring"
-            }
-            .to_owned(),
-        );
+        item.why = Some(if behind {
+            format!("{LOOKED_FOR}, and the vendor's BIOS release is read from the facts file")
+        } else {
+            format!(
+                "{LOOKED_FOR}; with no newer BIOS in the facts file, Perfy cannot tell whether an update is \
+                 waiting"
+            )
+        });
         item.actions = vec![action];
         item.notes.extend(note);
         return g.finish(item);
@@ -432,9 +492,14 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     let mut notes: Vec<String> = Vec::new();
     let mut caveats = false;
     let mut partial = false;
+    // Item 383 (T2-27): what the certainty reason names: the tools compared with a minimum, those without one, those
+    // whose version could not be read, and those not read in every folder.
+    let (mut compared, mut no_minimum, mut unread, mut partly) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let error = inv.get("oemtool.error");
     for (tool, version) in &present {
         let Some(f) = facts.tools.iter().find(|f| f.value.tool == *tool) else {
+            no_minimum.push(tool.name());
             notes.push(format!(
                 "No minimum version for {}: the facts file has no {} security advisory with a fixed version for \
                  it.",
@@ -453,17 +518,22 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             ),
         ));
         caveats |= f.caveat.is_some();
+        let advisory = advisory_text(vendor, &f.value.advisory);
         match version {
-            None => notes.push(format!(
-                "The {} version could not be read: not compared with {min}.",
-                tool.name()
-            )),
+            None => {
+                unread.push(tool.name());
+                notes.push(format!(
+                    "The {} version could not be read: not compared with {min}.",
+                    tool.name()
+                ));
+            }
             // OEM-SR-01 (BC-2880): a version found while another folder of the tool was not read is partial
             // evidence (a newer copy may be there), so it gives a note, never "Update".
             Some(v)
                 if is_below(v, &f.value.version) && unchecked_reason(error, *tool).is_some() =>
             {
                 partial = true;
+                partly.push(tool.name());
                 notes.push(format!(
                     "Perfy found {} {}, below {min}, but did not read every folder it may be installed in ({}): \
                      no update is advised from this partial reading.",
@@ -472,22 +542,23 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                     unchecked_reason(error, *tool).unwrap_or_default()
                 ));
             }
+            // Item 383 (T2-48): the advisory is named as what it is, and the summary states the finding.
             Some(v) if is_below(v, &f.value.version) => {
+                compared.push(tool.name());
                 outdated.push(format!(
-                    "{} {} is below {min}, the first version with the fixes of {}",
+                    "{} {} is older than {min}, the first version with the fixes of {advisory}",
                     tool.name(),
                     version_text(v),
-                    f.value.advisory
                 ));
                 actions.push(format!(
-                    "Update {} with its own update function or from {}'s support site: {} affects the versions \
-                     before {min}.",
+                    "Update {} with its own update function or from {}'s support site: {advisory} affects the \
+                     versions before {min}.",
                     tool.name(),
                     vendor.name(),
-                    f.value.advisory
                 ));
             }
             Some(_) => {
+                compared.push(tool.name());
                 if !f.confirms_current_on(today) {
                     notes.push(format!(
                         "The {} minimum is the one known on {}: a later advisory may raise it.",
@@ -511,16 +582,38 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         i.confidence = Some(fact_confidence(caveats || partial));
         i
     } else {
-        let mut i = new(State::Advised, &format!("Update: {}.", outdated.join("; ")));
+        let mut i = new(State::Advised, &format!("{}.", outdated.join("; ")));
         i.severity = Severity::Warning;
         i.confidence = Some(fact_confidence(caveats));
         i.actions = actions;
         i
     };
-    item.why = Some(super::rules::facts_why(
-        "the installed tools and their versions are read from Windows and compared with the facts file",
-        caveats,
-    ));
+    let mut why = format!("{LOOKED_FOR}, and their versions read from their program files");
+    if !compared.is_empty() {
+        why.push_str(&format!(
+            "; the version of {} is compared with the minimum in the facts file",
+            join_and(&compared)
+        ));
+    }
+    if !no_minimum.is_empty() {
+        why.push_str(&format!(
+            "; no minimum version is known for {}",
+            join_and(&no_minimum)
+        ));
+    }
+    if !unread.is_empty() {
+        why.push_str(&format!(
+            "; the version of {} could not be read",
+            join_and(&unread)
+        ));
+    }
+    if !partly.is_empty() {
+        why.push_str(&format!(
+            "; not every folder of {} could be read",
+            join_and(&partly)
+        ));
+    }
+    item.why = Some(super::rules::facts_why(&why, caveats));
     if partial {
         g.note("oemtool.error");
     }

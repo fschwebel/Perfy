@@ -2231,7 +2231,23 @@ fn d6_watches_an_smr_disk_with_a_stable_crc_count() {
     let item = d6(&hdd(746, 746), &PlatformFacts::builtin(), today());
     assert_eq!(item.state, State::Watching { until: None });
     assert!(item.summary.contains("SMR"));
-    assert!(item.summary.contains("historical"));
+    // Item 383 (T2-11, T2-12): the date is Perfy's first reading; D6 advises, never alerts; no NVMe drive is
+    // assumed.
+    let first = Date::of(Timestamp::from_secs(NOW - 3 * 86_400));
+    assert!(
+        item.summary.contains(&format!(
+            "The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since Perfy's first reading on \
+             {first}: these errors happened before it. Perfy advises a cable check if the count rises on 2 separate \
+             occasions."
+        )),
+        "{}",
+        item.summary
+    );
+    assert!(
+        !item.summary.contains("alert") && !item.summary.contains("NVMe"),
+        "{}",
+        item.summary
+    );
 }
 
 #[test]
@@ -2239,6 +2255,17 @@ fn d6_advises_the_cable_when_the_crc_count_rises() {
     let item = d6(&hdd(746, 751), &PlatformFacts::builtin(), today());
     assert_eq!(item.state, State::Advised);
     assert_eq!(item.severity, Severity::Warning);
+    // Item 383 (T2-10, T2-14): the disk is named and switched off first; the rises stay in the stored series, so the
+    // item does not promise to clear or to alert.
+    assert_eq!(
+        item.actions,
+        [
+            "Shut down and switch off the power supply, then reseat or replace the SATA data cable of WDC \
+             WD60EZAZ-00SF3B0, and check its port on the board and the connector on the disk.",
+            "If the count rises again after the change, try another SATA port and another cable. This item stays \
+             advised while Perfy's history holds the earlier rises, also after a successful fix.",
+        ]
+    );
 }
 
 /// 248 (DEC-205, AR-04): one rise of the CRC count is one event: a watch with its date; a second rise is advised.
@@ -2269,7 +2296,20 @@ fn d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised() {
 fn d6_does_not_call_a_drive_smr_without_a_fact() {
     let item = d6(&hdd(0, 0), &PlatformFacts::none(), today());
     assert_eq!(item.state, State::Ok);
-    assert!(item.notes.iter().any(|n| n.contains("SMR unknown")));
+    // Item 383 (T2-13): a model the facts file does not list (a SATA SSD, or a hard disk not known as SMR) is named
+    // in the reason, which no longer says that the recording technology of each model was read.
+    assert_eq!(
+        item.why.as_deref(),
+        Some(
+            "the link error counts are read from the drives; WDC WD60EZAZ-00SF3B0 is not in the facts file's list \
+             of shingled (SMR) hard disks"
+        )
+    );
+    assert!(
+        !item.notes.iter().any(|n| n.contains("SMR unknown")),
+        "{:?}",
+        item.notes
+    );
 }
 
 #[test]
@@ -2398,6 +2438,86 @@ fn d7_never_advises_ethernet_for_an_internet_limit() {
     assert!(item.summary.contains("from the Internet connection"));
 }
 
+/// Item 383 (T2-15): Internet-limited episodes next to weak-link episodes that do not recur: the text names both,
+/// never "not from the Wi-Fi link".
+#[test]
+fn d7_names_weak_link_episodes_next_to_an_internet_limit() {
+    let item = d7(&wifi(2, 5));
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.summary.starts_with(&format!(
+            "The PC uses Wi-Fi. The Internet connection limited the network 5 times between {} and {}, and the \
+             Wi-Fi link was weak 2 times, not often enough for advice: 2 times on 2 days",
+            Date::of(Timestamp::from_secs(NOW - 30 * 86_400)),
+            Date::of(Timestamp::from_secs(NOW))
+        )),
+        "{}",
+        item.summary
+    );
+    assert!(!item.summary.contains("not from the Wi-Fi link"));
+}
+
+/// Item 383 (T2-17, T2-18, T2-19, T2-46): the texts say what was recorded: no weak link at all, weak "at times"
+/// within the window, the interface with the most traffic, and no threshold repeated in an advised item.
+#[test]
+fn d7_texts_say_what_was_recorded() {
+    let none = d7(&wifi(0, 0));
+    assert!(
+        none.summary
+            .starts_with("The PC uses Wi-Fi, and the link was never weak while the network limited the PC between "),
+        "{}",
+        none.summary
+    );
+    let few = d7(&wifi(2, 0));
+    assert!(
+        few.summary
+            .starts_with("The PC uses Wi-Fi, and the link was weak at times between "),
+        "{}",
+        few.summary
+    );
+    let advised = d7(&wifi(3, 0));
+    assert_eq!(advised.state, State::Advised);
+    assert!(
+        advised
+            .summary
+            .contains("a link speed under half its median of the last 7 days")
+            && !advised.summary.contains("advice needs"),
+        "{}",
+        advised.summary
+    );
+    assert!(
+        !advised.actions.iter().any(|a| a.contains("6 GHz")),
+        "{:?}",
+        advised.actions
+    );
+    let mut wired = wifi(0, 0);
+    if let Some(n) = wired.network.as_mut() {
+        n.primary = LinkKind::Ethernet;
+    }
+    assert_eq!(
+        d7(&wired).summary,
+        "The network link with the most traffic in the last 24 h is not Wi-Fi."
+    );
+    // BC-3091: without a signal-strength median the reason does not claim one.
+    let mut no_rssi = wifi(0, 0);
+    if let Some(n) = no_rssi.network.as_mut() {
+        n.wifi_rssi_median_dbm = None;
+    }
+    assert_eq!(
+        d7(&no_rssi).why.as_deref(),
+        Some("the link type is read from Windows, and the weak-link episodes from Perfy's records")
+    );
+    for i in [none, few, advised] {
+        for t in i.user_texts() {
+            assert_eq!(
+                crate::advice::words::problems(t),
+                Vec::<String>::new(),
+                "{t}"
+            );
+        }
+    }
+}
+
 // --- D8 ---
 
 fn path(acls: &[&str]) -> Snapshot {
@@ -2434,12 +2554,100 @@ fn d8_treats_service_sid_writers_as_information() {
         let s = path(&["admin-only", acl]);
         let item = d8(Inv(Some(&s)));
         assert_eq!(item.state, State::Ok, "{acl}");
+        // Item 383 (T2-08): what holds is that no user account can write, not "no security problem".
         assert!(
+            item.notes.iter().any(|n| n
+                == "1 PATH folder can be written only by a service account (C:\\Dir1): no user account can place \
+                    files there, only that service's own code; information only."),
+            "{:?}",
             item.notes
-                .iter()
-                .any(|n| n.contains("service accounts only"))
         );
     }
+}
+
+/// Item 383 (T2-02): the summary names who can place DLLs from the trustee the collector found, not "any user".
+#[test]
+fn d8_names_who_can_write_from_the_trustee() {
+    for (acl, who) in [
+        (
+            "writable by non-admins: Authenticated Users (0x001301BF)",
+            "any signed-in user",
+        ),
+        ("writable by non-admins: owner Users", "any signed-in user"),
+        (
+            "writable by non-admins: a local or domain account (0x001301BF)",
+            "one local or domain account",
+        ),
+        (
+            "writable by non-admins: owner a local or domain account",
+            "the folder's owner, an account other than an administrator",
+        ),
+        (
+            "writable by non-admins: Guests (0x001301BF)",
+            "guest accounts",
+        ),
+    ] {
+        let s = path(&[acl]);
+        let item = d8(Inv(Some(&s)));
+        assert_eq!(
+            item.summary,
+            format!(
+                "1 machine PATH folder is writable by non-administrators, so {who} can place DLLs there that a \
+                 SYSTEM or service process may load."
+            ),
+            "{acl}"
+        );
+    }
+}
+
+/// Item 383 (T2-03): a missing folder only administrators can create next to a folder whose permissions could not be
+/// read: not "nothing to fix" at High, but the open check that the same unreadable folder gives alone.
+#[test]
+fn d8_does_not_pass_a_missing_folder_next_to_an_unreadable_one() {
+    let s = snap(&[
+        ("path.entries", "2"),
+        ("path.000.dir", "C:\\Locked"),
+        ("path.000.acl", "unreadable: access denied"),
+        ("path.001.dir", "C:\\Program Files\\Vendor\\bin"),
+        ("path.001.acl", "missing"),
+        ("path.001.parent", "C:\\Program Files"),
+        ("path.001.parent_acl", "admin-only"),
+    ]);
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::InsufficientEvidence, "{item:?}");
+    assert_eq!(item.confidence, None);
+    assert_eq!(
+        item.summary,
+        "1 machine PATH folder does not exist; only administrators can create it; 1 machine PATH folder could not be \
+         checked (its permissions could not be read)."
+    );
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m == "a readable ACL for C:\\Locked"),
+        "{:?}",
+        item.missing
+    );
+    // With a missing folder whose creation was not checked, the advised item names the unreadable folder too.
+    let s = snap(&[
+        ("path.entries", "2"),
+        ("path.000.dir", "C:\\Locked"),
+        ("path.000.acl", "unreadable: access denied"),
+        ("path.001.dir", "Q:\\bin"),
+        ("path.001.acl", "missing"),
+        ("path.001.parent_acl", "no existing parent folder"),
+    ]);
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert!(
+        item.summary.ends_with(
+            "1 machine PATH folder could not be checked (its permissions could not be read)."
+        ),
+        "{}",
+        item.summary
+    );
 }
 
 /// One missing PATH folder `dir` whose nearest existing parent is `parent` with `parent_acl` (absent keys
@@ -2475,12 +2683,21 @@ fn d8_warns_about_a_missing_folder_a_non_administrator_can_create() {
     assert_eq!(item.confidence, Some(ConfidenceClass::High));
     assert_eq!(
         item.summary,
-        "1 machine PATH folder does not exist and a non-administrator can create it, so any user can plant \
-         DLLs that a SYSTEM or service process may load."
+        "1 machine PATH folder does not exist and a non-administrator can create it, so any signed-in user can \
+         place DLLs there that a SYSTEM or service process may load."
     );
-    assert!(
-        item.actions.first().is_some_and(
-            |a| a.contains("C:\\Tools\\bin (in C:\\: Authenticated Users (0x00000004))")
+    // Item 383 (T2-07): where the PATH is edited, the trustee without its access mask, and the commands that create
+    // the folder for administrators only, from the first missing folder (C:\Tools) down.
+    assert_eq!(
+        item.actions.first().map(String::as_str),
+        Some(
+            "Remove C:\\Tools\\bin from the machine PATH (Settings, System, About, Advanced system settings, \
+             Environment Variables, then Path under System variables): the folder does not exist, and C:\\ lets \
+             Authenticated Users create it. If a program needs the folder, create it in a Command Prompt run as \
+             administrator with write access for administrators only, since a folder created there may inherit the \
+             write permission of other users: mkdir \"C:\\Tools\" && icacls \"C:\\Tools\" /inheritance:r /grant:r \
+             \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" && mkdir \
+             \"C:\\Tools\\bin\"."
         )
     );
     assert!(keys(&item).contains(&"path.001.parent_acl"));
@@ -2499,7 +2716,7 @@ fn d8_gives_information_for_a_missing_folder_only_administrators_can_create() {
     assert_eq!(item.confidence, Some(ConfidenceClass::High));
     assert_eq!(
         item.summary,
-        "1 machine PATH folder does not exist; only administrators can create it. Nobody else can plant files \
+        "1 machine PATH folder does not exist; only administrators can create it. Nobody else can place files \
          there: nothing to fix."
     );
     assert!(item.actions.is_empty(), "{:?}", item.actions);
@@ -2709,7 +2926,9 @@ fn d8_lists_network_path_entries_as_not_checked() {
          drive path and was not checked."
     );
     assert!(item.actions.iter().any(|a| a.starts_with(
-        "Remove the network folders from the machine PATH (\\\\127.0.0.1\\c$\\Tools): whoever controls the share"
+        "Remove the network folders (\\\\127.0.0.1\\c$\\Tools) from the machine PATH (Settings, System, About, \
+         Advanced system settings, Environment Variables, then Path under System variables): whoever controls the \
+         share"
     )));
     assert!(item.actions.iter().any(|a| a.contains("(bin)")));
     assert!(

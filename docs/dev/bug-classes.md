@@ -15158,3 +15158,57 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   before the fix with "(-2 days old)").
 - **Instances**:
   - 2026-11-22 (item 382): D1's summaries through `age_text`, and its "BIOS age" evidence (fixed).
+### BC-3090 A quoted command-line argument that ends with a backslash
+
+- **Class**: a command line a user runs, or one Perfy builds, puts a path in quotes (`"{dir}"`) without removing its
+  trailing backslash. By the MSVCRT and `CommandLineToArgvW` rules a backslash right before a quote escapes the
+  quote, so `icacls "C:\" /restore x` reaches the program as one argument `C:" /restore x` and fails ("The
+  filename, directory name, or volume label syntax is incorrect", exit 123, measured 2026-11-22).
+- **Seen in**: item 383 (review T2-01, 2026-11-22): D8's undo for a folder in a drive root (`icacls "C:\" /restore`),
+  and every D8 command for a PATH entry written with a trailing backslash (`C:\Python27\`).
+- **Search**: `rg -n '\\"\{[a-z_]*\}\\"' crates xtask` and every `format!` that writes a quoted path into a command
+  line or a step text. Fine: `perfy_win::helper::quote` refuses an argument that ends with a backslash; Explorer's
+  `/select,"<file>"` names a file, never a folder; `helper.rs`'s test quotes a file path.
+- **Prevention**: the D8 steps write a folder without its trailing backslash and a drive root unquoted
+  (`rules::icacls_forms`), and give no permission step for an entry that is a drive root.
+- **Regression test**: `perfy-analyze` `rules::config_tests::d8_commands_reach_icacls_with_the_intended_arguments`
+  (parses every generated command with those rules: a folder in a drive root, a trailing backslash, spaces, two
+  folders, a drive root, a profile folder, a missing folder to create; fails before the fix with the argument
+  `C:" /restore ...`) and `argv_follows_the_documented_examples`.
+- **Instances**:
+  - 2026-11-22 (item 383): `rules::path_acl_steps` (fixed).
+
+### BC-3091 A certainty reason or a verdict that states a reading the rule did not make
+
+- **Class**: an item's certainty reason or verdict is a fixed sentence written for the usual case, so it claims a
+  reading or a comparison that did not happen in the other cases: "the recording technology of each model from the
+  facts file" when a model is not in it, "compared with the facts file" when no minimum exists or the version was not
+  read, "nothing to fix" at High while a folder's permissions could not be read, "AMD desktop processors have one
+  core type" for a laptop or Zen 4c part outside the table, "its signal strength" without a median RSSI.
+- **Seen in**: item 383 (review T2-03, T2-13, T2-27, T2-37, 2026-11-22): D6, D8, D10 and D13; the search found D7.
+- **Search**: each `item.why = Some(<constant>)` and each verdict sentence of the day-0 rules
+  (`rg -n "why = Some\(" crates/perfy-analyze/src/advice`), checked against the branches that reach it. In D6 to D14:
+  the five instances above. Not changed here: D1's `D1_COMPARED`, used on two D1 branches, is worth the same check.
+- **Prevention**: the reason is built from what the rule read (`oemtool` lists the tools compared, without a
+  minimum, unread and partly read; D6 names the unlisted models; D13's AMD fallback gives its class).
+- **Regression test**: `perfy-analyze` `d6_does_not_call_a_drive_smr_without_a_fact`,
+  `d8_does_not_pass_a_missing_folder_next_to_an_unreadable_one`,
+  `the_reason_names_a_tool_without_a_minimum_an_unread_version_and_a_partial_reading`,
+  `d13_does_not_apply_to_one_core_type`, `d7_texts_say_what_was_recorded` (each fails before the fix).
+- **Instances**:
+  - 2026-11-22 (item 383): D6, D7, D8, D10 and D13 (fixed).
+
+### BC-3092 A step that refers to text the item does not show
+
+- **Class**: a step or note points at something the item shows only in some branches ("the figures above", "ignore
+  this advice") or formats an optional list without checking it is empty ("a slot of channel B ()").
+- **Seen in**: item 383 (review T2-38, T2-21, T2-26, 2026-11-22): D14's step without a CPU table row, D9's purchase
+  step on a board whose slot population is unknown, D10's HP Image Assistant note on an item that gives no advice.
+- **Search**: `rg -n "above|below|this advice|\(\{\}\)" crates/perfy-analyze/src/advice --glob '!*_tests.rs'`, each
+  checked against the branches that build the referred text. Fine: `workload_cpu`'s "(see Power limits)" names an
+  item title.
+- **Regression test**: `perfy-analyze` `d14_compares_pl1_with_the_base_power` (the no-row case),
+  `d9_names_one_empty_slot_for_a_second_module`, `an_hp_business_model_is_pointed_to_hp_image_assistant_with_a_note`
+  (each fails before the fix).
+- **Instances**:
+  - 2026-11-22 (item 383): D14, D9 and D10 (fixed).

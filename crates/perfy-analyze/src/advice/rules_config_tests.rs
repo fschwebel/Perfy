@@ -356,26 +356,297 @@ fn d8_gives_icacls_steps_with_a_backup_and_an_undo() {
     assert_eq!(RuleId::D8.title(), "PATH folder permissions");
     let steps = item.actions.join("\n");
     assert!(!steps.contains("fix-path-acl"), "{steps}");
+    // Item 383 (T2-05): the backup file is named after the folder and the inventory's date, so that the backup of
+    // one folder never replaces that of another.
     assert!(
-        steps.contains("icacls \"C:\\Tools\\bin\" /save \"%USERPROFILE%\\perfy-path-acl-1.txt\""),
+        steps.contains(
+            "icacls \"C:\\Tools\\bin\" /save \"%USERPROFILE%\\perfy-path-acl-C-Tools-bin-2026-10-04.txt\""
+        ),
         "{steps}"
     );
     assert!(steps.contains("/inheritance:r /grant:r"), "{steps}");
     assert!(steps.contains("/remove:g \"*S-1-5-11\""), "{steps}");
     assert!(
-        steps.contains("icacls \"C:\\Tools\" /restore \"%USERPROFILE%\\perfy-path-acl-1.txt\""),
+        steps.contains(
+            "icacls \"C:\\Tools\" /restore \"%USERPROFILE%\\perfy-path-acl-C-Tools-bin-2026-10-04.txt\""
+        ),
         "{steps}"
     );
     assert!(steps.contains("need administrator rights"), "{steps}");
+    assert!(!steps.contains("previous owner"), "{steps}");
     no_problems(&item);
-    // A folder in a drive root restores on the root; an untrusted owner gets the owner step.
+    // A folder in a drive root restores on the root; an untrusted owner gets the owner step, and the undo says that
+    // icacls kept no owner (T2-04).
     let s = writable_path("C:\\Tools", "writable by non-admins: owner Users");
     let steps = d8(Inv(Some(&s))).actions.join("\n");
-    assert!(steps.contains("icacls \"C:\\\" /restore"), "{steps}");
+    assert!(steps.contains("icacls C:\\ /restore"), "{steps}");
     assert!(steps.contains("/setowner \"*S-1-5-32-544\""), "{steps}");
+    assert!(
+        steps.contains(
+            "The previous owner is not saved: the folder stays owned by the Administrators group."
+        ),
+        "{steps}"
+    );
     // Administrators only: nothing to do.
     let s = writable_path("C:\\Tools\\bin", "admin-only");
     let item = d8(Inv(Some(&s)));
     assert_eq!(item.state, State::Ok);
     assert!(item.actions.is_empty());
+}
+
+/// The arguments a program gets from `line` by the MSVCRT and `CommandLineToArgvW` rules: white space separates
+/// arguments outside quotes; a quote opens or closes a quoted part; 2n backslashes before a quote give n backslashes
+/// and the quote opens or closes, 2n+1 give n backslashes and a literal quote; other backslashes are literal.
+fn argv(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut in_arg, mut quoted, mut i) = (false, false, 0usize);
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                let mut n = 0usize;
+                while i < chars.len() && chars[i] == '\\' {
+                    n += 1;
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '"' {
+                    cur.push_str(&"\\".repeat(n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                } else {
+                    cur.push_str(&"\\".repeat(n));
+                }
+                in_arg = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                in_arg = true;
+                i += 1;
+            }
+            ' ' | '\t' if !quoted => {
+                if in_arg {
+                    out.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+                i += 1;
+            }
+            c => {
+                cur.push(c);
+                in_arg = true;
+                i += 1;
+            }
+        }
+    }
+    if in_arg {
+        out.push(cur);
+    }
+    out
+}
+
+/// The commands of a step text as a reader takes them: each starts at `icacls ` or `mkdir ` and ends at ` && `, or
+/// at a full stop followed by a space or the end, outside quotes (a Windows path holds no quote).
+fn commands(step: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = step;
+    while let Some(at) = ["icacls ", "mkdir "]
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    {
+        let tail = &rest[at..];
+        let mut quoted = false;
+        let mut end = tail.len();
+        for (i, c) in tail.char_indices() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if !quoted
+                && (tail[i..].starts_with(" && ")
+                    || (c == '.' && tail[i + 1..].chars().next().is_none_or(char::is_whitespace)))
+            {
+                end = i;
+                break;
+            }
+        }
+        out.push(tail[..end].to_owned());
+        rest = &tail[end..];
+    }
+    out
+}
+
+/// Item 383 (T2-01, BC-3090): every command of the D8 steps reaches icacls with the intended arguments. In a quoted
+/// argument a backslash right before the closing quote escapes the quote, so `icacls "C:\" /restore ...` and a PATH
+/// entry written with a trailing backslash (`C:\Python27\`) gave icacls one broken argument. Checked for a folder in
+/// a drive root, a trailing backslash, spaces, a profile folder, a missing folder to create, and a drive root itself
+/// (no permission command).
+#[test]
+fn d8_commands_reach_icacls_with_the_intended_arguments() {
+    let who = "writable by non-admins: Authenticated Users (0x001301BF)";
+    for (dir, folder, parent) in [
+        ("C:\\Tools", "C:\\Tools", "C:\\"),
+        ("C:\\Python27\\", "C:\\Python27", "C:\\"),
+        (
+            "C:\\Program Files\\My Tools\\bin\\",
+            "C:\\Program Files\\My Tools\\bin",
+            "C:\\Program Files\\My Tools",
+        ),
+        (
+            "D:\\Old SDK (x86)\\1.0\\Bin",
+            "D:\\Old SDK (x86)\\1.0\\Bin",
+            "D:\\Old SDK (x86)\\1.0",
+        ),
+    ] {
+        let item = d8(Inv(Some(&writable_path(dir, who))));
+        let all: Vec<Vec<String>> = item
+            .actions
+            .iter()
+            .flat_map(|a| commands(a))
+            .map(|c| argv(&c))
+            .collect();
+        let backup = all
+            .iter()
+            .find(|a| a.get(2).is_some_and(|v| v == "/save"))
+            .and_then(|a| a.get(3).cloned())
+            .unwrap_or_default();
+        assert!(
+            backup.starts_with("%USERPROFILE%\\perfy-path-acl-") && backup.ends_with(".txt"),
+            "{dir}: {all:?}"
+        );
+        assert_eq!(
+            all,
+            [
+                vec![
+                    "icacls".to_owned(),
+                    folder.to_owned(),
+                    "/save".to_owned(),
+                    backup.clone()
+                ],
+                vec![
+                    "icacls".to_owned(),
+                    folder.to_owned(),
+                    "/inheritance:r".to_owned(),
+                    "/grant:r".to_owned(),
+                    "*S-1-5-18:(OI)(CI)F".to_owned(),
+                    "*S-1-5-32-544:(OI)(CI)F".to_owned(),
+                    "*S-1-5-32-545:(OI)(CI)RX".to_owned()
+                ],
+                vec![
+                    "icacls".to_owned(),
+                    folder.to_owned(),
+                    "/remove:g".to_owned(),
+                    "*S-1-5-11".to_owned()
+                ],
+                vec![
+                    "icacls".to_owned(),
+                    parent.to_owned(),
+                    "/restore".to_owned(),
+                    backup.clone()
+                ],
+            ],
+            "{dir}"
+        );
+        no_problems(&item);
+    }
+    // Two folders get two backup files.
+    let s = snap(&[
+        ("path.entries", "2"),
+        ("path.000.dir", "C:\\A\\bin"),
+        ("path.000.acl", who),
+        ("path.001.dir", "C:\\B\\bin"),
+        ("path.001.acl", who),
+    ]);
+    let saves: Vec<String> = d8(Inv(Some(&s)))
+        .actions
+        .iter()
+        .flat_map(|a| commands(a))
+        .map(|c| argv(&c))
+        .filter(|a| a.get(2).is_some_and(|v| v == "/save"))
+        .filter_map(|a| a.get(3).cloned())
+        .collect();
+    assert_eq!(
+        saves,
+        [
+            "%USERPROFILE%\\perfy-path-acl-C-A-bin-2026-10-04.txt",
+            "%USERPROFILE%\\perfy-path-acl-C-B-bin-2026-10-04.txt"
+        ]
+    );
+    // A drive root is not given a permission change of the whole drive: only the removal of the entry.
+    for root in ["D:\\", "D:"] {
+        let item = d8(Inv(Some(&writable_path(root, who))));
+        assert_eq!(item.state, State::Advised);
+        assert!(
+            item.actions.iter().all(|a| commands(a).is_empty()),
+            "{root}: {:?}",
+            item.actions
+        );
+        assert!(
+            item.actions
+                .iter()
+                .any(|a| a.contains("it is the root of a drive")),
+            "{root}: {:?}",
+            item.actions
+        );
+    }
+    // A profile folder, written C:\Users\<user>\... by the collector, says to put the real folder name.
+    let item = d8(Inv(Some(&writable_path(
+        "C:\\Users\\<user>\\AppData\\Local\\Programs\\Tool",
+        who,
+    ))));
+    assert!(
+        item.actions.first().is_some_and(|a| a.ends_with(
+            "In each command, replace <user> with the name of your folder in C:\\Users."
+        )),
+        "{:?}",
+        item.actions
+    );
+    // A missing folder a non-administrator can create: mkdir and icacls get the folders, with spaces.
+    let s = snap(&[
+        ("path.entries", "1"),
+        ("path.000.dir", "D:\\Old Tool\\bin\\"),
+        ("path.000.acl", "missing"),
+        ("path.000.parent", "D:\\"),
+        (
+            "path.000.parent_acl",
+            "creatable by non-admins: Authenticated Users (0x00000004)",
+        ),
+    ]);
+    let item = d8(Inv(Some(&s)));
+    let all: Vec<Vec<String>> = item
+        .actions
+        .iter()
+        .flat_map(|a| commands(a))
+        .map(|c| argv(&c))
+        .collect();
+    assert_eq!(
+        all,
+        [
+            vec!["mkdir".to_owned(), "D:\\Old Tool".to_owned()],
+            vec![
+                "icacls".to_owned(),
+                "D:\\Old Tool".to_owned(),
+                "/inheritance:r".to_owned(),
+                "/grant:r".to_owned(),
+                "*S-1-5-18:(OI)(CI)F".to_owned(),
+                "*S-1-5-32-544:(OI)(CI)F".to_owned(),
+                "*S-1-5-32-545:(OI)(CI)RX".to_owned()
+            ],
+            vec!["mkdir".to_owned(), "D:\\Old Tool\\bin".to_owned()],
+        ]
+    );
+    no_problems(&item);
+}
+
+/// The argument rules of [`argv`] on the documented examples (Microsoft, "Parsing C++ command-line arguments").
+#[test]
+fn argv_follows_the_documented_examples() {
+    assert_eq!(argv(r#""abc" d e"#), ["abc", "d", "e"]);
+    assert_eq!(argv(r#"a\\b d"e f"g h"#), ["a\\\\b", "de fg", "h"]);
+    assert_eq!(argv(r#"a\\\"b c d"#), ["a\\\"b", "c", "d"]);
+    assert_eq!(argv(r#"a\\\\"b c" d e"#), ["a\\\\b c", "d", "e"]);
+    // The failure of T2-01: the quote after C:\ is escaped, so the rest of the line is one argument.
+    assert_eq!(
+        argv(r#"icacls "C:\" /restore "x.txt""#),
+        ["icacls", "C:\" /restore x.txt"]
+    );
 }

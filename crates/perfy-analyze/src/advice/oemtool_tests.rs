@@ -192,11 +192,94 @@ fn dell_with_dcu_below_the_advisory_minimum_is_advised_to_update_it() {
     assert_eq!(i.state, State::Advised);
     assert_eq!(i.severity, Severity::Warning);
     assert_eq!(i.confidence, Some(ConfidenceClass::High));
+    // Item 383 (T2-48): the summary states the finding, and the advisory is named as what it is.
     assert_eq!(
         i.summary,
-        "Update: Dell Command | Update 5.4.0.0 is below 5.7.1, the first version with the fixes of DSA-2026-309."
+        "Dell Command | Update 5.4.0.0 is older than 5.7.1, the first version with the fixes of Dell security \
+         advisory DSA-2026-309."
     );
     assert!(i.actions[0].starts_with("Update Dell Command | Update"));
+    assert!(
+        i.actions[0]
+            .contains(": Dell security advisory DSA-2026-309 affects the versions before 5.7.1."),
+        "{}",
+        i.actions[0]
+    );
+    // Item 383 (T2-27): the reason names what was compared, and how the tool was found.
+    assert_eq!(
+        i.why.as_deref(),
+        Some(
+            "the tools are looked for at their install paths, and their versions read from their program files; the \
+             version of Dell Command | Update is compared with the minimum in the facts file"
+        )
+    );
+}
+
+/// Item 383 (T2-27): no minimum in the facts file, an unreadable version and a partial reading are named in the
+/// reason, not hidden behind "compared with the facts file".
+#[test]
+fn the_reason_names_a_tool_without_a_minimum_an_unread_version_and_a_partial_reading() {
+    let i = d10_of(&lenovo("21AHCTO1WW", "5.08.03.59", "4.1.30.0"));
+    assert_eq!(i.state, State::Ok, "{i:?}");
+    assert_eq!(
+        i.why.as_deref(),
+        Some(
+            "the tools are looked for at their install paths, and their versions read from their program files; no \
+             minimum version is known for Lenovo System Update and Lenovo Vantage"
+        )
+    );
+    let i = d10_of(&dell("present"));
+    assert!(
+        i.why.as_deref().is_some_and(
+            |w| w.ends_with("; the version of Dell Command | Update could not be read")
+        ),
+        "{:?}",
+        i.why
+    );
+    let i = d10_of(&dell_with_error(
+        "5.4.0.0",
+        "oemtool.dell.dcu: one path not checked, an earlier read still waiting",
+    ));
+    assert_eq!(i.confidence, Some(ConfidenceClass::Medium));
+    assert!(
+        i.why.as_deref().is_some_and(
+            |w| w.ends_with("; not every folder of Dell Command | Update could be read")
+        ),
+        "{:?}",
+        i.why
+    );
+}
+
+/// Item 383 (T2-25): Dell's names since January 2025: Dell Pro and Dell Pro Max are business models (Dell Command |
+/// Update, which Perfy sees), Dell with a size, Plus or Premium consumer models.
+#[test]
+fn dell_lines_include_the_names_of_2025() {
+    for (product, want) in [
+        ("Latitude 7450", Line::Business),
+        ("Dell Pro 14 PC14250", Line::Business),
+        ("Dell Pro Max 16 MC16250", Line::Business),
+        ("Dell 14 Plus DB14250", Line::Consumer),
+        ("Dell 16 DC16250", Line::Consumer),
+        ("Dell Premium 14", Line::Consumer),
+        ("Inspiron 16 5640", Line::Consumer),
+        ("Dell G15 5530", Line::Consumer),
+        ("Dell System", Line::Unknown),
+        ("", Line::Unknown),
+    ] {
+        assert_eq!(dell_line(product), want, "{product:?}");
+    }
+    // A Dell Pro without Dell Command | Update is advised to install it, not passed as a tool Perfy cannot see.
+    let s = snap(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.product", "Dell Pro 14 PC14250"),
+        ("oemtool.dell.dcu", "absent"),
+    ]);
+    let i = d10_of(&s);
+    assert_eq!(i.state, State::Advised, "{i:?}");
+    assert_eq!(
+        i.summary,
+        "Perfy found no Dell update tool in the folders it installs to."
+    );
 }
 
 #[test]
@@ -278,7 +361,7 @@ fn an_error_naming_another_tool_does_not_hold_back_the_update() {
     assert!(
         i.state == State::Advised
             && i.summary
-                .starts_with("Update: Dell Command | Update 5.4.0.0"),
+                .starts_with("Dell Command | Update 5.4.0.0 is older than 5.7.1"),
         "{i:?}"
     );
 }
@@ -320,9 +403,20 @@ fn an_hp_business_model_is_pointed_to_hp_image_assistant_with_a_note() {
     assert!(
         i.notes
             .iter()
-            .any(|n| n.contains("cannot see HP Image Assistant")),
+            .any(|n| n.contains("cannot detect HP Image Assistant")),
         "{:?}",
         i.notes
+    );
+    // Item 383 (T2-26): no advice is given, so no "ignore this advice"; the summary names the tool.
+    assert!(
+        !i.notes.iter().any(|n| n.contains("Ignore")),
+        "{:?}",
+        i.notes
+    );
+    assert_eq!(
+        i.summary,
+        "Perfy found no HP update tool in the folders it installs to; HP's business models use HP Image Assistant, \
+         which Perfy cannot detect."
     );
 }
 

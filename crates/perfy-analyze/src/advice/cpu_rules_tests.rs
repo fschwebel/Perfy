@@ -119,11 +119,18 @@ fn d12_advises_giving_back_an_unused_reservation() {
     assert_eq!(
         full(&item),
         "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory \
-         is set aside at start-up, and the integrated graphics did almost no 3D, video and compute work in 7 days \
-         (0.2 % of 6.0 h of active time). Confidence medium: the reservation is read from the graphics driver and \
-         the use is measured, but whether a program or a screen needs the integrated graphics later is not known."
+         is set aside at start-up, and the integrated graphics did almost no 3D, video or compute work in 7 days \
+         (3D 0.2 %, video 0 %, compute 0 % of 6.0 h of active time). Confidence medium: the reservation is read \
+         from the graphics driver and the use is measured, but whether a program or a screen needs the integrated \
+         graphics later is not known."
     );
-    assert!(item.actions[0].contains("UMA frame buffer size"));
+    // Item 383 (T2-34): the option's names on AMD and Intel boards, and the condition on turning them off only.
+    assert_eq!(
+        item.actions[0],
+        "Set the integrated graphics memory option in the BIOS (often called UMA Frame Buffer Size on AMD boards, \
+         DVMT Pre-Allocated on Intel boards) to its minimum. If no screen is connected to the board's video \
+         outputs, you can turn the integrated graphics off instead."
+    );
     assert_eq!(
         item.ceiling.as_deref(),
         Some("Up to 2.0 GiB more RAM for Windows, the size of the reservation.")
@@ -194,19 +201,25 @@ fn d12_is_information_when_the_integrated_graphics_are_used_or_alone() {
         &[igpu(6 * 3600, 0.20)],
     );
     assert_eq!(used.state, State::Ok);
-    assert!(
-        used.summary
-            .starts_with("The integrated graphics use 2.0 GiB of RAM"),
-        "{}",
-        used.summary
+    // Item 383 (T2-32): next to a graphics card the text names the use found, not games on the integrated graphics.
+    assert_eq!(
+        used.summary,
+        "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM and are in use: on average 3D 20 %, video \
+         0 %, compute 0 % of 6.0 h of active time. Nothing to change."
     );
-    assert!(used.summary.ends_with("Nothing to change."));
     let alone = with(APU_AND_CARD, &[("gpu.1.kind", ""), ("gpu.1.vram", "")]);
     let alone = d12(Inv(Some(&alone)), &Telemetry::default(), &[]);
     assert_eq!(
         alone.state,
         State::Ok,
         "the integrated graphics draw the screen"
+    );
+    assert!(
+        alone.summary.starts_with(
+            "The integrated graphics use 2.0 GiB of RAM reserved at start-up and borrow more as programs need it"
+        ),
+        "{}",
+        alone.summary
     );
     assert!(alone.actions.is_empty());
     let small = with(APU_AND_CARD, &[("gpu.0.vram", "512 MiB")]);
@@ -309,12 +322,22 @@ fn d12_counts_video_and_compute_use_and_recurring_use() {
         busy_days: 3,
         ..igpu(6 * 3600, 0.002)
     };
-    assert_eq!(d12(Inv(Some(&s)), &t, &[recurring]).state, State::Ok);
+    let recurring = d12(Inv(Some(&s)), &t, &[recurring]);
+    assert_eq!(recurring.state, State::Ok);
+    assert!(
+        recurring
+            .summary
+            .contains("3D, video or compute work on 3 of 7 days"),
+        "{}",
+        recurring.summary
+    );
     let idle = d12(Inv(Some(&s)), &t, &[igpu(6 * 3600, 0.002)]);
     assert_eq!(idle.state, State::Advised);
     assert_eq!(idle.confidence, Some(ConfidenceClass::Medium));
+    // Item 383 (T2-33): each engine's share, not the 3D share under three engines' names.
     assert!(
-        idle.summary.contains("3D, video and compute work"),
+        idle.summary
+            .contains("3D, video or compute work in 7 days (3D 0.2 %, video 0 %, compute 0 % of"),
         "{}",
         idle.summary
     );
@@ -326,7 +349,9 @@ fn d12_counts_video_and_compute_use_and_recurring_use() {
     let item = d12(Inv(Some(&s)), &t, &[unread]);
     assert_eq!(item.state, State::Advised);
     assert!(
-        item.summary.contains("video and compute use not recorded"),
+        item.summary.contains(
+            "3D work in 7 days (3D 0.2 % of 6.0 h of active time; video and compute not recorded)"
+        ),
         "{}",
         item.summary
     );
@@ -439,11 +464,11 @@ fn d13_on_a_laptop_on_battery_leaves_the_power_saver_plan_alone() {
     };
     let item = d13(Inv(Some(&laptop)), &with_games(3600), Some(&battery));
     assert_eq!(item.state, State::Ok, "{}", item.summary);
-    assert!(
-        item.summary
-            .contains("the Power saver plan is active on battery"),
-        "{}",
-        item.summary
+    // Item 383 (T2-36): the plan does not change with the power source, and it does not keep games on the P-cores.
+    assert_eq!(
+        item.summary,
+        "Game Mode is on; the Power saver plan is active, and this laptop ran on battery most of the time, where it \
+         saves the battery as designed (see the note for games). Nothing to change."
     );
     assert!(
         item.notes
@@ -457,6 +482,24 @@ fn d13_on_a_laptop_on_battery_leaves_the_power_saver_plan_alone() {
     };
     let item = d13(Inv(Some(&laptop)), &with_games(3600), Some(&plugged));
     assert_eq!(item.state, State::Advised);
+    // The Best power efficiency mode on battery under the Balanced plan: named, not "can keep games on the P-cores".
+    let mode = with(
+        HYBRID,
+        &[
+            ("power.mode", "best_power_efficiency"),
+            ("system.lid", "yes"),
+        ],
+    );
+    let item = d13(Inv(Some(&mode)), &with_games(3600), Some(&battery));
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary.starts_with(
+            "Game Mode is on; the power mode is Best power efficiency, and this laptop ran on battery"
+        ),
+        "{}",
+        item.summary
+    );
+    no_problems(&item);
 }
 
 #[test]
@@ -469,8 +512,9 @@ fn d13_advises_game_mode_and_a_plan_that_keep_games_on_the_p_cores() {
     );
     assert_eq!(
         full(&item),
-        "Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads \
-         on the P-cores. Confidence high: read from the Windows settings."
+        "Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a game's \
+         frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence \
+         high: read from the Windows settings."
     );
     assert_eq!(
         item.actions,
@@ -528,10 +572,12 @@ fn d13_on_an_amd_part_with_two_core_types_uses_neutral_names() {
     assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
     assert_eq!(
         full(&item),
-        "Game Mode is off and the Power saver plan is active on a processor with two types of core: Windows uses \
-         Game Mode to keep a game's threads on the faster cores and the Power saver plan sends more work to the \
-         slower cores and lowers the clocks. Confidence medium: the settings are read from Windows, but their effect \
-         on this processor's two core types is known from Intel's hybrid processors only."
+        "Game Mode is off and the Power saver plan is active on a processor with two types of core: Microsoft says \
+         Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's threads on the \
+         faster cores (unverified) and the Power saver plan sends more work to the slower cores and lowers the \
+         clocks. \
+         Confidence medium: the settings are read from Windows, but their effect on this processor's two core types \
+         is known from Intel's hybrid processors only."
     );
     let ok = with(&amd, &[("power.plan", "Balanced"), ("game_mode", "on")]);
     let item = d13_inv(Inv(Some(&ok)));
@@ -572,6 +618,19 @@ fn d13_does_not_apply_to_one_core_type() {
         assert!(!item.summary.contains("P-core") && !item.summary.contains("E-core"));
         no_problems(&item);
     }
+    // Item 383 (T2-37): an AMD processor outside the table may have two core types (Zen 4c, Zen 5c parts): one core
+    // type is the usual case, not a reading, so medium, and no "desktop" claim.
+    let amd = d13_inv(Inv(Some(&snap(&[
+        ("cpu.vendor", "AuthenticAMD"),
+        ("game_mode", "off"),
+    ]))));
+    assert_eq!(amd.confidence, Some(ConfidenceClass::Medium));
+    assert_eq!(
+        amd.why.as_deref(),
+        Some(
+            "the inventory has no core types for this AMD processor, and most AMD processors have one core type"
+        )
+    );
     let kinds = snap(&[
         ("cpu.pkg0.ccd0.kind", "p_cores"),
         ("cpu.pkg0.ccd1.kind", "e_cluster"),
@@ -637,11 +696,12 @@ fn d14_says_when_the_board_sets_no_effective_limit() {
     assert_eq!(item.cost, None, "information on BIOS settings");
     assert_eq!(
         full(&item),
-        "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel Default Settings for the Core \
-         i9-13900K is 253 W for both (Intel's default profile, 2024): without a limit the processor draws as much \
-         power as its cooling and temperature allow, and on this generation Intel advises its default profile for \
-         stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are \
-         read from the processor; Intel's figures for the model are not yet checked at Intel's pages."
+        "The board sets PL1 and PL2 (the long- and short-duration power limits) to 4095 W, no effective power \
+         limit; Intel Default Settings for the Core i9-13900K is 253 W for both (Intel's default profile, 2024): \
+         without a limit the processor draws as much power as its cooling and temperature allow, and on this \
+         generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not \
+         change them. Confidence medium: the limits are read from the processor; Intel's figures come from Perfy's \
+         CPU table and have not been checked against Intel's product pages yet."
     );
     assert!(item.evidence.iter().any(|e| e.value.contains("unverified")));
     // ADVICE-ACTION: the advice has its BIOS step, without a value to type; 249: the profile at the figure, never
@@ -655,7 +715,10 @@ fn d14_says_when_the_board_sets_no_effective_limit() {
     assert!(
         above
             .summary
-            .starts_with("The board sets PL1 to 253 W and PL2 to 320 W;"),
+            .starts_with(
+                "The board sets PL1 (the long-duration power limit) to 253 W and PL2 (the short-duration power \
+                 limit) to 320 W;"
+            ),
         "{}",
         above.summary
     );
@@ -706,7 +769,8 @@ fn d14_does_not_apply_to_a_laptop_processor() {
     let item = d14(Inv(Some(&s)), Some(&limits(Some(25.0), Some(44.0))));
     assert!(
         item.summary.ends_with(
-            "so this check does not apply. The PC maker sets PL1 to 25 W and PL2 to 44 W on this machine."
+            "so this check does not apply. The PC maker sets PL1 (the long-duration power limit) to 25 W and PL2 \
+             (the short-duration power limit) to 44 W on this machine."
         ),
         "{}",
         item.summary
@@ -720,9 +784,10 @@ fn d14_passes_within_intels_figure() {
     assert_eq!(item.state, State::Ok);
     assert_eq!(
         full(&item),
-        "The board sets PL1 to 125 W and PL2 to 253 W, within Intel Default Settings for the Core i9-13900K, 253 W \
-         for both (Intel's default profile, 2024): nothing to change. Confidence medium: the limits are read from \
-         the processor; Intel's figures for the model are not yet checked at Intel's pages."
+        "The board sets PL1 (the long-duration power limit) to 125 W and PL2 (the short-duration power limit) to \
+         253 W, within Intel Default Settings for the Core i9-13900K, 253 W for both (Intel's default profile, \
+         2024): nothing to change. Confidence medium: the limits are read from the processor; Intel's figures come \
+         from Perfy's CPU table and have not been checked against Intel's product pages yet."
     );
     let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900KF")]);
     let item = d14(Inv(Some(&alder)), Some(&limits(Some(125.0), Some(241.0))));
@@ -762,6 +827,16 @@ fn d14_compares_pl1_with_the_base_power() {
     );
     assert_eq!(item.state, State::Advised);
     assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    // Item 383 (T2-38): without a row the summary names no figure, so the step refers to none, and it names the way
+    // back on boards without Intel Default Settings.
+    assert!(!item.summary.contains("Intel's figure"), "{}", item.summary);
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
+    assert!(
+        !item.actions[0].contains("above") && item.actions[0].contains("Multi-Core Enhancement"),
+        "{}",
+        item.actions[0]
+    );
+    no_problems(&item);
 }
 
 #[test]

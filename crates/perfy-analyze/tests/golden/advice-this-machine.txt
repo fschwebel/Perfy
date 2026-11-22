@@ -49,7 +49,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.
 
 D8 PATH folder permissions: advised (Warning, cost free, confidence High)
-  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
+  1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
     - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
@@ -58,17 +58,17 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
     - inventory path.003.acl: writable by non-admins: Authenticated Users (0x001301BF)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Actions:
-    1. Back up the permissions of C:\ExampleSDK\1.0\Bin in a Command Prompt run as administrator: icacls "C:\ExampleSDK\1.0\Bin" /save "%USERPROFILE%\perfy-path-acl-1.txt".
-    2. Remove the write permission for non-administrators: icacls "C:\ExampleSDK\1.0\Bin" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" (SYSTEM and Administrators keep full control, Users can read and run).
+    1. Back up the permissions of C:\ExampleSDK\1.0\Bin in a Command Prompt run as administrator: icacls "C:\ExampleSDK\1.0\Bin" /save "%USERPROFILE%\perfy-path-acl-C-ExampleSDK-1-0-Bin-2026-10-04.txt".
+    2. Stop the folder inheriting permissions from its parent, and give SYSTEM and Administrators full control and Users read and run: icacls "C:\ExampleSDK\1.0\Bin" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX". This removes every entry inherited from the parent, including any read access of Store apps; programs that update themselves in this folder then need administrator rights to do so.
     3. Remove the entry that let Authenticated Users write, if it was set on the folder itself: icacls "C:\ExampleSDK\1.0\Bin" /remove:g "*S-1-5-11".
-    4. To undo, restore the saved permissions: icacls "C:\ExampleSDK\1.0" /restore "%USERPROFILE%\perfy-path-acl-1.txt".
-    5. Or remove the folder from the machine PATH if nothing needs it. After the change, programs that update themselves in that folder need administrator rights to do so; Perfy checks the permissions again at its next inventory.
+    4. To undo, restore the saved permissions: icacls "C:\ExampleSDK\1.0" /restore "%USERPROFILE%\perfy-path-acl-C-ExampleSDK-1-0-Bin-2026-10-04.txt".
+    5. Or, if nothing needs the folder, remove it from the machine PATH (Settings, System, About, Advanced system settings, Environment Variables, then Path under System variables) instead of changing its permissions. Perfy checks the permissions again at its next inventory.
   Notes:
-    - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - 1 PATH folder can be written only by a service account (C:\Program Files\ExampleVendor\Agent): no user account can place files there, only that service's own code; information only.
+    - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
 D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
-  WDC WD60EZAZ-00SF3B0 uses shingled recording (SMR); Perfy watches it while you play and write to it, and the gaming and disk advice decide whether moving games to the NVMe drive is advised; the CRC count of WDC WD60EZAZ-00SF3B0 (746, unchanged since 2026-09-27) is historical; Perfy alerts only if it rises. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). The SATA link error count of WDC WD60EZAZ-00SF3B0 is 746, unchanged since Perfy's first reading on 2026-09-27: these errors happened before it. Perfy advises a cable check if the count rises on 2 separate occasions. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
@@ -104,7 +104,7 @@ D4 Commit pressure: ok (Info, cost free, confidence Medium)
     1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 19456 as the initial size and 38912 as the maximum (the dialog counts in MB), then Set, OK, and restart.
 
 D7 Network link: ok (Info, cost free, confidence High)
-  The PC uses Wi-Fi, and the link was weak fewer than 3 times: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  The PC uses Wi-Fi, and the link was never weak while the network limited the PC between 2026-09-04 and 2026-10-04: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm

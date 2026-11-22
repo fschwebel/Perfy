@@ -104,16 +104,23 @@ fn a_drive_that_filled_up_and_wrote_slower_is_advised_with_both_speeds_and_fill_
     assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
     for part in [
         "The Fixture QLC SSD 2TB drive (D:) is 85 % full",
-        "120 MB/s over 16 min on 4 days at 80 % to 85 % full",
-        "480 MB/s over 30 min on 10 days at 60 % to 64 % full",
-        "Confidence medium",
+        // Item 383 (T2-29): what a long write is, and the minutes as a total.
+        "its long writes (50 MB/s or more for at least 2 min) ran at a median of 120 MB/s over 16 min in total on \
+         4 days at 80 % to 85 % full",
+        "480 MB/s over 30 min in total on 10 days at 60 % to 64 % full",
+        // Item 383 (T2-28): most SSDs, reads included, and what the confidence rests on.
+        "most SSDs write fast into a cache kept in their free space",
+        "short writes and reads are not affected",
+        "Confidence medium: the fill level and the write speed of each drive are recorded every minute, but",
     ] {
         assert!(full(&item).contains(part), "{part:?} in {}", full(&item));
     }
-    assert!(
-        item.actions[0].contains("below 75 % full"),
-        "{:?}",
-        item.actions
+    // Item 383 (T2-30): the drive is named, and freed down to the level at which its long writes were fast.
+    assert_eq!(
+        item.actions[0],
+        "Free space on the Fixture QLC SSD 2TB drive (D:) until it is at most 64 % full, the level at which its \
+         long writes were fast: delete what you no longer need, empty the Recycle Bin, or move large files (games, \
+         videos, archives) to another drive."
     );
     assert!(item.ceiling.is_some());
     assert!(item.missing.is_empty(), "{:?}", item.missing);
@@ -214,7 +221,7 @@ fn the_threshold_is_lower_on_a_drive_the_inventory_names_qlc() {
     );
     assert_eq!(qlc.state, State::Advised, "{}", qlc.summary);
     assert!(
-        qlc.actions[0].contains("65 % on a QLC drive"),
+        qlc.actions[0].contains("until it is at most 50 % full"),
         "{:?}",
         qlc.actions
     );
@@ -229,15 +236,18 @@ fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert_eq!(item.confidence, Some(ConfidenceClass::Low));
     for part in [
-        "The Fixture QLC SSD 2TB drive (D:) is 85 % full, and its long writes ran at 120 MB/s over 56 min on 14 \
-         days at 85 % full; no day at most 65 % full was recorded to compare them with",
+        "The Fixture QLC SSD 2TB drive (D:) is 85 % full, and its long writes (50 MB/s or more for at least 2 \
+         min) ran at a median of 120 MB/s over 56 min in total on 14 days at 85 % full; no day at most 65 % full \
+         was recorded to compare them with",
         "most TLC and QLC SSDs write fast into a cache",
         "Confidence low: no slowdown was measured",
     ] {
         assert!(full(&item).contains(part), "{part:?} in {}", full(&item));
     }
     assert!(
-        item.actions[0].contains("below 75 % full"),
+        item.actions[0].starts_with(
+            "Free space on the Fixture QLC SSD 2TB drive (D:) until it is below 75 % full: delete"
+        ),
         "{:?}",
         item.actions
     );
@@ -338,8 +348,8 @@ fn an_emptier_period_after_full_days_is_compared() {
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
     for part in [
-        "its long writes ran at 120 MB/s over 36 min on 9 days at 85 % full",
-        "against 480 MB/s over 30 min on 10 days at 60 % full when it was emptier",
+        "ran at a median of 120 MB/s over 36 min in total on 9 days at 85 % full",
+        "against 480 MB/s over 30 min in total on 10 days at 60 % full when it was emptier",
     ] {
         assert!(item.summary.contains(part), "{part:?} in {}", item.summary);
     }
@@ -503,4 +513,50 @@ fn the_order_of_days_and_drives_does_not_change_the_item() {
     days.reverse();
     days.swap(2, 9);
     assert_eq!(run(&ssd(), &telemetry(days)), a);
+}
+
+/// Item 383 (T2-43): a drive judged fine is not named under "cannot be judged yet"; it gets its own sentence.
+#[test]
+fn a_drive_judged_fine_is_not_named_as_one_that_cannot_be_judged() {
+    let items = [
+        ("disk.count", "2"),
+        ("disk.0.model", MODEL),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "D:"),
+        ("disk.1.model", "Fixture TLC SSD 1TB"),
+        ("disk.1.class", "nvme"),
+        ("disk.1.volumes", "E:"),
+    ]
+    .iter()
+    .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+    .collect();
+    let inv = Snapshot::new(day(20), items).expect("snapshot");
+    // D: is full on 4 days without a long write: not judged. E: is 40 % full.
+    let full_days: Vec<DriveDay> = (0..4).map(|n| d(n, 0.85, 0, 0.0)).collect();
+    let t = Telemetry {
+        drive_writes: vec![
+            DriveWrites {
+                model: MODEL.to_owned(),
+                days: full_days,
+                latest_fill: None,
+            },
+            DriveWrites {
+                model: "Fixture TLC SSD 1TB".to_owned(),
+                days: vec![d(0, 0.40, 0, 0.0)],
+                latest_fill: None,
+            },
+        ],
+        ..Telemetry::default()
+    };
+    let item = run(&inv, &t);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.summary.ends_with(
+            ": the slowdown of a nearly full SSD cannot be judged yet. The Fixture TLC SSD 1TB drive (E:) is 40 % \
+             full: no slowdown from the fill level."
+        ),
+        "{}",
+        item.summary
+    );
+    assert_plain(&item);
 }

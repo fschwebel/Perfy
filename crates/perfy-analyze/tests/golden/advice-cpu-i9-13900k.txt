@@ -26,7 +26,7 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed and the integrated graphics with their values before the flash, and says what the flash reset.
 
 D13 Hybrid processor setup: advised (Info, cost free, confidence High)
-  Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads on the P-cores. Confidence high: read from the Windows settings.
+  Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence high: read from the Windows settings.
   Evidence:
     - inventory cpu.hybrid: yes
     - inventory power.plan: Balanced
@@ -39,7 +39,7 @@ D13 Hybrid processor setup: advised (Info, cost free, confidence High)
     - Perfy has no workload labels yet to tell whether games run on this PC; these settings matter for games.
 
 D12 Integrated graphics memory: ok (Info, cost free, confidence High)
-  The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change. Confidence high: the reservation is read from the graphics driver.
+  The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, too little to be worth a BIOS change. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
     - inventory gpu.0.vram: 128 MiB
@@ -53,7 +53,7 @@ D5 Core placement for games: not applicable (Info, confidence High)
     - inventory cpu.name: 13th Gen Intel(R) Core(TM) i9-13900K
 
 D14 Power limits: not applicable (Info, confidence High)
-  The power limits are read only through the optional PawnIO hardware access, which recorded none: this check does not apply. Confidence high: Perfy's records hold no power-limit reading.
+  Perfy reads the power limits only through the optional PawnIO hardware access, which recorded none, so this check is skipped. Confidence high: Perfy's records hold no power-limit reading.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
 

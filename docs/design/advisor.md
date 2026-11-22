@@ -341,9 +341,22 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - The CRC count of 12 may be historical; an increase while Perfy is monitoring suggests the SATA cable or connection.
 - Recurrence (248, DEC-205, AR-04): the collector counts the rises of `disk.crc_errors` between consecutive samples
   (`CounterSpan::rises`, `last_rise_at`; a fall, a counter reset, is no rise). One rise is one event (a loose cable
-  or a single disturbance): watching, with the note "<model> rose once, from 746 to 747, on 2026-10-03: one event
-  ...; Perfy advises a check of the cable if it rises again". Advised from `D6_RISES` (2) separate rises, the summary
-  naming them and the date of the last. A rate is not used: one rise of many errors is still one event.
+  or a single disturbance): watching, with the sentences "The SATA link error count of <model> rose once, from 746 to
+  747, on 2026-10-03. One rise can come from a single electrical disturbance or a cable that was moved; Perfy advises
+  a cable check if it rises again." Advised from `D6_RISES` (2) separate rises, the summary naming them and the date
+  of the last. A rate is not used: one rise of many errors is still one event.
+- Texts (item 383, review T2): the advised summary defines CRC errors once ("transfers damaged between the disk and the
+  board, which are then repeated"); its step names the disk and starts with "Shut down and switch off the power
+  supply". The rises are counted over the whole stored series (`disk.crc_errors` from its first sample), so the item
+  stays advised after the cable is changed while Perfy's history holds the earlier rises, and the last step says so
+  instead of "Perfy alerts again" (D6 never alerts). An unchanged count is "unchanged since Perfy's first reading on
+  <date>" (`CounterSpan::first_at` is the first stored sample, not the date of the last change), with "Perfy advises
+  a cable check if the count rises on 2 separate occasions". A listed SMR disk is named as a shingled hard disk whose
+  long writes can slow down sharply; the workload items Game data on a hard disk and Hard disk write slowdown decide
+  on moving files to a faster drive (D6 does not check that an NVMe drive exists). A SATA model the facts file does
+  not list (a SATA SSD, or a hard disk not known as SMR) is named in the certainty reason ("<model> is not in the
+  facts file's list of shingled (SMR) hard disks") instead of the note "SMR unknown"; with NVMe drives only, the
+  reason says that they have no SATA link and are not hard disks.
 
 ### D7 Network
 
@@ -355,6 +368,16 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   first and last). Advice needs at least 3 episodes and their recurrence: 3 days with 60 s or more of them
   (`EPISODE_DAY_SECONDS`, `EPISODE_RECURRENCE_DAYS`), or one episode of 10 min (`EPISODE_SUSTAINED_SECONDS`); weak
   links that do not recur give ok with "not often enough for advice" and the thresholds.
+- Texts (item 383, review T2): the episodes fall "between <first day> and <last day>" of the labels' window, never
+  "from ... to" (which read as weak for the whole period); the advised summary names the link speed's reference (its
+  median of the last 7 days) and repeats no threshold. The second step reduces the distance and the walls between the
+  PC and the access point (or adds an access point or mesh node); it no longer names the 6 GHz band, which carries
+  less far than 5 GHz and 2.4 GHz and needs an adapter and an access point Perfy does not check. With Internet-limited
+  episodes as well, weak-link episodes that do not recur are named with both counts (before, the text said the
+  slowdowns did not come from the Wi-Fi link); with no weak link at all the text says "never weak". Not applicable
+  reads "The network link with the most traffic in the last 24 h is not Wi-Fi"; without stored labels, "Perfy has no
+  stored record of network slowdowns yet". Without a median RSSI the certainty reason names no signal strength
+  (BC-3091).
 
 ### D7 Network
 
@@ -364,19 +387,34 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 ### D8 PATH folder permissions
 
 - Title "PATH folder permissions" (249, AR-09; was "Machine security hygiene", which overstated what is checked).
-- PATH directories writable by non-admins let any user plant DLLs that a SYSTEM or service process may load (the C:\
-  root grants Authenticated Users inheritable Modify on folders created there; `vcruntime140.dll` is not a KnownDLL).
-  Inventory re-checks PATH hygiene (V9).
+- PATH directories writable by non-admins let other accounts plant DLLs that a SYSTEM or service process may load
+  (the C:\ root grants Authenticated Users inheritable Modify on folders created there; `vcruntime140.dll` is not a
+  KnownDLL). Inventory re-checks PATH hygiene (V9). The summary names who can do it from the trustee the collector
+  found (item 383, T2-02): "any signed-in user" for Everyone, Authenticated Users, Users, Interactive, a NULL DACL or
+  an owner that is one of those groups; "one local or domain account", "the folder's owner, an account other than an
+  administrator", "guest accounts" or "Store apps" otherwise.
 - The steps (249, AR-09) are icacls commands, which ship with Windows, in a Command Prompt run as administrator
   (`rules::path_acl_steps`): back up the folder's permissions (`icacls "<folder>" /save
-  "%USERPROFILE%\perfy-path-acl-<n>.txt"`); replace them with full control for SYSTEM and Administrators and read
-  and run for Users, without inheritance (`/inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-  "*S-1-5-32-545:(OI)(CI)RX"`, well-known SIDs so that no localised name is needed); remove the named trustee's own
-  entry (`/remove:g "*<SID>"`) or, for an untrusted owner, give the folder to Administrators (`/setowner
-  "*S-1-5-32-544"`); the undo restores the saved permissions on the parent folder (`icacls "<parent>" /restore
-  <file>`, since /save names the folder relative to its parent). The side effect is named: programs that update
-  themselves in that folder need administrator rights afterwards. The development script `fix-path-acl.ps1` (M0b.4)
-  is never named: the package does not ship it.
+  "%USERPROFILE%\perfy-path-acl-<folder>-<inventory date>.txt"`, item 383: named after the folder and the date, since
+  /save replaces an existing file without asking and a number per inventory gave another folder's backup the same
+  name); stop the inheritance and give full control to SYSTEM and Administrators and read and run to Users
+  (`/inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"`, well-known
+  SIDs so that no localised name is needed; the step says that every inherited entry goes, including any read
+  access of Store apps); remove the named trustee's own entry (`/remove:g "*<SID>"`) or, for an untrusted owner, give
+  the folder to Administrators (`/setowner "*S-1-5-32-544"`); the undo restores the saved permissions on the parent
+  folder (`icacls "<parent>" /restore <file>`, since /save names the folder relative to its parent), and after the
+  owner step it says that the previous owner is not saved (/save keeps no owner). The side effect is named: programs
+  that update themselves in that folder need administrator rights afterwards. The development script
+  `fix-path-acl.ps1` (M0b.4) is never named: the package does not ship it.
+- Command lines (item 383, BC-3090): a backslash right before a closing quote escapes the quote (MSVCRT and
+  `CommandLineToArgvW` rules), so `icacls "C:\" /restore ...` and an entry written with a trailing backslash
+  (`C:\Python27\`) gave icacls one broken argument. The folder is written without its trailing backslash and quoted;
+  a drive root as the parent is written unquoted (`icacls C:\ /restore ...`). An entry that is itself a drive root
+  gets no permission step, only its removal from the machine PATH. A folder of a user profile, written
+  `C:\Users\<user>\...` by the collector, gets the sentence to replace `<user>` in each command. The first step that
+  removes a PATH entry says where the machine PATH is edited (Settings, System, About, Advanced system settings,
+  Environment Variables, Path under System variables). `rules_config_tests` parses every generated command with
+  those rules.
 - A machine PATH folder that does not exist (DEC-85, option B) is judged on its nearest existing parent: a Warning
   when a non-administrator can create a subfolder there (add-subfolder, WRITE_DAC, WRITE_OWNER, GENERIC_ALL or
   GENERIC_WRITE for a trustee other than SYSTEM, Administrators or TrustedInstaller, or an untrusted owner), since
@@ -384,12 +422,21 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   administrators (or only service accounts) can, with the removal of the entry as an optional note; "not checked"
   with the reason when the parent's ACL cannot be read or no ancestor exists.
   The advised fix is to remove the PATH entry; a folder created as an administrator in a drive root still needs an
-  administrators-only ACL, because it inherits Modify for Authenticated Users.
+  administrators-only ACL, because it inherits Modify for Authenticated Users. Item 383 (T2-07): the step names the
+  trustee without its access mask ("C:\ lets Authenticated Users create it") and gives the commands that create the
+  folder with write access for administrators only, from the first missing folder below the existing parent (`mkdir
+  "C:\Tools" && icacls "C:\Tools" /inheritance:r /grant:r ... && mkdir "C:\Tools\bin"`), so that no folder on the way
+  stays writable. A missing folder only administrators can create next to a folder whose permissions could not be read
+  is no longer "nothing to fix" at High (item 383, T2-03): the item lacks evidence, as the unreadable folder alone
+  gives, and the summary counts the folders that could not be checked.
 - A PATH entry on the network (UNC path or network drive) is never opened, since Perfy has no network access (BC-74):
   it is listed as not checked (Info, confidence Medium) with the action to remove network folders from the machine
   PATH, since whoever controls the share can plant DLLs there. Device and relative entries are not checked either,
   with the action to replace them with absolute folders.
 - Board-vendor utility drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv): information only.
+  The note reads "Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (...) and the
+  Windows Installer policies." (item 383). A folder writable by service accounts only is "information only: no user
+  account can place files there, only that service's own code" (before: "not a security problem").
 - Candidate check, adopted with DD3 at M3b (MSI security research): weakened Windows Installer policies.
   `AlwaysInstallElevated` in HKLM → Critical; `EnableUserControl`, `DisableLUAInRepair`, `SecureRepairPolicy` = 2 or
   allow-list keys, `AllowLockdownBrowse/Media/Patch`, `DisableRollback` → Warning; repairs of Perfy by non-admin users
@@ -403,17 +450,25 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Recognised forms (`advice::slots`): bank `P0 CHANNEL A` (AMD AGESA, measured here) and `CHANNEL A` /
   `CHANNELA` elsewhere in the string *(unverified)*; device locator `DIMMA2` (MSI, measured here; channel A, slot
   2), `DIMM_A2` (ASUS-style), `DDR5_A1` (ASRock-style), `ChannelA-DIMM0` and `Controller0-ChannelA-DIMM1` (Intel
-  client, channel "controller 0 channel A") *(all unverified)*. Intel boards write `BANK 0`, `BANK 1` as bank
+  client, channel `A of controller 0`, which the texts write "channel A of controller 0", item 383) *(all
+  unverified)*. Intel boards write `BANK 0`, `BANK 1` as bank
   locators, which name no channel. Any other text, or a bank and a device locator that disagree, leaves the
   channel unknown: the rule never guesses. A channel read from an unverified form gives confidence Medium.
 - Verdicts:
   - Warning when every module sits on one channel and the board has slots on another ("single channel: half the
     memory bandwidth"); the action names the slots: the board's preferred slots for two modules when the facts
     file has them, else the empty slots of the other channel(s). With one module the fix is a second module, a
-    purchase: the item then has no cost class. Ceiling: 8 B per transfer per channel, up to 2 x.
+    purchase: the item then has no cost class. Ceiling: the bandwidth of one and of two channels at the modules'
+    speed (8 B per transfer per channel), up to twice as much; the text gives no formula and uses the words of the
+    Memory profile ceiling (item 383, T2-20). Item 383 (T2-21, T2-22): a second module, or a module moved, goes to
+    one of the empty slots ("DIMMB1 or DIMMB2 (channel B)"; "an empty slot of channel B" when the board names none),
+    "so that each channel holds one module" for two modules, "the same number of modules" for an even count on two
+    channels, and "as evenly as the channels allow" otherwise; the purchase step says that the ceiling tells which
+    work gains from it.
   - Info when two modules run dual channel outside the slots the board's manual prefers for two modules.
   - Ok when dual channel in the preferred slots, or on several channels when no preference applies (3 or 4
-    modules; an unbalanced population gets a note).
+    modules; an unbalanced population gets a note: the same amount of memory on each channel lets all of it use the
+    channels at once, item 383).
   - Not applicable when every slot of the board is on one channel.
   - Insufficient evidence ("not checked") when a module's channel is unknown (the reason is listed), or when every
     module is on one channel and the board's slots or their channels are not known.
@@ -462,7 +517,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
     Think models, read from the OEM system fact's model name; otherwise both tools are named). Confidence Medium,
     High when the OEM BIOS facts show the installed BIOS older than a listed release (§6.4).
   - Advised (Warning) when an installed tool is below its minimum: "Update <tool>" with the advisory. Confidence High,
-    Medium for a caveated fact.
+    Medium for a caveated fact. Item 383 (T2-48): the summary states the finding ("Dell Command | Update 5.4.0 is
+    older than 5.7.1, the first version with the fixes of Dell security advisory DSA-2026-309"), and the advisory is
+    named as what it is (Dell and Lenovo "security advisory", HP "security bulletin").
+  - Item 383 (T2-27, T2-44): the summaries and the certainty reasons say how the tools were looked for ("Perfy found
+    no <vendor> update tool in the folders it installs to"; "the tools are looked for at their install paths"), and the
+    reason is built from what happened: the tools compared with a minimum, those without one, an unread version, a
+    tool not read in every folder (the Medium cause of a partial reading).
   - Ok when a tool is installed and not below its minimum, or has none (noted); an unreadable version (`present`) is
     noted as not compared. A version below the minimum while `oemtool.error` names the tool (`<key>: ...`, another
     folder of the tool was not read) is partial evidence: a note says so, no update is advised, and the confidence
@@ -471,6 +532,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
     HP lines; Dell SupportAssist, which Dell's consumer lines ship with, on Dell consumer or unknown lines, read from
     `system.product`: Latitude, OptiPlex, Precision and Vostro are business, Inspiron, XPS, Alienware and the G
     series consumer), no tool seen is information with the install step as a note, not advice that never clears.
+    Item 383 (T2-25): Dell's names since January 2025 count too: "Dell Pro ..." and "Dell Pro Max ..." (successors of
+    Latitude and Precision) are business, "Dell" followed by a size, "Dell Plus" and "Dell Premium" consumer
+    *(unverified on a real system: the product name is taken as "Dell Pro 14 PC14250", as the DMTF product registry and
+    Dell's listings name the model)*; before, a Dell Pro read as an unknown line and passed with the "cannot see"
+    text although Perfy sees Dell Command | Update. The summary names the tool Perfy cannot see (T2-26: "HP's
+    business models use HP Image Assistant, which Perfy cannot detect"), and the HP note says why, without "ignore
+    this advice" (no advice is given).
   - Insufficient evidence without `system.manufacturer`, or when an OEM system's tool keys are missing and none
     shows an installed tool (`oemtool.error`, `oemtool.service_error` are cited).
 
@@ -509,10 +577,15 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   minute rates.
 - Verdicts: advised (Info, confidence Medium) when the full side's speed is at least 30 % [P] below the emptier
   side's, with both speeds, their minutes, days and fill ranges ("The ... drive (C:) is 85 % full, and its long
-  writes ran at 120 MB/s over 16 min on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min on 10 days at 60 %
-  to 64 % full when it was emptier: ..."); the steps free space below the threshold or move large files, and the
-  ceiling is the speed of the emptier side. Confidence Medium because the speed of a long write also depends on the
-  data's source, which is not recorded. Item 363: advised with confidence Low when the full side has its 10 min of
+  writes (50 MB/s or more for at least 2 min) ran at a median of 120 MB/s over 16 min in total on 4 days at 80 % to
+  85 % full, against 480 MB/s over 30 min in total on 10 days at 60 % to 64 % full when it was emptier: most SSDs
+  write fast into a cache kept in their free space ..."; item 383, T2-28, T2-29: the long write defined where it is
+  first named, the minutes a total, "most SSDs" since some keep a cache of fixed size); one step per drive frees
+  space on it down to the highest fill at which its long writes were fast ("until it is at most 64 % full, the level
+  at which its long writes were fast", item 383, T2-30: just below the threshold may not bring that speed back) or
+  moves large files, and the ceiling is the speed of the emptier side. Confidence Medium because the speed of a long
+  write also depends on the data's source, which is not recorded; the reason also says what was read (the fill level
+  and the write speed, every minute). Item 363: advised with confidence Low when the full side has its 10 min of
   long writes but the emptier side has fewer (no emptier day at all when Perfy was installed on a drive that was
   already full and it stayed full), with the full side's speed, minutes, days and fill range and what the emptier
   side lacks ("...; no day at most 65 % full was recorded to compare them with: most TLC and QLC SSDs write fast into a
@@ -520,8 +593,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   because no slowdown was measured and some SSDs keep a cache of fixed size. When another drive's slowdown was
   measured, the advice keeps confidence Medium and names such a drive in a note. Ok when no SSD is above the
   threshold, the fill was a one-off, or the speed held. Insufficient evidence when a full SSD has fewer than 10 min
-  of long writes on its full days, or no fill level is recorded. Not applicable when the only drives with write
-  rates are hard disks.
+  of long writes on its full days, or no fill level is recorded; a drive judged fine next to it gets its own sentence
+  ("...: no slowdown from the fill level."), not a place under "cannot be judged yet" (item 383, T2-43). Not
+  applicable when the only drives with write rates are hard disks.
 - 250 (AR-11): "no slowdown" has the confidence of "slowdown" (Medium, the same readings); disks on a removable or
   virtual bus (`disk.<i>.bus` `usb`, `sd`, `mmc`, `virtual`, `file-backed`) are neither judged nor named in the notes.
   Not done: the fill in free GB (the drive's capacity is not passed to the rule) and leaving out the minutes the drive
@@ -538,17 +612,23 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   dedicated segment of the adapter whose kind is `integrated`), `memory.<i>.size`, `mem.total` (memory summary), and
   `CpuTelemetry::igpu_use`: the adapter's `gpu.util.3d` over the telemetry window, taken while the machine was in use.
 - Verdicts: a reservation below 1 GiB [P] is ok. With no discrete card the integrated graphics draw the screen: ok
-  with the in-use text ("The integrated graphics use 2.0 GiB of RAM reserved at start-up and borrow more while a
-  game runs: two memory modules in dual channel at their rated speed matter more for them than for a graphics card
-  (see Memory profile and Memory slot population). Nothing to change."). Next to a discrete card: advised (Info,
-  free, confidence High) when the 3D use stayed below 1 % [P] of at least 1 h [P] of active time ("The integrated
-  graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory is set aside at start-up,
-  and the integrated graphics did almost no work in 7 days (0.1 % of 9.0 h of active time). Confidence high: ...";
-  step: the UMA frame buffer option to its minimum, or the integrated graphics off when no screen uses the board's
-  outputs, with a note on the way back when the card stays black: restart, the BIOS screen, Safe Mode, clearing the
-  CMOS (#143); ceiling: the size of the reservation; on a laptop, `rules::is_laptop` (249, AR-07), the step never
-  turns them off, since the built-in screen may use them); ok when used; insufficient evidence without the use, with less
-  than 1 h of it, or with a GPU whose kind is not written. Not applicable without integrated graphics.
+  with the in-use text ("The integrated graphics use 2.0 GiB of RAM reserved at start-up and borrow more as programs
+  need it: memory in dual channel at its rated speed matters more for them than for a graphics card (see Memory
+  profile and Memory slot population). Nothing to change."; item 383, T2-32: programs, not games only, and dual
+  channel, not two modules only). Next to a discrete card: advised (Info, free, confidence High) when the 3D use
+  stayed below 1 % [P] of at least 1 h [P] of active time ("The integrated graphics reserve 2.0 GiB of the 32.0 GiB
+  of RAM (Windows can use 29.8 GiB): this memory is set aside at start-up, and the integrated graphics did almost no
+  3D, video or compute work in 7 days (3D 0.1 %, video 0 %, compute 0 % of 9.0 h of active time). Confidence
+  medium: ..."; item 383, T2-33: each engine's share, not the 3D share under three names); step: the integrated
+  graphics memory option to its minimum (often called UMA Frame Buffer Size on AMD boards, DVMT Pre-Allocated on
+  Intel boards *(unverified per board)*), and, as a second sentence, the integrated graphics off when no screen uses
+  the board's outputs, with a note on the way back when the card stays black (three sentences: restart, the BIOS
+  screen and Safe Mode, clearing the CMOS; #143); ceiling: the size of the reservation; on a laptop,
+  `rules::is_laptop` (249, AR-07), the step never turns them off, since the built-in screen may use them); ok when
+  used, next to a card with the use found ("... are in use: 3D, video or compute work on 3 of 7 days (...)", or the
+  shares on average; item 383, T2-32: games run on the card there); a reservation below 1 GiB is "too little to be
+  worth a BIOS change" (T2-31); insufficient evidence without the use, with less than 1 h of it, or with a GPU whose
+  kind is not written. Not applicable without integrated graphics.
 - The collector passes `igpu_use` over the last 7 days (CPU-TELEMETRY, §11 "Rules D12-D14"): the samples of the
   seconds whose `label.state` is not IDLE. On the reference desktop D12 gives a verdict once the store holds an hour of such
   seconds with the integrated GPU's `gpu.util.3d` (2.0 GiB reserved); without the labels it stays insufficient
@@ -559,18 +639,22 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (`IgpuUse::busy_days`, `IGPU_BUSY_*` [P]). Any engine at 1 % or more on average, or use on 2 days or more, keeps the
   integrated graphics (ok, the in-use text): encoding or decoding on them (a recording, a transcode) is use. The
   advice needs all three idle; its confidence is at most medium (a program or a screen that needs them later is not
-  known), and its summary says "video and compute use not recorded" when those series were not read.
+  known), and its summary says "video and compute not recorded" after the shares when those series were not read.
 
 ### D13 Hybrid processor setup
 
 - CS-C3. Inputs: `cpu.hybrid` (`yes`; cpu-support.md §5.2), else the group kinds `cpu.pkgP.ccdC.kind` (`p_cores` or
-  `e_cluster` mean hybrid), else the CPU facts table, else an AMD vendor (one core type); `power.plan`,
-  `power.plan_guid`, `game_mode`, and `power.mode` when the agent writes it (cpu-support.md next step 4).
+  `e_cluster` mean hybrid), else the CPU facts table, else an AMD vendor (one core type, at confidence Medium since
+  item 383, T2-37: an AMD processor outside the table may be a laptop or Zen 4c/Zen 5c part, so one core type is the
+  usual case, not a reading); `power.plan`, `power.plan_guid`, `game_mode`, and `power.mode` when the agent writes it
+  (cpu-support.md next step 4).
 - Advised (Info, free, confidence High) on a hybrid part with Game Mode off, the Power saver plan or the Best power
-  efficiency mode: "Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's
-  threads on the P-cores. Confidence high: read from the Windows settings." with one step per finding. Ok with Game
-  Mode on and another plan. Not applicable with one core type (the text names no core type). Insufficient evidence
-  when the core types or the settings are not in the inventory; the Power saver plan alone is enough to advise.
+  efficiency mode: "Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a
+  game's frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence
+  high: read from the Windows settings." with one step per finding (item 383, T2-35: no Microsoft or Intel document
+  found says that Game Mode places threads on the P-cores, search 2026-11-22). Ok with Game Mode on and another plan.
+  Not applicable with one core type (the text names no core type). Insufficient evidence when the core types or the
+  settings are not in the inventory; the Power saver plan alone is enough to advise.
 - Game use and AC power (249, AR-06): the settings matter for games, so with workload labels that show no GAME second in
   the 30-day window (`WorkloadUse::game_seconds` 0) the findings are information ("... but no game ran in the last 30
   days ... nothing to change now") with the steps as a note "If you play games on this PC: ..."; item 367: while the
@@ -579,7 +663,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   item stays advised with a note that Perfy cannot tell yet. On a laptop (`rules::is_laptop`) that ran on battery more
   than on AC power over the last 7 days (`CpuTelemetry::ac`, from `power.ac`), the Power saver plan and the Best power
   efficiency mode save the battery as designed: they are a note (plug in and choose another mode for a game), not
-  advice; Game Mode off is still advised.
+  advice; Game Mode off is still advised. The ok summary then names the setting and the battery use ("Game Mode is
+  on; the Power saver plan is active, and this laptop ran on battery most of the time, where it saves the battery as
+  designed (see the note for games)"; item 383, T2-36: before, "the Power saver plan is active on battery: Windows
+  can keep games on the P-cores", although the plan does not change with the power source).
 
 ### D14 Power limits
 
@@ -594,14 +681,26 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   limits). Not applicable on AMD (or any other vendor) and on Intel without broker data: most Intel machines have no PawnIO,
   and an always-present insufficient-evidence card would be noise. Advised (Info; cost "-", BIOS settings the user
   decides) when PL1 or PL2 exceeds Intel's figure by more than 0.5 W, or reads 4000 W or more (no effective limit):
-  "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel Default Settings for the Core i9-13900K is
-  253 W for both (Intel's default profile, 2024): without a limit the processor draws as much power as its cooling
-  and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS
-  settings; Perfy does not change them. Confidence medium: ..." Confidence Medium: the table's figures are unverified,
-  and "no effective limit" without a row rests on the register alone (249: the board may enforce a limit Perfy does
-  not read). Ok within the figure. Insufficient evidence
-  without the vendor, without a usable limit, or with a limit below 4000 W and no figure for the model. An absent
-  limit is never read as "no limit" (not read and disabled look the same).
+  "The board sets PL1 and PL2 (the long- and short-duration power limits) to 4095 W, no effective power limit; Intel
+  Default Settings for the Core i9-13900K is 253 W for both (Intel's default profile, 2024): without a limit the
+  processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default
+  profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are
+  read from the processor; Intel's figures come from Perfy's CPU table and have not been checked against Intel's
+  product pages yet." Confidence Medium: the table's figures are unverified, and "no effective limit" without a row
+  rests on the register alone (249: the board may enforce a limit Perfy does not read). Ok within the figure.
+  Insufficient evidence without the vendor, without a usable limit, or with a limit below 4000 W and no figure for the
+  model ("... to compare them with"). An absent limit is never read as "no limit" (not read and disabled look the
+  same).
+- Texts (item 383, review T2): the first PL1 or PL2 of each text says what it is ("PL1 (the long-duration power
+  limit)", T2-40). The step names Intel's figure only when the summary gives one (T2-38): with the default profile,
+  "select Intel Default Settings and its profile whose limits match Intel's figure above"; with the base and turbo
+  figures, "the board's Intel default limits ..., which follow Intel's figures above"; without a row, the board's
+  Intel default limits, named Intel Default Settings on boards with a BIOS from 2024 or later, and on older boards the
+  option that lifts the limits turned off (often named Multi-Core Enhancement or Enhanced Multi-Core Performance)
+  *(unverified per board)*. The Tau note says what it means ("The processor may stay above PL1, up to PL2, for about
+  56 s (Tau) before PL1 applies"). Without a PawnIO reading the item stays not applicable (CS-D7) and says "Perfy
+  reads the power limits only through the optional PawnIO hardware access, which recorded none, so this check is
+  skipped" (T2-39).
 - Warning instead of Info on the 13th and 14th generation models once a facts review confirms the figures
   (`cpus::INTEL_FACTS_CONFIRMED`). The lock bit of `MSR_PKG_POWER_LIMIT` has no series and is not shown.
 - The collector does not pass `power_limits` yet (the broker series are planned, track B).

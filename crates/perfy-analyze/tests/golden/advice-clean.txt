@@ -33,7 +33,7 @@ D4 Commit pressure: ok (Info, cost free, confidence High)
     - telemetry mem.pagefile.usage: peak 3.0 %
 
 D6 SMR hard disk and SATA link: ok (Info, cost free, confidence High)
-  No known SMR hard disk and no SATA link CRC error. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  No known SMR hard disk and no SATA link error. Confidence high: the disk health telemetry holds NVMe drives only, which have no SATA link and are not hard disks.
 
 D8 PATH folder permissions: ok (Info, cost free, confidence High)
   Every machine PATH folder is writable by administrators only. Confidence high: the folder permissions are read from Windows.
@@ -41,7 +41,7 @@ D8 PATH folder permissions: ok (Info, cost free, confidence High)
     - inventory path.entries: 2
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
   The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
@@ -71,7 +71,7 @@ D5 X3D configuration: ok (Info, confidence Medium)
     - Perfy does not check the Xbox Game Bar; reports on these processors say the V-Cache driver uses it to detect games.
 
 D7 Network link: not applicable (Info, cost free, confidence High)
-  The primary link is not Wi-Fi. Confidence high: the link type is read from Windows.
+  The network link with the most traffic in the last 24 h is not Wi-Fi. Confidence high: the link type is read from Windows.
   Evidence:
     - telemetry net primary interface: Ethernet (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
 

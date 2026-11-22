@@ -49,7 +49,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - SoC voltage not recorded yet (Ryzen Master SDK).
 
 D8 PATH folder permissions: advised (Warning, cost free, confidence High)
-  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
+  1 machine PATH folder is writable by non-administrators, so any signed-in user can place DLLs there that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
     - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
@@ -58,14 +58,14 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
     - inventory path.003.acl: writable by non-admins: Authenticated Users (0x001301BF)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Actions:
-    1. Back up the permissions of C:\ExampleSDK\1.0\Bin in a Command Prompt run as administrator: icacls "C:\ExampleSDK\1.0\Bin" /save "%USERPROFILE%\perfy-path-acl-1.txt".
-    2. Remove the write permission for non-administrators: icacls "C:\ExampleSDK\1.0\Bin" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" (SYSTEM and Administrators keep full control, Users can read and run).
+    1. Back up the permissions of C:\ExampleSDK\1.0\Bin in a Command Prompt run as administrator: icacls "C:\ExampleSDK\1.0\Bin" /save "%USERPROFILE%\perfy-path-acl-C-ExampleSDK-1-0-Bin-2026-10-04.txt".
+    2. Stop the folder inheriting permissions from its parent, and give SYSTEM and Administrators full control and Users read and run: icacls "C:\ExampleSDK\1.0\Bin" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX". This removes every entry inherited from the parent, including any read access of Store apps; programs that update themselves in this folder then need administrator rights to do so.
     3. Remove the entry that let Authenticated Users write, if it was set on the folder itself: icacls "C:\ExampleSDK\1.0\Bin" /remove:g "*S-1-5-11".
-    4. To undo, restore the saved permissions: icacls "C:\ExampleSDK\1.0" /restore "%USERPROFILE%\perfy-path-acl-1.txt".
-    5. Or remove the folder from the machine PATH if nothing needs it. After the change, programs that update themselves in that folder need administrator rights to do so; Perfy checks the permissions again at its next inventory.
+    4. To undo, restore the saved permissions: icacls "C:\ExampleSDK\1.0" /restore "%USERPROFILE%\perfy-path-acl-C-ExampleSDK-1-0-Bin-2026-10-04.txt".
+    5. Or, if nothing needs the folder, remove it from the machine PATH (Settings, System, About, Advanced system settings, Environment Variables, then Path under System variables) instead of changing its permissions. Perfy checks the permissions again at its next inventory.
   Notes:
-    - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - 1 PATH folder can be written only by a service account (C:\Program Files\ExampleVendor\Agent): no user account can place files there, only that service's own code; information only.
+    - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
 D9 Memory slot population: advised (Warning, cost free, confidence Medium)
   Both modules run on channel A (single channel) on a board with slots on 2 channels: half the memory bandwidth of dual channel. Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
@@ -82,7 +82,7 @@ D9 Memory slot population: advised (Warning, cost free, confidence Medium)
     1. Confirm in the board manual's memory installation section which slots to use before moving any module: some boards differ from the usual layout.
     2. Shut down, switch off the power supply and move the modules to DIMMA2 and DIMMB2 (one per channel, the slots the board manual recommends for two modules).
     3. The first boot after the move retrains the memory and can take several minutes: do not power off.
-  Ceiling: theoretical DRAM bandwidth (8 B per transfer per channel) 38.4 GB/s on one channel, 76.8 GB/s on two at 4800 MT/s: up to 2 x; memory-bound work (CPU-side LLM inference, integrated graphics) gains most, games and builds less
+  Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s, against 38.4 GB/s on one channel: up to twice as much (100 % more); programs that wait on memory gain at most that, local language models that run from system memory and integrated graphics the most, games and builds less.
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
     - Before touching the modules, discharge static electricity by touching a bare metal part of the case, and hold the modules by their edges.

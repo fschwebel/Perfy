@@ -26,7 +26,7 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - After the reboot Perfy compares the microcode, VBS and HVCI, the Resizable BAR state, the memory speed and the integrated graphics with their values before the flash, and says what the flash reset.
 
 D13 Hybrid processor setup: advised (Info, cost free, confidence High)
-  Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads on the P-cores. Confidence high: read from the Windows settings.
+  Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence high: read from the Windows settings.
   Evidence:
     - inventory cpu.hybrid: yes
     - inventory power.plan: Balanced
@@ -39,7 +39,7 @@ D13 Hybrid processor setup: advised (Info, cost free, confidence High)
     - Perfy has no workload labels yet to tell whether games run on this PC; these settings matter for games.
 
 D14 Power limits: advised (Info, confidence Medium)
-  The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel Default Settings for the Core i9-13900K is 253 W for both (Intel's default profile, 2024): without a limit the processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are read from the processor; Intel's figures for the model are not yet checked at Intel's pages.
+  The board sets PL1 and PL2 (the long- and short-duration power limits) to 4095 W, no effective power limit; Intel Default Settings for the Core i9-13900K is 253 W for both (Intel's default profile, 2024): without a limit the processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are read from the processor; Intel's figures come from Perfy's CPU table and have not been checked against Intel's product pages yet.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
     - telemetry cpu.pl1.limit: 4095.875 W, latest value; 168 h with the processor's registers read
@@ -48,12 +48,12 @@ D14 Power limits: advised (Info, confidence Medium)
     - fact CPU facts table: Core i9-13900K (Raptor Lake, 13th generation): 8P + 16E cores, 32 threads, 36 MiB L3, base power 125 W, maximum turbo power 253 W, default profile PL1 253 W and PL2 253 W, TjMax 100 °C, integrated graphics UHD Graphics 770 (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
     - derived severity: Info until a facts review confirms Intel's list of affected models and its default profiles (unverified)
   Actions:
-    1. In the BIOS, select Intel Default Settings (on some boards Intel Default or the Intel Performance profile), the profile of the figure above: free and reversible.
+    1. In the BIOS, select Intel Default Settings and its profile whose limits match Intel's figure above (on some boards Intel Default, or the Intel Performance profile): free and reversible.
   Notes:
-    - The time window of PL1 (Tau) is 56 s.
+    - The processor may stay above PL1, up to PL2, for about 56 s (Tau) before PL1 applies.
 
 D12 Integrated graphics memory: ok (Info, cost free, confidence High)
-  The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change. Confidence high: the reservation is read from the graphics driver.
+  The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, too little to be worth a BIOS change. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
     - inventory gpu.0.vram: 128 MiB

@@ -13,11 +13,18 @@
 //! still full until the next UTC day); 375: the median of its readings of the [`FILL_LEVEL_MINUTES`] up to the
 //! newest one, whose minute the evidence states.
 
-use super::inputs::{DiskProtocol, DriveDay, DriveWrites, FILL_LEVEL_MINUTES, Telemetry};
+use super::inputs::{
+    DiskProtocol, DriveDay, DriveWrites, FILL_LEVEL_MINUTES, LONG_WRITE_MIN_BPS,
+    LONG_WRITE_RUN_MINUTES, Telemetry,
+};
 use super::rules::Inv;
 use super::words;
 use super::{Check, Evidence, Item, RuleId, State, date::Date};
 use crate::label::ConfidenceClass;
+
+/// The certainty reason of a measured verdict: what was read, and the reason of its Medium class (item 383, T2-28).
+const RECORDED: &str = "the fill level and the write speed of each drive are recorded every minute, but the speed of \
+     a long write also depends on where the data came from, which is not recorded";
 
 /// The fill level above which the rule looks for slower long writes [P] (advisor.md D11: about 75-80 %).
 pub const FILL_THRESHOLD: f64 = 0.75;
@@ -164,13 +171,24 @@ fn removable_or_virtual(inv: Inv<'_>, model: &str) -> bool {
             .all(|b| matches!(b.trim(), "usb" | "sd" | "mmc" | "virtual" | "file-backed"))
 }
 
+/// Item 383 (T2-29): what a long write is, named where a verdict first says "long writes".
+fn long_write() -> String {
+    format!(
+        "{} or more for at least {} min",
+        mb_s(LONG_WRITE_MIN_BPS),
+        LONG_WRITE_RUN_MINUTES
+    )
+}
+
 /// The verdict on one drive.
 enum Verdict {
-    /// Slower long writes while full: the summary sentence.
-    Slower(String),
+    /// Slower long writes while full: the summary sentence, the drive's name and the highest fill at which its long
+    /// writes were fast (item 383, T2-30: the level the step frees space to).
+    Slower(String, String, String),
     /// 363: full, with long writes on the full days but none to compare them with (no emptier period, or
-    /// too few long writes in it, as when Perfy was installed on a drive that was already full): the sentence.
-    Uncompared(String),
+    /// too few long writes in it, as when Perfy was installed on a drive that was already full): the sentence and
+    /// the drive's name.
+    Uncompared(String, String),
     /// Full, but too few long writes on the full days to judge: what is missing.
     Unknown(String),
     /// Nothing to report: the sentence.
@@ -228,10 +246,10 @@ impl Side {
         }
     }
 
-    /// "120 MB/s over 25 min on 4 days at 80 % to 85 % full".
+    /// "120 MB/s over 25 min in total on 4 days at 80 % to 85 % full" (item 383, T2-29: the minutes are a total).
     fn text(&self, speed: f64) -> String {
         format!(
-            "{} over {} on {} at {} full",
+            "{} over {} in total on {} at {} full",
             mb_s(speed),
             words::duration(
                 u64::try_from(self.minutes())
@@ -332,11 +350,15 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
                 )
             )
         };
-        return Verdict::Uncompared(format!(
-            "{name} is {} full, and its long writes ran at {}; {without}",
-            words::pct(now_fill),
-            recent.text(r)
-        ));
+        return Verdict::Uncompared(
+            format!(
+                "{name} is {} full, and its long writes ({}) ran at a median of {}; {without}",
+                words::pct(now_fill),
+                long_write(),
+                recent.text(r)
+            ),
+            name.to_owned(),
+        );
     }
     let (Some(r), Some(e)) = (median(&mut recent.rates), median(&mut earlier.rates)) else {
         return Verdict::Unknown(if emptier.is_empty() {
@@ -347,8 +369,9 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
             )
         } else {
             format!(
-                "{name} is {} full, and it had no long write on {} to compare",
+                "{name} is {} full, and it had no long write ({}) on {} to compare",
                 words::pct(now_fill),
+                long_write(),
                 if r_min == 0 {
                     "the full days"
                 } else {
@@ -369,9 +392,10 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
     ));
     if r_min < LONG_WRITE_MINUTES_MIN || e_min < LONG_WRITE_MINUTES_MIN {
         return Verdict::Unknown(format!(
-            "{name} is {} full, but its long writes lasted {} while full and {} while emptier, fewer than the {} \
-             each side needs",
+            "{name} is {} full, but its long writes ({}) lasted {} while full and {} while emptier, fewer than the \
+             {} each side needs",
             words::pct(now_fill),
+            long_write(),
             words::duration(u64::try_from(r_min).unwrap_or(u64::MAX).saturating_mul(60)),
             words::duration(u64::try_from(e_min).unwrap_or(u64::MAX).saturating_mul(60)),
             words::duration(
@@ -382,16 +406,23 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
         ));
     }
     if r <= (1.0 - DROP_MIN) * e {
-        Verdict::Slower(format!(
-            "{name} is {} full, and its long writes ran at {}, against {} when it was emptier",
-            words::pct(now_fill),
-            recent.text(r),
-            earlier.text(e)
-        ))
+        Verdict::Slower(
+            format!(
+                "{name} is {} full, and its long writes ({}) ran at a median of {}, against {} when it was emptier",
+                words::pct(now_fill),
+                long_write(),
+                recent.text(r),
+                earlier.text(e)
+            ),
+            name.to_owned(),
+            words::pct(earlier.fill_hi),
+        )
     } else {
         Verdict::Fine(format!(
-            "{name} is {} full and its long writes kept their speed: {}, against {} when it was emptier",
+            "{name} is {} full and its long writes ({}) kept their speed: a median of {}, against {} when it was \
+             emptier",
             words::pct(now_fill),
+            long_write(),
             recent.text(r),
             earlier.text(e)
         ))
@@ -451,8 +482,8 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             continue;
         }
         match judge(&name, w, threshold, &mut item) {
-            Verdict::Slower(s) => slower.push(s),
-            Verdict::Uncompared(s) => uncompared.push(s),
+            Verdict::Slower(s, name, fast_at) => slower.push((s, name, fast_at)),
+            Verdict::Uncompared(s, name) => uncompared.push((s, name)),
             Verdict::Unknown(s) => unknown.push(s),
             Verdict::Fine(s) => fine.push(s),
         }
@@ -488,32 +519,39 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     } else {
         words::pct(FILL_THRESHOLD)
     };
-    let actions = vec![
-        format!(
-            "Free space on that drive until it is below {threshold_text} full: delete what you no longer need, \
-             empty the Recycle Bin, or move large files (games, videos, archives) to another drive."
-        ),
-        "Keep large copies and downloads on a drive with more free space.".to_owned(),
-    ];
+    // Item 383 (T2-30): one step per drive, named; a measured slowdown frees space down to the level at which the
+    // drive's long writes were fast, since just below the threshold may not bring that speed back.
+    const WAYS: &str = "delete what you no longer need, empty the Recycle Bin, or move large files (games, videos, \
+         archives) to another drive";
+    let keep = "Keep large copies and downloads on a drive with more free space.".to_owned();
     if !slower.is_empty() {
         item.state = State::Advised;
         item.confidence = Some(ConfidenceClass::Medium);
-        let mut s = capitalise(&slower.join("; "));
+        let texts: Vec<&str> = slower.iter().map(|(s, _, _)| s.as_str()).collect();
+        let mut s = capitalise(&texts.join("; "));
+        // Item 383 (T2-28): most SSDs, not every one (some keep a cache of fixed size); reads do not change.
         s.push_str(
-            ": an SSD writes fast into a cache it keeps in its free space, and that cache shrinks as the drive \
-             fills, so long writes fall to the slower speed of its flash. Freeing space should bring long writes \
-             back toward the speed it had when emptier; short writes are not affected.",
+            ": most SSDs write fast into a cache kept in their free space, and that cache shrinks as the drive \
+             fills, so long writes fall to the slower speed of the flash. Freeing space should bring long writes \
+             back toward their earlier speed; short writes and reads are not affected.",
         );
         item.summary = s;
-        item.why = Some(
-            "the speed of a long write also depends on where the data came from, which is not recorded".to_owned(),
-        );
-        item.actions = actions;
+        item.why = Some(RECORDED.to_owned());
+        item.actions = slower
+            .iter()
+            .map(|(_, name, fast_at)| {
+                format!(
+                    "Free space on {name} until it is at most {fast_at} full, the level at which its long writes \
+                     were fast: {WAYS}."
+                )
+            })
+            .collect();
+        item.actions.push(keep);
         item.ceiling = Some(
             "Long writes at most as fast as they were when the drive was emptier; reads do not change.".to_owned(),
         );
         // 363: a full drive with nothing to compare is named too, as a note under the measured slowdown.
-        for s in &uncompared {
+        for (s, _) in &uncompared {
             item.notes.push(format!(
                 "{}: no slowdown could be measured on it, but the same advice may apply.",
                 capitalise(s)
@@ -524,7 +562,8 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         // emptier side; the advice rests on how most TLC and QLC SSDs work, with low confidence.
         item.state = State::Advised;
         item.confidence = Some(ConfidenceClass::Low);
-        let mut s = capitalise(&uncompared.join("; "));
+        let texts: Vec<&str> = uncompared.iter().map(|(s, _)| s.as_str()).collect();
+        let mut s = capitalise(&texts.join("; "));
         s.push_str(
             ": most TLC and QLC SSDs write fast into a cache they keep in their free space, and that cache shrinks \
              as the drive fills, so long writes on a nearly full drive can fall to the slower speed of their flash. \
@@ -537,30 +576,34 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
              compare with, and some SSDs keep a cache of fixed size that free space does not change"
                 .to_owned(),
         );
-        item.actions = actions;
+        item.actions = uncompared
+            .iter()
+            .map(|(_, name)| {
+                format!("Free space on {name} until it is below {threshold_text} full: {WAYS}.")
+            })
+            .collect();
+        item.actions.push(keep);
         item.ceiling = Some(
             "Long writes that keep the speed of the drive's cache for longer; reads do not change."
                 .to_owned(),
         );
     } else if !unknown.is_empty() {
-        let all: Vec<&str> = unknown
-            .iter()
-            .chain(fine.iter())
-            .map(String::as_str)
-            .collect();
+        // Item 383 (T2-43): a drive that was judged fine is not put under "cannot be judged".
         item.summary = format!(
             "{}: the slowdown of a nearly full SSD cannot be judged yet.",
-            capitalise(&all.join("; "))
+            capitalise(&unknown.join("; "))
         );
+        if !fine.is_empty() {
+            item.summary.push_str(&format!(
+                " {}: no slowdown from the fill level.",
+                capitalise(&fine.join("; "))
+            ));
+        }
     } else if !fine.is_empty() {
         item.state = State::Ok;
         // 250: "no slowdown" rests on the same readings as "slowdown", so the same confidence.
         item.confidence = Some(ConfidenceClass::Medium);
-        item.why = Some(
-            "the fill level and the write speed of each drive are recorded every minute, but the speed of a long \
-             write also depends on where the data came from, which is not recorded"
-                .to_owned(),
-        );
+        item.why = Some(RECORDED.to_owned());
         item.summary = format!(
             "{}: no slowdown from the fill level (checked above {threshold_text} full).",
             capitalise(&fine.join("; "))

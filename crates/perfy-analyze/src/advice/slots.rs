@@ -14,7 +14,7 @@ use crate::label::ConfidenceClass;
 /// The channel of a module or slot, and whether the locator form it came from was measured on a real board.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
-    /// `A`, `B`, ..., or `controller <n> channel <x>` for the Intel form.
+    /// `A`, `B`, ..., or `<x> of controller <n>` for the Intel form (the texts write "channel A of controller 0").
     pub channel: String,
     /// `false` for forms taken from vendor conventions without a measurement *(unverified)*.
     pub measured: bool,
@@ -102,7 +102,8 @@ pub fn channel_from_bank(bank: &str) -> Option<Position> {
 /// - `DDR5_A1`, `DDR4_B2` *(unverified: ASRock-style form)*;
 /// - `ChannelA-DIMM0` *(unverified: Intel client form)*;
 /// - `Controller0-ChannelA-DIMM1` *(unverified: Intel client form with two memory controllers)*, whose channel
-///   is `controller 0 channel A`, since each controller has its own channel A.
+///   is `A of controller 0`, since each controller has its own channel A (item 383, T2-23: "channel controller 0
+///   channel A" repeated the word).
 ///
 /// `DIMM 0`, `DIMM1`, `ChannelA` alone and any other text name no channel.
 pub fn channel_from_locator(locator: &str) -> Option<Position> {
@@ -123,7 +124,7 @@ pub fn channel_from_locator(locator: &str) -> Option<Position> {
             let n = ctrl.trim_start_matches("CONTROLLER");
             ch.strip_prefix("CHANNEL")
                 .and_then(letter)
-                .and_then(|l| known(format!("controller {n} channel {l}"), false))
+                .and_then(|l| known(format!("{l} of controller {n}"), false))
         }
         _ => None,
     }
@@ -199,6 +200,15 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
+/// "A", "A or B", "A, B or C": one of the slots.
+fn or_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} or {last}", init.join(", ")),
+    }
+}
+
 /// The channels in first-seen order, each once.
 fn distinct(channels: impl Iterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -244,7 +254,7 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     }
     if !unknown.is_empty() {
         item.summary = format!(
-            "The memory channel of {} is not known, so the slot population is not checked.",
+            "The memory channel of {} is not known, so Perfy cannot check which slots hold the modules.",
             plural(unknown.len(), "module", "modules")
         );
         g.missing.extend(unknown);
@@ -395,8 +405,9 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 ];
                 item.notes.push(
                     format!(
-                        "On boards with daisy-chained slots the manual's preference gives the cleanest signal path \
-                         with one module per channel; it matters most at high memory speeds{}.",
+                        "On most boards the two slots of a channel share one set of wires, and the slot the manual \
+                         prefers gives the cleanest signal with one module per channel; it matters most at high \
+                         memory speeds{}.",
                         // #113 (BC-2881): the profile named as the platform names it, none when unknown.
                         super::rules::memory_profile(inv)
                             .map(|p| format!(" ({})", p.name()))
@@ -424,10 +435,17 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                     .zip(&counts)
                     .map(|(c, k)| format!("{c}: {k}"))
                     .collect();
+                // Item 383 (T2-24): "interleaved" in plain words; the use of every channel at once depends on
+                // the amount of memory per channel.
                 item.notes.push(format!(
-                    "The channels hold different numbers of modules ({}); matching numbers per channel keep \
-                     the whole memory interleaved.",
-                    per.join(", ")
+                    "The channels hold different numbers of modules ({}); the same amount of memory on each \
+                     channel lets all of it use {} at once.",
+                    per.join(", "),
+                    if used.len() == 2 {
+                        "both channels".to_owned()
+                    } else {
+                        format!("all {} channels", used.len())
+                    }
                 ));
             }
         }
@@ -511,12 +529,20 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                     .cloned()
             })
             .map_or_else(
-                || format!("a slot of {other_text} ({})", and_list(&empty_elsewhere)),
+                // Item 383 (T2-21): one of the empty slots ("or"), and no empty parentheses when the board names
+                // none.
+                || {
+                    if empty_elsewhere.is_empty() {
+                        format!("an empty slot of {other_text}")
+                    } else {
+                        format!("{} ({other_text})", or_list(&empty_elsewhere))
+                    }
+                },
                 |s| format!("{s} (the board's preferred slot)"),
             );
         item.actions.push(format!(
             "Dual channel needs a second module: add one of the same model and size in {target}. This is a \
-             purchase; Perfy gives it no cost class, and the memory advice of each workload weighs it."
+             purchase: the ceiling says which work gains from it."
         ));
         if let Some(p) = &preferred
             && !p
@@ -543,12 +569,29 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             and_list(p)
         ));
     } else {
+        // Item 383 (T2-22): one module goes to one slot; an odd count or more than two channels cannot give each
+        // channel the same number of modules.
         let half = n.checked_div(2).unwrap_or_default();
+        let listed = match (half, empty_elsewhere.is_empty()) {
+            (_, true) => String::new(),
+            (1, false) => format!(" ({})", or_list(&empty_elsewhere)),
+            (_, false) => format!(" ({})", and_list(&empty_elsewhere)),
+        };
+        let target = if half == 1 {
+            format!("an empty slot of {other_text}{listed}")
+        } else {
+            format!("empty slots of {other_text}{listed}")
+        };
+        let goal = if others.len() != 1 || !n.is_multiple_of(2) {
+            "so that the modules are spread as evenly as the channels allow"
+        } else if n == 2 {
+            "so that each channel holds one module"
+        } else {
+            "so that each channel holds the same number of modules"
+        };
         item.actions.push(format!(
-            "Shut down, switch off the power supply and move {} to the empty slots of {other_text} ({}), so \
-             that each channel holds the same number of modules.",
+            "Shut down, switch off the power supply and move {} to {target}, {goal}.",
             plural(half, "module", "modules"),
-            and_list(&empty_elsewhere)
         ));
     }
     if n > 1 {
@@ -559,10 +602,11 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     }
     if let Some(mts) = speeds.iter().copied().min() {
         let single = 8.0 * f64::from(mts) / 1000.0;
+        // Item 383 (T2-20): no formula; the same words as the Memory profile ceiling.
         item.ceiling = Some(format!(
-            "theoretical DRAM bandwidth (8 B per transfer per channel) {single:.1} GB/s on one channel, {:.1} \
-             GB/s on two at {mts} MT/s: up to 2 x; memory-bound work (CPU-side LLM inference, integrated \
-             graphics) gains most, games and builds less",
+            "Dual-channel memory moves at most {:.1} GB/s at {mts} MT/s, against {single:.1} GB/s on one channel: \
+             up to twice as much (100 % more); programs that wait on memory gain at most that, local language \
+             models that run from system memory and integrated graphics the most, games and builds less.",
             single * 2.0
         ));
     }

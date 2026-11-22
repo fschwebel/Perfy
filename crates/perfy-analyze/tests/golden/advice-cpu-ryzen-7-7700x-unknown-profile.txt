@@ -24,7 +24,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence Medium)
     - SoC voltage not recorded yet (Ryzen Master SDK).
 
 D12 Integrated graphics memory: ok (Info, cost free, confidence High)
-  The integrated graphics reserve 512 MiB of the 32.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change. Confidence high: the reservation is read from the graphics driver.
+  The integrated graphics reserve 512 MiB of the 32.0 GiB of RAM: less than 1 GiB, too little to be worth a BIOS change. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
     - inventory gpu.0.vram: 512 MiB

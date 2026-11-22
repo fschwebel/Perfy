@@ -2646,6 +2646,15 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
 
 // --- D6 SMR disk and SATA link ----------------------------------------------------------------------------
 
+/// "A", "A and B", "A, B and C".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
     let mut item = Item::new(RuleId::D6, Check::DayZero, State::InsufficientEvidence, "");
     if telemetry.disks.is_empty() {
@@ -2667,11 +2676,16 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
                 b.crc_errors.map(|c| (c.first, c.last)),
             ))
     });
-    let mut rising = Vec::new();
+    // (model, text) of the disks whose count rose D6_RISES times or more.
+    let mut rising: Vec<(String, String)> = Vec::new();
     // 248 (DEC-205, AR-04): a count that rose once is one event, a note with its date; advice needs a second rise.
     let mut rose_once = Vec::new();
     let mut historical = Vec::new();
     let mut smr = Vec::new();
+    // Item 383 (T2-13): the SATA models the facts file does not list (an SSD, or a hard disk not known as SMR), and
+    // those whose entry expired: the certainty reason names them instead of "the recording technology of each model".
+    let (mut unlisted, mut expired) = (Vec::new(), Vec::new());
+    let mut sata = 0usize;
     for d in &disks {
         if let Some(c) = d.crc_errors {
             item.evidence.push(Evidence::telemetry(
@@ -2685,25 +2699,30 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
                 ),
             ));
             if c.last > c.first && c.rises >= D6_RISES {
-                rising.push(format!(
-                    "{} (from {} to {}, {} separate rises, the last on {})",
-                    d.model,
-                    c.first,
-                    c.last,
-                    c.rises,
-                    Date::of(c.last_rise_at.unwrap_or(c.last_at))
+                rising.push((
+                    d.model.clone(),
+                    format!(
+                        "{} (from {} to {}, {} separate rises, the last on {})",
+                        d.model,
+                        c.first,
+                        c.last,
+                        c.rises,
+                        Date::of(c.last_rise_at.unwrap_or(c.last_at))
+                    ),
                 ));
             } else if c.last > c.first {
                 rose_once.push(format!(
-                    "{} rose once, from {} to {}, on {}",
+                    "The SATA link error count of {} rose once, from {} to {}, on {}.",
                     d.model,
                     c.first,
                     c.last,
                     Date::of(c.last_rise_at.unwrap_or(c.last_at))
                 ));
             } else if c.last > 0 {
+                // Item 383 (T2-11): `first_at` is the first stored reading, not the date of the last change.
                 historical.push(format!(
-                    "{} ({}, unchanged since {})",
+                    "The SATA link error count of {} is {}, unchanged since Perfy's first reading on {}: these \
+                     errors happened before it.",
                     d.model,
                     c.last,
                     Date::of(c.first_at)
@@ -2713,6 +2732,7 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
         if d.protocol == DiskProtocol::Nvme {
             continue;
         }
+        sata = sata.saturating_add(1);
         match facts.smr.iter().find(|f| f.value.matches(&d.model)) {
             Some(f) if f.valid_on(today) => {
                 item.evidence.push(Evidence::telemetry(
@@ -2728,57 +2748,106 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
                 ));
                 smr.push(d.model.clone());
             }
-            Some(f) => item.notes.push(format!(
-                "The SMR fact for {} expired after {}.",
-                d.model,
-                f.expires()
-            )),
-            None => item.notes.push(format!(
-                "The recording technology of {} is not in the facts file (SMR unknown).",
-                d.model
-            )),
+            Some(f) => {
+                expired.push(d.model.clone());
+                item.notes.push(format!(
+                    "The SMR fact for {} expired after {}.",
+                    d.model,
+                    f.expires()
+                ));
+            }
+            None => unlisted.push(d.model.clone()),
         }
     }
     item.confidence = Some(ConfidenceClass::High);
-    item.why = Some(D6_READ.to_owned());
+    item.why = Some(if sata == 0 {
+        "the disk health telemetry holds NVMe drives only, which have no SATA link and are not hard disks"
+            .to_owned()
+    } else if unlisted.is_empty() && expired.is_empty() {
+        D6_READ.to_owned()
+    } else {
+        let mut w = "the link error counts are read from the drives".to_owned();
+        if !smr.is_empty() {
+            w.push_str(&format!(
+                ", and the recording technology of {} from the facts file",
+                and_list(&smr)
+            ));
+        }
+        if !unlisted.is_empty() {
+            w.push_str(&format!(
+                "; {} {} not in the facts file's list of shingled (SMR) hard disks",
+                and_list(&unlisted),
+                if unlisted.len() == 1 { "is" } else { "are" }
+            ));
+        }
+        if !expired.is_empty() {
+            w.push_str(&format!(
+                "; the facts file's entry for {} has expired",
+                and_list(&expired)
+            ));
+        }
+        w
+    });
     if !rising.is_empty() {
         item.state = State::Advised;
         item.severity = Severity::Warning;
+        let listed: Vec<String> = rising.iter().map(|(_, t)| t.clone()).collect();
         item.summary = format!(
-            "The SATA link CRC error count rose while Perfy was monitoring: {}.",
-            rising.join(", ")
+            "The SATA link error count (CRC errors: transfers damaged between the disk and the board, which are \
+             then repeated) rose while Perfy was monitoring: {}.",
+            and_list(&listed)
         );
-        item.actions = vec![
-            "Reseat or replace the SATA data cable of that disk, and check the port and the connector.".to_owned(),
-            "Perfy alerts again if the count rises after the change.".to_owned(),
-        ];
+        // Item 383 (T2-14): the precondition of a cable change, as for moving memory modules (D9).
+        for (model, _) in &rising {
+            item.actions.push(format!(
+                "Shut down and switch off the power supply, then reseat or replace the SATA data cable of {model}, \
+                 and check its port on the board and the connector on the disk."
+            ));
+        }
+        // Item 383 (T2-10): the rises are counted over the whole stored series, so the earlier ones keep the item
+        // advised after the fix; the text says so instead of promising an alert.
+        item.actions.push(
+            "If the count rises again after the change, try another SATA port and another cable. This item stays \
+             advised while Perfy's history holds the earlier rises, also after a successful fix."
+                .to_owned(),
+        );
     } else if !smr.is_empty() || !historical.is_empty() || !rose_once.is_empty() {
         item.state = State::Watching { until: None };
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         if !rose_once.is_empty() {
+            let one = rose_once.len() == 1;
+            parts.extend(rose_once);
             parts.push(format!(
-                "the SATA link CRC error count of {}: one event, which a loose cable or a single disturbance gives; \
-                 Perfy advises a check of the cable if it rises again",
-                rose_once.join(", ")
+                "One rise can come from a single electrical disturbance or a cable that was moved; Perfy advises a \
+                 cable check if {} again.",
+                if one { "it rises" } else { "a count rises" }
             ));
         }
         if !smr.is_empty() {
+            let one = smr.len() == 1;
             parts.push(format!(
-                "{} uses shingled recording (SMR); Perfy watches it while you play and write to it, and the \
-                 gaming and disk advice decide whether moving games to the NVMe drive is advised",
-                smr.join(", ")
+                "{} {}: long writes to {} can slow down sharply. The workload items decide whether moving games or \
+                 other files to a faster drive is advised (see Game data on a hard disk and Hard disk write \
+                 slowdown).",
+                and_list(&smr),
+                if one {
+                    "is a shingled (SMR) hard disk"
+                } else {
+                    "are shingled (SMR) hard disks"
+                },
+                if one { "it" } else { "them" }
             ));
         }
         if !historical.is_empty() {
+            parts.extend(historical);
             parts.push(format!(
-                "the CRC count of {} is historical; Perfy alerts only if it rises",
-                historical.join(", ")
+                "Perfy advises a cable check if the count rises on {D6_RISES} separate occasions."
             ));
         }
-        item.summary = format!("{}.", capitalise(&parts.join("; ")));
+        item.summary = parts.join(" ");
     } else {
         item.state = State::Ok;
-        item.summary = "No known SMR hard disk and no SATA link CRC error.".to_owned();
+        item.summary = "No known SMR hard disk and no SATA link error.".to_owned();
     }
     item
 }
@@ -2822,14 +2891,22 @@ pub fn d7(telemetry: &Telemetry) -> Item {
     if n.primary != LinkKind::WiFi {
         item.state = State::NotApplicable;
         item.why = Some("the link type is read from Windows".to_owned());
-        item.summary = "The primary link is not Wi-Fi.".to_owned();
+        // Item 383 (T2-19): the primary interface is the one with the most traffic over the last 24 h.
+        item.summary =
+            "The network link with the most traffic in the last 24 h is not Wi-Fi.".to_owned();
         return item;
     }
-    if let Some(r) = n.wifi_rssi_median_dbm {
-        item.evidence.push(Evidence::telemetry(
+    match n.wifi_rssi_median_dbm {
+        Some(r) => item.evidence.push(Evidence::telemetry(
             "net.wifi.rssi",
             format!("median {r} dBm"),
-        ));
+        )),
+        // Item 383 (BC-3091): an RSSI series without a value in the last 24 h gives no signal strength to cite.
+        None => {
+            item.why = Some(
+                "the link type is read from Windows, and the weak-link episodes from Perfy's records".to_owned(),
+            );
+        }
     }
     let (Some(degraded), Some(wan_bound)) = (n.wifi_degraded_episodes, n.wan_bound_episodes) else {
         item.state = State::InsufficientEvidence;
@@ -2838,8 +2915,8 @@ pub fn d7(telemetry: &Telemetry) -> Item {
             "classifier NET episodes tagged wifi_degraded and wan_bound (stored from M6b)"
                 .to_owned(),
         );
-        item.summary = "The PC uses Wi-Fi; without network slowdowns recorded by the classifier, the link cannot \
-                        be judged."
+        item.summary = "The PC uses Wi-Fi, but Perfy has no stored record of network slowdowns yet, so the link \
+                        cannot be judged."
             .to_owned();
         return item;
     };
@@ -2863,32 +2940,48 @@ pub fn d7(telemetry: &Telemetry) -> Item {
         item.evidence
             .push(Evidence::telemetry("wifi_degraded episodes", days.text()));
     }
-    let window = n.episodes_window.map_or(String::new(), |(from, to)| {
-        format!(" from {} to {}", Date::of(from), Date::of(to))
+    // Item 383 (T2-18): the episodes fall at times in the window of the stored labels, not over all of it.
+    let between = n.episodes_window.map_or(String::new(), |(from, to)| {
+        format!(" between {} and {}", Date::of(from), Date::of(to))
     });
+    let times = |n: u32| plural(usize::try_from(n).unwrap_or(usize::MAX), "time", "times");
     if degraded >= WIFI_DEGRADED_MIN_EPISODES && days.recurs() {
         item.state = State::Advised;
+        // Item 383 (T2-46): the threshold the episodes met is not repeated in an advised item.
+        let all = days.text();
+        let measured = all
+            .split_once("; advice needs")
+            .map_or(all.as_str(), |(m, _)| m);
         item.summary = format!(
-            "The Wi-Fi link was weak {}{window} while the network limited the PC (a signal below -67 dBm, or a link \
-             speed under half its usual value): transfers waited for the radio link. It recurred: {}.",
-            plural(
-                usize::try_from(degraded).unwrap_or(usize::MAX),
-                "time",
-                "times"
-            ),
-            days.text()
+            "The Wi-Fi link was weak {}{between} while the network limited the PC (a signal below -67 dBm, or a \
+             link speed under half its median of the last 7 days): transfers waited for the radio link. It \
+             recurred: {measured}.",
+            times(degraded)
         );
         item.actions = vec![
             "Use a wired Ethernet link to the router for the affected workloads.".to_owned(),
-            "If a cable is not possible: move closer to the access point or use the 6 GHz band."
+            // Item 383 (T2-16): the 6 GHz band carries less far than 5 GHz and 2.4 GHz, so it weakens a weak signal.
+            "If a cable is not possible: reduce the distance and the walls between the PC and the access point \
+             (move one of them, or add an access point or mesh node near the PC)."
                 .to_owned(),
         ];
-    } else if degraded > 0 && wan_bound == 0 {
+    } else if degraded > 0 {
         item.state = State::Ok;
-        item.summary = format!(
-            "The PC uses Wi-Fi, and the link was weak{window}, but not often enough for advice: {}.",
-            days.text()
-        );
+        // Item 383 (T2-15): with Internet-limited episodes as well, the weak-link episodes are still named.
+        item.summary = if wan_bound > 0 {
+            format!(
+                "The PC uses Wi-Fi. The Internet connection limited the network {}{between}, and the Wi-Fi link \
+                 was weak {}, not often enough for advice: {}.",
+                times(wan_bound),
+                times(degraded),
+                days.text()
+            )
+        } else {
+            format!(
+                "The PC uses Wi-Fi, and the link was weak at times{between}, but not often enough for advice: {}.",
+                days.text()
+            )
+        };
     } else {
         item.state = State::Ok;
         item.summary = if wan_bound > 0 {
@@ -2896,9 +2989,10 @@ pub fn d7(telemetry: &Telemetry) -> Item {
              link: no Ethernet advice."
                 .to_owned()
         } else {
+            // Item 383 (T2-17): this branch has no weak-link episode at all.
             format!(
-                "The PC uses Wi-Fi, and the link was weak fewer than {WIFI_DEGRADED_MIN_EPISODES} times: no advice \
-                 from the link type alone."
+                "The PC uses Wi-Fi, and the link was never weak while the network limited the PC{between}: no \
+                 advice from the link type alone."
             )
         };
     }
@@ -3015,56 +3109,204 @@ fn trustee_sid(name: &str) -> Option<String> {
     Some(sid.to_owned())
 }
 
+/// The trustee of the collector's finding `who` without its access mask: "Authenticated Users (0x001301BF)" gives
+/// "Authenticated Users", "owner Users" stays.
+fn trustee_of(who: &str) -> &str {
+    who.split(" (0x").next().unwrap_or(who).trim()
+}
+
+/// The groups that hold every signed-in user.
+fn everyone_group(name: &str) -> bool {
+    matches!(
+        name,
+        "Everyone" | "Authenticated Users" | "Users" | "Interactive"
+    )
+}
+
+/// Item 383 (T2-02): who can place files in a folder with the finding `who`, for the summary: the trustee is often
+/// one account, not any user. `whose` names the folder whose owner it is ("the folder's").
+fn who_can(who: &str, whose: &str) -> String {
+    let t = trustee_of(who);
+    if everyone_group(t) || t == "NULL DACL" {
+        return "any signed-in user".to_owned();
+    }
+    match t {
+        "Guests" => "guest accounts".to_owned(),
+        "All Application Packages" => "Store apps".to_owned(),
+        "a local or domain account" => "one local or domain account".to_owned(),
+        _ => match t.strip_prefix("owner ") {
+            Some(o) if everyone_group(o) => "any signed-in user".to_owned(),
+            Some(_) => format!("{whose} owner, an account other than an administrator"),
+            None => "accounts other than administrators".to_owned(),
+        },
+    }
+}
+
+/// The trustee of `who` as a step names it: "Authenticated Users", "its owner (Users)".
+fn trustee_name(who: &str) -> String {
+    let t = trustee_of(who);
+    match t {
+        "NULL DACL" => "everyone (it has no access list)".to_owned(),
+        "no owner" => "accounts other than administrators (it has no owner)".to_owned(),
+        _ => t
+            .strip_prefix("owner ")
+            .map_or_else(|| t.to_owned(), |o| format!("its owner ({o})")),
+    }
+}
+
+/// D8: where the machine PATH is edited.
+const PATH_EDITOR: &str = "Settings, System, About, Advanced system settings, Environment Variables, then Path under \
+     System variables";
+
+/// Item 383 (T2-07): where the machine PATH is edited, the first time a D8 step names it; nothing after.
+fn path_editor_once(told: &mut bool) -> String {
+    if std::mem::replace(told, true) {
+        String::new()
+    } else {
+        format!(" ({PATH_EDITOR})")
+    }
+}
+
+/// The icacls grant that leaves write access to SYSTEM and Administrators only (well-known SIDs, so that no localised
+/// name is needed).
+const ADMIN_ONLY_GRANT: &str = "/inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \
+     \"*S-1-5-32-545:(OI)(CI)RX\"";
+
+/// Item 383 (T2-01, BC-3090): a PATH folder as the icacls steps write it: the folder without its trailing backslash,
+/// the folder quoted, and its parent (where `/restore` runs, since `/save` names the folder relative to it). A drive
+/// root is written unquoted (`C:\`): in a quoted argument a backslash right before the closing quote escapes the
+/// quote (the MSVCRT and `CommandLineToArgvW` rules), so `"C:\"` and `"C:\Tools\"` break the command line. `None`
+/// for a drive root itself, a path that is not an absolute drive path, and one that holds a quote: no icacls steps.
+fn icacls_forms(dir: &str) -> Option<(String, String, String)> {
+    let folder = dir.trim().trim_end_matches('\\');
+    let mut chars = folder.chars();
+    let drive = matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(l), Some(':'), Some('\\')) if l.is_ascii_alphabetic()
+    );
+    if !drive || folder.contains('"') {
+        return None;
+    }
+    let (parent, _) = folder.rsplit_once('\\')?;
+    let parent = parent.trim_end_matches('\\');
+    let parent = if parent.ends_with(':') {
+        format!("{parent}\\")
+    } else {
+        format!("\"{parent}\"")
+    };
+    Some((folder.to_owned(), format!("\"{folder}\""), parent))
+}
+
+/// Item 383 (T2-05): the backup file of a folder's permissions, named after the folder and the inventory's date, so
+/// that the backup of one folder never replaces that of another, nor an earlier one of the same folder (icacls
+/// `/save` replaces an existing file without asking). Letters and digits of the path, other runs as `-`, at most the
+/// last 80 characters, then the date (`1` without one).
+fn acl_backup(folder: &str, taken: Option<Date>) -> String {
+    let mut slug = String::new();
+    for c in folder.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let skip = slug.chars().count().saturating_sub(80);
+    let tail: String = slug.chars().skip(skip).collect();
+    format!(
+        "%USERPROFILE%\\perfy-path-acl-{}-{}.txt",
+        tail.trim_start_matches('-'),
+        taken.map_or_else(|| "1".to_owned(), |d| d.to_string())
+    )
+}
+
+/// Item 383 (T2-06): a folder of a user profile is written `C:\Users\<user>\...` (`redact_profile`): the commands
+/// that name it must get the real folder name.
+fn profile_note(path: &str) -> &'static str {
+    if path.contains("<user>") {
+        " In each command, replace <user> with the name of your folder in C:\\Users."
+    } else {
+        ""
+    }
+}
+
 /// D8 (249, AR-09): the steps that take the write permission of non-administrators off the PATH folder `dir`, given
 /// the collector's finding `who` ("Authenticated Users (0x001301BF)", "owner Users", "NULL DACL"): back up the folder's
 /// permissions, replace them with full control for SYSTEM and Administrators and read for Users (no inheritance from
 /// the parent, which is how a folder in a drive root gets Modify for Authenticated Users), and the undo. The commands
-/// are icacls, which ships with Windows; the backup file is numbered by `n`. Quoted so that cmd and PowerShell read
-/// them alike.
-fn path_acl_steps(dir: &str, who: &str, n: usize) -> Vec<String> {
-    let backup = format!("%USERPROFILE%\\perfy-path-acl-{n}.txt");
-    // icacls /save names the folder relative to its parent, so /restore runs on the parent ("C:\" for a folder in a
-    // drive root).
-    let trimmed = dir.trim_end_matches('\\');
-    let parent = match trimmed.rsplit_once('\\') {
-        Some((p, _)) if p.ends_with(':') => format!("{p}\\"),
-        Some((p, _)) => p.to_owned(),
-        None => trimmed.to_owned(),
-    };
+/// are icacls, which ships with Windows, quoted by [`icacls_forms`]; `None` when that gives no form (a drive root).
+/// `taken` is the inventory's date, for the backup file's name.
+fn path_acl_steps(dir: &str, who: &str, taken: Option<Date>) -> Option<Vec<String>> {
+    let (folder, quoted, parent) = icacls_forms(dir)?;
+    let backup = acl_backup(&folder, taken);
     let mut steps = vec![
         format!(
-            "Back up the permissions of {dir} in a Command Prompt run as administrator: icacls \"{dir}\" /save \
-             \"{backup}\"."
+            "Back up the permissions of {folder} in a Command Prompt run as administrator: icacls {quoted} /save \
+             \"{backup}\".{}",
+            profile_note(&folder)
         ),
+        // Item 383 (T2-45): /inheritance:r drops every inherited entry, not only the write permission.
         format!(
-            "Remove the write permission for non-administrators: icacls \"{dir}\" /inheritance:r /grant:r \
-             \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" (SYSTEM and \
-             Administrators keep full control, Users can read and run)."
+            "Stop the folder inheriting permissions from its parent, and give SYSTEM and Administrators full \
+             control and Users read and run: icacls {quoted} {ADMIN_ONLY_GRANT}. This removes every entry inherited \
+             from the parent, including any read access of Store apps; programs that update themselves in this \
+             folder then need administrator rights to do so."
         ),
     ];
-    let trustee = who.split(" (0x").next().unwrap_or(who).trim();
-    if trustee.starts_with("owner ") || trustee == "no owner" {
+    let trustee = trustee_of(who);
+    let owner = trustee.starts_with("owner ") || trustee == "no owner";
+    if owner {
         steps.push(format!(
             "Give the folder to the Administrators group, since its owner can change its permissions again: icacls \
-             \"{dir}\" /setowner \"*S-1-5-32-544\"."
+             {quoted} /setowner \"*S-1-5-32-544\"."
         ));
     } else if let Some(sid) = trustee_sid(trustee)
         .filter(|s| !matches!(s.as_str(), "S-1-5-18" | "S-1-5-32-544" | "S-1-5-32-545"))
     {
         steps.push(format!(
-            "Remove the entry that let {trustee} write, if it was set on the folder itself: icacls \"{dir}\" \
+            "Remove the entry that let {trustee} write, if it was set on the folder itself: icacls {quoted} \
              /remove:g \"*{sid}\"."
         ));
     } else if trustee == "a local or domain account" {
         steps.push(format!(
             "Remove the account that may write from the folder's Properties, Security tab: Perfy does not name \
-             accounts ({dir})."
+             accounts ({folder})."
         ));
     }
+    // Item 383 (T2-04): icacls /save keeps no owner, so the undo restores the entries only.
     steps.push(format!(
-        "To undo, restore the saved permissions: icacls \"{parent}\" /restore \"{backup}\"."
+        "To undo, restore the saved permissions: icacls {parent} /restore \"{backup}\".{}",
+        if owner {
+            " The previous owner is not saved: the folder stays owned by the Administrators group."
+        } else {
+            ""
+        }
     ));
-    steps
+    Some(steps)
+}
+
+/// Item 383 (T2-07): the commands that create the missing PATH folder `dir` with write access for administrators
+/// only. The first missing folder below its nearest existing parent `parent` gets the permissions, so that the
+/// folders under it inherit them; `None` when the two paths give no such folder or no command form.
+fn create_admin_only(dir: &str, parent: &str) -> Option<String> {
+    let (folder, quoted, _) = icacls_forms(dir)?;
+    let parent = parent.trim().trim_end_matches('\\');
+    let head = folder.get(..parent.len())?;
+    if parent.is_empty() || !head.eq_ignore_ascii_case(parent) {
+        return None;
+    }
+    let first = folder
+        .get(parent.len()..)?
+        .strip_prefix('\\')?
+        .split('\\')
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let (_, top, _) = icacls_forms(&format!("{parent}\\{first}"))?;
+    Some(if top == quoted {
+        format!("mkdir {quoted} && icacls {quoted} {ADMIN_ONLY_GRANT}")
+    } else {
+        format!("mkdir {top} && icacls {top} {ADMIN_ONLY_GRANT} && mkdir {quoted}")
+    })
 }
 
 pub fn d8(inv: Inv<'_>) -> Item {
@@ -3079,21 +3321,26 @@ pub fn d8(inv: Inv<'_>) -> Item {
     let entries = inv.indices("path");
     if entries.is_empty() {
         g.missing.push("inventory path.<nnn>.acl".to_owned());
-        item.summary = "The machine PATH hygiene is not in the inventory.".to_owned();
+        // Item 383 (T2-09): the title changed from "hygiene" (249); the summary names what is checked.
+        item.summary =
+            "The permissions of the machine PATH folders are not in the inventory.".to_owned();
         return g.finish(item);
     }
     g.note("path.entries");
     let (mut writable, mut service, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-    // Missing folders a non-administrator can create: "<dir> (in <parent>: <who>)".
-    let mut creatable = Vec::new();
+    // Missing folders a non-administrator can create: (folder, nearest existing parent, who).
+    let mut creatable: Vec<(String, Option<String>, String)> = Vec::new();
     let mut service_create = Vec::new();
     let mut unchecked = 0usize;
+    // Item 383 (T2-03): the folders whose permissions could not be read (no ACL, unreadable or unknown text).
+    let mut unreadable = 0usize;
     // Entries the collector never opens (BC-74): network paths, and device or relative paths.
     let (mut network, mut not_local) = (Vec::new(), Vec::new());
     for n in &entries {
         let dir_key = format!("path.{n}.dir");
         let acl_key = format!("path.{n}.acl");
         let Some(acl) = inv.get(&acl_key) else {
+            unreadable = unreadable.saturating_add(1);
             g.missing.push(format!(
                 "the ACL of {}",
                 inv.get(&dir_key).unwrap_or("a PATH folder")
@@ -3124,10 +3371,9 @@ pub fn d8(inv: Inv<'_>) -> Item {
                     ),
                 };
                 match check {
-                    ParentVerdict::Creatable(who) => creatable.push(format!(
-                        "{dir} (in {}: {who})",
-                        parent.unwrap_or("its parent")
-                    )),
+                    ParentVerdict::Creatable(who) => {
+                        creatable.push((dir, parent.map(str::to_owned), who));
+                    }
                     ParentVerdict::AdminOnly => missing.push(dir),
                     ParentVerdict::ServiceOnly(who) => {
                         service_create.push(format!("{dir} ({who})"));
@@ -3155,6 +3401,7 @@ pub fn d8(inv: Inv<'_>) -> Item {
                 not_local.push(dir);
             }
             PathVerdict::Unreadable(_) | PathVerdict::Unknown(_) => {
+                unreadable = unreadable.saturating_add(1);
                 g.missing.push(format!("a readable ACL for {dir}"));
             }
             PathVerdict::AdminOnly => {}
@@ -3162,32 +3409,52 @@ pub fn d8(inv: Inv<'_>) -> Item {
     }
     item.confidence = Some(ConfidenceClass::High);
     item.why = Some(D8_READ.to_owned());
+    // Item 383 (T2-08): a service account that can write a PATH folder is not a user account; the claim that holds.
     if !service.is_empty() {
+        let one = service.len() == 1;
         item.notes.push(format!(
-            "{} writable by service accounts only ({}): only that service's code could plant files there; \
-             information, not a security problem.",
-            plural(service.len(), "PATH folder is", "PATH folders are"),
-            service.join("; ")
+            "{} ({}): no user account can place files there, only {} own code; information only.",
+            if one {
+                "1 PATH folder can be written only by a service account".to_owned()
+            } else {
+                format!(
+                    "{} PATH folders can be written only by service accounts",
+                    service.len()
+                )
+            },
+            service.join("; "),
+            if one {
+                "that service's"
+            } else {
+                "those services'"
+            }
         ));
     }
     if !service_create.is_empty() {
+        let one = service_create.len() == 1;
         item.notes.push(format!(
-            "{} only by administrators and service accounts ({}): only that service's code could create it; \
-             information, not a security problem.",
+            "{} only by administrators and service accounts ({}): no user account can create {}, only {} own \
+             code; information only.",
             plural(
                 service_create.len(),
                 "missing PATH folder can be created",
                 "missing PATH folders can be created"
             ),
-            service_create.join("; ")
+            service_create.join("; "),
+            if one { "it" } else { "them" },
+            if one {
+                "that service's"
+            } else {
+                "those services'"
+            }
         ));
     }
     item.notes.push(
-        "Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's \
-         AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked \
-         yet."
+        "Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's \
+         NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies."
             .to_owned(),
     );
+    let mut told = false;
     if !writable.is_empty() || !creatable.is_empty() {
         item.state = State::Advised;
         item.severity = Severity::Warning;
@@ -3206,36 +3473,88 @@ pub fn d8(inv: Inv<'_>) -> Item {
                 "machine PATH folders do not exist and a non-administrator can create them",
             ));
         }
+        let mut who: Vec<String> = Vec::new();
+        for w in writable
+            .iter()
+            .map(|(_, w)| who_can(w, "the folder's"))
+            .chain(
+                creatable
+                    .iter()
+                    .map(|(_, _, w)| who_can(w, "the parent folder's")),
+            )
+        {
+            if !who.contains(&w) {
+                who.push(w);
+            }
+        }
+        let anyone = "any signed-in user".to_owned();
+        let who = if who.contains(&anyone) {
+            anyone
+        } else {
+            who.join(" or ")
+        };
         item.summary = format!(
-            "{}, so any user can plant DLLs that a SYSTEM or service process may load.",
+            "{}, so {who} can place DLLs there that a SYSTEM or service process may load.",
             found.join("; ")
         );
         // 249 (AR-09): a fix the user can run (icacls ships with Windows), with its backup, its undo and its side
         // effect; never the development script fix-path-acl.ps1, which the package does not ship.
-        for (n, (dir, who)) in writable.iter().enumerate() {
-            item.actions
-                .extend(path_acl_steps(dir, who, n.saturating_add(1)));
+        let mut fixable = false;
+        let taken = inv.0.map(|s| Date::of(s.taken_at));
+        for (dir, who) in &writable {
+            match path_acl_steps(dir, who, taken) {
+                Some(steps) => {
+                    fixable = true;
+                    item.actions.extend(steps);
+                }
+                // Item 383 (T2-01): a drive root gets no permission change, only the removal of the entry.
+                None => {
+                    let t = dir.trim().trim_end_matches('\\');
+                    let root = t.len() == 2 && t.ends_with(':');
+                    item.actions.push(format!(
+                        "Remove {dir} from the machine PATH{}: {}",
+                        path_editor_once(&mut told),
+                        if root {
+                            "it is the root of a drive, and changing the permissions of a drive root affects \
+                             every folder on the drive."
+                        } else {
+                            "Perfy cannot write the permission commands for this path."
+                        }
+                    ));
+                }
+            }
         }
-        if !writable.is_empty() {
-            item.actions.push(
-                "Or remove the folder from the machine PATH if nothing needs it. After the change, programs that \
-                 update themselves in that folder need administrator rights to do so; Perfy checks the permissions \
-                 again at its next inventory."
-                    .to_owned(),
-            );
-        }
-        if !creatable.is_empty() {
-            let one = creatable.len() == 1;
+        if fixable {
             item.actions.push(format!(
-                "Remove the machine PATH {} of {}: {} not exist and {} nearest existing parent lets a \
-                 non-administrator create {}. If a folder is needed, create it as an administrator and give it \
-                 an administrators-only ACL before use: a folder created in a drive root inherits Modify for \
-                 Authenticated Users.",
-                if one { "entry" } else { "entries" },
-                creatable.join("; "),
-                if one { "the folder does" } else { "the folders do" },
-                if one { "its" } else { "each one's" },
-                if one { "it" } else { "them" },
+                "Or, if nothing needs the folder, remove it from the machine PATH{} instead of changing its \
+                 permissions. Perfy checks the permissions again at its next inventory.",
+                path_editor_once(&mut told)
+            ));
+        }
+        for (dir, parent, who) in &creatable {
+            let create = parent
+                .as_deref()
+                .and_then(|p| create_admin_only(dir, p))
+                .map_or_else(
+                    || {
+                        " If a program needs the folder, create it as an administrator and give write access to \
+                         administrators only."
+                            .to_owned()
+                    },
+                    |commands| {
+                        format!(
+                            " If a program needs the folder, create it in a Command Prompt run as administrator \
+                             with write access for administrators only, since a folder created there may inherit \
+                             the write permission of other users: {commands}.{}",
+                            profile_note(dir)
+                        )
+                    },
+                );
+            item.actions.push(format!(
+                "Remove {dir} from the machine PATH{}: the folder does not exist, and {} lets {} create it.{create}",
+                path_editor_once(&mut told),
+                parent.as_deref().unwrap_or("its nearest existing parent"),
+                trustee_name(who),
             ));
         }
     } else if !missing.is_empty() || !network.is_empty() || !not_local.is_empty() {
@@ -3281,12 +3600,27 @@ pub fn d8(inv: Inv<'_>) -> Item {
                 "machine PATH entries are not absolute drive paths and were not checked",
             ));
         }
+        if unreadable > 0 {
+            found.push(plural(
+                unreadable,
+                "machine PATH folder could not be checked (its permissions could not be read)",
+                "machine PATH folders could not be checked (their permissions could not be read)",
+            ));
+        }
         item.summary = format!("{}.", found.join("; "));
         // 249 (AR-09): a missing folder that only administrators can create is no risk: information with a note.
         if unchecked == 0 && network.is_empty() && not_local.is_empty() {
-            item.state = State::Ok;
-            item.summary
-                .push_str(" Nobody else can plant files there: nothing to fix.");
+            if unreadable == 0 {
+                item.state = State::Ok;
+                item.summary
+                    .push_str(" Nobody else can place files there: nothing to fix.");
+            } else {
+                // Item 383 (T2-03): a folder whose permissions could not be read leaves the check open, as without
+                // the missing folders ("Some machine PATH folders could not be checked.").
+                item.state = State::InsufficientEvidence;
+                item.confidence = None;
+                item.why = None;
+            }
         }
     } else if g.missing.is_empty() {
         item.state = State::Ok;
@@ -3304,28 +3638,31 @@ pub fn d8(inv: Inv<'_>) -> Item {
     }
     if !missing.is_empty() {
         let text = format!(
-            "Remove the PATH entries of folders that do not exist ({}), or create them as an administrator with \
-             an administrators-only ACL.",
-            missing.join("; ")
+            "Remove the machine PATH entries of folders that do not exist ({}){}, or, if a program needs them, \
+             create them as an administrator with write access for administrators only.",
+            missing.join("; "),
+            path_editor_once(&mut told)
         );
-        if item.state == State::Ok {
-            item.notes.push(format!("Optional tidying: {text}"));
-        } else {
+        if item.state.fires() {
             item.actions.push(text);
+        } else {
+            item.notes.push(format!("Optional tidying: {text}"));
         }
     }
     if !network.is_empty() {
         item.actions.push(format!(
-            "Remove the network folders from the machine PATH ({}): whoever controls the share can plant DLLs \
-             that a SYSTEM or service process may load, and Perfy never opens network paths to check them.",
-            network.join("; ")
+            "Remove the network folders ({}) from the machine PATH{}: whoever controls the share can place DLLs \
+             there that a SYSTEM or service process may load, and Perfy never opens network paths to check them.",
+            network.join("; "),
+            path_editor_once(&mut told)
         ));
     }
     if !not_local.is_empty() {
         item.actions.push(format!(
             "Replace the machine PATH entries that are not absolute drive paths ({}) with absolute folders, or \
-             remove them: a relative entry resolves against each process's current folder.",
-            not_local.join("; ")
+             remove them{}: a relative entry resolves against each process's current folder.",
+            not_local.join("; "),
+            path_editor_once(&mut told)
         ));
     }
     if item.state.fires() && !g.missing.is_empty() {

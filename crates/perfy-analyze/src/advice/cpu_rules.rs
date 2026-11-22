@@ -108,19 +108,14 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
     item.why = Some("the reservation is read from the graphics driver".to_owned());
     if reserve < IGPU_RESERVE_MIN {
         item.state = State::Ok;
+        // Item 383 (T2-31): up to the reservation could be gained, too little for a BIOS change.
         item.summary = format!(
-            "The integrated graphics reserve {}{of_ram}: less than 1 GiB, so there is nothing to gain. Nothing \
-             to change.",
+            "The integrated graphics reserve {}{of_ram}: less than 1 GiB, too little to be worth a BIOS change. \
+             Nothing to change.",
             reserve_text(reserve)
         );
         return g.finish(item);
     }
-    let in_use = format!(
-        "The integrated graphics use {} of RAM reserved at start-up and borrow more while a game runs: two memory \
-         modules in dual channel at their rated speed matter more for them than for a graphics card (see Memory \
-         profile and Memory slot population). Nothing to change.",
-        gib_text(reserve)
-    );
     if !discrete && kinds_unknown {
         item.confidence = None;
         item.summary = "The kind of each GPU is not fully in the inventory.".to_owned();
@@ -128,7 +123,14 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
     }
     if !discrete {
         item.state = State::Ok;
-        item.summary = in_use;
+        // Item 383 (T2-32): without a graphics card the integrated graphics run every program's graphics, not only
+        // games; dual channel is not two modules only.
+        item.summary = format!(
+            "The integrated graphics use {} of RAM reserved at start-up and borrow more as programs need it: memory \
+             in dual channel at its rated speed matters more for them than for a graphics card (see Memory profile \
+             and Memory slot population). Nothing to change.",
+            gib_text(reserve)
+        );
         item.notes
             .push("No discrete graphics card is in the inventory: the integrated graphics draw the screen.".to_owned());
         return g.finish(item);
@@ -205,9 +207,24 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
             )
         ),
     ));
+    // Item 383 (T2-33): the share of each engine read, not the 3D share under the names of three engines.
+    let shares = engine_shares(u);
     if u.used() {
         item.state = State::Ok;
-        item.summary = in_use;
+        // Item 383 (T2-32): next to a graphics card, games run on the card; the reservation stays for the use found.
+        let found = if u.busy_days >= super::inputs::IGPU_BUSY_DAYS {
+            format!(
+                "3D, video or compute work on {} of {} ({shares})",
+                u.busy_days,
+                words::count(days, "day", "days")
+            )
+        } else {
+            format!("on average {shares}")
+        };
+        item.summary = format!(
+            "The integrated graphics reserve {}{of_ram} and are in use: {found}. Nothing to change.",
+            gib_text(reserve)
+        );
         return g.finish(item);
     }
     item.state = State::Advised;
@@ -219,17 +236,15 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
             .to_owned(),
     );
     let engines = if u.mean_video.is_some() && u.mean_compute.is_some() {
-        "3D, video and compute work"
+        "3D, video or compute work"
     } else {
-        "3D work (video and compute use not recorded)"
+        "3D work"
     };
     item.summary = format!(
         "The integrated graphics reserve {}{of_ram}: this memory is set aside at start-up, and the integrated \
-         graphics did almost no {engines} in {} ({} of {} of active time).",
+         graphics did almost no {engines} in {} ({shares}).",
         gib_text(reserve),
         words::count(days, "day", "days"),
-        words::pct(u.mean_3d),
-        words::duration(u.active_seconds)
     );
     // 221c, 249 (AR-07): on a laptop the integrated graphics usually draw the built-in screen, also with a discrete
     // GPU; the shared laptop test, not only the Intel laptop rows of the CPU table.
@@ -237,14 +252,17 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
     if laptop {
         note_laptop(&mut g, inv);
     }
+    // Item 383 (T2-34): the option's names on AMD and Intel boards; the condition applies to turning them off only.
     item.actions = vec![if laptop {
-        "If the laptop's BIOS has an integrated graphics memory option (often called UMA frame buffer size), set it \
-         to its minimum. Do not turn the integrated graphics off: on most laptops they draw the built-in screen."
-            .to_owned()
+        format!(
+            "If the laptop's BIOS has an integrated graphics memory option ({IGPU_OPTION_NAMES}), set it to its \
+             minimum. Do not turn the integrated graphics off: on most laptops they draw the built-in screen."
+        )
     } else {
-        "Set the integrated graphics memory option in the BIOS (often called UMA frame buffer size) to its \
-         minimum, or turn the integrated graphics off, if no screen is connected to the board's video outputs."
-            .to_owned()
+        format!(
+            "Set the integrated graphics memory option in the BIOS ({IGPU_OPTION_NAMES}) to its minimum. If no \
+             screen is connected to the board's video outputs, you can turn the integrated graphics off instead."
+        )
     }];
     item.ceiling = Some(format!(
         "Up to {} more RAM for Windows, the size of the reservation.",
@@ -261,10 +279,37 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
 
 /// What turning the integrated graphics off takes away, and the ways back (#143): the board's video outputs no
 /// longer give a picture when the graphics card stays black, as it did once after a driver update.
-pub const IGPU_OFF_FALLBACK: &str = "With the integrated graphics off, the board's video outputs show nothing: if \
-     the graphics card ever stays black (after a driver update, for example), restart the PC; the BIOS screen and \
-     Windows Safe Mode use the card without its driver, and clearing the BIOS settings (CMOS) turns the integrated \
+/// Item 383 (T2-34): three statements, three sentences.
+pub const IGPU_OFF_FALLBACK: &str = "With the integrated graphics off, the board's video outputs show nothing. If \
+     the graphics card ever stays black (after a driver update, for example), restart the PC: the BIOS screen and \
+     Windows Safe Mode use the card without its driver. Clearing the BIOS settings (CMOS) turns the integrated \
      graphics on again.";
+
+/// The names of the integrated graphics memory option (item 383, T2-34) *(unverified per board)*.
+const IGPU_OPTION_NAMES: &str =
+    "often called UMA Frame Buffer Size on AMD boards, DVMT Pre-Allocated on Intel boards";
+
+/// Item 383 (T2-33): the share of each engine of the integrated graphics over the active time ("3D 0.1 %, video 0 %,
+/// compute 0 % of 9.0 h of active time"), with the engines whose series were not read named after it.
+fn engine_shares(u: &IgpuUse) -> String {
+    let mut read = vec![format!("3D {}", words::pct(u.mean_3d))];
+    let mut unread = Vec::new();
+    for (name, mean) in [("video", u.mean_video), ("compute", u.mean_compute)] {
+        match mean {
+            Some(m) => read.push(format!("{name} {}", words::pct(m))),
+            None => unread.push(name),
+        }
+    }
+    let mut text = format!(
+        "{} of {} of active time",
+        read.join(", "),
+        words::duration(u.active_seconds)
+    );
+    if !unread.is_empty() {
+        text.push_str(&format!("; {} not recorded", unread.join(" and ")));
+    }
+    text
+}
 
 /// A reservation in GiB from 1 GiB, otherwise in MiB.
 fn reserve_text(b: u64) -> String {
@@ -295,12 +340,13 @@ fn installed_ram(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<u64> {
 const SETTINGS_READ: &str = "read from the Windows settings";
 
 /// Whether the processor mixes core types, with the evidence that says so and, for the certainty sentence (writing
-/// rule d, #42), where that comes from.
-fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(bool, &'static str)> {
+/// rule d, #42), its class and where that comes from.
+fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(bool, ConfidenceClass, &'static str)> {
     const WINDOWS: &str = "the core types are read from Windows";
+    let high = ConfidenceClass::High;
     match g.note("cpu.hybrid").map(str::trim) {
-        Some("yes") => return Some((true, WINDOWS)),
-        Some("no") => return Some((false, WINDOWS)),
+        Some("yes") => return Some((true, high, WINDOWS)),
+        Some("no") => return Some((false, high, WINDOWS)),
         Some(_) => {
             g.missing.push("a parsable inventory cpu.hybrid".to_owned());
             return None;
@@ -320,27 +366,31 @@ fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(bool, &'static str)> {
                 mixed |= matches!(v.trim(), "p_cores" | "e_cluster");
             }
         }
-        return Some((mixed, WINDOWS));
+        return Some((mixed, high, WINDOWS));
     }
     if let Some(m) = cpu_row(inv) {
         g.evidence
             .push(Evidence::fact("CPU facts table", m.summary()));
         return Some((
             m.spec.hybrid(),
+            high,
             "the processor's specification gives its core types",
         ));
     }
+    // Item 383 (T2-37): an AMD processor outside the table may be a laptop part or a desktop part with Zen 4c or Zen
+    // 5c cores; "one core type" is the usual case, not a reading, so the class is Medium.
     if cpu_vendor(inv) == Some(CpuVendor::Amd) {
         if g.note("cpu.vendor").is_none() {
             g.note("cpu.name");
         }
         g.evidence.push(Evidence::derived(
             "core types",
-            "AMD desktop processors have one core type for Windows",
+            "not in the inventory for this AMD processor; most AMD processors have one core type",
         ));
         return Some((
             false,
-            "AMD desktop processors have one core type for Windows",
+            ConfidenceClass::Medium,
+            "the inventory has no core types for this AMD processor, and most AMD processors have one core type",
         ));
     }
     g.missing.push("inventory cpu.hybrid".to_owned());
@@ -377,14 +427,14 @@ pub(crate) fn is_efficiency_mode(mode: &str) -> bool {
 pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D13, Check::DayZero, State::InsufficientEvidence, "");
-    let Some((mixed, source)) = hybrid(&mut g, inv) else {
+    let Some((mixed, read, source)) = hybrid(&mut g, inv) else {
         item.summary =
             "Whether the processor has two types of core is not in the inventory.".to_owned();
         return g.finish(item);
     };
     if !mixed {
         item.state = State::NotApplicable;
-        item.confidence = Some(ConfidenceClass::High);
+        item.confidence = Some(read);
         item.why = Some(source.to_owned());
         item.summary =
             "The processor has one type of core: Windows has no choice of core type to make for games.".to_owned();
@@ -419,8 +469,12 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     let mut actions = Vec::new();
     if game_mode.map(str::trim) == Some("off") {
         found.push("Game Mode is off".to_owned());
+        // Item 383 (T2-35): Microsoft documents that Game Mode helps keep a game's frame rate steady (as Learn's Game
+        // Mode page says); that it keeps the game's threads on the faster cores is not documented, and the text says
+        // so.
         why.push(format!(
-            "Windows uses Game Mode to keep a game's threads on {fast}"
+            "Microsoft says Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's \
+             threads on {fast} (unverified)"
         ));
         actions.push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
     }
@@ -534,15 +588,33 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     item.state = State::Ok;
     item.confidence = Some(class);
     item.why = Some(reason);
-    let plan_text = if saver {
-        Some("the Power saver plan is active on battery".to_owned())
+    // Item 383 (T2-36): the plan does not change with the power source; a power-saving setting kept as a note on a
+    // laptop that ran on battery most of the time is named as such, not as a setting that keeps games on the fast
+    // cores.
+    let saving: Vec<&str> = [
+        (saver, "the Power saver plan is active"),
+        (efficiency, "the power mode is Best power efficiency"),
+    ]
+    .into_iter()
+    .filter_map(|(on, text)| on.then_some(text))
+    .collect();
+    item.summary = if on_battery.is_some() && !saving.is_empty() {
+        format!(
+            "Game Mode is on; {}, and this laptop ran on battery most of the time, where {} the battery as \
+             designed (see the note for games). Nothing to change.",
+            join_and(&saving),
+            if saving.len() == 1 {
+                "it saves"
+            } else {
+                "they save"
+            }
+        )
     } else {
-        None
+        format!(
+            "Game Mode is on and {}: Windows can keep games on {fast}. Nothing to change.",
+            plan_text_of(plan, plan_guid)
+        )
     };
-    let plan_text = plan_text.unwrap_or_else(|| plan_text_of(plan, plan_guid));
-    item.summary = format!(
-        "Game Mode is on and {plan_text}: Windows can keep games on {fast}. Nothing to change."
-    );
     g.finish(item)
 }
 
@@ -679,9 +751,11 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
         item.why = Some("Perfy's records hold no power-limit reading".to_owned());
+        // Item 383 (T2-39): the check applies to this processor but could not run; the state stays not applicable
+        // (CS-D7), and the text says what happened.
         item.summary =
-            "The power limits are read only through the optional PawnIO hardware access, which \
-                        recorded none: this check does not apply."
+            "Perfy reads the power limits only through the optional PawnIO hardware access, which \
+                        recorded none, so this check is skipped."
                 .to_owned();
         return g.finish(item);
     };
@@ -704,8 +778,10 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
             "cpu.pl1.time",
             format!("{t:.3} s, {span}"),
         ));
-        item.notes
-            .push(format!("The time window of PL1 (Tau) is {t:.0} s."));
+        // Item 383 (T2-41): what Tau means for the user.
+        item.notes.push(format!(
+            "The processor may stay above PL1, up to PL2, for about {t:.0} s (Tau) before PL1 applies."
+        ));
     }
     if pl1.is_none() && pl2.is_none() {
         item.summary =
@@ -733,7 +809,7 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
             "fact Intel's power figures for this model (not in the CPU facts table)".to_owned(),
         );
         item.summary = format!(
-            "The board sets {}; Perfy has no Intel figure for this processor to compare it with.",
+            "The board sets {}; Perfy has no Intel figure for this processor to compare them with.",
             limits_text(pl1, pl2)
         );
         return g.finish(item);
@@ -745,8 +821,9 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     item.confidence = Some(ConfidenceClass::Medium);
     item.why = Some(
         if row.is_some() {
-            "the limits are read from the processor; Intel's figures for the model are not yet checked at Intel's \
-             pages"
+            // Item 383 (T2-41).
+            "the limits are read from the processor; Intel's figures come from Perfy's CPU table and have not been \
+             checked against Intel's product pages yet"
         } else {
             "the limits are read from the processor's power-limit register only; the board may enforce another \
              limit that Perfy does not read"
@@ -786,12 +863,20 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     // (No setting value: Perfy names the board's own profile, not numbers to type.)
     // 249: the step names the profile at the figure it checks (Intel Default Settings), never the Baseline profile,
     // which sits below it.
-    item.actions.push(match figures {
-        Some((_, _, true)) => "In the BIOS, select Intel Default Settings (on some boards Intel Default or the \
-                               Intel Performance profile), the profile of the figure above: free and reversible."
+    // Item 383 (T2-38, T2-41): the step refers to a figure only when the summary names one; without a row, the
+    // older boards' way back to Intel's limits is named too *(unverified per board)*.
+    item.actions.push(match (figures, &figure) {
+        (Some((_, _, true)), _) => "In the BIOS, select Intel Default Settings and its profile whose limits \
+                                    match Intel's figure above (on some boards Intel Default, or the Intel \
+                                    Performance profile): free and reversible."
             .to_owned(),
-        Some((_, _, false)) | None => "In the BIOS, select the board's Intel default limits (often called Intel \
-                                       Default Settings), which follow the figures above: free and reversible."
+        (Some((_, _, false)), Some(_)) => "In the BIOS, select the board's Intel default limits (often called \
+                                           Intel Default Settings), which follow Intel's figures above: free and \
+                                           reversible."
+            .to_owned(),
+        _ => "In the BIOS, select the board's Intel default limits (named Intel Default Settings on boards with a \
+              BIOS from 2024 or later; on older boards, turn off the option that lifts the limits, often named \
+              Multi-Core Enhancement or Enhanced Multi-Core Performance): free and reversible."
             .to_owned(),
     });
     let figure = figure.map_or_else(String::new, |(what, value)| format!("; {what} is {value}"));
@@ -813,8 +898,12 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     g.finish(item)
 }
 
-/// "PL1 and PL2 to 4095 W, no effective power limit", "PL1 to 125 W and PL2 to 253 W", "PL2 to 253 W".
+/// "PL1 and PL2 (the long- and short-duration power limits) to 4095 W, no effective power limit", "PL1 (the
+/// long-duration power limit) to 125 W and PL2 (the short-duration power limit) to 253 W". Item 383 (T2-40): the
+/// first use of PL1 and PL2 in a D14 text says what they are.
 fn limits_text(pl1: Option<f64>, pl2: Option<f64>) -> String {
+    const PL1: &str = "PL1 (the long-duration power limit)";
+    const PL2: &str = "PL2 (the short-duration power limit)";
     let one = |v: f64| {
         if v >= NO_LIMIT_W {
             format!("{}, no effective power limit", watts(v))
@@ -824,11 +913,14 @@ fn limits_text(pl1: Option<f64>, pl2: Option<f64>) -> String {
     };
     match (pl1, pl2) {
         (Some(a), Some(b)) if (a - b).abs() <= LIMIT_TOLERANCE_W => {
-            format!("PL1 and PL2 to {}", one(a))
+            format!(
+                "PL1 and PL2 (the long- and short-duration power limits) to {}",
+                one(a)
+            )
         }
-        (Some(a), Some(b)) => format!("PL1 to {} and PL2 to {}", one(a), one(b)),
-        (Some(a), None) => format!("PL1 to {}", one(a)),
-        (None, Some(b)) => format!("PL2 to {}", one(b)),
+        (Some(a), Some(b)) => format!("{PL1} to {} and {PL2} to {}", one(a), one(b)),
+        (Some(a), None) => format!("{PL1} to {}", one(a)),
+        (None, Some(b)) => format!("{PL2} to {}", one(b)),
         (None, None) => "no power limit Perfy could read".to_owned(),
     }
 }

@@ -82,8 +82,8 @@ D8 PATH folder permissions: ok (Info, cost free, confidence High)
     - inventory path.001.acl: writable by service accounts only: S-1-5-80-1111111111-2222222222-3333333333-4444444444-5555555555
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - 1 PATH folder can be written only by a service account (C:\Program Files\ExampleVendor\Agent): no user account can place files there, only that service's own code; information only.
+    - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
 D9 Memory slot population: ok (Info, cost free, confidence High)
   The 4 modules run on 2 channels (A and B). Confidence high: the slots and their channels are read from the firmware.

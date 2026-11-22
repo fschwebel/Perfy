@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D11 SSD fill level: advised (Info, cost free, confidence Medium)
-  The WD_BLACK SN850X 2000GB drive (C:) is 85 % full, and its long writes ran at 120 MB/s over 16 min on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min on 10 days at 60 % to 64 % full when it was emptier: an SSD writes fast into a cache it keeps in its free space, and that cache shrinks as the drive fills, so long writes fall to the slower speed of its flash. Freeing space should bring long writes back toward the speed it had when emptier; short writes are not affected. Confidence medium: the speed of a long write also depends on where the data came from, which is not recorded.
+  The WD_BLACK SN850X 2000GB drive (C:) is 85 % full, and its long writes (50 MB/s or more for at least 2 min) ran at a median of 120 MB/s over 16 min in total on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min in total on 10 days at 60 % to 64 % full when it was emptier: most SSDs write fast into a cache kept in their free space, and that cache shrinks as the drive fills, so long writes fall to the slower speed of the flash. Freeing space should bring long writes back toward their earlier speed; short writes and reads are not affected. Confidence medium: the fill level and the write speed of each drive are recorded every minute, but the speed of a long write also depends on where the data came from, which is not recorded.
   Evidence:
     - inventory disk.1.class: hdd
     - inventory disk.1.volumes: D:
@@ -11,12 +11,12 @@ D11 SSD fill level: advised (Info, cost free, confidence Medium)
     - telemetry disk.fill of WD_BLACK SN850X 2000GB: 85 % at the latest readings (the median of the 15 min to 2026-10-04 11:00 UTC); at least 75 % on 4 days of 14 days
     - telemetry disk.write.bytes of WD_BLACK SN850X 2000GB: long writes: median 120 MB/s over 16 min on the full days, 480 MB/s over 30 min on the emptier days
   Actions:
-    1. Free space on that drive until it is below 75 % full: delete what you no longer need, empty the Recycle Bin, or move large files (games, videos, archives) to another drive.
+    1. Free space on the WD_BLACK SN850X 2000GB drive (C:) until it is at most 64 % full, the level at which its long writes were fast: delete what you no longer need, empty the Recycle Bin, or move large files (games, videos, archives) to another drive.
     2. Keep large copies and downloads on a drive with more free space.
   Ceiling: Long writes at most as fast as they were when the drive was emptier; reads do not change.
 
 D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
-  WDC WD60EZAZ-00SF3B0 uses shingled recording (SMR); Perfy watches it while you play and write to it, and the gaming and disk advice decide whether moving games to the NVMe drive is advised. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  WDC WD60EZAZ-00SF3B0 is a shingled (SMR) hard disk: long writes to it can slow down sharply. The workload items decide whether moving games or other files to a faster drive is advised (see Game data on a hard disk and Hard disk write slowdown). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 0 on 2026-09-27, 0 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
@@ -52,7 +52,7 @@ D8 PATH folder permissions: ok (Info, cost free, confidence High)
     - inventory path.entries: 2
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
   The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).

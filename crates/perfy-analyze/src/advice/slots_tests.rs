@@ -87,9 +87,10 @@ fn device_locators_name_a_channel_only_in_known_forms() {
     assert_eq!(ch("DIMM_A1"), Some(("A".to_owned(), false)));
     assert_eq!(ch("DDR5_B2"), Some(("B".to_owned(), false)));
     assert_eq!(ch("ChannelA-DIMM0"), Some(("A".to_owned(), false)));
+    // Item 383 (T2-23): the texts write "channel A of controller 1", not "channel controller 1 channel A".
     assert_eq!(
         ch("Controller1-ChannelA-DIMM0"),
-        Some(("controller 1 channel A".to_owned(), false))
+        Some(("A of controller 1".to_owned(), false))
     );
     for none in [
         "DIMM 0",
@@ -198,9 +199,58 @@ fn d9_without_a_slot_fact_names_the_empty_slots_of_the_other_channel() {
         Some(ConfidenceClass::High),
         "no unverified fact used"
     );
-    assert!(item.actions.get(1).is_some_and(|a| {
-        a.contains("move 1 module to the empty slots of channel B (DIMMB1 and DIMMB2)")
-    }));
+    // Item 383 (T2-22): one module goes to one of the empty slots.
+    assert_eq!(
+        item.actions.get(1).map(String::as_str),
+        Some(
+            "Shut down, switch off the power supply and move 1 module to an empty slot of channel B (DIMMB1 or \
+             DIMMB2), so that each channel holds one module."
+        )
+    );
+}
+
+/// Item 383 (T2-21): one module and no preferred slot: the second module goes in one of the empty slots ("or"), and
+/// a board that names no empty slot gives no empty parentheses.
+#[test]
+fn d9_names_one_empty_slot_for_a_second_module() {
+    let item = d9_of(&machine("OTHER BOARD", &AGESA, &["DIMMA1"]));
+    assert_eq!(
+        item.actions.first().map(String::as_str),
+        Some(
+            "Dual channel needs a second module: add one of the same model and size in DIMMB1 or DIMMB2 (channel \
+             B). This is a purchase: the ceiling says which work gains from it."
+        )
+    );
+    // The population of the board's slots is not known.
+    let items: Vec<InvItem> = machine("OTHER BOARD", &AGESA, &["DIMMA1"])
+        .items()
+        .iter()
+        .filter(|i| !i.key.ends_with(".populated"))
+        .cloned()
+        .collect();
+    let s = Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot");
+    let item = d9_of(&s);
+    assert!(
+        item.actions.first().is_some_and(|a| a.contains(
+            "add one of the same model and size in an empty slot of channel B. This is a purchase"
+        )),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// Item 383 (T2-20): the ceiling has no formula and the D2 ceiling's words.
+#[test]
+fn d9_ceiling_has_no_formula() {
+    let item = d9_of(&machine("OTHER BOARD", &AGESA, &["DIMMA1", "DIMMA2"]));
+    assert_eq!(
+        item.ceiling.as_deref(),
+        Some(
+            "Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s, against 38.4 GB/s on one channel: up to \
+             twice as much (100 % more); programs that wait on memory gain at most that, local language models that \
+             run from system memory and integrated graphics the most, games and builds less."
+        )
+    );
 }
 
 #[test]

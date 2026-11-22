@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks, not applicable, insufficient evidence.
 
 D12 Integrated graphics memory: ok (Info, cost free, confidence High)
-  The integrated graphics reserve 128 MiB of the 48.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change. Confidence high: the reservation is read from the graphics driver.
+  The integrated graphics reserve 128 MiB of the 48.0 GiB of RAM: less than 1 GiB, too little to be worth a BIOS change. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
     - inventory gpu.0.vram: 128 MiB
@@ -25,7 +25,7 @@ D5 Core placement for games: not applicable (Info, confidence High)
     - inventory cpu.name: Intel(R) Core(TM) Ultra 9 285K
 
 D14 Power limits: not applicable (Info, confidence High)
-  The power limits are read only through the optional PawnIO hardware access, which recorded none: this check does not apply. Confidence high: Perfy's records hold no power-limit reading.
+  Perfy reads the power limits only through the optional PawnIO hardware access, which recorded none, so this check is skipped. Confidence high: Perfy's records hold no power-limit reading.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
 

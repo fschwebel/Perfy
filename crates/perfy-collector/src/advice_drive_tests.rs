@@ -188,8 +188,8 @@ fn a_drive_that_filled_up_and_wrote_slower_is_advised_with_both_figures() {
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     for part in [
         "The Fixture TLC SSD 2TB drive (D:) is 85 % full",
-        "120 MB/s over 16 min on 4 days at 80 % to 85 % full",
-        "480 MB/s over 30 min on 10 days at 60 % to 64 % full",
+        "120 MB/s over 16 min in total on 4 days at 80 % to 85 % full",
+        "480 MB/s over 30 min in total on 10 days at 60 % to 64 % full",
     ] {
         assert!(item.summary.contains(part), "{part:?} in {}", item.summary);
     }

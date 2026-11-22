@@ -17,7 +17,7 @@ D5 Core placement for games: not applicable (Info, confidence High)
     - inventory cpu.name: 12th Gen Intel(R) Core(TM) i5-12400F
 
 D14 Power limits: not applicable (Info, confidence High)
-  The power limits are read only through the optional PawnIO hardware access, which recorded none: this check does not apply. Confidence high: Perfy's records hold no power-limit reading.
+  Perfy reads the power limits only through the optional PawnIO hardware access, which recorded none, so this check is skipped. Confidence high: Perfy's records hold no power-limit reading.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
 
