@@ -2517,34 +2517,58 @@ fn d5_asks_to_install_the_xbox_game_bar_when_the_agent_reads_it_absent() {
     assert_eq!(more.actions.len(), 2, "{:?}", more.actions);
 }
 
-/// D-04 (item 395), fault cases: the Game Bar present, the agent's query failed (`unknown`), a garbage value, or no
-/// report (no agent, an older collector's snapshot): D5 is the same as without the key, with no Game Bar step or
-/// note. 382/T1-46: no note repeats the certainty sentence.
+/// D-04 (item 395), fault cases: only `absent` gives the Game Bar step. A passed card says what it checked
+/// (R399-F04): the Game Bar present is named in the summary; the agent's query failed (`unknown`), a garbage value,
+/// or no report (no agent, an older collector's snapshot) give a note that it is not known, never a step.
+/// 382/T1-46: no note repeats the certainty sentence.
 #[test]
-fn d5_says_nothing_of_the_xbox_game_bar_unless_it_is_absent() {
+fn d5_gives_a_game_bar_step_only_when_absent_and_says_what_it_checked() {
     let base = [("x3d.service", "running"), ("x3d.driver", "1.0.0.12")];
     let without = x3d_with(&base);
     assert_eq!((without.state, without.actions.len()), (State::Ok, 0));
-    for value in ["present", "unknown", "Absent ", "maybe", ""] {
-        let mut pairs = base.to_vec();
-        pairs.push(("game_bar", value));
-        let item = x3d_with(&pairs);
-        assert_eq!(
-            (&item.state, &item.summary, &item.actions, &item.notes),
-            (
-                &without.state,
-                &without.summary,
-                &without.actions,
-                &without.notes
-            ),
-            "{value:?}"
-        );
-    }
+    assert!(
+        !without.summary.contains("Xbox Game Bar"),
+        "{}",
+        without.summary
+    );
     let notes = without.notes.join(" ");
     assert!(
-        !notes.contains("Xbox Game Bar") && !notes.contains("community guidance"),
+        notes.contains("not known yet: Perfy's agent reads it")
+            && !notes.contains("community guidance"),
         "{notes}"
     );
+    let with = |value: &str| {
+        let mut pairs = base.to_vec();
+        pairs.push(("game_bar", value));
+        x3d_with(&pairs)
+    };
+    let present = with("present");
+    assert_eq!((present.state, present.actions.len()), (State::Ok, 0));
+    assert!(
+        present.summary.contains("Game Mode and the Xbox Game Bar"),
+        "{}",
+        present.summary
+    );
+    assert!(
+        !present.notes.join(" ").contains("Xbox Game Bar"),
+        "{:?}",
+        present.notes
+    );
+    for value in ["unknown", "Absent ", "maybe", ""] {
+        let item = with(value);
+        assert_eq!(
+            (&item.state, &item.summary, item.actions.len()),
+            (&without.state, &without.summary, 0),
+            "{value:?}"
+        );
+        assert!(
+            item.notes
+                .join(" ")
+                .contains("not known: Perfy's agent could not read it"),
+            "{value:?}: {:?}",
+            item.notes
+        );
+    }
 }
 
 #[test]

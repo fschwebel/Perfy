@@ -109,9 +109,10 @@ mod tests {
         );
     }
 
-    /// Fault cases: the API missing from the system (`ERROR_PROC_NOT_FOUND`, `ERROR_CALL_NOT_IMPLEMENTED`), failing
-    /// (access denied, out of memory) or giving a garbage answer (a success with packages it had no room to write, a
-    /// short buffer with no package, an implausible count) are errors, never a count.
+    /// Fault cases: the API failing (any error code: 127 and 120 here stand for arbitrary codes, access denied, out
+    /// of memory) or giving a garbage answer (a success with packages it had no room to write, a short buffer with no
+    /// package, an implausible count) are errors, never a count. The API is in kernel32 since Windows 8 and imported
+    /// statically, so a system without it would not start the agent at all (R399-F01); every Windows 11 has it.
     #[test]
     fn a_missing_failing_or_garbage_answer_is_an_error() {
         for code in [127, 120, 5, 8, 1168] {

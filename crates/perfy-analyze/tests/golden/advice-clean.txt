@@ -67,6 +67,7 @@ D5 X3D configuration: ok (Info, confidence medium)
     - inventory game_mode: on
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
+    - Whether the Xbox Game Bar is installed is not known yet: Perfy's agent reads it while you are signed in.
     - If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode is turned off, this card shows the change for 7 days.
 
 D7 Network link: not applicable (Info, free, confidence high)

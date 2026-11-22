@@ -742,7 +742,8 @@ fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String,
 
 /// Whether a changed inventory key is a change of the machine worth comparing around (LUI-10): BIOS, board, CPU
 /// and microcode, X3D, memory and page file, GPUs and displays, power plan, VBS and HVCI, WSL, and the device
-/// counts. Not: the agent's facts (Game Mode, BitLocker, `not_available.*`), which come and go with the agent;
+/// counts. Not: the agent's facts (Game Mode, the Xbox Game Bar, BitLocker, `not_available.*`), which come and go
+/// with the agent;
 /// disk and adapter instance fields, which follow the list position (an added or removed device changes the
 /// count); PATH, OEM tools and read errors.
 pub fn meaningful_change(key: &str) -> bool {
@@ -751,7 +752,8 @@ pub fn meaningful_change(key: &str) -> bool {
         return false;
     }
     match family {
-        "game_mode" | "bitlocker" | "not_available" | "path" | "oemtool" | "smbios" => false,
+        "game_mode" | "game_bar" | "bitlocker" | "not_available" | "path" | "oemtool"
+        | "smbios" => false,
         "disk" | "net" => key.ends_with(".count"),
         _ => true,
     }
@@ -2128,6 +2130,7 @@ mod tests {
         }
         for key in [
             "game_mode",
+            "game_bar",
             "bitlocker.c",
             "not_available.game_mode",
             "disk.1.model",

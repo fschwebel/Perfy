@@ -452,7 +452,9 @@ impl Source for SessionSource {
                 self.sent_displays = Some(report);
             }
         }
-        // Item 395: a failed query is sent as unknown, so the service never keeps a stale "absent" or "present".
+        // Item 395: a query that fails is sent as unknown, so the service never keeps a stale "absent" or
+        // "present" after an error. A query that hangs sends nothing (the watchdog reports it): the service keeps
+        // the last value until it answers, as for the agent's other facts (R399-F02).
         if self.parts.game_bar && self.game_bar.due(now) {
             let current = game_bar(perfy_win::package::family_count(
                 perfy_win::package::XBOX_GAME_BAR_FAMILY,
@@ -574,16 +576,16 @@ mod tests {
         assert_eq!(displays_report(&many).len(), MAX_DISPLAYS);
     }
 
-    /// Item 395: a package count gives installed or not installed; every failure of the query, the API missing from
-    /// the system, refusing or answering garbage (`perfy_win::package::count_of`), gives unknown, never "not
-    /// installed".
+    /// Item 395: a package count gives installed or not installed; every failure of the query, an error code or a
+    /// garbage answer (`perfy_win::package::count_of`), gives unknown, never "not installed". The API itself is
+    /// imported statically and present on every Windows 11 (R399-F01).
     #[test]
     fn the_game_bar_is_unknown_on_any_error_of_the_package_query() {
         use perfy_win::package::count_of;
         assert_eq!(game_bar(Ok(0)), GameBar::NotInstalled);
         assert_eq!(game_bar(Ok(1)), GameBar::Installed);
         assert_eq!(game_bar(Ok(3)), GameBar::Installed);
-        // ERROR_PROC_NOT_FOUND, ERROR_CALL_NOT_IMPLEMENTED: the API is missing; access denied; out of memory.
+        // Arbitrary error codes (127, 120), access denied, out of memory.
         for code in [127, 120, 5, 8] {
             assert_eq!(game_bar(count_of(code, 0)), GameBar::Unknown, "{code}");
         }

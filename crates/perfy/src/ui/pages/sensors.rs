@@ -1558,6 +1558,7 @@ pub const GROUPS: [(&str, &[&str]); 8] = [
             "wsl",
             "path",
             "game_mode",
+            "game_bar",
             "bitlocker",
             "not_available",
         ],
@@ -1622,6 +1623,7 @@ const KEY_LABELS: &[(&str, &str)] = &[
     ("x3d.driver", "X3D driver (amd3dvcache)"),
     ("x3d.driver_state", "X3D driver state"),
     ("game_mode", "Game Mode"),
+    ("game_bar", "Xbox Game Bar"),
     (
         "not_available.game_mode",
         "Game Mode (read by the Perfy agent)",
@@ -1634,7 +1636,7 @@ const KEY_LABELS: &[(&str, &str)] = &[
 ];
 
 /// Display names of key families, for keys without a label of their own (`gpu.error` -> "GPU error").
-const FAMILY_NAMES: [(&str, &str); 24] = [
+const FAMILY_NAMES: [(&str, &str); 25] = [
     ("bios", "BIOS"),
     ("system", "System"),
     ("board", "Board"),
@@ -1658,6 +1660,7 @@ const FAMILY_NAMES: [(&str, &str); 24] = [
     ("wsl", "WSL"),
     ("path", "PATH"),
     ("game_mode", "Game Mode"),
+    ("game_bar", "Xbox Game Bar"),
     ("not_available", "Not read"),
 ];
 
@@ -1955,6 +1958,12 @@ fn shown_value(profile: &FormatProfile, key: &str, field: &str, value: &str) -> 
         ("wsl", "") if value == "absent" => "no .wslconfig file (WSL's defaults)".to_owned(),
         ("wsl", "") if value.starts_with("sha256:") => {
             ".wslconfig present (Perfy keeps its fingerprint to notice changes)".to_owned()
+        }
+        // Item 395: the agent reads the package for the signed-in user.
+        ("game_bar", "") if value == "present" => "installed".to_owned(),
+        ("game_bar", "") if value == "absent" => "not installed".to_owned(),
+        ("game_bar", "") if value == "unknown" => {
+            "not known: Perfy's agent could not read it".to_owned()
         }
         _ => value.to_owned(),
     };
@@ -2814,6 +2823,7 @@ mod tests {
             "path.000.dir",
             "path.error",
             "game_mode",
+            "game_bar",
             "bitlocker.c",
             "not_available.game_mode",
             "not_available.bitlocker",
@@ -3121,6 +3131,26 @@ mod tests {
                     ".wslconfig present (Perfy keeps its fingerprint to notice changes)".to_owned()
                 ),
                 Some("not checked".to_owned()),
+            ]
+        );
+    }
+
+    /// Item 395: the agent's Xbox Game Bar state reads in words; another value is shown as it is.
+    #[test]
+    fn the_xbox_game_bar_is_shown_in_words() {
+        let shown = |value: &str| shown_value(&FormatProfile::en_us(), "game_bar", "", value);
+        assert_eq!(
+            [
+                shown("present"),
+                shown("absent"),
+                shown("unknown"),
+                shown("other")
+            ],
+            [
+                Some("installed".to_owned()),
+                Some("not installed".to_owned()),
+                Some("not known: Perfy's agent could not read it".to_owned()),
+                Some("other".to_owned()),
             ]
         );
     }

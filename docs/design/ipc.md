@@ -666,8 +666,9 @@ is installed for the agent's user. The agent asks `GetPackagesByPackageFamily` (
 for the count only (null buffers of size zero, so no package name is written); the query answers for the calling
 user, so the service in session 0 cannot ask it, and the registry key Microsoft documents for the user's Store apps
 is absent on Windows 11 build 26300. A success with no package is "not installed", a short-buffer answer with 1 to
-64 packages "installed", and any other answer or error (the API missing, refused, a count that does not match the
-status) "unknown". Its own source (`game_bar`) reads it at start and every 600 s and sends it when it changes. The
+64 packages "installed", and any other answer or error (an error code, a count that does not match the status)
+"unknown"; the API is in kernel32 since Windows 8 and imported statically (R399-F01). A query that hangs sends
+nothing, and the service keeps the last value (R399-F02). Its own source (`game_bar`) reads it at start and every 600 s and sends it when it changes. The
 hub writes the inventory key `game_bar` (`present`, `absent`, `unknown`), which the service does not write, and a
 later snapshot keeps the last value while the agent is away. Version 4 agents are refused at the `Hello`
 (`ipc::agent_tests::os_an_earlier_protocol_agent_is_refused_with_a_clear_status`); the earlier layouts are unchanged

@@ -2874,11 +2874,28 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     }
     if wrong.is_empty() {
         item.state = State::Ok;
+        // R399-F04: the passed card says whether the Xbox Game Bar was checked.
+        let game_bar_present = game_bar.map(str::trim) == Some("present");
+        let checked = if game_bar_present {
+            "the Balanced power plan, the V-Cache service and driver, Game Mode and the Xbox Game Bar"
+        } else {
+            "the Balanced power plan, the V-Cache service and driver, and Game Mode"
+        };
         item.summary = format!(
-            "The {token} configuration that keeps games on the cores with V-Cache is in place: the Balanced power \
-             plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) \
-             while a game runs."
+            "The {token} configuration that keeps games on the cores with V-Cache is in place: {checked}. With it, \
+             Windows parks the other core chiplet (CCD) while a game runs."
         );
+        match game_bar {
+            _ if game_bar_present => {}
+            Some(_) => item.notes.push(
+                "Whether the Xbox Game Bar is installed is not known: Perfy's agent could not read it.".to_owned(),
+            ),
+            None => item.notes.push(
+                "Whether the Xbox Game Bar is installed is not known yet: Perfy's agent reads it while you are \
+                 signed in."
+                    .to_owned(),
+            ),
+        }
         // D-05: the history lists only changes away from these settings.
         item.notes.push(format!(
             "If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode \
