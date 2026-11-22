@@ -1928,9 +1928,13 @@ fn build_lanes(
         hover: Some("Changes, annotations and runs".to_owned()),
         marks: crate::ui::pages::sessions::event_rows(reply.events.iter())
             .iter()
-            .map(|r| Mark {
-                at: r.at.micros(),
-                text: format!("{}: {}", glossary::event_kind(r.kind), r.text),
+            .map(|r| {
+                // BC-3132: the same label and wording as the lists, the Advice page and Sessions & events.
+                let (label, text) = glossary::event_line(r.kind, &r.text);
+                Mark {
+                    at: r.at.micros(),
+                    text: format!("{label}: {text}"),
+                }
             })
             .collect(),
         ..Lane::default()
@@ -3489,13 +3493,10 @@ fn event_texts(reply: &TimelineReply, p: &FormatProfile) -> EventTexts {
         format!("Events ({})", rows.len())
     };
     let line = |r: &&glossary::EventRow| {
-        format!(
-            "{}  {}: {}",
-            // The date only when the range covers more than one day (LUI-58).
-            when(p, r.at, dated),
-            glossary::event_kind(r.kind),
-            r.text
-        )
+        // BC-3132: an annotation reads "Note: ..." and a run "took ..., CPU time ...", as on the Advice page.
+        let (label, text) = glossary::event_line(r.kind, &r.text);
+        // The date only when the range covers more than one day (LUI-58).
+        format!("{}  {label}: {text}", when(p, r.at, dated))
     };
     // LE-20 (U24 a, U34 A): the changes of one second grouped per device, newest first; H2-15: the minor changes are
     // folded after the others.

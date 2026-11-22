@@ -312,3 +312,39 @@ fn a_pass_shares_the_answer_and_keeps_its_build_until_another_answer() {
     let rebuilt = h.state().timeline.built.kept().expect("built");
     assert!(!Arc::ptr_eq(&built, &rebuilt), "built again for it");
 }
+
+/// BC-3132 (item 397): the marks of the Events lane, read from the hover, word an annotation and a run as the list
+/// below the lanes and the Advice page do ("Note: ...", "took ..., CPU time ..."), not as the service sent them.
+#[test]
+fn the_events_lane_words_annotations_and_runs_as_the_lists_do() {
+    let mut reply = answer();
+    reply.events = vec![
+        EventLine {
+            at: t(100),
+            kind: EventKind::Annotation,
+            text: Line::cut("note: new cooler"),
+        },
+        EventLine {
+            at: t(200),
+            kind: EventKind::Run,
+            text: Line::cut("cargo build: wall 93.5 s, CPU 2400.0 s, exit code 0"),
+        },
+    ];
+    let mut h = page(reply);
+    h.state_mut().timeline.details = true;
+    h.run();
+    let (kept, _) = kept_and_fresh(&h);
+    let events = kept
+        .lanes
+        .iter()
+        .find(|l| l.name == "Events")
+        .expect("the events lane");
+    let texts: Vec<&str> = events.marks.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "Run: cargo build: took 93.5 s, CPU time 2400.0 s, exit code 0",
+            "Note: new cooler"
+        ]
+    );
+}

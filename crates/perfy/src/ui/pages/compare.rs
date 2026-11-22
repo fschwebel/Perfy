@@ -674,14 +674,11 @@ pub fn change(p: &FormatProfile, m: &MetricLine, unit: &str) -> String {
 pub const NOT_COMPARABLE_ADVICE: &str = "Differences may come from these causes rather than from the change. \
      Choose windows where they match, for example both after an upgrade, or recompute offline.";
 
-/// The text of an anchor in the combo box: "Change: <text>, <date>".
+/// The text of an anchor in the combo box: "Change: <text>, <date>"; an annotation reads "Note: <text>, <date>" and a
+/// run "Run: <label>: took ..., <date>" as on the Advice page (BC-3132, [`glossary::event_line`]).
 fn anchor_label(app: &App, a: &Anchor) -> String {
-    format!(
-        "{}: {}, {}",
-        glossary::event_kind(a.kind),
-        a.text,
-        app.profile.date_time(a.at)
-    )
+    let (label, text) = glossary::event_line(a.kind, &a.text);
+    format!("{label}: {text}, {}", app.profile.date_time(a.at))
 }
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {

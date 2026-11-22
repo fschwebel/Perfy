@@ -977,3 +977,46 @@ fn minor_changes_join_the_change_list_on_request_in_both_themes() {
         assert_eq!(listed_changes(&mut h), without + 1, "the restart is listed");
     }
 }
+
+/// BC-3132 (item 397): an annotation anchor reads "Note: ..." as on the Advice page, not "Annotation: note: ...".
+/// In both themes.
+#[test]
+fn an_annotation_anchor_reads_as_a_note_in_both_themes() {
+    use perfy_wire::advice::{EventKind, EventLine};
+    let mut reply = docs::advice();
+    let at = reply
+        .events
+        .iter()
+        .map(|e| e.at)
+        .max()
+        .expect("an event of the document");
+    let at = perfy_model::time::Timestamp::from_micros(at.micros() + 3_600_000_000);
+    reply.events.push(EventLine {
+        at,
+        kind: EventKind::Annotation,
+        text: perfy_wire::advice::Line("note: new cooler".to_owned()),
+    });
+    for look in [DARK, LIGHT] {
+        let source = trace_source()
+            .with_advice(reply.clone())
+            .with_comparison(docs::comparison());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Compare");
+        h.run();
+        // The list of changes, opened: the annotation is one of its entries.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Change:")
+            .click();
+        h.run();
+        let texts: Vec<String> = h
+            .query_all_by_label_contains("")
+            .flat_map(|n| [n.accesskit_node().label(), n.value()])
+            .flatten()
+            .filter(|t| t.contains("new cooler"))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.starts_with("Note: new cooler")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().all(|t| !t.contains("Annotation")), "{texts:?}");
+    }
+}

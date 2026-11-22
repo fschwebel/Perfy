@@ -5094,3 +5094,72 @@ mod superseded {
         }
     }
 }
+
+/// BC-3132 (item 397): an annotation and a run read on Bottlenecks as on the Advice page: "Note: ..." for the
+/// service's "note: ...", "took ..., CPU time ..." for its "wall ..., CPU ...", never "Annotation: note: ...". An
+/// event list with no event or with control and bidirectional characters still draws. In both themes.
+#[test]
+fn annotations_and_runs_read_as_on_the_advice_page_in_both_themes() {
+    use perfy_wire::advice::{EventKind, EventLine};
+    let event = |at, kind, text: &str| EventLine {
+        at: t(at),
+        kind,
+        text: Line(text.to_owned()),
+    };
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.events = vec![
+            event(
+                30,
+                EventKind::Run,
+                "cargo build -r: wall 93.5 s, CPU 2400.0 s, exit code 0",
+            ),
+            event(90, EventKind::Annotation, "note: new cooler"),
+            event(120, EventKind::Annotation, "change: BIOS 1.2"),
+        ];
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        // Newest first, as the other lists.
+        assert_eq!(
+            value_of(&h, "Bottlenecks event 1"),
+            format!("{}  Change note: BIOS 1.2", local(look, 120))
+        );
+        assert_eq!(
+            value_of(&h, "Bottlenecks event 2"),
+            format!("{}  Note: new cooler", local(look, 90))
+        );
+        assert_eq!(
+            value_of(&h, "Bottlenecks event 3"),
+            format!(
+                "{}  Run: cargo build -r: took 93.5 s, CPU time 2400.0 s, exit code 0",
+                local(look, 30)
+            )
+        );
+
+        // No event: no list, and the page draws.
+        let mut reply = seconds();
+        reply.events = Vec::new();
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        assert!(!has_value(&h, "Bottlenecks event 1"));
+
+        // Garbage texts: empty, only a prefix, and control and bidirectional characters.
+        let mut reply = seconds();
+        reply.events = vec![
+            event(30, EventKind::Run, ": wall "),
+            event(60, EventKind::Annotation, "note: "),
+            event(90, EventKind::Annotation, "\u{202e}note: \u{0}\u{1b}[31mx"),
+            event(120, EventKind::Run, ""),
+        ];
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        assert!(has_value(&h, "Bottlenecks event 4"));
+        for n in 1..=4 {
+            let line = value_of(&h, &format!("Bottlenecks event {n}"));
+            assert!(
+                !line.contains('\u{202e}') && !line.contains('\u{1b}'),
+                "{line:?}"
+            );
+        }
+    }
+}

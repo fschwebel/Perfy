@@ -1557,7 +1557,8 @@ over per-section summary cards.
   not declined.
 - **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. The change list
   names an annotation "Note" or "Change note" (one label, T5-28) and a run's time "took" and "CPU time" (the service
-  sends "wall", which Compare reads); empty, it says "None from 2026-09-04 to 2026-10-04". Details holds the period
+  sends "wall", which Compare reads); the Bottlenecks event list and the hover text of its Events lane, Sessions &
+  events, Compare's change list and the report word them the same (`glossary::event_line`, BC-3132, item 397); empty, it says "None from 2026-09-04 to 2026-10-04". Details holds the period
   the advice read ("Period read: 2026-09-04 to 2026-10-04", T5-25), the inventory line, "Inputs read (n)" with the
   classifier version, and the evidence of each workload Perfy has seen: the early-advice line, the sessions and time,
   "Time by state", "Time by limiting part" and the frame rate ("typical session median 60 fps; lowest 1 % low of a

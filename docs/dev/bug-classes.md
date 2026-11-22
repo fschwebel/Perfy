@@ -15629,10 +15629,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   report's event table, next to the Advice page's `glossary::event_line`.
 - **Search**: the readers of `EventLine::text` and of `glossary::event_kind` (`rg -n "event_kind\(|\.text\.0|
   event_rows\(" crates/perfy/src`): Advice (uses `event_line`), Sessions & events (`sessions::row_text`, fixed),
-  the report (fixed), Bottlenecks (`timeline::event_texts`, open).
+  the report (fixed), Bottlenecks (`timeline::event_texts`, fixed by item 397), Compare's anchors
+  (`compare::anchor_label`, fixed by item 397).
 - **Regression test**: `perfy` `ui_sessions` `sessions_are_listed_newest_first_with_the_events_in_both_themes`
   (fails before the fix: "Annotation: note: new cooler"), and the report golden `report-documents.md` (the run
   line).
 - **Instances**:
   - 2026-11-22 (item 387): `sessions::row_text` and the report's event table (fixed). Bottlenecks' event list
     (`pages::timeline::event_texts`) still writes `glossary::event_kind` and the service's text (open: `timeline.rs`).
+  - 2026-11-22 (item 397): fixed in Bottlenecks' event list and the hover text of its Events lane (`timeline.rs`), and
+    in Compare's change list (`compare::anchor_label`: an annotation or run anchor read "Annotation: note: ...").
+    Searched: the readers of `glossary::event_kind` outside `glossary` are now none; Advice, Sessions & events, the
+    report, Bottlenecks and Compare word an event through `glossary::event_line`. Tests: `ui_timeline`
+    `annotations_and_runs_read_as_on_the_advice_page_in_both_themes`, `timeline::built_tests`
+    `the_events_lane_words_annotations_and_runs_as_the_lists_do`, `ui_compare`
+    `an_annotation_anchor_reads_as_a_note_in_both_themes`.
