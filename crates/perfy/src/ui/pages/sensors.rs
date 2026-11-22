@@ -2763,72 +2763,100 @@ mod tests {
         assert!(shown_value(&comma, "gpu.0.vram", "", "inf MiB").is_some());
     }
 
+    /// The keys the collector and the agent write (`perfy_collect::inventory`,
+    /// `perfy_collector::agent_hub::merge_facts`), with instance 0 of the indexed ones; kept by hand.
+    const WRITTEN_KEYS: &[&str] = &[
+        "bios.vendor",
+        "bios.version",
+        "bios.date",
+        "system.manufacturer",
+        "system.product",
+        "system.sku",
+        "board.manufacturer",
+        "board.product",
+        "smbios.error",
+        "oemtool.dell.dcu",
+        "oemtool.error",
+        "oemtool.service_error",
+        "cpu.name",
+        "cpu.microcode",
+        "cpu.vendor",
+        "cpu.model",
+        "cpu.hybrid",
+        "microcode.error",
+        "x3d.service",
+        "x3d.service_start",
+        "x3d.driver",
+        "x3d.driver_state",
+        "x3d.error",
+        "memory.slots",
+        "memory.count",
+        "memory.slot.0.locator",
+        "memory.0.configured_speed",
+        "memory.0.locator",
+        "memory.0.bank",
+        "memory.0.type",
+        "memory.0.size",
+        "memory.0.speed",
+        "memory.0.configured_voltage",
+        "memory.0.part_number",
+        "pagefile.mode",
+        "pagefile.config",
+        "pagefile.files",
+        "pagefile.error",
+        "display.count",
+        "display.0.vertical_range",
+        "display.0.mode",
+        "display.0.refresh_rates",
+        "display.0.vrr",
+        "display.error",
+        "gpu.count",
+        "gpu.0.resizable_bar",
+        "gpu.0.device",
+        "gpu.0.vram",
+        "gpu.0.bar_max",
+        "gpu.0.kind",
+        "gpu.0.name",
+        "gpu.error",
+        "disk.count",
+        "disk.0.model",
+        "disk.0.class",
+        "disk.0.bus",
+        "disk.0.volumes",
+        "disk.0.system",
+        "net.count",
+        "net.0.alias",
+        "net.0.entity",
+        "net.error",
+        "power.plan",
+        "power.plan_guid",
+        "power.error",
+        "vbs.state",
+        "hvci.state",
+        "vbs.error",
+        "wsl.config",
+        "path.entries",
+        "path.writable",
+        "path.service_writable",
+        "path.missing",
+        "path.000.dir",
+        "path.000.acl",
+        "path.000.parent",
+        "path.000.parent_acl",
+        "path.error",
+        "game_mode",
+        "game_bar",
+        "bitlocker.c",
+        "not_available.game_mode",
+        "not_available.bitlocker",
+    ];
+
     /// LUI-29 (BC-262, class of `model::tests::labels_name_catalogue_metrics`): every key the collector and the
-    /// agent write (`perfy_collect::inventory`, `perfy_collector::agent_hub::merge_facts`) is named in words (no
-    /// underscore, a capital first letter, instances numbered from 1) and belongs to a group other than "Other".
+    /// agent write ([`WRITTEN_KEYS`]) is named in words (no underscore, a capital first letter, instances numbered
+    /// from 1) and belongs to a group other than "Other".
     #[test]
     fn every_inventory_key_the_collector_writes_is_named_and_grouped() {
-        let keys = [
-            "bios.vendor",
-            "bios.version",
-            "bios.date",
-            "system.manufacturer",
-            "system.product",
-            "system.sku",
-            "board.manufacturer",
-            "board.product",
-            "smbios.error",
-            "oemtool.dell.dcu",
-            "oemtool.error",
-            "oemtool.service_error",
-            "cpu.name",
-            "cpu.microcode",
-            "microcode.error",
-            "x3d.service",
-            "x3d.service_start",
-            "x3d.driver",
-            "x3d.driver_state",
-            "x3d.error",
-            "memory.slots",
-            "memory.count",
-            "memory.slot.0.locator",
-            "memory.0.configured_speed",
-            "pagefile.mode",
-            "pagefile.config",
-            "pagefile.files",
-            "pagefile.error",
-            "display.count",
-            "display.0.vertical_range",
-            "display.error",
-            "gpu.count",
-            "gpu.0.resizable_bar",
-            "gpu.error",
-            "disk.count",
-            "disk.0.model",
-            "net.count",
-            "net.0.alias",
-            "net.0.entity",
-            "net.error",
-            "power.plan",
-            "power.plan_guid",
-            "power.error",
-            "vbs.state",
-            "hvci.state",
-            "vbs.error",
-            "wsl.config",
-            "path.entries",
-            "path.writable",
-            "path.service_writable",
-            "path.missing",
-            "path.000.dir",
-            "path.error",
-            "game_mode",
-            "game_bar",
-            "bitlocker.c",
-            "not_available.game_mode",
-            "not_available.bitlocker",
-        ];
-        for key in keys {
+        for &key in WRITTEN_KEYS {
             let name = inventory_key_name(key);
             assert!(
                 name.chars().next().is_some_and(char::is_uppercase) && !name.contains('_'),
@@ -2847,6 +2875,69 @@ mod tests {
         );
         assert_eq!(inventory_key_name("bitlocker.d"), "BitLocker D:");
         assert_eq!(inventory_key_name("gpu.error"), "GPU error");
+    }
+
+    /// Item 402 (TC-A5, the class of REL-F25): every inventory key the Advice reads (the literals of its `get`, `need`
+    /// and `note` calls and of its `..._key = format!(..)` bindings, outside its tests) is one of [`WRITTEN_KEYS`]: a
+    /// rule branch that waits for a key nothing writes is reached only by tests that feed the key by hand. A `{..}`
+    /// placeholder matches any instance.
+    #[test]
+    fn every_inventory_key_the_advice_reads_is_written() {
+        // REL-F25 (W6-F05): read, and written by nothing yet; an entry leaves with its fix.
+        const NOT_WRITTEN: [&str; 2] = ["power.mode", "disk.{i}.nand"];
+        let written = |key: &str| {
+            let read: Vec<&str> = key.split('.').collect();
+            WRITTEN_KEYS.iter().any(|w| {
+                let w: Vec<&str> = w.split('.').collect();
+                w.len() == read.len()
+                    && read
+                        .iter()
+                        .zip(&w)
+                        .all(|(r, w)| r == w || r.starts_with('{'))
+            })
+        };
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../perfy-analyze/src/advice");
+        let mut read = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(dir)
+            .expect("the Advice sources")
+            .flatten()
+        {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if !file.ends_with(".rs") || file.ends_with("_tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).expect("an Advice source");
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            for marker in ["get(", "need(", "note(", "key = format!("] {
+                for (at, _) in code.match_indices(marker) {
+                    let rest = code.get(at + marker.len()..).unwrap_or_default();
+                    let rest = rest.strip_prefix("&format!(").unwrap_or(rest);
+                    let Some(key) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) else {
+                        continue;
+                    };
+                    let shaped = key.contains(['.', '_'])
+                        && key.chars().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || "._{}".contains(c)
+                        });
+                    if shaped {
+                        read.insert(key.to_owned());
+                    }
+                }
+            }
+        }
+        let unwritten: Vec<&String> = read
+            .iter()
+            .filter(|k| !written(k) && !NOT_WRITTEN.contains(&k.as_str()))
+            .collect();
+        assert_eq!(
+            unwritten,
+            Vec::<&String>::new(),
+            "read by the Advice, written by nothing"
+        );
+        for key in NOT_WRITTEN {
+            assert!(read.contains(key) && !written(key), "{key}: stale entry");
+        }
     }
 
     #[test]

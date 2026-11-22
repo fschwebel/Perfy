@@ -203,6 +203,11 @@ Rules per tier:
   - `check(name, cases, |rng, case| ...)`: deterministic property runner (DEC-77). `Rng` is xoshiro256** seeded
     through SplitMix64, with helpers for ranges, edge-biased integers (`edgy_i64`) and random bytes. The base seed
     is derived from the property name, so runs are reproducible; a failure panics with the seed and the case index.
+    The Advice properties (`perfy-analyze` `tests/advice.rs`, `tests/workload_advice.rs`; item 402) check across
+    every item, on random inputs that include D12-D14's CPU telemetry and reach the RAM, VRAM and GPU purchases: no
+    alert or advised item without a step, a certainty for each day-0 conclusion, plain wording, no "NaN" or "inf" in
+    a text, no share above 100 %, and no purchase from an item shown as information or lacking evidence. A known
+    defect is left out by a short list in the test that names it, until its fix.
 - **Dev-dependencies**: only `egui_kittest` (`default-features = false`; no `wgpu`, `snapshot` or `eframe` feature).
   `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (DEC-77). Dev-dependencies need cargo-vet
   `safe-to-run`; build scripts and proc-macros need `safe-to-deploy` (AGENTS.md §7).

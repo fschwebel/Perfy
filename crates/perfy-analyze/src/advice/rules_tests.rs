@@ -1404,11 +1404,47 @@ fn d2_steps_name_the_events_the_stability_watch_counts() {
     assert!(!LogProvider::WheaLogger.counts(17));
 }
 
+/// Item 402 (TC-A4): D4's sizing step followed (a custom page file of the sizes it gives, read from the step) leaves no
+/// sizing step and says the page file is large enough. The first half of a follow-the-advice test: whether D4 then
+/// clears is REL-F01.
 #[test]
-fn d4_keeps_a_large_enough_custom_pagefile() {
-    let s = pagefile("custom", "C:\\pagefile.sys 20480 40960");
-    let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
-    assert!(!item.actions.iter().any(|a| a.contains("fixed pagefile")));
+fn d4_gives_no_sizing_step_once_its_sizes_are_set() {
+    let t = memory(81_940_000_000, 3_600, 0);
+    let before = d4(Inv(Some(&pagefile("automatic", "?:\\pagefile.sys"))), &t);
+    let step = before
+        .actions
+        .iter()
+        .find(|a| a.contains(" as the initial size"))
+        .expect("a sizing step");
+    let mib = |marker: &str| -> u64 {
+        let head = step.split(marker).next().unwrap_or_default();
+        head.rsplit(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .expect("MiB")
+    };
+    let config = format!(
+        "C:\\pagefile.sys {} {}",
+        mib(" as the initial size"),
+        mib(" as the maximum")
+    );
+    let after = d4(Inv(Some(&pagefile("custom", &config))), &t);
+    assert!(
+        after
+            .actions
+            .iter()
+            .all(|a| !a.contains(" as the initial size")),
+        "{:?}",
+        after.actions
+    );
+    assert!(
+        after
+            .notes
+            .iter()
+            .any(|n| n.starts_with("The custom page file already has an initial size of at least")),
+        "{:?}",
+        after.notes
+    );
 }
 
 #[test]

@@ -2099,4 +2099,118 @@ mod tests {
         assert_eq!(first(0.0), Some(79));
         assert_eq!(first(30e6), None);
     }
+
+    /// Item 402 (TC-A3): the five tags that Advice items read (GAME.disk, X.nvme, BUILD.vmcap, D7, X.network,
+    /// VR.airlink) and that no test produced, each at its threshold and below it or outside its gate. The VM cap is
+    /// injected, so the case holds whatever default cap applies when none is read.
+    #[test]
+    fn the_tags_advice_items_read_hold_at_their_threshold_and_only_inside_their_gate() {
+        use crate::score::FrameView;
+        use crate::signals::NetSignals;
+        use crate::workload::{WorkloadDecision, WorkloadRule};
+        let inv = Inventory::reference_machine();
+        // The reference machine's disk 0 is an NVMe drive, disk 1 a hard disk, and interface 0 its Wi-Fi.
+        let input = |disk: Option<DiskSignals>, net: Option<NetSignals>, vm_working_set| {
+            let mut i = SecondInput::empty(Timestamp::from_secs(1));
+            i.disks.extend(disk);
+            i.nets.extend(net);
+            i.mem.vm_cap_bytes = Some(20_000_000_000);
+            i.mem.vm_working_set_bytes = vm_working_set;
+            i
+        };
+        let vm = |bytes: u64| vec![input(None, None, Some(bytes)); 60];
+        let hdd = DiskSignals {
+            disk: 1,
+            read_latency_ms: Some(50.0),
+            ..DiskSignals::default()
+        };
+        let hdd = input(Some(hdd), None, None);
+        let nvme = |events: u64| {
+            let d = DiskSignals {
+                disk: 0,
+                nvme_thermal_events: Some(events),
+                ..DiskSignals::default()
+            };
+            input(Some(d), None, None)
+        };
+        let wifi = |rssi_dbm: Option<f64>, tx_bytes_per_s: Option<f64>| {
+            let n = NetSignals {
+                interface: 0,
+                rssi_dbm,
+                tx_bytes_per_s,
+                ..NetSignals::default()
+            };
+            input(None, Some(n), None)
+        };
+        let frames = |p99: f64| FrameView {
+            f: 10.0,
+            c: None,
+            g: None,
+            gpu_busy: None,
+            cpu_wait: None,
+            p99: Some(p99),
+            fps: None,
+            sync_interval: None,
+            dropped: None,
+        };
+        let vr = WorkloadDecision {
+            workload: Workload::Vr,
+            rule: WorkloadRule::Other,
+            members: Vec::new(),
+        };
+        // The gates: none; frames of 10 ms with a p99 of 25 ms (stutter) and of 15 ms; NET ON on the Wi-Fi; VR.
+        let gates: [(Option<FrameView>, Option<&WorkloadDecision>, &[usize]); 5] = [
+            (None, None, &[]),
+            (Some(frames(25.0)), None, &[]),
+            (Some(frames(15.0)), None, &[]),
+            (None, None, &[0]),
+            (None, Some(&vr), &[]),
+        ];
+        let tx = wifi(None, Some(AIR_LINK_BPS / 8.0));
+        // The tag, the seconds, the gate, and the seconds in which the tag holds.
+        let rows: [(Tag, Vec<SecondInput>, usize, Vec<usize>); 11] = [
+            (Tag::VmAtCap, vm(19_000_000_000), 0, vec![59]),
+            (Tag::VmAtCap, vm(18_800_000_000), 0, vec![]),
+            (Tag::StutterDisk, vec![hdd.clone()], 1, vec![0]),
+            (Tag::StutterDisk, vec![hdd], 2, vec![]),
+            (Tag::NvmeThermal, vec![nvme(3), nvme(4)], 0, vec![1]),
+            (Tag::NvmeThermal, vec![nvme(3), nvme(3)], 0, vec![]),
+            (Tag::WifiDegraded, vec![wifi(Some(-68.0), None)], 3, vec![0]),
+            (Tag::WifiDegraded, vec![wifi(Some(-66.0), None)], 3, vec![]),
+            (Tag::WifiDegraded, vec![wifi(Some(-68.0), None)], 0, vec![]),
+            (Tag::AirLink, vec![tx.clone()], 4, vec![0]),
+            (Tag::AirLink, vec![tx], 0, vec![]),
+        ];
+        for (n, (tag, seconds, gate, expected)) in rows.into_iter().enumerate() {
+            let (frames, workload, net_on) = gates[gate];
+            let ctx = ScoreContext {
+                inv: &inv,
+                wan_bps: None,
+                workload,
+                frames,
+                frames_applicable: false,
+                vram: &[],
+                render_gpu: inv.dgpu(),
+                model_gpu: inv.dgpu(),
+            };
+            let capped = CappedTest::default();
+            let mut st = TagState::new();
+            let held: Vec<usize> = (0..seconds.len())
+                .filter(|s| {
+                    let ti = TagInputs {
+                        input: &seconds[*s],
+                        ctx: &ctx,
+                        top: None,
+                        cpu_all_smoothed: None,
+                        capped: &capped,
+                        vram: &[],
+                        gpu_on: &[],
+                        net_on,
+                    };
+                    st.evaluate(&ti).0.contains(tag)
+                })
+                .collect();
+            assert_eq!(held, expected, "row {n}: {}", tag.name());
+        }
+    }
 }

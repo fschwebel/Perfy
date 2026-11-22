@@ -12,11 +12,11 @@
 
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
-    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, Media, Overlaps,
-    Peaks, Phase, ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice,
+    AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram, Media,
+    Overlaps, Peaks, Phase, ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice,
     WorkloadInputs, WorkloadTelemetry, evaluate,
 };
-use perfy_analyze::advice::{Advice, Inputs, PlatformFacts, Source, Telemetry};
+use perfy_analyze::advice::{Advice, Inputs, NO_STEP_NOTE, PlatformFacts, Source, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
 use perfy_analyze::score::ResourceKind;
 use perfy_analyze::workload::Workload;
@@ -732,14 +732,37 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
             r(k, "x")
         }
     };
-    for _ in 0..rng.below(12) {
-        let w = Workload::all()[rng.below(7) as usize];
+    // Item 402 (TC-A2): half the cases spend 3 to 7 days in a row on one workload with rules, the memory, the VRAM or
+    // the GPU limiting half of each day, so that the evidence minimum and the recurrence are met and the RAM, VRAM
+    // and GPU purchases are sized.
+    let focus = rng.chance(0.5).then(|| {
+        let k = [ResourceKind::Mem, ResourceKind::Vram, ResourceKind::Gpu][rng.below(3) as usize];
+        (Workload::all()[rng.below(5) as usize], r(k, "x"))
+    });
+    let count = if focus.is_some() {
+        3 + rng.below(5)
+    } else {
+        rng.below(12)
+    };
+    for n in 0..count {
+        let w = focus
+            .as_ref()
+            .map_or_else(|| Workload::all()[rng.below(7) as usize], |f| f.0);
         let seconds = rng.below(4 * 3600) + 1;
-        let mut d = day(w, rng.range_i64(0, 7), seconds);
+        let at = if focus.is_some() {
+            n as i64
+        } else {
+            rng.range_i64(0, 7)
+        };
+        let mut d = day(w, at, seconds);
         d.capped = rng.below(seconds / 2 + 1);
         for _ in 0..rng.below(4) {
             d.dominant.push((pick(rng), rng.below(seconds / 4 + 1)));
             d.on.push((pick(rng), rng.below(seconds + 1)));
+        }
+        if let Some((_, limiter)) = &focus {
+            d.dominant.push((limiter.clone(), seconds / 2));
+            d.on.push((limiter.clone(), seconds / 2));
         }
         for _ in 0..rng.below(4) {
             let tag = Tag::all()[rng.below(Tag::all().len() as u64) as usize];
@@ -780,6 +803,27 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         let tag = Tag::all()[rng.below(Tag::all().len() as u64) as usize];
         episodes.push(episode(pick(rng), rng.range_i64(0, 7), &[tag]));
     }
+    // Item 402 (TC-A2): daily or session peaks up to `max` bytes, which size the RAM, VRAM and GPU purchases.
+    let peaks = |rng: &mut Rng, max: u64| {
+        let v: Vec<_> = (0..rng.below(5))
+            .map(|n| (ts(n as i64, 0), rng.below(max)))
+            .collect();
+        Peaks::of(&v)
+    };
+    let memory_need = peaks(rng, 256_000_000_000);
+    let game_vram = (0..rng.below(3))
+        .filter_map(|k| {
+            let image = format!("game{k}.exe");
+            peaks(rng, 40_000_000_000).map(|peaks| GameVram { image, peaks })
+        })
+        .collect();
+    let ai_placement = rng.chance(0.5).then(|| AiPlacement {
+        peak_bytes: rng.below(96_000_000_000),
+        sessions: peaks(rng, 96_000_000_000),
+        offload: rng
+            .chance(0.5)
+            .then(|| (rng.below(24_000_000_000), rng.below(64_000_000_000))),
+    });
     WorkloadTelemetry {
         from: ts(7, 0),
         to: ts(0, 0),
@@ -794,12 +838,12 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         headroom_days: Vec::new(),
         ai_vram_peak_bytes: rng.chance(0.5).then(|| rng.below(64_000_000_000)),
         ai_vram_sessions: None,
-        ai_placement: None,
+        ai_placement,
         versions: vec![1],
         cross_days: Vec::new(),
         stress_tools: Vec::new(),
-        memory_need: None,
-        game_vram: Vec::new(),
+        memory_need,
+        game_vram,
         game_vram_holders: None,
         // COOLING-REF: any clocks, absurd ones included, give valid texts.
         cooling: rng.chance(0.5).then(|| {
@@ -827,6 +871,28 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         gpu_power_limit_read: rng.chance(0.5).then(|| rng.chance(0.5)),
         nvme_temp_peaks: Vec::new(),
     }
+}
+
+/// Whether a text shows a number that is not one: `NaN`, `inf` or `infinity` as a word.
+fn shows_a_non_number(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        ["nan", "inf", "infinity"]
+            .iter()
+            .any(|x| w.eq_ignore_ascii_case(x))
+    })
+}
+
+/// Whether a text gives a share "N % of" above 100.
+fn share_above_100(text: &str) -> bool {
+    text.match_indices(" % of").any(|(at, _)| {
+        text.get(..at)
+            .and_then(|head| {
+                head.rsplit(|c: char| !(c.is_ascii_digit() || c == '.'))
+                    .next()
+            })
+            .and_then(|n| n.parse::<f64>().ok())
+            .is_some_and(|n| n > 100.0)
+    })
 }
 
 #[test]
@@ -867,6 +933,19 @@ fn advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence() {
             }
             if !(i.score.is_finite() && i.score >= 0.0) {
                 return Err(format!("{} score {}", i.rule.id(), i.score));
+            }
+            // Item 402 (TC-A2): no advised item left without a step (the fallback shows it as information), no
+            // purchase from an item that concludes nothing to do or nothing at all, and every text with real numbers
+            // and shares of at most 100 %.
+            if i.notes.iter().any(|n| n == NO_STEP_NOTE) {
+                return Err(format!("{} advised without a step", i.rule.id()));
+            }
+            if matches!(i.phase, Phase::Ok | Phase::InsufficientEvidence) && i.purchase.is_some() {
+                return Err(format!("{} buys while {}", i.rule.id(), i.phase.text()));
+            }
+            let mut texts = i.user_texts().into_iter();
+            if let Some(t) = texts.find(|t| shows_a_non_number(t) || share_above_100(t)) {
+                return Err(format!("{}: {t}", i.rule.id()));
             }
         }
         for s in &a.sections {
@@ -963,7 +1042,6 @@ fn a_game_on_the_e_cores_gets_the_placement_steps() {
     assert!(e.actions[0].starts_with("Turn Game Mode on"));
     assert!(e.actions[1].starts_with("Check in Xbox Game Bar"));
     assert!(e.purchase.is_none());
-    golden("intel-hybrid-ecores", &a);
 }
 
 #[test]

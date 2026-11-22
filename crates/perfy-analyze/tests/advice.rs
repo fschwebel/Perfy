@@ -13,13 +13,13 @@
 use perfy_analyze::advice::cause::EpisodeStats;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::inputs::{
-    CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, EpisodeDays,
-    IgpuUse, LatestFill, LinkKind, LogProvider, MemorySummary, NetworkSummary, PowerLimitSummary,
-    SocVoltageSummary, SystemLogEvent,
+    AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites,
+    EpisodeDays, IgpuUse, LatestFill, LinkKind, LogProvider, MemorySummary, NetworkSummary,
+    PowerLimitSummary, SocVoltageSummary, SystemLogEvent,
 };
 use perfy_analyze::advice::{
-    Advice, ChangeEvent, Check, CpuTelemetry, Inputs, PlatformFacts, RuleId, Severity, Source,
-    State, Telemetry, evaluate, evaluate_with,
+    Advice, ChangeEvent, Check, CpuTelemetry, Inputs, NO_STEP_NOTE, PlatformFacts, RuleId,
+    Severity, Source, State, Telemetry, evaluate, evaluate_with,
 };
 use perfy_analyze::workload::Workload;
 use perfy_model::inventory::{Item, Snapshot};
@@ -1338,6 +1338,62 @@ struct Case {
     items: Vec<Item>,
     changes: Vec<ChangeEvent>,
     telemetry: Telemetry,
+    cpu: CpuTelemetry,
+}
+
+/// D12-D14's telemetry, from the pools of their own property (`cpu_rules_tests.rs`), absurd values included.
+fn random_cpu(rng: &mut Rng) -> CpuTelemetry {
+    let floats = [
+        0.0,
+        -1.0,
+        1e300,
+        f64::NAN,
+        f64::INFINITY,
+        125.0,
+        4095.875,
+        0.5,
+    ];
+    let f = |rng: &mut Rng| {
+        rng.chance(0.7)
+            .then(|| floats[usize::try_from(rng.below(8)).unwrap_or(0)])
+    };
+    let s = |rng: &mut Rng| [0, 1, 3600, u64::MAX][usize::try_from(rng.below(4)).unwrap_or(0)];
+    let at = |rng: &mut Rng| ts(rng.range_i64(-3, 9));
+    CpuTelemetry {
+        igpu_use: (0..rng.below(2))
+            .map(|_| IgpuUse {
+                gpu: pick(rng, &["0", "1", "x"]).to_owned(),
+                from: at(rng),
+                to: at(rng),
+                active_seconds: s(rng),
+                mean_3d: f(rng).unwrap_or(0.0),
+                mean_video: f(rng),
+                mean_compute: f(rng),
+                busy_days: [0, 1, 2, u32::MAX][usize::try_from(rng.below(4)).unwrap_or(0)],
+            })
+            .collect(),
+        power_limits: rng.chance(0.5).then(|| PowerLimitSummary {
+            from: at(rng),
+            to: at(rng),
+            throttle_seconds: s(rng),
+            pl1_w: f(rng),
+            pl2_w: f(rng),
+            tau_s: f(rng),
+        }),
+        ac: rng.chance(0.5).then(|| AcPower {
+            on_ac_seconds: s(rng),
+            on_battery_seconds: s(rng),
+        }),
+    }
+}
+
+/// Whether a text shows a number that is not one: `NaN`, `inf` or `infinity` as a word.
+fn shows_a_non_number(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        ["nan", "inf", "infinity"]
+            .iter()
+            .any(|x| w.eq_ignore_ascii_case(x))
+    })
 }
 
 fn random_case(rng: &mut Rng) -> Case {
@@ -1512,6 +1568,7 @@ fn random_case(rng: &mut Rng) -> Case {
             system_log,
             workload_use: None,
         },
+        cpu: random_cpu(rng),
     }
 }
 
@@ -1524,22 +1581,54 @@ fn builtin_facts() -> &'static PlatformFacts {
 
 fn eval_case(case: &Case, items: Vec<Item>) -> Advice {
     let snapshot = Snapshot::new(ts(0), items).expect("snapshot");
-    run(
-        Some(&snapshot),
-        &case.changes,
-        &case.telemetry,
-        builtin_facts(),
-    )
+    let inputs = Inputs {
+        now: ts(0),
+        inventory: Some(&snapshot),
+        changes: &case.changes,
+        telemetry: &case.telemetry,
+        facts: builtin_facts(),
+    };
+    evaluate_with(&inputs, &case.cpu)
 }
 
 /// Every cited input exists: inventory keys in the snapshot or a change event, telemetry parts present,
-/// change and System-log events among the inputs; an item that fires has evidence and a confidence.
+/// change and System-log events among the inputs; an item that fires has evidence and a confidence. Item 402
+/// (TC-A1): every case also meets the structure checks of the goldens: no alert without a step, no advised item
+/// left without a step (shown as information by the fallback), a certainty for each conclusion, plain wording and
+/// no "NaN" or "inf" in a text.
 #[test]
 fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
     perfy_testkit::prop::check("advice-cited-evidence", 3_000, |rng, _| {
         let case = random_case(rng);
         let snapshot = Snapshot::new(ts(0), case.items.clone()).expect("snapshot");
         let advice = eval_case(&case, case.items.clone());
+        let mut found: Vec<String> = advice.without_step();
+        found.extend(
+            advice
+                .without_certainty()
+                .iter()
+                .map(|n| format!("{n}: no certainty")),
+        );
+        found.extend(advice.wording_problems());
+        for item in advice.items() {
+            if item.notes.iter().any(|n| n == NO_STEP_NOTE) {
+                found.push(format!("{}: advised without a step", item.name()));
+            }
+            let texts = item.user_texts().into_iter();
+            let shown = texts.filter(|t| shows_a_non_number(t));
+            found.extend(shown.map(|t| format!("{}: {t:?}", item.name())));
+        }
+        // Known findings, left out until their fix: REL-F01, a custom page file of the advised size leaves D4 advised
+        // without a step; TC-N1, the wording check reads the setting name "Intel VT-x (Intel)" as the formula marker
+        // "x ("; TC-N2, it reads "services.msc" in D5's service step as an inventory key.
+        found.retain(|p| {
+            !(p == "D4: advised without a step"
+                || (p.contains("marker \"x (\"") && p.contains("VT-x (Intel)"))
+                || p.starts_with("D5: key services.msc"))
+        });
+        if !found.is_empty() {
+            return Err(format!("{found:?}\n{}", advice.render()));
+        }
         for item in advice.items() {
             if item.state.fires() && (item.evidence.is_empty() || item.confidence.is_none()) {
                 return Err(format!(
@@ -1561,7 +1650,11 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
                             !case.telemetry.drive_writes.is_empty()
                                 || !case.telemetry.disks.is_empty()
                         }
-                        RuleId::D12 => case.telemetry.memory.is_some(),
+                        RuleId::D12 => {
+                            case.telemetry.memory.is_some() || !case.cpu.igpu_use.is_empty()
+                        }
+                        RuleId::D13 => case.cpu.ac.is_some(),
+                        RuleId::D14 => case.cpu.power_limits.is_some(),
                         _ => false,
                     },
                     Source::Change { key, at } => {
@@ -1595,7 +1688,7 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
 #[test]
 fn rules_without_their_input_family_never_fire() {
     type Strip = fn(&mut Case);
-    let families: [(RuleId, Check, Strip); 17] = [
+    let families: [(RuleId, Check, Strip); 18] = [
         (RuleId::D1, Check::DayZero, |c| {
             c.items.retain(|i| {
                 !(i.key.starts_with("bios.")
@@ -1642,6 +1735,7 @@ fn rules_without_their_input_family_never_fire() {
         (RuleId::D13, Check::DayZero, |c| {
             c.items.retain(|i| !i.key.starts_with("cpu."))
         }),
+        (RuleId::D14, Check::DayZero, |c| c.cpu.power_limits = None),
         (RuleId::D1, Check::PostBios, |c| {
             c.changes.retain(|e| !e.key.starts_with("bios."))
         }),
@@ -1659,6 +1753,7 @@ fn rules_without_their_input_family_never_fire() {
                 items: base.items.clone(),
                 changes: base.changes.clone(),
                 telemetry: base.telemetry.clone(),
+                cpu: base.cpu.clone(),
             };
             strip(&mut case);
             let advice = eval_case(&case, case.items.clone());
@@ -1686,6 +1781,7 @@ fn advice_does_not_depend_on_input_order() {
             items: case.items.clone(),
             changes: case.changes.clone(),
             telemetry: case.telemetry.clone(),
+            cpu: case.cpu.clone(),
         };
         shuffle(rng, &mut shuffled.items);
         shuffle(rng, &mut shuffled.changes);
