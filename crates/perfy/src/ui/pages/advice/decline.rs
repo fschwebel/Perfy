@@ -1,20 +1,33 @@
 //! Declined advice items (251 ADVICE-DECLINE, DEC-208; ui.md §3.7): an item the user declined leaves the list, its
-//! count and the side-bar badge and is listed under "Declined" ("declined on 2026-11-15") until the user undoes it,
-//! or until its finding changes enough to be a different finding: another device, or a higher severity. A workload
-//! or cross-workload item has no severity, no inventory evidence and is never an alert, so it returns only when
-//! undone (T5-05).
+//! count and the side-bar badge and is listed under "Declined" ("declined on 2026-11-15; comes back by itself if
+//! ...") until the user undoes it, or until its finding changes enough to be a different finding: another device, a
+//! higher severity, or (D-18, item 393) a workload or cross-workload item that becomes advice after it was declined
+//! as an early signal or as information.
 //!
 //! A decline is kept in the window's own per-user settings (`ui.toml`, `[advice] declined`, `prefs`), keyed by the
 //! item's id (its rule and check, "D2 stability watch", "GAME.vram"), with the UTC date, a fingerprint of the devices
 //! the finding names and the finding's level. `perfy report` reads the same store.
 //!
 //! - The fingerprint (FNV-1a, 64 bits) covers the item's id and, from its inventory evidence, each device the
-//!   finding is about (`gpu.1`, `disk.0`, `memory.2`, `path.001`: a family and an instance) with the identity of that
-//!   device where the evidence carries it (a name, model, part number, PCI device, slot locator or folder). Readings
-//!   that change from one evaluation to the next (telemetry shares, facts, dates) are not in it, so that a decline
-//!   holds while the same device keeps the same finding.
-//! - The level is the severity (none or Info 0, Warning 1, Critical 2) twice, plus one for an Alert: a higher level
-//!   brings the item back; a lower one keeps it declined.
+//!   finding is about (`gpu.1`, `disk.0`, `memory.2`, `display.0`, `path.001`: a family and an instance) with the
+//!   identity of that device where the evidence carries it (a name, model, part number, PCI device, slot locator or
+//!   folder). Readings that change from one evaluation to the next (telemetry shares, facts, dates) are not in it, so
+//!   that a decline holds while the same device keeps the same finding. Inventory evidence is the one form in which
+//!   an item names a device on the wire: a workload or cross-workload item has no resource field, so its device
+//!   counts when its evidence names it (GAME.display's `display.0`, AI.membw's `memory.0`); a drive named only inside
+//!   a summary sentence (GAME.disk, X.nvme, X.hdd) is not read out of the wording, which would bring declined items
+//!   back whenever the analysis rewords them.
+//! - The level ([`level`]) of a setup check is its severity (Info 0, Warning 1, Critical 2) twice, plus one
+//!   for an Alert. A workload or cross-workload item has no severity: its level is its phase (D-18), -1 while it is
+//!   not to act on (an early signal, or information) and 0 once it is advice. A higher level brings the item back; a
+//!   lower one keeps it declined.
+//!
+//! Declines stored before item 393 keep working: their form is the same, and their level was 0 for every workload
+//! and cross-workload item, which reads as declined at the advice phase. That reading never brings back an item
+//! that stayed the same (declined as an early signal, it is still at or below the advice level); the other reading,
+//! an early signal, would bring back at its next evaluation every advised item declined before the change. An item
+//! declined as an early signal before the change therefore stays declined when it becomes advice: the stored form
+//! cannot tell. A build before item 393 refuses the level -1 and shows that item again (the safe side).
 //!
 //! A stored line that does not parse is dropped (the item shows again, the safe side).
 
@@ -34,8 +47,8 @@ pub struct Declined {
     pub date: String,
     /// The fingerprint of the finding when it was declined ([`fingerprint`]).
     pub fingerprint: u64,
-    /// The level of the finding when it was declined ([`level`]).
-    pub level: u8,
+    /// The level of the finding when it was declined ([`level`]): -1 to 5.
+    pub level: i8,
 }
 
 /// The declined items, by [`key`].
@@ -53,14 +66,26 @@ pub fn key(item: &AdviceItem) -> String {
     out
 }
 
-/// The level of a finding: the severity twice (none or Info 0, Warning 1, Critical 2), plus one for an Alert.
-pub fn level(item: &AdviceItem) -> u8 {
-    let severity = match item.severity {
-        None | Some(ItemSeverity::Info) => 0,
-        Some(ItemSeverity::Warning) => 1,
-        Some(ItemSeverity::Critical) => 2,
-    };
-    severity * 2 + u8::from(item.state == ItemState::Alert)
+/// The lowest and highest stored level.
+const LEVELS: std::ops::RangeInclusive<i8> = -1..=5;
+
+/// The level of a finding. A setup check: its severity twice (Info 0, Warning 1, Critical 2), plus one for an Alert
+/// (DEC-208). A workload or cross-workload item, which has no severity: its phase (D-18), -1 while it is not to act
+/// on (an early signal, or information) and 0 once it is advice (1 for an alert, which these items never are).
+pub fn level(item: &AdviceItem) -> i8 {
+    let alert = i8::from(item.state == ItemState::Alert);
+    match item.severity {
+        Some(severity) => {
+            let severity: i8 = match severity {
+                ItemSeverity::Info => 0,
+                ItemSeverity::Warning => 1,
+                ItemSeverity::Critical => 2,
+            };
+            severity * 2 + alert
+        }
+        None if super::to_act_on(item) => alert,
+        None => -1,
+    }
 }
 
 /// The inventory fields that name a device (its identity), whose values go into the fingerprint.
@@ -89,19 +114,29 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
     *hash = hash.wrapping_mul(0x0100_0000_01b3);
 }
 
+/// The devices of an item's inventory evidence (`gpu.1`, `path.001`), each with the identity its evidence line carries
+/// when the line is an identity field (`gpu.1.name`), in the evidence's order.
+fn devices(item: &AdviceItem) -> Vec<(&str, Option<&str>)> {
+    item.evidence
+        .iter()
+        .filter_map(|e| {
+            let k = e.source.as_str().strip_prefix("inventory ")?;
+            let (device, field) = device_of(k)?;
+            Some((
+                device,
+                IDENTITY_FIELDS.contains(&field).then_some(e.value.as_str()),
+            ))
+        })
+        .collect()
+}
+
 /// The fingerprint of a finding: its id, and the devices of its inventory evidence with their identity.
 pub fn fingerprint(item: &AdviceItem) -> u64 {
     let mut parts: Vec<String> = Vec::new();
-    for e in &item.evidence {
-        let Some(k) = e.source.as_str().strip_prefix("inventory ") else {
-            continue;
-        };
-        let Some((device, field)) = device_of(k) else {
-            continue;
-        };
+    for (device, identity) in devices(item) {
         parts.push(device.to_owned());
-        if IDENTITY_FIELDS.contains(&field) {
-            parts.push(format!("{device}={}", e.value.as_str()));
+        if let Some(identity) = identity {
+            parts.push(format!("{device}={identity}"));
         }
     }
     parts.sort();
@@ -119,6 +154,69 @@ pub fn holding<'a>(declines: &'a Declines, item: &AdviceItem) -> Option<&'a Decl
     declines
         .get(&key(item))
         .filter(|d| d.fingerprint == fingerprint(item) && level(item) <= d.level)
+}
+
+/// What brings a declined item back by itself, besides Undo (T5-05, D-18), as what follows "if it": "concerns another
+/// device" ("another folder" when its devices are PATH folders) while its fingerprint covers a device; for a setup
+/// check, "becomes more severe" below Critical and "becomes an alert" while it is none; for a workload or
+/// cross-workload item declined before it was advice, "becomes advice". `level` is the level the decline holds: the
+/// item's [`level`] when it was declined.
+pub fn returns(item: &AdviceItem, level: i8) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let devices = devices(item);
+    if !devices.is_empty() {
+        let folders = devices.iter().all(|(d, _)| d.starts_with("path."));
+        out.push(if folders {
+            "concerns another folder"
+        } else {
+            "concerns another device"
+        });
+    }
+    if item.severity.is_some() {
+        if level < 4 {
+            out.push("becomes more severe");
+        }
+        if level.rem_euclid(2) == 0 {
+            out.push("becomes an alert");
+        }
+    } else if level < 0 {
+        out.push("becomes advice");
+    }
+    out
+}
+
+/// "a", "a or b", "a, b or c".
+fn either(parts: &[&str]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+/// The hover text of "Decline" in an item's open row (T5-05, D-18): what declining does, and what brings the item back
+/// by itself ([`returns`] at the item's level now).
+pub fn hover(item: &AdviceItem) -> String {
+    let back = returns(item, level(item));
+    if back.is_empty() {
+        "Hides this item until you undo it under Declined".to_owned()
+    } else {
+        format!(
+            "Hides this item until you undo it under Declined. It also comes back by itself if it {}",
+            either(&back)
+        )
+    }
+}
+
+/// What a line under Declined says after its date (D-18): "comes back by itself if it becomes advice", or "comes back
+/// only when you undo it" when nothing else brings it back ([`returns`] at the level the decline holds).
+pub fn back_text(item: &AdviceItem, declined: &Declined) -> String {
+    let back = returns(item, declined.level);
+    if back.is_empty() {
+        "comes back only when you undo it".to_owned()
+    } else {
+        format!("comes back by itself if it {}", either(&back))
+    }
 }
 
 /// Declines `item` on `date` (`YYYY-MM-DD`, UTC); beyond [`MAX_DECLINED`] the oldest decline goes.
@@ -162,8 +260,8 @@ fn is_date(date: &str) -> bool {
         })
 }
 
-/// The stored line of a decline: "<date> <fingerprint, 16 hex digits> <level> <key>" (the key last: it may hold
-/// spaces).
+/// The stored line of a decline: "<date> <fingerprint, 16 hex digits> <level, -1 to 5> <key>" (the key last: it may
+/// hold spaces). The form is the one of DEC-208; the level -1 came with item 393 (D-18).
 pub fn line(key: &str, d: &Declined) -> String {
     format!("{} {:016x} {} {key}", d.date, d.fingerprint, d.level)
 }
@@ -188,7 +286,7 @@ pub fn parse_line(text: &str) -> Option<(String, Declined)> {
         Declined {
             date: date.to_owned(),
             fingerprint: u64::from_str_radix(fingerprint, 16).ok()?,
-            level: level.parse::<u8>().ok().filter(|l| *l <= 5)?,
+            level: level.parse::<i8>().ok().filter(|l| LEVELS.contains(l))?,
         },
     ))
 }
@@ -231,6 +329,25 @@ mod tests {
         }
     }
 
+    /// A workload item as the service sends it: no severity, telemetry evidence only.
+    fn workload(id: &str, state: ItemState) -> AdviceItem {
+        AdviceItem {
+            severity: None,
+            state,
+            evidence: vec![
+                ev(
+                    "telemetry label.role.vram",
+                    "graphics memory under pressure 6.2 % of gaming time",
+                ),
+                ev(
+                    "telemetry data period",
+                    "16 h of gaming in 4 sessions on 4 days",
+                ),
+            ],
+            ..item(id)
+        }
+    }
+
     /// DEC-208: a decline holds while the finding is the same; another device, another identity at the same place
     /// or a higher level brings the item back; changing readings and a lower level do not.
     #[test]
@@ -262,6 +379,147 @@ mod tests {
         assert!(holding(&declines, &item("D6")).is_none(), "another item");
     }
 
+    /// D-18: a workload or cross-workload item declined as an early signal (or as information) holds while it stays
+    /// one and comes back once it is advice; declined as advice, it holds whatever its phase. Readings that change
+    /// keep it declined.
+    #[test]
+    fn a_workload_item_declined_before_it_was_advice_comes_back_once_it_is() {
+        let mut declines = Declines::new();
+        let early = workload("GAME.vram", ItemState::EarlySignal);
+        assert_eq!(level(&early), -1);
+        decline(&mut declines, &early, "2026-11-15");
+        assert!(
+            holding(&declines, &early).is_some(),
+            "the same early signal"
+        );
+        let mut readings = early.clone();
+        readings.evidence[0].value =
+            Line("graphics memory under pressure 9 % of gaming time".to_owned());
+        readings.summary = Line("Another wording.".to_owned());
+        assert!(holding(&declines, &readings).is_some(), "readings change");
+        let information = workload("GAME.vram", ItemState::Ok);
+        assert!(holding(&declines, &information).is_some(), "information");
+        let advised = workload("GAME.vram", ItemState::Advised);
+        assert_eq!(level(&advised), 0);
+        assert!(holding(&declines, &advised).is_none(), "advice now");
+        let mut declines = Declines::new();
+        decline(&mut declines, &advised, "2026-11-15");
+        assert!(holding(&declines, &advised).is_some(), "the same advice");
+        assert!(
+            holding(&declines, &early).is_some(),
+            "back to an early signal"
+        );
+    }
+
+    /// D-18: a decline stored before the phase was part of the level (level 0 for every workload item) reads as declined
+    /// at the advice phase: it holds for the item as an early signal and as advice, so that an item declined while it
+    /// stayed the same never comes back.
+    #[test]
+    fn a_decline_stored_before_the_phase_reads_as_declined_at_the_advice_phase() {
+        let early = workload("GAME.vram", ItemState::EarlySignal);
+        let stored = format!("2026-11-15 {:016x} 0 GAME.vram", fingerprint(&early));
+        let (key, d) = parse_line(&stored).expect("the former form reads");
+        let declines: Declines = [(key, d)].into();
+        assert!(holding(&declines, &early).is_some(), "an early signal");
+        assert!(
+            holding(&declines, &workload("GAME.vram", ItemState::Advised)).is_some(),
+            "advice"
+        );
+    }
+
+    /// DEC-208 and D-18: a workload item whose inventory evidence names a device comes back when it names another one
+    /// (GAME.display on another display); its phase and the device together.
+    #[test]
+    fn a_workload_item_that_names_another_device_comes_back() {
+        let on = |display: &str| AdviceItem {
+            evidence: vec![ev(
+                &format!("inventory {display}.mode"),
+                "3840x2160 60.00 Hz",
+            )],
+            ..workload("GAME.display", ItemState::Advised)
+        };
+        let mut declines = Declines::new();
+        decline(&mut declines, &on("display.0"), "2026-11-15");
+        assert!(holding(&declines, &on("display.0")).is_some());
+        assert!(
+            holding(&declines, &on("display.1")).is_none(),
+            "another display"
+        );
+    }
+
+    /// T5-05, D-18: the hover text of "Decline" and the Declined line say what brings an item back by itself, and only
+    /// what can: another device (a folder for PATH folders), a higher severity, an alert, advice.
+    #[test]
+    fn the_texts_say_what_brings_an_item_back() {
+        let setup = item("D11");
+        assert_eq!(
+            hover(&setup),
+            "Hides this item until you undo it under Declined. It also comes back by itself if it concerns another \
+             device, becomes more severe or becomes an alert"
+        );
+        let critical_alert = AdviceItem {
+            severity: Some(ItemSeverity::Critical),
+            state: ItemState::Alert,
+            evidence: Vec::new(),
+            ..item("D2 stability watch")
+        };
+        assert_eq!(
+            hover(&critical_alert),
+            "Hides this item until you undo it under Declined"
+        );
+        let warning_alert = AdviceItem {
+            state: ItemState::Alert,
+            evidence: Vec::new(),
+            ..item("D6")
+        };
+        assert_eq!(
+            returns(&warning_alert, level(&warning_alert)),
+            ["becomes more severe"]
+        );
+        let critical = AdviceItem {
+            severity: Some(ItemSeverity::Critical),
+            ..item("D11")
+        };
+        assert_eq!(
+            returns(&critical, level(&critical)),
+            ["concerns another device", "becomes an alert"]
+        );
+        let path = AdviceItem {
+            evidence: vec![
+                ev("inventory path.001.dir", "C:\\Tools"),
+                ev("inventory path.002.dir", "C:\\Bin"),
+            ],
+            ..item("D8")
+        };
+        assert_eq!(returns(&path, level(&path))[0], "concerns another folder");
+        let early = workload("BUILD.cpu", ItemState::EarlySignal);
+        assert_eq!(
+            hover(&early),
+            "Hides this item until you undo it under Declined. It also comes back by itself if it becomes advice"
+        );
+        let advised = workload("BUILD.cpu", ItemState::Advised);
+        assert_eq!(
+            hover(&advised),
+            "Hides this item until you undo it under Declined"
+        );
+        let mut declines = Declines::new();
+        decline(&mut declines, &early, "2026-11-15");
+        let d = holding(&declines, &early).expect("declined");
+        assert_eq!(
+            back_text(&early, d),
+            "comes back by itself if it becomes advice"
+        );
+        decline(&mut declines, &advised, "2026-11-15");
+        let d = holding(&declines, &advised).expect("declined");
+        assert_eq!(back_text(&advised, d), "comes back only when you undo it");
+        decline(&mut declines, &setup, "2026-11-15");
+        let d = holding(&declines, &setup).expect("declined");
+        assert_eq!(
+            back_text(&setup, d),
+            "comes back by itself if it concerns another device, becomes more severe or becomes an alert"
+        );
+    }
+
     #[test]
     fn devices_are_read_from_inventory_keys() {
         assert_eq!(device_of("gpu.1.bar_max"), Some(("gpu.1", "bar_max")));
@@ -287,8 +545,13 @@ mod tests {
         assert_eq!(text, "2026-11-15 0123456789abcdef 3 D2 stability watch");
         assert_eq!(
             parse_line(&text),
-            Some(("D2 stability watch".to_owned(), d))
+            Some(("D2 stability watch".to_owned(), d.clone()))
         );
+        // D-18: a workload item declined as an early signal.
+        let early = Declined { level: -1, ..d };
+        let text = line("GAME.vram", &early);
+        assert_eq!(text, "2026-11-15 0123456789abcdef -1 GAME.vram");
+        assert_eq!(parse_line(&text), Some(("GAME.vram".to_owned(), early)));
         for bad in [
             "",
             "2026-11-15",
@@ -297,6 +560,8 @@ mod tests {
             "2026-11-15 0123456789abcdeg 3 D1",
             "2026-11-15 0123456789abcde 3 D1",
             "2026-11-15 0123456789abcdef 9 D1",
+            "2026-11-15 0123456789abcdef -2 D1",
+            "2026-11-15 0123456789abcdef 6 D1",
             "2026-11-15 0123456789abcdef x D1",
             "20261115xx 0123456789abcdef 3 D1",
             "2026-11-15 0123456789abcdef 3 D\u{7}1",

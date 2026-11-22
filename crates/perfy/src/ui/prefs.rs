@@ -410,7 +410,8 @@ pub struct ViewState {
     /// ui.md §3.8.1): the line stays hidden while every limitation is one of them.
     pub support_dismissed: std::collections::BTreeSet<String>,
     /// The declined advice items (`[advice] declined`, DEC-208, `pages::advice::decline`): one string each, "<UTC
-    /// date> <fingerprint> <level> <item id>"; a string that does not parse is dropped.
+    /// date> <fingerprint> <level> <item id>", the level from -1 (a workload item declined before it was advice, D-18)
+    /// to 5; a string that does not parse is dropped.
     pub advice_declined: crate::ui::pages::advice::decline::Declines,
 }
 
@@ -1164,6 +1165,8 @@ mod tests {
             advice_declined: [
                 ("D2 stability watch".to_owned(), d("2026-11-15", 7, 0)),
                 ("GAME.vram".to_owned(), d("2026-11-14", u64::MAX, 3)),
+                // D-18: a workload item declined as an early signal.
+                ("BUILD.cpu".to_owned(), d("2026-11-13", 9, -1)),
             ]
             .into(),
             ..ViewState::default()

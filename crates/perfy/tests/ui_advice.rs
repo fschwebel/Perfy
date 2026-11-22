@@ -1,9 +1,10 @@
 //! Behaviour tests of the Advice page through AccessKit (docs/design/ui.md §3.7, §6, DEC-210, DEC-203, DEC-207), in
 //! dark and light themes, with the in-memory trace source answering the collector's documents (`common::docs`): the
 //! one-line header, the ranked list of the items to act on across sections, a row expanding in place, the section
-//! chips and their counts, the cause and episodes lifted into a row, the collapsed groups (information, early
-//! signals, all good, not enough data, details), not-applicable items left out, hostile data, and a golden of the
-//! page's text (UIR-42).
+//! chips and their counts, a closed row's finding (the summary's first sentence) and the cause and episodes of an
+//! open row (D-19), the empty list's recorded history (D-20), the collapsed groups (information, early signals, all
+//! good, not enough data, details), not-applicable items left out, hostile data, and a golden of the page's text
+//! (UIR-42).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -242,10 +243,11 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
     }
 }
 
-/// DEC-206: an item's cause and episodes are lifted into its row's finding and into lines of their own when it is
-/// open, and are not repeated among its other evidence. In both themes.
+/// D-19 (DEC-210 until item 393): a closed row's finding is the first sentence of its summary, also for an item with
+/// a cause and episodes, which are lines of their own in the open row only and are not repeated among its other
+/// evidence. In both themes.
 #[test]
-fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
+fn a_closed_row_says_what_was_found_and_the_open_row_its_cause_and_when_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = advice_harness(look);
         // T5-24: the episode's UTC time in the page's local time, as the page's other times.
@@ -253,11 +255,12 @@ fn the_cause_and_when_are_lifted_into_the_row_in_both_themes() {
         let local = profile(look).date_time(at);
         assert_eq!(
             value_of(&h, "X.commit finding"),
-            format!(
-                "model-runner.exe 64 % of the commit charge, unattributed 9 %; Local AI 100 %; 3 times on 3 days, 36 \
-                 min in all; longest 14 min on {local}"
-            )
+            "Windows' commit limit (RAM plus the page file) was nearly reached in 36 min of 3.0 h of use over 3 days \
+             from 2026-10-02 to 2026-10-04 (by workload: local AI use 100 %); during that time the RAM itself did not \
+             run short."
         );
+        assert!(!has_value(&h, "X.commit cause"), "closed");
+        assert!(!has_value(&h, "X.commit when"), "closed");
         click(&mut h, "Commit limit nearly reached while RAM was free");
         assert_eq!(
             value_of(&h, "X.commit cause"),
@@ -526,6 +529,114 @@ fn nothing_to_act_on_is_said_in_both_themes() {
         let h = reply_harness(reply, look);
         assert_eq!(value_of(&h, "Advice count"), "0 to act on");
         assert_eq!(value_of(&h, "Advice list"), "Nothing to act on now");
+        // D-20: a service without the store's span (this trace) adds nothing.
+        assert!(!has_value(&h, "Advice history"));
+    }
+}
+
+/// The fixture with nothing to act on: its alerts and advice passed.
+fn nothing_to_act_on() -> AdviceReply {
+    let mut reply = docs::advice();
+    for item in reply
+        .day0
+        .iter_mut()
+        .chain(reply.workloads.iter_mut().flat_map(|w| w.items.iter_mut()))
+        .chain(reply.cross.iter_mut())
+    {
+        if matches!(item.state, ItemState::Alert | ItemState::Advised) {
+            item.state = ItemState::Ok;
+        }
+    }
+    reply
+}
+
+/// A store whose oldest data is `hours` before the fixture's evaluation, as the service tells it (protocol 8).
+fn recorded_for(hours: i64) -> perfy_wire::settings::HistorySpan {
+    let at = perfy_model::time::Timestamp::from_secs(docs::AT);
+    let start = perfy_model::time::Timestamp::from_secs(docs::AT - hours * 3600);
+    perfy_wire::settings::HistorySpan {
+        now: at,
+        raw: Some(start),
+        minute: Some(start),
+        history: Some(start),
+    }
+}
+
+/// The Advice page over `reply`, with the service telling the store's span (`span`) and the history size (`choice`,
+/// else the trace's default), a few frames after the page opened: the page asks for the span itself (D-20).
+fn span_harness(
+    reply: AdviceReply,
+    span: perfy_wire::settings::HistorySpan,
+    choice: Option<perfy_model::retention::Choice>,
+    look: Look,
+) -> H {
+    let mut source = trace_source()
+        .with_advice(reply)
+        .with_comparison(docs::comparison())
+        .with_history_span(span);
+    if let Some(choice) = choice {
+        source = source.with_settings(perfy_wire::settings::SettingsReply {
+            choice,
+            pending: None,
+            recording: perfy_wire::settings::Recording::On,
+            error: None,
+            profile: perfy_wire::settings::MeasuredProfile::default(),
+        });
+    }
+    let mut h = source_harness(source, look);
+    open(&mut h, "Advice");
+    for _ in 0..4 {
+        h.run();
+    }
+    h
+}
+
+/// D-20: while the store holds less than the 30 days the workload rules read, an empty list adds how long Perfy has
+/// recorded (whole days; under a day, "less than a day"), without Settings having been opened. In both themes.
+#[test]
+fn an_empty_list_says_how_long_perfy_has_recorded_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = span_harness(nothing_to_act_on(), recorded_for(3 * 24 + 5), None, look);
+        assert_eq!(value_of(&h, "Advice list"), "Nothing to act on now");
+        assert_eq!(
+            value_of(&h, "Advice history"),
+            "Perfy has recorded for 3 days so far; workload advice needs more days of use."
+        );
+        let h = span_harness(nothing_to_act_on(), recorded_for(5), None, look);
+        assert_eq!(
+            value_of(&h, "Advice history"),
+            "Perfy has recorded for less than a day so far; workload advice needs a few days of use."
+        );
+        let h = span_harness(nothing_to_act_on(), recorded_for(30), None, look);
+        assert_eq!(
+            value_of(&h, "Advice history"),
+            "Perfy has recorded for 1 day so far; workload advice needs more days of use."
+        );
+    }
+}
+
+/// D-20: no such line once the store holds the whole period, nor under a list with items to act on; a history size
+/// that keeps fewer days than the period says so instead. In both themes.
+#[test]
+fn the_recorded_history_is_said_only_while_short_and_the_list_empty_in_both_themes() {
+    use perfy_model::retention::Choice;
+    for look in [DARK, LIGHT] {
+        let h = span_harness(nothing_to_act_on(), recorded_for(30 * 24), None, look);
+        assert_eq!(value_of(&h, "Advice list"), "Nothing to act on now");
+        assert!(!has_value(&h, "Advice history"), "the whole period");
+        let h = span_harness(docs::advice(), recorded_for(3 * 24), None, look);
+        assert_eq!(value_of(&h, "Advice count"), "5 to act on");
+        assert!(!has_value(&h, "Advice history"), "items to act on");
+        let h = span_harness(
+            nothing_to_act_on(),
+            recorded_for(400 * 24),
+            Some(Choice::OneWeek),
+            look,
+        );
+        assert_eq!(
+            value_of(&h, "Advice history"),
+            "The history size in Settings keeps 1 week; workload advice looks at the last 30 days."
+        );
     }
 }
 

@@ -1575,8 +1575,8 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
 
 - **Advice page** ([ui.md](ui.md) §3.7 has the layout; DEC-210, DEC-203, DEC-207, DEC-208): one ranked list of the
   items to act on (Alert, then Advised; cost class, then score) across the setup checks, the workloads and the
-  cross-workload items, filtered by section chips; one compact row per item (state, title, a one-line finding from
-  the cause and when lines or the summary, cost) that opens in place to its summary, cause, episodes, steps,
+  cross-workload items, filtered by section chips; one compact row per item (state, title, a one-line finding, the
+  first sentence of the summary, D-19; cost) that opens in place to its summary, cause, episodes, steps,
   purchase with ceiling, evidence, sources, "Why?", "Decline" and the links to Measurements and Sessions; collapsed
   groups below for information, early signals (with the dates of their data), passing checks, checks waiting for
   data, declined items and the details (telemetry window, inventory, inputs, each workload's evidence);
@@ -1584,8 +1584,8 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
 - **Cause and episodes on the wire** (DEC-206): an episode-based item carries its cause and its episodes as evidence
   lines with the reserved sources `cause` and `when` (`perfy_wire::advice::EVIDENCE_CAUSE`, `EVIDENCE_WHEN`), the
   cause first. The UI protocol only adds messages between versions, never fields, so the item's layout is unchanged
-  and a window of any supported protocol shows them; the window lifts them into the item's row, `perfy report` lists
-  them as evidence.
+  and a window of any supported protocol shows them; the window shows them as the "Cause" and "When" lines of the
+  item's open row (D-19: no longer as its closed row's finding), `perfy report` lists them as evidence.
 - **Cause and when lines** (DEC-206, 244, `perfy_analyze::advice::cause`): the cause line names the 3 images with the
   largest seconds-weighted share of the quantity the episodes' top lists hold (private bytes as "commit" or "private
   memory", CPU time, the busiest thread, disk I/O, GPU time, graphics memory; analytics.md §10), each with its share

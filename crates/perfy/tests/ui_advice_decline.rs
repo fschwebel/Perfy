@@ -1,8 +1,9 @@
 //! Behaviour tests of declined advice items (251 ADVICE-DECLINE, DEC-208, docs/design/ui.md §3.7) through AccessKit,
-//! in dark and light themes: "Decline" in an open row moves the item to "Declined" ("declined on <date>") and out of
-//! the list, its count and the side-bar badge; "Undo" brings it back; the decline is kept in the window's settings
-//! (`ui.toml`) and read again by the next window; a finding that changes (another device, a higher severity) comes
-//! back; a damaged or missing store is ignored.
+//! in dark and light themes: "Decline" in an open row moves the item to "Declined" ("declined on <date>; comes back
+//! ...") and out of the list, its count and the side-bar badge; "Undo" brings it back; the decline is kept in the
+//! window's settings (`ui.toml`) and read again by the next window; a finding that changes (another device, a higher
+//! severity, an early signal that becomes advice, D-18) comes back, and a decline stored before item 393 keeps
+//! working; a damaged or missing store is ignored.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -42,6 +43,15 @@ fn window(reply: AdviceReply, path: &std::path::Path, look: Look) -> H {
     let source = trace_source()
         .with_advice(reply)
         .with_comparison(docs::comparison());
+    window_on(source, path, look)
+}
+
+/// A window over `source` with the store at `path`, on Advice.
+fn window_on(
+    source: perfy::ui::source::trace::TraceSource,
+    path: &std::path::Path,
+    look: Look,
+) -> H {
     let feed = Box::new(InlineFeed::new(source));
     let mut h = harness(app(feed, look, Some(store(path, look)), None));
     h.run();
@@ -119,9 +129,13 @@ fn a_declined_item_leaves_the_list_and_the_badge_until_undone_in_both_themes() {
             "the chip counts it out"
         );
         open_section(&mut h, "Declined (1)");
+        // D-18: the line says what brings the item back; advice whose evidence names no device comes back when undone.
         assert_eq!(
             value_of(&h, "GAME.vram declined"),
-            format!("VRAM spill: declined on {}", today())
+            format!(
+                "VRAM spill: declined on {}; comes back only when you undo it",
+                today()
+            )
         );
         // BC-480: a declined item is not to act on: its marker is weak, not in the warning colour.
         assert_eq!(
@@ -154,6 +168,94 @@ fn a_decline_persists_in_the_settings_in_both_themes() {
         assert_eq!(value_of(&h, "Advice count"), "4 to act on");
         assert_eq!(entry(&h), "Advice, 4 items to act on");
         assert!(h.query_by_label("Declined (1)").is_some());
+    }
+}
+
+/// The fixture with BUILD.cpu ("All-core CPU-bound builds", an early signal in it) in `state`.
+fn with_build_cpu(state: perfy_wire::advice::ItemState) -> AdviceReply {
+    let mut reply = docs::advice();
+    for item in reply.workloads.iter_mut().flat_map(|w| w.items.iter_mut()) {
+        if item.id.as_str() == "BUILD.cpu" {
+            item.state = state;
+        }
+    }
+    reply
+}
+
+/// D-18: a workload item declined as an early signal stays declined while it is one (its line says what brings it
+/// back) and comes back to the list once it is advice; declined as advice, it stays declined when it falls back to an
+/// early signal. In both themes.
+#[test]
+fn an_early_signal_declined_comes_back_once_it_is_advice_in_both_themes() {
+    use perfy_wire::advice::ItemState;
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("advice-decline-early");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut h = window(with_build_cpu(ItemState::EarlySignal), &path, look);
+        open_section(&mut h, "Early signals (1)");
+        click(&mut h, "All-core CPU-bound builds");
+        click(&mut h, "BUILD.cpu decline");
+        assert!(h.query_by_label_contains("Early signals (").is_none());
+        open_section(&mut h, "Declined (1)");
+        assert_eq!(
+            value_of(&h, "BUILD.cpu declined"),
+            format!(
+                "All-core CPU-bound builds: declined on {}; comes back by itself if it becomes advice",
+                today()
+            )
+        );
+        drop(h);
+        let h = window(with_build_cpu(ItemState::EarlySignal), &path, look);
+        assert!(
+            h.query_by_label("Declined (1)").is_some(),
+            "still an early signal"
+        );
+        drop(h);
+        let mut h = window(with_build_cpu(ItemState::Advised), &path, look);
+        assert_eq!(value_of(&h, "Advice count"), "6 to act on");
+        assert!(has_value(&h, "BUILD.cpu finding"), "advice now");
+        assert!(h.query_by_label_contains("Declined (").is_none());
+        // Declined as advice: it stays declined as an early signal again.
+        click(&mut h, "All-core CPU-bound builds");
+        click(&mut h, "BUILD.cpu decline");
+        drop(h);
+        let h = window(with_build_cpu(ItemState::EarlySignal), &path, look);
+        assert!(
+            h.query_by_label("Declined (1)").is_some(),
+            "declined as advice"
+        );
+        assert!(h.query_by_label_contains("Early signals (").is_none());
+    }
+}
+
+/// D-18: a decline stored before the phase was part of the level (level 0 for a workload item) keeps working: it
+/// reads as declined at the advice phase, so the item stays declined both as an early signal and as advice. In both
+/// themes.
+#[test]
+fn a_decline_stored_before_the_phase_keeps_working_in_both_themes() {
+    use perfy_wire::advice::ItemState;
+    let early = with_build_cpu(ItemState::EarlySignal);
+    let item = early
+        .workloads
+        .iter()
+        .flat_map(|w| w.items.iter())
+        .find(|i| i.id.as_str() == "BUILD.cpu")
+        .expect("BUILD.cpu");
+    let fingerprint = perfy::ui::pages::advice::decline::fingerprint(item);
+    for look in [DARK, LIGHT] {
+        for state in [ItemState::EarlySignal, ItemState::Advised] {
+            let dir = TempDir::new("advice-decline-former");
+            let path = dir.0.join("Perfy").join("ui.toml");
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(
+                &path,
+                format!("[advice]\ndeclined = [\"2026-11-15 {fingerprint:016x} 0 BUILD.cpu\"]\n"),
+            )
+            .expect("a settings file of the former form");
+            let h = window(with_build_cpu(state), &path, look);
+            assert_eq!(value_of(&h, "Advice count"), "5 to act on", "{state:?}");
+            assert!(h.query_by_label("Declined (1)").is_some(), "{state:?}");
+        }
     }
 }
 
@@ -255,13 +357,32 @@ fn an_empty_list_says_where_the_declined_items_are_in_both_themes() {
                 item.state = ItemState::Ok;
             }
         }
-        let mut h = window(reply, &path, look);
+        // D-20: a store that holds 2 days, which the empty list adds under its declined-items line.
+        let at = perfy_model::time::Timestamp::from_secs(docs::AT);
+        let start = perfy_model::time::Timestamp::from_secs(docs::AT - 2 * 86_400 - 600);
+        let span = perfy_wire::settings::HistorySpan {
+            now: at,
+            raw: Some(start),
+            minute: Some(start),
+            history: Some(start),
+        };
+        let source = trace_source()
+            .with_advice(reply)
+            .with_comparison(docs::comparison())
+            .with_history_span(span);
+        let mut h = window_on(source, &path, look);
         assert_eq!(value_of(&h, "Advice count"), "1 to act on");
         decline_vram(&mut h);
+        h.run();
+        h.run();
         assert_eq!(value_of(&h, "Advice count"), "0 to act on");
         assert_eq!(
             value_of(&h, "Advice list"),
             "Nothing else to act on now; 1 declined item is under Declined"
+        );
+        assert_eq!(
+            value_of(&h, "Advice history"),
+            "Perfy has recorded for 2 days so far; workload advice needs more days of use."
         );
     }
 }

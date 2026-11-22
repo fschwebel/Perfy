@@ -5,9 +5,9 @@
 //! and the details (the period read, inventory, inputs read and each workload's evidence). Not applicable items are
 //! not shown.
 //!
-//! Each item is a compact row ([`row`]): its state marker, title, one-line finding (its cause and when evidence, else
-//! the first sentence of its summary) and cost; a row expands in place to its summary, steps, purchase, cause, when,
-//! evidence, notes, sources, missing inputs and "Why?". The grouping and the order are [`groups`], which
+//! Each item is a compact row ([`row`]): its state marker, title, one-line finding (the first sentence of its summary,
+//! D-19) and cost; a row expands in place to its summary, cause, when, steps, purchase, evidence, notes, sources,
+//! missing inputs, "Decline" and "Why?". The grouping and the order are [`groups`], which
 //! `perfy report` shares.
 //!
 //! The document comes from the collector (`Advice`, wire v2); every string in it is external input and is
@@ -108,6 +108,8 @@ pub struct AdviceState {
     /// service evaluates the advice as of that time, reading the machine again), and the retries while the service
     /// prepares it carry the same time. The answer already shown stays until the new one arrives.
     pub refresh_at: Option<Timestamp>,
+    /// D-20: the connection (`Model::connected_at`) over which the page asked for the store's span ([`ask_span`]).
+    span_asked: Option<Option<Timestamp>>,
 }
 
 impl AdviceState {
@@ -452,13 +454,9 @@ fn undo_request_id() -> egui::Id {
     egui::Id::unique("perfy-advice-undo-request")
 }
 
-/// The button of an open row that declines its item (DEC-208).
+/// The button of an open row that declines its item (DEC-208); its hover text says what brings the item back by
+/// itself ([`decline::hover`], T5-05, D-18).
 pub const DECLINE: &str = "Decline";
-/// Its hover text (T5-05): true of every section. A workload or cross-workload item is never an alert and has no
-/// severity and no inventory evidence, so its level and fingerprint never change ([`decline::holding`]): it comes
-/// back only when undone, an early signal that later becomes advice included.
-pub const DECLINE_HOVER: &str = "Hides this item until you undo it under Declined. A setup check also comes back by \
-                                 itself when it concerns another device, becomes more severe or becomes an alert";
 /// The button of a declined item that brings it back.
 pub const UNDO: &str = "Undo";
 
@@ -859,7 +857,7 @@ fn row_content(
     let details = sentence(&parts.join(", "));
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
-        let r = ui.small_button(DECLINE).on_hover_text(DECLINE_HOVER);
+        let r = ui.small_button(DECLINE).on_hover_text(decline::hover(item));
         r.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} decline"))
         });
@@ -1031,12 +1029,20 @@ fn rows(
 }
 
 /// The Declined group (DEC-208): one line per declined item, "Undo" then the marker and "<title>: declined on
-/// 2026-11-15" (named "<id> declined"; the button "<id> undo").
+/// 2026-11-15; comes back by itself if it becomes advice" (D-18: what brings it back, [`decline::back_text`]; named
+/// "<id> declined"; the button "<id> undo").
 fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Declines) {
     for e in list {
         let id = safe(e.item.id.as_str());
-        let date = decline::holding(declines, e.item).map_or_else(String::new, |d| safe(&d.date));
-        let text = format!("{}: declined on {date}", safe(e.item.title.as_str()));
+        let text = match decline::holding(declines, e.item) {
+            Some(d) => format!(
+                "{}: declined on {}; {}",
+                safe(e.item.title.as_str()),
+                safe(&d.date),
+                decline::back_text(e.item, d)
+            ),
+            None => format!("{}: declined", safe(e.item.title.as_str())),
+        };
         ui.horizontal(|ui| {
             let r = ui
                 .small_button(UNDO)
@@ -1332,6 +1338,71 @@ pub fn empty_list_text(declined: usize) -> String {
         1 => "Nothing else to act on now; 1 declined item is under Declined".to_owned(),
         n => format!("Nothing else to act on now; {n} declined items are under Declined"),
     }
+}
+
+/// A day, µs.
+const DAY_US: i64 = 86_400_000_000;
+
+/// When Perfy started recording, from the store's oldest data per tier (`HistorySpan`): the oldest raw sample when it
+/// lies within a day of the oldest data of every tier (the rollups are dated by their UTC day, so the oldest of them is
+/// the start of the first day), else the oldest data (the raw samples of a longer history were deleted); `None` for
+/// an empty store.
+fn recording_start(span: &perfy_wire::settings::HistorySpan) -> Option<Timestamp> {
+    let earliest = [span.raw, span.minute, span.history]
+        .into_iter()
+        .flatten()
+        .min()?;
+    Some(match span.raw {
+        Some(raw) if raw.micros_since(earliest) < DAY_US => raw,
+        _ => earliest,
+    })
+}
+
+/// D-20: the line under an empty list while the store holds less than the period the workload rules read
+/// (`lookback::WORKLOAD_DAYS`, 30 days), so that an empty list on a new install does not read as a clean bill of
+/// health: how long Perfy has recorded, in whole days, from its oldest data (`span`, protocol 8) to `at` (the advice's
+/// evaluation, or the span's reading when later). With a history size that keeps fewer days (`kept`, the days of the
+/// sessions and episodes), the history never reaches the period, which the line says instead. `None` when the span
+/// is not known (the empty list says only that nothing is to act on) and once the store holds the whole period.
+pub fn recorded_text(
+    span: Option<&perfy_wire::settings::HistorySpan>,
+    at: Timestamp,
+    kept: Option<i64>,
+) -> Option<String> {
+    let period = perfy_analyze::advice::lookback::WORKLOAD_DAYS;
+    if let Some(days) = kept.filter(|d| *d < period) {
+        return Some(format!(
+            "The history size in Settings keeps {}; workload advice looks at the last {period} days.",
+            crate::ui::pages::recording::span_text(days)
+        ));
+    }
+    let span = span?;
+    let now = at.max(span.now);
+    let micros = recording_start(span).map_or(0, |start| now.micros_since(start).max(0));
+    let days = micros / DAY_US;
+    if days >= period {
+        return None;
+    }
+    Some(match days {
+        0 => "Perfy has recorded for less than a day so far; workload advice needs a few days of use.".to_owned(),
+        1 => "Perfy has recorded for 1 day so far; workload advice needs more days of use.".to_owned(),
+        n => format!("Perfy has recorded for {n} days so far; workload advice needs more days of use."),
+    })
+}
+
+/// D-20: asks the service for the store's span (`HistorySpan`, protocol 8, item 219) while the list is empty and the
+/// window holds none: once per connection (an answer, an error or an older service's refusal is kept until the next
+/// connection), so that this store-wide read is not repeated every minute (security review of item 219, L2). Settings
+/// asks for it too while it is shown.
+fn ask_span(app: &mut App) {
+    if !app.model.is_connected()
+        || app.model.history_span.is_some()
+        || app.advice.span_asked == Some(app.model.connected_at)
+    {
+        return;
+    }
+    app.advice.span_asked = Some(app.model.connected_at);
+    app.send(Command::HistorySpan);
 }
 
 /// One workload's evidence in Details: its name, the early-advice line while below the evidence minimum (DEC-138),
@@ -1685,6 +1756,22 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             &empty_list_text(declined_to_act_on),
             false,
         );
+        // D-20: how long Perfy has recorded, while the store holds less than the workload rules read.
+        let span = app
+            .model
+            .history_span
+            .as_ref()
+            .and_then(|r| r.as_ref().ok());
+        let kept = app
+            .model
+            .settings
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|s| s.choice.tiers().rest_days);
+        if let Some(text) = recorded_text(span, reply.at, kept) {
+            widgets::named_value(ui, "Advice history", &text, false);
+        }
+        ask_span(app);
     } else {
         clicked.extend(rows(
             ui,
@@ -2287,6 +2374,95 @@ mod tests {
         assert_eq!(
             empty_list_text(3),
             "Nothing else to act on now; 3 declined items are under Declined"
+        );
+    }
+
+    /// D-20: the line under an empty list says how long Perfy has recorded, in whole days ("1 day", never "0 days"),
+    /// while the store holds less than the 30 days the workload rules read; nothing without a span or from 30 days.
+    #[test]
+    fn the_empty_list_says_how_long_perfy_has_recorded() {
+        use perfy_wire::settings::HistorySpan;
+        let at = Timestamp::from_secs(1_800_000_000);
+        let hours = |h: i64| Timestamp::from_secs(1_800_000_000 - h * 3600);
+        // A store that started `h` hours before `at`: raw samples from then, rollups from the start of that UTC day.
+        let started = |h: i64| {
+            let raw = hours(h);
+            let day = Timestamp::from_secs(raw.micros() / 1_000_000 / 86_400 * 86_400);
+            HistorySpan {
+                now: at,
+                raw: Some(raw),
+                minute: Some(day),
+                history: Some(day),
+            }
+        };
+        let text = |span: &HistorySpan| recorded_text(Some(span), at, None);
+        let under = "Perfy has recorded for less than a day so far; workload advice needs a few days of use.";
+        assert_eq!(text(&started(2)).as_deref(), Some(under));
+        assert_eq!(
+            text(&started(23)).as_deref(),
+            Some(under),
+            "the day's rollups"
+        );
+        assert_eq!(
+            text(&started(24)).as_deref(),
+            Some("Perfy has recorded for 1 day so far; workload advice needs more days of use.")
+        );
+        assert_eq!(
+            text(&started(3 * 24 + 5)).as_deref(),
+            Some("Perfy has recorded for 3 days so far; workload advice needs more days of use.")
+        );
+        assert!(text(&started(29 * 24 + 23)).is_some_and(|t| t.contains("for 29 days")));
+        assert_eq!(text(&started(30 * 24)), None, "the whole period");
+        // A long history whose raw samples were deleted: the oldest rollup counts.
+        let long = HistorySpan {
+            raw: Some(hours(10 * 24)),
+            ..started(400 * 24)
+        };
+        assert_eq!(text(&long), None);
+        // An empty store, and times after the evaluation (another clock): less than a day.
+        let empty = HistorySpan {
+            now: at,
+            raw: None,
+            minute: None,
+            history: None,
+        };
+        assert_eq!(text(&empty).as_deref(), Some(under));
+        let later = HistorySpan {
+            now: at,
+            raw: Some(hours(-5)),
+            minute: None,
+            history: None,
+        };
+        assert_eq!(text(&later).as_deref(), Some(under));
+        // A span read after the evaluation counts up to its reading.
+        let read_later = HistorySpan {
+            now: Timestamp::from_secs(1_800_000_000 + 2 * 86_400),
+            ..started(2)
+        };
+        assert!(text(&read_later).is_some_and(|t| t.contains("for 2 days")));
+        assert_eq!(recorded_text(None, at, None), None, "no span known");
+        // Absurd times (AGENTS.md section 15): no panic; a span over the whole range reads as long.
+        let absurd = HistorySpan {
+            now: Timestamp::from_micros(i64::MAX),
+            raw: Some(Timestamp::from_micros(i64::MIN)),
+            minute: Some(Timestamp::from_micros(i64::MAX)),
+            history: None,
+        };
+        assert_eq!(
+            recorded_text(Some(&absurd), Timestamp::from_micros(i64::MIN), None),
+            None
+        );
+        // A history size that keeps fewer days than the period: said whatever the span.
+        let week =
+            "The history size in Settings keeps 1 week; workload advice looks at the last 30 days.";
+        assert_eq!(recorded_text(None, at, Some(7)).as_deref(), Some(week));
+        assert_eq!(
+            recorded_text(Some(&started(2)), at, Some(7)).as_deref(),
+            Some(week)
+        );
+        assert_eq!(
+            recorded_text(Some(&started(2)), at, Some(30)).as_deref(),
+            Some(under)
         );
     }
 

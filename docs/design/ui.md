@@ -1473,8 +1473,18 @@ over per-section summary cards.
   to act on (DEC-203): `to_act_on`, the header's count, the chips and the side-bar badge count Alert and Advised only.
   An empty list reads "Nothing to act on now", or "Nothing else to act on now; 2 declined items are under Declined"
   when items to act on were declined (T5-02: the answer's window is always the last 30 days whatever the store
-  holds, and the setup checks read the current inventory, so the line names no period). The count's hover text
-  says how the list is ordered, the setup checks (unscored) before the workload items at the same cost (T5-03).
+  holds, and the setup checks read the current inventory, so the line names no period). While the store holds less
+  than the 30 days the workload rules read (D-20, item 393; `lookback::WORKLOAD_DAYS`), a second line says how long
+  Perfy has recorded, so that an empty list on a new install does not read as a clean bill of health: "Perfy has
+  recorded for 3 days so far; workload advice needs more days of use." ("1 day"), under a day "Perfy has recorded
+  for less than a day so far; workload advice needs a few days of use.", and with a history size that keeps fewer
+  days than that "The history size in Settings keeps 1 week; workload advice looks at the last 30 days." The days
+  are whole days from the store's oldest data (the service's `HistorySpan`, protocol 8: the oldest raw sample when
+  it lies within a day of the oldest rollup, which is dated by its UTC day) to the advice's evaluation. The page asks
+  for the span once per connection while its list is empty and the window holds none (Settings asks for it while it
+  is shown; one store-wide read per connection, item 219's review L2); without a span (an older service, an error)
+  the empty list keeps its first line only. The count's hover text says how the list is ordered, the setup checks
+  (unscored) before the workload items at the same cost (T5-03).
 - **Chips** above the list: "Show: All (5) Setup (2) Gaming (2) Across workloads (1)", one per section with an item to
   act on, each with its count (an option row: one Tab stop, Left and Right choose). They filter the list only; no
   chips when the items are all in one section. With All the rows name their section next to their cost ("Gaming ·
@@ -1483,12 +1493,14 @@ over per-section summary cards.
   BC-480; the state's name as hover text and accessible value: "Not enough data" for Insufficient evidence, as its
   group, and "For information" for an Ok item in that group, T5-10, T5-11), the title (a check of a rule other than
   its day-0 check is named after it, "BIOS update, checks after the update", "Memory profile (EXPO), stability
-  watch", T5-09), the cost at the right ("Free", "Medium cost") with a chevron, and
-  under them the one-line finding. The finding is the item's cause and episodes (the `cause` and `when` evidence
-  lines, DEC-206, joined by "; ") when it has them, else the first sentence of its summary. Each line is cut with an
-  ellipsis to the row's width, the whole text in its hover text and accessible value (its UTC times, and those of the
-  open row's cause, episodes and evidence, in the page's local time, T5-24), so a row's height never
-  depends on its texts (BC-766). The row is one button named by the title, with its expanded state; a click opens
+  watch", T5-09), the cost at the right ("Free", "Medium cost") with a chevron, and under them the one-line finding:
+  the first sentence of the item's summary, for every row (D-19, item 393: it says what was found; until then
+  DEC-210 lifted the `cause` and `when` evidence lines, DEC-206, into it when the item had them, and their shares
+  read unexplained without the summary). The cause and episodes are shown in the open row only; the "All good" and
+  "Not enough data" lines and `perfy report`'s short lists take the same finding. Each line is cut with an ellipsis
+  to the row's width, the whole text in its hover text and accessible value (its UTC times, and those of the open
+  row's cause, episodes and evidence, in the page's local time, T5-24), so a row's height never depends on its texts
+  (BC-766). The row is one button named by the title, with its expanded state; a click opens
   it in place and several rows can be open. An open row shows each thing once, with light structure and no extra
   frames: its second line becomes the item's summary, wrapped, in the text colour (the one-line finding is not
   repeated); then "Based on <data period>" for a telemetry item in the weak colour; then label and value lines in
@@ -1516,20 +1528,33 @@ over per-section summary cards.
 - **Declined** (251 ADVICE-DECLINE, DEC-208, `pages::advice::decline`): an open row (to act on, for information or
   an early signal) has "Decline" next to "Why?". A declined item leaves the list, the header's count, the chips and
   the side-bar badge and is one line of the collapsed group "Declined (n)": "Undo", the marker in the weak colour
-  (not to act on, BC-480) and "BIOS update: declined on 2026-11-15" (named `<id> declined`, the button `<id> undo`).
+  (not to act on, BC-480) and the title, the date and what brings the item back by itself (D-18): "VRAM spill:
+  declined on 2026-11-15; comes back only when you undo it", "All-core CPU-bound builds: declined on 2026-11-15;
+  comes back by itself if it becomes advice" (named `<id> declined`, the button `<id> undo`).
   The decline is kept in the window's per-user settings (`ui.toml`, `[advice] declined`, written at once): one string
   per item, "<UTC date> <fingerprint> <level> <item id>", the id (rule and check) last since it may hold spaces, at
   most 128. The item returns when undone, or when its finding becomes another one: the fingerprint (FNV-1a over the
-  id and the devices of its inventory evidence, `gpu.1`, `disk.0`, with the identity fields a name, model, part
-  number, PCI device, slot locator or folder) differs, or its level (the severity twice, none or Info 0, Warning 1,
-  Critical 2, plus one for an Alert) is higher; changing readings, facts, dates and a lower level keep it declined.
-  A workload or cross-workload item has no severity and no inventory evidence and is never an alert, so it comes back
-  only when undone, an early signal that later becomes advice included; the hover text of "Decline" says so: "Hides
-  this item until you undo it under Declined. A setup check also comes back by itself when it concerns another
-  device, becomes more severe or becomes an alert" (T5-05). A
-  string that does not parse is dropped (the item shows again) with a settings note; a damaged or missing file
-  declines nothing. `perfy report` and the window's "Save report" read the same settings and list the declined items
-  under "Declined". Know your PC marks the lessons of the items to act on that are not declined.
+  id and the devices of its inventory evidence, `gpu.1`, `disk.0`, `display.0`, with the identity fields a name,
+  model, part number, PCI device, slot locator or folder) differs, or its level is higher; changing readings, facts,
+  dates and a lower level keep it declined. The level of a setup check is its severity twice (Info 0, Warning 1,
+  Critical 2) plus one for an Alert. A workload or cross-workload item has no severity and is never an
+  alert: its level is its phase (D-18, item 393), -1 while it is an early signal or information and 0 once it is
+  advice, so an early signal declined comes back once it becomes advice, and advice declined stays declined when it
+  falls back to an early signal. Such an item names a device only through its inventory evidence (GAME.display's
+  `display.0`, AI.membw's `memory.0`), which the fingerprint covers as for a setup check: the wire item has no
+  resource field, and a drive named only inside a summary sentence (GAME.disk, X.nvme, X.hdd) is not read out of the
+  wording, since a rewording would bring declined items back. Declines stored before item 393 keep their form: the
+  level 0 they hold for every workload item reads as declined at the advice phase, the reading that never brings
+  back an item that stayed the same (an early signal declined then stays declined when it becomes advice: the stored
+  form cannot tell); a build before item 393 refuses the level -1 and shows that item again. The hover text of
+  "Decline" says what brings the item back, for that item (T5-05, D-18): "Hides this item until you undo it under
+  Declined. It also comes back by itself if it concerns another device, becomes more severe or becomes an alert"
+  ("another folder" for PATH folders; "becomes more severe" below Critical, "becomes an alert" while it is none,
+  "becomes advice" for a workload item declined before it was advice), the first sentence alone when nothing else
+  brings it back. A string that does not parse is dropped (the item shows again) with a settings note; a damaged or
+  missing file declines nothing. `perfy report` and the window's "Save report" read the same settings and list the
+  declined items under "Declined" with their date. Know your PC marks the lessons of the items to act on that are
+  not declined.
 - **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. The change list
   names an annotation "Note" or "Change note" (one label, T5-28) and a run's time "took" and "CPU time" (the service
   sends "wall", which Compare reads); empty, it says "None from 2026-09-04 to 2026-10-04". Details holds the period
@@ -1590,16 +1615,19 @@ over per-section summary cards.
   each workload's evidence under "Workloads"; the cause and episodes stay evidence lines ("cause: ...", "when:
   ...").
 - Tests: `tests/ui_advice.rs` (dark and light: the list's order across sections, the one-line header, a row opening
-  in place and several open, the cause and when lifted into the row, the chips filtering and counting, early signals
+  in place and several open, a closed row's finding the summary's first sentence with the cause and when in the open
+  row only (D-19), the empty list's recorded history (D-20), the chips filtering and counting, early signals
   outside the count with their data period, passing checks in "All good", not-applicable items hidden, information
   rows, the open row's summary in place of its finding, "After" by title and as a link that opens its item (a
   link named and seen as a link, `widgets::link`), marker colours, hostile answers with every group open, 404 rows
   at 640 points without a layout fault, the golden of the page's text), `tests/ui_advice_badge.rs` (an early signal outside the badge), `tests/report.rs` (the
   report's groups and order), and the unit tests of `groups`. Declines: `tests/ui_advice_decline.rs` (dark and
   light: decline and undo with the count and the badge, the settings file written and read by the next window, a
-  changed device or a higher severity bringing the item back, a damaged or missing file ignored), the unit tests of
-  `decline` (fingerprint, level, stored lines, the cap) and of `prefs` (the `[advice]` round trip), and
-  `tests/report.rs` (the "Declined" group).
+  changed device or a higher severity bringing the item back, an early signal declined coming back once it is
+  advice, a decline stored before item 393 still holding, what the Declined line says brings the item back, a
+  damaged or missing file ignored), the unit tests of `decline` (fingerprint, level and phase, a former stored line,
+  what brings an item back, stored lines, the cap) and of `prefs` (the `[advice]` round trip), and `tests/report.rs`
+  (the "Declined" group).
 
 ### 3.8 About (DEC-212; Sensors & coverage, M5, until item 277)
 

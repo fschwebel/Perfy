@@ -12,8 +12,9 @@
 //! - Declined (DEC-208): an item to act on, for information or an early signal that the user declined, while the
 //!   decline holds (`pages::advice::decline`).
 //!
-//! The one-line finding of a row is the item's cause and when evidence (DEC-206) when present, else the first
-//! sentence of its summary. Everything here is pure, so that the page, its count and the report agree.
+//! The one-line finding of a row, and of an "All good" or "Not enough data" line, is the first sentence of the item's
+//! summary (D-19, item 393): it says what was found, while the cause and when evidence (DEC-206) need the summary to
+//! be read and are shown in the open row. Everything here is pure, so that the page, its count and the report agree.
 
 use crate::ui::glossary;
 use perfy_wire::advice::{AdviceItem, AdviceReply, EVIDENCE_CAUSE, EVIDENCE_WHEN, ItemState};
@@ -188,15 +189,11 @@ pub fn first_sentence(text: &str) -> &str {
     text
 }
 
-/// The one-line finding of a row (raw, before escaping): "<cause>; <when>" when the item carries either, else the
-/// first sentence of its summary.
+/// The one-line finding of a row (raw, before escaping): the first sentence of the item's summary, for every item
+/// (D-19; until item 393 the cause and when lines took its place when the item carried them, DEC-210). The cause and
+/// when stay in the open row ([`cause`], [`when`]).
 pub fn finding(item: &AdviceItem) -> String {
-    match (cause(item), when(item)) {
-        (Some(c), Some(w)) => format!("{}; {}", c.trim(), w.trim()),
-        (Some(c), None) => c.trim().to_owned(),
-        (None, Some(w)) => w.trim().to_owned(),
-        (None, None) => first_sentence(item.summary.as_str()).to_owned(),
-    }
+    first_sentence(item.summary.as_str()).to_owned()
 }
 
 /// The count of each section's items to act on, in the sections' order (Setup, the workloads by code, Across
@@ -326,26 +323,26 @@ mod tests {
         );
     }
 
-    /// DEC-206: the row's finding is the cause and the episodes when present, else the summary's first sentence;
-    /// blank values are ignored.
+    /// D-19: the row's finding is the summary's first sentence whether or not the item carries a cause and episodes,
+    /// which [`cause`] and [`when`] still give the open row (blank values ignored).
     #[test]
-    fn the_finding_lifts_the_cause_and_when() {
+    fn the_finding_is_the_first_sentence_of_the_summary() {
         let mut i = item("X", ItemState::Advised);
         i.summary = Line("Commit neared its limit. Programs can fail.".to_owned());
         assert_eq!(finding(&i), "Commit neared its limit.");
         i.evidence = vec![
+            ev(EVIDENCE_CAUSE, "game.exe 71 % of the commit charge"),
             ev("telemetry mem.commit", "near 98 %"),
             ev(EVIDENCE_WHEN, "80 times on 6 days"),
         ];
-        assert_eq!(finding(&i), "80 times on 6 days");
-        i.evidence
-            .insert(0, ev(EVIDENCE_CAUSE, "game.exe 71 % of the commit charge"));
-        assert_eq!(
-            finding(&i),
-            "game.exe 71 % of the commit charge; 80 times on 6 days"
-        );
-        i.evidence = vec![ev(EVIDENCE_CAUSE, "  ")];
         assert_eq!(finding(&i), "Commit neared its limit.");
+        assert_eq!(cause(&i), Some("game.exe 71 % of the commit charge"));
+        assert_eq!(when(&i), Some("80 times on 6 days"));
+        i.evidence = vec![ev(EVIDENCE_CAUSE, "  ")];
+        assert_eq!(cause(&i), None);
+        i.summary = Line::default();
+        i.evidence = vec![ev(EVIDENCE_WHEN, "80 times on 6 days")];
+        assert_eq!(finding(&i), "", "no summary, no finding");
     }
 
     #[test]
