@@ -7,6 +7,9 @@
 //! `--helper pawnio --pawnio-dir <dir> --modules-dir <dir>` the PawnIO helper ([`broker::pawnio_helper`]), created
 //! only by the broker; they are dispatched before the broker's own mitigation set, which they cannot run under
 //! (MicrosoftSignedOnly would refuse the AMD and namazso DLLs); the broker sets the helpers' mitigations at creation.
+//! Every mode first turns the loader's error dialogs off (item 414): a vendor DLL or a dependency that cannot load
+//! returns its error instead of a dialog that nobody in session 0 answers; the helpers inherit that error mode and
+//! set it again themselves.
 //!
 //! Third-party dependencies: `windows-sys` only (build time, feature `rmsdk` only: `cc` for the C++ shim).
 
@@ -27,6 +30,7 @@ mod rmsdk;
 mod source_scan_tests;
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("perfy-broker: cannot restrict the DLL search path: {e}");
         return ExitCode::FAILURE;

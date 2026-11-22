@@ -1,6 +1,7 @@
 //! DLL search-path hardening.
 //!
-//! Every Perfy binary calls [`restrict_dll_search_to_system32`] first in `main()`, so that no later
+//! Every Perfy binary calls [`restrict_dll_search_to_system32`] first in `main()` (right after
+//! [`crate::errormode::turn_off_dialogs`], item 414), so that no later
 //! `LoadLibrary` by Perfy or by a dependency (for example glow's EGL fallback) can resolve a bare DLL
 //! name from the application folder, the current folder or a user-writable `PATH` entry. Imports
 //! resolved by the loader before `main()` are covered by the per-exe import allow-list instead.
@@ -144,6 +145,10 @@ mod tests {
         if !crate::fresh::is_child(NAME) {
             return crate::fresh::run(NAME);
         }
+        // Item 414 (BC-3187): the first load reaches the probe, which the loader reports as a Bad Image dialog that
+        // waits for a click unless the dialogs are off in this process (the test harness does not turn them off, and
+        // what it inherits depends on how the gate was started).
+        crate::errormode::turn_off_dialogs();
         let dir = TestDir::new("dll-search");
         let name = format!("perfy-probe-{}.dll", std::process::id());
         std::fs::write(dir.join(&name), b"not a PE image").expect("write probe");

@@ -15,11 +15,18 @@
 //!   collector that does not know marks with a root (M7b) refuses them; the mark is then sent again without it.
 //! - `--workload render` (DEC-172) makes the start mark name RENDER for the tree instead (a mark of code 5); the
 //!   option takes no other value, and without it the tree is BUILD. The retry without a root drops it too.
+//! - The command is the user's program, measured as it runs without Perfy: it gets the error mode it would get from
+//!   the shell that started `perfy run`, not the one `perfy` set for itself (item 414,
+//!   `perfy_win::errormode::user_program_flags`): Windows' default when `perfy` was started with it (from cmd), so
+//!   its own error dialogs (a missing DLL, a drive that is not ready) show as they would; `perfy`'s own mode, which
+//!   keeps the shell's bits, when the shell had turned the dialogs off itself (Git Bash and PowerShell do), so a run
+//!   does not stop on a dialog where it would not without Perfy.
 
 use super::{endpoint, request, usage};
 use perfy_wire::ui::{
     Mark, MarkAction, MarkLabel, Reply, Request, RunResult, RunRoot, RunWorkload,
 };
+use std::os::windows::process::CommandExt;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -159,6 +166,7 @@ pub fn main(args: &[String]) -> ExitCode {
     let t0 = Instant::now();
     let status = std::process::Command::new(&args.command)
         .args(&args.arguments)
+        .creation_flags(perfy_win::errormode::user_program_flags())
         .status();
     let wall_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     let status = match status {

@@ -5,8 +5,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// A fresh folder under the temporary folder, by its plain (non-verbatim) path.
 fn fresh_dir(label: &str) -> PathBuf {
@@ -213,26 +215,67 @@ fn user_the_staged_configuration_lists_match_the_table() {
     }
 }
 
+/// The longest wait for one helper, the coordinator's own limit per helper (`HELPER_LIMIT`). A helper that has not
+/// ended by then is killed, so that a loader dialog it would wait on (item 414) does not stay on the desktop.
+const HELPER_WAIT: Duration = Duration::from_secs(15);
+
+/// Runs `exe` (`rm_probe` or a copy) as the helper of configuration `id`, its record written in `dir`, with Windows'
+/// default error mode (`CREATE_DEFAULT_ERROR_MODE`: nothing inherited from this process or from the shell that started
+/// the tests, whose mode differs between shells; Git Bash's turns the dialogs off and hid the dialog that a gate
+/// started from PowerShell met, item 414), within [`HELPER_WAIT`]; returns the record.
+fn default_mode_helper_record(exe: &Path, dir: &Path, id: &str) -> String {
+    let out = dir.join(format!("r-{id}.json"));
+    let out = out.to_str().expect("UTF-8 path").to_owned();
+    let mut child = Command::new(exe)
+        .args(["--wksta-helper", id, "--out", &out])
+        .creation_flags(perfy_win::errormode::CREATE_DEFAULT_ERROR_MODE)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the helper starts");
+    let end = Instant::now() + HELPER_WAIT;
+    let code = loop {
+        if let Some(status) = child.try_wait().expect("wait for the helper") {
+            break status.code();
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{id}: no exit within {HELPER_WAIT:?}: a loader dialog held the helper");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(code, Some(0), "{id}");
+    std::fs::read_to_string(&out).expect("helper record")
+}
+
 /// Runs a copy of `rm_probe` in `dir` as the helper of configuration `id`; returns the record.
-fn helper_copy_record(dir: &std::path::Path, id: &str) -> String {
+fn helper_copy_record(dir: &Path, id: &str) -> String {
     let exe = dir.join("rm_probe.exe");
     if !exe.exists() {
         std::fs::copy(env!("CARGO_BIN_EXE_rm_probe"), &exe).expect("copy rm_probe");
     }
-    let out = dir.join(format!("r-{id}.json"));
-    let out = out.to_str().expect("UTF-8 path").to_owned();
-    let run = Command::new(&exe)
-        .args(["--wksta-helper", id, "--out", &out])
-        .output()
-        .expect("the copy starts");
-    assert_eq!(run.status.code(), Some(0), "{id}");
-    std::fs::read_to_string(&out).expect("helper record")
+    default_mode_helper_record(&exe, dir, id)
+}
+
+/// Item 414 (BC-3186): a helper started with Windows' default error mode, whatever the shell that started the tests,
+/// turns the loader's dialogs off itself before anything else: its record gives `SEM_FAILCRITICALERRORS` and
+/// `SEM_NOOPENFILEERRORBOX` and no other bit (not `SEM_NOGPFAULTERRORBOX`: Windows Error Reporting stays on). C4 loads
+/// nothing that can fail, so this check shows no dialog without the fix either (its record then gives 0x00000000).
+#[test]
+fn user_a_helper_started_with_the_default_error_mode_turns_the_dialogs_off_itself() {
+    let dir = fresh_dir("wksta-error-mode");
+    let record = default_mode_helper_record(Path::new(env!("CARGO_BIN_EXE_rm_probe")), &dir, "C4");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(record.contains("\"error_mode\":\"0x00008001\""), "{record}");
 }
 
 /// M0b5C-F01: with a `wkscli.dll` next to the executable, U4 (default DLL search) loads that file and its
 /// record says so, P4 (preloaded) uses the System32 one, and C4 (restricted) loads none. The planted file is
 /// first a copy of the System32 module, then a file that is not a PE image (status 193 for U4, as measured by
-/// the review).
+/// the review). Each helper starts with Windows' default error mode within [`HELPER_WAIT`] (item 414): U4 gets
+/// 193 at once next to the non-PE file only because `rm_probe` turns the loader's dialogs off itself; before that,
+/// from a gate started in PowerShell, it waited on a Bad Image dialog until the test's 120 s limit.
 #[test]
 fn user_the_record_names_where_wkscli_came_from() {
     let root = std::env::var("SystemRoot").expect("SystemRoot");

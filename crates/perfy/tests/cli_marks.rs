@@ -182,6 +182,48 @@ fn os_run_still_runs_the_command_without_a_collector() {
     assert!(text(&out).contains("Service not running"), "{}", text(&out));
 }
 
+/// Child role of the error-mode test: ends this process with its error mode as exit code.
+#[test]
+#[ignore = "the command of os_run_gives_the_command_the_error_mode_perfy_was_started_with"]
+fn exits_with_its_error_mode() {
+    std::process::exit(i32::try_from(perfy_win::errormode::current()).unwrap_or(-1));
+}
+
+/// Item 414: `perfy run` gives its command the error mode `perfy` was started with, not the one `perfy` sets for
+/// itself: Windows' default (0) from a shell that left it (cmd), and that shell's own mode with the dialogs off from a
+/// shell that turned them off (Git Bash, PowerShell). The command is this test binary in the role above, so
+/// `perfy run`, which exits with its command's exit code, exits with the command's error mode.
+#[test]
+fn os_run_gives_the_command_the_error_mode_perfy_was_started_with() {
+    use std::os::windows::process::CommandExt;
+    let name = perfy_ipc::name::test_name();
+    let me = std::env::current_exe().expect("this test binary");
+    let command_mode = |flags: u32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_perfy"))
+            .args(["run", "--label", "error-mode", "--pipe", &name, "--"])
+            .arg(&me)
+            .args(["exits_with_its_error_mode", "--exact", "--ignored"])
+            .creation_flags(flags)
+            .output()
+            .expect("perfy starts");
+        out.status
+            .code()
+            .and_then(|c| u32::try_from(c).ok())
+            .unwrap_or_else(|| panic!("{}", text(&out)))
+    };
+    assert_eq!(
+        command_mode(perfy_win::errormode::CREATE_DEFAULT_ERROR_MODE),
+        0,
+        "perfy started with the default mode"
+    );
+    perfy_win::errormode::turn_off_dialogs();
+    assert_eq!(
+        command_mode(0),
+        perfy_win::errormode::current(),
+        "perfy started with the dialogs off"
+    );
+}
+
 #[test]
 fn bad_command_lines_are_usage_errors() {
     for args in [

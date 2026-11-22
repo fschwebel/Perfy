@@ -10,7 +10,9 @@
 //! page and freelist counts ([`diagnostics_cmd`]); `migrate` moves a data directory's store to this build's
 //! format ([`migrate_cmd`]).
 //!
-//! Every mode first restricts the DLL search to System32, then applies the collector's process mitigations
+//! Every mode first turns the loader's error dialogs off (item 414: a DLL that cannot load, a Perflib provider's
+//! included, returns its error instead of a dialog that nobody in session 0 answers) and restricts the DLL search to
+//! System32, then applies the collector's process mitigations
 //! (`perfy_win::process::COLLECTOR_MITIGATIONS`, security-architecture.md §5, SG2-16) and reads each back. A
 //! policy that cannot be set fails closed: the console commands exit with code 1, the service refuses its start
 //! with an event and the service-specific code [`service::exit::MITIGATIONS`]. The console host runs under the
@@ -75,6 +77,7 @@ use std::process::ExitCode;
 const USAGE_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("perfy-collector: cannot restrict the DLL search path: {e}");
         return ExitCode::FAILURE;

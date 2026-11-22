@@ -13,6 +13,10 @@ use std::process::Command;
 
 #[test]
 fn dlls_planted_next_to_the_probe_are_not_loaded() {
+    // Item 414 (BC-3187): were a planted file reached, the loader would stop the copy before its `main` on a Bad
+    // Image dialog that waits for a click, unless the copy inherited the dialogs off: it inherits this process's mode,
+    // so such a failure ends the copy with its status at once.
+    perfy_win::errormode::turn_off_dialogs();
     let dir = TestDir::new("probe-planted-dll");
     let exe = dir.join("perfy-probe.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_perfy-probe"), &exe).expect("copy the probe");

@@ -66,9 +66,28 @@ Build and binary rules (details in [../security/dependencies.md](../security/dep
   allowed only in those four crates (the custom actions' `#[unsafe(no_mangle)]` exports are in `perfy-broker`).
 - All binaries carry the product version of the MSI that installed them (§7.6).
 - Hardening on every release exe: Control Flow Guard, `/CETCOMPAT`, overflow checks, `target-cpu=x86-64-v2` (DEC-195). `main()`
-  calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first. `cargo xtask hardening` verifies DYNAMIC_BASE,
+  first turns the loader's error dialogs off (`perfy_win::errormode::turn_off_dialogs`, next item), then calls
+  `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`. `cargo xtask hardening` verifies DYNAMIC_BASE,
   HIGH_ENTROPY_VA, NX, GUARD_CF, CETCOMPAT and a per-exe import allow-list (collector, broker, agent: System32 DLLs and
   the VC runtime only; never `ws2_32`, `winhttp`, `wininet`, `urlmon`).
+- Error mode (item 414): with Windows' default error mode, a DLL the loader cannot map (not a valid image: a planted
+  or damaged file, a vendor library's broken dependency) or an import missing when a process starts makes Windows show
+  a modal dialog, and the thread waits until someone clicks; nobody does in session 0, in a helper or in a test run
+  nobody watches. Every binary's first statement adds `SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX` to the error
+  mode it inherited and keeps the inherited bits (Microsoft's `SetErrorMode` page: "Best practice is that all
+  applications call the process-wide SetErrorMode function with a parameter of SEM_FAILCRITICALERRORS at startup");
+  the failing call then returns its error (193 for a file that is not a PE image). `SEM_NOGPFAULTERRORBOX` is never
+  added: Windows Error Reporting still reports a crash. A child inherits its parent's error mode unless it is created
+  with `CREATE_DEFAULT_ERROR_MODE`, and the inherited mode also covers its imports before its own `main` runs: the
+  broker's helpers, the PresentMon child, the agent's worker and the probes' helpers inherit it. A program of the
+  user, `perfy run`'s command and the programs the window starts (Explorer, Task Manager, the agent), gets the error
+  mode it would get without Perfy (`perfy_win::errormode::user_program_flags`): Windows' default when Perfy was
+  started with it (cmd starts programs so), so its own dialogs show as usual; Perfy's mode, which keeps the shell's
+  bits, when the starting shell had turned the dialogs off itself (Git Bash and PowerShell 7 start programs with
+  0x0003, Windows PowerShell 5.1 with 0x8001; measured 2026-11-22), so a run does not stop on a dialog where it
+  would not without Perfy. The elevated setup is created by Windows' elevation service and inherits nothing of
+  Perfy; the custom-action DLL never changes the error mode of Windows Installer's process. `perfy-probe`
+  `tests/first_in_main.rs` checks the first statement of each `main()`.
 - Manifests are embedded per binary through MSVC linker arguments
   (`cargo:rustc-link-arg-bin=<name>=/MANIFEST:EMBED` and `/MANIFESTINPUT:<absolute path>`; no `trustInfo` in the input,
   so the linker default asInvoker applies): longPathAware, UTF-8 active code page. `perfy.exe` adds PerMonitorV2 and

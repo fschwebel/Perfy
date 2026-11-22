@@ -11,7 +11,9 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // First, before any library can load: DLL search limited to System32 (security-architecture §3).
+    // First, before any library can load: no loader dialog (item 414), then the DLL search limited to System32
+    // (security-architecture §3).
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("adl_dump: cannot restrict the DLL search path: {e}");
         return ExitCode::FAILURE;

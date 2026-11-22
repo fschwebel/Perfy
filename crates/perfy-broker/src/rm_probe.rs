@@ -2,6 +2,9 @@
 //! docs/design/security-architecture.md sections 4 and 8.1). Run once, as SYSTEM, from a staged one-shot
 //! task; it follows the helper sequence of the design so that M0b.5 measures what the M4b helper will do.
 //!
+//! Every mode, the helpers' included, first turns the loader's error dialogs off (item 414): a DLL that cannot load
+//! returns its error (193 for a file that is not a PE image) instead of a dialog that waits for a click.
+//!
 //! Coordinator (no vendor code in this process):
 //! 1. `SetDefaultDllDirectories(System32)`; every privilege but SeChangeNotifyPrivilege removed (and the
 //!    extra privileges of the listed variants, which their helpers keep: `base-priority` and `relaxed` keep
@@ -1550,6 +1553,7 @@ fn sample_json(j: &mut Json, i: u32, r: &rmsdk::CpuRecord, diag: Option<&rmsdk::
 }
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     // M0b.5c: the workstation helper sets its configuration's DLL search itself (restricted like below,
     // restricted with wkscli.dll preloaded, or the default search, BC-64), so it is dispatched before the

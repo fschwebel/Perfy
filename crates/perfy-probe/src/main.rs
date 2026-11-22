@@ -251,6 +251,7 @@ fn service_main(stop: &perfy_win::service::StopRequest) -> u32 {
 }
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("perfy-probe: cannot restrict the DLL search path: {e}");
         return ExitCode::FAILURE;

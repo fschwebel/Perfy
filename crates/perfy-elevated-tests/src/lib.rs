@@ -197,13 +197,31 @@ mod tests {
         for name in ["VCRUNTIME140.dll", "userenv.dll"] {
             std::fs::write(dir.join(name), b"planted, not a PE image").expect("plant");
         }
-        let out = Command::new(&exe)
+        let mut copy = Command::new(&exe)
             .arg("--list")
             .current_dir(&dir)
-            .output()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .expect("the copy starts");
+        // Item 414 (BC-3187): were a planted file reached, the loader would stop the copy before its `main` on a Bad
+        // Image dialog that waits for a click (the runner's elevated window leaves the error mode at Windows'
+        // default, and this crate cannot change it: no dependency, no unsafe code): the copy is ended after 30 s.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = copy.try_wait().expect("wait for the copy") {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= end {
+                let _ = copy.kill();
+                let _ = copy.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(out.status.success(), "exit {:?}", out.status.code());
+        let status = status.expect("the copy ended within 30 s (a loader dialog held it)");
+        assert!(status.success(), "exit {:?}", status.code());
     }
 
     /// SG1-05: a payload swapped after the hash was taken is refused by Assert-PerfyBundle.

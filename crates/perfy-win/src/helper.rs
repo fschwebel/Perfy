@@ -25,6 +25,11 @@
 //! same `CreateProcessW` without the helper's confinement and inherit nothing (BC-2610). Every creation names its
 //! working folder: a helper's is its caller's argument, a program's is the Windows folder or the program's own
 //! folder, never this process's (BC-2710).
+//!
+//! Error mode (item 414, [`crate::errormode`]): a helper inherits this process's error mode, whose loader dialogs
+//! every Perfy binary turns off first in `main()`, so that no helper waits on a dialog, not even before its own
+//! `main` runs; a program of the user gets the error mode it would get without Perfy
+//! ([`crate::errormode::user_program_flags`]).
 
 #![deny(
     clippy::indexing_slicing,
@@ -429,6 +434,10 @@ pub fn spawn_in(
 /// not find in the program's own folder or the system folders (N4-DSR-C-01, BC-2710). Both folders allowed add no
 /// folder to that search: the loader reads the program's folder, System32 and the Windows folder before the
 /// working folder.
+///
+/// Nor does the program get the error mode this process set for itself (item 414): it is created with
+/// [`crate::errormode::user_program_flags`], so it shows the error dialogs it would show when started without Perfy
+/// (`CREATE_DEFAULT_ERROR_MODE` when this process was started with Windows' default mode).
 pub fn start_program(exe: &str, tail: &str, cwd: Option<&str>) -> Result<Helper> {
     // An absolute path on a local drive: never relative, a device path, a share or a network drive (BC-74: no SMB
     // connection).
@@ -574,13 +583,14 @@ fn command_line(exe: &str, args: &[&str]) -> Result<String> {
 #[derive(Clone, Copy)]
 enum Confinement<'a> {
     /// A helper ([`spawn_in`], [`spawn_piped`], [`spawn_with_output`]): exactly the environment `env`, and the
-    /// mitigation `policy` words and the restricted child-process policy applied at creation.
+    /// mitigation `policy` words and the restricted child-process policy applied at creation; this process's error
+    /// mode (inherited, item 414).
     Helper {
         env: &'a [(&'a str, &'a str)],
         policy: [u64; 2],
     },
     /// A program of the user ([`start_program`]): this process's environment, no mitigation or child-process
-    /// policy.
+    /// policy, the error mode of [`crate::errormode::user_program_flags`].
     Program,
 }
 
@@ -609,9 +619,10 @@ fn spawn_inner(
     let mut line_w = wide_z(line);
     let exe_w = wide_z(exe);
     let cwd_w = wide_z(cwd);
-    let (env_w, policy) = match confine {
-        Confinement::Helper { env, policy } => (Some(environment_block(env)), Some(policy)),
-        Confinement::Program => (None, None),
+    // Item 414: a helper inherits this process's error mode (0 adds no flag); a program of the user gets its own.
+    let (env_w, policy, error_mode) = match confine {
+        Confinement::Helper { env, policy } => (Some(environment_block(env)), Some(policy), 0),
+        Confinement::Program => (None, None, crate::errormode::user_program_flags()),
     };
 
     let mut size = 0usize;
@@ -702,7 +713,7 @@ fn spawn_inner(
                 std::ptr::null(),
                 std::ptr::null(),
                 i32::from(!inherit.is_empty()),
-                EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | flags,
+                EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | flags | error_mode,
                 env_ptr,
                 cwd_w.as_ptr(),
                 std::ptr::from_ref(&si.StartupInfo),
@@ -1452,6 +1463,10 @@ mod tests {
     fn os_measure_what_a_helper_inherits() {
         use crate::process::{BROKER_MITIGATIONS, Mitigation};
         use std::io::{BufRead, Write};
+        // Item 414 (BC-3187): the Win32k cases end their helper before its `main` with STATUS_DLL_INIT_FAILED, which
+        // Windows shows as a dialog that waits for a click unless the helper inherited the dialogs off; every role
+        // turns them off first, so each child and helper inherits it whatever shell started the test.
+        crate::errormode::turn_off_dialogs();
         let win32k = Mitigation::DisableWin32kSystemCalls;
         match std::env::var(MEASURE_MODE).ok().as_deref() {
             Some("helper") => std::process::exit(measure_helper()),
@@ -1982,6 +1997,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(program.wait(30_000).unwrap(), Some(7));
+    }
+
+    /// The error mode a child of `spawn` and one of `start_program` exit with (the reporter of
+    /// `errormode::tests`, whose exit code is its error mode).
+    fn child_error_modes() -> (Option<u32>, Option<u32>) {
+        use crate::errormode::tests::REPORTER_ARGS;
+        let job = Job::new(JobLimits::helper(50)).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        let helper = spawn(
+            &self_exe(),
+            &REPORTER_ARGS,
+            &system32(),
+            &[("SystemRoot", root.as_str())],
+            &job,
+            mitigation_policy(Optional::default()),
+        )
+        .unwrap();
+        let tail = REPORTER_ARGS.map(|a| quote(a).unwrap()).join(" ");
+        let program = start_program(&self_exe(), &tail, None).unwrap();
+        (helper.wait(30_000).unwrap(), program.wait(30_000).unwrap())
+    }
+
+    /// Item 414: from a process started with Windows' default error mode (as cmd starts programs) that turned the
+    /// loader's dialogs off, a helper inherits the dialogs off, so it cannot wait on one even before its `main` runs,
+    /// and a program of the user gets the default mode it would get without Perfy.
+    #[test]
+    fn a_helper_inherits_the_dialogs_off_and_a_program_gets_the_default_mode() {
+        const NAME: &str =
+            "helper::tests::a_helper_inherits_the_dialogs_off_and_a_program_gets_the_default_mode";
+        if !crate::fresh::is_child(NAME) {
+            return crate::fresh::run(NAME);
+        }
+        crate::errormode::tests::set(0);
+        crate::errormode::turn_off_dialogs();
+        assert_eq!(
+            child_error_modes(),
+            (Some(crate::errormode::DIALOGS_OFF), Some(0))
+        );
+    }
+
+    /// Item 414: from a process whose starting shell turned the dialogs off itself (Git Bash and PowerShell 7 give
+    /// their programs this mode, 0x0003), a program of the user inherits this process's mode, which keeps the shell's
+    /// bits, as it would without Perfy.
+    #[test]
+    fn a_program_keeps_the_dialogs_off_that_the_starting_shell_turned_off() {
+        const NAME: &str =
+            "helper::tests::a_program_keeps_the_dialogs_off_that_the_starting_shell_turned_off";
+        if !crate::fresh::is_child(NAME) {
+            return crate::fresh::run(NAME);
+        }
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
+        };
+        let shell = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+        crate::errormode::tests::set(shell);
+        crate::errormode::turn_off_dialogs();
+        let both = shell | crate::errormode::DIALOGS_OFF;
+        assert_eq!(child_error_modes(), (Some(both), Some(both)));
     }
 
     /// N4-DSR-C-01 (BC-2710): a program's working folder is the Windows folder, or the folder of its own image when

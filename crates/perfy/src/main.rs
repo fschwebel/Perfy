@@ -13,6 +13,9 @@ use perfy::ui;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Item 414: a DLL that cannot load (a graphics driver's included) returns its error instead of a dialog; the
+    // programs this process starts for the user get the error mode they would get without Perfy.
+    perfy_win::errormode::turn_off_dialogs();
     // Before any window, OpenGL or EGL library is loaded (DEP-4).
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("perfy: cannot restrict the DLL search path: {e}");

@@ -182,6 +182,11 @@ Added on 2026-11-01 for PG-09 (no new crate or version; `kernel32.dll`, already 
 (`GetUserDefaultUILanguage`; `LCIDToLocaleName` in the tests only) for `perfy_win::locale::ui_language`, the
 display language from which the window chooses a system font with Chinese, Japanese or Korean glyphs.
 
+Added on 2026-11-22 for item 414 (no new crate or version; `kernel32.dll`, already imported by every binary):
+`Win32_System_Diagnostics_Debug` (`GetErrorMode`, `SetErrorMode` and the `SEM_*` flags) for
+`perfy_win::errormode`, which every binary calls first in `main()` so that a DLL the loader cannot map returns its
+error instead of a modal dialog ([../design/architecture.md](../design/architecture.md) §2).
+
 Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
 `Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,
 `Win32_Security_Authorization`, `Win32_Security_WinTrust`, `Win32_Security_Cryptography`,

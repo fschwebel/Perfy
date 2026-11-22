@@ -189,7 +189,11 @@ Rules:
   remain) until a diff-reviewed update of the range. Tests use a first-party fake DLL loaded by
   `vendor::load_test_dll`, which exists only with the test-only feature `test-dll` (`cargo xtask graph` fails when a
   shipped tree enables it).
-- Every `main()` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first.
+- Every `main()` first turns the loader's error dialogs off (item 414, [architecture.md](architecture.md) §2: a vendor
+  DLL or a dependency that cannot load returns its error to the loading thread instead of a modal dialog that waits
+  for a click, which nobody answers in session 0 or in a helper), then calls
+  `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`. A helper inherits the dialogs off from the broker, so
+  they are off before its own `main` runs too.
 - Tests: M0b.3 unit tests (reparse point, hard link, ancestor ACL, share mode); V9 planted DLL and hash, version and
   signer mismatch; M4 catalog-signed DLL accepted, unsigned copy, wrong version and user-writable folder refused; V6 no
   network endpoint and no DNS lookup by any Perfy process during helper start.
@@ -244,7 +248,8 @@ hardening` and the stage-time check refuse an executable that contains its names
 Runtime order:
 
 1. The broker creates the helper with the mitigations and job of §5, a sanitised `PATH` and the install folder as
-   working folder.
+   working folder; the helper inherits the broker's error mode, loader dialogs off (item 414, §3), so a vendor DLL
+   or a dependency that cannot load ends in the load error the helper reports, never in a dialog that holds it.
 2. **Privilege stripping**: `AdjustTokenPrivileges` with `SE_PRIVILEGE_REMOVED` for every privilege except
    SeChangeNotifyPrivilege, before any vendor code. M0b runs `rm_probe` from a SYSTEM task with the same stripping, so
    it measures the production privilege set.
@@ -309,7 +314,7 @@ diff, the COM preset result and mitigation compatibility in `docs/hardware/capab
 writing.
 
 Implementation (M4b.1, `crates/perfy-broker/src/broker/rmsdk_helper.rs`): the helper is `perfy-broker --helper
-rmsdk --sdk-dir <bin folder> [--reported <bits> [--unlearned <bits>]]` (item 304), dispatched in `main` after `SetDefaultDllDirectories` and before the broker's own
+rmsdk --sdk-dir <bin folder> [--reported <bits> [--unlearned <bits>]]` (item 304), dispatched in `main` after the error mode (item 414) and `SetDefaultDllDirectories` and before the broker's own
 mitigation set (which it cannot run under: MicrosoftSignedOnly would refuse the AMD DLLs; its set comes from the
 creation attributes). Order inside the helper: channel from the two inherited pipe ends; arguments (the folder must be
 a plain local `...\bin` path); privileges removed but SeChangeNotifyPrivilege; COM preset; preload of
@@ -447,8 +452,8 @@ recording restarts, so a stop idles the helpers 60 s later ([ipc.md](ipc.md) §6
 | Helper job | job object | `KILL_ON_JOB_CLOSE`, active processes = 1, 256 MiB process memory, `DIE_ON_UNHANDLED_EXCEPTION`, hard CPU-rate cap | - | - |
 | Collector, broker | `SetProcessMitigationPolicy` first thing in `main` | binary signature Microsoft-signed only; dynamic code prohibited; extension points disabled; image load no-remote, no-low-label, prefer-System32; strict handle checks; font disable; redirection trust enforced | - | broker: Win32k system calls disabled (its helpers would inherit it; SG3B-F02 below) |
 | Agent (supervisor and worker) | `SetProcessMitigationPolicy` first thing in `main` (`perfy_win::process::AGENT_MITIGATIONS`, read back; failure: exit 1) | the collector's whole set: measured at M4a.1 with ADLX loaded, initialised and sampled under all seven, and at SG3a on a running worker with ADLX and ADL (M4a.7) loaded and sampled: Microsoft-signed only, dynamic code prohibited, extension points disabled, image load no-remote, no-low-label, prefer-System32, strict handle checks, font disable, plus CFG and CET user shadow stacks from the image; the supervisor has the same set. Both runtimes are catalog-signed by Microsoft Windows Hardware Compatibility Publisher, which the Microsoft-signed-only policy accepts; the worker's modules are the exe, System32 and WinSxS only. Module audits at open and every 10 minutes (SG3A-F06) | child process creation disabled in the worker (SG3A-F20: needs the creation-time attribute when the supervisor starts it; to measure with ADLX, ADL and the shell property read) | Win32k system calls disabled (the agent has windows) |
-| PresentMon child | at creation, `STARTUPINFOEX` attributes, job | fixed arguments (`--process_id`, `--output_stdout`, `--session_name Perfy_PM` with `--stop_existing_session`, `--qpc_time`; never `--process_name` or `--restart_as_admin`); environment `SystemRoot` and `PATH=%SystemRoot%\System32;%SystemRoot%` only; handle list (the write ends of its output and error pipes); child process policy restricted; the helper set (extension points disabled, image load no-remote, no-low-label, prefer-System32, strict handle checks, font disable, heap terminate, bottom-up and high-entropy ASLR, CET shadow stacks in compatibility mode) plus dynamic code prohibited and Microsoft-signed DLLs only (the Intel-signed executable is the process image; it loads only Windows DLLs; measured M8.4/M8.9, `hw_presentmon_mitigation_measurement`); job: kill on close, one process, 256 MiB, die on unhandled exception, CPU hard cap 1 % of the machine | - | Win32k system calls disabled (PresentMon delay-loads user32: exit 0xC06D007E, measured), CET strict (the image is not CET compatible) |
-| All exes | build and `main` | CFG, CET-compatible, ASLR, NX, overflow checks; `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` | - | - |
+| PresentMon child | at creation, `STARTUPINFOEX` attributes, job | fixed arguments (`--process_id`, `--output_stdout`, `--session_name Perfy_PM` with `--stop_existing_session`, `--qpc_time`; never `--process_name` or `--restart_as_admin`); environment `SystemRoot` and `PATH=%SystemRoot%\System32;%SystemRoot%` only; handle list (the write ends of its output and error pipes); child process policy restricted; the helper set (extension points disabled, image load no-remote, no-low-label, prefer-System32, strict handle checks, font disable, heap terminate, bottom-up and high-entropy ASLR, CET shadow stacks in compatibility mode) plus dynamic code prohibited and Microsoft-signed DLLs only (the Intel-signed executable is the process image; it loads only Windows DLLs; measured M8.4/M8.9, `hw_presentmon_mitigation_measurement`); job: kill on close, one process, 256 MiB, die on unhandled exception, CPU hard cap 1 % of the machine; the collector's error mode, inherited (loader dialogs off, item 414) | - | Win32k system calls disabled (PresentMon delay-loads user32: exit 0xC06D007E, measured), CET strict (the image is not CET compatible) |
+| All exes | build and `main` | CFG, CET-compatible, ASLR, NX, overflow checks; loader dialogs off first (`SEM_FAILCRITICALERRORS \| SEM_NOOPENFILEERRORBOX` added to the inherited error mode, item 414, [architecture.md](architecture.md) §2); `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` | - | `SEM_NOGPFAULTERRORBOX` (Windows Error Reporting keeps reporting crashes) |
 
 - Why some mitigations must never be enabled on the helpers: the AMD DLLs carry neither GUARD_CF nor CETCOMPAT, so
   strict CFG, CET strict mode and blocking non-CET binaries would refuse them; they are signed by AMD or namazso, so a
@@ -1149,10 +1154,13 @@ effect):
    default DLL search: `wkscli.dll` then resolves from the executable's folder before System32, and that folder is
    `<staging>\bundle\payload`, admin-only and checked against STAGE.txt; the record states where `wkscli.dll` came
    from (`wkscli_source`; measured non-elevated with a copy of `rm_probe` next to a planted `wkscli.dll`: U4 takes it,
-   `executable-folder`, or fails with 193 for a non-PE file; P4 keeps `system32`). Every helper keeps the restricted
-   child-process policy and no handle is inherited. The administrator part runs `rm_probe.exe` from the staging
-   folder with an environment built from scratch (`SystemRoot`, `SystemDrive`, a System32-only `PATH`; BC-62), its
-   result in `<staging>\wksta` (`O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`), removed afterwards. What still fails
+   `executable-folder`, or fails with 193 for a non-PE file; P4 keeps `system32`). Since item 414 `rm_probe` turns the
+   loader's error dialogs off first in every mode and each helper record gives its `error_mode`: U4 started with
+   Windows' default error mode returns that 193 at once, where it waited on a Bad Image dialog before. Every helper
+   keeps the restricted child-process policy and no handle is inherited. The administrator part runs `rm_probe.exe`
+   from the staging folder with an environment built from scratch (`SystemRoot`, `SystemDrive`, a System32-only
+   `PATH`; BC-62), its result in `<staging>\wksta` (`O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`), removed afterwards.
+   What still fails
    closed: the bundle and payload hashes (STAGE.txt), the staged-task rules below, result files created new, the
    per-helper and sweep time limits, the task time limit (600 s), the batch stop on a task that did not end cleanly
    and on an exception in either diagnostic part (M0b5C-F07; `Invoke-PerfyProcess` also ends the administrator

@@ -74,13 +74,16 @@ parallel work in worktrees, long-run records, `security-review` of privileged ch
   (NtQuerySystemInformation classes 5, 80, 88) are guarded by an OS-build allow-list (`perfy_win::nt::LAYOUT_BUILDS`);
   every `#[repr(C)]` mirror of a foreign structure has a size assertion and names its source (header and line, or the
   M0b record).
-- `main()` of every binary calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first. No DLL is loaded by
+- `main()` of every binary first turns the loader's error dialogs off (`perfy_win::errormode::turn_off_dialogs`,
+  item 414), then calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`. No DLL is loaded by
   bare name; vendor DLLs and executables go only through the verified loader
   ([../security/threat-model.md](../security/threat-model.md#94-vendor-code-loading)). `amd-adlx`'s `AdlxHelper` is
   never referenced.
 - Child processes are started with `lpApplicationName` set to the full path, a sanitized environment, a handle list
   and the mitigation matrix
-  ([../security/threat-model.md](../security/threat-model.md#96-privileges-mitigations-and-jobs)).
+  ([../security/threat-model.md](../security/threat-model.md#96-privileges-mitigations-and-jobs)). Perfy's own
+  children inherit its error mode; a program of the user is created with `perfy_win::errormode::user_program_flags`
+  ([../design/architecture.md](../design/architecture.md) §2).
 
 ### 2.3 Errors, panics and status
 

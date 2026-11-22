@@ -2,7 +2,9 @@
 //!
 //! The HKLM Run value starts `perfy-agent.exe --supervise` at logon: the supervisor ([`supervisor`]) keeps one
 //! worker ([`worker`]) running in the session, which connects to the collector's agent pipe ([`link`]) and sends
-//! what the sources read. Every mode first restricts the DLL search to System32, then applies the agent's process
+//! what the sources read. Every mode first turns the loader's error dialogs off (item 414: a GPU vendor library
+//! or a dependency that cannot load returns its error instead of a dialog; the worker inherits that error mode) and
+//! restricts the DLL search to System32, then applies the agent's process
 //! mitigations (`perfy_win::process::AGENT_MITIGATIONS`) and reads each back; a mitigation that cannot be set
 //! ends the process ([`exit::FAILED`]). The supervisor and the worker then refuse to run elevated or as a
 //! non-reader ([`checks`], [`exit::REFUSED`]).
@@ -199,6 +201,7 @@ fn sources(
 }
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("perfy-agent: cannot restrict the DLL search path: {e}");
         return ExitCode::from(exit::FAILED);

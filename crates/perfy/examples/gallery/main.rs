@@ -2808,6 +2808,7 @@ fn run(args: Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("gallery: cannot restrict the DLL search path: {e}");
         return ExitCode::FAILURE;

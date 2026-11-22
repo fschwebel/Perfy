@@ -18,7 +18,10 @@
 //!    allow-listed one.
 //! 6. While every handle is held: `LoadLibraryExW(path, LOAD_LIBRARY_SEARCH_SYSTEM32)`. The imports of
 //!    the vendor DLL resolve from System32 or from a module already loaded under the same name, never
-//!    from the vendor folder (SG1-F04): an unverified DLL added to that folder is never loaded.
+//!    from the vendor folder (SG1-F04): an unverified DLL added to that folder is never loaded. The step
+//!    first turns the process's loader dialogs off ([`crate::errormode::turn_off_dialogs`], item 414; Perfy's
+//!    binaries did so first in `main()`, a test process has not), so a dependency the loader cannot map fails
+//!    the load (`Refusal::Load`) instead of stopping the thread on a dialog.
 //! 7. `GetModuleFileNameW` of the loaded module equals the verified path.
 //!
 //! [`load_all`] is the sequence for a set of vendor DLLs: the VC runtime from System32 first
@@ -749,6 +752,9 @@ impl HeldFile {
 
     /// Steps 6 and 7 for a file that passed steps 1 to 5 ([`VerifiedFile::load`], the only caller).
     fn load_verified(self) -> Verdict<VendorModule> {
+        // Item 414: no vendor load can stop the thread on a loader dialog, whatever process loads it (Perfy's
+        // binaries turned the dialogs off first in `main()`; a test process has not).
+        crate::errormode::turn_off_dialogs();
         // SAFETY: `path_z` is a NUL-terminated absolute path that outlives the call; the reserved file
         // handle is null; the flag restricts dependency resolution to System32 (and modules already
         // loaded under the imported name), never the DLL's own folder (SG1-F04). Loading runs the
@@ -1079,6 +1085,8 @@ pub fn load_test_dll(path: &str) -> Verdict<VendorModule> {
         return Err(Refusal::InvalidPath("not a first-party fake vendor DLL"));
     }
     let path_z = wide_z(path);
+    // Item 414: as step 6 of a verified file, no loader dialog.
+    crate::errormode::turn_off_dialogs();
     // SAFETY: `path_z` is a NUL-terminated absolute path that outlives the call; the reserved file handle is null;
     // the flag restricts dependency resolution to System32. The file is a first-party test fake (std only).
     let module =
@@ -2299,6 +2307,9 @@ mod tests {
         if !crate::fresh::is_child(NAME) {
             return crate::fresh::run(NAME);
         }
+        // Item 414 (BC-3187): the old flags reach the planted file, which the loader reports as a Bad Image dialog
+        // that waits for a click unless this process turned the dialogs off.
+        crate::errormode::turn_off_dialogs();
         assert!(
             !is_loaded("msvcp140.dll"),
             "precondition: msvcp140.dll not loaded yet"
@@ -2383,6 +2394,32 @@ mod tests {
         // removed (BC-3079).
         unsafe { FreeLibrary(module) };
         assert!(!is_loaded("perfy-audit-plant.dll"));
+    }
+
+    /// Item 414 (BC-3186): a verified load turns the process's loader dialogs off before it loads, so a vendor DLL
+    /// or a dependency that cannot be mapped fails the load in any process, a test process too, instead of stopping
+    /// the thread on a dialog that waits for a click.
+    #[test]
+    fn a_verified_load_turns_the_loader_dialogs_off_first() {
+        const NAME: &str = "vendor::tests::a_verified_load_turns_the_loader_dialogs_off_first";
+        if !crate::fresh::is_child(NAME) {
+            return crate::fresh::run(NAME);
+        }
+        crate::errormode::tests::set(0);
+        let path = system32("vcruntime140_1.dll");
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let signer =
+            trust::verify(&wide_z(&path), file.as_handle(), SignatureKind::Embedded).unwrap();
+        drop(file);
+        let signer: &'static str = Box::leak(signer.into_boxed_str());
+        let expected = expected_for(&path, SignatureKind::Embedded, signer);
+        let module = verify(&path, &expected).unwrap().load().unwrap();
+        assert_eq!(crate::errormode::current(), crate::errormode::DIALOGS_OFF);
+        drop(module);
     }
 
     /// `verify` runs every check on the held handle and loads nothing (SG1A-F02: the pin check of

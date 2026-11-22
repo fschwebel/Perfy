@@ -20,6 +20,15 @@ Status: v1, revised 2026-11-07
   the run records under `runs/`.
 - Tests run in parallel (one thread per logical CPU in the default profile). Global names are random per test, so
   concurrent runs from another session cannot collide.
+- No test leaves a modal dialog (item 414). A test process and its children inherit the error mode of whatever
+  started the gate, which differs (Git Bash starts programs with the loader's dialogs off, cmd with Windows'
+  default); under the default mode a DLL the loader cannot map shows a Bad Image dialog (on the lock screen too) and
+  the test waits for its 120 s limit, as in a gate started from PowerShell. So a test that makes the loader fail in
+  its own process, or starts a child that may fail before its `main` (a planted file that is not a PE image, a DLL
+  whose initialisation fails), first calls `perfy_win::errormode::turn_off_dialogs` (its children inherit it); a test
+  of how a Perfy binary handles such a failure itself starts the binary with `CREATE_DEFAULT_ERROR_MODE`, which gives
+  it Windows' default whatever started the gate, and kills it after a short limit (`perfy-broker`
+  `tests/wksta_diag.rs`); a crate without `perfy-win` (the elevated tests) kills its child after a limit.
 - No test credentials exist in the design; any credential a test needs is generated randomly per run and never
   committed.
 

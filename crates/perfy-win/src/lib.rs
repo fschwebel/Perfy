@@ -26,6 +26,7 @@ pub mod display;
 pub mod dll;
 pub mod emi;
 pub mod error;
+pub mod errormode;
 pub mod etw;
 pub mod eventlog;
 pub mod exposure;

@@ -14,6 +14,7 @@ use perfy_gpu_amd::monitor::Monitor;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    perfy_win::errormode::turn_off_dialogs();
     if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
         eprintln!("power_cap_probe: cannot restrict the DLL search path: {e}");
         return ExitCode::FAILURE;

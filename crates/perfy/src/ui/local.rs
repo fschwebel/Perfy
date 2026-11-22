@@ -971,7 +971,8 @@ mod tests {
     /// whose command gets the console by design, so the window and the CLI make no handle inheritable. The two starts
     /// of this file used `std::process::Command`, which passed every inheritable handle of the window to the agent
     /// for the session, until 2026-10-31. Scans every module under `src/` and the first-party crates the window
-    /// links but `perfy-win`; a name in a string fails loudly.
+    /// links but `perfy-win`; a name in a string fails loudly. `perfy run`'s second name is std's `CommandExt`, which
+    /// sets the creation flag of its error mode (item 414).
     #[test]
     fn the_window_starts_programs_without_inheritance() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -988,7 +989,11 @@ mod tests {
         }
         assert_eq!(
             found,
-            ["cli/run.rs: process::Command", "cli/run.rs: Command::new("],
+            [
+                "cli/run.rs: process::Command",
+                "cli/run.rs: process::Command",
+                "cli/run.rs: Command::new("
+            ],
             "process creation outside perfy run, or an inheritable handle"
         );
         assert_eq!(

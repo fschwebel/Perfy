@@ -17,7 +17,8 @@
 //! helper writes its record as a new file next to the result; the coordinator embeds it after a structural
 //! check, and writes the result as a new file.
 //!
-//! Helper (dispatched before `main()` restricts the DLL search): sets its configuration's DLL search
+//! Helper (dispatched after `main()` turned the loader's error dialogs off, item 414, and before it restricts the
+//! DLL search): records its error mode, sets its configuration's DLL search
 //! (restricted to System32 as every Perfy binary, the same plus `wkscli.dll` loaded from System32, or the
 //! default search), applies its token treatment (none, or every privilege removed but SeChangeNotifyPrivilege
 //! and the configuration's extra ones, which it enables), then records its token (account class, never a SID
@@ -771,6 +772,12 @@ fn helper(c: &Config, out: &str) -> u8 {
     j.begin(None);
     j.str("schema", "perfy-wksta-helper/1");
     config_json(&mut j, c);
+    // Item 414: the error mode `main()` left, which decides whether a DLL that cannot load (U4 next to a planted
+    // file) returns its error or waits on a dialog.
+    j.str(
+        "error_mode",
+        &format!("0x{:08X}", perfy_win::errormode::current()),
+    );
     let dll_ready = dll_search_json(&mut j, c.dll);
     let mut privileges_ready = true;
     if let Some(extra) = &c.keep {
