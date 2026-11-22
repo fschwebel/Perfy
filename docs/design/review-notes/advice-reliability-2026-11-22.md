@@ -4,9 +4,11 @@ Summary: the Advice reports Perfy's readings reliably, but none of its 51 items 
 on a real PC, and code reading at 0e42fc1b finds 30 defects (21 Major), among them a page-file size that never clears
 its own warning and a frame-cap step that can cut a high-refresh display to 60 fps. Recommended: contain purchases,
 figures and harmful steps now, then a two-week first validation phase (about 6 h of the owner's time) before W6's plan.
+Decided (DEC-247): the wrong steps and figures are fixed or removed, and only the VRAM purchase of two items is held.
 
-Status: final report of the advice reliability workshop (judge), 2026-11-22; decisions RD-01 to RD-13 open. Where a
-ruling in this report corrects a workshop part (W1-W7), this report prevails.
+Status: final report of the advice reliability workshop (judge), 2026-11-22; section 7's decisions are recorded in
+DEC-247, with RD-02, RD-03, RD-06 and RD-11 open. Where a ruling in this report corrects a workshop part (W1-W7), this
+report prevails.
 
 As of: 2026-11-22 (code at main 0e42fc1b; the workshop parts read 7bfc3a5f; evidence from the repository's run
 records and review notes; nothing built, tested or run).
@@ -392,8 +394,8 @@ about 56 % (exact binomial): the rule decides where effort goes; it does not acc
 | Compared once (this PC) | ≥ 1 induced positive with an intervention arm and ≥ 1 near-miss negative agree with the oracle; other branches by synthetic oracle fixtures | the step removed the condition here, or comes from vendor or Microsoft documentation; unchecked figures labelled estimates | no false advised or warning item in the stored-period review | warnings and free steps; purchases held |
 | Compared (two PCs) | ≥ 3 positives and ≥ 3 negatives (≥ 1 near-miss) over ≥ 2 days here; external readings within tolerance where an instrument exists; every shown branch with an oracle fixture; agreement on a second PC of the configuration class | every figure passes its rule | none in the healthy week here and in a week on the second PC | purchases (RD-05) |
 
-- A level returns to "Not compared" when the rule, its classifier inputs or its facts change outside the committed
-  oracle fixtures (RD-12).
+- Since DEC-247 the levels gate nothing on the page: the column "Allowed on the page" is the proposal that RD-01 and
+  RD-04 set aside. A level is recorded in the run records for the code version it was measured on.
 
 ### 5.6 Statistical limits of one PC
 
@@ -407,8 +409,11 @@ about 56 % (exact binomial): the rule decides where effort goes; it does not acc
 
 ## 6. Product changes before validation
 
-Decision content of RD-01 (b). These changes are perfy-analyze code run by the collector service and one UI label:
-one diff review and one staged install for this PC (VP1-02, VP1-08); users receive them in the next release.
+The table is the proposal of RD-01 (b). As decided (DEC-247), the rows that correct a wrong step, figure or label
+apply, with the hold of the GAME.vram and RENDER.vram purchases; the rows that only hold back or demote an output with
+no known defect do not, and the certainty sentence stays (RD-04). PROGRESS records with items 403-405 which rows
+applied. These changes are perfy-analyze code run by the collector service and one UI label: one diff review and one
+install for this PC; users receive them in the next release.
 
 | Item or text | Decision | Reason |
 |---|---|---|
@@ -440,69 +445,84 @@ one diff review and one staged install for this PC (VP1-02, VP1-08); users recei
 
 ## 7. Decisions for the owner
 
-**RD-01 What should the Advice show until it is validated?**
-(a) Leave it as it is: users keep the wrong steps and figures of §3. (b) Apply §6: about 3 agent-days, purchases and
-figures held, readings kept. (c) Hide every item below Medium: 23 detections are Low or None, so most of the page
-disappears, correct information included. Recommended: (b); it removes the harmful outputs at low cost and keeps what
-is reliable.
+Each decision states the problem, the options and the outcome. Decided on 2026-11-22 (DEC-247): RD-01, RD-04, RD-05,
+RD-07, RD-08, RD-09, RD-10, RD-12 and RD-13. Open: RD-02, RD-03, RD-06 and RD-11.
 
-**RD-02 Which first validation phase?**
-(a) W6 P0-P5: 9 weeks, about 20 h of owner time, 35 agent-days. (b) Phase 1 of §5.2: 2 weeks, about 6 h, 9
-agent-days, then a decision. (c) Code fixes only: about 1 h, 5 agent-days, no detection measured. Recommended: (b);
-it measures before investing and spends the owner's hours only where they are needed.
+**RD-01 What should the Advice show until it has been compared with known answers?**
+Code reading found steps and figures that are wrong in real cases (section 3); other items were never compared with a
+known answer but have no known defect. (a) Leave the Advice as it is. (b) Apply section 6 in full: fix the wrong
+outputs and also hold back the purchases and figures never compared. (c) Hide every item graded below Medium, which
+removes most of the page, correct information included. Decided: every step or figure that is wrong in a reachable
+case is fixed, or removed where no correct version exists yet; nothing is held back only because it was never
+compared. The one hold kept is the VRAM purchase and size of GAME.vram and RENDER.vram, whose VRAM limit can rest on
+the spill onset alone, a threshold with no evidence (section 6).
 
-**RD-03 Who writes the oracle?**
-(a) The owner: independent, about 4 h more. (b) A separate agent session in an oracle-only worktree, the owner
-approving each file (0.5 h for 12 windows). (c) The coding agents: not independent of the code. Recommended: (b).
+**RD-02 How much validation on a real PC?**
+No item has been checked against a known answer: the tests show that the code does what it was written to do, not
+that a diagnosis is right. Validation puts this PC in known situations (a game limited by the graphics card, a model
+too large for its VRAM) and checks the cause Perfy names. (a) W6's full plan: 9 weeks, about 20 h of the owner's
+time, about 30 agent-days. (b) Phase 1 of section 5.2: two weeks, about 5 h of the owner's time (1 h marking past
+advice right or wrong, a 2.5 h gaming sitting, approvals and the readout) and 3 h of PC time for agent-run windows,
+about 4 agent-days; it ends with an agreement score, a false-alarm list and a decision on (a). (c) No validation
+beyond the code fixes. Recommended: (b). Open.
+
+**RD-03 Who writes the expected answers?**
+Each test window needs its expected result written before it runs, for example "in this window the graphics card
+limits the frame rate; at 720p it no longer does" (the oracle, section 5.4). An author who knows Perfy's thresholds
+tends to write what the code does. (a) The owner: independent, about 4 h more. (b) A separate agent session that sees
+the test procedures and vendor documents but not the code or the design documents; the owner approves each file
+(about 30 min for 12 windows). (c) The coding agents: not independent. Recommended: (b). Open.
 
 **RD-04 What certainty does each item show?**
-(a) As now: High, Medium, Low from label confidence, "Perfy is confident". (b) The lower of label confidence and
-validation level (W6 OD-05). (c) Evidence wording: "not yet compared with a known answer", "compared on this PC",
-"compared on two PCs", with label confidence kept in Explain. Recommended: (c); evidence from one PC cannot support a
-High that means reliability on the reader's PC.
+(a) As now: High, Medium or Low from label confidence, and "Perfy is confident: ...". (b) The lower of label
+confidence and validation level. (c) Evidence wording, such as "not yet compared with a known answer". Decided: (a).
 
 **RD-05 When may a held purchase return?**
-(a) At "Compared once" on this PC. (b) At "Compared (two PCs)". (c) Never automatically; the owner decides per item.
-Recommended: (b); one PC and one driver give no error rate (§5.6).
+Settled by RD-01: only the VRAM hold remains; it lifts when a measurement supports the spill onset (VS-27).
 
-**RD-06 Which hardware beyond this PC?**
-(a) Synthetic fixtures only. (b) Volunteers' redacted inventories and 10-min exports, plus hardware borrowed at no
-cost (a high-refresh VRR monitor for VP1-07, an NVIDIA card, an Intel PC). (c) Buy a used NVIDIA card for this PC (a
-cost, approved per purchase). Recommended: (b); NVIDIA and Intel are most users' platforms; (c) only if (b) yields
-nothing within a month.
+**RD-06 How is hardware other than this PC covered?**
+Only this PC (AMD processor and graphics) has produced real data; NVIDIA graphics and Intel processors are common
+(compatibility.md) and several items never ran on them. (a) Synthetic fixtures only. (b) Real data at no cost:
+redacted exports from volunteers' PCs, and hardware borrowed for a session (a high-refresh monitor, an NVIDIA card, an
+Intel PC). (c) A used NVIDIA card bought for this PC, each purchase approved. Recommended: (b), then (c) if (b)
+yields nothing within a month. Open.
 
 **RD-07 What happens to rules that cannot be compared on this PC?**
-Concerned: D10, D13, D14, X.vrm, GAME.ecores, the NVIDIA and laptop paths. (a) Keep as today, with advice and
-purchases from synthetic tests. (b) Information with "not compared on this hardware" until compared on it. (c) Remove
-them until hardware exists. Recommended: (b); the readings stay visible without unverified steps.
+Settled by RD-01: D10, D13, D14, X.vrm, GAME.ecores and the NVIDIA and laptop paths keep their state, with their known
+defects fixed.
 
-**RD-08 Which refresh rate should the rules read (REL-F02)?**
-(a) The active refresh of the primary display, sent by the agent (wire change, review). (b) The active refresh of the
-display that shows the game, from the foreground window (the same wire change, more agent code). (c) The EDID value
-with conditional wording only. Recommended: (b); one review covers both, and a game on a second display at another
-rate is a common gaming setup *(prevalence unverified)*.
+**RD-08 Which refresh rate do the rules read (REL-F02)?**
+The rules read the monitor's preferred timing from its EDID, not the rate Windows runs; only the agent, in the
+reader's session, can read the active rate. (a) The active rate of the primary display. (b) The active rate of the
+display showing the foreground window, which is right when a game runs on a second display at another rate. (c) The
+EDID value with conditional wording. Decided: (b).
 
-**RD-09 Which new rules start now (§4.2)?**
-(a) None until validation ends. (b) Ranks 1, 2 and 4 (drive health, System-log reader, system-volume free space) in
-parallel, oracle first, information until compared. (c) All eight. Recommended: (b); rank 3 waits for RD-06.
+**RD-09 Which checks of section 4.2 are added?**
+Each closes a gap of W5's catalogue: drive health, the System-log reader (which also gives the D2 stability watch and
+D4 their missing input), NVIDIA and Intel limit sources, free space on the Windows volume, power settings and the
+power source, the PCIe link under load, Ethernet at 100 Mbit/s, GPU cooling. (a) None until validation ends. (b)
+Ranks 1, 2 and 4. (c) All eight. Decided: (c).
 
-**RD-10 Should D1 advise an update without a listed fix?**
-(a) Keep the Info update, with D2 and D3 after it. (b) Information naming the newer release; a step and the
-BIOS-first order only when a listed security or stability fix applies. (c) Remove D1's Info branch. Recommended: (b);
-a flash is one-way, and the vendor guidance cited in W5 advises against it without a problem.
+**RD-10 Does D1 advise an update without a listed fix?**
+When a newer BIOS exists, D1 gives an Info update step whether or not the release lists a fix that applies, and D2
+and D3 ask for the update first. (a) Keep. (b) Information only, with the step and the BIOS-first order only for a
+listed security or stability fix. (c) Remove the Info branch. Decided: (a): Perfy does not judge the content of a
+vendor's release notes.
 
 **RD-11 Which scenarios with risk may run?**
-(a) All, the DIMM removal (VS-33) included. (b) VS-20 and VS-21 in phase 2 with the stated limits and the owner
-present; VS-33 left out. (c) None; synthetic only. Recommended: (b).
+Three phase-2 scenarios put the PC in an abnormal state on purpose. VS-20: a lowered CPU fan curve (never below a
+stated minimum), then the CPU power limit at about 60 %; the CPU reaches its designed temperature limit for at most
+20 min at a time. VS-21: commit filled to 95 % and 85 % of the limit; other programs can be refused memory, so work is
+saved first. VS-33: one DIMM removed; handling hardware and a memory retraining at boot. (a) All three. (b) VS-20
+and VS-21 with the owner present and those limits; not VS-33. (c) None. Recommended: (b). Open.
 
 **RD-12 How long does a validation level last?**
-(a) Until a disagreement. (b) A level returns to "Not compared" when the rule, its classifier inputs or its facts
-change outside the committed oracle fixtures, and the facts get a dated refresh before 2027-02-03 (REL-F29).
-Recommended: (b); ten classifier versions followed run A.
+Settled by RD-01 and RD-04: levels gate nothing on the page and stay as evidence in the run records, each for the code
+version it was measured on. The facts still get a dated refresh before 2027-02-03 (REL-F29).
 
-**RD-13 Does D11 get an exception to DEC-108?**
-(a) No: D11 stays information. (b) One exception: two 40 GB sequential writes at two fill levels. Recommended: (a);
-freeing space is harmless, and measuring needs SSD writes and hours.
+**RD-13 Does D11 get an exception to DEC-108 (no SSD writes in stress tests)?**
+(a) No. (b) One exception: 40 GB sequential writes at two fill levels. Decided: (a): freeing space is harmless,
+whatever a measurement would show.
 
 ## 8. Rulings on the critic's objections
 
