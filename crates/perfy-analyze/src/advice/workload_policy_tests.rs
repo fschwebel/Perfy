@@ -242,7 +242,7 @@ fn a_gpu_bound_game_at_the_refresh_is_information_without_a_purchase() {
         i.summary
             .contains("The GPU limited the game (game.exe) in 80 %")
             && i.summary
-                .contains("the frame rate is at the display's refresh"),
+                .contains("the frame rate is close to the display's refresh (at least 90 % of it)"),
         "{}",
         i.summary
     );
@@ -442,7 +442,7 @@ fn a_board_power_item_from_the_model_prior_is_medium_and_at_the_refresh_has_no_f
     assert_eq!(i.confidence, ConfidenceClass::Medium, "{i:?}");
     let c = i.ceiling.as_deref().unwrap_or("");
     assert!(
-        !c.contains("1-3 %") && c.contains("frames the display cannot show"),
+        !c.contains("1-3 %") && c.contains("few frames the display can show"),
         "{c}"
     );
     assert!(

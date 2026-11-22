@@ -18,10 +18,10 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       1. See Game threads ran on the E-cores first: on an E-core the main thread runs at a lower clock.
       2. Lower the settings that load the game's main thread: view distance, crowd and traffic density, simulation and physics detail.
     Notes:
-      - Only a CPU with faster single cores raises this limit; the graphics settings do not.
+      - Lowering the settings that load the main thread reduces its work; lowering the resolution or the other settings that load the graphics card does not. Beyond that, a CPU with faster cores or a larger cache raises this limit, and faster memory can help.
       - Trend: one-thread limit 25 % of gaming time from 2026-10-01 to 2026-10-02, 25 % from 2026-10-03 to 2026-10-04: steady.
   GAME.ecores Game threads ran on the E-cores: advised (cost free, score 0.080, confidence Medium)
-    In 18 % of 16 h of gaming over 4 days, the game's busy threads ran on the E-cores while the P-cores were mostly idle, and the processor limited the frames in 25 % of it: E-cores run at a lower clock and do less work per clock, so frames took longer in those moments. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
+    In 18 % of 16 h of gaming over 4 days, the game's busy threads ran on the E-cores while the P-cores were mostly idle, and the processor limited the frames in 25 % of the gaming time: E-cores run at a lower clock and do less work per clock, so a frame that waits for the processor takes longer while the game runs on them. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
       - telemetry label.role.cpu_1t: the processor (main thread or every core) limited 25 % of gaming time
       - telemetry label.tags: game threads on the E-cores with the P-cores mostly idle 18 % of gaming time (inferred from the load of each core group)

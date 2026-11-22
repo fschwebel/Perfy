@@ -910,10 +910,35 @@ fn game_mode_on_and_the_balanced_plan_leave_only_the_game_bar_step() {
     );
     let a = run(&hybrid_game_week(2600), Some(&saver), None);
     let e = item(&a, "GAME.ecores").expect("GAME.ecores");
-    assert!(
+    // 384: one step per setting found, each with its own place; the Power saver plan alone named the power mode too,
+    // with the power mode's place for both.
+    assert_eq!(
+        e.actions.last().map(String::as_str),
+        Some("Select the Balanced power plan in Control Panel, Power Options."),
+        "{:?}",
         e.actions
-            .last()
-            .is_some_and(|s| s.starts_with("Use the Balanced power plan")),
+    );
+    assert!(
+        e.actions.iter().all(|s| !s.contains("power mode")),
+        "{:?}",
+        e.actions
+    );
+    let efficiency = cpu_inventory(
+        "cpu-i9-13900k",
+        &[("game_mode", "on"), ("power.mode", "best_power_efficiency")],
+    );
+    let a = run(&hybrid_game_week(2600), Some(&efficiency), None);
+    let e = item(&a, "GAME.ecores").expect("GAME.ecores");
+    assert_eq!(
+        e.actions.last().map(String::as_str),
+        Some(
+            "Choose a power mode other than Best power efficiency in Settings, System, Power & battery."
+        ),
+        "{:?}",
+        e.actions
+    );
+    assert!(
+        e.actions.iter().all(|s| !s.contains("power plan")),
         "{:?}",
         e.actions
     );
@@ -1289,7 +1314,10 @@ fn a_ryzen_week_gives_the_ppt_ccd_split_and_designed_limit_texts() {
     );
     let cpu1t = item(&a, "GAME.cpu1t").expect("GAME.cpu1t");
     assert!(
-        cpu1t.notes.iter().any(|n| n.contains("ran on both CCDs")),
+        cpu1t
+            .notes
+            .iter()
+            .any(|n| n.contains("ran on both core groups (CCDs)")),
         "{:?}",
         cpu1t.notes
     );

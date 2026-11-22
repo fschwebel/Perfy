@@ -18,8 +18,8 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Free fixes:
       1. Lower the settings that load the game's main thread: view distance, crowd and traffic density, simulation and physics detail.
     Notes:
-      - Only a CPU with faster single cores raises this limit; the graphics settings do not.
-      - In 10 % of the gaming time the game's threads ran on both CCDs: threads on different CCDs exchange data through the I/O die, which is slower than within one CCD. Windows and the AMD chipset driver usually keep a game on the first CCD; nothing to set in Perfy. Confidence low: inferred from the load of each CCD.
+      - Lowering the settings that load the main thread reduces its work; lowering the resolution or the other settings that load the graphics card does not. Beyond that, a CPU with faster cores or a larger cache raises this limit, and faster memory can help.
+      - In 10 % of the gaming time the game's threads ran on both core groups (CCDs) of the processor: threads on different groups exchange data more slowly than within one group. Windows puts the busiest threads on the fastest cores first, and a game with more busy threads than one group holds runs on both: nothing to change. Confidence low: inferred from the load of each group.
       - Trend: one-thread limit 25 % of gaming time from 2026-10-01 to 2026-10-02, 25 % from 2026-10-03 to 2026-10-04: steady.
 
 BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)

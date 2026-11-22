@@ -237,22 +237,130 @@ fn a_gpu_render_needs_half_of_the_rendering_time() {
     assert!(item(&section(&a, Workload::Render).items, RuleKey::RenderGpu).is_some());
 }
 
-/// Graphics memory full with a spill: free steps first, then more memory than the current card's.
+/// `renders(3, gpu_bound, ["blender.exe"], tags)` with the graphics memory on 600 s a day and limiting the first
+/// `limited` sessions.
+fn vram_renders(gpu_bound: bool, tags: &[Tag], limited: usize) -> WorkloadTelemetry {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let mut t = renders(3, gpu_bound, &["blender.exe"], tags);
+    for d in &mut t.days {
+        d.on.push((vram.clone(), 600));
+    }
+    for s in t.sessions.iter_mut().take(limited) {
+        s.limiters.push((vram.clone(), 600));
+    }
+    t
+}
+
+/// Graphics memory full with a spill: free steps first, then more memory than the current card's. 384: the purchase
+/// is a lower-case phrase without a full stop, as every other purchase.
 #[test]
 fn a_full_graphics_memory_names_the_current_size() {
-    let mut t = renders(3, true, &["blender.exe"], &[Tag::RenderGpu, Tag::Spill]);
-    for d in &mut t.days {
-        d.on.push((ResourceRef::new(ResourceKind::Vram, "1002:7550"), 600));
-    }
-    for s in &mut t.sessions {
-        s.limiters
-            .push((ResourceRef::new(ResourceKind::Vram, "1002:7550"), 600));
-    }
+    let t = vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 3);
     let a = with_gpu_inventory(&t, "AMD");
     let i = item(&section(&a, Workload::Render).items, RuleKey::RenderVram).expect("RENDER.vram");
     assert_eq!(i.actions.len(), 2);
     let p = i.purchase.as_ref().expect("purchase");
-    assert!(p.text.contains("more than 16.0 GiB"), "{}", p.text);
+    assert_eq!(
+        p.text,
+        "a graphics card with more than 16.0 GiB of graphics memory, supported by the renderer you use"
+    );
+}
+
+/// 384 (BC-3100): without `vram_full` seconds the summary, the evidence and the recurrence line say "under pressure"
+/// (they said "full" whatever the state); with them, "full".
+#[test]
+fn a_render_vram_spill_names_one_state_in_every_line() {
+    let t = vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 3);
+    let texts = |a: &WorkloadAdvice| {
+        let i = item(&section(a, Workload::Render).items, RuleKey::RenderVram)
+            .expect("RENDER.vram")
+            .clone();
+        let mut all = vec![i.summary.clone()];
+        all.extend(i.evidence.iter().map(|e| e.value.clone()));
+        all
+    };
+    let pressure = texts(&with_gpu_inventory(&t, "AMD"));
+    assert!(
+        pressure[0].contains("was under pressure"),
+        "{}",
+        pressure[0]
+    );
+    assert!(
+        pressure
+            .iter()
+            .any(|e| e.contains("graphics memory under pressure 17 %")),
+        "{pressure:?}"
+    );
+    assert!(
+        pressure
+            .iter()
+            .any(|e| e.starts_with("the graphics memory was under pressure for 10 min or more")),
+        "{pressure:?}"
+    );
+    assert!(pressure.iter().all(|e| !e.contains("full")), "{pressure:?}");
+    let mut full = t.clone();
+    for d in &mut full.days {
+        d.tags.push((Tag::VramFull, 300));
+    }
+    let full = texts(&with_gpu_inventory(&full, "AMD"));
+    assert!(full[0].contains("was full"), "{}", full[0]);
+    assert!(
+        full.iter().all(|e| !e.contains("under pressure")),
+        "{full:?}"
+    );
+}
+
+/// 384: the no-purchase note counts what the condition counts: the rendering sessions the graphics memory limited
+/// (it called them sessions with renders on the card), and says when no render ran on the card at all.
+#[test]
+fn a_render_vram_note_names_what_the_purchase_waits_for() {
+    let note = |t: &WorkloadTelemetry| {
+        let a = with_gpu_inventory(t, "AMD");
+        let i =
+            item(&section(&a, Workload::Render).items, RuleKey::RenderVram).expect("RENDER.vram");
+        assert!(i.purchase.is_none(), "{i:?}");
+        i.notes
+            .iter()
+            .find(|n| n.starts_with("No purchase"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let one = note(&vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 1));
+    assert!(
+        one.starts_with("No purchase yet: a larger graphics card helps only renders that run on the card")
+            && one.contains("at least 2 rendering sessions (1 so far; rendering on the card 100 % of the rendering time)"),
+        "{one}"
+    );
+    let cpu = note(&vram_renders(false, &[Tag::RenderCpu, Tag::Spill], 3));
+    assert_eq!(
+        cpu,
+        "No purchase: no render ran on the graphics card in this period, and a larger graphics card helps only renders \
+         that run on it."
+    );
+}
+
+/// 384: on an Intel processor whose socket has hybrid parts with more cores, RENDER.cpu's purchase says that E-cores
+/// speed up renders (the sentence shared with BUILD.cpu said builds).
+#[test]
+fn a_render_cpu_purchase_names_renders() {
+    let t = renders(3, false, &["blender.exe"], &[Tag::RenderCpu]);
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![
+            InvItem::new("cpu.vendor", "GenuineIntel").unwrap(),
+            InvItem::new("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K").unwrap(),
+        ],
+    )
+    .unwrap();
+    let a = run(&t, Some(&inv));
+    let i = item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).expect("RENDER.cpu");
+    assert_eq!(
+        i.purchase.as_ref().map(|p| p.text.as_str()),
+        Some(
+            "a processor with more cores for the same socket (LGA1700; E-cores also speed up renders and exports)"
+        ),
+        "{i:?}"
+    );
 }
 
 /// Below the minimum the items are early signals, as for every workload.

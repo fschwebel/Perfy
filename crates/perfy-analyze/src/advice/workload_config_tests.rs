@@ -189,7 +189,10 @@ fn game_vsync_is_quiet_inside_the_vrr_range_and_splits_its_step() {
         .expect("GAME.vsync")
         .actions
         .join(" ");
-    assert!(steps.contains("graphics settings do not help"), "{steps}");
+    assert!(
+        steps.contains("lowering the resolution does not help"),
+        "{steps}"
+    );
     assert!(!steps.contains("Lower the graphics settings"), "{steps}");
     // A VRR display below its range: turn VRR on first.
     let advice = run_with(&quantised(40.0, false), Some(&vrr));
@@ -229,6 +232,18 @@ fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_second
         "{}",
         item.summary
     );
+    // 384 (BC-3100): the evidence and the recurrence line name the same state as the summary (they said "full").
+    let evidence: Vec<&str> = item.evidence.iter().map(|e| e.value.as_str()).collect();
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e.starts_with("graphics memory under pressure"))
+            && evidence
+                .iter()
+                .any(|e| e.starts_with("the graphics memory was under pressure for"))
+            && evidence.iter().all(|e| !e.contains("full")),
+        "{evidence:?}"
+    );
     let purchase = item.purchase.as_ref().expect("purchase");
     assert!(
         purchase.text.contains("16 GB VRAM class"),
@@ -243,7 +258,31 @@ fn game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_second
     let advice = run_with(&full, Some(&inv));
     let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
     assert!(item.summary.contains("was full"), "{}", item.summary);
+    assert!(
+        item.evidence
+            .iter()
+            .any(|e| e.value.starts_with("graphics memory full")),
+        "{:?}",
+        item.evidence
+    );
     assert_eq!(game_vram_class_gb(25.0 * GIB as f64), None);
+    // A need above the largest class names that class (384).
+    let mut huge = t.clone();
+    let peak = 26 * GIB;
+    huge.game_vram[0].peaks = Peaks::of(&[
+        (Timestamp::from_secs(NOW - DAY), peak),
+        (Timestamp::from_secs(NOW - 2 * DAY), peak),
+    ])
+    .unwrap();
+    let advice = run_with(&huge, Some(&inv));
+    let item = find(&advice, RuleKey::GameVram).expect("GAME.vram");
+    assert!(
+        item.notes.iter().any(|n| n.contains(
+            "more than the largest gaming VRAM class Perfy lists (24 GB); lower the texture quality."
+        )),
+        "{:?}",
+        item.notes
+    );
 }
 
 // --- GAME.disk ------------------------------------------------------------------------------------------------

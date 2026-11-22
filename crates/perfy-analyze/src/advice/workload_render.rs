@@ -62,24 +62,25 @@ fn among(top: &BTreeSet<String>, names: &[&str]) -> bool {
     names.iter().any(|n| top.contains(*n))
 }
 
-/// The graphics card's video encoder by the primary GPU's vendor (PG-10's vendor naming).
+/// The GPU's video encoder by the primary GPU's vendor (PG-10's vendor naming). 384: "GPU", not "graphics card": the
+/// step is offered for integrated graphics too (Quick Sync is mostly Intel's integrated graphics).
 fn video_encoder_step(vendor: Option<GpuVendor>) -> &'static str {
     match vendor {
         Some(GpuVendor::Amd) => {
-            "Export with the graphics card's video encoder (AMF in the export settings) when its quality is enough \
-             for the use."
+            "Export with the GPU's video encoder (AMF in the export settings) when its quality is good enough for \
+             your use."
         }
         Some(GpuVendor::Nvidia) => {
-            "Export with the graphics card's video encoder (NVENC in the export settings) when its quality is \
-             enough for the use."
+            "Export with the GPU's video encoder (NVENC in the export settings) when its quality is good enough for \
+             your use."
         }
         Some(GpuVendor::Intel) => {
-            "Export with the graphics card's video encoder (Quick Sync in the export settings) when its quality is \
-             enough for the use."
+            "Export with the GPU's video encoder (Quick Sync in the export settings) when its quality is good enough \
+             for your use."
         }
         None => {
-            "Export with the graphics card's video encoder (AMF, NVENC or Quick Sync in the export settings) when \
-             its quality is enough for the use."
+            "Export with the GPU's video encoder (AMF, NVENC or Quick Sync in the export settings) when its quality \
+             is good enough for your use."
         }
     }
 }
@@ -137,8 +138,9 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
         item.evidence.push(kinds_evidence(a));
         if has_discrete && gpu_render < RENDER_KIND_UNUSED && among(&top, &GPU_CAPABLE_RENDERERS) {
             item.actions.push(if top.contains("blender.exe") {
-                "Render on the graphics card if your renderer supports it: in Blender, choose the card in \
-                 Preferences, System, then GPU Compute as the device of the scene's render properties."
+                "Render on the graphics card if your renderer supports it: in Blender with the Cycles engine, tick \
+                 the card under Preferences, System, Cycles Render Devices, then choose GPU Compute as the device in \
+                 the render properties."
                     .to_owned()
             } else {
                 "Render on the graphics card if your renderer supports it.".to_owned()
@@ -155,9 +157,9 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
                     .push(video_encoder_step(gpu_vendor(ctx.inv())).to_owned());
             } else {
                 item.actions.push(
-                    "x264, x265 and SvtAv1EncApp encode on the processor only: to use the graphics card's video \
-                     encoder, encode with ffmpeg (h264_amf, h264_nvenc, h264_qsv and their HEVC and AV1 forms) or \
-                     HandBrake with its hardware encoder, when its quality is enough for the use."
+                    "x264, x265 and SvtAv1EncApp encode on the processor only: to use the GPU's video encoder, \
+                     encode with ffmpeg (h264_amf, h264_nvenc, h264_qsv and their HEVC and AV1 forms) or HandBrake \
+                     with its hardware encoder, when its quality is good enough for your use."
                         .to_owned(),
                 );
             }
@@ -239,13 +241,16 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
     let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
     let spill = a.share(a.tag_seconds(Tag::Spill));
     if vram_on >= VRAM_SHARE && spill >= SPILL_SHARE {
+        // 384 (BC-3100): the state as GAME.vram names it; the item also fires for renders on the processor, whose
+        // spilled data is not a scene's and which do not wait for the card.
+        let (state, recurring) = vram_state(a);
         let mut item = TelemetryItem::new(
             RuleKey::RenderVram,
             Some(w),
             vram_on,
             format!(
-                "Graphics memory (VRAM) was full in {} of {}, and the scene's data spilled to system memory in {}: \
-                 the card then waits for the slower system memory.",
+                "Graphics memory (VRAM) was {state} in {} of {}, and data spilled from it to system memory in {}: a \
+                 render on the graphics card then waits for the slower system memory.",
                 words::pct(vram_on),
                 words::time_of(w, a.seconds, a.days.len()),
                 words::pct(spill)
@@ -254,7 +259,7 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
         item.evidence.push(ev(
             "label.role.vram",
             format!(
-                "graphics memory full {} of rendering time",
+                "graphics memory {state} {} of rendering time",
                 words::pct(vram_on)
             ),
         ));
@@ -293,9 +298,10 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
                 line.value
             ));
         }
-        // 249: a purchase only for renders on the card (`render_gpu` seconds), seen in at least two sessions: a CPU
-        // render that fills the graphics memory is not helped by a larger card.
-        let gpu_sessions = sessions
+        // 249: a purchase only for renders on the card (`render_gpu` seconds), with the graphics memory limiting at
+        // least two rendering sessions: a CPU render that fills the graphics memory is not helped by a larger card.
+        // 384: `vram_sessions` counts the rendering sessions the graphics memory limited, renders on the card or not.
+        let vram_sessions = sessions
             .iter()
             .filter(|s| {
                 s.limiters
@@ -304,27 +310,34 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             })
             .count();
         let current = ctx.discrete_gpu().and_then(|(_, v)| v);
-        if a.tag_seconds(Tag::RenderGpu) > 0 && gpu_sessions >= RENDER_VRAM_SESSIONS {
+        let on_card = a.tag_seconds(Tag::RenderGpu) > 0;
+        if on_card && vram_sessions >= RENDER_VRAM_SESSIONS {
+            // 384: lower case without a full stop, as every purchase shown after "Purchase (...):".
             item.purchase = Some(Purchase {
                 text: match current {
                     Some(bytes) => format!(
-                        "A graphics card with more than {} of graphics memory that the renderer you use supports.",
+                        "a graphics card with more than {} of graphics memory, supported by the renderer you use",
                         value::gib_text(bytes)
                     ),
-                    None => {
-                        "A graphics card with more graphics memory that the renderer you use supports."
-                            .to_owned()
-                    }
+                    None => "a graphics card with more graphics memory, supported by the renderer you use"
+                        .to_owned(),
                 },
                 cost: Cost::High,
                 status: PurchaseStatus::AfterFreeFixes,
             });
-        } else {
+        } else if on_card {
             item.notes.push(format!(
-                "No purchase: a larger graphics card helps only renders on the card (GPU rendering seconds), seen \
-                 in at least {RENDER_VRAM_SESSIONS} sessions ({gpu_sessions} so far, GPU rendering {} of the time).",
+                "No purchase yet: a larger graphics card helps only renders that run on the card, and Perfy needs the \
+                 graphics memory to limit at least {RENDER_VRAM_SESSIONS} rendering sessions ({vram_sessions} so \
+                 far; rendering on the card {} of the rendering time).",
                 words::pct(gpu_render)
             ));
+        } else {
+            item.notes.push(
+                "No purchase: no render ran on the graphics card in this period, and a larger graphics card helps \
+                 only renders that run on it."
+                    .to_owned(),
+            );
         }
         // DEC-205 (AR-04, DEC-172): three days with 10 min of it, or one render that it limited for 2 h.
         let recurred = recur(
@@ -332,7 +345,7 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             &Recurrence::of(
                 &ctx.inputs.telemetry.days,
                 w,
-                "the graphics memory was full",
+                recurring,
                 (RECURRENCE_SECONDS, RECURRENCE_DAYS),
                 |d| day_on_max(d, ResourceKind::Vram),
             )

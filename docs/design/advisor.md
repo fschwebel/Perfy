@@ -815,19 +815,23 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 
 - Display (item title "Frame rate is capped"): CAPPED covers ≥ 30 % of GAME time and the median headroom H of the capped time gives a gain 1 / (1 − H)
   of at least 1.10 [P] (SPIN-CAP, DEC-150; H ≥ 0.3 before) → "the 60 Hz display without VRR limits gaming; a ≥ 120 Hz
-  VRR 4K display would allow up to 1 / (1 − H) times the frame rate". Below that gain the graphics card is close to
-  its own limit: nothing to change (state ok, no action, no purchase; the summary says a higher-refresh display or a
-  higher cap would give less than 10 % more frames). GPU-tier advice is suppressed while the rule advises. The
-  sessions' median `fps_p50` against the refresh rate decides the step (H1-12): at ≥ 95 % of the refresh [P] on a
-  ≥ 120 Hz VRR display, nothing to change (state ok, no action); at the refresh of another display, the display
-  purchase, the summary saying that the game is held at N fps by a frame cap or vsync and the N Hz display and that
-  the card could deliver about N / (1 − H) fps, the ceiling the gain with that frame rate "before the graphics card
-  limits", and a note to raise the game's cap with the new display; clearly below the refresh, raise or remove the
-  game's or the driver's frame cap (the summary says the display is not the limit and that the card could deliver
-  about N fps, up to the display's N Hz), with the gain bounded by
-  refresh / fps; frame rate or refresh unknown, the cap step worded as a condition (VRR) or the display purchase.
-  The gain 1 / (1 − H) is capped at 2 × [P] (H1-11: the processor's time per frame is not measured), and H is
-  worded as the GPU's idle share of each frame. With a spin-waiting limiter H comes from GPU busy (analytics.md
+  VRR 4K display would allow up to 1 / (1 − H) times the frame rate". Below that gain the PC (the busier of the GPU
+  and the processor) is close to its own limit: nothing to change (state ok, no action, no purchase; the summary says
+  a higher-refresh display or a higher cap would give less than 10 % more frames). GPU-tier advice is suppressed
+  while the rule advises. The sessions' median `fps_p50` against the refresh rate decides the step (H1-12): at ≥ 95 %
+  of the refresh [P] on a ≥ 120 Hz VRR display, nothing to change (state ok, no action); at the refresh of another
+  display, the display purchase, the summary saying that the game is held at N fps by a frame cap or vsync and the
+  N Hz display and that without them the PC could deliver at most about N / (1 − H) fps, the ceiling the gain with
+  that frame rate (an upper bound from the idle time in each frame), and a note to raise the game's cap with the new
+  display (384: with VRR to a few frames per second below the refresh, so that the display stays in its VRR range;
+  without VRR to the refresh, or off); clearly below the refresh, the step to raise a frame cap below the refresh,
+  worded as a condition since the sessions' median covers their uncapped time too (384), with the same VRR rule (the
+  summary gives the median and the frame rate the PC could deliver at most where a cap set the pace, up to the
+  display's refresh), with the gain bounded by refresh / fps; frame rate or refresh unknown, the cap step worded as a
+  condition (VRR) or the display purchase. The gain 1 / (1 − H) is capped at 2 × [P] (H1-11: the time per frame is
+  taken as constant, and in a spin-waiting limiter's seconds H is the GPU's alone), and H is worded as the idle share
+  of each frame of the busier of the graphics card and the processor (384; analytics.md §7.2,
+  `H = 1 − max(G, C) / F`). With a spin-waiting limiter H comes from GPU busy (analytics.md
   §7.2): the 2026-10-14 evidence (60 fps on 60 Hz, GPU busy 14.4 of 16.7 ms) gives about 70 fps, up to about 16 %
   more frames.
 - `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display. 249: no item when the display
@@ -835,14 +839,17 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   display is not a vsync step); on a VRR display the first step turns variable refresh on in the driver and the
   display's menu; the graphics-settings step only when the GPU limited at least as much as the processor, and the
   step for the main thread's settings (or a frame cap at half the refresh) when the processor limited ≥ 10 % of the
-  gaming time.
+  gaming time; it says that lowering the resolution does not help there (384: the main thread's settings are
+  graphics settings in most games). Title "Frame rate drops in steps with vsync" (384).
 - VRAM spill: (1) close the background VRAM holders the collector saw: the programs other than the game that held
   ≥ 2 GiB of GPU memory during the GAME seconds read for the sizing (`gpu.proc.*` with the stored instance's image,
   `WorkloadTelemetry::game_vram_holders`, H1-10); "none seen" is said, and only without the per-process series is the
-  step generic, naming an inference runtime only when one ran during GAME; (2) lower textures or resolution; (3) then
-  the VRAM class of the game's need, among the gaming classes 12, 16, 20 and 24 GB (249, `GAME_VRAM_CLASSES_GB`; the
-  AI classes 24, 32 and 48 GB are not used for games). The summary says "was full" with `vram_full` seconds and "was
-  under pressure" when only the spill grew (249).
+  step generic, naming an inference runtime only when one ran during GAME (384: how to unload a model in Ollama and
+  LM Studio); (2) lower textures or resolution; (3) then the VRAM class of the game's need, among the gaming classes
+  12, 16, 20 and 24 GB (249, `GAME_VRAM_CLASSES_GB`; the AI classes 24, 32 and 48 GB are not used for games); a need
+  above the largest class gives no purchase, and the note names that class (384). The summary says "was full" with
+  `vram_full` seconds and "was under pressure" when only the spill grew (249); since 384 the evidence and the
+  recurrence line say the same.
 - GPU ON ≥ 50 % of GAME time and not CAPPED → upscaling and settings first, then a higher GPU tier. The upscaling
   step names the upscaler of the primary GPU's vendor with FSR, which runs on any card (PG-10): "Enable FSR
   (upscaling) ..." on AMD, "Enable DLSS or FSR ..." on NVIDIA, "Enable XeSS or FSR ..." on Intel, and "Enable
@@ -853,9 +860,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   on less than 10 % of those seconds [P] → an information item (state ok, no step, no purchase, not counted in "To
   act on" nor in the badge, ranked after the items with a cost, N4-ANL-10): the board power, not the temperature,
   set the clock; the power limit is a setting of the card in AMD Software (Performance, Tuning) on an AMD card, else
-  in its vendor's tuning software, and the user's choice; the ceiling is about 1-3 % more frames (estimated from
-  published tests of similar cards, not measured) with more power draw, heat and fan noise; the rollback is the
-  slider back to its default, also when the fans become too loud. No value to type. The ceiling: the one review that gave a figure measured about +100 MHz of clock at +10 % power on a 330 W partner RX 9070 XT, about 3-4 % of a 2600 MHz clock, and frame rates scale less than clock; no source measured fps for the slider alone, so 1-3 % is inferred, not measured (sources retrieved 2026-10-16, third-party, unverified: [ocinside.de, ASRock RX 9070 XT Taichi OC](https://www.ocinside.de/review/asrock_rx_9070_xt_taichi/5/), [hwcooling.net, tuning a Gigabyte RX 9070 XT in AMD Software](https://www.hwcooling.net/en/tuning-gigabyte-radeon-rx-9070-xt-performance-in-amd-software/7/)). The confidence is the
+  in its vendor's tuning software, and the user's choice; the ceiling is about 1-3 % more frames, only while the GPU
+  limits the frames (estimated from published tests of similar cards, not measured; 384: a range, not "at most"), with
+  more power draw, heat and fan noise; the rollback is the slider back to its default, also when the fans become too
+  loud. The summary says the hotspot was at its limit in less than 10 % of the power-limit time (384: it said
+  "stayed below its limit", which the 10 % allowance does not give). No value to type. The ceiling: the one review that gave a figure measured about +100 MHz of clock at +10 % power on a 330 W partner RX 9070 XT, about 3-4 % of a 2600 MHz clock, and frame rates scale less than clock; no source measured fps for the slider alone, so 1-3 % is inferred, not measured (sources retrieved 2026-10-16, third-party, unverified: [ocinside.de, ASRock RX 9070 XT Taichi OC](https://www.ocinside.de/review/asrock_rx_9070_xt_taichi/5/), [hwcooling.net, tuning a Gigabyte RX 9070 XT in AMD Software](https://www.hwcooling.net/en/tuning-gigabyte-radeon-rx-9070-xt-performance-in-amd-software/7/)). The confidence is the
   classifier's class without a Medium cap (the cap is the driver's reading or the model's prior, so "inferred" would
   be false). The tags are counted in the label rollups, so the item reads the stored labels, whether the live
   classifier stored them or the relabel (DEC-153) recomputed them. Below the evidence minimum it stays information at
@@ -866,25 +875,36 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   ran the game: CCD1 was parked n % of the game's time.", no action, state ok. Misplaced (`x3d_misplaced` on some
   seconds) → the Game Bar step ("Remember this is a game") only if Windows does not list the game (as a check
   when the listing is unknown), and the D5 configuration step only if D5 is not ok. Unknown (no V-Cache CCD in the
-  inventory, or too few parked flags) → both steps worded as checks. Only on a part D5 applies to (D5 advised, ok or
+  inventory, or too few parked flags) → both steps worded as checks; the note says which (384: no parking reading,
+  or the parked share and the 50 % it needs). Only on a part D5 applies to (D5 advised, ok or
   watching, placement data, or an X3D model when D5 has no conclusion); on any other CPU the step is to lower the
-  settings that load the main thread, with no X3D or V-Cache step (H1-09). Family wording (CS-C5): on a hybrid part
-  whose game also ran on the E-cores (GAME.ecores) the first step is "See Game threads ran on the E-cores first";
-  on an AMD part with `ccd_split_game` seconds a note gives their share and says that threads on different CCDs
-  exchange data through the I/O die, that Windows and the chipset driver usually keep a game on the first CCD, and
-  that nothing is to be set (confidence low, inferred).
+  settings that load the main thread, with no X3D or V-Cache step (H1-09), and a note that the resolution does not
+  help and that a CPU with faster cores or a larger cache, or faster memory, raises the limit (384). The Game Bar
+  step has GAME.ecores' wording ("In Xbox Game Bar (Win+G, Settings), tick ...", 384). Family wording (CS-C5): on a
+  hybrid part whose game also ran on the E-cores (GAME.ecores) the first step is "See Game threads ran on the
+  E-cores first"; on an AMD part with `ccd_split_game` seconds a note gives their share and says that threads on
+  different core groups (CCDs) exchange data more slowly than within one, that Windows puts the busiest threads on
+  the fastest cores first so that a game with more busy threads than one group holds runs on both, and that there
+  is nothing to change (confidence low, inferred; 384: it said the chipset driver keeps a game on the first CCD,
+  which is the V-Cache driver's behaviour on X3D parts).
 - GAME.ecores (CS-C4, [cpu-support.md](cpu-support.md) §7.3, module `advice::workload_cpu`): `ecore_misplaced` on
   ≥ 5 % of GAME time [P] (a hybrid processor; inferred from the load of each core group, so the certainty says
   inferred and the confidence is at most Medium) → "Game threads ran on the E-cores": the summary gives the share
   of the gaming time and, since 249, needs the processor (CPU_1T or CPU_ALL dominant) to limit ≥ 5 % of it too (on a
   GPU-bound game the placement costs no frames); the summary names the games of the sessions the processor limited;
   steps in order: Game Mode on (only when `game_mode` is off), Game Bar's "Remember this is a game" (a check unless
-  the listing shows the game unlisted), the Balanced plan and a power mode other than Best power efficiency (only when
-  one of them is set); no "keep the game in the foreground" step (249, AR-09: the tag counts the seconds the game had
+  the listing shows the game unlisted), the Balanced plan (Control Panel, Power Options) when the Power saver plan is
+  set and a power mode other than Best power efficiency (Settings, System, Power & battery) when that mode is set,
+  each its own step worded as the power setup check words it (384); the processor's share is of the whole gaming
+  time, its overlap with the E-core seconds not counted (384); no "keep the game in the foreground" step (249,
+  AR-09: the tag counts the seconds the game had
   the foreground); the ceiling is worded without a number (the clocks per core group are not in the summaries); a
   note says that turning E-cores off is not advised. No purchase.
-- HDD dominant ≥ 5 % of GAME time, or `stutter_disk` ≥ 60 s [P] → move the games of the sessions the HDD limited
-  (their game, below) to the NVMe drive, or to an SSD when the inventory lists no NVMe disk (H1-23). 249: stutter
+- HDD dominant ≥ 5 % of GAME time, or `stutter_disk` ≥ 60 s [P] → move the install folders of the games of the
+  sessions the HDD limited (their game, below) to an NVMe drive, or to an SSD when the inventory lists no NVMe disk
+  (H1-23), with room for them and through the launcher's own move option where it has one (384). 384: with every
+  disk classed `hdd` the step says that the PC has no SSD and needs one first (still a free step: a purchase instead
+  is an open decision); a disk without a class makes the SSD a condition ("if the PC has one"). 249: stutter
   counts only when a hard disk limited some gaming seconds (the aggregates or a session's limiters) or the game's own
   reads were on one (a stored DISK episode of a hard disk during GAME whose top list holds a session's game); a
   hard disk elsewhere in the PC is not the game's. Without hard-disk seconds the summary says the game stuttered while
@@ -892,12 +912,18 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 
 **VR**
 
-- `encoder_bound` → Link encode resolution, bitrate and codec; never a GPU purchase.
-- GPU (VR) → render resolution and refresh rate first, then a GPU tier.
+- `encoder_bound` → the streaming software's encode resolution, bitrate and codec (Meta Quest Link, Virtual Desktop
+  or Steam Link named as examples, 384); never a GPU purchase.
+- GPU (VR) → render resolution and refresh rate first, then a GPU tier. The summary says that the game renders as
+  many frames as the GPU can draw and the VR runtime fills in the rest; the ceiling gives the average gain of the
+  1.5 × tier, the tier's own ratio in the GPU-bound moments, and the steps of a runtime's half-rate mode (384).
 - Board power limit (`VR.gpupower`, #80): as `GAME.gpupower` over VR time, at most Medium as every VR item, with the
   certainty sentence of its class, not the "inferred" one: the limit is the driver's reading or the model's prior
   (N4-ANL-06).
-- `air_link` + NET → wire the PC to the router, or use 6 GHz.
+- `air_link` + NET → wire the PC to the router, then the headset on 5 GHz, or on 6 GHz when the headset and the
+  router support Wi-Fi 6E (384: 6 GHz is the headset's band, not an alternative to the cable). The summary says that
+  the PC sent the stream over its own Wi-Fi (what `air_link` measures) and gives the NET ON share over the whole VR
+  time (the overlap with the `air_link` seconds is not counted).
 
 **BUILD**
 
@@ -977,22 +1003,27 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - CPU (`RENDER.cpu`): CPU_ALL dominant ≥ 50 % of RENDER time [P] with CPU-render seconds (`render_cpu`) → when a 3D
   renderer that can render on a graphics card is among the sessions' busiest programs, GPU rendering is under 5 % of
   the rendering time [P] and the inventory lists a GPU: "Render on the graphics card if your renderer supports it"
-  (with Blender's setting place when `blender.exe` is among them); when an encoder or an editor that exports is among
-  them and the hardware encoder is under 5 %: use the graphics card's video encoder, named by the primary GPU's vendor
-  (AMF, NVENC, Quick Sync; PG-10) "when its quality is enough for the use". Then the purchase of `BUILD.cpu` (the CPU
-  line-up fact, else `cpu::build_purchase`: a category with more cores for the same socket, never a model). No
+  (with Blender's setting place when `blender.exe` is among them: Cycles Render Devices, then GPU Compute in the
+  render properties, 384); when an encoder or an editor that exports is among them and the hardware encoder is under
+  5 %: use the GPU's video encoder (384: "GPU", since integrated graphics count), named by the primary GPU's vendor
+  (AMF, NVENC, Quick Sync; PG-10) "when its quality is good enough for your use". Then the purchase of `BUILD.cpu`
+  (the CPU line-up fact, else `cpu::build_purchase`: a category with more cores for the same socket, never a model;
+  on Intel "E-cores also speed up renders and exports", 384). No
   ceiling in numbers: the speed-up of another device or part is not measured. 249: the render-on-the-card step
   needs a discrete card (integrated graphics are not one); x264, x265 and SvtAv1EncApp alone among the busiest
   programs get "encode with ffmpeg or HandBrake with the hardware encoder" instead of the export-settings step.
 - GPU (`RENDER.gpu`): GPU dominant ≥ 50 % of RENDER time [P] with GPU-render seconds (`render_gpu`) → no free fix;
   the purchase is a faster graphics card "that the renderer you use supports" (H1-19: some renderers run on one
   vendor's cards). No ceiling in numbers.
-- Graphics memory (`RENDER.vram`): VRAM on ≥ 5 % of RENDER time and spill ≥ 1 % (the `GAME.vram` thresholds) →
-  close the other programs that hold graphics memory before rendering, reduce texture sizes or set the renderer's
-  texture memory limit; then a card with more graphics memory than the current one (its size named when the
-  inventory has it) that the renderer supports. 249: the purchase needs GPU rendering seconds (`render_gpu`) and
-  two sessions the VRAM limited (`RENDER_VRAM_SESSIONS`), else a note says why there is none; a note names the
-  programs that held graphics memory in the renders' VRAM episodes.
+- Graphics memory (`RENDER.vram`, title "VRAM spill during renders", 384): VRAM on ≥ 5 % of RENDER time and spill
+  ≥ 1 % (the `GAME.vram` thresholds) → close the other programs that hold graphics memory before rendering, reduce
+  texture sizes or set the renderer's texture memory limit; then a card with more graphics memory than the current
+  one (its size named when the inventory has it) that the renderer supports. 249: the purchase needs GPU rendering
+  seconds (`render_gpu`) and two sessions the VRAM limited (`RENDER_VRAM_SESSIONS`), else a note says why there is
+  none (384: no render on the card at all, or the count of rendering sessions the graphics memory limited so far); a
+  note names the programs that held graphics memory in the renders' VRAM episodes. 384: the summary, the evidence and
+  the recurrence line say "full" or "under pressure" as `GAME.vram` does, and the summary says that a render on the
+  card waits (the item fires for renders on the processor too).
 - Not given to RENDER: the board power limit item (its 1-3 % estimate comes from game tests), Defender and the link
   step (BUILD's), an item for the video encoder at full load. The cross-workload rules apply as to every workload.
 
@@ -1140,15 +1171,17 @@ that Perfy cannot estimate the gain.
 - GAME.gpu: the games are named from the game of the GPU-bound sessions (evidence `workload_session.game`); the
   summary says "outside the N % of capped time" (no clause when nothing was capped). With the sessions' median
   frame rate at ≥ 90 % [P] (`GPU_AT_REFRESH`) of the display's refresh (the current mode, else the top of the VRR range): information, "the
-  frame rate is at the display's refresh, so a faster graphics card would add frames the display cannot show", no
-  ceiling. Below it: the upscaling and settings steps, and the ceiling of any faster card, `min(1 / (1 − x), refresh
-  / fps)` with x the GPU-bound share (an upper bound: the rest does not speed up and the display shows at most its
-  refresh); the GPU-tier purchase only when that bound reaches 1.10 [P]; without the frame rate or the refresh, no
-  ceiling and no purchase ("Perfy cannot estimate the gain"), with the missing input named. The 1.5 × example tier
-  is gone.
+  frame rate is close to the display's refresh (at least 90 % of it), so a faster graphics card would add few frames
+  the display can show, mostly in the heavier scenes" (384: from 90 % a faster card still adds up to about 11 %, so
+  "frames the display cannot show" was false), no ceiling. Below it: the upscaling and settings steps, and the
+  ceiling of any faster card, `min(1 / (1 − x), refresh / fps)` with x the GPU-bound share (an upper bound: the rest
+  does not speed up and the display shows at most its refresh); the GPU-tier purchase only when that bound reaches
+  1.10 [P]; without the frame rate or the refresh, no ceiling and no purchase ("Perfy cannot estimate the gain"),
+  with the missing input named. The 1.5 × example tier is gone.
 - GAME.gpupower (and VR.gpupower): information without the trend note (a "rising" trend read as a warning); in GAME,
-  with the sessions' frame rate at ≥ 90 % of the refresh, the ceiling says that a higher power limit adds frames
-  the display cannot show, without the 1-3 % figure. Confidence at most Medium when the driver's board power limit
+  with the sessions' frame rate at ≥ 90 % of the refresh, the ceiling says that a higher power limit adds few frames
+  the display can show (384), without the 1-3 % figure; in VR the ceiling adds that the runtime's fixed frame rates
+  can hide so small a gain (384). Confidence at most Medium when the driver's board power limit
   (`gpu.power.limit`) has no sample in the window (`WorkloadTelemetry::gpu_power_limit_read`, from the catalogue's
   last tick): the tag then used the card model's typical limit, which a note says. Kept as its own item rather
   than a note of GAME.gpu, which fires on different seconds.

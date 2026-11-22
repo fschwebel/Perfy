@@ -841,11 +841,14 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
             power_limits: None,
         })
     };
+    // 384: with VRR the cap is raised to a few frames per second below the refresh, never removed (at the top of the
+    // range the display leaves VRR); the step said "raise or remove that cap" on every display.
     let vrr = eval(&snapshot("48-144 Hz"));
     let d = item(&section(&vrr, Workload::Game).items, RuleKey::GameDisplay).unwrap();
     assert_eq!(d.purchase, None);
     assert!(
-        d.actions[0].contains("raise or remove that cap"),
+        d.actions[0].contains("raise that cap to a few frames per second below the refresh")
+            && !d.actions[0].contains("remove"),
         "{:?}",
         d.actions
     );
@@ -855,7 +858,7 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let d = item(&section(&fixed, Workload::Game).items, RuleKey::GameDisplay).unwrap();
     assert_eq!(d.purchase, None);
     assert!(
-        d.actions[0].contains("raise or remove that cap"),
+        d.actions[0].contains("raise that cap to the refresh or remove it"),
         "{:?}",
         d.actions
     );
@@ -926,9 +929,11 @@ fn a_game_at_the_refresh_of_a_vrr_display_gets_nothing_to_change() {
 fn a_game_below_the_refresh_gets_the_cap_step_bounded_by_the_refresh() {
     let i = display_item(Some(90.0), 0.45);
     assert!(
-        i.actions
-            .first()
-            .is_some_and(|a| a.ends_with("a median 90 frames per second on a 144 Hz display.")),
+        i.actions.first().is_some_and(|a| a.starts_with(
+            "If the game or the graphics driver caps the frame rate below the \
+                                            display's 144 Hz"
+        ) && a
+            .ends_with("the sessions ran at a median 90 frames per second.")),
         "{:?}",
         i.actions
     );
@@ -942,10 +947,11 @@ fn a_game_below_the_refresh_gets_the_cap_step_bounded_by_the_refresh() {
 #[test]
 fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_option() {
     let i = display_item_on("3840x2160 60.00 Hz", "not advertised", Some(60.0), 0.14);
+    // 384: the figure is an upper bound, and the headroom is the PC's (the busier of the GPU and the processor).
     assert!(
         i.summary.contains(
-            "held at about 60 frames per second by a frame cap or vsync and the 60 Hz display, and the graphics card \
-             could deliver about 70 frames per second"
+            "held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC \
+             could deliver at most about 70 frames per second"
         ),
         "{}",
         i.summary
@@ -957,8 +963,8 @@ fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_op
     );
     assert!(
         i.notes.iter().any(|n| n.starts_with(
-            "An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the graphics card could \
-             deliver at most about 16 % more frames per second (1.16 ×), about 70 instead of 60"
+            "An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at \
+             most about 16 % more frames per second (1.16 ×), about 70 instead of 60"
         )),
         "{:?}",
         i.notes
@@ -986,11 +992,13 @@ fn below_the_minimum_gain_the_display_rule_has_nothing_to_change() {
         "{}",
         i.summary
     );
-    // N3S-F05: the idle share is stated as measured, not as a busy share of the card.
+    // N3S-F05: the idle share is stated as measured, not as a busy share of the card. 384: it is the idle share of the
+    // busier of the GPU and the processor (label.rs `capped_test`), not the GPU's alone.
     assert!(
-        i.summary
-            .contains("the GPU was idle only about 5.0 % of each frame")
-            && !i.summary.contains("was busy for about"),
+        i.summary.contains(
+            "the busier of the graphics card and the processor was idle only about 5.0 % of each frame: the PC is \
+             close to its own limit"
+        ) && !i.summary.contains("was busy for about"),
         "{}",
         i.summary
     );
@@ -1002,27 +1010,27 @@ fn below_the_minimum_gain_the_display_rule_has_nothing_to_change() {
     );
 }
 
-/// SPIN-CAP (DEC-150): a game held at 60 fps by its cap on a 144 Hz display is told to raise or remove the cap: the
-/// display is not the limit, and no display is advised.
+/// SPIN-CAP (DEC-150): a game at a median 60 fps on a 144 Hz display is told to raise or remove a cap below the
+/// refresh, and no display is advised. 384: the median covers the sessions' uncapped time too, so the summary and the
+/// step do not say that a frame cap held the game at 60 fps (they did), and the estimate is a bound for the capped
+/// time.
 #[test]
 fn a_cap_below_the_refresh_is_raised_instead_of_buying_a_display() {
     let i = display_item_on("2560x1440 144.00 Hz", "not advertised", Some(60.0), 0.14);
+    // N3S-F05: the estimate stops at the refresh (60 x 1.16 = 70 fps, below 144 Hz here).
     assert!(
-        i.summary.contains("so the display is not the limit"),
+        i.summary.contains(
+            "the sessions ran at a median 60 frames per second, below the 144 Hz refresh of the display; where a \
+             frame cap set the pace, the PC could deliver at most about 70 frames per second."
+        ) && !i.summary.contains("held at about"),
         "{}",
         i.summary
     );
-    // N3S-F05: the estimate stops at the refresh and says so (60 x 1.16 = 70 fps, below 144 Hz here).
     assert!(
-        i.summary
-            .contains("about 70 frames per second, up to the display's 144 Hz."),
-        "{}",
-        i.summary
-    );
-    assert!(
-        i.actions
-            .first()
-            .is_some_and(|a| a.starts_with("Raise or remove the frame cap")),
+        i.actions.first().is_some_and(|a| a.starts_with(
+            "If the game or the graphics driver caps the frame rate below the display's 144 Hz, raise that cap to the \
+             refresh or remove it"
+        )),
         "{:?}",
         i.actions
     );
@@ -1548,13 +1556,25 @@ fn a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_a_frame_cap_above_th
     }
 }
 
+/// 384: the note says why the placement is unknown: no parking reading, or a parked share below the half that shows
+/// the V-Cache driver placed the game (the note said "too few parked flags" for both).
 #[test]
 fn an_unknown_placement_keeps_both_steps_worded_as_checks() {
-    for h in [
-        history(None, None),
+    for (h, why) in [
+        (
+            history(None, None),
+            "Perfy did not read which cores have the V-Cache",
+        ),
         // Too few parked seconds to say the driver placed the game.
-        history(Some((9000, 900)), Some((9000, 0))),
-        history(Some((0, 0)), None),
+        (
+            history(Some((9000, 900)), Some((9000, 0))),
+            "the cores without V-Cache (CCD1) were parked (put to sleep) in 10 % of the measured gaming time, and \
+             Perfy needs at least 50 %",
+        ),
+        (
+            history(Some((0, 0)), None),
+            "Perfy did not read which cores have the V-Cache",
+        ),
     ] {
         let i = cpu1t(
             &main_thread_games(0),
@@ -1566,8 +1586,15 @@ fn an_unknown_placement_keeps_both_steps_worded_as_checks() {
             [D5_CHECK, GAME_BAR_CHECK, CPU_SETTINGS_STEP],
             "{h:?}"
         );
-        assert!(i.actions[..2].iter().all(|a| a.starts_with("Check that")));
+        assert!(i.actions[..2].iter().all(|a| a.starts_with("Check")));
         assert_eq!(i.phase, Phase::Advised);
+        assert!(
+            i.notes
+                .iter()
+                .any(|n| n.starts_with("Where the game ran is not known") && n.contains(why)),
+            "{h:?}: {:?}",
+            i.notes
+        );
     }
 }
 
@@ -2390,10 +2417,11 @@ fn the_disk_item_needs_a_minute_of_stutter_and_names_the_game() {
         }
         t
     };
-    let disk_item = |t: &WorkloadTelemetry, nvme: bool| {
+    // The hard disk, and a second disk of class `other` (none when empty).
+    let disk_item = |t: &WorkloadTelemetry, other: &str| {
         let mut items = vec![perfy_model::inventory::Item::new("disk.0.class", "hdd").unwrap()];
-        if nvme {
-            items.push(perfy_model::inventory::Item::new("disk.1.class", "nvme").unwrap());
+        if !other.is_empty() {
+            items.push(perfy_model::inventory::Item::new("disk.1.class", other).unwrap());
         }
         let inv = perfy_model::inventory::Snapshot::new(Timestamp::from_secs(NOW), items).unwrap();
         let a = evaluate(&WorkloadInputs {
@@ -2408,13 +2436,43 @@ fn the_disk_item_needs_a_minute_of_stutter_and_names_the_game() {
         item(&section(&a, Workload::Game).items, RuleKey::GameDisk).cloned()
     };
     assert!(
-        disk_item(&games(1), true).is_none(),
+        disk_item(&games(1), "nvme").is_none(),
         "3 s of stutter in 3 h"
     );
-    let i = disk_item(&games(30), true).expect("GAME.disk");
-    assert_eq!(i.actions, ["Move Game.exe to the NVMe drive."]);
-    let i = disk_item(&games(30), false).expect("GAME.disk");
-    assert_eq!(i.actions, ["Move Game.exe to an SSD."]);
+    let launcher = "Use the launcher's own move option where it offers one (Steam does, in the game's Properties), so \
+                    that the launcher still finds the game.";
+    let i = disk_item(&games(30), "nvme").expect("GAME.disk");
+    assert_eq!(
+        i.actions,
+        [format!(
+            "Move the install folders of these games (Game.exe) to an NVMe drive with room for them. {launcher}"
+        )]
+    );
+    // 384 (BC-3101): a SATA SSD is named as the target; with hard disks only, the free step said "Move Game.exe to
+    // an SSD." although the PC had none, and now says that one is needed first.
+    let i = disk_item(&games(30), "ssd").expect("GAME.disk");
+    assert_eq!(
+        i.actions,
+        [format!(
+            "Move the install folders of these games (Game.exe) to an SSD with room for them. {launcher}"
+        )]
+    );
+    let i = disk_item(&games(30), "").expect("GAME.disk");
+    assert_eq!(
+        i.actions,
+        [format!(
+            "Move the install folders of these games (Game.exe) to an SSD. The PC has only hard disks, so this needs \
+             one first: an NVMe drive if the board has a free M.2 slot, else a SATA SSD. {launcher}"
+        )]
+    );
+    // A disk without a class: the PC may have an SSD, and the step says so as a condition.
+    let i = disk_item(&games(30), "unknown").expect("GAME.disk");
+    assert!(
+        i.actions.len() == 1
+            && i.actions[0].contains("to an SSD with room for them, if the PC has one."),
+        "{:?}",
+        i.actions
+    );
 }
 
 /// H1-19 (BC-1014): no AI purchase names one vendor's software stack.
@@ -2453,6 +2511,31 @@ fn vr_and_build_week() -> WorkloadTelemetry {
         sessions.push(s);
     }
     telemetry(days, sessions)
+}
+
+/// 384 (BC-3102): VR.airlink says what `air_link` measures (the PC's own Wi-Fi sending the stream) and gives the
+/// network share over the whole VR time, not as a part of the streaming time; the cable comes first and 6 GHz is a
+/// band for the headset, not an alternative to the cable (the text said "the network limited VR in 17 %" and "or use
+/// a 6 GHz Wi-Fi link").
+#[test]
+fn wireless_vr_names_the_pcs_wifi_and_the_share_of_the_vr_time() {
+    let a = run(&vr_and_build_week(), None);
+    let i = item(&section(&a, Workload::Vr).items, RuleKey::VrAirLink).expect("VR.airlink");
+    assert!(
+        i.summary.starts_with(
+            "The PC sent the VR stream over its own Wi-Fi for 3.3 h during 4.0 h of VR over 4 days, and its network \
+             link was busy near its capacity in 17 % of the VR time:"
+        ),
+        "{}",
+        i.summary
+    );
+    assert_eq!(i.actions.len(), 2, "{:?}", i.actions);
+    assert!(
+        i.actions[0].starts_with("Connect the PC to the router by cable")
+            && i.actions[1].contains("6 GHz if both the headset and the router support Wi-Fi 6E"),
+        "{:?}",
+        i.actions
+    );
 }
 
 /// Writing rules (advisor.md §12.7, H1-13, H1-14): no generated item text shows a classifier code, a tag name, a

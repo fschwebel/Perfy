@@ -51,15 +51,19 @@ pub(super) fn gpu_power(
         RuleKey::GameGpuPower
     };
     let activity = words::activity(w);
+    // 384: the hotspot limit may hold in up to GPU_POWER_THERMAL_MAX of the power seconds (counted over the whole
+    // workload, so at most that share within them), so the text gives that bound instead of "stayed below".
     let mut item = TelemetryItem::new(
         rule,
         Some(w),
         share,
         format!(
-            "The graphics card held its board power at its limit in {} of {}, while its hotspot temperature stayed \
-             below its limit: the power budget, not the temperature, set its clock in those seconds.",
+            "The graphics card held its board power at its limit in {} of {}, while its hotspot temperature was at \
+             its limit in less than {} of that time: the power budget, not the temperature, set its clock in those \
+             seconds.",
             words::pct(share),
-            words::time_of(w, a.seconds, a.days.len())
+            words::time_of(w, a.seconds, a.days.len()),
+            words::pct(GPU_POWER_THERMAL_MAX)
         ),
     );
     item.evidence.push(ev(
@@ -86,22 +90,31 @@ pub(super) fn gpu_power(
     } else {
         "frames per second"
     };
-    // 247 (DEC-204): a game already at the display's refresh gains nothing the display can show, so no figure then.
+    // 247 (DEC-204): a game already close to the display's refresh (from GPU_AT_REFRESH of it) gains few frames the
+    // display can show, so no figure then.
     let at_refresh = (w == Workload::Game)
         .then(|| median_fps(&ctx.sessions(w)).map(|(f, _)| f))
         .flatten()
         .zip(display(ctx.inv()).0)
         .filter(|(f, hz)| *f >= GPU_AT_REFRESH * hz);
+    // 384: the estimate is a range, and it applies only while the GPU limits the frames (the item fires on the power
+    // tag alone); in VR the runtime's fixed frame rates can hide so small a gain.
+    let vr_steps = if w == Workload::Vr {
+        " In VR the runtime holds the frame rate at the headset's refresh or at half of it, so a gain this small may \
+         change no frame."
+    } else {
+        ""
+    };
     item.ceiling = Some(match at_refresh {
         Some((f, hz)) => format!(
-            "The game already runs at about the display's refresh ({f:.0} frames per second on the {hz:.0} Hz \
-             display): a higher power limit would add frames the display cannot show, with more power draw, heat and \
-             fan noise."
+            "The game already runs close to the display's refresh ({f:.0} frames per second on the {hz:.0} Hz \
+             display): a higher power limit would add few frames the display can show, with more power draw, heat \
+             and fan noise."
         ),
         None => format!(
-            "A higher power limit lets the card hold higher clocks under load: at most about 1-3 % more {frames} \
-             (estimated from published tests of similar cards, not measured on this PC), with more power draw, heat \
-             and fan noise."
+            "A higher power limit lets the card hold higher clocks under load: about 1-3 % more {frames}, and only \
+             while the GPU limits the frames (estimated from published tests of similar cards, not measured on this \
+             PC); it costs more power draw, heat and fan noise.{vr_steps}"
         ),
     });
     // 247: without the driver's reading in the window, the tag used the card model's typical limit.
@@ -121,7 +134,7 @@ pub(super) fn gpu_power(
                 .to_owned(),
         );
         item.notes.push(
-            "To undo it, return the power limit slider to its default (Reset in the same page); do so as well if \
+            "To undo a change, return the power limit slider to its default (Reset on the same page); do so also if \
              the fans become too loud."
                 .to_owned(),
         );
@@ -132,7 +145,7 @@ pub(super) fn gpu_power(
                 .to_owned(),
         );
         item.notes.push(
-            "To undo it, return the power limit to its default in the same software; do so as well if the fans \
+            "To undo a change, return the power limit to its default in the same software; do so also if the fans \
              become too loud."
                 .to_owned(),
         );

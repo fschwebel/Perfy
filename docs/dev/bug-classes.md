@@ -15212,3 +15212,63 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (each fails before the fix).
 - **Instances**:
   - 2026-11-22 (item 383): D14, D9 and D10 (fixed).
+### BC-3100 One share of an item named with two states
+
+- **Class**: an item's summary chooses the state it names from a measured condition ("was full" with `vram_full`
+  seconds, "was under pressure" without), while the evidence line, the recurrence line or the trend label of the
+  same share keep a fixed word ("graphics memory full"), or another item over the same series names the state
+  without the test. The reader sees "under pressure" and "full" for one figure.
+- **Seen in**: item 384 (2026-11-22): GAME.vram's summary said "was under pressure in 6.2 %" and its evidence
+  "graphics memory full 6.2 %" (golden `this-machine-week`); RENDER.vram said "was full" whatever the state.
+- **Search**: `rg -n "VramFull|was full|memory full" crates/perfy-analyze/src/advice`; for each state word chosen in
+  a summary, every other text of the item that names the same share. Fixed at one point: `workload_rules::vram_state`
+  gives GAME.vram and RENDER.vram the state word and the recurrence condition for the summary, the evidence and the
+  recurrence line.
+- **Regression test**: `perfy-analyze` `workload_rules::config_tests`
+  `game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_seconds` and `workload_rules::render::tests`
+  `a_render_vram_spill_names_one_state_in_every_line` (both fail before the fix on the evidence or the summary).
+- **Instances**:
+  - 2026-11-22 (item 384): GAME.vram evidence and recurrence line; RENDER.vram summary, evidence and recurrence
+    line (fixed). AI.vram's summary, evidence and recurrence line say "was full" from VRAM ON without the
+    `vram_full` test (`workload_rules.rs`, AI rules), and the trend labels of GAME.vram, AI.vram and RENDER.vram say
+    "graphics memory full" (`workload_history::condition`) (open, other files).
+
+### BC-3101 A free step whose target the inventory does not show
+
+- **Class**: a step listed as a free fix names hardware it moves something to ("an SSD", "the NVMe drive") without
+  checking that the inventory lists one, or names "the" drive when several may exist. On a PC without it the free
+  step is a purchase, and "the NVMe drive" is ambiguous with two.
+- **Seen in**: item 384 (2026-11-22): GAME.disk said "Move game.exe to an SSD." on a PC whose disks were all hard
+  disks; with an NVMe disk it said "to the NVMe drive", and it named the game's program file as the thing to move.
+- **Search**: `rg -n "to an SSD|to the NVMe|to an NVMe|an SSD" crates/perfy-analyze/src/advice`, and for each step
+  the inventory test behind it. GAME.disk now reads every `disk.<i>.class`: an NVMe drive, else an SSD, else (every
+  disk `hdd`) a step that says one is needed first, else (a disk without a class) the SSD as a condition.
+- **Regression test**: `perfy-analyze` `workload_rules::tests`
+  `the_disk_item_needs_a_minute_of_stutter_and_names_the_game` (the hard-disk-only and SATA SSD cases fail before
+  the fix).
+- **Instances**:
+  - 2026-11-22 (item 384): GAME.disk (fixed; turning the step into a purchase on a PC without an SSD is an open
+    decision). X.hdd's "Move data that is written often or in long runs to an SSD." does not check for an SSD
+    (`workload_rules.rs`, cross rules), and the disk health check's note says "moving games to the NVMe drive"
+    (`rules.rs`) (open, other files).
+
+### BC-3102 A share worded as a part of another condition's time
+
+- **Class**: a text relates a second share to the first ("in 25 % of it", or two shares joined in one clause) or
+  states an overlap ("frames took longer in those moments"), while the code divides both by the whole workload time
+  and never intersects the two conditions; or a count is named as what the condition did not count ("sessions with
+  renders on the card" for the sessions the graphics memory limited). The reader gets a figure that can exceed its
+  supposed whole (25 % of an 18 % share).
+- **Seen in**: item 384 (2026-11-22): GAME.ecores ("the processor limited the frames in 25 % of it", golden
+  `intel-hybrid-ecores` with an E-core share of 18 %); VR.airlink ("the network limited VR in 17 %" next to the Wi-Fi
+  streaming time, the NET ON share over all VR time); RENDER.vram's no-purchase note.
+- **Search**: `rg -n "of it\b|of that time|in those (moments|seconds)|of them" crates/perfy-analyze/src/advice`, and
+  every format string with two shares; for each, the denominator of the second share in the code. Fine: the
+  stress-tool notes' "of that time" (`unchecked_reason`) are subsets by construction; the recurrence's "one session
+  with N of it" is the session's own seconds.
+- **Regression test**: `perfy-analyze` `workload_rules::tests`
+  `wireless_vr_names_the_pcs_wifi_and_the_share_of_the_vr_time`, `workload_rules::render::tests`
+  `a_render_vram_note_names_what_the_purchase_waits_for`, and the golden `workload-advice-intel-hybrid-ecores.txt`.
+- **Instances**:
+  - 2026-11-22 (item 384): GAME.ecores summary, VR.airlink summary, RENDER.vram note (fixed). Counting the NET ON
+    seconds that carry `air_link` needs an intersection the rollups do not keep (open decision).

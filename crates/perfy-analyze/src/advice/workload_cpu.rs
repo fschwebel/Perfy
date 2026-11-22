@@ -78,14 +78,16 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
     } else {
         format!(" ({})", games.join(", "))
     };
+    // 384 (BC-3102): the processor's share is of the whole gaming time; its overlap with the E-core seconds is not
+    // counted, so the text does not state one.
     let mut item = TelemetryItem::new(
         RuleKey::GameEcores,
         Some(w),
         share,
         format!(
             "In {} of {}{named}, the game's busy threads ran on the E-cores while the P-cores were mostly idle, and \
-             the processor limited the frames in {} of it: E-cores run at a lower clock and do less work per clock, \
-             so frames took longer in those moments.",
+             the processor limited the frames in {} of the gaming time: E-cores run at a lower clock and do less \
+             work per clock, so a frame that waits for the processor takes longer while the game runs on them.",
             words::pct(share),
             words::time_of(w, a.seconds, a.days.len()),
             words::pct(cpu_bound)
@@ -142,12 +144,16 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
         ),
         Listed::Yes => {}
     }
+    // 384: one step per setting found, each with its own place (the power plan is in Control Panel, the power mode in
+    // Settings), worded as the power setup check words them.
     let saver = plan.is_some_and(is_power_saver) || plan_guid.is_some_and(is_power_saver);
-    if saver || mode.is_some_and(is_efficiency_mode) {
+    if saver {
+        item.actions
+            .push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
+    }
+    if mode.is_some_and(is_efficiency_mode) {
         item.actions.push(
-            "Use the Balanced power plan, and a power mode other than Best power efficiency (Settings, System, \
-             Power & battery)."
-                .to_owned(),
+            "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned(),
         );
     }
     item.ceiling = Some(
@@ -200,11 +206,13 @@ pub(super) fn cpu1t_family(ctx: &Ctx<'_>, a: &Agg, item: &mut TelemetryItem) {
                 words::pct(split)
             ),
         ));
+        // 384: the processor without V-Cache has no driver that keeps a game on one CCD; Windows prefers the fastest
+        // cores, and a game with more busy threads than one CCD holds uses both.
         item.notes.push(format!(
-            "In {} of the gaming time the game's threads ran on both CCDs: threads on different CCDs exchange data \
-             through the I/O die, which is slower than within one CCD. Windows and the AMD chipset driver usually \
-             keep a game on the first CCD; nothing to set in Perfy. Confidence low: inferred from the load of each \
-             CCD.",
+            "In {} of the gaming time the game's threads ran on both core groups (CCDs) of the processor: threads \
+             on different groups exchange data more slowly than within one group. Windows puts the busiest threads \
+             on the fastest cores first, and a game with more busy threads than one group holds runs on both: \
+             nothing to change. Confidence low: inferred from the load of each group.",
             words::pct(split)
         ));
     }
@@ -315,8 +323,14 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
         return;
     }
     let text = if vendor == CpuVendor::Intel && larger.iter().any(|s| s.hybrid()) {
+        // 384: the purchase is shared by BUILD.cpu and RENDER.cpu; the work it speeds up is the item's own.
+        let work = if item.workload == Some(Workload::Render) {
+            "renders and exports"
+        } else {
+            "builds"
+        };
         format!(
-            "a processor with more cores for the same socket ({socket}; E-cores also speed up builds)"
+            "a processor with more cores for the same socket ({socket}; E-cores also speed up {work})"
         )
     } else {
         format!("a processor with more cores for the same socket ({socket})")

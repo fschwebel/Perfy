@@ -72,12 +72,14 @@ pub const STALE_DAYS: i64 = 14;
 /// GAME: CAPPED share for the display rule (§6.2).
 pub const DISPLAY_CAPPED_SHARE: f64 = 0.30;
 /// GAME.display: the smallest frame-rate gain `1 / (1 - H)` from the median headroom H of the capped time worth a
-/// step (SPIN-CAP, DEC-150): below it the graphics card is close to its own limit and there is nothing to change [P].
+/// step (SPIN-CAP, DEC-150): below it the PC (the busier of the GPU and the processor) is close to its own limit and
+/// there is nothing to change [P].
 pub const DISPLAY_GAIN_MIN: f64 = 1.10;
 /// GAME.display: a median frame rate of at least this share of the refresh rate runs at the refresh (H1-12) [P].
 pub const AT_REFRESH: f64 = 0.95;
-/// GAME.display: the largest frame-rate ratio the GPU's idle time may claim (H1-11): the processor's time per frame
-/// is not measured, so the gain beyond twice the frame rate is not claimed [P].
+/// GAME.display: the largest frame-rate ratio the idle time of a frame may claim (H1-11): the bound assumes the time
+/// per frame stays the same at a higher frame rate, and in a spin-waiting limiter's seconds the headroom is the GPU's
+/// alone (analytics.md §7.2), so the gain beyond twice the frame rate is not claimed [P].
 pub const DISPLAY_GAIN_MAX: f64 = 2.0;
 /// GAME.gpu (247, DEC-204): GPU-bound frames at this share of the display's refresh or more run at the refresh: the
 /// GPU is busy, as designed, drawing every frame the display shows [P].
@@ -109,8 +111,9 @@ pub const CPU_1T_SHARE: f64 = 0.20;
 /// taken to have placed the game (X3D-PLACEMENT) [P].
 pub const X3D_PARKED_SHARE: f64 = 0.5;
 /// GAME.cpu1t steps (X3D-PLACEMENT): the misplaced game's fixes, and the checks when the placement is unknown.
-pub const GAME_BAR_STEP: &str = "Mark the game as a game in Game Bar (Win+G, Settings, \"Remember this is a \
-     game\"): Windows does not list it, so the V-Cache driver does not park the other CCD for it.";
+pub const GAME_BAR_STEP: &str = "In Xbox Game Bar (Win+G, Settings), tick \"Remember this is a game\" while the \
+     game runs: Windows does not list it as a game, so the V-Cache driver does not park the cores without V-Cache \
+     (put them to sleep) for it.";
 pub const D5_STEP: &str = "Restore the X3D configuration (see X3D configuration): Balanced power plan, Game Mode \
      on, the V-Cache driver and service running.";
 pub const D5_CHECK: &str = "Check that the X3D configuration is intact (see X3D configuration): Balanced power \
@@ -118,8 +121,8 @@ pub const D5_CHECK: &str = "Check that the X3D configuration is intact (see X3D 
 /// GAME.cpu1t on a processor without V-Cache on one of two CCDs (H1-09): the step that applies.
 pub const CPU_SETTINGS_STEP: &str = "Lower the settings that load the game's main thread: view distance, crowd and \
      traffic density, simulation and physics detail.";
-pub const GAME_BAR_CHECK: &str = "Check that Windows recognises the game as a game (Game Bar: \"Remember this is \
-     a game\"), so its threads run on the V-Cache CCD.";
+pub const GAME_BAR_CHECK: &str = "Check in Xbox Game Bar (Win+G, Settings) that \"Remember this is a game\" is \
+     ticked while the game runs, so that its threads run on the cores with V-Cache.";
 /// GAME.cpu1t: misplaced games whose listing is given as evidence.
 pub const GAMES_LISTED_SHOWN: usize = 5;
 /// GAME.cpu1t: a median frame rate of at least this multiple of the refresh rate gets the frame-cap step
@@ -186,6 +189,11 @@ pub const AI_GPU_CRITERION: &str = "choose one that the inference runtime you us
 pub const VRAM_CLASSES_GB: [u64; 3] = [24, 32, 48];
 /// GAME.vram (249): the VRAM classes of gaming graphics cards, GB.
 pub const GAME_VRAM_CLASSES_GB: [u64; 4] = [12, 16, 20, 24];
+/// GAME.vram (384): the largest of [`GAME_VRAM_CLASSES_GB`], named in the note when a game needs more.
+const GAME_VRAM_LARGEST_GB: u64 = {
+    let [.., largest] = GAME_VRAM_CLASSES_GB;
+    largest
+};
 /// Cross-workload: MEM ON share of a workload's time (§6.2: ≥ 5 %).
 pub const MEM_SHARE: f64 = 0.05;
 /// The RAM need is this × the typical daily peak of memory use [P].
@@ -777,7 +785,7 @@ impl RuleKey {
     pub fn title(self) -> &'static str {
         match self {
             RuleKey::GameDisplay => "Frame rate is capped",
-            RuleKey::GameVsync => "Frame times quantised by vsync",
+            RuleKey::GameVsync => "Frame rate drops in steps with vsync",
             RuleKey::GameVram => "VRAM spill",
             RuleKey::GameGpu => "GPU-bound",
             RuleKey::GameCpu1t => "Main thread limits the game",
@@ -808,7 +816,7 @@ impl RuleKey {
             RuleKey::GameGpuPower | RuleKey::VrGpuPower => "Board power limit sets the GPU clock",
             RuleKey::RenderCpu => "All-core CPU-bound renders",
             RuleKey::RenderGpu => "GPU-bound renders",
-            RuleKey::RenderVram => "Scene larger than the graphics memory",
+            RuleKey::RenderVram => "VRAM spill during renders",
         }
     }
 }
@@ -2088,9 +2096,10 @@ fn display_purchase(res: Option<&str>) -> String {
 }
 
 /// GAME.display when the median headroom `h` of the capped time gives less than [`DISPLAY_GAIN_MIN`] (SPIN-CAP,
-/// DEC-150): the graphics card is close to its own limit, so neither a higher-refresh display nor a higher frame cap
-/// would give a gain worth a step; the item says so with state ok. `rate` is the sessions' median frame rate and the
-/// display's refresh rate, when both are known.
+/// DEC-150): the PC is close to its own limit (H is the idle share of the busier of the GPU and the processor,
+/// analytics.md §7.2), so neither a higher-refresh display nor a higher frame cap would give a gain worth a step; the
+/// item says so with state ok. `rate` is the sessions' median frame rate and the display's refresh rate, when both are
+/// known.
 fn display_near_card_limit(
     ctx: &Ctx<'_>,
     a: &Agg,
@@ -2109,9 +2118,9 @@ fn display_near_card_limit(
         Some(w),
         capped,
         format!(
-            "The frame rate was capped in {} of {}{at}, while the GPU was idle only about {} of each frame: the \
-             graphics card is close to its own limit, so a higher-refresh display or a higher frame cap would give \
-             less than {} more frames per second.",
+            "The frame rate was capped in {} of {}{at}, while the busier of the graphics card and the processor was \
+             idle only about {} of each frame: the PC is close to its own limit, so a higher-refresh display or a \
+             higher frame cap would give less than {} more frames per second.",
             words::pct(capped),
             words::time_of(w, a.seconds, a.days.len()),
             words::pct(h.clamp(0.0, 1.0)),
@@ -2125,7 +2134,7 @@ fn display_near_card_limit(
     item.evidence.push(ev(
         "label.headroom",
         format!(
-            "GPU idle about {} of each frame (median of the capped time)",
+            "the busier of the GPU and the processor idle about {} of each frame (median of the capped time)",
             words::pct(h)
         ),
     ));
@@ -2140,7 +2149,7 @@ fn display_near_card_limit(
         item.evidence.push(Evidence::inventory("display.0.mode", m));
     }
     item.notes.push(
-        "Nothing to change: the frame cap and the display already match what the graphics card can deliver."
+        "Nothing to change: the frame cap and the display already match what the PC can deliver."
             .to_owned(),
     );
     // DEC-203: information, whatever the evidence.
@@ -2209,8 +2218,8 @@ fn game_vram_purchase(
     // 249: the gaming VRAM classes, not the AI ones.
     let Some(gb) = game_vram_class_gb(need) else {
         item.notes.push(format!(
-            "No GPU purchase: {image} needs {:.1} GiB, more than the largest gaming VRAM class; lower the texture \
-             quality.",
+            "No GPU purchase: {image} needs {:.1} GiB, more than the largest gaming VRAM class Perfy lists \
+             ({GAME_VRAM_LARGEST_GB} GB); lower the texture quality.",
             need / gib
         ));
         return None;
@@ -2225,6 +2234,17 @@ fn game_vram_purchase(
         cost: Cost::High,
         status: PurchaseStatus::AfterFreeFixes,
     })
+}
+
+/// 249, 384 (BC-3100): the state GAME.vram and RENDER.vram name for their share of VRAM ON time: "full" with
+/// `vram_full` seconds, "under pressure" when only the spill grew; the summary, the evidence and the recurrence line
+/// use the same one. The second value is the recurrence's condition.
+fn vram_state(a: &Agg) -> (&'static str, &'static str) {
+    if a.tag_seconds(Tag::VramFull) > 0 {
+        ("full", "the graphics memory was full")
+    } else {
+        ("under pressure", "the graphics memory was under pressure")
+    }
 }
 
 /// An image name from the store for an item text: printable characters, at most 64.
@@ -2291,10 +2311,10 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 let fps = p50.get(p50.len() / 2).copied();
                 let refresh = hz.filter(|hz| hz.is_finite() && *hz > 0.0);
                 let at_refresh = fps.zip(refresh).map(|(f, hz)| f >= AT_REFRESH * hz);
-                // H1-11 (BC-1015): the GPU's idle share of a frame bounds the gain, and at most twice the frame rate
-                // is claimed (the processor's time per frame is not measured).
+                // H1-11 (BC-1015): the idle share of a frame (of the busier of the GPU and the processor, analytics.md
+                // §7.2) bounds the gain, and at most twice the frame rate is claimed ([`DISPLAY_GAIN_MAX`]).
                 let gpu_gain = (1.0 / (1.0 - h.clamp(0.0, 0.99))).min(DISPLAY_GAIN_MAX);
-                // SPIN-CAP (DEC-150): below the minimum gain the card is close to its own limit.
+                // SPIN-CAP (DEC-150): below the minimum gain the PC is close to its own limit.
                 if gpu_gain < DISPLAY_GAIN_MIN {
                     out.push(display_near_card_limit(
                         ctx,
@@ -2308,28 +2328,30 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     break 'display;
                 }
                 display_holds = true;
+                // 384: the sessions' median frame rate covers their whole time, capped or not, so below the refresh
+                // the summary does not say that a frame cap held it there.
                 let held = match (at_refresh, fps, refresh) {
                     (Some(true), Some(f), Some(hz)) => format!(
                         ": the game is held at about {f:.0} frames per second by a frame cap or vsync and the {hz:.0} \
-                         Hz display, and the graphics card could deliver about {:.0} frames per second.",
+                         Hz display; without them the PC could deliver at most about {:.0} frames per second.",
                         f * gpu_gain
                     ),
                     (Some(false), Some(f), Some(hz)) => format!(
-                        ": the game is held at about {f:.0} frames per second by its frame cap, below the {hz:.0} \
-                         Hz refresh of the display, so the display is not the limit; the graphics card could \
-                         deliver about {:.0} frames per second, up to the display's {hz:.0} Hz.",
+                        ": the sessions ran at a median {f:.0} frames per second, below the {hz:.0} Hz refresh of the \
+                         display; where a frame cap set the pace, the PC could deliver at most about {:.0} frames per \
+                         second.",
                         (f * gpu_gain).min(hz)
                     ),
-                    _ => {
-                        ": the display refresh or a frame cap set the pace, not the GPU.".to_owned()
-                    }
+                    _ => ": the display refresh or a frame cap set the pace, not the graphics card or the processor."
+                        .to_owned(),
                 };
                 let mut item = TelemetryItem::new(
                     RuleKey::GameDisplay,
                     Some(w),
                     capped,
                     format!(
-                        "The frame rate was capped in {} of {}, while the GPU was idle about {} of each frame{held}",
+                        "The frame rate was capped in {} of {}, while the busier of the graphics card and the \
+                         processor was idle about {} of each frame{held}",
                         words::pct(capped),
                         words::time_of(w, a.seconds, a.days.len()),
                         words::pct(h)
@@ -2342,7 +2364,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 item.evidence.push(ev(
                     "label.headroom",
                     format!(
-                        "GPU idle about {} of each frame (median of the capped time)",
+                        "the busier of the GPU and the processor idle about {} of each frame (median of the capped \
+                         time)",
                         words::pct(h)
                     ),
                 ));
@@ -2373,23 +2396,46 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 let higher = edid_max
                     .zip(refresh)
                     .filter(|(m, hz)| *m >= REFRESH_ABOVE_MODE * hz);
+                // 384: with VRR the cap stays a few frames per second below the highest refresh, inside the VRR range
+                // (at the top of the range the display falls back to vsync or tearing); without VRR it can go.
+                let vrr_display = vrr == Some(true);
                 let set_refresh = |item: &mut TelemetryItem, m: f64, hz: f64| {
                     item.actions.push(format!(
                         "Set the refresh rate to {m:.0} Hz in Windows (Settings, System, Display, Advanced display), \
                          if it is offered at your resolution: the monitor advertises up to {m:.0} Hz and runs at \
                          {hz:.0} Hz."
                     ));
-                    item.notes.push(
-                        "At the higher refresh rate, raise the game's frame cap to it, or turn the cap off with VRR: \
-                         the cap holds the frame rate otherwise."
-                            .to_owned(),
-                    );
+                    item.notes.push(if vrr_display {
+                        "At the higher refresh rate, raise the game's frame cap to a few frames per second below it, \
+                         so that the frame rate stays in the display's VRR range."
+                            .to_owned()
+                    } else {
+                        "At the higher refresh rate, raise the game's frame cap to it or remove the cap: the cap holds \
+                         the frame rate otherwise."
+                            .to_owned()
+                    });
                     let r = gpu_gain.min(m / hz).max(1.0);
                     item.ceiling = Some(format!(
-                        "At {m:.0} Hz: {}, before the graphics card limits (an upper bound from the GPU's idle time \
-                         in each frame); the processor may limit sooner.",
+                        "At {m:.0} Hz: {} (an upper bound from the idle time in each frame); the processor may limit \
+                         sooner.",
                         words::gain(r, r, "frames per second")
                     ));
+                };
+                // 384: the cap step for a frame rate below the refresh, worded as a condition: the sessions' median
+                // covers their uncapped time too, so a cap below the refresh is not shown.
+                let raise_cap = |to: &str| {
+                    if vrr_display {
+                        format!(
+                            "If the game or the graphics driver caps the frame rate below the display's {to}, raise \
+                             that cap to a few frames per second below the refresh, which keeps the frame rate in the \
+                             display's VRR range"
+                        )
+                    } else {
+                        format!(
+                            "If the game or the graphics driver caps the frame rate below the display's {to}, raise \
+                             that cap to the refresh or remove it"
+                        )
+                    }
                 };
                 // The display purchase is an option of an information item, never advice (DEC-204).
                 let display_option = |item: &mut TelemetryItem, f: Option<f64>| {
@@ -2400,8 +2446,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         format!(", about {:.0} instead of {f:.0}", f * gpu_gain)
                     });
                     item.notes.push(format!(
-                        "An option, not advice: {}; with it the graphics card could deliver {}{rate} (an upper bound \
-                         from the GPU's idle time in each frame; the processor may limit sooner).",
+                        "An option, not advice: {}; with it the PC could deliver {}{rate} (an upper bound from the \
+                         idle time in each frame; the processor may limit sooner).",
                         display_purchase(res.as_deref()),
                         words::gain(gpu_gain, gpu_gain, "frames per second")
                     ));
@@ -2441,13 +2487,14 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     }
                     (Some(false), Some(f), Some(hz)) => {
                         item.actions.push(format!(
-                            "Raise or remove the frame cap of the game or of the graphics driver: the game ran at \
-                             a median {f:.0} frames per second on a {hz:.0} Hz display."
+                            "{}: the sessions ran at a median {f:.0} frames per second.",
+                            raise_cap(&format!("{hz:.0} Hz"))
                         ));
                         item.notes.push(no_gpu.to_owned());
                         let r = gpu_gain.min(hz / f).max(1.0);
                         item.ceiling = Some(format!(
-                            "Without the cap: {}, up to the display's {hz:.0} Hz; the processor may limit sooner.",
+                            "With a higher cap, where a cap set the pace: {}, up to the display's {hz:.0} Hz; the \
+                             processor may limit sooner.",
                             words::gain(r, r, "frames per second")
                         ));
                     }
@@ -2457,14 +2504,10 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         match higher {
                             Some((m, hz)) => set_refresh(&mut item, m, hz),
                             None => {
-                                item.actions.push(
-                                    "If the game or the graphics driver caps the frame rate below the display's \
-                                     refresh, raise or remove that cap."
-                                        .to_owned(),
-                                );
+                                item.actions.push(format!("{}.", raise_cap("refresh")));
                                 item.ceiling = Some(format!(
-                                    "Without the cap: {}, the most the GPU's idle time allows; the processor may \
-                                     limit sooner.",
+                                    "With a higher cap: {}, the most the idle time in each frame allows; the \
+                                     processor may limit sooner.",
                                     words::gain(gpu_gain, gpu_gain, "frames per second")
                                 ));
                                 if !fast_vrr {
@@ -2512,8 +2555,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     Some(w),
                     capped,
                     format!(
-                        "The frame rate was capped in {} of {}, but how long the GPU was idle in each frame was \
-                         not measured, so Perfy cannot tell whether the display or the GPU sets the pace.",
+                        "The frame rate was capped in {} of {}, but the idle time in each frame was not measured, \
+                         so Perfy cannot tell how much faster the game could run without the cap.",
                         words::pct(capped),
                         words::time_of(w, a.seconds, a.days.len())
                     ),
@@ -2592,9 +2635,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         }
         if a.share(cpu_limited) >= VSYNC_SHARE {
             item.actions.push(format!(
-                "Where the processor limited the frames, graphics settings do not help: {} Or cap the frame rate \
-                 at half the refresh rate, which vsync then holds steadily.",
-                CPU_SETTINGS_STEP.replacen("Lower", "lower", 1)
+                "Where the processor limited the frames, lowering the resolution does not help. \
+                 {CPU_SETTINGS_STEP} You can also cap the frame rate at half the refresh rate, which vsync then holds \
+                 steadily."
             ));
         }
         if vrr != Some(true) {
@@ -2627,18 +2670,13 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
     let spill = a.share(a.tag_seconds(Tag::Spill));
     if vram_on >= VRAM_SHARE && spill >= SPILL_SHARE {
-        // 249: "full" only with `vram_full` seconds; a spill that grew without them is pressure.
-        let state = if a.tag_seconds(Tag::VramFull) > 0 {
-            "was full"
-        } else {
-            "was under pressure"
-        };
+        let (state, recurring) = vram_state(a);
         let mut item = TelemetryItem::new(
             RuleKey::GameVram,
             Some(w),
             vram_on,
             format!(
-                "Graphics memory (VRAM) {state} in {} of {}, and the game's data spilled to system memory in {}: \
+                "Graphics memory (VRAM) was {state} in {} of {}, and the game's data spilled to system memory in {}: \
                  the GPU then waits for the slower system memory, which shows as stutter.",
                 words::pct(vram_on),
                 words::time_of(w, a.seconds, a.days.len()),
@@ -2648,7 +2686,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         item.evidence.push(ev(
             "label.role.vram",
             format!(
-                "graphics memory full {} of gaming time",
+                "graphics memory {state} {} of gaming time",
                 words::pct(vram_on)
             ),
         ));
@@ -2702,8 +2740,8 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     .to_owned(),
             ),
             None if !ai_images.is_empty() => item.actions.push(format!(
-                "Unload the local AI models before playing ({} ran during your games): Ollama keep_alive, LM \
-                 Studio unload.",
+                "Unload the local AI models before playing ({} ran during your games): in Ollama, run ollama stop \
+                 with the model's name; in LM Studio, eject the model or run lms unload; close other AI programs.",
                 ai_images.into_iter().collect::<Vec<_>>().join(", ")
             )),
             None => item.actions.push(
@@ -2722,7 +2760,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             &Recurrence::of(
                 &ctx.inputs.telemetry.days,
                 w,
-                "the graphics memory was full",
+                recurring,
                 (RECURRENCE_SECONDS, RECURRENCE_DAYS),
                 |d| day_on_max(d, ResourceKind::Vram),
             ),
@@ -2767,11 +2805,16 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         let pace = rate.map_or(String::new(), |(f, hz)| {
             format!(", at a median {f:.0} frames per second on the {hz:.0} Hz display")
         });
+        // 384: from GPU_AT_REFRESH (90 %) of the refresh, not at it: a faster card still adds a few frames the
+        // display can show, mostly in the heavier scenes below the median.
         let what = if at_refresh {
-            "the frame rate is at the display's refresh, so a faster graphics card would add frames the display \
-             cannot show"
+            format!(
+                "the frame rate is close to the display's refresh (at least {} of it), so a faster graphics card \
+                 would add few frames the display can show, mostly in the heavier scenes",
+                words::pct(GPU_AT_REFRESH)
+            )
         } else {
-            "it was busy all of each frame, so the frame rate is what the GPU can draw at these settings"
+            "it was busy all of each frame, so the frame rate is what the GPU can draw at these settings".to_owned()
         };
         let mut item = TelemetryItem::new(
             RuleKey::GameGpu,
@@ -2814,9 +2857,10 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             ));
         }
         let item = if at_refresh {
-            // 247 (DEC-204): a GPU-bound game at the display's refresh is the GPU working as designed.
+            // 247 (DEC-204): a GPU-bound game close to the display's refresh is the GPU working as designed.
             item.notes.push(
-                "Nothing to change: the graphics card already draws every frame the display shows."
+                "Little to gain: the graphics card draws nearly every frame the display shows, and a faster one would \
+                 mainly speed up the heavier scenes."
                     .to_owned(),
             );
             finish_info(
@@ -2859,7 +2903,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 }
                 None => {
                     item.notes.push(
-                        "No GPU purchase: without the games' frame rate and the display's refresh rate, Perfy \
+                        "No GPU purchase: without the games' frame rate or the display's refresh rate, Perfy \
                          cannot estimate the gain of a faster graphics card."
                             .to_owned(),
                     );
@@ -2977,7 +3021,10 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         } else if !x3d {
             item.actions.push(CPU_SETTINGS_STEP.to_owned());
             item.notes.push(
-                "Only a CPU with faster single cores raises this limit; the graphics settings do not.".to_owned(),
+                "Lowering the settings that load the main thread reduces its work; lowering the resolution or the \
+                 other settings that load the graphics card does not. Beyond that, a CPU with faster cores or a larger \
+                 cache raises this limit, and faster memory can help."
+                    .to_owned(),
             );
         } else if mis > 0.0 {
             match listed {
@@ -2998,11 +3045,19 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         } else {
             item.actions.push(D5_CHECK.to_owned());
             item.actions.push(GAME_BAR_CHECK.to_owned());
-            item.notes.push(
-                "Where the game ran is not known: no V-Cache CCD in the inventory, or too few parked flags of the \
-                 CCD without V-Cache."
+            // 384: no parking reading, or one below X3D_PARKED_SHARE: the note says which.
+            item.notes.push(match &parked {
+                Some((ccd, share)) => format!(
+                    "Where the game ran is not known: the cores without V-Cache ({ccd}) were parked (put to sleep) in \
+                     {} of the measured gaming time, and Perfy needs at least {} to tell that the V-Cache driver \
+                     placed the game.",
+                    words::pct(*share),
+                    words::pct(X3D_PARKED_SHARE)
+                ),
+                None => "Where the game ran is not known: Perfy did not read which cores have the V-Cache, or whether \
+                         the others were parked (put to sleep) while the game ran."
                     .to_owned(),
-            );
+            });
         }
         if x3d && placed.is_none() {
             // ADVICE-ACTION: whatever the placement, the settings that load the main thread are a step of their own
@@ -3107,10 +3162,15 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         .into_iter()
         .collect();
         let inv = ctx.inv();
-        let nvme = inv
+        // 384 (BC-3101): the move's target from the inventory's disk classes: an NVMe drive, else an SSD; with every
+        // disk classified as a hard disk, the PC has no SSD and the step says that one is needed first.
+        let classes: Vec<Option<&str>> = inv
             .indices("disk")
             .iter()
-            .any(|i| inv.get(&format!("disk.{i}.class")) == Some("nvme"));
+            .map(|i| inv.get(&format!("disk.{i}.class")))
+            .collect();
+        let has_class = |c: &str| classes.contains(&Some(c));
+        let hard_disks_only = !classes.is_empty() && classes.iter().all(|c| *c == Some("hdd"));
         let disk = if names.is_empty() {
             "A hard disk".to_owned()
         } else {
@@ -3158,14 +3218,34 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 words::duration(stutter_disk)
             ),
         ));
-        let target = if nvme { "the NVMe drive" } else { "an SSD" };
-        item.actions.push(if games.is_empty() {
-            format!("Move the games installed on the hard disk to {target}.")
+        // 384: the games are named by their program file; the step moves their install folders, through the
+        // launcher where it can (a folder moved by hand loses the launcher's registration).
+        let what = if games.is_empty() {
+            "Move the games installed on the hard disk".to_owned()
         } else {
             format!(
-                "Move {} to {target}.",
+                "Move the install folders of these games ({})",
                 games.into_iter().collect::<Vec<_>>().join(", ")
             )
+        };
+        let target = if has_class("nvme") {
+            "to an NVMe drive with room for them"
+        } else if has_class("ssd") {
+            "to an SSD with room for them"
+        } else if hard_disks_only {
+            "to an SSD"
+        } else {
+            "to an SSD with room for them, if the PC has one"
+        };
+        let launcher = "Use the launcher's own move option where it offers one (Steam does, in the game's \
+                        Properties), so that the launcher still finds the game.";
+        item.actions.push(if hard_disks_only {
+            format!(
+                "{what} {target}. The PC has only hard disks, so this needs one first: an NVMe drive if the board \
+                 has a free M.2 slot, else a SATA SSD. {launcher}"
+            )
+        } else {
+            format!("{what} {target}. {launcher}")
         });
         // DEC-206: the game's episodes of a hard disk, or of a disk with stutter while loading.
         with_cause(&mut item, ctx.inputs.telemetry, ResourceKind::Disk, |e| {
@@ -3213,8 +3293,11 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "label.tags",
             format!("video encoder limited {} of VR time", words::pct(encoder)),
         ));
-        item.actions
-            .push("Lower the Link encode resolution or bitrate, or change the codec.".to_owned());
+        item.actions.push(
+            "Lower the encode resolution or the bitrate in the streaming software (Meta Quest Link, Virtual Desktop \
+             or Steam Link, for example), or choose another codec it offers."
+                .to_owned(),
+        );
         item.notes.push(
             "A faster GPU is not advised for an encoder limit: the encoder, not the drawing, sets the pace."
                 .to_owned(),
@@ -3246,8 +3329,8 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             Some(w),
             gpu,
             format!(
-                "The GPU limited VR in {} of {}: it was busy all of each frame, so the headset's frame rate is what \
-                 the GPU can draw at this render resolution.",
+                "The GPU limited VR in {} of {}: it was busy all of each frame, so the game renders only as many \
+                 frames as the GPU can draw at this render resolution, and the VR runtime fills in the missing ones.",
                 words::pct(gpu),
                 words::time_of(w, a.seconds, a.days.len())
             ),
@@ -3264,14 +3347,15 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 cost: Cost::High,
                 status: PurchaseStatus::AfterFreeFixes,
             });
+            // 384: the Amdahl ratio is the average over the VR time; in the GPU-bound seconds the ratio is the tier's
+            // own, and the VR runtime's half-rate mode turns the gain into steps.
+            let average = amdahl(gpu, GPU_TIER_SPEEDUP);
             item.ceiling = Some(format!(
-                "With a GPU about {GPU_TIER_SPEEDUP} times as fast: {}, since the GPU limited {} of the time and the \
-                 rest does not speed up.",
-                words::gain(
-                    amdahl(gpu, GPU_TIER_SPEEDUP),
-                    amdahl(gpu, GPU_TIER_SPEEDUP),
-                    "frames per second in VR"
-                ),
+                "With a GPU about {GPU_TIER_SPEEDUP} times as fast: about {:.0} % more frames per second in VR on \
+                 average ({average:.2} ×), up to {GPU_TIER_SPEEDUP} times as many in the moments the GPU limited ({} \
+                 of the time); the rest does not speed up. Where the VR runtime holds the frame rate at half the \
+                 headset's refresh, the gain comes in steps.",
+                ((average - 1.0).max(0.0) * 100.0).round(),
                 words::pct(gpu)
             ));
         } else {
@@ -3308,35 +3392,48 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let air = a.tag_seconds(Tag::AirLink);
     let net = a.share(a.on_max(kind(ResourceKind::Net)));
     if air > 0 && net >= AIR_LINK_NET_SHARE {
+        // 384 (BC-3102): `air_link` is the PC's own Wi-Fi sending the stream; the network share is NET ON over all the
+        // VR time, not over the `air_link` seconds, and the text says so.
         let mut item = TelemetryItem::new(
             RuleKey::VrAirLink,
             Some(w),
             net,
             format!(
-                "The headset streamed over Wi-Fi for {} and the network limited VR in {} of {}: the headset waited \
-                 for frames sent over the radio link.",
+                "The PC sent the VR stream over its own Wi-Fi for {} during {}, and its network link was busy near \
+                 its capacity in {} of the VR time: with both the PC and the headset on Wi-Fi, each frame crosses \
+                 the radio link twice and reaches the headset late.",
                 words::duration(air),
-                words::pct(net),
-                words::time_of(w, a.seconds, a.days.len())
+                words::time_of(w, a.seconds, a.days.len()),
+                words::pct(net)
             ),
         );
         item.evidence.push(ev(
             "label.tags",
-            format!("VR streaming over Wi-Fi {} during VR", words::duration(air)),
+            format!(
+                "VR stream sent over the PC's Wi-Fi {} during VR",
+                words::duration(air)
+            ),
         ));
         item.evidence.push(ev(
             "label.role.net",
-            format!("network limited {} of VR time", words::pct(net)),
+            format!("network link busy {} of VR time", words::pct(net)),
         ));
-        item.actions
-            .push("Connect the PC to the router by cable, or use a 6 GHz Wi-Fi link.".to_owned());
+        item.actions.push(
+            "Connect the PC to the router by cable, so that only the headset uses Wi-Fi."
+                .to_owned(),
+        );
+        item.actions.push(
+            "Connect the headset to the router's 5 GHz band, or to 6 GHz if both the headset and the router support \
+             Wi-Fi 6E, with the router in the same room as the headset."
+                .to_owned(),
+        );
         // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
         let recurred = recur(
             &mut item,
             &Recurrence::of(
                 &ctx.inputs.telemetry.days,
                 w,
-                "the network limited wireless VR streaming",
+                "the network link was busy while the PC streamed VR over Wi-Fi",
                 (RECURRENCE_SECONDS, RECURRENCE_DAYS),
                 |d| day_on_max(d, ResourceKind::Net).min(day_tag(d, Tag::AirLink)),
             ),

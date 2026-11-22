@@ -6,7 +6,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   States: LIMITED 40.6 %, CAPPED 40.0 %, UNCONSTRAINED 19.4 %
   Limiters (dominant share): GPU 1002:7550 30.0 %, DISK WDC WD60EZAZ-00SF3B0 5.6 %, CPU_1T 5.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
-  GAME.vsync Frame times quantised by vsync: advised (cost free, score 0.078, confidence High)
+  GAME.vsync Frame rate drops in steps with vsync: advised (cost free, score 0.078, confidence High)
     Frames missed the display refresh and waited for the next one in 11 % of 16 h of gaming over 4 days: with vsync on, a frame that is a little late is shown a whole refresh later, so the frame rate drops in steps. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.tags: frames held to the next refresh 11 % of gaming time
@@ -21,9 +21,9 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   GAME.vram VRAM spill: advised (cost free, score 0.031, confidence High)
     Graphics memory (VRAM) was under pressure in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
     Evidence:
-      - telemetry label.role.vram: graphics memory full 6.2 % of gaming time
+      - telemetry label.role.vram: graphics memory under pressure 6.2 % of gaming time
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
-      - telemetry recurrence: the graphics memory was full for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
+      - telemetry recurrence: the graphics memory was under pressure for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Missing:
       - GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)
@@ -42,14 +42,14 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry recurrence: a hard disk limited the game or it stuttered while loading for 1 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
-      1. Move the games installed on the hard disk to an SSD.
+      1. Move the games installed on the hard disk to an SSD with room for them, if the PC has one. Use the launcher's own move option where it offers one (Steam does, in the game's Properties), so that the launcher still finds the game.
     Notes:
       - Trend: hard disk limit 6 % of gaming time from 2026-10-01 to 2026-10-02, 6 % from 2026-10-03 to 2026-10-04: steady.
   GAME.display Frame rate is capped: ok (cost -, score 0.282, confidence High)
-    The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display, and the graphics card could deliver about 109 frames per second. Perfy is confident: the readings behind this were clear.
+    The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the busier of the graphics card and the processor was idle about 45 % of each frame: the game is held at about 60 frames per second by a frame cap or vsync and the 60 Hz display; without them the PC could deliver at most about 109 frames per second. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.state: frame rate capped 40 % of gaming time
-      - telemetry label.headroom: GPU idle about 45 % of each frame (median of the capped time)
+      - telemetry label.headroom: the busier of the GPU and the processor idle about 45 % of each frame (median of the capped time)
       - telemetry workload_session.fps_p50: median 60 frames per second over 4 sessions
       - inventory display.0.mode: 3840x2160 60.00 Hz
       - inventory display.0.vrr: not advertised
@@ -58,7 +58,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
       - The game runs at the display's refresh (60 frames per second on a 60 Hz display): this is how a frame cap or vsync is meant to work.
-      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the graphics card could deliver at most about 82 % more frames per second (1.82 ×), about 109 instead of 60 (an upper bound from the GPU's idle time in each frame; the processor may limit sooner).
+      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160; with it the PC could deliver at most about 82 % more frames per second (1.82 ×), about 109 instead of 60 (an upper bound from the idle time in each frame; the processor may limit sooner).
       - Trend: capped frame rate 40 % of gaming time from 2026-10-01 to 2026-10-02, 40 % from 2026-10-03 to 2026-10-04: steady.
 
 BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)

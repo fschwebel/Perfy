@@ -6,7 +6,7 @@ VR: 3 sessions, 3.0 h on 3 days, mean confidence 0.82 (High)
   States: LIMITED 60.0 %, UNCONSTRAINED 40.0 %
   Limiters (dominant share): GPU 1002:7550 60.0 %
   VR.gpu GPU-bound in VR: advised (cost free, score 0.382, confidence Medium)
-    The GPU limited VR in 60 % of 3.0 h of VR over 3 days: it was busy all of each frame, so the headset's frame rate is what the GPU can draw at this render resolution. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
+    The GPU limited VR in 60 % of 3.0 h of VR over 3 days: it was busy all of each frame, so the game renders only as many frames as the GPU can draw at this render resolution, and the VR runtime fills in the missing ones. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
       - telemetry label.role.gpu: GPU limited 60 % of VR time
       - telemetry recurrence: the GPU limited VR for 10 min or more on 3 days (2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
@@ -14,19 +14,19 @@ VR: 3 sessions, 3.0 h on 3 days, mean confidence 0.82 (High)
     Free fixes:
       1. Lower the VR render resolution or the headset refresh rate.
     Purchase (only if the limit remains after the free fixes, cost high): a higher GPU tier
-    Ceiling: With a GPU about 1.5 times as fast: at most about 25 % more frames per second in VR (1.25 ×), since the GPU limited 60 % of the time and the rest does not speed up.
+    Ceiling: With a GPU about 1.5 times as fast: about 25 % more frames per second in VR on average (1.25 ×), up to 1.5 times as many in the moments the GPU limited (60 % of the time); the rest does not speed up. Where the VR runtime holds the frame rate at half the headset's refresh, the gain comes in steps.
   VR.gpupower Board power limit sets the GPU clock: ok (cost -, score 0.255, confidence Medium)
-    The graphics card held its board power at its limit in 40 % of 3.0 h of VR over 3 days, while its hotspot temperature stayed below its limit: the power budget, not the temperature, set its clock in those seconds. Perfy is fairly sure: some of the readings behind this were unclear.
+    The graphics card held its board power at its limit in 40 % of 3.0 h of VR over 3 days, while its hotspot temperature was at its limit in less than 10 % of that time: the power budget, not the temperature, set its clock in those seconds. Perfy is fairly sure: some of the readings behind this were unclear.
     Evidence:
       - telemetry label.tags: board power at its limit 40 % of VR time
       - telemetry label.role.gpu: GPU limited 60 % of VR time
       - telemetry label.tags: hotspot at its limit 0 % of VR time
       - telemetry data period: 3.0 h of VR in 3 sessions on 3 days, 2026-10-02 to 2026-10-04
-    Ceiling: A higher power limit lets the card hold higher clocks under load: at most about 1-3 % more frames per second in VR (estimated from published tests of similar cards, not measured on this PC), with more power draw, heat and fan noise.
+    Ceiling: A higher power limit lets the card hold higher clocks under load: about 1-3 % more frames per second in VR, and only while the GPU limits the frames (estimated from published tests of similar cards, not measured on this PC); it costs more power draw, heat and fan noise. In VR the runtime holds the frame rate at the headset's refresh or at half of it, so a gain this small may change no frame.
     Notes:
       - The graphics driver's power limit was not read in this period: Perfy compared the board power with the typical limit of the card model, so it is fairly sure at most.
       - The power limit is a setting of the card in AMD Software (Performance, Tuning); changing it is your choice, and Perfy does not change it.
-      - To undo it, return the power limit slider to its default (Reset in the same page); do so as well if the fans become too loud.
+      - To undo a change, return the power limit slider to its default (Reset on the same page); do so also if the fans become too loud.
 
 GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 3 sessions and ≥ 3 h on ≥ 2 days: met
@@ -34,7 +34,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   Limiters (dominant share): GPU 1002:7550 70.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
   GAME.gpu GPU-bound: ok (cost -, score 0.494, confidence High)
-    The GPU limited the game in 70 % of 16 h of gaming over 4 days, at a median 60 frames per second on the 60 Hz display: the frame rate is at the display's refresh, so a faster graphics card would add frames the display cannot show. Perfy is confident: the readings behind this were clear.
+    The GPU limited the game in 70 % of 16 h of gaming over 4 days, at a median 60 frames per second on the 60 Hz display: the frame rate is close to the display's refresh (at least 90 % of it), so a faster graphics card would add few frames the display can show, mostly in the heavier scenes. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.role.gpu: GPU limited 70 % of gaming time
       - telemetry label.state: frame rate capped 0 % of gaming time
@@ -42,20 +42,20 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - inventory display.0.mode: 3840x2160 60.00 Hz
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Notes:
-      - Nothing to change: the graphics card already draws every frame the display shows.
+      - Little to gain: the graphics card draws nearly every frame the display shows, and a faster one would mainly speed up the heavier scenes.
       - Trend: GPU limit 70 % of gaming time from 2026-10-01 to 2026-10-02, 70 % from 2026-10-03 to 2026-10-04: steady.
   GAME.gpupower Board power limit sets the GPU clock: ok (cost -, score 0.216, confidence Medium)
-    The graphics card held its board power at its limit in 34 % of 16 h of gaming over 4 days, while its hotspot temperature stayed below its limit: the power budget, not the temperature, set its clock in those seconds. Perfy is fairly sure: some of the readings behind this were unclear.
+    The graphics card held its board power at its limit in 34 % of 16 h of gaming over 4 days, while its hotspot temperature was at its limit in less than 10 % of that time: the power budget, not the temperature, set its clock in those seconds. Perfy is fairly sure: some of the readings behind this were unclear.
     Evidence:
       - telemetry label.tags: board power at its limit 34 % of gaming time
       - telemetry label.role.gpu: GPU limited 70 % of gaming time
       - telemetry label.tags: hotspot at its limit 1.0 % of gaming time
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
-    Ceiling: The game already runs at about the display's refresh (60 frames per second on the 60 Hz display): a higher power limit would add frames the display cannot show, with more power draw, heat and fan noise.
+    Ceiling: The game already runs close to the display's refresh (60 frames per second on the 60 Hz display): a higher power limit would add few frames the display can show, with more power draw, heat and fan noise.
     Notes:
       - The graphics driver's power limit was not read in this period: Perfy compared the board power with the typical limit of the card model, so it is fairly sure at most.
       - The power limit is a setting of the card in AMD Software (Performance, Tuning); changing it is your choice, and Perfy does not change it.
-      - To undo it, return the power limit slider to its default (Reset in the same page); do so as well if the fans become too loud.
+      - To undo a change, return the power limit slider to its default (Reset on the same page); do so also if the fans become too loud.
 
 Cross-workload:
   No rule fired.
