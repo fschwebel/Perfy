@@ -16649,3 +16649,41 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-23 (item 415), open: `xtask/src/replay.rs:606` and `xtask/src/msi.rs:1042` (see section 3, "Timing").
 
+### BC-3215 A read coverage carried across a read that does not continue it
+
+- **Class**: a reader of an external log keeps the stored start of its coverage although the records between the
+  covered end and its new read's start were never read, so a "no event from X to Y" statement covers unread time.
+- **Seen in**: item 423 (2026-11-23, review R412-F01): the System-log reader after a lost position (the log cleared or
+  overwritten while it was not read) kept the coverage from its first read; D15 and the D2 stability watch then
+  stated no event over records that no longer existed.
+- **Search**: every `job_state` mark writer (rollups, compaction, retention, label rollup, process days, the RM SDK
+  repair's cover, the migration's rewrite positions: progress over the store's own data, not coverage of an external
+  source) and every span the Advice states from the store (`advice_cmd` `system_log`, `health_span`, `newest_where`,
+  `drive_free`; the stability watch): only the System-log reader keeps a coverage of an external log.
+- **Regression test**: `perfy-collector` `system_log_tests`
+  `a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again` (now asserts the coverage),
+  `a_log_cleared_while_it_was_not_read_is_never_stated_as_read`,
+  `a_lost_position_after_more_than_30_days_restarts_the_coverage_30_days_back`,
+  `a_first_read_replaces_a_coverage_it_does_not_continue`, `an_empty_log_covers_no_earlier_time`; `perfy-store`
+  `system_event_tests` `a_restart_replaces_the_coverage`.
+- **Instances**:
+  - 2026-11-23 (item 423): in `system_log.rs`, all fixed: the lost position whose log's oldest record is later than
+    the covered end less the margin; the lost position after more than 30 days without a read; the first read on a
+    store that holds a coverage; the first read of a log that holds no record.
+
+### BC-3216 Per-call time bounds that do not bound the watched call holding them
+
+- **Class**: several bounded reads and waits in one `sample()` add up past the lane's hard limit, so a slow service
+  turns a source that should be Transient into Hung.
+- **Seen in**: item 423 (2026-11-23, review R412-F05): the System-log poll, three reads of up to 20 s and two store
+  waits of up to 10 s against a hard limit of 60 s.
+- **Search**: the `sample()` of every provider of `perfy-collect` and `perfy-collector`: `disk_health` already shares
+  one 40 s budget per call (S-F08); `gpu_engine` waits at most 50 ms once per tick; `broker_client`, `agent_source`,
+  `agent_gpu` and `agent_cooler` read shared state only; the other providers make no bounded wait (a hang is the
+  watchdog's); the inventory's file, battery and OEM-tool reads run on the inventory task's own thread, outside the
+  lanes.
+- **Regression test**: `perfy-collector` `system_log_tests` `the_reads_of_a_poll_share_its_time`,
+  `the_wait_for_the_store_shares_the_polls_time`.
+- **Instances**:
+  - 2026-11-23 (item 423): the System-log poll (fixed: one 45 s deadline per poll, each read and store wait given the
+    time left).
