@@ -16660,16 +16660,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   repair's cover, the migration's rewrite positions: progress over the store's own data, not coverage of an external
   source) and every span the Advice states from the store (`advice_cmd` `system_log`, `health_span`, `newest_where`,
   `drive_free`; the stability watch): only the System-log reader keeps a coverage of an external log.
-- **Regression test**: `perfy-collector` `system_log_tests`
-  `a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again` (now asserts the coverage),
+- **Regression test**: none at present. Item 423's tests (`perfy-collector` `system_log_tests`
   `a_log_cleared_while_it_was_not_read_is_never_stated_as_read`,
   `a_lost_position_after_more_than_30_days_restarts_the_coverage_30_days_back`,
-  `a_first_read_replaces_a_coverage_it_does_not_continue`, `an_empty_log_covers_no_earlier_time`; `perfy-store`
-  `system_event_tests` `a_restart_replaces_the_coverage`.
+  `a_first_read_replaces_a_coverage_it_does_not_continue`, `an_empty_log_covers_no_earlier_time`, the coverage
+  assertions of `a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again`; `perfy-store`
+  `system_event_tests` `a_restart_replaces_the_coverage`) were removed with its fix by item 424.
 - **Instances**:
-  - 2026-11-23 (item 423): in `system_log.rs`, all fixed: the lost position whose log's oldest record is later than
-    the covered end less the margin; the lost position after more than 30 days without a read; the first read on a
-    store that holds a coverage; the first read of a log that holds no record.
+  - 2026-11-23 (item 423): in `system_log.rs`: the lost position whose log's oldest record is later than the covered
+    end less the margin; the lost position after more than 30 days without a read; the first read on a store that
+    holds a coverage; the first read of a log that holds no record. Fixed by item 423 (28c7a1e4), reverted by item
+    424 the same day: the restart of the coverage also removed the events read before it from D15 and the D2
+    stability watch (review R423-F01). Open until that decision (PROGRESS.md, pending user actions).
 
 ### BC-3216 Per-call time bounds that do not bound the watched call holding them
 
@@ -16682,8 +16684,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `agent_gpu` and `agent_cooler` read shared state only; the other providers make no bounded wait (a hang is the
   watchdog's); the inventory's file, battery and OEM-tool reads run on the inventory task's own thread, outside the
   lanes.
-- **Regression test**: `perfy-collector` `system_log_tests` `the_reads_of_a_poll_share_its_time`,
-  `the_wait_for_the_store_shares_the_polls_time`.
+- **Regression test**: none at present: `perfy-collector` `system_log_tests` `the_reads_of_a_poll_share_its_time`
+  and `the_wait_for_the_store_shares_the_polls_time` were removed with item 423's code by item 424.
 - **Instances**:
-  - 2026-11-23 (item 423): the System-log poll (fixed: one 45 s deadline per poll, each read and store wait given the
-    time left).
+  - 2026-11-23 (item 423): the System-log poll (fixed by item 423: one 45 s deadline per poll, each read and store
+    wait given the time left; reverted by item 424 with the rest of that commit after review R423; open).
