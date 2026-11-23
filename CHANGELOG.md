@@ -3,6 +3,35 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.1039 - 2026-11-23
+
+- Advice: eight new checks: crashes and restarts from the Windows System log, drive health, free space for Windows
+  updates, power settings, wired network speed, GPU cooling, the graphics card's PCIe link, and the power and
+  temperature limits of NVIDIA cards.
+- Advice: the stability watch, which warns when a PC logs memory or hardware errors after a memory profile is turned
+  on, now works: Perfy reads those events from the System log, which Components lists as a source.
+- Advice: the advised page-file size now clears the commit warning once it is set; when no size up to the RAM can,
+  Perfy says so instead of giving one.
+- Advice: steps and figures that were wrong in some cases are fixed or removed, such as a graphics card purchase on a
+  laptop or a RAM kit size; each gain figure says whether it is a maximum, an estimate or measured on this PC.
+- Advice and Bottlenecks: the refresh rate is the one Windows runs on the display that shows the game, not the
+  monitor's preferred mode, which could say 60 Hz on a 144 Hz monitor; frame caps use it, and Measurements shows it in
+  Hz.
+- Bottlenecks: video encoding and copy work no longer count as graphics load, so recording or streaming does not read
+  as a graphics card limit; in VR, a tie between the graphics card and one CPU thread goes to the graphics card.
+  Stored history is relabelled once.
+- Advice: every item's text was reviewed for clarity and accuracy; Re-Size BAR stays on for Intel Arc cards, the
+  memory profile step states the SoC voltage limit after a SoC voltage alert, and memory profiles carry AMD's or
+  Intel's warranty sentence.
+- Advice: an item about a graphics card or a drive names it, a declined item comes back when it is about another card
+  or drive, and the X3D setup check reads whether the Xbox Game Bar is installed; Bottlenecks and Compare word
+  annotations and runs as Advice does.
+- Perfy's programs no longer show a Windows error dialog when a library fails to load; the error is reported as a
+  source that is not available.
+- Storage: the stored history gains a table for System-log events, which earlier versions cannot open: if this upgrade
+  is rolled back, or Windows returns to a restore point from before it, the earlier version records nothing (no data
+  is lost) until this package is installed again.
+
 ## 0.2.978 - 2026-11-21
 
 - Advice: the Commit pressure advice is written in plain words: it says what the commit charge and its limit are
