@@ -16689,3 +16689,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-23 (item 423): the System-log poll (fixed by item 423: one 45 s deadline per poll, each read and store
     wait given the time left; reverted by item 424 with the rest of that commit after review R423; open).
+
+### BC-3217 A vendor's step chosen by a fact's presence instead of the identified vendor
+
+- **Class**: a step that names a vendor's tools or support page is given only when a fact about the device exists,
+  although the vendor is identified without it (the system manufacturer), so a device missing from the facts file
+  gets a generic step that does not fit it.
+- **Seen in**: item 425 (2026-11-23, 421-N2, found by item 421's mutation check): D1's first step read "Confirm the
+  newest BIOS for this board on the board vendor's support page" on a Dell, HP or Lenovo system that the facts file
+  does not list.
+- **Search**: every step of `perfy-analyze` `advice` that names a vendor, its tool or its support page: D1's
+  `confirm_action` and `check_action` (`check_action` is reached only with a fact, so it named the tools already);
+  D10 (`oemtool.rs`) takes the vendor from the system manufacturer; the drive health steps (`health.rs`) name "the
+  drive's maker" on purpose; the CPU steps name the model read from the inventory. A retail board's steps say "the
+  board vendor" although `board.manufacturer` often names it: true, only less precise (425-N1).
+- **Regression test**: `perfy-analyze` `rules_oem_tests`
+  `a_dell_system_missing_from_the_facts_file_is_sent_to_the_dell_tools`.
+- **Instances**:
+  - 2026-11-23 (item 425): D1's `confirm_action` (fixed: the vendor's tools whenever the vendor is identified;
+    `check_action` alike).

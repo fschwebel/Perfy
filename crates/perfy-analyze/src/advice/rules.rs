@@ -433,7 +433,6 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     // machine by its board product.
     let oem_match = oem::find(&facts.oem, |k| inv.get(k));
     let fact = bios_fact(&mut g, oem_match, board, facts, today);
-    let subject = fact.as_ref().map_or("board", |f| f.subject);
     let mut bios_unconfirmed = None;
     // 250 (AR-10): the installed BIOS is newer than the newest release in the facts: the fact is stale.
     let mut bios_stale = false;
@@ -646,7 +645,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             _ => format!("Update the BIOS: {}.", found.join(", and ")),
         };
         item.actions = vec![
-            confirm_action(oem_match, subject),
+            confirm_action(oem_match),
             // 250: flashes are often one-way.
             "Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back \
              to an older version), and a release can reset or remove settings."
@@ -724,7 +723,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             "The installed BIOS is newer than {newest}: the fact is out of date, so Perfy cannot say whether a newer \
              release exists."
         );
-        item.actions = vec![check_action(oem_match, subject)];
+        item.actions = vec![check_action(oem_match)];
     } else if bios_behind == Some(false) {
         item.state = State::Ok;
         item.confidence = Some(confidence_of(caveats));
@@ -741,7 +740,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             "The BIOS is at least as new as the release known on {as_of}, but that fact is older than \
               {CURRENT_DAYS} days: Perfy cannot confirm it is current."
         );
-        item.actions = vec![check_action(oem_match, subject)];
+        item.actions = vec![check_action(oem_match)];
     } else if let Some(fix) = fix_included.filter(|_| micro_behind == Some(false)) {
         // 382/T1-03: the microcode passed; only the BIOS has nothing to be compared with.
         item.summary = format!(
@@ -937,30 +936,32 @@ fn fix_name(advisory: &str) -> String {
     }
 }
 
-/// The first D1 action: where to confirm the newest BIOS.
-fn confirm_action(m: OemMatch<'_>, subject: &str) -> String {
+/// The first D1 action: where to confirm the newest BIOS. A Dell, HP or Lenovo system gets its vendor's tools and
+/// support page also when the facts file does not list it or lists no single BIOS for it (item 425): the vendor
+/// comes from the system manufacturer, not from the fact.
+fn confirm_action(m: OemMatch<'_>) -> String {
     match oem_vendor(m) {
-        Some(v) if subject == "system" => format!(
+        Some(v) => format!(
             "Confirm the newest BIOS for this system with {}, or on {}'s support page (Perfy has no network \
              access; the facts file can be outdated).",
             v.update_tool(),
             v.name()
         ),
-        _ => "Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network \
-              access; the facts file can be outdated)."
+        None => "Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network \
+                 access; the facts file can be outdated)."
             .to_owned(),
     }
 }
 
-/// The action when a current BIOS cannot be confirmed.
-fn check_action(m: OemMatch<'_>, subject: &str) -> String {
+/// The action when a current BIOS cannot be confirmed; the vendor as in [`confirm_action`].
+fn check_action(m: OemMatch<'_>) -> String {
     match oem_vendor(m) {
-        Some(v) if subject == "system" => format!(
+        Some(v) => format!(
             "Check for a newer BIOS with {}, or on {}'s support page (Perfy has no network access).",
             v.update_tool(),
             v.name()
         ),
-        _ => {
+        None => {
             "Check the board vendor's support page for a newer BIOS (Perfy has no network access)."
                 .to_owned()
         }

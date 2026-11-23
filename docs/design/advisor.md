@@ -2030,8 +2030,9 @@ retail board name, so its BIOS fact is matched by system manufacturer plus the k
 - Rule: the lower-bound table above, with one addition: catalog dates can be package dates, days after the ROM date
   that `bios.date` reports, so an installed `bios.version` that shows the listed release as a whole word (HP
   `T95 Ver. 01.25.00`; ThinkPad `N3BET48W (1.48 )` for `1.48_1.28`; ThinkCentre `M2WKT65A` for `M2WKT65A_1.101`) is
-  never called older. The actions name the vendor's update tool (Dell Command | Update; HP Support Assistant or HP
-  Image Assistant; Lenovo Vantage or Lenovo System Update).
+  never called older. The actions name the vendor's update tool (Dell SupportAssist or Dell Command | Update; HP
+  Support Assistant or HP Image Assistant; Lenovo Vantage or Lenovo System Update) and support page, also on a
+  system of these vendors that the facts file does not list or lists without a single BIOS (item 425).
 - Update tools: rule D10 (§3) checks that the vendor's update tool is installed and not older than the minimum
   version of the vendor's security advisories (`PlatformFacts::tools`, lower bounds).
 - Unverified on real machines *(no Dell, HP or Lenovo PC here)*: that Windows reports the HP platform ID as the type 2

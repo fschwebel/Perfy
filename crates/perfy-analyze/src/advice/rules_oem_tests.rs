@@ -231,6 +231,34 @@ fn an_unknown_oem_system_has_insufficient_evidence_and_names_its_key() {
 }
 
 #[test]
+fn a_dell_system_missing_from_the_facts_file_is_sent_to_the_dell_tools() {
+    // Item 425: the vendor comes from the system manufacturer, so a microcode below Intel's fix on an unlisted Dell
+    // system names Dell's tools, as for a listed one, not "the board vendor's support page".
+    let s = snap(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.sku", "0FFF"),
+        ("bios.version", "1.0.0"),
+        ("bios.date", "2020-01-01"),
+        ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.model", "0xB7"),
+        ("cpu.microcode", "0x0000012B"),
+    ]);
+    let item = d1(Inv(Some(&s)), &facts(), day(1));
+    assert_eq!(
+        (item.state, item.actions.first().map(String::as_str)),
+        (
+            State::Advised,
+            Some(
+                "Confirm the newest BIOS for this system with Dell SupportAssist (consumer models) or Dell \
+                 Command | Update (business models), or on Dell's support page (Perfy has no network access; the \
+                 facts file can be outdated)."
+            )
+        )
+    );
+}
+
+#[test]
 fn the_oem_keys_are_recorded_as_evidence() {
     let s = dell("2025-12-01");
     let item = d1(Inv(Some(&s)), &facts(), day(1));
