@@ -343,11 +343,10 @@ last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (
   could not be relabelled), so that the relabel skips it until a newer version; a block whose tick count changed
   (compaction) is pending again (storage.md §10, analytics.md §11.3).
 - `system_log/from` and `system_log/until` (G-01, item 409): the earliest and the latest time the System-log reader
-  covered (µs; written with each of its batches, `from` kept and `until` raised, or both replaced by a batch that
-  restarts the coverage: a first read, or a read after a lost position that cannot reach back to the covered end,
-  R412-F01); the Advice reads the events of its window within them and after `retention/history`.
-  `system_log/record` (a record ID, not a time) and `system_log/record_time` (that record's time created, µs): where
-  the next read starts, and how it tells a log cleared since ([../design/sensors.md](../design/sensors.md) §20).
+  covered (µs; written with each of its batches, `from` kept and `until` raised); the Advice reads the events of its
+  window within them and after `retention/history`. `system_log/record` (a record ID, not a time) and
+  `system_log/record_time` (that record's time created, µs): where the next read starts, and how it tells a log
+  cleared since ([../design/sensors.md](../design/sensors.md) §20).
 
 ## 9. Replay trace (lossless capture)
 

@@ -276,7 +276,6 @@ fn a_v1_store_moves_to_v2_and_keeps_its_data() {
         from: Timestamp::from_micros(BASE),
         until: Timestamp::from_micros(BASE + 2 * HOUR),
         position: None,
-        restart: false,
     };
     assert_eq!(
         crate::system_event::record(&mut conn, &batch)

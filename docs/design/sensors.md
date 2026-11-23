@@ -2494,22 +2494,12 @@ go together. WHEA-Logger 17 (a corrected error, usually of a PCI Express link) i
   restart resumes there. Each poll reads the record at the position again: missing or with another time, the log was
   cleared or wrapped past it, and the read starts from the oldest record with a time condition, from the end of the
   covered time less 10 min. The first read ever covers the last 30 days, or the log's oldest record when it is younger.
-- Coverage (`system_log/from` and `system_log/until`, R412-F01): such a read first reads the log's oldest record. When
-  it is later than the covered end less 10 min (a log cleared or overwritten while the collector did not read it, so
-  the records between are gone), or that time is more than 30 days back, the coverage restarts at the read's start
-  instead of going on from its stored start; a first read replaces any stored coverage, and a log that holds no record
-  covers no time before the poll. The Advice therefore never states "no event" over a time whose records nobody read:
-  D15 states the span read since the restart, and the stability watch notes "The System log was read from <date>
-  only" when that start is after the change it watches.
 - Period: 5 min (sample group 5) on a slow lane of its own; the source describes no series. The Advice reads these
   events per UTC day, and the stability watch and D15 over 14 and 30 days, so minutes of delay change no conclusion;
   after an unexpected restart the events are stored within 5 minutes of the collector's start. A poll costs the
   event log service about 1 to 20 ms; a shorter period would add nothing the Advice uses.
 - Bounds: at most 2 048 events per poll and a 20 s budget per call (under the lane's 30 s soft budget and 60 s hard
-  limit), and one 45 s deadline per poll (R412-F05) shared by its reads (at most four) and its waits for the store
-  (at most two, 10 s each), each given the time left; a poll whose time ran out ends Transient before its next call,
-  15 s below the hard limit for the parts of a call that have no time limit (`EvtQuery`, `EvtSeek`, `EvtRender`). A
-  flood is read 2 048 events a poll from the position, the coverage ending at the last event read. The store
+  limit); a flood is read 2 048 events a poll from the position, the coverage ending at the last event read. The store
   keeps at most 100 events of one kind per UTC day (`MAX_PER_KIND_DAY`; a day at the cap reads "at least"). An event
   whose time is before 2000 or more than a day after the tick is refused as absurd.
 - Store: each event once in `system_event` (time created, kind, record ID; storage-format.md §3), sent to the writer
@@ -2520,16 +2510,16 @@ go together. WHEA-Logger 17 (a corrected error, usually of a PCI Express link) i
   read; once recording is on again the next poll resumes after the stored position and stores the events written
   meanwhile, with their times. D15 and the stability watch count them, while the Timeline shows that time as not
   recorded (ui.md, "Recording stopped"). They are Windows' own records, which it kept during the stop, as the first
-  read stores the 30 days before installation; a log cleared or overwritten during the stop restarts the coverage
-  (above).
+  read stores the 30 days before installation. A log cleared or overwritten during the stop keeps the coverage as it
+  was, so D15 and the watch can count that unread time as read (R412-F01, open: how they should count the events read
+  before a restarted coverage is undecided, R423-F01).
 - Failures (AGENTS.md §15): access denied makes the source `Unavailable{NeedsElevation}`, an absent channel
   `Unavailable{NotPresent}`, a filter the service refuses `Unavailable{NotSupported}`; an unreachable event log service
-  (RPC errors), a time-out, a poll whose time ran out or a store that does not take the batch is `Transient`. A hung
-  call is the lane watchdog's (`Unavailable{Hung}` after 60 s). None stops the collector's start. Fault tests:
-  `system_log_tests.rs` (each error, absurd and unrelated records, a flood, a cleared log and the coverage after it, an
-  empty log, a slow event log and a store that does not answer within the poll's time, a store that refuses, a hang in
-  the runtime next to a 1 s source whose samples reach the store meanwhile) and the reader's own
-  (`perfy_win::systemlog`: malformed buffers, 20 000 seeded cases, an absent channel, a refused query).
+  (RPC errors), a time-out or a store that does not take the batch is `Transient`. A hung call is the lane watchdog's
+  (`Unavailable{Hung}` after 60 s). None stops the collector's start. Fault tests: `system_log_tests.rs` (each error,
+  absurd and unrelated records, a flood, a cleared log, a store that refuses, a hang in the runtime next to a 1 s source
+  whose samples reach the store meanwhile) and the reader's own (`perfy_win::systemlog`: malformed buffers, 20 000
+  seeded cases, an absent channel, a refused query).
 - Access as the service (`NT SERVICE\Perfy`): the System channel's access list (`wevtutil gl System`, `channelAccess`,
   development PC, 2026-11-22) is `O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x3;;;BO)(A;;0x5;;;SO)(A;;0x1;;;IU)`
   `(A;;0x3;;;SU)(A;;0x1;;;S-1-5-3)(A;;0x2;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)`: SU, the SERVICE group (S-1-5-6) that

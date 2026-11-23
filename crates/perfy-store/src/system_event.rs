@@ -7,9 +7,7 @@
 //!   flood of corrected errors cannot grow the store without bound: about 30 KB per day at most for the seven kinds),
 //!   and the coverage marks: `system_log/from` (the earliest time read, kept), `system_log/until` (the latest time
 //!   read, raised) and the position `system_log/record` and `system_log/record_time` (the record the next read starts
-//!   after, and its time created, which tells a log cleared since). A batch that restarts the coverage
-//!   ([`Batch::restart`]: its read does not reach back to the stored end, R412-F01) replaces both coverage marks, so
-//!   that the time between them, whose records were never read, is never inside the coverage.
+//!   after, and its time created, which tells a log cleared since).
 //! - [`window`] gives the Advice the events of a window per UTC day and kind, inside the coverage and after the
 //!   history tier's cutoff (`retention/history`, which deletes these rows with the other events, [`crate::retention`]);
 //!   `None` when nothing was read inside the window.
@@ -64,9 +62,6 @@ pub struct Batch {
     pub until: Timestamp,
     /// Where the next read starts; `None` keeps the stored one.
     pub position: Option<Position>,
-    /// The read does not continue the stored coverage (a first read, or a lost position whose log no longer holds
-    /// the records from the stored end on): `from` and `until` replace the stored ones (R412-F01).
-    pub restart: bool,
 }
 
 /// What [`record`] did with a batch.
@@ -162,20 +157,15 @@ pub fn record(conn: &mut Connection, batch: &Batch) -> rusqlite::Result<Stored> 
             }
         }
     }
-    let (from, until) = if batch.restart {
-        (batch.from, batch.until)
-    } else {
-        let from = match mark(&tx, FROM_KEY)? {
-            Some(stored) if stored <= batch.from => stored,
-            _ => batch.from,
-        };
-        let until = match mark(&tx, UNTIL_KEY)? {
-            Some(stored) if stored >= batch.until => stored,
-            _ => batch.until,
-        };
-        (from, until)
+    let from = match mark(&tx, FROM_KEY)? {
+        Some(stored) if stored <= batch.from => stored,
+        _ => batch.from,
     };
     set_mark(&tx, FROM_KEY, from)?;
+    let until = match mark(&tx, UNTIL_KEY)? {
+        Some(stored) if stored >= batch.until => stored,
+        _ => batch.until,
+    };
     set_mark(&tx, UNTIL_KEY, until)?;
     if let Some(p) = batch.position
         && let Ok(record) = i64::try_from(p.record)

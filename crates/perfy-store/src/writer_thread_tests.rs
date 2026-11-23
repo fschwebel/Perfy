@@ -584,7 +584,6 @@ fn system_batch() -> crate::system_event::Batch {
             record: 9,
             time: ts(BASE + 2 * HOUR),
         }),
-        restart: false,
     }
 }
 
