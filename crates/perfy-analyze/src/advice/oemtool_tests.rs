@@ -79,6 +79,9 @@ fn versions_parse_as_one_to_four_decimal_components() {
         "5.7a",
         "-1",
         "1.9999999999",
+        // Ten digits that fit in a u32, and a sign: not a component.
+        "1.1234567890",
+        "5.+7",
     ] {
         assert_eq!(parse_version(bad), None, "{bad:?}");
     }
@@ -186,6 +189,22 @@ fn an_outdated_oem_bios_raises_the_confidence_of_the_install_advice() {
     );
 }
 
+/// A BIOS dated after the listed release is not behind it, though its version is not the listed one.
+#[test]
+fn an_oem_bios_newer_than_the_listed_release_is_not_behind() {
+    let s = snap(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.sku", "0A1F"),
+        ("system.product", "Latitude 7450"),
+        ("bios.version", "1.21.0"),
+        ("bios.date", "2026-06-02"),
+        ("oemtool.dell.dcu", "absent"),
+    ]);
+    let i = d10_of(&s);
+    assert_eq!(i.confidence, Some(ConfidenceClass::Medium));
+    assert!(!i.summary.contains("the BIOS is older"), "{}", i.summary);
+}
+
 #[test]
 fn dell_with_dcu_below_the_advisory_minimum_is_advised_to_update_it() {
     let i = d10_of(&dell("5.4.0.0"));
@@ -263,6 +282,8 @@ fn dell_lines_include_the_names_of_2025() {
         ("Dell Premium 14", Line::Consumer),
         ("Inspiron 16 5640", Line::Consumer),
         ("Dell G15 5530", Line::Consumer),
+        ("G15 5530", Line::Consumer),
+        ("G16 7630", Line::Consumer),
         ("Dell System", Line::Unknown),
         ("", Line::Unknown),
     ] {

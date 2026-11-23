@@ -619,6 +619,14 @@ mod tests {
         );
     }
 
+    /// DEC-172 (T5-18): builds and renders are counted in their own unit, the others in sessions.
+    #[test]
+    fn sessions_are_counted_in_the_unit_of_their_workload() {
+        assert_eq!(sessions(Workload::Render, 1), "1 render");
+        assert_eq!(sessions(Workload::Render, 3), "3 renders");
+        assert_eq!(sessions(Workload::Game, 3), "3 sessions");
+    }
+
     #[test]
     fn shares_and_durations_read_with_their_precision() {
         assert_eq!(pct(0.324), "32 %");
@@ -740,6 +748,8 @@ mod tests {
             "tagged wifi_degraded",
             "gpu.<i>.kind is not in the inventory",
             "change event on gpu.0.bar_max",
+            "the series mem.commit",
+            "the milestone M7a.13",
         ] {
             assert!(!problems(bad).is_empty(), "{bad}");
         }
@@ -785,6 +795,8 @@ mod tests {
             "Perfy suggests a PL1 of 300 W.",
             "You can set the power limit to 125 W.",
             "Set Precision Boost Overdrive to Enabled and Curve Optimizer to All Cores, Negative, 20.",
+            // "is" inside "this" is no description verb.
+            "A PL1 of 300 W fixes this.",
         ] {
             assert!(
                 problems(bad).iter().any(|p| p.starts_with("setting value")),

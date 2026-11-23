@@ -74,6 +74,34 @@ fn a_short_stall_keeps_the_limit_of_a_build() {
     }
 }
 
+/// LV-SR-03: a limit held by hysteresis (CPU_ALL S .41 after a busy start, between the OFF threshold .4 and onset
+/// .6) holds across a short stall, as across missing scores; a stall of 5 s leaves the smoothing window of its third
+/// second without a score, which ends the limit as a missing score does; after a stall longer than the smoothing
+/// window the classifier restarts as after a gap. Either way the same load no longer turns the limit on.
+#[test]
+fn a_held_limit_survives_a_short_stall_and_restarts_after_a_long_one() {
+    let after = |stall: i64| {
+        let inputs = trace(120, |t| {
+            if t < 60 {
+                traces::all_core_second(t, true)
+            } else if t < 60 + stall {
+                traces::stalled_second(t)
+            } else {
+                let mut i = traces::all_core_second(t, true);
+                i.cpu.busy = Some(0.87);
+                i.cpu.busy_core = Some(0.87);
+                i.cpu.ready_threads = Some(0.0);
+                i
+            }
+        });
+        at(&run(&inputs).0, 100).state
+    };
+    assert_eq!(after(3), State::Limited);
+    let short = i64::from(perfy_analyze::pipeline::SHORT_STALL_SECONDS);
+    assert_eq!(after(short), State::Unconstrained);
+    assert_eq!(after(short + 1), State::Unconstrained);
+}
+
 /// A stall longer than the smoothing window is a gap, as seconds the online classifier dropped: the labels and
 /// episodes of the other seconds are those of the same trace without the stalled seconds (before LV-03 they counted
 /// as IDLE, raw S = 0).

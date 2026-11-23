@@ -970,6 +970,23 @@ mod tests {
         assert_eq!(choose_dominant(&[], TieOrder::Default), None);
     }
 
+    /// Scores saturate at 1: an excluded resource level with the dominant is not higher and suppresses nothing.
+    #[test]
+    fn an_excluded_resource_level_with_the_dominant_suppresses_nothing() {
+        let c = choose_dominant(
+            &[
+                on(ResourceId::CPU_ALL, 1.0, true),
+                on(ResourceId::gpu(0), 1.0, false),
+            ],
+            TieOrder::Default,
+        )
+        .expect("two ON");
+        assert_eq!(
+            (c.dominant, c.reason, c.excluded_higher),
+            (ResourceId::gpu(0), LabelReason::DominantMax, vec![])
+        );
+    }
+
     #[test]
     fn caused_by_excludes_only_while_the_cause_is_on() {
         let m = Mark::CausedBy(ResourceId::MEM);
@@ -992,6 +1009,19 @@ mod tests {
         u.insert(Tag::Paging);
         u.insert(Tag::CommitHigh);
         assert_eq!(u.to_string(), "paging,commit_high");
+    }
+
+    /// An episode's tags are the union of its seconds' tags: a tag two seconds share stays.
+    #[test]
+    fn a_union_keeps_the_tags_both_sets_hold_and_only_no_tag_is_empty() {
+        let mut a = Tags::EMPTY;
+        a.insert(Tag::Paging);
+        a.insert(Tag::CommitHigh);
+        let mut b = Tags::EMPTY;
+        b.insert(Tag::CommitHigh);
+        assert_eq!(a.union(b), a);
+        assert!(Tags::EMPTY.is_empty());
+        assert!(!b.is_empty());
     }
 
     /// Tag codes are append-only bit positions (storage-format.md §10 rule 2): the list order is the code
@@ -1212,6 +1242,28 @@ mod tests {
         }
     }
 
+    /// Quantised-but-limited frames (the GPU or the CPU slower than a period) are left to the quantisation rule.
+    #[test]
+    fn a_quantised_but_limited_second_is_no_spin_waiting_second() {
+        let fv = spin_frames(16.7);
+        let base = capped_test(Some(fv), sixty());
+        for (limited_gpu, limited_cpu) in [(true, false), (false, true)] {
+            let mut w = SpinWindow::new();
+            let ct = CappedTest {
+                limited_gpu,
+                limited_cpu,
+                ..base
+            };
+            for _ in 0..SPIN_RUN_SECONDS {
+                assert_eq!(
+                    w.step(Some(fv), sixty(), &ct),
+                    None,
+                    "GPU {limited_gpu}, CPU {limited_cpu}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_second_without_frames_restarts_the_run() {
         let mut w = SpinWindow::new();
@@ -1228,6 +1280,48 @@ mod tests {
     fn spin_headroom_comes_from_gpu_busy() {
         let h = spin_headroom(&spin_frames(16.7)).unwrap_or(0.0);
         assert!((h - (1.0 - 14.4 / 16.7)).abs() < 1e-12, "{h}");
+    }
+
+    /// A 59.94 Hz display and the common 60 fps cap are both within the tolerance of a frame time near 16.7 ms:
+    /// the nearer one is the target, whichever comes first.
+    #[test]
+    fn the_nearer_of_the_refresh_and_a_common_cap_is_the_target() {
+        let display = Some(DisplayInfo {
+            refresh_hz: 59.94,
+            vrr: false,
+        });
+        let (refresh, cap) = (1000.0 / 59.94, 1000.0 / 60.0);
+        assert_eq!(spin_target(refresh, display), Some(refresh));
+        assert_eq!(spin_target(cap, display), Some(cap));
+    }
+
+    /// Nearest-rank p10 of ten seconds is the shortest frame time: one second far below the target breaks the run.
+    #[test]
+    fn one_second_far_below_the_target_breaks_the_run() {
+        let mut fs = [16.7; SPIN_RUN_SECONDS];
+        fs[3] = 15.0;
+        assert_eq!(spin_run(&fs, sixty()), None);
+    }
+
+    /// The dropped frames are a share of the second's frames: the reported frame rate, else 1000 / F when the
+    /// rate is missing or not positive.
+    #[test]
+    fn dropped_frames_are_a_share_of_the_frame_rate() {
+        let run = |fps: Option<f64>, dropped: f64| {
+            let mut w = SpinWindow::new();
+            let mut last = None;
+            for _ in 0..SPIN_RUN_SECONDS {
+                let mut fv = spin_frames(16.7);
+                fv.fps = fps;
+                fv.dropped = Some(dropped);
+                last = w.step(Some(fv), sixty(), &capped_test(Some(fv), sixty()));
+            }
+            last.is_some()
+        };
+        assert!(run(None, 1.0), "1 of 59.9 frames, 1.7 %");
+        assert!(!run(None, 1.5), "2.5 %");
+        assert!(!run(Some(30.0), 1.0), "1 of 30 frames, 3.3 %");
+        assert!(run(Some(0.0), 0.0), "no rate: 1000 / F");
     }
 
     fn sixty() -> Option<DisplayInfo> {
@@ -1270,6 +1364,81 @@ mod tests {
         assert!((ct.headroom.unwrap_or(0.0) - 0.5).abs() < 1e-12);
         assert_eq!(ct.t, None);
         assert!(!ct.vsync && !ct.app);
+    }
+
+    /// A display rate that is not a positive finite number gives no refresh period: nothing is quantised against it
+    /// and it is no spin target.
+    #[test]
+    fn a_display_rate_that_is_not_positive_and_finite_is_no_period() {
+        for hz in [0.0, -60.0, f64::INFINITY, f64::NAN] {
+            let display = Some(DisplayInfo {
+                refresh_hz: hz,
+                vrr: false,
+            });
+            let ct = capped_test(Some(frames(16.67, 8.0, 6.0, None)), display);
+            assert_eq!(
+                (ct.t, ct.quantised, ct.vsync),
+                (None, false, false),
+                "{hz} Hz"
+            );
+            assert_eq!(spin_target(16.0, display), None, "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn the_quantisation_tolerance_is_3_percent_of_n_periods() {
+        // 34.0 ms is 2 % above two 60 Hz periods (33.3 ms): within 3 % of 2·T.
+        let ct = capped_test(Some(frames(34.0, 8.0, 6.0, None)), sixty());
+        assert_eq!((ct.n, ct.quantised), (Some(2), true));
+    }
+
+    #[test]
+    fn vsync_needs_the_busier_side_at_most_85_percent_of_the_period() {
+        // Quantised at 60 Hz with the GPU busy 15.5 ms of the 16.7 ms period (93 %).
+        let ct = capped_test(Some(frames(16.67, 16.0, 6.0, None)), sixty());
+        assert!(ct.quantised && !ct.vsync);
+    }
+
+    /// Quantised at two periods (33.3 ms at 60 Hz): the GPU limits when G > T, else the CPU when C > T.
+    #[test]
+    fn at_two_periods_the_side_slower_than_a_period_limits() {
+        let limited = |gpu_busy: f64, cpu_busy: f64| {
+            let ct = capped_test(Some(frames(33.33, gpu_busy, cpu_busy, None)), sixty());
+            assert_eq!(ct.n, Some(2));
+            (ct.limited_gpu, ct.limited_cpu)
+        };
+        assert_eq!(limited(20.5, 18.0), (true, false), "both slower: the GPU");
+        assert_eq!(limited(10.5, 18.0), (false, true), "the CPU");
+        assert_eq!(limited(10.5, 10.0), (false, false), "neither");
+    }
+
+    #[test]
+    fn the_frame_verdict_names_the_side_busy_for_most_of_the_frame() {
+        let verdict = |gpu_busy: f64, cpu_busy: f64| {
+            let fv = frames(10.0, gpu_busy, cpu_busy, None);
+            frame_verdict(Some(fv), &capped_test(Some(fv), None))
+        };
+        assert_eq!(verdict(9.5, 5.0), Some(FrameVerdict::GpuBound));
+        assert_eq!(verdict(5.0, 9.5), Some(FrameVerdict::CpuBound));
+        assert_eq!(verdict(9.5, 9.5), None, "both busy");
+        assert_eq!(verdict(5.0, 5.0), None, "neither busy");
+        let fv = frames(10.0, 5.0, 5.0, None);
+        for capped in [
+            CappedTest {
+                vsync: true,
+                ..CappedTest::default()
+            },
+            CappedTest {
+                app: true,
+                ..CappedTest::default()
+            },
+        ] {
+            assert_eq!(
+                frame_verdict(Some(fv), &capped),
+                Some(FrameVerdict::Capped),
+                "{capped:?}"
+            );
+        }
     }
 
     #[test]

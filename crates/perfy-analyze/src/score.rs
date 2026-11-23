@@ -1061,6 +1061,15 @@ mod tests {
         assert_eq!(got[39], 100);
     }
 
+    /// The first seconds are 30 readings: a low 30th reading sets the baseline, a low 31st one alone leaves it.
+    #[test]
+    fn the_first_seconds_end_after_30_readings() {
+        let low_at =
+            |at: u64| baselines((0..40u64).map(|t| (if t == at { 100 } else { 500 }, true)));
+        assert_eq!(low_at(29)[39], 100);
+        assert_eq!(low_at(30)[39], 500);
+    }
+
     /// Item 368: after the first 30 seconds, one low reading (a counter missing for a sample) leaves the baseline,
     /// and a level held for 30 readings in a row lowers it to the highest reading of that run.
     #[test]
@@ -1345,5 +1354,308 @@ mod tests {
         assert_eq!(net_capacity(&n, &c), Some(0.5e9));
         // 720 Mbit/s of 500 Mbit/s.
         assert_eq!(net(&n, &c).s, Some(1.0));
+    }
+
+    /// A link speed of 0 (an adapter without a link) bounds nothing: the other bounds decide.
+    #[test]
+    fn a_zero_bound_is_no_network_capacity() {
+        let inv = Inventory::reference_machine();
+        let n = NetSignals {
+            interface: 1,
+            rx_bytes_per_s: Some(1e6),
+            phy_bps: Some(0.0),
+            ..NetSignals::default()
+        };
+        let mut c = ctx(&inv);
+        assert_eq!(net_capacity(&n, &c), None);
+        c.wan_bps = Some(100e6);
+        // 8 Mbit/s of 100 Mbit/s.
+        assert_eq!(net_utilisation(&n, &c), Some(0.08));
+    }
+
+    /// Resource codes are stored (storage-format.md): the kind in the high nibble, the instance in the low one. An
+    /// instance beyond the last counts as the last, never as another instance's code.
+    #[test]
+    fn resource_codes_hold_the_kind_and_the_instance() {
+        assert_eq!(
+            [
+                ResourceId::CPU_ALL.code(),
+                ResourceId::gpu(1).code(),
+                ResourceId::net(2).code()
+            ],
+            [0x10, 0x61, 0x92]
+        );
+        assert_eq!(ResourceId::disk(40), ResourceId::disk(MAX_INSTANCES - 1));
+    }
+
+    #[test]
+    fn the_queue_is_ready_threads_per_unparked_logical_processor() {
+        let inv = Inventory::reference_machine();
+        let mut i = input();
+        i.cpu.ready_threads = Some(32.0);
+        i.cpu.unparked = Some(8);
+        assert_eq!(queue_per_lp(&i, &inv), Some(4.0));
+        // No unparked processor is no reading: the inventory's 32.
+        i.cpu.unparked = Some(0);
+        assert_eq!(queue_per_lp(&i, &inv), Some(1.0));
+        let unknown = Inventory {
+            logical_processors: 0,
+            ..inv
+        };
+        i.cpu.unparked = None;
+        assert_eq!(queue_per_lp(&i, &unknown), None);
+    }
+
+    /// CPU_1T counts a process with at most two saturated threads (k > 2 is a thread pool, said in the notes), and
+    /// not while the cores are busy (u ≥ .8).
+    #[test]
+    fn cpu_1t_needs_at_most_two_saturated_threads_and_free_cores() {
+        let inv = Inventory::reference_machine();
+        let with = |k: u32, busy: f64| {
+            let mut i = spinner(true);
+            i.cpu.busy = Some(busy);
+            if let Some(p) = i.processes.as_mut().and_then(|p| p.first_mut()) {
+                p.saturated_threads = k;
+            }
+            cpu_1t(&i, &ctx(&inv))
+        };
+        assert_eq!(with(2, 0.05).s, Some(1.0));
+        assert_eq!(with(1, 0.9).s, Some(0.0), "every core busy");
+        let pool_note = |sc: Score| sc.notes.iter().any(|n| n.starts_with("k > 2"));
+        assert!(!pool_note(with(2, 0.05)));
+        assert!(pool_note(with(3, 0.05)));
+    }
+
+    /// In a game only the game's own processes count in full; another process keeps the background weight.
+    #[test]
+    fn a_process_outside_the_game_keeps_the_background_weight() {
+        let inv = Inventory::reference_machine();
+        let i = spinner(false);
+        let game = |members: Vec<ProcessKey>| WorkloadDecision {
+            workload: Workload::Game,
+            rule: crate::workload::WorkloadRule::Other,
+            members,
+        };
+        let score = |w: &WorkloadDecision| {
+            cpu_1t(
+                &i,
+                &ScoreContext {
+                    workload: Some(w),
+                    ..ctx(&inv)
+                },
+            )
+            .s
+        };
+        let key = ProcessKey {
+            pid: 40,
+            create_time: 1,
+        };
+        assert_eq!(score(&game(vec![])), Some(0.5));
+        assert_eq!(score(&game(vec![key])), Some(1.0));
+    }
+
+    /// The PresentMon corroborator of CPU_1T: CPU busy ≥ 90 % and GPU busy ≤ 75 % of the frame time.
+    #[test]
+    fn the_frame_corroborator_of_cpu_1t_needs_a_busy_cpu_and_a_free_gpu() {
+        let inv = Inventory::reference_machine();
+        let i = spinner(true);
+        let onsets = |cpu_busy: f64, gpu_busy: f64| {
+            let frames = FrameView {
+                f: 10.0,
+                c: Some(cpu_busy),
+                g: Some(gpu_busy),
+                gpu_busy: Some(gpu_busy),
+                cpu_wait: None,
+                p99: None,
+                fps: None,
+                sync_interval: None,
+                dropped: None,
+            };
+            cpu_1t(
+                &i,
+                &ScoreContext {
+                    frames: Some(frames),
+                    ..ctx(&inv)
+                },
+            )
+            .onsets
+        };
+        // The t term passes onset; the corroborator adds one.
+        assert_eq!(onsets(9.5, 5.0), 2);
+        assert_eq!(onsets(5.0, 5.0), 1, "CPU busy 50 %");
+        assert_eq!(onsets(9.5, 9.0), 1, "GPU busy 90 %");
+    }
+
+    /// [PAL]: 25 ms for transfers up to 64 KiB, else 35 ms, also when the size is unknown.
+    #[test]
+    fn the_hdd_latency_ceiling_follows_the_transfer_size() {
+        assert_eq!(hdd_latency_ceiling(Some(4096.0)), 25.0);
+        assert_eq!(hdd_latency_ceiling(Some(65_536.0)), 25.0);
+        assert_eq!(hdd_latency_ceiling(Some(65_537.0)), 35.0);
+        assert_eq!(hdd_latency_ceiling(None), 35.0);
+    }
+
+    /// The HDD latency term needs a queue above one request.
+    #[test]
+    fn hdd_latency_counts_only_with_a_queue_above_one() {
+        let inv = Inventory::reference_machine();
+        let hdd = |queue: f64| DiskSignals {
+            disk: 1,
+            busy: Some(0.0),
+            queue: Some(queue),
+            latency_ms: Some(40.0),
+            ..DiskSignals::default()
+        };
+        assert_eq!(disk(&hdd(1.0), &ctx(&inv)).s, Some(0.0));
+        assert_eq!(disk(&hdd(1.5), &ctx(&inv)).s, Some(1.0));
+    }
+
+    /// Rule (i), a partial offload: the model holds ≥ 85 % of the card's VRAM with ≥ 4 saturated threads and the
+    /// GPU under 60 %; never on a card of unknown size. Rule (ii): an inference runtime, known by its image without
+    /// an AI workload, with ≥ 8 saturated threads and u_core ≥ .9.
+    #[test]
+    fn the_mem_bw_rules_hold_on_their_thresholds() {
+        let inv = Inventory::reference_machine();
+        let cap = inv.gpus.first().map_or(0, |g| g.dedicated_bytes);
+        let second = |load: f64| {
+            let mut i = input();
+            i.cpu.busy_core = Some(0.95);
+            i.gpus = vec![GpuSignals {
+                adapter: 0,
+                util_3d: Some(load),
+                ..GpuSignals::default()
+            }];
+            i.processes = Some(vec![crate::signals::ProcessSample {
+                key: ProcessKey {
+                    pid: 50,
+                    create_time: 1,
+                },
+                image: "ollama.exe".into(),
+                saturated_threads: 8,
+                gpu_memory: vec![crate::signals::ProcessGpuMemory {
+                    adapter: 0,
+                    local_bytes: cap / 10 * 9,
+                    ..crate::signals::ProcessGpuMemory::default()
+                }],
+                ..crate::signals::ProcessSample::default()
+            }]);
+            i
+        };
+        let rules = mem_bw_rules(&second(0.3), &ctx(&inv));
+        assert!(rules.offload_now && rules.cpu_inference);
+        assert!(
+            !mem_bw_rules(&second(0.6), &ctx(&inv)).offload_now,
+            "GPU at 60 %"
+        );
+        let mut unknown = inv.clone();
+        if let Some(g) = unknown.gpus.first_mut() {
+            g.dedicated_bytes = 0;
+        }
+        assert!(
+            !mem_bw_rules(&second(0.3), &ctx(&unknown)).offload_now,
+            "a card of unknown size"
+        );
+        // Explain says how long rule (i) has held of the 10 s it needs.
+        let held = |secs: u32| {
+            mem_bw(&second(0.3), &ctx(&inv), &rules, secs)
+                .notes
+                .iter()
+                .any(|n| n.starts_with("(i) holds for"))
+        };
+        assert!(held(3) && !held(12));
+    }
+
+    /// A source counts in the coverage once any of its readings is present. PresentMon counts only where a game's
+    /// frames are expected, for the card that draws them.
+    #[test]
+    fn coverage_counts_a_source_once_any_of_its_readings_is_present() {
+        let inv = Inventory::reference_machine();
+        let missing = |sc: Score, source: &str| sc.coverage.missing.contains(&source);
+        // CPU (all cores) on this AMD desktop: the SDK, without the IntelMSR reads.
+        let mut i = input();
+        i.cpu.sdk = Some(crate::signals::SdkSignals::default());
+        assert!(!missing(cpu_all(&i, &ctx(&inv)), "SDK"));
+        // Network: the error counter alone.
+        let n = NetSignals {
+            interface: 1,
+            errors_per_s: Some(0.0),
+            ..NetSignals::default()
+        };
+        assert!(!missing(net(&n, &ctx(&inv)), "errors"));
+        // MEM_BW: per-process VRAM needs the card the model runs on.
+        i.processes = Some(vec![]);
+        let no_model = ScoreContext {
+            model_gpu: None,
+            ..ctx(&inv)
+        };
+        assert!(missing(
+            mem_bw(&i, &no_model, &MemBwRules::default(), 0),
+            "per-process VRAM"
+        ));
+        // GPU outside a game: utilisation, and board power alone as the ADLX reading, are all of it.
+        let g = GpuSignals {
+            adapter: 0,
+            util_3d: Some(0.5),
+            local_bytes: Some(1 << 30),
+            board_power_w: Some(200.0),
+            ..GpuSignals::default()
+        };
+        assert_eq!(gpu(&g, &ctx(&inv)).coverage.value(), 1.0);
+        assert!(!missing(vram(&g, &ctx(&inv)).0, "PresentMon"));
+        // In a game without frames, PresentMon is missing for the card that draws them.
+        let game = ScoreContext {
+            frames_applicable: true,
+            ..ctx(&inv)
+        };
+        assert!(missing(vram(&g, &game).0, "PresentMon"));
+    }
+
+    /// An adapter whose dedicated size is unknown (0) has no fill level.
+    #[test]
+    fn vram_of_a_card_of_unknown_size_has_no_fill_level() {
+        let mut inv = Inventory::reference_machine();
+        if let Some(g) = inv.gpus.first_mut() {
+            g.dedicated_bytes = 0;
+        }
+        let g = GpuSignals {
+            adapter: 0,
+            local_bytes: Some(1 << 30),
+            ..GpuSignals::default()
+        };
+        assert!(vram(&g, &ctx(&inv)).0.coverage.missing.contains(&"local"));
+    }
+
+    /// Dropped frames are a count: a negative or unreadable value is no reading.
+    #[test]
+    fn dropped_frames_below_zero_are_no_reading() {
+        let inv = Inventory::reference_machine();
+        let key = ProcessKey {
+            pid: 60,
+            create_time: 1,
+        };
+        let game = WorkloadDecision {
+            workload: Workload::Game,
+            rule: crate::workload::WorkloadRule::Other,
+            members: vec![key],
+        };
+        let dropped = |d: f64| {
+            let mut i = input();
+            i.frames = Some(crate::signals::FrameSignals {
+                process: key,
+                fps: Some(60.0),
+                frame_ms: Some(16.7),
+                frame_p99_ms: None,
+                cpu_busy_ms: None,
+                gpu_busy_ms: None,
+                cpu_wait_ms: None,
+                sync_interval: None,
+                present_mode: None,
+                dropped: Some(d),
+            });
+            FrameView::from_input(&i, &inv, Some(&game)).and_then(|f| f.dropped)
+        };
+        assert_eq!(dropped(0.0), Some(0.0));
+        assert_eq!(dropped(3.0), Some(3.0));
+        assert_eq!(dropped(-1.0), None);
     }
 }

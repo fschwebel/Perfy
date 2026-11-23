@@ -574,3 +574,77 @@ fn a_drive_judged_fine_is_not_named_as_one_that_cannot_be_judged() {
     );
     assert_plain(&item);
 }
+
+/// D11 at its bounds: a drive at exactly the 75 % threshold, full on exactly 3 days, with exactly 10 min of long
+/// writes on each side has its two sides compared: a measured slowdown, of medium confidence.
+#[test]
+fn d11_judges_a_drive_exactly_at_its_bounds() {
+    let mut days: Vec<DriveDay> = (0..10).map(|n| d(n, 0.60, 1, 480.0)).collect();
+    days.extend([
+        d(10, 0.80, 4, 120.0),
+        d(11, 0.82, 3, 120.0),
+        d(12, 0.75, 3, 120.0),
+    ]);
+    let item = run(&ssd(), &telemetry(days));
+    assert_eq!(
+        (item.state, item.confidence),
+        (State::Advised, Some(ConfidenceClass::Medium)),
+        "{}",
+        item.summary
+    );
+}
+
+/// Only minutes with a positive rate count as long writes, and only days with one count as days of a side.
+#[test]
+fn d11_counts_only_minutes_and_days_with_a_usable_rate() {
+    let mut days = filling(480.0, 120.0);
+    days.push(d(-1, 0.50, 0, 480.0));
+    days.push(d(14, 0.85, 5, 0.0));
+    let item = run(&ssd(), &telemetry(days));
+    for part in [
+        "over 16 min in total on 4 days at 80 % to 85 % full",
+        "480 MB/s over 30 min in total on 10 days at 60 % to 64 % full",
+    ] {
+        assert!(full(&item).contains(part), "{part:?} in {}", full(&item));
+    }
+}
+
+/// Without a drive class, only the drive's own NVMe series make it an SSD; with hard disks only, D11 does not apply,
+/// and without any class it says so.
+#[test]
+fn d11_reads_the_class_of_its_own_drives_only() {
+    let mut t = telemetry(filling(480.0, 120.0));
+    t.disks.push(DiskSummary {
+        model: "Another NVMe drive".to_owned(),
+        protocol: DiskProtocol::Nvme,
+        crc_errors: None,
+    });
+    assert_eq!(d11(Inv(None), &t).state, State::InsufficientEvidence);
+    let hdd = run(
+        &inventory(MODEL, "hdd", Some("D:"), None),
+        &telemetry(filling(480.0, 120.0)),
+    );
+    assert_eq!(
+        (
+            hdd.state,
+            hdd.confidence,
+            hdd.why.as_deref(),
+            hdd.summary.as_str()
+        ),
+        (
+            State::NotApplicable,
+            Some(ConfidenceClass::High),
+            Some("the class of each drive is read from Windows"),
+            "No SSD with a stored write speed: hard disks are not judged by this check."
+        )
+    );
+    let unknown = d11(Inv(None), &telemetry(filling(480.0, 120.0)));
+    assert_eq!(
+        (
+            unknown.confidence,
+            unknown.why.as_deref(),
+            unknown.summary.as_str()
+        ),
+        (None, None, "Whether the drives are SSDs is not known.")
+    );
+}

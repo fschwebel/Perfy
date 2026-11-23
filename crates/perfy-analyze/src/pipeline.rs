@@ -2128,4 +2128,515 @@ mod tests {
         let got: Vec<TickLabel> = out.into_iter().map(|s| s.label).collect();
         assert_eq!(got, expected);
     }
+
+    #[test]
+    fn the_median_of_two_or_five_values() {
+        assert_eq!(median(vec![0.75, 0.25]), Some(0.5));
+        assert_eq!(median(vec![0.5, 0.1, 0.4, 0.2, 0.3]), Some(0.3));
+    }
+
+    /// CPU busy 1 over the `spans` (start, end exclusive; CPU_ALL S = 1) and .02 elsewhere, `n` seconds.
+    fn runs(spans: &[(i64, i64)], n: i64) -> Vec<SecondInput> {
+        trace(
+            |t| {
+                if spans.iter().any(|&(start, end)| (start..end).contains(&t)) {
+                    1.0
+                } else {
+                    0.02
+                }
+            },
+            n,
+        )
+    }
+
+    fn cpu_episodes(frames: &[SecondInput]) -> Vec<Episode> {
+        run(frames)
+            .1
+            .into_iter()
+            .filter(|e| e.resource == ResourceId::CPU_ALL)
+            .collect()
+    }
+
+    /// §8 d: runs at most 15 s apart are one episode; 16 s apart, two.
+    #[test]
+    fn runs_at_most_15_seconds_apart_merge() {
+        let spans = |gap: i64| {
+            cpu_episodes(&runs(&[(10, 40), (40 + gap, 70 + gap)], 120))
+                .iter()
+                .map(|e| (e.start.micros() / SECOND_US, e.end.micros() / SECOND_US))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(15), [(10, 85)]);
+        assert_eq!(spans(16), [(10, 40), (56, 86)]);
+    }
+
+    /// Online, an episode is handed over once the 15 s after it have passed, while the next run is under way, and
+    /// the runs still open say where they start.
+    #[test]
+    fn an_episode_is_handed_over_once_its_merge_window_has_passed() {
+        let mut c = Classifier::new(Inventory::reference_machine(), ClassifierConfig::default());
+        let mut out = Vec::new();
+        for f in runs(&[(10, 40), (56, 100)], 66) {
+            c.push(f, &mut out);
+        }
+        let open: Vec<i64> = c.open_starts().map(|t| t.micros() / SECOND_US).collect();
+        assert_eq!(open, [56]);
+        let handed: Vec<(i64, i64)> = c
+            .take_episodes()
+            .iter()
+            .filter(|e| e.resource == ResourceId::CPU_ALL)
+            .map(|e| (e.start.micros() / SECOND_US, e.end.micros() / SECOND_US))
+            .collect();
+        assert_eq!(handed, [(10, 40)]);
+        assert!(c.take_episodes().is_empty(), "handed over once");
+    }
+
+    /// §8 d: a run of 10 s is an episode, a run of 9 s a transient.
+    #[test]
+    fn an_episode_lasts_at_least_10_seconds() {
+        assert_eq!(cpu_episodes(&runs(&[(50, 60)], 100)).len(), 1);
+        assert!(cpu_episodes(&runs(&[(50, 59)], 100)).is_empty());
+    }
+
+    /// §8 d: an episode's confidence is the mean of its seconds', times √(seconds / 30) below 30 s; a merged
+    /// episode keeps the mean of both runs.
+    #[test]
+    fn an_episode_confidence_is_the_mean_of_its_seconds_scaled_below_30_seconds() {
+        let frames = runs(&[(10, 25), (60, 90), (100, 130)], 160);
+        let (labels, episodes) = run(&frames);
+        let second = labels[70].confidence;
+        let conf: Vec<f64> = episodes
+            .iter()
+            .filter(|e| e.resource == ResourceId::CPU_ALL)
+            .map(|e| e.confidence)
+            .collect();
+        assert_eq!(conf.len(), 2, "{conf:?}");
+        assert!((conf[0] - second * 0.5f64.sqrt()).abs() < 1e-9, "{conf:?}");
+        assert!((conf[1] - second).abs() < 1e-9, "{conf:?}");
+    }
+
+    /// §10: an episode's top images share the resource with every process, the unlisted ones included, over all
+    /// its runs.
+    #[test]
+    fn a_merged_episode_shares_its_use_over_both_runs_and_the_other_processes() {
+        let mut frames = runs(&[(10, 40), (50, 80)], 120);
+        for f in &mut frames {
+            let t = f.t.micros() / SECOND_US;
+            let image = if t < 45 { "first.exe" } else { "second.exe" };
+            f.processes = Some(vec![ProcessSample {
+                key: ProcessKey {
+                    pid: 10,
+                    create_time: 1,
+                },
+                image: image.into(),
+                cpu: 6.0,
+                ..ProcessSample::default()
+            }]);
+            f.other = Some(crate::signals::OtherProcesses {
+                cpu: 2.0,
+                ..crate::signals::OtherProcesses::default()
+            });
+        }
+        let e = cpu_episodes(&frames);
+        let top: Vec<(&str, f64)> = e[0]
+            .top
+            .iter()
+            .map(|p| (p.image.as_str(), p.share))
+            .collect();
+        assert_eq!(top, [("first.exe", 0.375), ("second.exe", 0.375)]);
+    }
+
+    /// The workload of an episode is the one of most of its seconds, also when another has a lower code.
+    #[test]
+    fn an_episode_takes_the_workload_of_most_of_its_seconds() {
+        let mut frames = runs(&[(10, 70)], 100);
+        for f in &mut frames {
+            let t = f.t.micros() / SECOND_US;
+            // A known compiler for the first 20 s of the run: BUILD (code 3); OTHER (code 7) for the last 40 s.
+            if t < 30 {
+                f.processes = Some(vec![ProcessSample {
+                    key: ProcessKey {
+                        pid: 10,
+                        create_time: 1,
+                    },
+                    image: "cl.exe".into(),
+                    cpu: 30.0,
+                    ..ProcessSample::default()
+                }]);
+            }
+        }
+        let e = cpu_episodes(&frames);
+        assert_eq!(e[0].workload, Some(Workload::Other), "{e:?}");
+    }
+
+    /// An episode carries the tags of its resource kind: each tag belongs to the kinds it describes (§6).
+    #[test]
+    fn each_tag_belongs_to_the_resource_kinds_it_describes() {
+        use ResourceKind::*;
+        let kinds = [CpuAll, Cpu1T, Mem, Commit, MemBw, Gpu, Vram, Disk, Net];
+        let expected = |t: Tag| -> &'static [ResourceKind] {
+            match t {
+                Tag::PptLimit
+                | Tag::TdcLimit
+                | Tag::EdcLimit
+                | Tag::ProbablePowerLimit
+                | Tag::ThermalLimit
+                | Tag::ClockDeficit
+                | Tag::ParkedCcd
+                | Tag::ThreadPool
+                | Tag::Pl1Limit
+                | Tag::Pl2Limit
+                | Tag::CurrentLimit
+                | Tag::Prochot
+                | Tag::RenderCpu => &[CpuAll],
+                Tag::BgSpinner => &[Cpu1T],
+                Tag::EcoreMisplaced | Tag::CcdSplitGame | Tag::X3dMisplaced => &[CpuAll, Cpu1T],
+                Tag::VsyncQuantised => &[CpuAll, Cpu1T, Gpu],
+                Tag::Paging | Tag::CompressionGrowth | Tag::StandbyDepleted => &[Mem],
+                Tag::CommitHigh | Tag::PagefileGrew | Tag::VmAtCap => &[Commit],
+                Tag::Offload => &[MemBw, Vram],
+                Tag::CpuSplit => &[CpuAll, MemBw],
+                Tag::VramFull | Tag::Spill | Tag::VramTaken | Tag::KvGrowth => &[Vram],
+                Tag::SmrCliff | Tag::StutterDisk | Tag::NvmeThermal => &[Disk],
+                Tag::Retrans | Tag::WifiDegraded | Tag::WanBound | Tag::AirLink => &[Net],
+                _ => &[Gpu],
+            }
+        };
+        for &t in Tag::all() {
+            let mut one = Tags::EMPTY;
+            one.insert(t);
+            let got: Vec<ResourceKind> = kinds
+                .into_iter()
+                .filter(|k| resource_tags(one, *k).contains(t))
+                .collect();
+            let mut want = expected(t).to_vec();
+            want.sort_by_key(|k| *k as u8);
+            assert_eq!(got, want, "{}", t.name());
+        }
+    }
+
+    /// §10: a limiter's top list shares its use among the listed processes and the other bucket; a resource without
+    /// per-process use has an empty list and no other bucket.
+    #[test]
+    fn a_limiter_top_list_shares_its_use_with_the_other_processes() {
+        let mut frames = trace(|_| 1.0, 10);
+        for f in &mut frames {
+            f.processes = Some(vec![
+                ProcessSample {
+                    key: ProcessKey {
+                        pid: 10,
+                        create_time: 1,
+                    },
+                    image: "a.exe".into(),
+                    cpu: 6.0,
+                    ..ProcessSample::default()
+                },
+                ProcessSample {
+                    key: ProcessKey {
+                        pid: 11,
+                        create_time: 1,
+                    },
+                    image: "b.exe".into(),
+                    cpu: 2.0,
+                    ..ProcessSample::default()
+                },
+            ]);
+            f.other = Some(crate::signals::OtherProcesses {
+                cpu: 2.0,
+                ..crate::signals::OtherProcesses::default()
+            });
+            f.nets.push(NetSignals {
+                interface: 1,
+                rx_bytes_per_s: Some(100e6),
+                phy_bps: Some(1e9),
+                ..NetSignals::default()
+            });
+        }
+        let (labels, _) = run(&frames);
+        let top = |r: ResourceId| labels[5].top.iter().find(|t| t.resource == r).cloned();
+        let cpu = top(ResourceId::CPU_ALL).expect("CPU_ALL ON");
+        let shares: Vec<f64> = cpu.processes.iter().map(|p| p.share).collect();
+        assert_eq!(shares, [0.6, 0.2]);
+        assert!((cpu.other - 0.2).abs() < 1e-12, "{}", cpu.other);
+        let net = top(ResourceId::net(1)).expect("NET ON");
+        assert_eq!((net.processes.len(), net.other), (0, 0.0));
+    }
+
+    /// CPU_1T's top list names the process of the busiest thread, with that thread.
+    #[test]
+    fn the_cpu_1t_top_list_names_the_process_of_the_busiest_thread() {
+        let mut frames = trace(|_| 0.06, 10);
+        for f in &mut frames {
+            let key = ProcessKey {
+                pid: 40,
+                create_time: 1,
+            };
+            f.session.foreground = Some(key);
+            f.processes = Some(vec![
+                ProcessSample {
+                    key,
+                    image: "spin.exe".into(),
+                    cpu: 1.0,
+                    saturated_threads: 1,
+                    top_thread: Some(crate::signals::ThreadSample { tid: 7, busy: 1.0 }),
+                    ..ProcessSample::default()
+                },
+                ProcessSample {
+                    key: ProcessKey {
+                        pid: 41,
+                        create_time: 1,
+                    },
+                    image: "other.exe".into(),
+                    cpu: 0.5,
+                    top_thread: Some(crate::signals::ThreadSample { tid: 9, busy: 0.5 }),
+                    ..ProcessSample::default()
+                },
+            ]);
+        }
+        let (labels, _) = run(&frames);
+        let top = labels[5]
+            .top
+            .iter()
+            .find(|t| t.resource == ResourceId::CPU_1T)
+            .expect("CPU_1T ON");
+        let names: Vec<(&str, f64, Option<u32>)> = top
+            .processes
+            .iter()
+            .map(|p| (p.image.as_str(), p.share, p.tid))
+            .collect();
+        assert_eq!(names, [("spin.exe", 1.0, Some(7))]);
+    }
+
+    /// The idle gate for the collector's keep hint: an idle second is not active, a busy one is, and so is an idle
+    /// one under memory pressure.
+    #[test]
+    fn the_idle_gate_tells_an_active_second() {
+        let inv = Inventory::reference_machine();
+        let cfg = ClassifierConfig::default();
+        let idle = trace(|_| 0.02, 1).remove(0);
+        assert!(!is_active(&idle, &inv, &cfg));
+        assert!(is_active(&trace(|_| 0.5, 1).remove(0), &inv, &cfg));
+        let mut pressed = idle;
+        pressed.mem.available = Some(0.035);
+        pressed.mem.pages_input_per_s = Some(6000.0);
+        assert!(is_active(&pressed, &inv, &cfg));
+    }
+
+    /// The mean coverage of an UNCONSTRAINED second counts a GPU or a disk only when the second has an entry for it:
+    /// an absent one does not lower the confidence, a disk with its readings raises it.
+    #[test]
+    fn unconstrained_coverage_counts_a_gpu_or_disk_only_with_an_entry() {
+        let bare_frames = trace(|_| 0.5, 3);
+        let mut frames = bare_frames.clone();
+        for f in &mut frames {
+            f.disks.push(DiskSignals {
+                disk: 0,
+                busy: Some(0.1),
+                queue: Some(0.1),
+                latency_ms: Some(1.0),
+                ..DiskSignals::default()
+            });
+        }
+        let reference = Inventory::reference_machine();
+        let mut bare = reference.clone();
+        bare.gpus.clear();
+        bare.disks.truncate(1);
+        let cfg = ClassifierConfig::default();
+        let (with_absent, _) = classify(&frames, &reference, &cfg);
+        let (without, _) = classify(&frames, &bare, &cfg);
+        let (no_entry, _) = classify(&bare_frames, &bare, &cfg);
+        assert_eq!(with_absent[2].state, State::Unconstrained);
+        assert_eq!(with_absent[2].confidence, without[2].confidence);
+        assert!(
+            without[2].confidence > no_entry[2].confidence,
+            "{} {}",
+            without[2].confidence,
+            no_entry[2].confidence
+        );
+    }
+
+    /// §9: an UNCONSTRAINED second's margin is the distance of the busiest resource to onset; a second whose mean
+    /// coverage is below .5 says so; a LIMITED second at exactly .5 does not.
+    #[test]
+    fn unconstrained_confidence_reads_the_margin_to_onset_and_low_coverage() {
+        let (far, _) = run(&trace(|_| 0.5, 3));
+        // CPU_ALL S .45: a margin of .15 to onset gives .6 + .4 x .5 of the confidence of a margin of .3 or more.
+        let (near, _) = run(&trace(|_| 0.8765, 3));
+        assert_eq!(
+            (far[2].state, near[2].state),
+            (State::Unconstrained, State::Unconstrained)
+        );
+        let ratio = near[2].confidence / far[2].confidence;
+        assert!((ratio - 0.8).abs() < 1e-6, "{ratio}");
+        assert_eq!(far[2].reason, Some(LabelReason::LowCoverage));
+        let (busy, _) = run(&trace(|_| 1.0, 3));
+        assert_eq!(
+            (busy[2].state, busy[2].reason),
+            (State::Limited, Some(LabelReason::DominantMax)),
+            "CPU busy time alone: a coverage of .5"
+        );
+    }
+
+    /// The tags that need a resource ON read the second's ON resources of their kind: the Wi-Fi tag while NET is ON on
+    /// that interface.
+    #[test]
+    fn the_wifi_tag_reads_net_on_its_interface() {
+        let mut frames = trace(|_| 0.5, 10);
+        for f in &mut frames {
+            f.nets.push(NetSignals {
+                interface: 0,
+                rx_bytes_per_s: Some(100e6),
+                phy_bps: Some(1e9),
+                rssi_dbm: Some(-75.0),
+                ..NetSignals::default()
+            });
+        }
+        let (labels, _) = run(&frames);
+        assert!(labels[5].is_on(ResourceId::net(0)));
+        assert!(
+            labels[5].tags.contains(Tag::WifiDegraded),
+            "{}",
+            labels[5].tags
+        );
+    }
+
+    /// §9: the confidence of the dominant resource reads its margin to the next ON resource, CPU_1T suppressed by
+    /// CPU_ALL counting as none: the NVMe disk leads alone with a margin of 1, and level with CPU_ALL with a margin
+    /// of 0, which leaves .6 of it.
+    #[test]
+    fn the_dominant_confidence_reads_the_margin_to_the_next_resource() {
+        let disk_with_cpu = |busy: f64| {
+            let mut frames = disk_trace(0..20, 20);
+            for f in &mut frames {
+                f.cpu.busy = Some(busy);
+                f.cpu.busy_core = Some(busy);
+            }
+            run(&frames).0
+        };
+        let (alone, level) = (disk_with_cpu(0.5), disk_with_cpu(1.0));
+        assert_eq!(
+            (alone[10].dominant, level[10].dominant),
+            (Some(ResourceId::disk(0)), Some(ResourceId::disk(0)))
+        );
+        let ratio = level[10].confidence / alone[10].confidence;
+        assert!((ratio - 0.6).abs() < 1e-9, "{ratio}");
+    }
+
+    /// §8 e: paging marks the pagefile disk as caused by MEM only while MEM is ON.
+    #[test]
+    fn paging_without_memory_pressure_marks_no_pagefile_disk() {
+        let mut frames = disk_trace(0..20, 20);
+        for f in &mut frames {
+            f.mem.pages_input_per_s = Some(6000.0);
+        }
+        let (labels, _) = run(&frames);
+        assert!(!labels[10].is_on(ResourceId::MEM));
+        assert!(labels[10].marks.is_empty(), "{:?}", labels[10].marks);
+    }
+
+    /// A GPU ON on its own card: the PCIe tag reads it, and its top list counts 3D and compute use.
+    #[test]
+    fn a_gpu_on_reads_its_link_and_its_compute_use() {
+        let mut frames = trace(|_| 0.5, 10);
+        for f in &mut frames {
+            f.gpus = vec![GpuSignals {
+                adapter: 0,
+                util_3d: Some(1.0),
+                util: Some(1.0),
+                pcie_gen: Some(3.0),
+                pcie_gen_max: Some(4.0),
+                pcie_width: Some(16.0),
+                pcie_width_max: Some(16.0),
+                ..GpuSignals::default()
+            }];
+            f.processes = Some(vec![ProcessSample {
+                key: ProcessKey {
+                    pid: 10,
+                    create_time: 1,
+                },
+                image: "solver.exe".into(),
+                cpu: 1.0,
+                gpu: vec![crate::signals::ProcessGpu {
+                    adapter: 0,
+                    util_compute: 0.9,
+                    ..crate::signals::ProcessGpu::default()
+                }],
+                ..ProcessSample::default()
+            }]);
+        }
+        let (labels, _) = run(&frames);
+        assert!(labels[5].is_on(ResourceId::gpu(0)));
+        assert!(labels[5].tags.contains(Tag::PcieSlow), "{}", labels[5].tags);
+        let top = labels[5]
+            .top
+            .iter()
+            .find(|t| t.resource == ResourceId::gpu(0))
+            .map(|t| {
+                t.processes
+                    .iter()
+                    .map(|p| p.image.as_str())
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(top, Some(vec!["solver.exe"]));
+    }
+
+    /// §8 e: COMMIT is caused by the virtual machines when they hold at least half of the commit growth of the last
+    /// 60 s, and by the model's VRAM when the graphics driver's commit does; a smaller share, or a commit charge that
+    /// does not grow, marks nothing.
+    #[test]
+    fn commit_growth_mostly_in_virtual_machines_is_caused_by_them() {
+        let marked = |commit_per_s: u64, vm_per_s: u64| {
+            let mut frames = trace(|_| 0.5, 90);
+            for (t, f) in (0u64..).zip(frames.iter_mut()) {
+                f.mem.commit_bytes = Some(50_000_000_000 + t * commit_per_s);
+                f.mem.vm_commit_bytes = Some(t * vm_per_s);
+            }
+            run(&frames).0[80]
+                .marks
+                .contains(&(ResourceId::COMMIT, Mark::CausedByVm))
+        };
+        assert!(marked(200_000_000, 160_000_000), "80 % of the growth");
+        assert!(!marked(200_000_000, 20_000_000), "10 %");
+        assert!(!marked(0, 20_000_000), "no commit growth");
+        let mut frames = trace(|_| 0.5, 90);
+        for (t, f) in (0u64..).zip(frames.iter_mut()) {
+            f.mem.commit_bytes = Some(50_000_000_000 + t * 200_000_000);
+            f.mem.gpu_committed_bytes = Some(t * 160_000_000);
+        }
+        assert!(
+            run(&frames).0[80]
+                .marks
+                .contains(&(ResourceId::COMMIT, Mark::CausedBy(ResourceId::vram(0))))
+        );
+    }
+
+    /// An IDLE second inside a limit held by hysteresis (CPU_ALL S .45 after a busy start) settles it as any second:
+    /// the median around it stays above .4, so the limit holds after it.
+    #[test]
+    fn a_held_limit_holds_across_one_idle_second() {
+        let frames = trace(
+            |t| match t {
+                0..10 => 1.0,
+                30 => 0.02,
+                _ => 0.8765,
+            },
+            60,
+        );
+        let (labels, _) = run(&frames);
+        assert_eq!(labels[30].state, State::Idle);
+        assert_eq!(labels[40].state, State::Limited);
+    }
+
+    /// An IDLE second's confidence is the share of the gate's inputs that were read.
+    #[test]
+    fn an_idle_second_is_as_confident_as_its_gate_inputs_are_read() {
+        let mut frames = trace(|_| 0.02, 3);
+        for f in &mut frames {
+            f.processes = Some(vec![]);
+        }
+        let (labels, _) = run(&frames);
+        assert_eq!(labels[1].state, State::Idle);
+        // Busy time, the foreground thread and memory read; no GPU entry.
+        assert_eq!(labels[1].confidence, 0.75);
+    }
 }

@@ -350,3 +350,73 @@ fn n3c_f10_intel_without_the_broker_misses_the_msr_reads_not_the_sdk() {
         [(Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning)]
     );
 }
+
+/// F16's rule needs each of its conditions: the E-cores at least .40 busy and twice the P-cores, the P-cores at most
+/// .30 busy and at least half unparked, every group read, and the game's frames.
+#[test]
+fn the_e_core_tag_needs_each_of_its_conditions() {
+    let inv = i9_13900k();
+    let at_100 = |f: &dyn Fn(&mut SecondInput)| {
+        let inputs = trace(120, |t| {
+            let mut i = ecore_game(t);
+            f(&mut i);
+            i
+        });
+        let l = at(&run_on(&inputs, &inv), 100).clone();
+        (l.workload, l.tags.contains(Tag::EcoreMisplaced))
+    };
+    let game = Some(Workload::Game);
+    assert_eq!(at_100(&|_| {}), (game, true));
+    let busy = |p: f64, e: f64| move |i: &mut SecondInput| i.cpu.ccd_busy = vec![p, e, e, e, e];
+    assert_eq!(
+        at_100(&busy(0.25, 0.45)),
+        (game, false),
+        "E-cores below 2 x P"
+    );
+    assert_eq!(
+        at_100(&busy(0.10, 0.30)),
+        (game, false),
+        "E-cores below .40"
+    );
+    assert_eq!(
+        at_100(&busy(0.35, 0.80)),
+        (game, false),
+        "P-cores above .30"
+    );
+    assert_eq!(
+        at_100(&|i| i.cpu.ccd_unparked = vec![1.0; 4]),
+        (game, false),
+        "a group without its unparked share"
+    );
+    // A game (Game Mode on) without PresentMon's frames.
+    let no_frames = |i: &mut SecondInput| {
+        i.frames = None;
+        i.session.game_mode = Some(true);
+    };
+    assert_eq!(at_100(&no_frames), (game, false), "no frames");
+}
+
+/// F20's rule: an AMD part with two CCDs or more, each at least .25 busy and the least busy at least half the
+/// busiest.
+#[test]
+fn ccd_split_game_needs_two_balanced_ccds_of_an_amd_part() {
+    let split = |inv: &Inventory, busy: &[f64]| {
+        let inputs = trace(120, |t| {
+            let mut i = main_thread_second(t, true, false);
+            i.cpu.ccd_busy = busy.to_vec();
+            i
+        });
+        at(&run_on(&inputs, inv), 100)
+            .tags
+            .contains(Tag::CcdSplitGame)
+    };
+    let amd = ryzen_7950x();
+    assert!(split(&amd, &[0.40, 0.35]));
+    assert!(!split(&amd, &[0.80, 0.30]), "unbalanced");
+    let mut one = amd.clone();
+    one.ccds.truncate(1);
+    assert!(!split(&one, &[0.40]), "one CCD");
+    let mut intel = amd.clone();
+    intel.cpu.vendor = Some(CpuVendor::Intel);
+    assert!(!split(&intel, &[0.40, 0.35]), "not an AMD part");
+}

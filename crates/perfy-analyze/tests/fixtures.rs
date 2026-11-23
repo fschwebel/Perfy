@@ -164,6 +164,21 @@ fn f4e_symmetric_l3s_never_tag_x3d_misplaced() {
     assert!(labels.iter().all(|l| !l.tags.contains(Tag::X3dMisplaced)));
 }
 
+// F4c with both CCDs read at 0 % busy: an idle CCD without V-Cache is not where the game runs.
+#[test]
+fn f4c_with_both_ccds_idle_is_not_x3d_misplaced() {
+    let inputs: Vec<_> = traces::f4c()
+        .into_iter()
+        .map(|mut i| {
+            i.cpu.ccd_busy = vec![0.0, 0.0];
+            i
+        })
+        .collect();
+    let (labels, _) = run(&inputs);
+    assert_eq!(at(&labels, 100).workload, Some(Workload::Game));
+    assert!(labels.iter().all(|l| !l.tags.contains(Tag::X3dMisplaced)));
+}
+
 // F5 — recorded from S5 (memory stress) in M10; synthetic until then.
 #[test]
 fn f5_vm_ram_pressure() {
@@ -291,6 +306,49 @@ fn f9_vram_spill() {
     assert!(!l.is_on(ResourceId::gpu(0)));
 }
 
+/// §5.3, §8 e: the spill marks the GPU as caused by its VRAM; non-local growth under 2 % of the card is no spill;
+/// evictions that rise are a spill without any growth.
+#[test]
+fn f9_vram_evidence_reads_the_growth_and_the_evictions() {
+    let (labels, _) = run(&traces::f9());
+    assert!(at(&labels, 150).marked(ResourceId::gpu(0), Mark::CausedBy(ResourceId::vram(0))));
+    let with_game = |gib: &dyn Fn(i64) -> f64, evicted: &dyn Fn(i64) -> Option<u64>| {
+        let inputs = trace(180, |t| {
+            let mut i = traces::spill_second(t);
+            if let Some(g) = i
+                .processes
+                .as_mut()
+                .and_then(|p| p.iter_mut().find(|p| p.key == key(traces::GAME)))
+                .and_then(|p| p.gpu.first_mut())
+            {
+                g.nonlocal_bytes = (gib(t) * GIB as f64) as u64;
+            }
+            if let Some(g) = i.gpus.first_mut() {
+                g.evicted_bytes_total = evicted(t);
+            }
+            i
+        });
+        let l = at(&run(&inputs).0, 150).clone();
+        (
+            l.tags.contains(Tag::Spill),
+            l.marked(ResourceId::gpu(0), Mark::CausedBy(ResourceId::vram(0))),
+        )
+    };
+    let small_growth = |t: i64| if t < 60 { 0.4 } else { 0.5 };
+    assert!(!with_game(&small_growth, &|_| None).0, "0.1 GiB of 16 GiB");
+    // Growth under 2 % that goes on while the frames stutter is a spill.
+    let creeping = |t: i64| 0.4 + 0.001 * t as f64;
+    assert!(with_game(&creeping, &|_| None).0, "growth with stutter");
+    // Evictions that rise are a spill; without a non-local share of 2 % the GPU is not marked as caused by VRAM.
+    let steady = |_| 0.4;
+    let rising = |t: i64| Some(u64::try_from(t).unwrap_or(0) * GIB);
+    assert_eq!(
+        with_game(&steady, &rising),
+        (true, false),
+        "evictions rising"
+    );
+}
+
 /// BC-471: the game is missing from the stored rows for 3 s (the store keeps the top rows); the spill's non-local
 /// baseline is kept, so the spill still holds when its rows return.
 #[test]
@@ -385,6 +443,23 @@ fn f10b_quantised_but_gpu_limited() {
     assert_eq!(l.smoothed_of(ResourceId::gpu(0)), Some(1.0));
     assert!(l.tags.contains(Tag::VsyncQuantised));
     assert_eq!(l.reason, Some(LabelReason::VsyncQuantised));
+}
+
+// F10b with the CPU, not the GPU, missing the refresh period: the quantised limit goes to CPU (single thread) when the
+// game's busiest process has at most two saturated threads.
+#[test]
+fn f10b_quantised_but_cpu_limited_is_cpu_1t() {
+    let inputs = trace(60, |t| {
+        let mut i = traces::presenting_second(t, 33.3, 10.0, 0.6);
+        i.frames = Some(frames(traces::GAME, 33.3, 20.0, 10.0));
+        i
+    });
+    let (labels, _) = run(&inputs);
+    let l = at(&labels, 30);
+    assert_eq!(
+        (l.dominant, l.reason),
+        (Some(ResourceId::CPU_1T), Some(LabelReason::VsyncQuantised))
+    );
 }
 
 // F10c — in-game frame cap without vsync; synthetic (see analytics.md §14 item 6 for the two variants).

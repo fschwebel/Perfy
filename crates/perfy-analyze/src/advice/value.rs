@@ -303,6 +303,31 @@ mod tests {
     }
 
     #[test]
+    fn bytes_read_the_smbios_units() {
+        assert_eq!(bytes("512 KiB"), Some(512 * 1024));
+        assert_eq!(bytes("640 MB"), Some(640_000_000));
+    }
+
+    #[test]
+    fn numbers_take_plain_digits_up_to_their_width() {
+        // A sign is no digit: `str::parse` and `from_str_radix` would take it.
+        for signed in ["+4800", "+4800 MT/s"] {
+            assert_eq!(mts(signed), None, "{signed:?}");
+        }
+        assert_eq!(hex("+1F"), None);
+        assert_eq!(count("+5"), None);
+        // Sixteen hexadecimal digits fill a u64 and parse; a seventeenth is refused even with leading zeros.
+        assert_eq!(hex("0xFEDCBA9876543210"), Some(0xFEDC_BA98_7654_3210));
+        assert_eq!(hex("00000000000000001"), None);
+        // A count has at most 19 digits, also when 20 would fit in a u64.
+        assert_eq!(
+            count("9999999999999999999"),
+            Some(9_999_999_999_999_999_999)
+        );
+        assert_eq!(count("10000000000000000000"), None);
+    }
+
+    #[test]
     fn rates_voltages_hex_and_counts() {
         assert_eq!(mts("4800 MT/s"), Some(4800));
         assert_eq!(mts("6000"), Some(6000));

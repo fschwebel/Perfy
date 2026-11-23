@@ -398,6 +398,86 @@ mod tests {
         assert!((mean - (40.0 * 0.7 + 1.0) / 41.0).abs() < 1e-12, "{mean}");
     }
 
+    /// Up to 60 idle seconds continue the session, 61 end it; each kept second counts in its state.
+    #[test]
+    fn an_idle_gap_of_up_to_60_seconds_continues_the_session() {
+        let with_gap = |idle: i64| {
+            let mut s: Vec<(i64, Option<Workload>)> =
+                (0..70).map(|t| (t, Some(Workload::Build))).collect();
+            s.extend((70..70 + idle).map(|t| (t, None)));
+            s.extend((70 + idle..200).map(|t| (t, Some(Workload::Build))));
+            run(&s)
+        };
+        let one = with_gap(60);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].states, [(State::Limited, 140)]);
+        assert_eq!(with_gap(61).len(), 2);
+    }
+
+    /// A session of exactly 60 seconds is stored.
+    #[test]
+    fn a_session_of_60_seconds_is_stored() {
+        let s = |n: i64| {
+            run(&(0..n)
+                .map(|t| (t, Some(Workload::Build)))
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(s(60).len(), 1);
+        assert!(s(59).is_empty());
+    }
+
+    /// The top programs share the CPU time of every process, the unlisted ones included, but never the idle
+    /// process (pid 0).
+    #[test]
+    fn the_top_programs_share_the_cpu_of_all_processes_but_the_idle_one() {
+        let mut tr = SessionTracker::new();
+        for t in 0..60 {
+            let mut i = input(t, "cl.exe", None);
+            if let Some(p) = i.processes.as_mut() {
+                p.push(ProcessSample {
+                    image: "Idle".into(),
+                    cpu: 20.0,
+                    ..ProcessSample::default()
+                });
+            }
+            i.other = Some(crate::signals::OtherProcesses {
+                cpu: 1.0,
+                ..crate::signals::OtherProcesses::default()
+            });
+            let l = label(t, Some(Workload::Build), Some(ResourceId::CPU_ALL));
+            assert!(tr.observe(&i, &l).is_none());
+        }
+        let s = tr.finish().expect("a session");
+        assert_eq!(s.top, [("cl.exe".to_owned(), 0.8)], "4 of 5 CPUs");
+    }
+
+    /// Nearest rank over the game's seconds: of 1 to 100 fps the median is 50 and the 1st percentile 1.
+    #[test]
+    fn the_frame_rate_percentiles_are_nearest_ranks() {
+        let mut tr = SessionTracker::new();
+        for t in 0..100 {
+            let fps = f64::from(u8::try_from(100 - t).unwrap_or(0));
+            let l = label(t, Some(Workload::Game), None);
+            assert!(tr.observe(&input(t, "game.exe", Some(fps)), &l).is_none());
+        }
+        let s = tr.finish().expect("a session");
+        assert_eq!((s.fps_p50, s.fps_p1), (Some(50.0), Some(1.0)));
+    }
+
+    /// The relabel replays until the session of its block has ended (analytics.md §11.3).
+    #[test]
+    fn the_open_session_gives_its_start() {
+        let mut tr = SessionTracker::new();
+        assert_eq!(tr.open_since(), None);
+        for t in 5..10 {
+            let l = label(t, Some(Workload::Build), None);
+            assert!(tr.observe(&input(t, "cl.exe", None), &l).is_none());
+        }
+        assert_eq!(tr.open_since(), Some(Timestamp::from_secs(5)));
+        assert_eq!(tr.finish(), None, "5 seconds are not stored");
+        assert_eq!(tr.open_since(), None);
+    }
+
     #[test]
     fn short_sessions_are_not_stored_and_other_never_makes_one() {
         let mut s: Vec<(i64, Option<Workload>)> =
@@ -574,6 +654,17 @@ mod game_tests {
         assert_eq!(
             tr.finish().and_then(|s| s.game).as_deref(),
             Some("game.exe")
+        );
+    }
+
+    /// The image named most often wins also when it comes later by name.
+    #[test]
+    fn the_game_named_most_often_wins_wherever_it_sorts() {
+        let mut targets = vec![Some(12); 70];
+        targets.extend([Some(10); 30]);
+        assert_eq!(
+            session(Workload::Game, &targets).game.as_deref(),
+            Some("Launcher.exe")
         );
     }
 

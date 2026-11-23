@@ -772,6 +772,28 @@ mod tests {
         assert_eq!(ratio(Some(-0.2)), Some(0.0));
     }
 
+    /// #193: on a tie, and among packages without a load reading, the lower package sets the clock.
+    #[test]
+    fn a_tie_for_the_busiest_clock_takes_the_lower_package() {
+        let tie = [(Some(0.5), Some(4000.0)), (Some(0.5), Some(4200.0))];
+        assert_eq!(busiest_clock(&tie), Some(0));
+        let no_load = [(None, Some(4000.0)), (None, Some(4200.0))];
+        assert_eq!(busiest_clock(&no_load), Some(0));
+    }
+
+    /// The CPUs of the unlisted processes: a negative or unreadable sum counts as none.
+    #[test]
+    fn the_cpu_of_unlisted_processes_is_never_negative() {
+        let mut i = SecondInput::empty(perfy_model::time::Timestamp::from_secs(1));
+        for (cpu, want) in [(0.5, 0.5), (-1.0, 0.0), (f64::INFINITY, 0.0)] {
+            i.other = Some(OtherProcesses {
+                cpu,
+                ..OtherProcesses::default()
+            });
+            assert_eq!(i.other_cpu(), want, "{cpu}");
+        }
+    }
+
     #[test]
     fn image_stems_are_case_insensitive_without_extension() {
         assert_eq!(image_stem("CL.EXE"), "cl");

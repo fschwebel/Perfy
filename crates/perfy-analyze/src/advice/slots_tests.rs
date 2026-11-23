@@ -103,6 +103,11 @@ fn device_locators_name_a_channel_only_in_known_forms() {
         "DIMMA",
         "P1-DIMMA1",
         "",
+        // The Intel forms need a numbered DIMM and a numbered controller.
+        "ChannelA-DIMM",
+        "ChannelA-Slot0",
+        "Controller0-ChannelA-Slot1",
+        "Bank0-ChannelA-DIMM1",
     ] {
         assert_eq!(ch(none), None, "{none:?}");
     }
@@ -122,6 +127,14 @@ fn the_bank_locator_comes_first_and_a_disagreement_is_unknown() {
         Channel::Known(Position {
             channel: "B".to_owned(),
             measured: false
+        })
+    );
+    // Agreeing locators: measured when either form is.
+    assert_eq!(
+        channel_of(Some("CHANNEL A"), Some("DIMMA2")),
+        Channel::Known(Position {
+            channel: "A".to_owned(),
+            measured: true
         })
     );
     assert!(matches!(
@@ -355,4 +368,79 @@ fn d9_without_modules_has_insufficient_evidence() {
     let item = d9(Inv(None), &PlatformFacts::builtin(), today());
     assert_eq!(item.state, State::InsufficientEvidence);
     assert!(!item.missing.is_empty());
+}
+
+/// A single module outside the board's preferred slots is moved there first.
+#[test]
+fn d9_moves_a_single_module_outside_the_preferred_slots() {
+    let item = d9_of(&machine(BOARD, &AGESA, &["DIMMA1"]));
+    assert!(
+        item.actions.iter().any(|a| a.starts_with(
+            "Shut down, switch off the power supply and move the present module to DIMMA2"
+        )),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// The note on an undocumented slot preference is for two modules without a board fact only.
+#[test]
+fn d9_says_the_slot_preference_is_undocumented_only_for_two_modules_without_a_fact() {
+    let undocumented = |item: &Item| {
+        item.notes
+            .iter()
+            .any(|n| n.contains("no documented slot preference"))
+    };
+    assert!(undocumented(&d9_of(&machine(
+        "OTHER BOARD",
+        &AGESA,
+        &["DIMMA2", "DIMMB2"]
+    ))));
+    assert!(!undocumented(&d9_of(&machine(
+        BOARD,
+        &AGESA,
+        &["DIMMA2", "DIMMB2"]
+    ))));
+    let four = ["DIMMA1", "DIMMA2", "DIMMB1", "DIMMB2"];
+    assert!(!undocumented(&d9_of(&machine(
+        "OTHER BOARD",
+        &AGESA,
+        &four
+    ))));
+}
+
+/// Every module on one channel while a slot of the board names no channel: the other channels are not known.
+#[test]
+fn d9_on_one_channel_with_a_slot_of_unknown_channel_is_not_checked() {
+    let mut layout = AGESA.to_vec();
+    layout.truncate(2);
+    layout.push(("SLOT3", "BANK 2"));
+    let item = d9_of(&machine(BOARD, &layout, &["DIMMA1", "DIMMA2"]));
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m == "the channel of 1 slot of the board")
+    );
+}
+
+/// Item 383 (T2-22): two modules on one channel of a four-channel board are spread as evenly as the channels allow,
+/// not "one per channel".
+#[test]
+fn d9_spreads_two_modules_over_a_four_channel_board_as_evenly_as_it_can() {
+    let layout = [
+        ("DIMMA1", "P0 CHANNEL A"),
+        ("DIMMA2", "P0 CHANNEL A"),
+        ("DIMMB1", "P0 CHANNEL B"),
+        ("DIMMC1", "P0 CHANNEL C"),
+        ("DIMMD1", "P0 CHANNEL D"),
+    ];
+    let item = d9_of(&machine("OTHER BOARD", &layout, &["DIMMA1", "DIMMA2"]));
+    assert!(
+        item.actions
+            .iter()
+            .any(|a| a.ends_with("so that the modules are spread as evenly as the channels allow.")),
+        "{:?}",
+        item.actions
+    );
 }

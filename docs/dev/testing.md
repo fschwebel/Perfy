@@ -787,4 +787,18 @@ date, scope and command (report-style.md section 4).
   runs the tests with instrumentation in `target\llvm-cov-target` (AGENTS.md section 2, the coverage exception) and
   `cargo llvm-cov report --summary-only` lists the lines and branches no test runs. It shows code no test reaches;
   it does not show whether a test checks the result, which is what mutation testing measures.
+- **First mutation run** (2026-11-23, item 421): cargo-mutants 27.1.0 on perfy-analyze's classifier (`label.rs`,
+  `score.rs`, `tags.rs`, `pipeline.rs`, `session.rs`, `signals.rs`) and Advice (`advice/*.rs`), started at main
+  32dc7dbc before items 403 to 420, read at 3,159 mutants tested, every file but the `workload_*` ones: 2,409
+  caught, 533 missed, 31 timeouts, 186 unviable. Mapped by function and mutated expression onto main e948b5e5, the
+  533 missed are 2 gone (rewritten code), 87 equivalent (nothing a user or a later rule sees changes: a function or a
+  Display text nothing calls, a bound the code never reaches, a value never 0 where 0 is tested, two measured floats
+  equal only by coincidence) and 444 gaps. Run again by name on e948b5e5 (a `--config` file with an `examine_re`
+  list of the names): 3 gaps were already caught by tests of items 403 to 420; with 113 tests added by function and
+  rule, 440 more are caught and 1 is left (the wording of D1's first step for a Dell, HP or Lenovo system missing
+  from the facts file, a question for a decision). Each new test was run against its mutants: an assertion on a
+  state that two branches share, or a fixture that an earlier return takes, catches nothing. Of the 31 timeouts, the
+  9 in the classifier are a `while` that trims a window, its bound mutated so that it never ends (expected); the 22
+  in Advice are the whole test run outlasting the timeout under load (`rules_without_their_input_family_never_fire`
+  took over 60 s), not loops. The `workload_*` files are left to a later run.
 

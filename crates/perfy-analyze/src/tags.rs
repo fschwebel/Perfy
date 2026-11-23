@@ -2245,7 +2245,7 @@ mod tests {
         ];
         let tx = wifi(None, Some(AIR_LINK_BPS / 8.0));
         // The tag, the seconds, the gate, and the seconds in which the tag holds.
-        let rows: [(Tag, Vec<SecondInput>, usize, Vec<usize>); 11] = [
+        let rows: [(Tag, Vec<SecondInput>, usize, Vec<usize>); 12] = [
             (Tag::VmAtCap, vm(19_000_000_000), 0, vec![59]),
             (Tag::VmAtCap, vm(18_800_000_000), 0, vec![]),
             (Tag::StutterDisk, vec![hdd.clone()], 1, vec![0]),
@@ -2253,6 +2253,7 @@ mod tests {
             (Tag::NvmeThermal, vec![nvme(3), nvme(4)], 0, vec![1]),
             (Tag::NvmeThermal, vec![nvme(3), nvme(3)], 0, vec![]),
             (Tag::WifiDegraded, vec![wifi(Some(-68.0), None)], 3, vec![0]),
+            (Tag::WifiDegraded, vec![wifi(Some(-67.0), None)], 3, vec![]),
             (Tag::WifiDegraded, vec![wifi(Some(-66.0), None)], 3, vec![]),
             (Tag::WifiDegraded, vec![wifi(Some(-68.0), None)], 0, vec![]),
             (Tag::AirLink, vec![tx.clone()], 4, vec![0]),
@@ -2399,5 +2400,466 @@ mod tests {
             assert!(!tags(g, true).contains(Tag::PcieSlow), "{bad:?}");
         }
         assert!(!tags(card(&|g| g.pcie_width_max = Some(64.0)), true).contains(Tag::PcieSlow));
+    }
+
+    /// [`run`] with `top` as the busiest thread and `net_on` the interfaces NET is ON on.
+    fn run_with(
+        input: &SecondInput,
+        inv: &Inventory,
+        top: Option<&TopThread>,
+        wan_bps: Option<f64>,
+        net_on: &[usize],
+    ) -> Tags {
+        let ctx = ScoreContext {
+            inv,
+            wan_bps,
+            workload: None,
+            frames: None,
+            frames_applicable: false,
+            vram: &[],
+            render_gpu: inv.dgpu(),
+            model_gpu: inv.dgpu(),
+        };
+        let capped = CappedTest::default();
+        let ti = TagInputs {
+            input,
+            ctx: &ctx,
+            top,
+            cpu_all_smoothed: None,
+            capped: &capped,
+            vram: &[],
+            gpu_on: &[],
+            net_on,
+        };
+        TagState::new().evaluate(&ti).0
+    }
+
+    fn saturated(k: u32, w: f64) -> TopThread {
+        TopThread {
+            process: crate::signals::ProcessKey::default(),
+            image: "app.exe".into(),
+            tid: 1,
+            t: 1.0,
+            k,
+            w,
+        }
+    }
+
+    /// `thread_pool` needs more than two saturated threads; `bg_spinner` a saturated thread of a background process
+    /// (weight below 1), also in an IDLE second.
+    #[test]
+    fn the_thread_tags_hold_on_their_bounds() {
+        let inv = Inventory::reference_machine();
+        let i = SecondInput::empty(Timestamp::from_secs(1));
+        let pool =
+            |k| run_with(&i, &inv, Some(&saturated(k, 1.0)), None, &[]).contains(Tag::ThreadPool);
+        assert!(!pool(2));
+        assert!(pool(3));
+        let spinner = |w| {
+            TagState::new()
+                .evaluate_idle(&i, Some(&saturated(1, w)))
+                .contains(Tag::BgSpinner)
+        };
+        assert!(spinner(0.5));
+        assert!(!spinner(1.0), "a foreground thread");
+    }
+
+    /// `parked_ccd`: fewer processors unparked than the inventory has, the parked ones below 5 % busy and at least 2
+    /// ready threads per unparked processor, inside a CPU_ALL episode.
+    #[test]
+    fn parked_ccd_needs_idle_parked_processors_and_a_queue_inside_the_gate() {
+        let inv = Inventory::reference_machine();
+        let parked = |unparked: u32, parked_busy: f64, ready: f64, gate: f64| {
+            let mut i = SecondInput::empty(Timestamp::from_secs(1));
+            i.cpu.unparked = Some(unparked);
+            i.cpu.parked_max_busy = Some(parked_busy);
+            i.cpu.ready_threads = Some(ready);
+            run(&mut TagState::new(), &i, &inv, Some(gate)).contains(Tag::ParkedCcd)
+        };
+        assert!(parked(16, 0.01, 40.0, 1.0));
+        assert!(!parked(32, 0.01, 80.0, 1.0), "every processor unparked");
+        assert!(!parked(16, 0.05, 40.0, 1.0), "parked processors 5 % busy");
+        assert!(!parked(16, 0.5, 40.0, 1.0), "parked processors busy");
+        assert!(!parked(16, 0.01, 40.0, 0.5), "outside a CPU_ALL episode");
+    }
+
+    /// `standby_depleted` below 2 % of RAM; `vm_at_cap` against half the RAM when the VM's cap is not read.
+    #[test]
+    fn the_memory_tags_hold_on_their_bounds() {
+        let inv = Inventory::reference_machine();
+        let standby = |s: f64| {
+            let mut i = SecondInput::empty(Timestamp::from_secs(1));
+            i.mem.standby = Some(s);
+            run(&mut TagState::new(), &i, &inv, None).contains(Tag::StandbyDepleted)
+        };
+        assert!(standby(0.01));
+        assert!(!standby(0.02));
+        let half = inv.ram_bytes / 2;
+        let at_cap = |working_set: u64| {
+            let mut st = TagState::new();
+            let mut i = SecondInput::empty(Timestamp::from_secs(1));
+            i.mem.vm_working_set_bytes = Some(working_set);
+            (0..VM_CAP_SECONDS)
+                .filter(|_| run(&mut st, &i, &inv, None).contains(Tag::VmAtCap))
+                .count()
+        };
+        assert_eq!(
+            at_cap(half / 100 * 96),
+            1,
+            "the 60th second at 96 % of half the RAM"
+        );
+        assert_eq!(at_cap(half / 2), 0);
+    }
+
+    /// `wan_bound`: the faster direction, in bits, within 10 % of a known, non-zero WAN rate while NET is ON.
+    #[test]
+    fn wan_bound_needs_the_throughput_near_a_known_wan_rate_while_net_is_on() {
+        let inv = Inventory::reference_machine();
+        let mut i = SecondInput::empty(Timestamp::from_secs(1));
+        // 80 Mbit/s received on the Ethernet interface.
+        i.nets.push(crate::signals::NetSignals {
+            interface: 1,
+            rx_bytes_per_s: Some(10e6),
+            tx_bytes_per_s: Some(1e6),
+            ..crate::signals::NetSignals::default()
+        });
+        let bound = |wan: f64, on: &[usize]| {
+            run_with(&i, &inv, None, Some(wan), on).contains(Tag::WanBound)
+        };
+        assert!(bound(85e6, &[1]));
+        assert!(!bound(100e6, &[1]));
+        assert!(!bound(0.0, &[1]));
+        assert!(!bound(85e6, &[]), "NET not ON");
+    }
+
+    /// cpu-support.md §6.3: a limit is inferred only for the unnamed power bit; with PL1 and PL2 one limit (within
+    /// 3 %), power near it is PL1; a PL2 read as 0 W is no limit.
+    #[test]
+    fn inferred_power_limits_need_the_unnamed_bit_and_a_real_limit() {
+        let inv = Inventory::reference_machine();
+        let on = [false, false, true, true];
+        assert_eq!(
+            seen(&inv, &msr_second(0, 125.0), Some(1.0), Tag::Pl1Limit),
+            [false; 4],
+            "no throttling reported"
+        );
+        let with_pl2 = |pl2: f64, pkg: f64| {
+            let mut i = msr_second(throttle::POWER, pkg);
+            if let Some(m) = i.cpu.msr.as_mut() {
+                m.pl2_w = Some(pl2);
+            }
+            i
+        };
+        assert_eq!(
+            seen(&inv, &with_pl2(128.0, 122.0), Some(1.0), Tag::Pl1Limit),
+            on
+        );
+        assert_eq!(
+            seen(&inv, &with_pl2(0.0, 100.0), Some(1.0), Tag::Pl2Limit),
+            [false; 4]
+        );
+    }
+
+    /// A limit read as 0 is no limit: no PPT or TDC tag from it, and no measured PPT cap for the power tag.
+    #[test]
+    fn a_limit_of_zero_is_no_limit() {
+        let inv = Inventory::reference_machine();
+        let mut i = sdk_input(199.5, 88.0);
+        if let Some(s) = i.cpu.sdk.as_mut() {
+            s.ppt_limit_w = Some(0.0);
+            s.tdc_limit_a = Some(0.0);
+        }
+        let tags = run(&mut TagState::new(), &i, &inv, Some(1.0));
+        assert!(
+            !tags.contains(Tag::PptLimit) && !tags.contains(Tag::TdcLimit),
+            "{tags}"
+        );
+        // Without the SDK's PPT value the PPT limit is the measured cap of the power tag.
+        if let Some(s) = i.cpu.sdk.as_mut() {
+            s.ppt_w = None;
+        }
+        i.cpu.package_power_w = Some(50.0);
+        let tags = run(&mut TagState::new(), &i, &inv, Some(1.0));
+        assert!(!tags.contains(Tag::ProbablePowerLimit), "{tags}");
+    }
+
+    /// The plateau holds with package power varying by 1 % (cv .008 ≤ .03); a package exactly 5 °C below its limit
+    /// is not cool.
+    #[test]
+    fn the_plateau_takes_steady_power_and_needs_more_than_5_c_of_headroom() {
+        let inv = Inventory::reference_machine();
+        let low = |t: i64| if t < 10 { 5500.0 } else { 4840.0 };
+        let wobbling = plateau_seconds(&inv, 120, |t| {
+            plateau_second(t, if t % 2 == 0 { 238.0 } else { 242.0 }, low(t))
+        });
+        assert_eq!(wobbling.first(), Some(&29), "{wobbling:?}");
+        let at_margin = plateau_seconds(&inv, 120, |t| {
+            let mut i = plateau_second(t, 240.0, low(t));
+            i.cpu.sdk = Some(SdkSignals {
+                tctl_c: Some(90.0),
+                ..SdkSignals::default()
+            });
+            i
+        });
+        assert!(
+            at_margin.is_empty(),
+            "Tctl 90 °C, TjMax 95 °C: {at_margin:?}"
+        );
+    }
+
+    /// N3C-F06: while any of the broker's Intel readings comes in (the throttle bits, PL1 or PL2), on one package or
+    /// several, the plateau rule stays out: the broker's own tags speak.
+    #[test]
+    fn the_brokers_readings_alone_keep_the_plateau_rule_out() {
+        let mut inv = Inventory::reference_machine();
+        inv.cpu.vendor = Some(crate::advice::cpus::CpuVendor::Intel);
+        let low = |t: i64| if t < 10 { 5500.0 } else { 4840.0 };
+        // Each reading alone: the throttle bits, PL1 or PL2.
+        let readings = [
+            (Some(0), None, None),
+            (None, Some(125.0), None),
+            (None, None, Some(253.0)),
+        ];
+        for (throttle, pl1_w, pl2_w) in readings {
+            let single = plateau_seconds(&inv, 120, |t| {
+                let mut i = plateau_second(t, 240.0, low(t));
+                i.cpu.msr = Some(crate::signals::MsrSignals {
+                    throttle,
+                    pl1_w,
+                    pl2_w,
+                    ..crate::signals::MsrSignals::default()
+                });
+                i
+            });
+            assert!(
+                single.is_empty(),
+                "{throttle:?} {pl1_w:?} {pl2_w:?}: {single:?}"
+            );
+            let several = plateau_seconds(&inv, 120, |t| {
+                let mut i = plateau_second(t, 240.0, low(t));
+                i.cpu.packages = (0..2u16)
+                    .map(|package| PackageSignals {
+                        package,
+                        throttle,
+                        pl1_w,
+                        pl2_w,
+                        ..PackageSignals::default()
+                    })
+                    .collect();
+                i
+            });
+            assert!(
+                several.is_empty(),
+                "{throttle:?} {pl1_w:?} {pl2_w:?}: {several:?}"
+            );
+        }
+    }
+
+    /// N3C-F06: the broker's readings count for 5 s after the last one; from the 5th second without them the
+    /// plateau rule decides again.
+    #[test]
+    fn the_brokers_readings_count_for_5_seconds_after_the_last_one() {
+        let mut inv = Inventory::reference_machine();
+        inv.cpu.vendor = Some(crate::advice::cpus::CpuVendor::Intel);
+        let got = plateau_seconds(&inv, 90, |t| {
+            let mut i = plateau_second(t, 240.0, if t < 10 { 5500.0 } else { 4840.0 });
+            if t < 60 {
+                i.cpu.msr = Some(crate::signals::MsrSignals {
+                    pl1_w: Some(125.0),
+                    ..crate::signals::MsrSignals::default()
+                });
+            }
+            i
+        });
+        assert_eq!(got.first(), Some(&64), "{got:?}");
+    }
+
+    /// #193: with several processors the throttle bits of the packages add up (a bit both report stays), each
+    /// package's inferred limit counts, and a package PPT limit of 0 W is no limit.
+    #[test]
+    fn the_packages_of_a_multi_processor_machine_add_their_limits() {
+        let inv = Inventory::reference_machine();
+        let packages = |f: &dyn Fn(u16, &mut PackageSignals)| {
+            let mut i = SecondInput::empty(Timestamp::from_secs(1));
+            i.cpu.packages = (0..2u16)
+                .map(|package| {
+                    let mut p = PackageSignals {
+                        package,
+                        ..PackageSignals::default()
+                    };
+                    f(package, &mut p);
+                    p
+                })
+                .collect();
+            i
+        };
+        let on = [false, false, true, true];
+        let both_hot = packages(&|_, p| p.throttle = Some(throttle::THERMAL));
+        assert_eq!(seen(&inv, &both_hot, Some(1.0), Tag::ThermalLimit), on);
+        let at_pl1 = |p: &mut PackageSignals| {
+            p.throttle = Some(throttle::POWER);
+            p.power_w = Some(125.0);
+            p.pl1_w = Some(125.0);
+            p.pl2_w = Some(253.0);
+        };
+        let one = packages(&|n, p| {
+            if n == 0 {
+                at_pl1(p);
+            } else {
+                p.throttle = Some(0);
+            }
+        });
+        assert_eq!(
+            seen(&inv, &one, Some(1.0), Tag::Pl1Limit),
+            on,
+            "one package"
+        );
+        let both = packages(&|_, p| at_pl1(p));
+        assert_eq!(seen(&inv, &both, Some(1.0), Tag::Pl1Limit), on, "both");
+        let zero_ppt = packages(&|_, p| {
+            p.power_w = Some(100.0);
+            p.ppt_limit_w = Some(0.0);
+        });
+        assert_eq!(
+            seen(&inv, &zero_ppt, Some(1.0), Tag::ProbablePowerLimit),
+            [false; 4]
+        );
+    }
+
+    /// An odd number of readings in the first 10 s: the middle one.
+    #[test]
+    fn the_episode_clock_of_an_odd_number_of_readings_is_the_middle_one() {
+        let mut c = EpisodeClock::default();
+        for f in [
+            Some(5000.0),
+            Some(5600.0),
+            Some(5200.0),
+            Some(5400.0),
+            None,
+            Some(5300.0),
+            Some(5100.0),
+            Some(5500.0),
+            Some(5250.0),
+            Some(5350.0),
+            Some(1000.0),
+        ] {
+            c.observe(true, f);
+        }
+        assert_eq!(c.reference_mhz(), Some(5300.0));
+    }
+
+    /// A gap ends what a replay knew of a run: the next run is seen from its start and computes its own reference,
+    /// unless the gap came before any evaluated second. A second outside a run keeps no reference.
+    #[test]
+    fn after_a_gap_only_a_replay_without_earlier_seconds_takes_the_stored_reference() {
+        let inv = Inventory::reference_machine();
+        let stored = |t: i64| {
+            let mut i = plateau_second(t, 170.0, 4800.0);
+            i.cpu.stored_reference_mhz = Some(Some(5400.0));
+            i
+        };
+        let deficit_after_gap = |before: i64| {
+            let mut st = TagState::new();
+            for t in 0..before {
+                run(&mut st, &plateau_second(t, 170.0, 4800.0), &inv, Some(0.5));
+            }
+            st.reset();
+            run(&mut st, &stored(before), &inv, Some(1.0)).contains(Tag::ClockDeficit)
+        };
+        assert!(deficit_after_gap(0));
+        assert!(!deficit_after_gap(2));
+        let mut st = TagState::new();
+        run(&mut st, &stored(0), &inv, Some(1.0));
+        assert_eq!(st.reference_mhz(), Some(5400.0));
+        run(&mut st, &stored(1), &inv, Some(0.5));
+        assert_eq!(st.reference_mhz(), None, "outside the run");
+    }
+
+    fn hdd_write(w: f64, busy: f64, queue: f64, latency_ms: f64) -> DiskSignals {
+        DiskSignals {
+            disk: 1,
+            write_bytes_per_s: Some(w),
+            busy: Some(busy),
+            queue: Some(queue),
+            write_latency_ms: Some(latency_ms),
+            ..DiskSignals::default()
+        }
+    }
+
+    /// The first second (from 0) at which `smr_cliff` holds on the hard disk over `seconds`.
+    fn first_cliff(seconds: impl Iterator<Item = DiskSignals>) -> Option<i64> {
+        let inv = Inventory::reference_machine();
+        let mut st = TagState::new();
+        (0i64..).zip(seconds).find_map(|(t, d)| {
+            let mut i = SecondInput::empty(Timestamp::from_secs(t));
+            i.disks.push(d);
+            run(&mut st, &i, &inv, None)
+                .contains(Tag::SmrCliff)
+                .then_some(t)
+        })
+    }
+
+    /// A hit needs a write latency of 100 ms or a queue of 4, either one, and reads below 5 MB/s.
+    #[test]
+    fn an_smr_hit_needs_a_slow_write_or_a_deep_queue_and_few_reads() {
+        let cliff = |queue: f64, latency_ms: f64, reads: f64| {
+            first_cliff((0..120).map(|t| {
+                if t < 60 {
+                    hdd_write(180e6, 0.98, 1.5, 20.0)
+                } else {
+                    DiskSignals {
+                        read_bytes_per_s: Some(reads),
+                        ..hdd_write(25e6, 1.0, queue, latency_ms)
+                    }
+                }
+            }))
+        };
+        assert_eq!(cliff(1.5, 350.0, 0.0), Some(79));
+        assert_eq!(cliff(8.0, 20.0, 0.0), Some(79));
+        assert_eq!(cliff(1.5, 20.0, 0.0), None);
+        assert_eq!(cliff(8.0, 350.0, 5e6), None, "reads at 5 MB/s");
+    }
+
+    /// AR-08: only a fast second (≥ 20 MB/s) starts a write run, a busy second writing ≥ 1 MB/s keeps it, any other
+    /// second ends it; B0 is the 90th percentile of the run's first 60 fast seconds, and a hit counts for the last 30
+    /// seconds.
+    #[test]
+    fn the_smr_write_run_its_baseline_and_its_window() {
+        let fast = hdd_write(180e6, 0.98, 1.5, 20.0);
+        let slow = hdd_write(8e6, 1.0, 8.0, 350.0);
+        let calm = hdd_write(8e6, 1.0, 1.5, 20.0);
+        let quiet = hdd_write(5e6, 0.3, 0.5, 5.0);
+        let pause = first_cliff((0..150).map(|t| match t {
+            0..60 => fast,
+            60 => quiet,
+            _ => slow,
+        }));
+        assert_eq!(pause, None, "a second that is not busy ends the run");
+        let late_start = first_cliff((0..60).map(|t| match t {
+            0..5 | 10.. => slow,
+            _ => fast,
+        }));
+        assert_eq!(
+            late_start,
+            Some(34),
+            "the run counts from its first fast second"
+        );
+        let short_start = first_cliff((0..60).map(|t| if t < 2 { fast } else { slow }));
+        assert_eq!(short_start, Some(29), "slow seconds stay out of B0");
+        // 54 seconds at 100 MB/s and 6 at 200 MB/s: B0 100 MB/s, so 45 MB/s is no drop; the 61st fast second at
+        // 200 MB/s is not in B0.
+        let bursts = first_cliff((0..150).map(|t| match t {
+            0..54 => hdd_write(100e6, 0.98, 1.5, 20.0),
+            54..61 => hdd_write(200e6, 0.98, 1.5, 20.0),
+            _ => hdd_write(45e6, 1.0, 8.0, 350.0),
+        }));
+        assert_eq!(bursts, None);
+        // One hit, 10 seconds without, then 19 hits: 20 of the last 30 seconds.
+        let window = first_cliff((0..120).map(|t| match t {
+            0..60 => fast,
+            60 | 71.. => slow,
+            _ => calm,
+        }));
+        assert_eq!(window, Some(89));
     }
 }

@@ -1108,3 +1108,226 @@ fn d12_gives_the_same_verdict_when_a_stopped_period_widens_its_window() {
         );
     }
 }
+
+/// D12 bounds: a 1 GiB reservation is worth the BIOS change and an hour of active time is enough use; RAM read as 0 B
+/// is no figure; the text names video and compute work only when both were read.
+#[test]
+fn d12_holds_on_its_bounds() {
+    let gib = with(APU_AND_CARD, &[("gpu.0.vram", "1 GiB")]);
+    let item = d12(
+        Inv(Some(&gib)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.002)],
+    );
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    let s = snap(APU_AND_CARD);
+    let hour = d12(Inv(Some(&s)), &Telemetry::default(), &[igpu(3600, 0.002)]);
+    assert_eq!(hour.state, State::Advised, "{:?}", hour.missing);
+    let zero = d12(Inv(Some(&s)), &ram(0), &[igpu(6 * 3600, 0.002)]);
+    assert!(
+        zero.evidence
+            .iter()
+            .all(|e| !e.value.contains("visible to Windows")),
+        "{:?}",
+        zero.evidence
+    );
+    let no_size = with(
+        APU_AND_CARD,
+        &[("memory.0.size", "0 B"), ("memory.1.size", "0 B")],
+    );
+    let no_size = d12(
+        Inv(Some(&no_size)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.002)],
+    );
+    assert!(
+        no_size.summary.contains("2.0 GiB of RAM:"),
+        "{}",
+        no_size.summary
+    );
+    let video_only = IgpuUse {
+        mean_compute: None,
+        ..igpu(6 * 3600, 0.002)
+    };
+    let item = d12(Inv(Some(&s)), &Telemetry::default(), &[video_only]);
+    assert!(
+        item.summary.contains("did almost no 3D work"),
+        "{}",
+        item.summary
+    );
+}
+
+/// Without a discrete GPU, an adapter of unknown kind leaves D12 without a verdict.
+#[test]
+fn d12_without_a_discrete_gpu_needs_the_kind_of_each_adapter() {
+    let s = snap(&[
+        ("cpu.name", "AMD Ryzen 5 8600G w/ Radeon 760M Graphics"),
+        ("gpu.0.kind", "integrated"),
+        ("gpu.0.vram", "2 GiB"),
+        ("gpu.1.vram", "16 GiB"),
+    ]);
+    let item = d12(
+        Inv(Some(&s)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.002)],
+    );
+    assert_eq!(
+        item.summary,
+        "The kind of each GPU is not fully in the inventory."
+    );
+}
+
+/// D13 on a laptop that ran on battery as long as on AC power: not mostly on battery, so the Power saver plan is
+/// advised against; mostly on battery with the Balanced plan and the Balanced power mode, the plan is named; an
+/// unparsable Game Mode value is said.
+#[test]
+fn d13_reads_the_power_source_the_mode_and_game_mode_as_they_are() {
+    use crate::advice::inputs::AcPower;
+    let saver = with(
+        HYBRID,
+        &[
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", ""),
+            ("system.lid", "yes"),
+        ],
+    );
+    let even = AcPower {
+        on_ac_seconds: 3600,
+        on_battery_seconds: 3600,
+    };
+    let item = d13(Inv(Some(&saver)), &with_games(3600), Some(&even));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    let balanced = with(HYBRID, &[("power.mode", "balanced"), ("system.lid", "yes")]);
+    let battery = AcPower {
+        on_ac_seconds: 3600,
+        on_battery_seconds: 20 * 3600,
+    };
+    let item = d13(Inv(Some(&balanced)), &with_games(3600), Some(&battery));
+    assert!(
+        item.summary
+            .starts_with("Game Mode is on and the Balanced plan is active"),
+        "{}",
+        item.summary
+    );
+    let unparsable = with(HYBRID, &[("game_mode", "maybe"), ("power.plan", "")]);
+    let item = d13_inv(Inv(Some(&unparsable)));
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m == "a parsable inventory game_mode (on or off)"),
+        "{:?}",
+        item.missing
+    );
+}
+
+/// The PL1 and PL2 readings of a laptop processor: a value that is not a positive finite number is no reading, and
+/// one limit read is named alone.
+#[test]
+fn d14_names_only_the_positive_limits_a_laptop_read() {
+    let s = snap(&[
+        ("cpu.name", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"),
+        ("cpu.vendor", "GenuineIntel"),
+    ]);
+    for bad in [0.0, -5.0, f64::INFINITY] {
+        for l in [limits(Some(bad), None), limits(None, Some(bad))] {
+            let item = d14(Inv(Some(&s)), Some(&l));
+            assert!(
+                !item.summary.contains("The PC maker sets"),
+                "{bad}: {}",
+                item.summary
+            );
+        }
+    }
+    let item = d14(Inv(Some(&s)), Some(&limits(Some(25.0), None)));
+    assert!(
+        item.summary.ends_with(
+            "The PC maker sets PL1 (the long-duration power limit) to 25 W on this machine."
+        ),
+        "{}",
+        item.summary
+    );
+}
+
+/// The broker's records count with throttle seconds alone or with one limit alone; a limit or Tau read as 0 is no
+/// reading.
+#[test]
+fn d14_reads_whatever_the_broker_recorded_and_no_zero() {
+    let s = snap(RAPTOR);
+    let item = d14(Inv(Some(&s)), Some(&limits(None, None)));
+    assert_eq!(
+        item.summary,
+        "The processor's power limits were not read: its power-limit register gave no value."
+    );
+    let pl1_only = PowerLimitSummary {
+        throttle_seconds: 0,
+        ..limits(Some(125.0), None)
+    };
+    let item = d14(Inv(Some(&s)), Some(&pl1_only));
+    assert!(
+        item.summary.starts_with("The board sets PL1"),
+        "{}",
+        item.summary
+    );
+    let zero_pl1 = d14(Inv(Some(&s)), Some(&limits(Some(0.0), Some(253.0))));
+    assert!(
+        zero_pl1
+            .missing
+            .iter()
+            .any(|m| m == "telemetry cpu.pl1.limit")
+    );
+    let zero_pl2 = d14(Inv(Some(&s)), Some(&limits(Some(253.0), Some(0.0))));
+    assert!(
+        zero_pl2
+            .missing
+            .iter()
+            .any(|m| m == "telemetry cpu.pl2.limit")
+    );
+    let zero_tau = PowerLimitSummary {
+        tau_s: Some(0.0),
+        ..limits(Some(125.0), Some(253.0))
+    };
+    let item = d14(Inv(Some(&s)), Some(&zero_tau));
+    assert!(
+        item.notes.iter().all(|n| !n.contains("Tau")),
+        "{:?}",
+        item.notes
+    );
+}
+
+/// D14 bounds: a limit within the 0.5 W tolerance of Intel's figure is within it; one limit at 4095 W is no effective
+/// limit; outside the 13th and 14th generations the severity needs no facts review and the step follows the
+/// figures.
+#[test]
+fn d14_holds_on_its_bounds() {
+    let s = snap(RAPTOR);
+    let at_tolerance = d14(Inv(Some(&s)), Some(&limits(Some(253.5), Some(253.5))));
+    assert_eq!(at_tolerance.state, State::Ok, "{}", at_tolerance.summary);
+    let one_unlimited = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(4095.875))));
+    assert!(
+        one_unlimited
+            .summary
+            .contains("without a limit the processor draws as much power"),
+        "{}",
+        one_unlimited.summary
+    );
+    let alder = snap(&[
+        ("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400"),
+        ("cpu.vendor", "GenuineIntel"),
+    ]);
+    let item = d14(Inv(Some(&alder)), Some(&limits(Some(100.0), Some(150.0))));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.actions
+            .first()
+            .is_some_and(|a| a.contains("which follow Intel's figures above")),
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.evidence
+            .iter()
+            .all(|e| !e.value.starts_with("Info until a facts review")),
+        "{:?}",
+        item.evidence
+    );
+}

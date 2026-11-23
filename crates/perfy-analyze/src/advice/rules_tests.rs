@@ -163,6 +163,52 @@ fn d1_is_ok_for_a_current_bios_and_microcode() {
     assert_eq!(item.state, State::Ok);
 }
 
+/// D1's texts at their bounds: a BIOS dated today is 0 days old; a fact recorded today has no age; a current BIOS read
+/// whole has no note on details not read.
+#[test]
+fn d1_words_ages_of_zero_days_and_reads_a_current_bios_whole() {
+    let today_bios = d1(
+        Inv(Some(&bios("2026-10-04", "0x0B404032"))),
+        &pinned(),
+        today(),
+    );
+    assert!(
+        has_evidence(&today_bios, "0 days on 2026-10-04"),
+        "{:?}",
+        today_bios.evidence
+    );
+    let current = d1(
+        Inv(Some(&bios("2026-09-03", "0x0B404032"))),
+        &pinned(),
+        days_after_as_of(0),
+    );
+    assert!(
+        current.summary.contains("(recorded on 2026-10-03)."),
+        "{}",
+        current.summary
+    );
+    assert!(
+        current.notes.iter().all(|n| n != NOT_READ),
+        "{:?}",
+        current.notes
+    );
+}
+
+/// 250 (AR-10): a BIOS newer than the facts file's newest release, with a microcode below the fix, asks for a release
+/// once one is published.
+#[test]
+fn d1_with_a_bios_newer_than_the_facts_and_an_old_microcode_asks_for_a_newer_release() {
+    let s = bios("2026-09-20", "0x0B404027");
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert!(
+        item.summary
+            .starts_with("The installed BIOS is newer than 1.A93")
+            && item.summary.contains("once a newer release is published"),
+        "{}",
+        item.summary
+    );
+}
+
 #[test]
 fn d1_without_facts_has_insufficient_evidence_but_states_the_bios_age() {
     let s = bios("2025-02-14", "0x0B404027");
@@ -1016,6 +1062,164 @@ fn d2_does_not_name_a_pci_express_error_as_a_reason_to_roll_back() {
     );
 }
 
+/// The modules per channel as D2 names them: four without slot labels are two per channel, three are two on one
+/// channel, and so are three whose bank locators name channels A, A and B.
+#[test]
+fn d2_names_the_modules_per_channel_from_the_count_and_the_channels() {
+    let official = |s: &Snapshot| {
+        d2(
+            Inv(Some(s)),
+            &PlatformFacts::builtin(),
+            today(),
+            &Telemetry::default(),
+        )
+        .evidence
+        .into_iter()
+        .map(|e| e.value)
+        .find(|v| v.contains(" MT/s with "))
+        .unwrap_or_default()
+    };
+    let part = "F5-6000J3040G32GX2-FX5";
+    let four = official(&dimms(part, "3600 MT/s", 4));
+    assert!(four.contains("with 4 modules, two per channel"), "{four}");
+    let three = official(&dimms(part, "3600 MT/s", 3));
+    assert!(
+        three.contains("with 3 modules, two on one channel"),
+        "{three}"
+    );
+    let mut pairs: Vec<(String, String)> = dimms(part, "3600 MT/s", 3)
+        .items()
+        .iter()
+        .map(|i| (i.key.clone(), i.value.clone()))
+        .collect();
+    for (i, bank) in ["P0 CHANNEL A", "P0 CHANNEL A", "P0 CHANNEL B"]
+        .iter()
+        .enumerate()
+    {
+        pairs.push((format!("memory.{i}.bank"), (*bank).to_owned()));
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let banks = official(&snap(&refs));
+    assert!(
+        banks.contains("with 3 modules, two on one channel"),
+        "{banks}"
+    );
+}
+
+/// D2 at its bounds: modules rated at exactly the official speed are no overclock and roll back to JEDEC only; a kit
+/// with EXPO and XMP is named by the profile of the processor's vendor; a module listed with its part number alone
+/// leaves the speed unknown; the ceiling names language models only for a user who runs them.
+#[test]
+fn d2_holds_on_its_bounds_and_names_what_applies() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let mut at_rating = PlatformFacts::builtin();
+    for f in &mut at_rating.memory {
+        f.value.one_dimm_per_channel_mts = 6000;
+    }
+    let item = d2(Inv(Some(&s)), &at_rating, today(), &Telemetry::default());
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.notes
+            .iter()
+            .all(|n| !n.contains("above the CPU's official")),
+        "{:?}",
+        item.notes
+    );
+    assert!(
+        item.actions
+            .iter()
+            .any(|a| a.ends_with("roll back to JEDEC (profile disabled).")),
+        "{:?}",
+        item.actions
+    );
+    let both = |cpu: &str| {
+        d2(
+            Inv(Some(&kit(cpu, "CP2K16G60C36U5B", "16 GiB", "4800 MT/s"))),
+            &PlatformFacts::builtin(),
+            today(),
+            &Telemetry::default(),
+        )
+        .actions
+        .join("\n")
+    };
+    let amd = both("AMD Ryzen 7 7700X 8-Core Processor");
+    assert!(amd.contains("the EXPO profile"), "{amd}");
+    let intel = both("13th Gen Intel(R) Core(TM) i9-13900K");
+    assert!(intel.contains("the XMP profile"), "{intel}");
+    let mut pairs: Vec<(String, String)> = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2)
+        .items()
+        .iter()
+        .filter(|i| i.key != "memory.1.configured_speed")
+        .map(|i| (i.key.clone(), i.value.clone()))
+        .collect();
+    pairs.sort();
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let half = d2(
+        Inv(Some(&snap(&refs))),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(
+        half.summary,
+        "The rated memory profile or the configured speed is not known."
+    );
+    let ceiling = |ai_seconds: u64| {
+        let t = Telemetry {
+            workload_use: Some(crate::advice::inputs::WorkloadUse {
+                ai_seconds,
+                labelled_days: 7,
+                ..crate::advice::inputs::WorkloadUse::default()
+            }),
+            ..Telemetry::default()
+        };
+        d2(Inv(Some(&s)), &PlatformFacts::builtin(), today(), &t)
+            .ceiling
+            .unwrap_or_default()
+    };
+    assert!(!ceiling(0).contains("language models"), "{}", ceiling(0));
+    assert!(ceiling(600).contains("language models"), "{}", ceiling(600));
+}
+
+/// D2 on an AMD processor the CPU table does not list, with an EXPO kit: AM5 is assumed and the SoC voltage is
+/// stated; the SoC item says when the excess never lasted 10 s in a row.
+#[test]
+fn d2_takes_an_unlisted_amd_processor_with_an_expo_kit_for_am5() {
+    let s = kit(
+        "AMD Ryzen 9 9999X Engineering Sample",
+        "F5-6000J3040G32GX2-FX5",
+        "32 GiB",
+        "4800 MT/s",
+    );
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &with_soc(Some(&soc(1.1))),
+    );
+    assert!(
+        item.notes.iter().any(|n| n.contains("SoC voltage")),
+        "{:?}",
+        item.notes
+    );
+    let brief = SocVoltageSummary {
+        sustained_minutes: 0,
+        ..soc(1.35)
+    };
+    let alert = soc_item(Some(&brief)).expect("an alert");
+    let text = format!("{} {}", alert.summary, alert.notes.join(" "));
+    assert!(
+        text.contains("but never for 10 s or more in a row"),
+        "{text}"
+    );
+}
+
 /// 382/T1-09 (BC-3080): the 1.30 V SoC limit is AMD's AM5 guidance; an AM4 card stated a peak against it and pointed
 /// to an item that AM4 never shows.
 #[test]
@@ -1037,6 +1241,38 @@ fn d2_states_the_soc_voltage_limit_only_on_am5() {
         !item.notes.iter().any(|n| n.contains("SoC voltage")),
         "{:?}",
         item.notes
+    );
+}
+
+/// On AM4 the memory controller step keeps its 1:1 check up to 3600 MT/s and leaves the clocks on Auto above it.
+#[test]
+fn d2_on_am4_checks_the_1_to_1_clock_up_to_3600_mts() {
+    let steps = |part: &str| {
+        d2(
+            Inv(Some(&kit(
+                "AMD Ryzen 7 5800X3D 8-Core Processor",
+                part,
+                "16 GiB",
+                "2133 MT/s",
+            ))),
+            &PlatformFacts::builtin(),
+            today(),
+            &Telemetry::default(),
+        )
+        .actions
+        .join("\n")
+    };
+    let at_3600 = steps("F4-3600C16D-32GTZNC");
+    assert!(
+        at_3600.contains("Check in the BIOS that the memory controller runs at the memory clock"),
+        "{at_3600}"
+    );
+    let at_4000 = steps("F4-4000C18D-32GTZR");
+    assert!(
+        at_4000.contains(
+            "At 4000 MT/s, leave the memory controller and Infinity Fabric clocks on Auto"
+        ),
+        "{at_4000}"
     );
 }
 
@@ -1869,6 +2105,195 @@ fn d4_optional_size_once_set_does_not_turn_the_information_into_advice() {
         "{:?}",
         item.notes
     );
+}
+
+/// D4 at its bounds: two checked daily peaks, 60 s of pressure in all, and 60 s checked for a stress tool are enough;
+/// a single peak day and no day left unchecked add no note on them; the size note names the 4 GiB minimum; the
+/// .wslconfig note follows what was read.
+#[test]
+fn d4_holds_on_its_bounds() {
+    let advised = |mode: &str, change: &dyn Fn(&mut MemorySummary)| {
+        let mut t = memory(81_940_000_000, 3_600, 0);
+        if let Some(m) = t.memory.as_mut() {
+            change(m);
+        }
+        d4(Inv(Some(&pagefile(mode, "?:\\pagefile.sys"))), &t)
+    };
+    for (what, change) in [
+        (
+            "two checked days",
+            &(|m: &mut MemorySummary| {
+                m.peak_days = 2;
+                m.peak_days_not_checked = 1;
+            }) as &dyn Fn(&mut MemorySummary),
+        ),
+        ("60 s checked", &|m: &mut MemorySummary| {
+            m.peak_days = 3;
+            m.commit_high_seconds = 70;
+            m.commit_high_not_checked = 10;
+        }),
+        ("60 s", &|m: &mut MemorySummary| m.commit_high_seconds = 60),
+    ] {
+        let item = advised("automatic", change);
+        assert_eq!(item.state, State::Advised, "{what}: {}", item.summary);
+    }
+    let item = advised("automatic", &|_| {});
+    assert!(
+        item.notes.iter().all(|n| !n.starts_with("The peaks of")
+            && !n.starts_with("The typical peak is the second-highest")),
+        "{:?}",
+        item.notes
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("between 4 GiB and the size of the RAM")),
+        "{:?}",
+        item.notes
+    );
+    let wsl = |config: &str| {
+        let s = snap(&[
+            ("pagefile.mode", "automatic"),
+            ("pagefile.config", "?:\\pagefile.sys"),
+            ("wsl.config", config),
+        ]);
+        d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0)).notes
+    };
+    assert!(
+        wsl("sha256:0123abcd")
+            .iter()
+            .any(|n| n.starts_with("A .wslconfig exists (Perfy reads only its hash)"))
+    );
+    assert!(
+        wsl("unreadable")
+            .iter()
+            .any(|n| n == "The .wslconfig state is not known for the interactive user.")
+    );
+}
+
+/// D4's information when the pressure does not recur: a stress run beside 60 s of the PC's own pressure is not the
+/// cause; the days at 90 % count days with seconds only; one daily peak is "its peak".
+#[test]
+fn d4_words_pressure_that_does_not_recur_as_it_was() {
+    let day = |n: i64| Date::of(Timestamp::from_secs(NOW - n * 86_400));
+    let low = |change: &dyn Fn(&mut MemorySummary)| {
+        let t = memory_with(|m| {
+            m.commit_peak_bytes = 40 * GIB_B;
+            change(m);
+        });
+        d4(Inv(Some(&pagefile("automatic", "?:\\pagefile.sys"))), &t)
+    };
+    let stress = low(&|m| {
+        m.commit_high_seconds = 60;
+        m.stress = Some(StressCommit {
+            commit_bytes: gib(249.5),
+            high_seconds: 900,
+            tool: holder("occt.exe", 190),
+        });
+    });
+    assert!(
+        !stress
+            .summary
+            .contains("a stress test, so no page file change is advised"),
+        "{}",
+        stress.summary
+    );
+    let one_day = low(&|m| {
+        m.commit_high_seconds = 120;
+        m.peak_days = 1;
+        m.detail.high_days = vec![(day(2), 120), (day(1), 0)];
+    });
+    assert!(
+        one_day
+            .summary
+            .contains(" on one day only, but its peak is"),
+        "{}",
+        one_day.summary
+    );
+}
+
+/// DEC-204, DEC-205: one episode of 30 s recurs by itself; a page file Windows manages and enlarged is information
+/// with the optional size, one it never enlarged has no such step, and a custom page file gets no optional size;
+/// without a size that clears the pressure, the note says so only for a page file Windows enlarged.
+#[test]
+fn d4_reads_the_recurrence_and_the_page_file_windows_manages() {
+    let day = |n: i64| Date::of(Timestamp::from_secs(NOW - n * 86_400));
+    let start = |n: i64| Timestamp::from_secs(NOW - n * 86_400 - 3_600);
+    let run = |mode: &str, peak: u64, change: &dyn Fn(&mut CommitDetail)| {
+        let t = memory_with(|m| {
+            m.commit_peak_bytes = peak;
+            change(&mut m.detail);
+        });
+        let config = if mode == "custom" {
+            "C:\\pagefile.sys 4096 8192"
+        } else {
+            "?:\\pagefile.sys"
+        };
+        d4(Inv(Some(&pagefile(mode, config))), &t)
+    };
+    let one_episode = run("automatic", 81_940_000_000, &|d| {
+        d.high_days = vec![(day(1), 40)];
+        d.episodes = EpisodeStats::of(&[(start(1), 40)]);
+    });
+    assert_eq!(one_episode.state, State::Advised, "{}", one_episode.summary);
+    let managed = |growths: u32| {
+        move |d: &mut CommitDetail| {
+            d.flat_at_limit_seconds = 0;
+            d.limit_growths = growths;
+        }
+    };
+    let optional = |item: &Item| item.actions.iter().any(|a| a.starts_with("Optional:"));
+    let enlarged = run("automatic", 81_940_000_000, &managed(2));
+    assert!(
+        enlarged
+            .summary
+            .starts_with("Windows enlarged the page file 2 times")
+            && optional(&enlarged),
+        "{}",
+        enlarged.summary
+    );
+    let never = run("automatic", 81_940_000_000, &managed(0));
+    assert!(
+        never
+            .summary
+            .contains("Windows manages the page file and could still enlarge it")
+            && !optional(&never),
+        "{}",
+        never.summary
+    );
+    let short = |d: &mut CommitDetail| {
+        d.flat_at_limit_seconds = 0;
+        d.limit_growths = 2;
+        d.high_days = vec![(day(1), 20)];
+        d.episodes = EpisodeStats::of(&[(start(1), 20)]);
+    };
+    let custom = run("custom", 81_940_000_000, &short);
+    assert!(!optional(&custom), "{:?}", custom.actions);
+    let no_size = |item: &Item| {
+        item.notes
+            .iter()
+            .any(|n| n.starts_with("No custom size is suggested"))
+    };
+    // A peak of 115 GB with 66.09 GB of RAM: no page file up to the size of the RAM clears the pressure, and the
+    // peak is below the unusual one of a stress test or a leak.
+    let beyond = |mode: &str, growths: u32| {
+        let t = memory_with(|m| {
+            m.commit_peak_bytes = 115_000_000_000;
+            m.commit_limit_at_peak_bytes = 120_000_000_000;
+            m.detail.limit_high_max_bytes = 120_000_000_000;
+            short(&mut m.detail);
+            m.detail.limit_growths = growths;
+        });
+        let config = if mode == "custom" {
+            "C:\\pagefile.sys 4096 8192"
+        } else {
+            "?:\\pagefile.sys"
+        };
+        d4(Inv(Some(&pagefile(mode, config))), &t)
+    };
+    assert!(no_size(&beyond("automatic", 2)));
+    assert!(!no_size(&beyond("automatic", 0)));
+    assert!(!no_size(&beyond("custom", 2)));
 }
 
 #[test]
@@ -3201,6 +3626,160 @@ fn d5_does_not_apply_to_single_ccd_or_non_x3d_processors() {
     }
 }
 
+/// CS-C2: two CCDs with the same 32 MiB of L3, or 32 and 16 MiB, show no V-Cache layout (a CCD with V-Cache has at
+/// least 64 MiB), so for an X3D model outside the CPU table which cores have V-Cache stays unknown.
+#[test]
+fn d5_takes_no_ccd_under_64_mib_of_l3_for_v_cache() {
+    for (ccd0, ccd1) in [("33554432", "33554432"), ("33554432", "16777216")] {
+        let pairs = [
+            ("cpu.name", "AMD Ryzen 9 1234X3D"),
+            ("cpu.pkg0.ccd0.l3_bytes", ccd0),
+            ("cpu.pkg0.ccd1.l3_bytes", ccd1),
+        ];
+        let item = d5(Inv(Some(&snap(&pairs))), &[], Timestamp::from_secs(NOW));
+        assert_eq!(
+            item.missing,
+            [
+                "the CCD layout of 1234X3D (not in the CPU facts table, and no L3 size per CCD in the inventory)"
+            ],
+            "{ccd0} {ccd1}"
+        );
+    }
+}
+
+/// D5's history reads each setting's value now: a power plan, a V-Cache driver and Game Mode that are good again are
+/// said to be so.
+#[test]
+fn d5_history_says_a_setting_is_good_again() {
+    let at = Timestamp::from_secs(NOW - 86_400);
+    let change = |key: &str, old: &str, new: &str| ChangeEvent {
+        at,
+        key: key.to_owned(),
+        old: Some(old.to_owned()),
+        new: Some(new.to_owned()),
+    };
+    let s = x3d(
+        "AMD Ryzen 9 9950X3D 16-Core Processor",
+        "Balanced",
+        "running",
+        "on",
+    );
+    let item = d5(
+        Inv(Some(&s)),
+        &[
+            change("power.plan", "Balanced", "High performance"),
+            change("x3d.driver", "1.0.0.12", "absent"),
+            change("game_mode", "on", "off"),
+        ],
+        Timestamp::from_secs(NOW),
+    );
+    for again in ["is Balanced again", "is present again", "is on again"] {
+        assert!(
+            item.notes.iter().any(|n| n.contains(again)),
+            "{again}: {:?}",
+            item.notes
+        );
+    }
+}
+
+/// D3 reads Re-Size BAR as the inventory states it: off with no BAR size read is off, an unknown state with a BAR as
+/// large as the graphics memory is not off; the summary sizes the window it names (1.0 GiB) and names none as large as
+/// the graphics memory.
+#[test]
+fn d3_reads_the_state_and_the_window_as_they_are() {
+    let off_no_bar = snap(&[
+        ("gpu.count", "1"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.vram", "16 GiB"),
+        ("gpu.0.resizable_bar", "off"),
+    ]);
+    assert_eq!(d3(Inv(Some(&off_no_bar)), &[]).state, State::Advised);
+    assert_ne!(
+        d3(Inv(Some(&gpus("16188.5 MiB", "unknown"))), &[]).state,
+        State::Advised
+    );
+    let gib = d3(Inv(Some(&gpus("1 GiB", "off"))), &[]);
+    assert!(
+        gib.summary.contains("reaches only 1.0 GiB of its"),
+        "{}",
+        gib.summary
+    );
+    let whole = d3(Inv(Some(&gpus("16188.5 MiB", "off"))), &[]);
+    assert!(!whole.summary.contains("reaches only"), "{}", whole.summary);
+}
+
+/// The primary GPU of two equal discrete cards is the first (PG-06, ties: the lower index).
+#[test]
+fn the_primary_gpu_of_two_equal_cards_is_the_first() {
+    let s = snap(&[
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.vram", "16 GiB"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.1.kind", "discrete"),
+        ("gpu.1.vram", "16 GiB"),
+        ("gpu.1.device", "10de:2684"),
+    ]);
+    assert_eq!(primary_gpu_device(Inv(Some(&s))), Some("1002:7550"));
+}
+
+/// 249 (AR-07): D1 on a laptop cites what tells it is one: the lid, battery and chassis keys read, else the CPU table's
+/// laptop row.
+#[test]
+fn d1_on_a_laptop_cites_what_tells_it_is_one() {
+    let with = |extra: &[(&str, &str)]| {
+        let mut pairs = vec![
+            ("bios.version", "1.A50"),
+            ("bios.date", "2025-02-14"),
+            ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+            ("cpu.microcode", "0x0B404027"),
+        ];
+        pairs.extend_from_slice(extra);
+        d1(Inv(Some(&snap(&pairs))), &pinned(), today())
+    };
+    let lid = with(&[
+        ("system.lid", "yes"),
+        ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+    ]);
+    assert!(
+        keys(&lid).contains(&"system.lid") && !keys(&lid).contains(&"cpu.name"),
+        "{:?}",
+        keys(&lid)
+    );
+    let row = with(&[("cpu.name", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz")]);
+    assert!(
+        row.evidence.iter().any(|e| e.value.contains(", mobile)")),
+        "{:?}",
+        row.evidence
+    );
+}
+
+/// A CRC count that rose once on a drive with no SMR fact is watched (248: one rise is a note, two advise).
+#[test]
+fn d6_watches_a_crc_count_that_rose_once() {
+    let t = Telemetry {
+        disks: vec![DiskSummary {
+            model: "WDC WD40EFZX-68AWUN0".to_owned(),
+            protocol: DiskProtocol::Ata,
+            crc_errors: Some(CounterSpan {
+                first: 3,
+                first_at: Timestamp::from_secs(NOW - 3 * 86_400),
+                last: 4,
+                last_at: Timestamp::from_secs(NOW),
+                rises: 1,
+                last_rise_at: Some(Timestamp::from_secs(NOW - 86_400)),
+            }),
+        }],
+        ..Telemetry::default()
+    };
+    let item = d6(Inv(None), &t, &PlatformFacts::builtin(), today());
+    assert_eq!(
+        item.state,
+        State::Watching { until: None },
+        "{}",
+        item.summary
+    );
+}
+
 // --- D6 ---
 
 fn hdd(first: u64, last: u64) -> Telemetry {
@@ -3665,6 +4244,10 @@ fn d8_names_who_can_write_from_the_trustee() {
         (
             "writable by non-admins: Guests (0x001301BF)",
             "guest accounts",
+        ),
+        (
+            "writable by non-admins: All Application Packages (0x001301BF)",
+            "Store apps",
         ),
     ] {
         let s = path(&[acl]);
@@ -4161,5 +4744,101 @@ fn d4_gives_the_same_verdict_when_a_stopped_period_widens_its_window() {
             around_a_stop.confidence,
             &around_a_stop.actions
         )
+    );
+}
+
+/// D8's step removes the entry of the trustee that may write by its well-known SID, or by a SID the collector wrote
+/// as such; an account Perfy does not name is removed through the folder's Security tab.
+#[test]
+fn d8_removes_each_writer_by_its_sid() {
+    for (trustee, sid) in [
+        ("Everyone", "S-1-1-0"),
+        ("Guests", "S-1-5-32-546"),
+        ("Interactive", "S-1-5-4"),
+        ("Creator Owner", "S-1-3-0"),
+        ("All Application Packages", "S-1-15-2-1"),
+        ("S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1001"),
+    ] {
+        let acl = format!("writable by non-admins: {trustee} (0x001301BF)");
+        let item = d8(Inv(Some(&path(&[acl.as_str()]))));
+        assert!(
+            item.actions
+                .iter()
+                .any(|a| a.contains(&format!("/remove:g \"*{sid}\""))),
+            "{trustee}: {:?}",
+            item.actions
+        );
+    }
+    let item = d8(Inv(Some(&path(&[
+        "writable by non-admins: a local or domain account (0x001301BF)",
+    ]))));
+    assert!(
+        item.actions.iter().any(|a| a.starts_with(
+            "Remove the account that may write from the folder's Properties, Security tab"
+        )),
+        "{:?}",
+        item.actions
+    );
+    assert!(item.actions.iter().all(|a| !a.contains("/remove:g")));
+}
+
+/// D8's texts for the entries it cannot check, the trustees of a parent folder, and the missing folders it could not
+/// check or only services can create.
+#[test]
+fn d8_words_what_it_could_not_check_and_who_can_create_a_folder() {
+    let device = d8(Inv(Some(&path(&["device path: not checked"]))));
+    assert_eq!(
+        device.summary,
+        "1 machine PATH entry is not an absolute drive path and was not checked."
+    );
+    let network = d8(Inv(Some(&path(&["network path: not checked"]))));
+    assert_eq!(
+        (network.state, network.confidence),
+        (State::Advised, Some(ConfidenceClass::Medium))
+    );
+    for (acl, whom) in [
+        (
+            "creatable by non-admins: NULL DACL",
+            "everyone (it has no access list)",
+        ),
+        (
+            "creatable by non-admins: no owner",
+            "accounts other than administrators (it has no owner)",
+        ),
+    ] {
+        let item = d8(Inv(Some(&missing_folder(
+            "C:\\Tools\\bin",
+            Some(("C:\\Tools", acl)),
+        ))));
+        assert!(
+            item.actions
+                .iter()
+                .any(|a| a.contains(&format!("C:\\Tools lets {whom} create it"))),
+            "{acl}: {:?}",
+            item.actions
+        );
+    }
+    let unchecked = d8(Inv(Some(&missing_folder("Q:\\bin", None))));
+    assert!(
+        unchecked
+            .summary
+            .contains("whether a non-administrator can create it was not checked"),
+        "{}",
+        unchecked.summary
+    );
+    let service = d8(Inv(Some(&missing_folder(
+        "C:\\ProgramData\\Vendor\\bin",
+        Some((
+            "C:\\ProgramData\\Vendor",
+            "creatable by service accounts only: S-1-5-80-1-2-3-4-5",
+        )),
+    ))));
+    assert!(
+        service
+            .notes
+            .iter()
+            .any(|n| n.contains("only that service's own code")),
+        "{:?}",
+        service.notes
     );
 }

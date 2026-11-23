@@ -966,6 +966,16 @@ mod tests {
         assert_eq!(s.recent_peak_volts, Some(1.18));
     }
 
+    /// The sensor reads in steps, so a peak recurs: the time is the first reading of it.
+    #[test]
+    fn a_recurring_peak_keeps_its_first_time() {
+        let mut fold = SocFold::new(at(5, 0));
+        clean(&mut fold, 0, 1, 1.32);
+        clean(&mut fold, 3, 1, 1.32);
+        let s = fold.finish().expect("a summary");
+        assert_eq!((s.peak_volts, s.peak_at), (1.32, at(0, 1)));
+    }
+
     /// 250 (DEC-209): a single sample above 1.30 V and a run shorter than 10 s make no sustained minute; two runs of
     /// 10 s in two minutes make two; a run inside a left-out hour makes none.
     #[test]

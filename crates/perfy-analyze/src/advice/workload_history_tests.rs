@@ -473,3 +473,100 @@ fn non_finite_and_other_workload_headroom_days_are_left_out() {
     });
     assert_eq!(headroom_trend(&days, Workload::Game), None);
 }
+
+/// Six days of two hours of `w`, each set by `set` (the day, whether it is in the later half).
+fn six_days_of(w: Workload, set: impl Fn(&mut DayAggregate, bool)) -> Vec<DayAggregate> {
+    (0..6)
+        .map(|i| {
+            let mut d = DayAggregate {
+                workload: w,
+                dominant: Vec::new(),
+                ..game(6 - i, 7_200, 0)
+            };
+            set(&mut d, i >= 3);
+            d
+        })
+        .collect()
+}
+
+/// The VR encoder, AI and RENDER rules have the trend of their own condition.
+#[test]
+fn the_vr_ai_and_render_rules_trend_their_own_condition() {
+    let held = |late: bool| if late { 3_600 } else { 0 };
+    let encoder = six_days_of(Workload::Vr, |d, late| {
+        d.tags = vec![(Tag::EncoderBound, held(late))]
+    });
+    let vram = |w| {
+        six_days_of(w, |d, late| {
+            d.on = vec![(
+                ResourceRef::new(ResourceKind::Vram, "1002:7550"),
+                held(late),
+            )];
+        })
+    };
+    let dominant = |k| {
+        six_days_of(Workload::Render, move |d, late| {
+            d.dominant = vec![(ResourceRef::new(k, "x"), held(late))];
+        })
+    };
+    for (days, w, rule, name) in [
+        (
+            encoder,
+            Workload::Vr,
+            RuleKey::VrEncoder,
+            "video encoder limit 0 %",
+        ),
+        (
+            vram(Workload::Ai),
+            Workload::Ai,
+            RuleKey::AiVram,
+            "graphics memory under pressure 0 %",
+        ),
+        (
+            dominant(ResourceKind::CpuAll),
+            Workload::Render,
+            RuleKey::RenderCpu,
+            "all-core limit 0 %",
+        ),
+        (
+            dominant(ResourceKind::Gpu),
+            Workload::Render,
+            RuleKey::RenderGpu,
+            "GPU limit 0 %",
+        ),
+        (
+            vram(Workload::Render),
+            Workload::Render,
+            RuleKey::RenderVram,
+            "graphics memory under pressure 0 %",
+        ),
+    ] {
+        let t = trend(&days, w, rule).unwrap_or_default();
+        assert!(t.contains(name) && t.ends_with("rising."), "{rule:?}: {t}");
+    }
+}
+
+/// The hard-disk condition counts a hard disk only; a day without seconds of the workload is no day of the trend;
+/// halves of exactly one hour are enough.
+#[test]
+fn the_trend_counts_hard_disks_days_with_seconds_and_halves_of_an_hour() {
+    let nvme = six_days_of(Workload::Game, |d, late| {
+        d.dominant = vec![(
+            ResourceRef::disk("nvme", Some(Media::Nvme)),
+            if late { 3_600 } else { 0 },
+        )];
+    });
+    let t = trend(&nvme, Workload::Game, RuleKey::GameDisk).unwrap_or_default();
+    assert!(
+        t.contains("hard disk limit 0 %") && t.ends_with("steady."),
+        "{t}"
+    );
+    let mut with_empty = six_days(1_440, 3_600);
+    with_empty.insert(0, game(9, 0, 0));
+    assert_eq!(
+        trend(&with_empty, Workload::Game, RuleKey::GameGpu),
+        trend(&six_days(1_440, 3_600), Workload::Game, RuleKey::GameGpu)
+    );
+    let hour: Vec<DayAggregate> = (0..4).map(|i| game(4 - i, 1_800, 900)).collect();
+    assert!(trend(&hour, Workload::Game, RuleKey::GameGpu).is_some());
+}

@@ -1721,3 +1721,142 @@ fn slow_d3_and_the_stability_watch_stay_fast_over_10000_change_events() {
         assert!(watch.is_none(), "{field}: a value not read starts no watch");
     }
 }
+
+/// #85: a module that moved to index 0 when the module before it was removed is compared by its slot: its speed rose
+/// from 6000 to 6200 MT/s although the speed at index 0 fell, so the time of the slot label change starts the watch.
+#[test]
+fn a_slot_label_change_lets_a_moved_module_start_the_watch() {
+    let s = snap(&[
+        ("memory.0.locator", "DIMMB1"),
+        ("memory.0.configured_speed", "6200 MT/s"),
+    ]);
+    let changes = [
+        change(1, "memory.0.locator", Some("DIMMA1"), Some("DIMMB1")),
+        change(
+            1,
+            "memory.0.configured_speed",
+            Some("6400 MT/s"),
+            Some("6200 MT/s"),
+        ),
+        change(1, "memory.1.locator", Some("DIMMB1"), None),
+        change(1, "memory.1.configured_speed", Some("6000 MT/s"), None),
+    ];
+    assert!(
+        stability_watch(
+            Some(&s),
+            &changes,
+            Some(&quiet()),
+            Timestamp::from_secs(NOW)
+        )
+        .is_some()
+    );
+}
+
+/// A speed change whose old value does not parse cannot be told a rise: it starts the watch.
+#[test]
+fn a_speed_change_from_an_unreadable_value_starts_the_watch() {
+    let c = change(
+        1,
+        "memory.0.configured_speed",
+        Some("Unknown"),
+        Some("6000 MT/s"),
+    );
+    assert!(stability_watch(None, &[c], Some(&quiet()), Timestamp::from_secs(NOW)).is_some());
+}
+
+/// After a BIOS change: an unchanged microcode is said; VBS or HVCI alone that stopped gets its own step; a setting
+/// read only after the change is compared, not counted as not checked.
+#[test]
+fn post_bios_says_what_each_setting_did() {
+    let flash = change(1, "bios.version", Some("1.A50"), Some("1.A93"));
+    let s = snap(&[("bios.version", "1.A93"), ("cpu.microcode", "0x0B404032")]);
+    let item = post_bios_at(Some(&s), std::slice::from_ref(&flash)).expect("a BIOS change");
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n == "The microcode did not change with this BIOS."),
+        "{:?}",
+        item.notes
+    );
+    // Without GPU or memory keys, neither the Resizable BAR state nor the memory speed was compared.
+    assert_eq!(
+        item.summary,
+        "No regression after the BIOS change on 2026-10-03. Compared: the microcode."
+    );
+    // A module listed by its slot label alone, gone after the change, is named by that label.
+    let s = snap(&[
+        ("bios.version", "1.A93"),
+        ("memory.0.locator", "DIMMA2"),
+        ("memory.0.configured_speed", "6000 MT/s"),
+    ]);
+    let changes = [
+        change(2, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(1, "memory.1.locator", Some("DIMMB2"), None),
+        change(1, "memory.1.configured_speed", Some("6000 MT/s"), None),
+    ];
+    let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
+    assert!(
+        item.notes.iter().any(|n| n.contains("in DIMMB2")),
+        "{:?}",
+        item.notes
+    );
+    for (key, step) in [
+        (
+            "vbs.state",
+            "Virtualization-based security (VBS) no longer runs",
+        ),
+        ("hvci.state", "Memory integrity (HVCI) no longer runs"),
+    ] {
+        let s = snap(&[("bios.version", "1.A93"), (key, "off")]);
+        let changes = [flash.clone(), change(1, key, Some("running"), Some("off"))];
+        let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
+        assert!(
+            item.actions.iter().any(|a| a.starts_with(step)),
+            "{key}: {:?}",
+            item.actions
+        );
+    }
+    let s = snap(&[("bios.version", "1.A93"), ("vbs.state", "running")]);
+    let changes = [
+        change(2, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(1, "vbs.state", None, Some("running")),
+    ];
+    let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
+    assert!(
+        item.evidence
+            .iter()
+            .any(|e| e.value == "(absent) before, running now"),
+        "{:?}",
+        item.evidence
+    );
+}
+
+/// D5's history: a V-Cache driver removed is a regression, a driver update is none, and nothing after the time of the
+/// evaluation counts; a driver or Game Mode good again is said.
+#[test]
+fn x3d_history_reads_the_driver_and_game_mode_as_they_are() {
+    let now = Timestamp::from_secs(NOW);
+    let driver = |old: &str, new: &str| {
+        x3d_history(&[change(1, "x3d.driver", Some(old), Some(new))], now).len()
+    };
+    assert_eq!(driver("1.0", "absent"), 1);
+    assert_eq!(driver("1.0", "1.1"), 0, "an update");
+    assert!(
+        x3d_history(&[change(-1, "game_mode", Some("on"), Some("off"))], now).is_empty(),
+        "after the evaluation"
+    );
+    let notes = |c: ChangeEvent, value_now: &'static str| {
+        let history = x3d_history(&[c], now);
+        let mut item = Item::new(RuleId::D5, Check::DayZero, State::Ok, "");
+        x3d_merge_history(&mut item, &history, |_| Some(value_now));
+        item.notes.join("\n")
+    };
+    let removed = notes(change(1, "x3d.driver", Some("1.0"), Some("absent")), "1.0");
+    assert!(
+        removed.starts_with("The V-Cache driver was removed on")
+            && removed.contains("is present again"),
+        "{removed}"
+    );
+    let off = notes(change(1, "game_mode", Some("on"), Some("off")), "on");
+    assert!(off.contains("is on again"), "{off}");
+}
