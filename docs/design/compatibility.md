@@ -1,6 +1,6 @@
 # Hardware compatibility without owning the hardware
 
-How Perfy grows from the reference desktop (Ryzen 9 9950X3D, RX 9070, MSI NCT6687D-R board) to NVIDIA and Intel GPUs, Intel
+How Perfy grows from the development PC (an all-AMD desktop) to NVIDIA and Intel GPUs, Intel
 CPUs, other AMD generations and other boards, when the developer cannot buy test hardware. Coverage comes in layers
 (vendor-neutral first), and each layer has a way to be tested here: fakes at Perfy's own boundaries, fixtures from
 public register dumps and user reports, short paid cloud sessions, and testers.

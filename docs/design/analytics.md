@@ -80,7 +80,7 @@ Sources, placement and cadences are specified in [sensors.md](sensors.md); this 
 Adapters: the classifier evaluates GPU and VRAM for adapters kept by the D3DKMT type filter (RenderSupported set,
 SoftwareDevice and IndirectDisplayDevice clear), which excludes the Meta virtual monitor. A size filter is not used:
 the virtual adapter reports the dGPU's dedicated size. The VRAM denominator is the D3DKMT dedicated segment size
-(16 974 905 344 B for the RX 9070), not the registry `qwMemorySize` (17 095 983 104 B).
+(16 974 905 344 B for the development PC's 16 GiB card), not the registry `qwMemorySize` (17 095 983 104 B).
 
 ### 3.1 Input mapping (M6b)
 
@@ -313,7 +313,7 @@ uses `Lc` = 35 ms. A disk of unknown class is scored with the HDD formula.
   `Video Codec*`, `Video Encode*` and `Video Decode*`; `Video JPEG*`, `Security*`, `Timer*` and the rest are Other),
   per adapter and per process. The overall utilisation `gpu.util` has up to three sources: PDH's is the busiest
   engine of any class (the Task Manager rule, so the Video Codec and Copy engines too), ADLX's `GPUUsage` and NVML's
-  `utilization.gpu` count the graphics and compute work only. Measured on the RX 9070 XT of this desktop
+  `utilization.gpu` count the graphics and compute work only. Measured on the development PC's graphics card
   (2026-11-22, a hardware HEVC encode with ffmpeg's AMF encoder): PDH Video Codec .85-.91 and 3D .013 against ADLX
   .04-.08; with the encoder saturated, PDH's `Video Codec Engine` read about 196 % on the encode's own instance
   (above the plausible 105 %, so neither that class nor PDH's overall reading reached the classifier; BC-3144) and
@@ -362,8 +362,8 @@ can fix, so VRAM stays the dominant without relying on the tie order. For the st
 
 ### 5.5 Disks
 
-- C: is the WD_BLACK SN850X (NVMe; datasheet up to 7 300 / 6 600 MB/s); D: is the WDC WD80EAAZ SMR HDD
-  ("Games"). Device class comes from the storage descriptors.
+- On the development PC, C: is an NVMe SSD and D: an SMR hard disk ("Games"). Device class comes from the storage
+  descriptors.
 - `C_obs` for NVMe = max(30-day P99.9 of 5-second throughput, datasheet value).
 - Microsoft's ladder for context: < 2 ms excellent, 2-5 ms very good, 6-15 ms good, 16-100 ms poor, 100-500 ms bad;
   10-15 ms per transfer is the I/O bottleneck threshold, and a spike lasting ≥ 1 min counts as a plateau [MS].
@@ -1036,7 +1036,7 @@ reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §
 | F18 | i9-13900K all-core at 125 W, broker bits power limit + PL1 | CPU_ALL + `pl1_limit`, no `probable_power_limit` |
 | F19 | i9-13900K all-core at 240 W without the broker, clock 5.5 → 4.84 GHz after 20 s; variant 5.5 → 5.335 GHz (Thermal Velocity Boost, 3 %) | `probable_power_limit` (inferred); the variant none |
 | CS-F01 | i9-13900K all-core at 240 W, steady clock, no limit data | CPU_ALL, no power tag (the 200 W prior set `probable_power_limit`) |
-| F20 | Ryzen 9 7950X (two CCDs, no V-Cache): a game with CCD busy .40 and .35 | `ccd_split_game`, never `x3d_misplaced`; none on the 9950X3D |
+| F20 | Ryzen 9 7950X (two CCDs, no V-Cache): a game with CCD busy .40 and .35 | `ccd_split_game`, never `x3d_misplaced`; none on a processor with V-Cache on one of two CCDs |
 | F21 | i9-13900K at a light load, PROCHOT without the thermal bit | `prochot`, no `thermal_limit` |
 
 M6a status: every fixture is a synthetic input built from plain values in `crates/perfy-analyze/tests/fixtures.rs`,

@@ -228,7 +228,8 @@ identities ([bug-classes.md](bug-classes.md), BC-04).
   artefacts (MSI tables, summary information and payload; binaries can embed local paths):
   `cargo xtask leakcheck --artefacts <package or folder>...` reads a package stream by stream and expands its cabinets.
   It also refuses the private terms of `%LOCALAPPDATA%\Perfy-dev\private-terms.txt` (personal activity, kept outside
-  the repository; terms under 9 characters match as whole tokens), and `cargo xtask leakcheck --message <file>`
+  the repository; terms under 9 characters match as whole tokens; a `doc: <term>` line applies only to documents
+  and commit messages, [publishing.md](publishing.md#1-rules)), and `cargo xtask leakcheck --message <file>`
   checks a commit message the same way. The commit-msg hook `scripts/dev/git-hooks/commit-msg` runs that check on every
   commit once copied to `.git/hooks/commit-msg` (one copy serves every worktree; no git configuration changes).
 - **Fixture locations**: replay traces in `tests/fixtures/traces/` with a README giving origin, date, scenario and

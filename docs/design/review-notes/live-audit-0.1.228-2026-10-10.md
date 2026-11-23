@@ -215,13 +215,13 @@ LB-17 Polish | Now, History, Settings | Units outside the Settings list and GPU 
   - History writes "0 bit/s" (L-history-05). Settings lists "kbit/s, Mbit/s, Gbit/s" for network throughput and
     "GHz (MHz in the per-core table)" for clocks.
   - Operation rates mix "3.0 /s", "0.0 /s" and "933 /s" in one column (L-now-04).
-- Evidence: export gpu.clock gpu/1002:7550 (adlx) 13:10:30Z-13:14:40Z: 250 rows, min 0, median 48 MHz, max 110 MHz.
+- Evidence: export gpu.clock of the graphics card (adlx) 13:10:30Z-13:14:40Z: 250 rows, min 0, median 48 MHz, max 110 MHz.
 - Fix: write MHz below 1 GHz and say so in Settings; add "bit/s below 1 kbit/s" to the Settings list; write
   operation rates as integers (one decimal below 10 /s at most).
 
 LB-18 Polish | Now | Two duty values for one pump, and a duty without a fan
 - What: the fan table shows "PUMP_SYS1 1 560 rpm, Duty 96 %". The cooler block shows "Pump 1 560 rpm, Pump duty
-  35 %". "CPU_FAN1 no fan detected" shows "Duty 100 %". Nothing says which duty drives the pump. That the Kraken sets
+  35 %". "CPU_FAN1 no fan detected" shows "Duty 100 %". Nothing says which duty drives the pump. That the AIO cooler sets
   its own pump speed and ignores the header output is inferred *(unverified)*.
 - Evidence: L-now-08 and L-now-09.
 - Location: pages/now/cards.rs (board fan table and cooler block).
@@ -268,7 +268,7 @@ Fixes confirmed in this run (0.1.228, dc6795b)
 - Also seen: BC-375 names the device in the limiters ("GPU <graphics card name> 56.1 %", L-advice-03). The Limiter
   line is on Now. All 18 sources are Ok, and the "Reads" counts are plausible: 467 for the per-second sources at an
   uptime of 7 min 43 s (L-sensors-02). Drive letters and device names appear on Now, History, Timeline and Sensors.
-  The agent-fed rows are present: GPU via ADLX, Kraken (coolant 38.9 C, pump 1 560 rpm), board sensors via PawnIO,
+  The agent-fed rows are present: GPU via ADLX, the AIO cooler (coolant 38.9 C, pump 1 560 rpm), board sensors via PawnIO,
   CCD and DIMM temperatures.
 
 Not fixed and not visible in this run (state not reached): LA-05 (the Tctl bar is not drawn in the narrow form; the

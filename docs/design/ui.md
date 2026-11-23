@@ -240,7 +240,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_tiles`). The hardware-support notice is one row: dot, text, then "Show hardware support" and "Dismiss" at its
   right; the text wraps in the room left of the buttons. Test: `ui_now`
   `the_status_is_one_line_on_a_wide_page_and_two_below`.
-- The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>   <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover text), one of two drives of one model "Disk WD_BLACK SN850X 4000GB #2 (NVMe)", an adapter without an alias "Network adapter 2" (its place among the catalogue's adapters; BC-3041); idle "Workload: none   Not limited (idle)", unconstrained "Not limited", capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this second. See Bottlenecks for its history." The line's hover text gives the classifier's codes ("Dominant resource: Disk (DISK)") and the device's name ("Device: D: ST8000DM004-2CX188 (HDD)", the model of a drive the inventory does not list), never the entity key, which holds a drive's serial number (item 302, BC-2999).
+- The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>   <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover text), one of two drives of one model "Disk <model> #2 (NVMe)", an adapter without an alias "Network adapter 2" (its place among the catalogue's adapters; BC-3041); idle "Workload: none   Not limited (idle)", unconstrained "Not limited", capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this second. See Bottlenecks for its history." The line's hover text gives the classifier's codes ("Dominant resource: Disk (DISK)") and the device's name ("Device: D: <model> (HDD)", the model of a drive the inventory does not list), never the entity key, which holds a drive's serial number (item 302, BC-2999).
 - Limiter and share codes name their device wherever they are shown (lanes, verdicts, Sessions & events, Compare, Advice, the legend of Measurements' lanes item; `glossary::share_name_with`): a GPU by its inventory name, a drive by its letters, model and medium (letters only when the inventory lists one disk of that model: a code names a model, which the classifier writes once for two drives of one model, and the inventory, without serial numbers, cannot say which holds which letters; BC-3041). A network code of the Timeline and Sessions & events (lanes, verdicts, the legend of Measurements' lanes item) carries the first 8 hex digits of the adapter's GUID (`NET {65616a6e...}`, the only shape read so): it names the adapter by its alias, found by those digits ("Network Wi-Fi"), else by its place among the catalogue's adapters, "Network adapter 2", as Measurements, the lanes and Components number it (BC-3041; it read "Network"), else "Network", never the digits (item 302, BC-2999), and its code in a hover text is "NET" alone (DEC-218, `glossary::shown_code`: a network code whose instance starts with a brace never shows it; a lane's hover text read "Network Wi-Fi (NET {65616a6e...}): ..."). A network code of Compare and Advice carries the adapter's kind, Wi-Fi or wired (`NET Wi-Fi`), no digits, and keeps it: "Network Wi-Fi", "Network wired". A device the inventory does not name reads as its resource ("GPU", "Network"), the code in the hover text, and two network lanes that would read the same are numbered by the adapters' places among the catalogue's adapters, the numbers Measurements, the score lanes and the Explain rows give them ("Network adapter 2", "Network adapter 3"; their order in the list without a catalogue). `perfy report` never names an adapter by its alias, the user's free text (CR-R10-F01): an Advice limiter keeps its kind ("Network Wi-Fi").
 - Workloads read by their plain names everywhere the user sees them (DEC-129): Gaming, Compiling, Local AI, VR, Virtual machine, Media, General use (`glossary::workload`); the codes stay in hover texts and Explain.
 - Where several sources measure one quantity, Now shows the preferred source's value with no note and the others in the hover text. Sources are compared (DEC-127) only for temperatures, VRAM and voltages, never utilisation, over 60-second means with 3 °C, 5 % or 64 MiB, and 3 % as tolerances; a gap that lasts the whole window is reported on Components, in the row of the component it belongs to ("Sources that differ" under What Perfy reads: both sources, both values, §3.6), never on Now.
@@ -313,7 +313,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   title in the medium weight and the weak colour, the number in the semibold weight from the look's title size, 26
   points, down to 22, 19, 16 and 14 where it does not fit): CPU total and per-CCD load
   (CCD0 V-Cache vs CCD1), effective clocks, temperature, package power; GPU load, temperatures, power, VRAM of 16 GB;
-  RAM used, available and commit; per-drive throughput, active time and latency (SN850X, WD80EAAZ); network; fans
+  RAM used, available and commit; per-drive throughput, active time and latency; network; fans
   and coolant. A tile's usage bar (4 points; Memory, GPU VRAM) spans the tile's inner width (the frame's width minus
   its padding), at every tile width including the wrapped layout, and keeps that width and height while values change
   (TILE-SPARK-WIDTH). A value of a tile that is not current (an input with no sample for more than 2.5 periods, or
@@ -624,9 +624,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   does not make a GPU that reports absent): "AMD Radeon 780M Graphics (integrated, not present)", "USB Ethernet (not
   present)" in the Measurements legends, Components, About and the accessible names; one whose series
   still report has the name without the mark. Without a last-known name (an older service, an empty store, a failed
-  read) a GPU is named by its PCI ids, "AMD GPU 1002:13C0 (not present)", and an adapter keeps "Network adapter N".
+  read) a GPU is named by its PCI ids, "AMD GPU 1002:<device id> (not present)", and an adapter keeps "Network adapter N".
   Now's "Not connected:" line already says the device is gone and drops the mark: "Not connected: AMD Radeon 780M
-  Graphics" (the name as Now heads a GPU), else "Not connected: AMD GPU 1002:13C0". Limiter names of an earlier time
+  Graphics" (the name as Now heads a GPU), else "Not connected: AMD GPU 1002:<device id>". Limiter names of an earlier time
   (Timeline, Advice, Compare, reports) and the Explain trace name a gone GPU by its last-known name too.
 - Views (D10, DEC-134, `pages/history/views.rs`): a "View" row above the charts with Overview (the Bottlenecks lanes
   item, then the default charts; item 298) and six views, each named by the question it answers: What limited my
@@ -1085,7 +1085,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "Updating", until the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
   name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid
   dominant, light on; its name's hover text gives the full name and the code, never an identifier: "Network Wi-Fi
-  (NET): ...", "GPU AMD Radeon RX 9070 (GPU 1002:7550): ...", DEC-218), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
+  (NET): ...", "GPU <card name> (GPU 1002:<device id>): ...", DEC-218), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
   in flight); Left and Right move by run, Shift by episode (the panel follows each step), End returns to now and
   drops the selected second. The selected second is the shared one (item 297, §3.2): a second selected from
@@ -1106,7 +1106,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     covering session, which it opens, else on the run's span, "Bottlenecks selection" in its range row); the full
     actions are their hover texts.
   - "Explain workload" ("Workload: Compiling"; "Workload: none" while idle or without a workload, as Now's limiter
-    line), "Explain verdict" ("Limited by: GPU AMD Radeon RX 9070, high confidence (86 %)", "Capped by vsync, ...",
+    line), "Explain verdict" ("Limited by: GPU <card name>, high confidence (86 %)", "Capped by vsync, ...",
     "Not limited, ...", "Not limited (idle), ..."; the resources also on in its hover text), "Explain tags" ("Tags:
     ...", when the run has tags) and "Explain reason" ("Reason: tie broken by priority", only when a limited
     second's reason is not the highest score).
@@ -1134,9 +1134,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     valued "0.97, limiter", with the same words on hover. A resource is named as the Limited by lane and the verdict
     name its device (item 302, BC-2999, `scores::resource_names`): the kind alone when one resource of that kind
     is listed that second (item 323: an integrated GPU without a score does not count), else a drive the inventory lists with letters by its letters and medium ("Disk D: (HDD)", as its
-    lane, LD-08) and any other device by its name ("GPU AMD Radeon RX 9070", "Network Wi-Fi"); the hover text gives
-    the full name ("Disk D: ST8000DM004-2CX188 (HDD)"), a drive the inventory does not list by the model its key
-    holds ("Disk CBM Flash Disk"), a device known by identifiers only by its PCI ids ("GPU 1002:7550") or its place
+    lane, LD-08) and any other device by its name ("GPU <card name>", "Network Wi-Fi"); the hover text gives
+    the full name ("Disk D: <model> (HDD)"), a drive the inventory does not list by the model its key
+    holds ("Disk CBM Flash Disk"), a device known by identifiers only by its PCI ids ("GPU 1002:<device id>") or its place
     among those of its kind ("Disk 2"), an adapter by its place among the catalogue's adapters, the number
     Measurements and the resource lanes give it ("Network adapter 2"; its place in the list without a catalogue);
     never by the entity key, which holds a drive's escaped model and
@@ -1381,7 +1381,7 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
     hold after them (`sensors::inventory_groups_with`, BC-3041; the inventory's order, by GUID, gave "Network adapter
     1" to another adapter than its live values). Under Storage's rows, for a model the inventory lists two or more
     times while the catalogue numbers its drives, one weak line, "Storage drives of one model": "Which of
-    WD_BLACK SN850X 4000GB #1 and #2 holds which drive letters is not known: the inventory reads no serial number."
+    <model> #1 and #2 holds which drive letters is not known: the inventory reads no serial number."
     (`components::unmatched_text`, review m1: the rows "Disk 1" and "Disk 2" are the inventory's, by letter, and
     cannot be matched to the numbers the live values and every other page give).
   - Live values: the name, latest value and the 15-minute minimum and maximum, in fixed-width cells under
@@ -1396,7 +1396,7 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
     or a lifetime error counter that grew over the 15 minutes shows a dot and the cause; a drive that reports health
     and shows none says so, in neutral. Each line starts with its drive ("WDC WD80EAZZ-00BKLB0: no warning, ..."),
     so that two drives never read the same line (LE-23; two drives of one model by their numbers among the
-    catalogue's drives of that model, "WD_BLACK SN850X 4000GB #2 (NVMe)", as every page names them, BC-3041). Without
+    catalogue's drives of that model, "<model> #2 (NVMe)", as every page names them, BC-3041). Without
     any: "No live values."
   - What Perfy reads (`components::reads`): the component's Hardware support lines (§3.8.1, `<support name> support,
     line N`; "Perfy reads everything it has for this component." when Supported without a line) and its "Why?"
@@ -1545,7 +1545,7 @@ over per-section summary cards.
   declined when it falls back to an early signal. Such an item has no resource field on the wire: it names its
   device through its inventory evidence (GAME.display's `display.0`, AI.membw's `memory.0`) or, from item 396 (D-18),
   through device lines with the source `telemetry device` ([advisor.md](advisor.md) §7): the graphics card of a GPU
-  or VRAM item by its PCI vendor and device ids (`GPU 1002:7550`), the drives of GAME.disk, X.nvme and X.hdd by model
+  or VRAM item by its PCI vendor and device ids (`GPU 1002:<device id>`), the drives of GAME.disk, X.nvme and X.hdd by model
   (`DISK WDC WD60EZAZ`), shown as "Device" in the item's evidence. A drive named inside a summary sentence is not read
   out of the wording, since a rewording would bring declined items back. A decline made with device lines comes back
   once they name another device (or none). A decline stored before item 396, or made while the item named no device,
@@ -1600,13 +1600,13 @@ over per-section summary cards.
 - Change rows name devices by identity (85b, BC-04; Advice's change list and Compare's anchors, `glossary::event_rows`):
   the inventory numbers the devices of a kind by list position, so within one second the devices whose identity
   field changed (a GPU's PCI device id; a disk's model; a display's monitor id; a memory module's slot locator; a
-  PATH folder) are paired by identity across indexes, in index order: "GPU 1002:13C0 removed: AMD Radeon(TM)
+  PATH folder) are paired by identity across indexes, in index order: "GPU 1002:<device id> removed: AMD Radeon(TM)
   Graphics, integrated, off", "Disk WDC WD80EAZZ-00BKLB0 added: hdd", and for a device that moved only the fields that
-  differ ("GPU 1002:7550: resizable bar on -> off"); a move without such a field has no row, the count row stays. An
+  differ ("GPU 1002:<device id>: resizable bar on -> off"); a move without such a field has no row, the count row stays. An
   old and a new identity without a partner at one index are a change of that index, not a device removed and another
   added (N4-UI-01: a disk model or a slot label that a driver or BIOS update rewrites); a GPU's name is no identity,
   since a driver install or update renames the adapter at its PCI id ("GPU 1: name Microsoft Basic Display Adapter ->
-  AMD Radeon RX 9070; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
+  <card name>; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
   Sessions and Timeline lists keep one line per key (H6). An adapter's identifier (`net.N.entity`, its interface
   GUID) is no name: a row leaves its values out, the alias naming the adapter ("Network adapter in inventory slot 5
@@ -1683,7 +1683,7 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
 - A source listed as Ok without any series in the catalogue delivers nothing: warning dot and the reason line
   "Listed as Ok, but it delivers nothing: the catalogue has no series of this source." (BC-481, LA-01).
 - The sources summary (`sensors::sources_summary`, DEC-167) counts a source whose device this computer does not
-  have apart (`support::no_device`: Unavailable with `NotPresent` from `kraken`, `nvme`, `ata`, `wlan` or
+  have apart (`support::no_device`: Unavailable with `NotPresent` from the AIO cooler's source, `nvme`, `ata`, `wlan` or
   `battery`, the sources the Hardware support card reads as "None", or from `nvml`, `adlx`, `adl` (the library
   finds no GPU of its vendor) or `emi` (no energy meter for this CPU)): "17 of 18 sources Ok; 3 have no device on
   this computer; 1 needs the agent". Degraded, Off, any other reason and a `NotPresent` from another source (PawnIO
@@ -1692,7 +1692,7 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   except 2 with no device on this computer: nvml, battery." when nothing else is not ok). LV-08: it counts the
   sources of the service's status, as this page does, and names after it a source with series but no status entry
   ("With series but not in the status: analytics."). The advice report names states and devices as the Advice page
-  does ("Limited", "GPU AMD Radeon RX 9070", from the inventory it asks for) and lists each source once.
+  does ("Limited", "GPU <card name>", from the inventory it asks for) and lists each source once.
 - The sources table's count column is "Reads" (LA-12): the collector's successful reads of the source since the
   service started, one per tick, whether or not a read brought a value (it was headed "Samples").
 - A hung source's reason says how long Perfy waited, without the collector's internal detail (LA-13): "It did not
@@ -1782,10 +1782,10 @@ Source classes, from the merged status:
 | delivers | Ok or Degraded, and the catalogue has a series of the source for the rule's metrics | nothing; a Degraded source adds a line with its reason |
 | silent | Ok without those series | a limitation, "it delivers no reading", except where the rule says what that means |
 | optional, not installed | `pawnio`, `rmsdk`: `BrokerNotRunning` (the setup's hardware sensors service, offered when its prerequisite is found, DEC-194); `pawnio`, `rmsdk`: `NotPresent`, `DriverNotRunning`, `VendorRuntimeMissing`; `presentmon`: `NotPresent` (the Frame timing feature); `adlx`, `adl`, `nvml`: `VendorRuntimeMissing` | a limitation that says what to install and what it adds, never an error |
-| no device | `kraken`, `nvme`, `ata`, `wlan`, `battery`: `NotPresent` (`nvml`, `adlx` and `adl` are asked only for a GPU of their vendor; `rmsdk` `NotPresent`, its folder not configured, which setup does on an AMD CPU only, item 211, counts as no device in the source summaries and is asked for on an AMD CPU only; Now says nothing about `rmsdk` on a CPU of another named vendor) | None |
+| no device | the AIO cooler's source, `nvme`, `ata`, `wlan`, `battery`: `NotPresent` (`nvml`, `adlx` and `adl` are asked only for a GPU of their vendor; `rmsdk` `NotPresent`, its folder not configured, which setup does on an AMD CPU only, item 211, counts as no device in the source summaries and is asked for on an AMD CPU only; Now says nothing about `rmsdk` on a CPU of another named vendor) | None |
 | refused or failing | `VersionNotAllowListed`, `SignatureInvalid`, `HashNotAllowListed`, `UnsafeDirectoryAcl`, `ExposedToNonAdmins`, `CrashLoop`, `NotSupported`, `OsBuildNotAllowed`, `BuiltWithoutFeature`; `NotPresent` of any other source | a limitation with the reason's sentence (`source_names::reason_sentence`) |
 | passing | `NoAgentInSession`, `NoUserLoggedOn`, `NeedsElevation`, `NeedsUserSession`, `Hung`, `Panicked`, `Contended`, `Transient`, `PartRestarting` | a weak "not read now" line, no limitation |
-| not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, `kraken`, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
+| not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, the AIO cooler's, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
 | off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources).", or "...: off. It is turned off in the service's configuration."), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report and "Copy these lines" print the same, and the report's Sources table says "off: ..." with the detail |
 
 The agent's GPU sources (`adlx`, `adl`, `nvml`) carry the agent's one merged GPU status, whose detail has a part per
@@ -1810,7 +1810,7 @@ an older agent left that part out, and the vendor read Ok. About's Sources table
 (ADLX): ..."), never the reason's code name, and the GPU named by its label when the catalogue's ADLX series are of
 one GPU and the inventory lists one AMD GPU, "one GPU" when it lists several (`Model::adlx_gpu_words`; the agent's
 "GPU 0" is a position in ADLX's list); Now's lines say the source's own part in short ("AMD GPU (ADLX): the driver
-repeats the same sample of AMD Radeon RX 9070", `cards::source_reason`). Know your PC's conditions and slots read
+repeats the same sample of <card name>", `cards::source_reason`). Know your PC's conditions and slots read
 the same own states (`sensors::shown_sources`, item 338), and the hardware report's Sources table and summary and
 `perfy report`'s sources say each source's own state and its own parts only, another vendor's part being on that
 vendor's line (`source_names::own_words`): "degraded: the driver repeats the same GPU sample (<the agent's
@@ -1831,7 +1831,7 @@ Rules per component:
 | GPU | `gpu.N.name`, else the device id | The discrete GPUs (`gpu.N.kind`), else the integrated ones; vendor 1414 (Microsoft's software adapters) left out; none: None. Every GPU: `pdh` (engine load, memory). AMD (1002): `adlx` (temperatures, clocks, power, fan, VRAM) and `adl` (memory controller load). NVIDIA (10DE): `nvml`, its readings unchecked until a real card is read (compatibility.md §3.1). Intel (8086) and other vendors: Partial, no vendor library (C-D2), `d3dkmt` for the temperature. Lines name the GPU when more than one counts |
 | Memory | `memory.count`, `memory.0.type` | `pdh-mem`. DDR5 with an AMD CPU: `pawnio` with `mem.dimm.temp` (Ok without it: no module answered). DDR5 with an Intel CPU: Partial, DIMM temperatures are read through AMD chipsets only. Other types: no DIMM rule |
 | Board sensors | `board.manufacturer`, `board.product` | `pawnio` with a `board.*` series: Supported; on an MSI 800-series board (`support::checked_board_family`: an MS code by `boards::ms_code` and a chipset of `nct6687::MSI_800_CHIPSETS` by `nct6687::msi_800_series`) a Note that the input names follow the family's layout, checked against HWiNFO on one of its boards, else unchecked input names (a limitation). `pawnio` Ok without: Not supported (Perfy reads the NCT6687D of MSI boards only). PawnIO missing: Partial with what installing it adds |
-| Cooler | "NZXT Kraken"; while a listed cooler sends no status report, the model the agent's detail names (`kraken::model_in`) | `kraken` delivers: Supported; `NotSupported` (a listed Kraken that has sent no status report; Perfy does not ask for one, sensors.md §11): a passing line, Not checked; `NotPresent`: None, with "No supported NZXT Kraken found. Perfy reads no other AIO cooler; fans on the board's headers show with the board sensors." |
+| Cooler | the supported AIO cooler's name; while a listed cooler sends no status report, the model the agent's detail names (`model_in` of the cooler module) | the cooler source delivers: Supported; `NotSupported` (a listed cooler that has sent no status report; Perfy does not ask for one, sensors.md §11): a passing line, Not checked; `NotPresent`: None, with a text that no supported AIO cooler was found, that Perfy reads no other AIO cooler and that fans on the board's headers show with the board sensors. |
 | Storage | `disk.N.model`, with "(USB)" for a drive on the USB bus (`disk.N.bus`) | `pdh` (activity, throughput, latency), `nvme`, `ata` (`NotPresent`: no such drive); PG-03: one line per drive whose bus (`disk.N.bus`) has no health source, at most 8: RAID, SCSI, SAS Missing (behind a RAID or VMD controller, not queried for health), USB, SD, MMC Note (the adapters pass no health query), Storage Spaces and virtual disks Note (no health of their own), any other bus Missing (health from NVMe and SATA drives only); NVMe, SATA and ATA drives none. The inventory row names the bus in words ("USB", "NVMe bus") |
 | Network | none | `iphlp`, `wlan` (`NotPresent`: no Wi-Fi adapter) |
 | Battery | `battery.N.name` (with `battery.N.maker` when the name does not hold it; "UPS: <name>" for `battery.N.kind` `ups`) | `battery` (LAP-06, LAP-T11): "Charge, energy and charge rate" (`battery.charge`, `battery.energy`, `battery.rate`, `power.ac`) and "Design and full-charge capacity" (`battery.capacity.*`); `NotPresent` (a desktop): None, with "This computer has no battery."; while it delivers, "Battery readings: not checked on a laptop yet; values may be wrong." (Unchecked, `BATTERY_READINGS_CHECKED` false until a tester's laptop is read, DEC-151), so a laptop reads Partial |
@@ -2535,7 +2535,7 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   artwork. `cargo xtask manifests` and `hardening` require the icon group in both executables and no icon
   resource in the collector, broker and probes.
 - **Vendor-source fixture** (M5.10, `ui::fixture`): synthetic series of every source added after M5 (rmsdk,
-  pawnio, adlx, adl, kraken, agent, presentmon and the classifier's state), built with `ScenarioBuilder` from the
+  pawnio, adlx, adl, the AIO cooler's, agent, presentmon and the classifier's state), built with `ScenarioBuilder` from the
   metric catalogue, never from a recording; `overlay` adds them over the span of a recorded trace (new groups and
   series ids) and `with_foreground` adds a placeholder `game.exe` foreground row. The UI tests use the committed
   E2E trace with this overlay, so that its span starts with the game's loading (5 s at 0 fps, then warm-up ramps
@@ -2550,7 +2550,7 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   titled by its model and medium, BC-301), Board and fans (Super I/O inputs named after the MSI layout; the note says "Values are checked against
   HWiNFO for this board" on a board of `nct6687::MSI_CHECKED` (MS-7E49, sensors.md §10.1) and marks the names
   unverified on any other board, BC-287; an
-  unnamed input that read only 0 over the 15-minute ring is unconnected and not shown, BC-286), Cooler (Kraken
+  unnamed input that read only 0 over the 15-minute ring is unconnected and not shown, BC-286), Cooler (AIO cooler
   coolant, pump and fan) and Frame timing (fps, frame times, vsync, present mode, and the classifier's
   state such as "CAPPED (vsync)"); the session line shows the foreground image name (from the process rows; the
   pipe has no process message yet), Game Mode and input. Each row shows its unit, its freshness (the latest sample

@@ -131,8 +131,8 @@ access, no new privilege, crate, DLL or windows-sys feature). Measured on this d
 
 ## 6. Evidence
 
-- `perfy-collector doctor` on this desktop (2026-11-01): adapter 0 `1002:7550`, flags 0x342, class
-  `indirect_display`, placed `ignored`, PCI class 0x03, power D0; adapter 1 `1002:7550`, flags 0x230B, class `gpu`,
+- `perfy-collector doctor` on this desktop (2026-11-01): adapter 0 (the graphics card's ids), flags 0x342, class
+  `indirect_display`, placed `ignored`, PCI class 0x03, power D0; adapter 1 (the same ids), flags 0x230B, class `gpu`,
   placed `gpu`, PCI class 0x03, power D0, seven engine names; adapter 2 `-`, flags 0x105, class `software`, placed
   `ignored`, power D0, engine `3D`.
 - `hw` tier: `perfy-collect` 20 passed and `perfy-agent` 8 passed (item 1); after LAP-05 and PG-02, `perfy-collect` and

@@ -1,6 +1,6 @@
 # CPU support: Ryzen without V-Cache, single-CCD X3D, APUs and Intel
 
-Perfy's CPU code, labels and advice assume this machine's Ryzen 9 9950X3D (two CCDs, V-Cache on CCD0, AMD power and
+Perfy's CPU code, labels and advice assume the development PC's processor (two CCDs, V-Cache on CCD0, AMD power and
 temperature sources). This design extends them to every Ryzen desktop family and to Intel Core 12th-14th generation
 and Core Ultra 200S: topology groups from CPU sets (P-cores, E-core clusters, CCDs), Intel temperatures, throttle
 reasons and power limits read through PawnIO IntelMSR (`read_msr` only), family-aware tags and advice, and a test plan
@@ -137,7 +137,7 @@ Minimum Assured Power (12th and 13th generation; the i5-1235U's page lists none,
 
 ## 2. Findings in the current code
 
-Assumptions that hold on the 9950X3D and give wrong results elsewhere. Each is fixed by the track named.
+Assumptions that hold on the development PC's processor and give wrong results elsewhere. Each is fixed by the track named.
 
 ### CS-F01 The 200 W PPT prior applies to every CPU (Major)
 
@@ -161,8 +161,8 @@ Assumptions that hold on the 9950X3D and give wrong results elsewhere. Each is f
 
 ### CS-F03 Machine-specific texts in advice (Minor)
 
-- Location: `advice/facts.rs:266-310` and the BUILD rule of advisor.md §6.2 ("the 9950X3D is already the top Zen 5
-  part"), applied through the facts' CPU match.
+- Location: `advice/facts.rs:266-310` and the BUILD rule of advisor.md §6.2 (a text written for one processor, "is already the top
+  Zen 5 part"), applied through the facts' CPU match.
 - Impact: none on other CPUs while the facts match by model; the BUILD purchase step has no wording for other CPUs.
 - Fix: track C, CS-C5: per-family purchase categories (§7.4).
 
@@ -778,7 +778,7 @@ before each commit.
   CS-F02); CS-A7 `ecore_misplaced`, `ccd_split_game`, `prochot`, `pl1_limit`, `pl2_limit`, `current_limit`; CS-A8
   Explain wording and fixtures F16-F21.
 - Done when: the seven layouts give the groups of §5.1 and the facts of §5.2 (goldens); this machine's layout, keys
-  and stored series are unchanged (golden of the 9950X3D layout, recompute of a stored week gives the same labels);
+  and stored series are unchanged (golden of that layout, recompute of a stored week gives the same labels);
   F16-F21 and the CS-F01 regression pass; the fault battery passes with group facts missing; gate green.
 
 ### 9.2 Track B: Intel broker reads and AMD SMN layouts (security-gated)

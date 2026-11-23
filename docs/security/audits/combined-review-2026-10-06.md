@@ -172,7 +172,7 @@ accepted residual under TM-57(a) and AR7, so it is not reported.
 | SG5-F03 (code texts) | partly | The `pawnio_calls.rs` table and the `pawnio_helper.rs` header match DEC-107; `pawnio_calls.rs:26` is still stale (R1-F03) |
 | SG5-F04 | yes | `pawnio_helper.rs:190`: the budget is reserved per sequence (`SLOT_CALLS` 8, `EC_READ_CALLS` 20, CPU 9, DIMM 18, each equal to the calls the sequence makes). `:340`: once the slot is selected, the exit key is sent on every path. `:387`: once the page register reads free, it is freed again on every path. `restore` (`:230`) accepts only `ConfigKey(_, Exit)` and `EcPage(_, Free)`, outside the budget. The fuse can now trip only between sequences |
 | SG5-F05 (helper part) | yes | `pawnio_helper.rs:456`: a floating image is not decoded; the cycle counts as an error and the chip is detected again. The decoder (`perfy_model`) is outside this area |
-| SG5-F07 | yes | `hid.rs:170` opens with `GENERIC_READ` only. `hid.rs` has no write, output report, feature report or `DeviceIoControl`, and `kraken::Query` is removed. The scan test (`cooler.rs:348`) covers every agent module (it fails when a new module is not listed) and `hid.rs`. It cuts each file at the first `#[cfg(test)]`, which is the test module in every scanned file (checked) |
+| SG5-F07 | yes | `hid.rs:170` opens with `GENERIC_READ` only. `hid.rs` has no write, output report, feature report or `DeviceIoControl`, and the cooler module's `Query` is removed. The scan test (`cooler.rs:348`) covers every agent module (it fails when a new module is not listed) and `hid.rs`. It cuts each file at the first `#[cfg(test)]`, which is the test module in every scanned file (checked) |
 | SG5-F13 | yes | `host.rs:347` `watch_lines`: the end of input sends `Quit` only when there is no `--duration-s` (`:428`). A disconnected channel sleeps 100 ms per loop, so there is no busy loop. Test: `the_end_of_input_quits_only_an_unbounded_run` |
 | SG5-F15 | yes | `settings.rs:89`, `:103`: `PawnioDir` and `RmsdkDir` must equal `pins::PAWNIO_DIR` and `RMSDK_DIR` (ASCII case-insensitive; a trailing backslash is refused). A `pins.rs` test keeps them equal to `setup::plan` |
 | SG5-F16 | yes | `pawnio_helper.rs:553`: `detect_dimms` propagates a fatal error |
@@ -264,7 +264,7 @@ Status: final, 2026-10-06. Range `git diff 6d41ef5 2324476` limited to the five 
 
 - perfy-wire: agent protocol 2 (`ForegroundProcess`, `CoolerSample`, `CoolerStatus`, duplicate-metric check), broker protocol 2 (`Source::Pawnio`, `decode_board`: group, flags, reserved bytes, mask against capacity, absent values zero, range check), UI `Mark` codes 3 and 4 with `RunRoot`.
 - perfy-store: stage blob v3 (`decode_stage_ticks` with version-gated presence bits, foreground), process blob v2 (`decode_proc_block`: GPU validity and columns, `in_run` column 0 or 1, foreground column), session summary v2 (`decode_summary` means), event `Mark` bit 3 (root), `migrate` (version checks, SQL, rewrite), `db::probe`, `StoreView` snapshot (BC-99), writer foreground mapping.
-- perfy-model: `board` decoders (NCT6687, Zen thermal, SPD5118, Kraken), `[analytics]` parsing and `fold_name`, `ProcessTick::bound` foreground, `MAX_FRAME_FPS`.
+- perfy-model: `board` decoders (NCT6687, Zen thermal, SPD5118, AIO cooler), `[analytics]` parsing and `fold_name`, `ProcessTick::bound` foreground, `MAX_FRAME_FPS`.
 - perfy-analyze: mapper (agent session facts, GPU values, foreground, per-process GPU with `ANY_ADAPTER`, `in_run` label, SG4-F24 filters), workload rules (`never`, map overrides, PresentMon target), session means and rule severity.
 - perfy-replay: trace v3-v6 (`decode_gpu`, session, `in_run`, foreground; `check_rows`).
 
@@ -337,7 +337,7 @@ Checked and found sound (no finding):
 | SG4-F24 unbounded fps, negative p99 | yes, with an Info residual | `MAX_FRAME_FPS` (`metrics.rs:457`). The mapper filters the stored fps to 0..=MAX and the p99 with `ms()` (`>= 0`) at `mapper.rs:1302-1307`. The fallback `1/p50` is not bounded: R3-F02. |
 | SG4-F25 image-name wire cap | unchanged (Info, no action required) | `MAX_IMAGE_NAME` is still 260 (`agent.rs:46`); fails closed. |
 | SG5-F05 all-0xFF Super I/O image | yes for a fully floating image | `nct6687::is_floating` and the early return in `decode` (`board.rs:207-232`); the helper returns `Floating` and detects the chip again (`pawnio_helper.rs:456`). `spd5118::temperature` refuses `0xFFFF`. A partly floating image is still decoded: R3-F01 (Minor). |
-| SG5-F07 / SG5-F21 Kraken encoder | yes (model part) | `board.rs` has no output-report encoder; `board_tests.rs:276` checks that `Query`, `fn report(` and a zeroed report buffer are absent from the module. The HID write path is outside this area. |
+| SG5-F07 / SG5-F21 AIO cooler encoder | yes (model part) | `board.rs` has no output-report encoder; `board_tests.rs:276` checks that `Query`, `fn report(` and a zeroed report buffer are absent from the module. The HID write path is outside this area. |
 | SG5-F27 agent protocol history | yes (Info) | `agent::PROTO_VERSION` is 2 at 2324476 and covers both the cooler messages and the new `Foreground` layout. 0.1.113 (6d41ef5) speaks version 1, so the `Hello` refuses a mixed pair. The broker's `PROTO_VERSION` is 2 as well. |
 
 Accepted residuals, not re-reported: TM-81 (the foreground is chosen by user-level code of the console session), SG4-F25, SG4-F26.
@@ -456,7 +456,7 @@ they run elevated or as a service (AGENTS.md section 6).
 | R4-F05 | Minor | fixed in `CR-R4-F05`: log lines count only after the new collector process's creation time, for the observed child PID and its `--process_id` target; the class search also bound the broker events to the new broker's start; BC-73 |
 | R4-F06 | Minor | fixed in `CR-R4-F06`: presence of `Perfy_PM` and `RSXTraceSession` at each point and the names added or removed; the class search also replaced the 559 member list with the service's membership read by SID; BC-147 |
 | R4-F07 | Minor | fixed in `CR-R4-F07`: a gone process counts as ended only when its listed parents lead to a tree this call ended (`Get-PerfyStagedProcessList`, `Stop-PerfyListedProcess`); BC-148 |
-| R1-F03 | Info | fixed in `CR-R1-F03`: the two texts, and three Kraken-encoder texts the class search found (TM-60, SG5-06, testing.md M9); BC-130 |
+| R1-F03 | Info | fixed in `CR-R1-F03`: the two texts, and three AIO cooler encoder texts the class search found (TM-60, SG5-06, testing.md M9); BC-130 |
 | R3-F02 | Info | fixed in `CR-R3-F02`: the fallback rate is used only up to `MAX_FRAME_FPS`; BC-17 |
 | R1-F02 | Info | deferred: needs PID reuse while the PID stays in the foreground; a PresentMon start still fails closed on the (PID, CreateTime) check, so only analytics attribution is affected |
 | R1-F04 | Info | deferred: the owner can only be read in the elevated session; the check fails closed (no unsafe load), so it belongs to the staged batch's preflight before the next PawnIO batch |

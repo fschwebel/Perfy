@@ -29,7 +29,7 @@ in the files read.
 - Test evidence: unit and integration tests check the code against its design; goldens are the code's own output;
   the property tests (IT:691-710 input order, IT:833-883 invariants over 512 random telemetry sets) check structure
   (no early purchase, no X.commit purchase, AI.membw at most Medium, finite scores), not correctness on hardware.
-- Real data: one PC (Ryzen 9 9950X3D, Radeon RX 9070 16 GiB, 64 GB DDR5 at 4800 MT/s, one HDD). Calibration run A met
+- Real data: one PC (the development PC: a 16-core processor, a 16 GiB graphics card, 64 GB DDR5 at 4800 MT/s, one HDD). Calibration run A met
   7 of 12 expectations and kept every threshold provisional; run B, V4 and V7 were never done (RunA:3-10, brief).
 - Gain types: "measured" (a figure read from the PC), "model bound" (a formula that bounds the gain under stated
   assumptions), "estimate" (a formula whose error direction is not established).

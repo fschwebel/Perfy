@@ -184,10 +184,10 @@ stored after thinning. Per-day values are scaled to 24 h of covered time.
   service's pipe (one hour, 17:40-18:42 UTC, redacted; the file was deleted after counting): 402 series in the
   catalogue export, 345 of them with samples in that hour, 26 of which are classifier label series. By source:
   `pdh-cpu` 117, `pawnio` 47, `pdh` 39, `emi` 38, `analytics` 26, `adlx` 17, `pdh-mem` 14, `rmsdk` 10, `nt-proc`
-  9, `nvme` 8, `kraken` 5, `collector` 5, `ata` 5, `d3dkmt` 2, `agent` 2, `adl` 1. Scaled to 402 series of the
+  9, `nvme` 8, the AIO cooler's 5, `collector` 5, `ata` 5, `d3dkmt` 2, `agent` 2, `adl` 1. Scaled to 402 series of the
   capture's mix: about 30 MB/day and 2.0 to 2.2 GB after one year (file; from the 1 000-series figure or from the
   247 measured series), inside the three targets; the broker and agent
-  series (`pawnio`, `emi`, `adlx`, `rmsdk`, `kraken`) are not in the capture, so their mix is an estimate.
+  series (`pawnio`, `emi`, `adlx`, `rmsdk`, the AIO cooler's) are not in the capture, so their mix is an estimate.
 - Coverage: 4.0 days of 1 s ticks, below the 5 days that §4 asks of a usable capture (the host did not run from
   2026-10-06T23:38Z to 2026-10-09T19:30Z, and overnight on 2026-10-10/11). Whether that is enough for the freeze is
   one of the decisions of step 4.

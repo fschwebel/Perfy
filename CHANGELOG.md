@@ -194,8 +194,8 @@ package; the date is the day the package was built (UTC). The window shows this 
   Virtual Desktop. More local AI tools are recognised. Stored seconds are classified again after the upgrade.
 - History: six choices named by what they keep, "2 years" becoming Summaries forever. A shortening that deletes
   data asks first and waits 12 hours; one that deletes nothing applies at once.
-- More NZXT Kraken models are looked for, a cooler that sends nothing unasked shows as waiting, and MSI 800-series
-  boards get a checked input layout.
+- More models of the supported AIO cooler are looked for, a cooler that sends nothing unasked shows as waiting,
+  and MSI 800-series boards get a checked input layout.
 - The Storage tile shows an SSD's rate and latency; Compare, the Timeline, Advice and the report name workloads as
   the window does, and Compare hides minor churn behind "Show minor changes".
 - The integrated-graphics advice says how to get a picture back if the screen stays black, exports name network

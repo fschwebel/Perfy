@@ -13,7 +13,7 @@ As of: 2026-10-16 (data windows: S2 2026-10-06T14:30:07Z to 14:30:51Z; all other
 
 ## 1. Scope and method
 
-- Machine: the development PC (32 logical processors, one 16 GiB dGPU with PCI id 1002:7550, one HDD as D:),
+- Machine: the development PC (32 logical processors, one 16 GiB dGPU, one HDD as D:),
   Perfy 0.1.361 with the Ryzen Master SDK, classifier version 6. S2 ran on 2026-10-06 at commit 9b616f2a, the other
   runs at commit fd5b76cc.
 - Runs: `scripts/dev/scenarios.ps1` wrote one result JSON and one `perfy export` CSV per run in `target\scenarios\`

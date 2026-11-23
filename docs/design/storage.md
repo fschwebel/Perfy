@@ -18,7 +18,7 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 ## 1. Overview
 
 - File: `C:\ProgramData\Perfy\data\perfy.db` (with `-wal` and `-shm`) since the M2c format freeze (the development
-  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (WD_BLACK SN850X NVMe): the
+  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (the system drive): the
   service's data folder is the fixed path `C:\ProgramData\Perfy\data` (`perfy-collector` `layout.rs`), never
   configured. The console host's `--data-dir` must be an absolute path on a local drive that is not a reparse point
   (`datadir::prepare`); no check reads the drive's medium, so an HDD data directory is accepted (HDD-DOCS, code

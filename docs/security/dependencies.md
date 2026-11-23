@@ -161,7 +161,7 @@ call from shipped code fails `cargo xtask hardening` (the DLL is on no allow-lis
 
 Added on 2026-10-05 for M9.8 (no new crate; agent only): `Win32_Devices_HumanInterfaceDevice` (`hid.dll`:
 `HidD_GetAttributes`, `HidD_GetPreparsedData`, `HidD_FreePreparsedData`, `HidP_GetCaps`) for `perfy_win::hid`, the
-NZXT Kraken cooler's HID interface; the interfaces are listed through `cfgmgr32.dll` (`perfy_win::device`), and the
+supported AIO cooler's HID interface; the interfaces are listed through `cfgmgr32.dll` (`perfy_win::device`), and the
 reports go through `ReadFile` and `WriteFile` (`kernel32.dll`). The agent's import allow-list gains `hid.dll` and
 `cfgmgr32.dll` when it reads the cooler (M9.9).
 

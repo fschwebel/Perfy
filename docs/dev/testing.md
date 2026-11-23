@@ -175,7 +175,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   `elevated`: those binaries are never run elevated through cargo or nextest. Overrides in the default profile also
   apply to the custom profiles.
 - Test groups with `max-threads = 1` for exclusive resources. `etw` is assigned (the PresentMon ETW tests and the 3D
-  window test, which must not run beside each other). `amd-smu`, `superio-smbus` and `hid-kraken` are declared, and no
+  window test, which must not run beside each other). `amd-smu`, `superio-smbus` and the AIO cooler's HID group are declared, and no
   override assigns a test to them yet; assign one when a test touches that resource.
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).
@@ -687,7 +687,7 @@ Open milestones only; the finished ones (M0, M1, the closed parts of M0b, M3a, M
 | M6 | F1-F21 and variants pass; offline recomputation equals the online records; property tests of the pipeline |
 | M7 | day-0 rules on inventory fixtures with an injected date (this machine scrubbed, and variants: EXPO on, 4 DIMMs, no HDD); telemetry rules on rollups produced by the real rollup job from ≥ 7 days of replayed trace under a manual clock; report goldens; sanitize and redaction tests; part-number decoder tables |
 | M8 | PresentMon parser on captured output; staged PresentMon run with the test app; session reclaim after a kill; PresentMon budget (≤ 1.5 % of one core at 60 Hz) |
-| M9 | nothing is sent to the Kraken: the HID handle is read-only and there is no cooler command encoder (source scans `the_agent_and_the_hid_layer_never_write_to_a_device` and `the_cooler_module_has_no_output_encoder`; the agent reads passively, DEC-105 Q6, DEC-107 D4); parsers on captured reports; PawnIO with the real mutexes on hardware (fake bus only for injected names); exposure check |
+| M9 | nothing is sent to the AIO cooler: the HID handle is read-only and there is no cooler command encoder (source scans `the_agent_and_the_hid_layer_never_write_to_a_device` and `the_cooler_module_has_no_output_encoder`; the agent reads passively, DEC-105 Q6, DEC-107 D4); parsers on captured reports; PawnIO with the real mutexes on hardware (fake bus only for injected names); exposure check |
 | M10 | V4-V9: S1-S7 runs A and B; 72 h soak; HWiNFO cross-check within 2 °C (temperatures), 5 % (power) and 5 % (fan and pump speeds); MSI-T rerun; clean uninstall; SG6 closed |
 
 ## 18. Fault battery (AGENTS.md §15)

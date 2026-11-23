@@ -24,6 +24,12 @@
 //! never printed; terms shorter than [`TERM_TOKEN_LEN`] characters match only as whole tokens. `leakcheck
 //! --message <file>` applies the identifiers and the terms to a commit message.
 //!
+//! Document terms (item 415): a line `doc: <term>` holds a term that only documents and commit messages must not
+//! contain, under the category "private document term": the model name of a part of the development PC, which
+//! code, test data and goldens may hold (AGENTS.md section 8). It applies to the Markdown and text documents of
+//! [`is_document`] and to commit messages, never to other files or to build artefacts; a plain line applies
+//! everywhere, as before.
+//!
 //! Conversation records (item 240): files and messages are also checked for a dated record of the exchange with
 //! the owner ([`crate::conversation`]), reported by line number, never by text.
 
@@ -210,6 +216,13 @@ pub fn read_identifiers() -> Result<Vec<Identifier>, String> {
 /// listed outside the repository by [`private_terms_path`].
 pub const PRIVATE_TERM: &str = "private term";
 
+/// The category of a document term: a private term read from a `doc:` line ([`DOC_PREFIX`]), which applies only
+/// to documents ([`is_document`]) and commit messages.
+pub const PRIVATE_DOC_TERM: &str = "private document term";
+
+/// The prefix of a line of the private terms file whose term applies only to documents and commit messages.
+pub const DOC_PREFIX: &str = "doc:";
+
 /// Private terms shorter than this match only as whole tokens (`Lab 2` is not found in `collab 2`).
 pub const TERM_TOKEN_LEN: usize = 9;
 
@@ -221,19 +234,24 @@ pub fn private_terms_path() -> Option<PathBuf> {
 }
 
 /// The private terms of a terms file's text: one term per line, surrounding blanks ignored, empty lines and lines
-/// starting with `#` skipped. A term too short to be checked is a problem named by its line number, never by its
-/// value.
+/// starting with `#` skipped; a line starting with [`DOC_PREFIX`] holds a document term ([`PRIVATE_DOC_TERM`]), the
+/// blanks after the prefix ignored. A term too short to be checked is a problem named by its line number, never by
+/// its value.
 pub fn parse_private_terms(text: &str) -> (Vec<Identifier>, Vec<String>) {
     let mut terms = Vec::new();
     let mut problems = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        let term = line.trim().trim_start_matches('\u{feff}').trim();
-        if term.is_empty() || term.starts_with('#') {
+        let line = line.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let (category, term) = match line.strip_prefix(DOC_PREFIX) {
+            Some(rest) => (PRIVATE_DOC_TERM, rest.trim()),
+            None => (PRIVATE_TERM, line),
+        };
         if meaningful(term) {
             terms.push(Identifier {
-                category: PRIVATE_TERM.to_owned(),
+                category: category.to_owned(),
                 value: term.to_owned(),
             });
         } else {
@@ -276,11 +294,55 @@ pub fn read_identifiers_and_terms() -> Result<Vec<Identifier>, String> {
 
 /// The token length below which a value of `category` matches only as a whole token.
 fn token_len(category: &str) -> usize {
-    if category == PRIVATE_TERM {
+    if category == PRIVATE_TERM || category == PRIVATE_DOC_TERM {
         TERM_TOKEN_LEN
     } else {
         TOKEN_LEN
     }
+}
+
+/// The suffix [`leakcheck`] gives the path of a working-tree change that is not staged yet.
+const WORKING_TREE: &str = " (working tree)";
+
+/// Folders that hold test data and goldens: a text file below one of them is not a document.
+const TEST_DATA_FOLDERS: &[&str] = &["tests", "test", "fixtures", "golden", "goldens", "expected"];
+
+/// Whether the repository path `path` (forward slashes, [`WORKING_TREE`] suffix allowed) is a document, which the
+/// document terms ([`PRIVATE_DOC_TERM`]) apply to: a Markdown (`.md`) or text (`.txt`) file, unless it lies below
+/// a folder of test data or goldens ([`TEST_DATA_FOLDERS`]), or is a text file below a `src` folder (data that code
+/// reads, such as xtask's HWiNFO map). A README is a document wherever it lies. Code, test data, goldens and every
+/// other file are not documents.
+pub fn is_document(path: &str) -> bool {
+    let path = path.strip_suffix(WORKING_TREE).unwrap_or(path);
+    let mut parts: Vec<String> = path
+        .split(['/', '\\'])
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(name) = parts.pop() else {
+        return false;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let text = match ext {
+        "md" => false,
+        "txt" => true,
+        _ => return false,
+    };
+    if stem == "readme" {
+        return true;
+    }
+    !parts
+        .iter()
+        .any(|f| TEST_DATA_FOLDERS.contains(&f.as_str()) || (text && f == "src"))
+}
+
+/// The identifiers of `ids` that apply to every file: all but the document terms.
+fn every_file_ids(ids: &[Identifier]) -> Vec<Identifier> {
+    ids.iter()
+        .filter(|i| i.category != PRIVATE_DOC_TERM)
+        .cloned()
+        .collect()
 }
 
 /// One byte pattern derived from an identifier.
@@ -580,7 +642,7 @@ pub fn leakcheck(repo: &std::path::Path) -> Vec<String> {
     };
     match crate::index::worktree_changes(repo) {
         Ok(changed) => files.extend(changed.into_iter().map(|f| crate::index::IndexFile {
-            path: format!("{} (working tree)", f.path),
+            path: format!("{}{WORKING_TREE}", f.path),
             content: f.content,
         })),
         Err(e) => return vec![e],
@@ -630,14 +692,17 @@ const SCAN_THREADS: usize = 8;
 
 /// The problems of the files of `files` (the index, or a committed tree: `cargo xtask snapshot` scans the tree it
 /// publishes) whose path or content holds one of `ids`, named by category, never by value: a path that holds one
-/// is shown with each value replaced by `X` ([`scrub_bytes`]). The files are scanned by up to [`SCAN_THREADS`]
-/// threads; the problems are in the order of `files`. No identifier is a problem, not a passing check: nothing
-/// would be looked for (BC-21).
+/// is shown with each value replaced by `X` ([`scrub_bytes`]). The document terms of `ids` apply only to the
+/// documents ([`is_document`]), path and content. The files are scanned by up to [`SCAN_THREADS`] threads; the
+/// problems are in the order of `files`. No identifier is a problem, not a passing check: nothing would be looked
+/// for (BC-21).
 pub fn files_problems(files: &[crate::index::IndexFile], ids: &[Identifier]) -> Vec<String> {
     if ids.is_empty() {
         return vec!["no machine identifier to check the files against".to_owned()];
     }
-    let matcher = Matcher::new(ids);
+    let documents = Matcher::new(ids);
+    let everywhere = every_file_ids(ids);
+    let others = Matcher::new(&everywhere);
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .clamp(1, SCAN_THREADS);
@@ -653,7 +718,12 @@ pub fn files_problems(files: &[crate::index::IndexFile], ids: &[Identifier]) -> 
                         let Some(f) = files.get(i) else {
                             break;
                         };
-                        done.push((i, file_problems(f, &matcher, ids)));
+                        let matcher = if is_document(&f.path) {
+                            &documents
+                        } else {
+                            &others
+                        };
+                        done.push((i, file_problems(f, matcher, ids)));
                     }
                     done
                 })
@@ -685,9 +755,9 @@ pub fn files_problems(files: &[crate::index::IndexFile], ids: &[Identifier]) -> 
     out
 }
 
-/// The problems of a commit message `text`: the categories of the identifiers and private terms it holds, never a
-/// value. Every line is checked, `#` lines included (`git commit -F` keeps them). No identifier is a problem, not a
-/// passing check (BC-21).
+/// The problems of a commit message `text`: the categories of the identifiers and private terms it holds, document
+/// terms included, never a value. Every line is checked, `#` lines included (`git commit -F` keeps them). No
+/// identifier is a problem, not a passing check (BC-21).
 pub fn message_problems(text: &[u8], ids: &[Identifier]) -> Vec<String> {
     if ids.is_empty() {
         return vec!["no machine identifier to check the message against".to_owned()];
@@ -813,8 +883,8 @@ fn expanded(
 /// stream by stream, each stream whole; a stream that is a cabinet is expanded into a folder of `work` (emptied
 /// first) and each file it holds is checked. A file, stream or cabinet that cannot be read is a problem. The
 /// problems name the file, stream or cabinet file and the categories found, never a value; names are shown from
-/// the last part of each path given, so that a profile folder in that path is not printed. No identifier is a
-/// problem, not a passing check (BC-21).
+/// the last part of each path given, so that a profile folder in that path is not printed. The document terms of
+/// `ids` do not apply: a build artefact is code. No identifier is a problem, not a passing check (BC-21).
 pub fn check_artefacts(
     paths: &[PathBuf],
     work: &Path,
@@ -833,7 +903,8 @@ pub fn check_artefacts(
             checked,
         );
     }
-    let matcher = Matcher::new(ids);
+    let everywhere = every_file_ids(ids);
+    let matcher = Matcher::new(&everywhere);
     let mut files = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         let shown = path
@@ -1659,6 +1730,132 @@ mod tests {
             message_problems(b"text", &[]),
             ["no machine identifier to check the message against"]
         );
+    }
+
+    /// Invented document terms (a long part name and a short one) beside a plain term.
+    const DOC_TERMS: &str = "# parts\ndoc: Vexmorn Q9000\n  doc:qx-7  \nZorblax Arena\n";
+
+    fn with_doc_terms() -> Vec<Identifier> {
+        let (terms, problems) = parse_private_terms(DOC_TERMS);
+        assert!(problems.is_empty(), "{problems:?}");
+        let mut ids = ids();
+        ids.extend(terms);
+        ids
+    }
+
+    /// Item 415: a `doc:` line holds a document term, without the prefix and the blanks after it; a plain line holds
+    /// a plain term; a document term too short to check is named by its line.
+    #[test]
+    fn a_doc_line_holds_a_document_term() {
+        let (terms, _) = parse_private_terms(DOC_TERMS);
+        let read: Vec<(&str, &str)> = terms
+            .iter()
+            .map(|t| (t.category.as_str(), t.value.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (PRIVATE_DOC_TERM, "Vexmorn Q9000"),
+                (PRIVATE_DOC_TERM, "qx-7"),
+                (PRIVATE_TERM, "Zorblax Arena")
+            ]
+        );
+        assert_eq!(
+            parse_private_terms("doc:\ndoc: zq\n").1,
+            [
+                "line 1 of the private terms file is too short to be checked",
+                "line 2 of the private terms file is too short to be checked"
+            ]
+        );
+    }
+
+    /// Item 415: a document term is found in the path and the content of a document, committed or not staged yet,
+    /// and never in code, test data or goldens; a plain term is found in every file, as before; a short document
+    /// term matches only as a whole token.
+    #[test]
+    fn a_document_term_is_found_in_documents_only() {
+        let file = |path: &str, content: &[u8]| crate::index::IndexFile {
+            path: path.to_owned(),
+            content: content.to_vec(),
+        };
+        let part = b"measured on a Vexmorn Q9000";
+        let files = [
+            file("docs/design/a.md", part),
+            file("crates/x/src/a.rs", part),
+            file("crates/x/tests/golden/b.md", part),
+            file("crates/x/tests/fixtures/c.txt", part),
+            file("docs/c.md (working tree)", b"its qx-7 board"),
+            file("docs/d.md", b"aqx-7b and qx-77"),
+            file("crates/x/src/e.rs", b"// played Zorblax Arena"),
+            file("docs/vexmorn q9000.md", b"clean"),
+            file("crates/x/src/Vexmorn Q9000.rs", b"clean"),
+        ];
+        assert_eq!(
+            files_problems(&files, &with_doc_terms()),
+            [
+                "docs/design/a.md contains: private document term",
+                "docs/c.md (working tree) contains: private document term",
+                "crates/x/src/e.rs contains: private term",
+                "docs/XXXXXXXXXXXXX.md: the path contains: private document term",
+            ]
+        );
+    }
+
+    /// Item 415: a commit message is checked for document terms too.
+    #[test]
+    fn a_commit_message_is_checked_for_document_terms() {
+        assert_eq!(
+            message_problems(
+                b"415 Fix the probe\n\nSeen on the Vexmorn Q9000.\n",
+                &with_doc_terms()
+            ),
+            ["the commit message contains: private document term"]
+        );
+    }
+
+    /// Item 415: document terms do not apply to build artefacts, which are code; plain terms do.
+    #[test]
+    fn document_terms_do_not_apply_to_artefacts() {
+        let dir = scratch("docterms");
+        std::fs::write(dir.join("a.md"), b"built for the Vexmorn Q9000").unwrap();
+        std::fs::write(dir.join("b.bin"), b"Zorblax Arena").unwrap();
+        let (problems, checked) = check_artefacts(
+            std::slice::from_ref(&*dir),
+            &scratch("docterms-work"),
+            &with_doc_terms(),
+        );
+        let root = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(problems, [format!("{root}\\b.bin contains: private term")]);
+        assert_eq!(checked.files, 2);
+    }
+
+    /// Item 415: documents are Markdown and text files outside test data and goldens, a text file below `src` is
+    /// data that code reads, and a README is a document wherever it lies.
+    #[test]
+    fn documents_are_markdown_and_text_files_outside_test_data() {
+        for (path, document) in [
+            ("README.md", true),
+            ("docs/design/sensors.md", true),
+            ("docs/dev/PROGRESS.md (working tree)", true),
+            ("CHANGELOG.MD", true),
+            ("assets/fonts/Inter-LICENSE.txt", true),
+            ("crates/perfy/src/ui/learn/lessons/m0/l0_1.md", true),
+            ("tests/fixtures/traces/README.md", true),
+            ("crates/perfy/tests/golden/hwreport-documents.md", false),
+            ("crates/perfy-analyze/tests/fixtures/advice/a.txt", false),
+            (
+                "scripts/dev/facts/gigabyte-assisted/test/fixtures/x.md",
+                false,
+            ),
+            ("installer/expected/tables.txt", false),
+            ("xtask/src/hwinfo_map.txt", false),
+            ("xtask/src/leak.rs", false),
+            ("crates/perfy-analyze/data/boards.tsv", false),
+            ("docs/hardware/m4a-adl-dump.json", false),
+            ("docs/md", false),
+        ] {
+            assert_eq!(is_document(path), document, "{path}");
+        }
     }
 
     /// The matching before #213 GATE-SPEED, kept as the reference: every pattern tried at every offset.

@@ -222,7 +222,7 @@ Review of 3b8b5bbf, 91d760d8 and cce3b949 (wt/n2-x3d) and e7da8525 (main). I onl
 
 **M3. The X3D read of an Advice request is bounded in sessions, not in seconds (question 4).**
 - Where: `advice_cmd.rs` (wt/n2-x3d), `x3d_placement`.
-- What it reads: the `cpu.parked` series of every logical processor of the CCD without V-Cache (16 on the 9950X3D), for up to 200 GAME sessions in the 30-day window. Raw data is kept 30 days. For each session it also builds a `BTreeMap` of every tick.
+- What it reads: the `cpu.parked` series of every logical processor of the CCD without V-Cache (16 on the development PC's processor), for up to 200 GAME sessions in the 30-day window. Raw data is kept 30 days. For each session it also builds a `BTreeMap` of every tick.
 - Estimated work per request (not measured):
   - 2 h of games a day: about 216k seconds × 16 ≈ 3.5 M points decoded and 3.5 M map operations, roughly 0.5 to 1.5 s.
   - 6 h a day: about 10 M points.

@@ -87,7 +87,7 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   | `slow` (`slow_*`, `cargo nextest run --profile slow`) | crash matrix, decoder and sanitize campaigns (at least 10^6 cases per parser), overhead | end of each milestone |
 
 - Test groups limited to one test at a time (`max-threads = 1`, `.config/nextest.toml`): `etw` holds the ETW tests;
-  `amd-smu`, `superio-smbus` and `hid-kraken` are declared for hardware tests and hold none yet.
+  `amd-smu`, `superio-smbus` and the AIO cooler's HID group are declared for hardware tests and hold none yet.
 - Tests inject every global name (pipe names, ETW session names, `Global\Access_*` mutex names) as
   `perfy-test-<uuid>`, so they never block board vendor utilities, HWiNFO or AMD's own capture. Each test uses its own temporary
   data directory.
@@ -192,7 +192,7 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
     temperature reads at 0x50-0x57 (register pointer only).
 
   Nothing else is written: no data or configuration register, no MSR, no SMBus device register, no SPD5118 page
-  register, no SPD/EXPO data, no SMU command, no fan control, and nothing is sent to the Kraken. Perfy never installs
+  register, no SPD/EXPO data, no SMU command, no fan control, and nothing is sent to the AIO cooler. Perfy never installs
   or starts a driver. A new write needs a diff review and a gate. Sleep tests are done by the user through Start,
   Power, Sleep (never `rundll32`).
 
@@ -242,6 +242,9 @@ Policy details: `docs/security/dependencies.md`. Summary:
 - Documents, commit messages and test names never name the development PC's hardware models (processor,
   graphics card, board, sensor chip, memory kit, drives, display, cooler): write "the development PC" and
   generic terms. A table of supported hardware may name a device without saying that the development PC has it.
+  Leakcheck enforces it for the terms listed as `doc: <term>` in the private terms file (below): such a term
+  applies only to documents (`.md` and `.txt` files outside test data and goldens) and to commit messages, never
+  to code ([publishing.md](docs/dev/publishing.md#1-rules), "Checks").
 - Personal activity, such as game names and the time of the user's actions, never enters files or commit messages;
   private terms are listed outside the repository (`%LOCALAPPDATA%\Perfy-dev\private-terms.txt`, read by leakcheck),
   and a commit message is checked with `cargo xtask leakcheck --message <file>` before the commit (the commit-msg

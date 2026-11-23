@@ -39,7 +39,7 @@ DEC-83).
 | SG3a | M4a, before the first agent run with vendor DLLs | agent features, ADLX and ADL loading |
 | SG3b | M4b, before the first broker install | broker service, broker pipe, helpers, Ryzen Master helper, broker packaging |
 | SG4 | M8, before the first PresentMon run in the service | PresentMon child, ETW session, FrameTiming membership |
-| SG5 | M9, before the first PawnIO run | PawnIO helper, bus mutexes, SPD5118 access, Kraken HID |
+| SG5 | M9, before the first PawnIO run | PawnIO helper, bus mutexes, SPD5118 access, AIO cooler HID |
 | SG6 | M10, before production use of v1 and before any publication | full audit and every campaign, uninstall cleanliness, re-verification of machine facts, signing if publishing |
 | CP.2 | before the IntelMSR module is pinned and before any staged run of the IntelMSR lane | the module's and the driver's MSR semantics, the pin, the Intel start, the staged Intel batch (§13) |
 
@@ -629,7 +629,7 @@ Post-install verification (M3b.7, results appended to the SG2 report):
   the official signed modules are unmodified and shipped with their LGPL text; the PawnIO helper uses the same
   privilege removal, job and mitigations as the rmsdk helper. *Verify:* loader tests; `xtask licence`;
   `Get-ProcessMitigation`. *Source:* ADV-06, LP-3.
-- [ ] **SG5-06** Nothing is sent to the Kraken in v1 (DEC-105 Q6): the agent's cooler source reads passively; the
+- [ ] **SG5-06** Nothing is sent to the AIO cooler in v1 (DEC-105 Q6): the agent's cooler source reads passively; the
   HID handle is read-only and there is no cooler command encoder (DEC-107 D4). *Verify:* source scan of the agent
   and `perfy_win::hid` (`the_agent_and_the_hid_layer_never_write_to_a_device`);
   `the_cooler_module_has_no_output_encoder`. *Source:* V3, DEC-105, DEC-107.

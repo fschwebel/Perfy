@@ -21,8 +21,8 @@ As of: 2026-11-15 (measurements 2026-11-14 22:49 UTC to 2026-11-15 00:20 UTC on 
   and shortened them on 2026-11-12).
 - Code review: 19 read-only reviews on disjoint file sets, 13 for runtime cost and 6 for risks to Windows
   stability. Each claim kept below was checked against the code or measured; estimates are marked as such.
-- Measurements on the development PC (Ryzen 9 9950X3D, 32 logical processors, 63 GiB, Windows 11 build 26300,
-  Radeon RX 9070 XT with driver 32.0.32015.7029, one SATA hard disk, one NVMe SSD, 358 processes and 7 353
+- Measurements on the development PC (a 16-core processor, 32 logical processors, 63 GiB, Windows 11 build 26300,
+  an AMD graphics card with driver 32.0.32015.7029, one SATA hard disk, one NVMe SSD, 358 processes and 7 353
   threads), not elevated:
   - M1: 0.2.4 (both services, agent, window open), raw process counters every 5 s for 10 min.
   - M2: the same for 26 min. A test run of another build track loaded the PC during M2, M5 and M9.
@@ -268,7 +268,7 @@ Sessions & events 0.66 and 0.22 (1280 x 900; at 2560 x 1360 each value is within
 | P-F14 | Minor | Rollup tiers recompute the current UTC day from raw samples for each series and request; gap causes run two scans of the event table per series; a query prepares 4 to 9 statements per series, none cached | `perfy-store/src/query.rs:273-288`, `view.rs:337`, `query.rs:172-260` | code; estimates |
 | P-F15 | Minor | Label readers decode every label series and build one map entry per second; the History limiter line asks a whole Timeline every 10 or 60 s; Compare reads the catalogue and all label series once per unit | `perfy-collector/src/timeline.rs:55-93`, `ipc/timeline_wire.rs:404-428`, `compare_cmd.rs:243-288`, `perfy-store/src/label_rollup.rs:130` | code; estimates |
 | P-F16 | Minor | Process provider: two hash operations per thread per tick on maps rebuilt each second; self-cost takes a thread snapshot of its own process each second; PDH array reads probe the size, allocate a zeroed buffer and two strings per instance | `perfy-collect/src/providers/process.rs:279-297`, `self_cost.rs:257`, `perfy-win/src/pdh.rs:273-345`, `bytes.rs:82-93` | code; estimated 0.7 to 1.4 ms/s together |
-| P-F17 | Minor | Agent sources: the Kraken read is issued and cancelled 10 times per second; each foreground change allocates 1 MiB and takes a full process snapshot, every second while the lookup fails; ADLX interfaces are re-acquired and five unused getters called at every read | `perfy-win/src/hid.rs:187-243`, `perfy-agent/src/sources.rs:340-356`, `perfy-gpu-amd/src/monitor.rs:214-225` | code; the `gpu` thread uses 1.26 ms/s and `cooler` 0.37 ms/s (M3) |
+| P-F17 | Minor | Agent sources: the AIO cooler read is issued and cancelled 10 times per second; each foreground change allocates 1 MiB and takes a full process snapshot, every second while the lookup fails; ADLX interfaces are re-acquired and five unused getters called at every read | `perfy-win/src/hid.rs:187-243`, `perfy-agent/src/sources.rs:340-356`, `perfy-gpu-amd/src/monitor.rs:214-225` | code; the `gpu` thread uses 1.26 ms/s and `cooler` 0.37 ms/s (M3) |
 | P-F18 | Minor | The window process holds 182 to 238 MB, 220 MB one second after its start; a headless process with the same model and every page drawn holds 34.6 MB | M7, M8 | measured; the difference is in the OpenGL stack (AMD driver image 80.5 MB, four driver threads); decision Q3 |
 | P-F19 | Minor | Seal and daily job on the writer thread: chunk encoding divides every residual, also by 1, and decodes each column twice; the daily job has no time budget (322 ms for 50 series in M6, about 2.6 s at 400); the process aggregate decodes a whole 4 h block; a blob rewrite after an upgrade loads 256 blobs at once | `perfy-store/src/for64.rs:131-144`, `jobs.rs:234-259`, `proc_jobs.rs:55-115`, `migrate.rs:577-618` | code; estimates |
 | P-F20 | Minor | The relabel decodes every input block once per 30-minute slice (8 times per 4 h block, about 50 times per compacted day) | `perfy-collector/src/relabel.rs:382-399` | code; estimate |
@@ -303,7 +303,7 @@ Gains are in ms of CPU per second unless stated. "Measured" names the measuremen
 | 17 | Skip the sealed read when the range starts inside the open block | P-F13 | -0.25 to -0.35 ms per series and request; -0.6 while a 30-series view follows the last 15 minutes | chunk decode measured (0.18 ms); rest estimated |
 | 18 | Keep the current day's rollups of sealed blocks; read gap causes once per view; keep prepared statements | P-F14 | An estimated -50 ms per 30-series chart over 7 or 30 days, and -20 to -35 ms per chart at 1 000 stored events | estimated (reviews) |
 | 19 | Process provider: baselines per process instance, the own-process row for self-cost, a kept PDH buffer and borrowed names | P-F16 | -0.7 to -1.4 (0.2-0.6 + 0.15-0.2 + 0.3-0.6) | estimated (reviews) |
-| 20 | Agent sources: keep the Kraken read pending; keep the process reader and remember a failed foreground lookup; hold the ADLX interfaces | P-F17 | -0.05 to -0.15; -2 to -3 ms per foreground change; ADLX share unknown | estimated |
+| 20 | Agent sources: keep the AIO cooler read pending; keep the process reader and remember a failed foreground lookup; hold the ADLX interfaces | P-F17 | -0.05 to -0.15; -2 to -3 ms per foreground change; ADLX share unknown | estimated |
 | 21 | Seal and daily job: no division by 1 and one decode per column; a time budget per maintenance pass; one blob at a time in the rewrite | P-F19 | -0.1 to -0.5 s per 4 h seal; frames no longer wait behind a 2.6 s job; rewrite peak from 250-370 MB to one blob | estimated; job time measured (M6) |
 | 22 | Relabel: one decode per chunk and plan | P-F20 | Busy time per stored day from an estimated 8 s to 0.2 s at 200 series | estimated (review) |
 | 23 | Per-answer caches on Timeline, Measurements, Sessions, Advice and Compare | P-F21 | An estimated 50 to 90 % of each page's pass (0.7 to 2.6 ms measured on this data; 5 to 10 ms estimated for a Timeline of 4 096 runs) | pass times measured (M8); shares estimated |
@@ -426,7 +426,7 @@ Ordered by severity, then by how well they are supported. "Confirm" names what t
   SDK client is not known to take it *(unverified)*. (e) Without a matching chip the helper is restarted every 10
   minutes for ever, with the probe writes each time; with a chip whose monitor range reads 0xFF the detection
   repeats every 2 s. (f) Missing bus mutexes are created for SYSTEM and Administrators only.
-- Evidence: code. On the development PC (MSI board, NCT6687D, PawnIO 2.2.0) the PawnIO part ran for weeks
+- Evidence: code. On the development PC (PawnIO 2.2.0) the PawnIO part ran for weeks
   without a WHEA or service failure event. The Ryzen Master part did not run cleanly there: in 30 days the helper
   was started 557 times and reported invalid values or SDK errors 1 224 times (section 5.2), beside AMD's own
   client of the same driver.

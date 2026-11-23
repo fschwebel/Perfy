@@ -774,10 +774,10 @@ only afterwards, by the staged `msi-upgrade-pawnio` step (M9.14).
 - Ryzen Master: the public Monitoring SDK only, `GetCPUParameters` only (`RMRONLYSDK`), at most 1 Hz; the staged
   probe's identity getters are the one exception (section 4 step 9, #148). The full SDK a
   board vendor's utility installs (not licensed to the user, different binary layout) is never used.
-- NZXT Kraken: passive read only in v1 (DEC-105 Q6): the agent sends nothing to the cooler; this unit sends a status
+- The supported AIO cooler: passive read only in v1 (DEC-105 Q6): the agent sends nothing to the cooler; this unit sends a status
   report by itself about every 300 ms, which the agent reads (M9.9, measured 2026-10-05). The HID interface is opened
   with `GENERIC_READ` only and `perfy_win::hid` has no write, output-report, feature-report or device-control call;
-  `perfy_model::board::kraken` has no command encoder (SG5-F07, SG5-F21). Source scans check every production file
+  the cooler module of `perfy_model::board` has no command encoder (SG5-F07, SG5-F21). Source scans check every production file
   of `perfy-agent` and `perfy_win::hid` (`the_agent_and_the_hid_layer_never_write_to_a_device`) and the cooler
   decoder (`the_cooler_module_has_no_output_encoder`).
 - Device I/O (SG1-F16): `perfy_win::device` opens device handles for query or read access only (`Access`) and sends
@@ -791,7 +791,7 @@ only afterwards, by the staged `msi-upgrade-pawnio` step (M9.14).
   in `cfg(test)` code that prepares file-system fixtures.
 - Shared buses: SMU reads at most 1 Hz; bus mutexes with timeouts; contended samples are marked `Contended`.
 - Tests that touch exclusive hardware run in nextest groups with `max-threads = 1`: `amd-smu`, `superio-smbus`,
-  `hid-kraken`, `etw`.
+  the AIO cooler's HID group, `etw`.
 
 ## 8. Staged admin flow
 
@@ -1354,7 +1354,7 @@ and only then lets the gated step run.
 | SG3a | M4a, before the first agent run with vendor DLLs | agent features, ADLX and ADL loading |
 | SG3b | M4b, before the first broker install | broker service and pipe, helpers, Ryzen Master helper, mitigation matrix, broker packaging |
 | SG4 | M8, before the first PresentMon run in the service | PresentMon child, ETW session, FrameTiming membership |
-| SG5 | M9, before the first PawnIO run | PawnIO helper, bus mutexes, SPD5118 access, Kraken HID |
+| SG5 | M9, before the first PawnIO run | PawnIO helper, bus mutexes, SPD5118 access, AIO cooler HID |
 | SG6 | M10, before production use of v1 and before any publication | full audit and every campaign, hardening check, dependency re-vet, SQLite provenance, MSI tests rerun, uninstall cleanliness, threat-model refresh, signing if publishing |
 
 **Major-change trigger** ([../security/gate-checklists.md](../security/gate-checklists.md) §11): any change to

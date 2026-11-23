@@ -135,7 +135,7 @@ tile 199 W = 114 + 12 + 60 + 13 and 128 W = 62 + 12 + 42 + 12 (`r9-now-01`, `r3-
   power / power: board power >= 0.97 x L" and "missing sources: none", then "stored record: Limited, dominant
   GPU <graphics card name>, workload Game, confidence 80 %, tags - (differs: the stored record had more history; the
   online classifier started earlier)" (`r8-t04`). Sessions (`r3-sess-game-01`): the GPU episode lists "Tags: stutter"
-  only. Sensors & coverage (`r2-sens-04`): the agent's sources (agent, kraken, adlx, adl) count 12 680-12 681 samples
+  only. Sensors & coverage (`r2-sens-04`): the agent's sources (agent, the AIO cooler's, adlx, adl) count 12 680-12 681 samples
   against 13 924-13 929 for the collector's own sources: they started 20.8 min after the service.
 - Relabelled seconds carry the tag: 2026-10-16T08:46:00Z-08:47:29Z (version 7): 59 of 59 s at or above 0.97 x L are
   tagged power.
@@ -178,7 +178,7 @@ tile 199 W = 114 + 12 + 60 + 13 and 128 W = 62 + 12 + 42 + 12 (`r9-now-01`, `r3-
   BAR is off again: re-enable Re-Size BAR in the BIOS." Evidence: "GPU 2 resizable bar: on before, (absent) now". The
   report of 22:28:29Z has the same alert (lines 16-27), and D3 in the same report says "Resizable BAR is on: the BAR of
   the discrete GPU maps its whole VRAM" (`gpu.0.resizable_bar: on`, lines 76-86). Inventory changes
-  2026-10-16: `gpu.0.device` 1002:13C0 -> 1002:7550, `gpu.1.*` -> absent, `gpu.count` 2 -> 1 (the integrated
+  2026-10-16: `gpu.0.device` from the integrated GPU's PCI ids to the graphics card's, `gpu.1.*` -> absent, `gpu.count` 2 -> 1 (the integrated
   GPU was turned off).
 - Cause: `crates/perfy-analyze/src/advice/watch.rs:147-163`: `indexed_keys(.., "gpu", "resizable_bar")`, then
   `before == "on" && after != "on"`, so an absent index reads as off. The memory-speed check below it
@@ -284,9 +284,9 @@ tile 199 W = 114 + 12 + 60 + 13 and 128 W = 62 + 12 + 42 + 12 (`r9-now-01`, `r3-
 
 ### LE-11 Minor | Measurements, Now | Default charts list devices the service no longer reads; the removed integrated GPU is named by its raw PCI id
 
-- Frames: default Measurements charts: "GPU temperatures" lists "GPU 1002:13C0: Edge temperature" with "no data"
+- Frames: default Measurements charts: "GPU temperatures" lists "GPU <integrated GPU's PCI ids>: Edge temperature" with "no data"
   (`r2-meas-03`); "Disk throughput" lists "<USB stick 1>: Read" and "Write", "<USB stick 2>: Write", "Msft Virtual
-  Disk: Read" and "Write" with "no data" (`r2-meas-05`, `r2-meas-06`). Now: "GPU 1002:13C0: no activity data" under
+  Disk: Read" and "Write" with "no data" (`r2-meas-05`, `r2-meas-06`). Now: "GPU <integrated GPU's PCI ids>: no activity data" under
   the GPU card (`r1-now-03`, `r9-now-03`, `r10-now-02`) and the absent drives as weak lines (`r10-now-05`). Inventory:
   `gpu.count` 1 since 2026-10-16.
 - Cause: the Now lines are LC-01's design (BC-2000: a device without readings since the connection is one weak line,

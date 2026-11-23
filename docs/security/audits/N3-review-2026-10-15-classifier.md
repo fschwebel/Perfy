@@ -50,7 +50,7 @@ game_focus 4, game_lowfps 6, game_spin_cap 8, properties 10, workload_advice 8).
 | Mutual exclusion with `x3d_misplaced` | `ccd_split_game` excludes parts with a V-Cache CCD. `ecore_misplaced` does not check it (F08). |
 | X.cooling texts | SI units with a space (`95 °C`, `4.8 GHz`), the clocks measured, the hot-start limitation stated. Wording issue in ada9f703 (F12). |
 
-## 3. What changes on this machine (9950X3D)
+## 3. What changes on the development PC
 
 Inferred from the code and the capability readings of [capabilities.md](../../hardware/capabilities.md) §5 batch 3
 (Tctl load mean 93.7 °C, `fcHTCLimit` constant 95 °C, RAPL package power 180.7 W mean under load, PPT up to
@@ -58,7 +58,7 @@ Inferred from the code and the capability readings of [capabilities.md](../../ha
 
 | Tag or item | Before (v5) | After (v6) | Expected change |
 |---|---|---|---|
-| `thermal_limit` | Tctl ≥ 95 − 2 °C for 3 samples (the constant; `cpu.htc.limit` was never mapped) | Tctl against `cpu.htc.limit` (95 °C), else the facts table TjMax of `9950X3D` (95 °C) | None while the SDK reports 95 °C; follows the configured limit if it changes (CS-F02 as intended) |
+| `thermal_limit` | Tctl ≥ 95 − 2 °C for 3 samples (the constant; `cpu.htc.limit` was never mapped) | Tctl against `cpu.htc.limit` (95 °C), else the facts table TjMax of its processor (95 °C) | None while the SDK reports 95 °C; follows the configured limit if it changes (CS-F02 as intended) |
 | `probable_power_limit` | seconds without `cpu.ppt`: RAPL ≥ 194 W (0.97 × 200 W prior) | seconds without `cpu.ppt`: the SDK's PPT limit, else the plateau rule | Few seconds: RAPL averaged 180.7 W under load, and the plateau rule needs Tctl < 90 °C when Tctl is read. With the SDK running nothing changes (the tag is not evaluated while `cpu.ppt` is present) (CS-F01 as intended) |
 | `clock_deficit` | never set (`freq_reference_mhz` was never filled) | clock < 0.9 × the median of the first 10 s of the S̃ ≥ .6 run | New tag in long all-core runs whose clock falls by more than 10 %; feeds X.cooling (DEC-152 as intended) |
 | X.cooling | silent on stored data | can fire; with ada9f703 also against the learned cool-start clock | New advice item possible; see F03 |

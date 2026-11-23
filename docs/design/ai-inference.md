@@ -26,7 +26,7 @@ builds on analytics.md §4-§5 and advisor.md (AI rules)
 |---|---|---|
 | AI workload: a known inference runtime is the top VRAM or CPU consumer (`ollama*`, `llama-*`, `LM Studio*`, `lms`, `koboldcpp*`, `python*` with dGPU compute) | analytics.md §4, rule 4 | built |
 | VRAM spill: per-process non-local GPU memory growth, adapter evictions; `spill` and `vram_full` tags | analytics.md §5.3, §6 | built |
-| VRAM bandwidth signal: ADL PMLog memory-controller activity (`gpu.util.memory`), `vram_bw` tag at ≥ 0.8 while the GPU is ON | analytics.md §6, sensors.md (agent) | built, read on the RX 9070 |
+| VRAM bandwidth signal: ADL PMLog memory-controller activity (`gpu.util.memory`), `vram_bw` tag at ≥ 0.8 while the GPU is ON | analytics.md §6, sensors.md (agent) | built, read on the development PC's graphics card |
 | MEM_BW (inferred): partial offload (one process ≥ 85 % of VRAM, ≥ 4 saturated threads, dGPU 3D + Compute < 0.6) or CPU inference (≥ 8 saturated threads) | analytics.md §5.4 | built |
 | AI advice: VRAM sizing class, bandwidth ceilings, EXPO gain for the CPU-resident part | advisor.md (AI rules `AI.membw`, `AI.vram`, `AI.bandwidth`) | built |
 | Fixture F11 (partial offload) | analytics.md §13 | built |
@@ -47,7 +47,7 @@ All per second, for the inference process P (the AI workload's process) and the 
 | `mem_act` | ADL PMLog memory-controller activity of the dGPU | VRAM bandwidth in use |
 | `adapter_p` | the adapter on which P holds the most GPU memory (`gpu.proc.*`); the stored engine use is not per adapter | which GPU runs the model |
 | `vram_others` | `gpu.vram.dedicated` of P's adapter minus `vram_p` | VRAM taken by other programs |
-| `bw_vram` | ADLX `VRAMBandwidth` (640 GB/s on the RX 9070) | VRAM ceiling |
+| `bw_vram` | ADLX `VRAMBandwidth` (640 GB/s on the development PC's graphics card) | VRAM ceiling |
 | `bw_dram` | 8 B × channels × memory MT/s from the inventory, the channels from the modules' locators, two assumed when not read (76.8 GB/s at 4800 on two channels, 96 GB/s at 6000) | system RAM ceiling (theoretical) |
 
 New in this proposal: per-process `shared_p` and `vram_others` as stored series of the AI session, and `adapter_p` as
@@ -193,7 +193,7 @@ experts). With `b_v` bytes in VRAM and `b_r` bytes read from system RAM:
 |---|---|
 | AI.1 | Store `shared_p` and `vram_others` for the AI process; `adapter_p` as a label input (collector). Done 2026-10-10: tag codes 31-37; `gpu.proc.{first,second}.{pid,local,non_local}` (§3) |
 | AI.2 | Placement, phase, limiter order and tags (perfy-analyze), with fixtures. Done 2026-10-10: `perfy_analyze::ai` (P = the AI member holding the most GPU memory, else the most CPU; while P held GPU memory and has no stored row, as an idle runtime between replies may not, the second is skipped and P keeps its baselines, R24-F02; `adapter_p` = where P holds the most GPU memory; the limiter is `ai::limiter_of(tags, MEM_BW on)`, so a stored second gives it); fixtures `tests/common/ai.rs`, identical through the stored form; Explain lines "AI inference: ..." |
-| AI.3 | Ceiling formula with its inputs (perfy-analyze advice value). Done 2026-10-10: `advice::value::{token_ceiling, ceiling_gains, vram_bandwidth, dram_bandwidth}`; on the RX 9070 at 4800 MT/s, 15.1 GB in VRAM and 6.3 GB in system memory give about 9.5 tokens/s, 29.9 all in VRAM, 11.2 with EXPO |
+| AI.3 | Ceiling formula with its inputs (perfy-analyze advice value). Done 2026-10-10: `advice::value::{token_ceiling, ceiling_gains, vram_bandwidth, dram_bandwidth}`; on the development PC's 16 GiB graphics card at 4800 MT/s, 15.1 GB in VRAM and 6.3 GB in system memory give about 9.5 tokens/s, 29.9 all in VRAM, 11.2 with EXPO |
 | AI.4 | Now "AI inference" card, Timeline phase lane, Explain lines (UI). Done 2026-10-13: `pages/now/ai.rs` (shown while the live workload is AI and the label is fresh: placement bar and sizes from `gpu.proc.first.*`, phase and tags from `label.tags`, limiter `ai::limiter_of(tags, MEM_BW role)`, the other holder from `gpu.proc.second.*`, the ceiling from the inventory and the GPU facts, the notes of 4.5 with their actions; `offload`, `wrong_gpu` and `vram_taken` carry a warning dot); the Timeline lane "AI phase" (`timeline::ai_phase_lane`, neutral, also without details); the seven AI tags have words in the Timeline. The Explain lines are the classifier trace lines of AI.2, unchanged |
 | AI.5 | Advice: placement and the actions of 4.5 in the AI rules. Done 2026-10-10: `AI.membw` lists the free fix before EXPO and gives the §4.4 ceiling of the stored placement; `AI.vram` sizes on the AI process's peak; `AI.wronggpu`, `AI.vramtaken`, `AI.kvgrowth`, `AI.cpusplit` (≥ 5 % of AI seconds [P], free fix, no purchase); the collector's telemetry adds `ai_placement` |
 | AI.6 | S4 runs A and B: calibrate, record the ceiling ratio |

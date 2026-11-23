@@ -32,7 +32,13 @@ Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-0
   command runs both scans itself, on the published tree's files (not on the working tree or the index). Leakcheck
   looks for this machine's identifiers and for the private terms listed outside the repository in
   `%LOCALAPPDATA%\Perfy-dev\private-terms.txt` (one term per line, `#` comments; no file means no terms): personal
-  activity such as game titles and executables or personal programs. It names the category found, never the value.
+  activity such as game titles and executables or personal programs. A line `doc: <term>` holds a document term
+  (item 415), such as the model name of a part of the development PC, which code and test data may hold and
+  documents never state ([AGENTS.md](../../AGENTS.md) section 8): it applies only to documents and to commit
+  messages, never to code, test data, goldens or build artefacts. Documents are the `.md` and `.txt` files outside
+  the folders of test data and goldens (`tests`, `test`, `fixtures`, `golden`, `goldens`, `expected`), text files
+  below a `src` folder excepted; a README always is one (`leak::is_document`). It names the category found, never
+  the value.
   Commit messages are published with the commits: `cargo xtask leakcheck --message <file>` applies the same check to
   a message before its commit; the commit-msg hook `scripts/dev/git-hooks/commit-msg` runs it on every commit.
 - **Third-party notices.** SG6-12 ([gate-checklists.md](../security/gate-checklists.md)) also asks for a complete

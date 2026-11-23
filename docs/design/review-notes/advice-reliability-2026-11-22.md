@@ -22,8 +22,8 @@ Inputs: [W1 setup checks](advice-reliability-2026-11-22/W1-setup-checks.md),
 [W7 critic](advice-reliability-2026-11-22/W7-critic.md).
 
 Abbreviations: ADV = `crates/perfy-analyze/src/advice/`; WR = ADV `workload_rules.rs`; RunA =
-`docs/dev/runs/M10-calibration-runA-2026-10-16.md`; "this PC" = the development PC (Ryzen 9 9950X3D, Radeon PCI
-1002:7550 with 16 GiB, 64 GB DDR5, one NVMe SSD, one HDD, a display offering 60, 59.95
+`docs/dev/runs/M10-calibration-runA-2026-10-16.md`; "this PC" = the development PC (a 16-core AMD processor with
+V-Cache on one of two CCDs, an AMD graphics card with 16 GiB, 64 GB DDR5, one NVMe SSD, one HDD, a display offering 60, 59.95
 and 30 Hz; the Ryzen Master SDK fails beside AMD Software, PROGRESS item 148). File names without a
 folder: advice files (rules*.rs, cpu_rules*.rs, cpus.rs, facts.rs, ssd.rs, watch.rs, words.rs, workload_*.rs) are in
 ADV, the others (score.rs, label.rs, mapper.rs, pipeline.rs, signals.rs, tags.rs, workload.rs, inventory.rs) in

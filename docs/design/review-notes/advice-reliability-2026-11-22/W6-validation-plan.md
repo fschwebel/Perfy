@@ -23,9 +23,10 @@ efforts are estimates (about ±50 %), not measurements.
   the traces README; AGENTS.md §3, §6, §8, §12.
 - Every defect in section 1 was re-read in the code; two card statements were corrected and one narrowed (marked);
   none was dropped.
-- The reference PC as the repository records it: Ryzen 9 9950X3D (V-Cache on one of two CCDs), Radeon card PCI
-  1002:7550 with 16 GiB and a 304 W limit, 2 × 32 GB DDR5-6000 EXPO kit, MSI X870E board,
-  NVMe system SSD, HDD D: WD80EAAZ, Wi-Fi 6E (advisor.md §3, as of 2026-10-03), a 60 Hz display (calibration-2026-10-14-game.md:3-4); the readings of the Ryzen Master SDK fail beside AMD Software (PROGRESS item 148).
+- The reference PC as the repository records it: a 16-core processor with V-Cache on one of two CCDs, an AMD graphics
+  card with 16 GiB and a 304 W limit, 2 × 32 GB DDR5-6000 EXPO kit, an AM5 board,
+  an NVMe system SSD, a hard disk, Wi-Fi 6E, a 60 Hz display (calibration-2026-10-14-game.md:3-4); the readings of
+  the Ryzen Master SDK fail beside AMD Software (PROGRESS item 148).
 
 ## 1. Defects (verified 2026-11-22)
 

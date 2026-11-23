@@ -101,7 +101,7 @@ offline = online test never saw them: F10d (DEC-150, spin-waiting limiter; only 
 runs (DEC-152 per-run reference clock, stored as `label.clock.reference` since N3C-F01), the seven AI fixtures
 (DEC-135), a low frame-rate game (DEC-140) and the CPU support fixtures F16-F21 with CS-F01 and N3C-F06 (tag codes
 38-43). F16-F21 could not go through the store at all: the fixture machine of `perfy_analyze::synth` was the
-reference 9950X3D only (two CCDs, no IntelMSR series), and the CPU support fixtures run on a 7950X and an i9-13900K
+reference machine only (two CCDs, no IntelMSR series), and the CPU support fixtures run on a 7950X and an i9-13900K
 layout. Neither test recomputed with the stored reference clocks ignored, the relabel's mode (DEC-153). LUI-12 (F3b)
 and LUI-35 are covered: F3b is in `traces::all()`, LUI-35 is a unit test of the workload tagger (BC-316).
 

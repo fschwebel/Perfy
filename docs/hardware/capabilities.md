@@ -1,8 +1,7 @@
 # Hardware capabilities of the development PC (M0b.7)
 
-Every provider for the development PC's parts (Ryzen 9 9950X3D, an MSI AM5 board, an RX 9070-series card) delivers on the
-installed release: native sources in the collector as `NT SERVICE\Perfy` with Performance Monitor Users (558); ADLX,
-ADL and the NZXT Kraken in the agent; the Ryzen Master SDK and PawnIO in SYSTEM broker helpers (measured 2026-10-10 and
+Every provider for the development PC's parts (an AMD processor, an AM5 board and an AMD graphics card) delivers in the released version: native sources in the collector as `NT SERVICE\Perfy` with Performance Monitor Users (558); ADLX,
+ADL and the AIO cooler in the agent; the Ryzen Master SDK and PawnIO in SYSTEM broker helpers (measured 2026-10-10 and
 2026-10-15, §3.3). The Intel MSR and NVIDIA paths are implemented and tested on fakes and fixtures only; they have
 not run on hardware yet (§6.1, §9).
 
@@ -142,9 +141,9 @@ every series.
 | ADL PMLog (`adl`) | A | as ADLX | memory activity (`gpu.util.memory`) of the discrete GPU only | measured 2026-10-04 (M4a.7, §6) |
 | NVML (`nvml`) | A | an NVIDIA GPU and driver | absent: no NVIDIA GPU, source `NotPresent` | `hw_this_machine_has_no_nvml`; never run on NVIDIA hardware (§6.1) |
 | Session values (`agent`) | A | the user's session | foreground image name, Game Mode setting | live 2026-10-15 (§3.3) |
-| NZXT Kraken HID (`kraken`) | A | read access to the HID interface | coolant, pump and fan speed and duty | measured 2026-10-05 (§8.1); live 2026-10-10 |
+| AIO cooler HID (the cooler source) | A | read access to the HID interface | coolant, pump and fan speed and duty | measured 2026-10-05 (§8.1); live 2026-10-10 |
 | Ryzen Master SDK 3.1.1.5478 (`rmsdk`) | B, `--helper rmsdk` | SYSTEM; SDK driver V32 running; Broker feature | Tctl, PPT, VDD TDC and EDC, cHTC, voltages, with limits | batch 3 2026-10-04 (§5); in the package since 0.1.113 (MSI-T4) |
-| PawnIO 2.2.0, modules 0.2.11 (`pawnio`) | B, `--helper pawnio` | SYSTEM; PawnIO installed; Broker feature with `PawnioDir` | NCT6687D-R board values, Tctl, 2 CCD and 2 DIMM temperatures | batches 2026-10-06 to 2026-10-10 (§8.3); in the package since 0.1.143 |
+| PawnIO 2.2.0, modules 0.2.11 (`pawnio`) | B, `--helper pawnio` | SYSTEM; PawnIO installed; Broker feature with `PawnioDir` | board sensor-chip values, Tctl, 2 CCD and 2 DIMM temperatures | batches 2026-10-06 to 2026-10-10 (§8.3); in the package since 0.1.143 |
 | PresentMon 2.6.0 (`presentmon`; 2.5.1 until 2026-11-19, item 357) | C, child process | 559 (FrameTiming feature) | frame metrics of the foreground game | measured non-elevated (M8.4, M8.9, sensors.md §8); checks as a service (SG4 C4) passed at 0.1.220 (DEC-118) with 2.5.1; 2.6.0 awaits the staged `frame-timing-evidence` step |
 
 The HWiNFO shared-memory bridge is deferred to M10 (DEC-105 (7)) and is not built. The Hardware support card of
@@ -162,10 +161,10 @@ Results on the service, up to 0.1.361:
   of the installed collector is recorded (SG2-16): the staged checks have no `Collector` role (SG6D-F05 in
   [SG6-2026-10-14-draft.md](../security/audits/SG6-2026-10-14-draft.md)).
 - Release 0.1.228, 2026-10-10 13:10-13:14 UTC (live audit LB): Sensors & coverage listed 18 sources, all Ok, with 467
-  reads per per-second source at 7 min 43 s of uptime; the agent rows (ADLX, Kraken) and the broker rows (Ryzen
+  reads per per-second source at 7 min 43 s of uptime; the agent rows (ADLX, AIO cooler) and the broker rows (Ryzen
   Master Tctl, PawnIO board values, CCD and DIMM temperatures) delivered.
 - Release 0.1.352, 2026-10-15 18:08-18:26 UTC (live audit LC): the Hardware support card read "8 of 8 components
-  supported" (CPU, GPU, memory, board sensors, cooler, storage, network, frame timing); the agent's ADLX, Kraken,
+  supported" (CPU, GPU, memory, board sensors, cooler, storage, network, frame timing); the agent's ADLX, AIO cooler,
   Game Mode and foreground values were present. Values on the CPU card matched the stored seconds (PPT 39.3 W against
   38-42 W, CCD temperatures 40.4 and 41.1 °C against 40.75 and 41.1 °C).
 - Every part of this machine has a working source. `nvml` reports no device, because the machine has no NVIDIA GPU.
@@ -307,7 +306,7 @@ ADLX: `ADLXQueryFullVersion` 1.5.0.124, initialised with the requested 1.5.0.124
 `IADLXGPUMetrics3` are returned for both GPUs. Sampling interval 1000 ms, range 250-5000 ms in steps of 250; history
 size range 50-150 s.
 
-| Metric (ADLX unit) | Discrete GPU: supported, range | Discrete GPU idle sample | iGPU (Radeon, 13C0): supported |
+| Metric (ADLX unit) | Discrete GPU: supported, range | Discrete GPU idle sample | iGPU (Radeon): supported |
 |---|---|---|---|
 | GPUUsage (%) | yes, 0-100 | 0 | yes, 0-100 |
 | GPUClockSpeed (MHz) | yes, 0-4450 | 0 | yes, no range (12) |
@@ -397,7 +396,7 @@ The profile of the PC that runs the `hw` tests is not committed: `tests/machines
 `%LOCALAPPDATA%\Perfy-dev\machine.toml` (`PERFY_MACHINE_PROFILE` overrides the path), and
 `tests/machines/example-desktop.toml` documents the format with the reference desktop (#201). A profile records the facts
 the `hw` tier checks (testing.md §3): topology, memory, GPUs, disks, network and the energy-meter channels, without
-serial numbers or identifiers (format written at 1dc85c21, SG2 B2-F02). A profile marks the integrated GPU (1002:13C0)
+serial numbers or identifiers (format written at 1dc85c21, SG2 B2-F02). A profile marks an integrated GPU
 `enabled = false` when Windows, D3DKMT and ADLX do not list it; the tests then check that it is not listed. The reader
 (test code only, std only; its documentation lists the keys tests read) serves three
 `hw` tests. Two check the integrated GPU, `perfy-collect` `hw_this_machines_inventory` and `perfy-agent`
@@ -409,10 +408,10 @@ battery, lid, Modern Standby and chassis facts against the `[power]` table (`sys
 in their own code; detecting the profile and failing when none matches (testing.md §3) is still open (§10, open
 point 2).
 
-## 8. PawnIO and the NZXT Kraken (M9)
+## 8. PawnIO and the AIO cooler (M9)
 
 The installed broker reads the board sensors, Tctl, the CCD and the DIMM temperatures through PawnIO as SYSTEM since
-0.1.143 (2026-10-09, DEC-116); the agent reads the Kraken passively. Perfy writes to hardware only what reading needs
+0.1.143 (2026-10-09, DEC-116); the agent reads the AIO cooler passively. Perfy writes to hardware only what reading needs
 (DEC-107, AGENTS.md §6).
 
 ### 8.1 Non-elevated checks (2026-10-05)
@@ -425,7 +424,7 @@ These checks ran on this machine without elevation. They left the PawnIO device 
 | PawnIO helper under its mitigations | the real `--helper pawnio` in a helper job, with the helper set plus the dynamic-code prohibition and the Win32k disable, loads `PawnIOLib.dll` (24 modules in the audit) and refuses a user-owned modules folder before any mutex or device access |
 | PawnIO device | a zero-access open as the user was refused on 2026-10-04 (not repeated: no test opens the device) |
 | Bus mutexes | not opened or created by any test on the production names |
-| An NZXT Kraken (USB vendor 1E71), as the user, read only | one vendor collection (usage page 0xFF00, usage 1, 64-byte reports); a status report every ~300 ms without a query (header 0x75 0x02); decoded: coolant 38.2-38.6 °C, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %; nothing written |
+| The AIO cooler, as the user, read only | one vendor collection (usage page 0xFF00, usage 1, 64-byte reports); a status report every ~300 ms without a query (header 0x75 0x02); decoded: coolant 38.2-38.6 °C, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %; nothing written |
 
 ### 8.2 Modules, pins and allowed calls
 
@@ -448,7 +447,7 @@ Expected values were written at SG5 (2026-10-05); the measured column is from th
 
 | Source | Expected (2026-10-05) | Measured |
 |---|---|---|
-| Super I/O | NCT6687D-R, chip ID word 0xD592 at 0x2E or 0x4E, a monitor base 8-byte aligned above 0x100 | chip ID 0xD592, monitor base 0x0A20 (devices line, batch 3, 2026-10-10, BC-430); the configuration slot is not printed *(unverified)* |
+| Super I/O | the board's Super I/O chip, its chip ID word at 0x2E or 0x4E, a monitor base 8-byte aligned above 0x100 | the expected chip ID, monitor base 0x0A20 (devices line, batch 3, 2026-10-10, BC-430); the configuration slot is not printed *(unverified)* |
 | Super I/O values | temperature 0 (CPU) close to Tctl, others 25-50 °C at idle; +12 V 11.8-12.4 V, +5 V 4.9-5.2 V, Vcore 0.9-1.4 V, DIMM 1.1-1.4 V; CPU_FAN1 and PUMP_SYS1 non-zero only if connected | batch 1 (2026-10-06 19:48, under load) against HWiNFO: +12 V 12.096 V, +5 V 5.070 V, System 38.5 °C, VRM MOS 46.5 °C, Chipset 39 °C, PUMP_SYS1 1558 rpm, CPU_FAN1 0 rpm (no fan); several voltage names and factors were wrong (the "DIMM" input at 0x128 is Vcore: 2.596 V as read, 1.298 V with the right factor); fixed in ab26c25b (BC-276, sensors.md §10.1) |
 | CPU | Tctl equal to the SDK's `dTemperature` within 1 °C; two valid CCD registers, each a few °C from Tctl | two CCD temperatures in every Running line of batch 3 (2026-10-10) and on 0.1.352 (40.4 and 41.1 °C, 2026-10-15); Tctl of PawnIO averages 3.8-5.6 °C above the SDK's (§5), so the 1 °C expectation does not hold |
 | DIMMs | two SPD5118 hubs, probably 0x51 and 0x53, 30-50 °C | hubs at 0x51 and 0x53 (`dimm=51,53`, batch 3, 2026-10-10); temperatures delivered on 0.1.228 (§3.3) |
@@ -456,7 +455,7 @@ Expected values were written at SG5 (2026-10-05); the measured column is from th
 
 Batch outcomes:
 
-- Batch 1 (2026-10-06): the values were compared with HWiNFO, and the NCT6687D-R table of the board was corrected
+- Batch 1 (2026-10-06): the values were compared with HWiNFO, and the register table of the board was corrected
   (ab26c25b).
 - Batch 2 (2026-10-09): every safety check passed and every value matched HWiNFO; it failed `pawnio-devices` (the
   console host lost the devices line; fixed in CR-R4-F10, BC-293) and `pawnio-contended` (HWiNFO polled the same
@@ -469,25 +468,25 @@ Batch outcomes:
 - Not yet checked by a batch: the devices line with the retry (`ccd=2`), the DR variant's system-fan registers
   (SYS_FAN1-6) and the inputs added at ab26c25b (temp11-15, vin14-15) (sensors.md §10.1; PROGRESS M9).
 
-### 8.4 NZXT Kraken (agent)
+### 8.4 AIO cooler (agent)
 
 Passive read only (DEC-105 (6), DEC-107 D4): the HID interface is opened with `GENERIC_READ`, `perfy_win::hid` has no
 write path and Perfy has no cooler command encoder (SG5-F07, SG5-F21; source scans
 `the_agent_and_the_hid_layer_never_write_to_a_device`, `the_cooler_module_has_no_output_encoder`). Measured as the
 user on 2026-10-05 (§8.1) and by the released agent on 2026-10-10 (coolant 38.9 °C, pump 1 560 rpm, live audit LB);
-the `hw` tests `hw_the_kraken_interface_is_found_and_read_passively` and `hw_the_real_source_reads_the_kraken` check
+the two `hw` tests of the cooler source in `perfy-agent` check
 it here. Placement A holds: the agent reads the cooler in the user's session, without a driver (sensors.md §11).
 
 ## 9. CPU support beyond this machine
 
 [cpu-support.md](../design/cpu-support.md) extends the CPU code to every Ryzen desktop family and to Intel Core 12th to
 14th generation and Core Ultra 200S (PROGRESS next step 59: tracks A to D integrated on 2026-10-15). This machine is
-AMD only, so every path outside the 9950X3D is tested on synthetic layouts, fixtures and a fake IntelMSR module
+AMD only, so every path outside the development PC's processor is tested on synthetic layouts, fixtures and a fake IntelMSR module
 (cpu-support.md §8), not on hardware. Tester checks T1 to T9 (cpu-support.md §8.4) turn these into measurements.
 
 | Area | By design (code) | Verified on hardware |
 |---|---|---|
-| Topology groups | CCDs, P-cores and E-core clusters from CPU sets and SLPI-EX, never from processor numbering (cpu-support.md §5.1) | the 9950X3D's two CCDs (`hw_this_machine_has_the_layout_of_the_9950x3d_fixture`); other layouts *(unverified)*, T2 |
+| Topology groups | CCDs, P-cores and E-core clusters from CPU sets and SLPI-EX, never from processor numbering (cpu-support.md §5.1) | the development PC's two CCDs (an `hw` test compares them with its fixture's layout); other layouts *(unverified)*, T2 |
 | CCD temperatures (AMDFamily17) | Zen 5 desktop (family 1Ah, models 40h-4Fh) at offset 0x308; Zen 2 and Zen 3 (0x154) and Zen 4 (0x308) listed as unchecked, so those CPUs get Tctl only (`CcdLayoutNotChecked`) | Zen 5 desktop only (§8.3); the others T8 |
 | CPU power (EMI) | channels parsed by suffix; Intel PP0 and PP1 to `cpu.power.cores` and `cpu.power.graphics` | the AMD package and 16 core channels (§2, `hw_this_machine_has_no_unknown_energy_meter_channel`); Intel channel names *(unverified)*, T1 |
 | Intel temperatures, throttle reasons, power limits | IntelMSR lane in the PawnIO helper, seven read-only MSRs (§8.2) | never run (below) |
@@ -536,7 +535,7 @@ IntelMSR state (2026-10-16, rechecked in the code and PROGRESS.md on 2026-11-02)
 | M4a.3, M4a.5, M4a.7 | §3.2, §6: ADLX in the agent, ADL PMLog memory activity, trust rule | DEC-93, DEC-100, DEC-101, 49403cf3 |
 | M0b.5c batch 3, M4b.1-M4b.11, MSI-T4 | §5: batch-3 fields and limits (in the text since 2026-10-04, not in its status line), production `rmsdk` helper installed since 0.1.113, Tctl against PawnIO; §3.2, §4 | SG3b, [msi-tests.md](../dev/msi-tests.md), live audits LB and LC |
 | M8 | §3.2: PresentMon placement and installed checks | sensors.md §8, SG4, DEC-118 |
-| M9 | §8: pins, allowed calls, three staged batches, PawnIO on since 0.1.143, Kraken | DEC-107, DEC-116, DEC-118, BC-276, BC-430 |
+| M9 | §8: pins, allowed calls, three staged batches, PawnIO on since 0.1.143, AIO cooler | DEC-107, DEC-116, DEC-118, BC-276, BC-430 |
 | CP.1 | §6.1: NVML, not present here | DEC-122, DEC-123, next step 12 |
 | M3b, SG2R-F08 | §3.3, §4: providers on the installed service; mitigation readback still missing | live audits LB and LC, SG6D-F05 |
 | CPU-SUPPORT (#59, #66) | §9: other Ryzen and Intel, IntelMSR unpinned | [cpu-support.md](../design/cpu-support.md), N3 reviews |

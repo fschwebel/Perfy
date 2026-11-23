@@ -54,7 +54,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | ID | Trigger | Evidence here | Advice | Cost |
 |---|---|---|---|---|
 | D1 | BIOS older than the facts file's newest version, or microcode below the fixed revision | BIOS 1.A50 dated 2025-02-14 (596 days); microcode 0x0B404027 | Update the BIOS first, after the BitLocker steps below | free |
-| D2 | memory runs below its rated EXPO profile | 2×32 GB F5-6000J3040G32GX2-FX5 (DDR5-6000 30-36-36-76, 1.40 V, EXPO) at 4800 MT/s, 1.1 V | Enable EXPO after D1, with a stress test and the 14-day stability watch | free |
+| D2 | memory runs below its rated EXPO profile | a 2×32 GB kit whose part number decodes to DDR5-6000 30-36-36-76, 1.40 V, EXPO, at 4800 MT/s, 1.1 V | Enable EXPO after D1, with a stress test and the 14-day stability watch | free |
 | D3 | Smart Access Memory (Resizable BAR) inactive | dGPU BAR 256 MiB; no ≥ 16 GiB range in `Win32_DeviceMemoryAddress`; Above-4G decoding on | Enable Re-Size BAR in the BIOS after D1 | free |
 | D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | A system-managed page file that Windows enlarged is information (245); otherwise a custom page file size, WSL memory cap, unloading models only when the cause names them; no RAM purchase | free |
 | D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; a change away from it is shown for 7 days (D-05) | - |
@@ -2088,7 +2088,7 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   not-applicable checks are not shown.
 - **Device lines** (D-18, DEC-246, item 396, `workload_rules::device`): a workload or cross-workload item about one
   graphics card or about drives carries one evidence line per device with the source `telemetry device`
-  (`workload_rules::DEVICE`) and the resource as the classifier names it, never a serial number: `GPU 1002:7550` (the
+  (`workload_rules::DEVICE`) and the resource as the classifier names it, never a serial number: `GPU 1002:<device id>` (the
   card's PCI vendor and device ids) for GAME.gpu, GAME.vram, GAME.gpupower, VR.gpu, VR.encoder, VR.gpupower,
   AI.vram, AI.bandwidth, AI.vramtaken, AI.kvgrowth, RENDER.gpu and RENDER.vram (the card with the most limiting
   seconds in the workload's time for a GPU item, the most VRAM ON seconds for a VRAM item, each falling back on the

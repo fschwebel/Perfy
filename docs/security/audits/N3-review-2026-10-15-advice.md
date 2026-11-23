@@ -57,7 +57,7 @@ Commands on the scratch copy (2026-10-15, `CARGO_BUILD_JOBS=12`):
 | `Item::family_title` across window, wire and report | Consistent. The wire carries `Item::title()` (advice_wire.rs:67); the window shows the wire title (ui/pages/advice.rs:457); the report writes the wire title (cli/report.rs:83-84); the collector's text render uses `item.title()` (mod.rs:467). No client maps rule codes to titles (no `RuleId` or `"D<n>"` literal in `crates/perfy/src`), so an older window or report shows the title it receives; no wire format change. One stale title: AI.membw's purchase queue on Intel (N3A-F05). |
 | SI units and wording | °C, W, GHz, min, h with a space; no "overheating" or "throttling" for designed limits; TVB described as by design; placement worded as inferred. |
 
-## 3. What changes on this machine (9950X3D)
+## 3. What changes on the development PC
 
 Inferred from the code and the batch-3 readings of [capabilities.md](../../hardware/capabilities.md) §5 (20 s of
 32-thread load: Tctl mean 93.7 °C, max 95.3 °C; SDK PPT mean 186.2 W, max 198.7 W of 200 W; TDC max 136.8 of
@@ -69,7 +69,7 @@ collector's `advice.txt` and the replayed-week report are unchanged in the range
 | Day-0 items | None: titles and texts change only on Intel or without an X3D model; D2 keeps the UCLK step and the SoC note on AMD; D5 keeps the X3D path | None |
 | GAME.cpu1t | None: the family hook runs only when the X3D steps do not apply | None |
 | GAME.ecores, X.vrm | Cannot fire: every EfficiencyClass 0, no PROCHOT source on AMD | None |
-| BUILD.cpu | None while the 9950X3D line-up fact exists; when it expires the note says so and no purchase is given (unchanged branch) | None |
+| BUILD.cpu | None while the line-up fact of its processor exists; when it expires the note says so and no purchase is given (unchanged branch) | None |
 | AI.membw | Step text built with `profile_name`: "EXPO" on AMD, identical text | None |
 | X.cooling | Thermal seconds at `ppt_limit` (SDK PPT ≥ 194 W), `tdc_limit` or `edc_limit` leave the count; new Inputs line; F12 wording when the learned clock applies | Few seconds: TDC and EDC stayed below 0.97 × their limits and PPT reached 194 W only at peaks while Tctl was at 95 °C *(inferred from 20 s of load)* |
 | X.power | New item when `ppt_limit` (or `probable_power_limit` in seconds without the SDK's PPT value) covers ≥ 20 % of CPU_ALL ON time on ≥ 3 days | Unlikely from normal loads (PPT load mean 93 % of the limit); likely after stress-tool runs at the thermal limit, through N3A-F02 |
@@ -308,7 +308,7 @@ Scratch test file `crates/perfy-analyze/tests/review_n3a.rs` in the copy of 9244
 ## 7. Verdict
 
 The changes may run as a service on this machine. No finding is a crash, a hang, unbounded work or a hardware access,
-and the wire format is unchanged. On the 9950X3D only X.cooling's count and wording and a possible X.power item change
+and the wire format is unchanged. On the development PC only X.cooling's count and wording and a possible X.power item change
 (§3); N3A-F02 is the one Medium finding that can reach this machine, through stress-tool runs. N3A-F01, N3A-F03 and
 N3A-F04 concern Intel parts, installs without the SDK or PawnIO, and non-X3D Ryzen parts, and should be fixed before
 testers on those families rely on the advice.

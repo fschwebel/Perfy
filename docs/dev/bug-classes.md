@@ -249,22 +249,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     all 0 (`rmsdk_helper` tests `a_record_whose_every_reading_is_0_is_refused`,
     `each_reading_of_exactly_0_is_dropped_and_the_rest_kept`, `the_helper_sends_no_reading_of_0`).
   - Item 309 (ING-01, ING-03) 2026-11-18: the `pawnio` provider described every Super I/O input that reported a
-    value, so the 13 unconnected NCT6687D-R inputs (temp4 to temp15, vin13: register pair 0x00 0x00) and the three
+    value, so the 13 unconnected inputs of the board's sensor chip (temp4 to temp15, vin13: register pair 0x00 0x00) and the three
     empty fan headers were stored as 0 °C, 0 V and 0 rpm every second (about 1.1 million zero samples a day,
     2026-11-08 to 2026-11-16); only the window hid them. An unnamed temperature or voltage input and a fan header's
     speed now become a series only once they read a value other than 0 (`broker_client::described_after_nonzero`;
     `broker_client::ingest_tests` `an_unnamed_input_or_a_fan_header_that_reads_only_0_gets_no_series`,
     `a_fan_header_that_turned_keeps_its_series_and_its_0_rpm_is_written`). Searched: the providers of the collector
-    and `perfy-collect` (`rg 'put\([^)]*0\.0\)|=> 0\.0'`: two Game Mode codes, which are readings); the Kraken
+    and `perfy-collect` (`rg 'put\([^)]*0\.0\)|=> 0\.0'`: two Game Mode codes, which are readings); the AIO cooler's
     decoder reads an empty header as absent (0xFFFF). The decoder side (a 0x00 0x00 pair decoded as 0) and the
     stored zero series are left to the broker and store part of item 309.
   - Item 309 (ING-01, ING-05, ING-06) 2026-11-18 (with BC-2909): the PawnIO decoders kept zeros that are not
-    readings. The NCT6687D-R inputs without a name that read 0x00 0x00 (temperatures 4-15 and voltage 13 of the
+    readings. The board sensor chip's inputs without a name that read 0x00 0x00 (temperatures 4-15 and voltage 13 of the
     development board, every second for nine days) decoded to 0 °C and 0 V; an image whose ATX rails all read 0 V
-    was decoded; a Tctl register whose bits 31-21 are 0, an SPD5118 word of 0x0000 and a Kraken report with coolant
+    was decoded; a Tctl register whose bits 31-21 are 0, an SPD5118 word of 0x0000 and an AIO cooler report with coolant
     and pump at 0 decoded to 0 °C and 0 rpm. Fixed in `perfy_model::board`: `nct6687::decode` leaves an unnamed
     0x00 0x00 input absent, `nct6687::rails_at_zero` refuses the image (an error of the cycle, the chip detected
-    again), `zen_thermal::tctl`, `spd5118::temperature` and `kraken::status` refuse their zeros; temperatures 11-15
+    again), `zen_thermal::tctl`, `spd5118::temperature` and the cooler module's `status` refuse their zeros; temperatures 11-15
     and voltage 13 are no longer read (`nct6687::MSI`, voltage 13 a gap). Searched: every decoder of `board.rs`
     (CCD temperatures need their valid bit; the IntelMSR decoders read registers that `RDMSR` fills or faults, so a
     zero is a value: a package readout of 0 is TjMax, a disabled power limit has its enable bit clear) and the
@@ -2074,7 +2074,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   function, an encoder of commands), guarded only by "no caller" and a narrow text scan, so a later change can
   start using it without a review noticing.
 - **Seen in**: SG5 gate, 2026-10-05 (SG5-F07, SG5-F21): `perfy_win::hid::HidDevice::open` used
-  `GENERIC_READ | GENERIC_WRITE`, `HidDevice::write` was public, `perfy_model::board::kraken::Query` built output
+  `GENERIC_READ | GENERIC_WRITE`, `HidDevice::write` was public, the cooler module's `Query` (`perfy_model::board`) built output
   reports, and the SG5-06 scan looked at `cooler.rs` only.
 - **Search**: `rg -n "GENERIC_WRITE|GENERIC_ALL|\.write\(true\)|WriteFile|HidD_Set|DeviceIoControl" crates` for
   handles to devices; for each, whether the design writes to that device. Encoders of commands to external
@@ -2085,10 +2085,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   write paths are removed, not kept for later; the scan covers every production file of the agent and the HID
   layer, and fails when a new agent module is not in its list.
 - **Regression test**: `perfy-agent` `cooler::tests::the_agent_and_the_hid_layer_never_write_to_a_device` and
-  `perfy-model` `board::tests::cooler::the_cooler_module_has_no_output_encoder` (default tier); hw tests
-  `hw_the_kraken_interface_is_found_and_read_passively` and `hw_the_real_source_reads_the_kraken`.
+  `perfy-model` `board::tests::cooler::the_cooler_module_has_no_output_encoder` (default tier); the two hw tests
+  of the cooler source in `perfy-agent`.
 - **Instances**:
-  - SG5-F07 and SG5-F21 2026-10-05: the HID layer and the Kraken query encoder.
+  - SG5-F07 and SG5-F21 2026-10-05: the HID layer and the AIO cooler's query encoder.
 
 ### BC-124 Untrusted sample time not bounded ahead of the local clock
 
@@ -2242,7 +2242,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: none (prose); the search runs at each gate.
 - **Instances**:
   - R1-F03 2026-10-06: `pawnio_calls.rs` and `pawnio_helper_tests.rs` rule texts (fixed).
-  - R1-F03 2026-10-06: TM-60, SG5-06 and the M9 row of testing.md described the removed Kraken query encoder (fixed).
+  - R1-F03 2026-10-06: TM-60, SG5-06 and the M9 row of testing.md described the removed AIO cooler query encoder (fixed).
 
 ### BC-131 Exclusion lock taken by only some of the writers it must exclude
 
@@ -3433,7 +3433,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "nct6687::MSI|SUPERIO_|PawnioValueLabels|0x14[0-9A-E]|0x16[0-7]|ccd_offset|STATUS_HEADERS"`
   over `crates/`, `scripts/` and `docs/`; for each decoder table, whether each register, factor and name was
   checked on this machine against an independent reading (BIOS monitor or HWiNFO) or a standard, and whether a
-  copy of it exists elsewhere. Checked: `zen_thermal::ccd_offset`, `spd5118` (JEDEC JESD300-5), `kraken::status`
+  copy of it exists elsewhere. Checked: `zen_thermal::ccd_offset`, `spd5118` (JEDEC JESD300-5), the cooler module's `status`
   (measured 2026-10-05); no other Super I/O chip is supported.
 - **Prevention**: one table per board profile with register, factor, name and duty in one row (`nct6687::Fan`
   ties a duty to its header); an input without a checked name stays unnamed; the UI reads the names from the
@@ -3451,7 +3451,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     profile from the SMBIOS board product (`nct6687::profile_for`: `MSI` on `msi_800_board`, `GENERIC` with only the
     chip's own inputs elsewhere), and the window's names note uses the same rule (`checked_board_family` calls
     `nct6687::msi_800_board`). Searched: the other decoder tables (`zen_thermal::CCD_LAYOUTS` per CPU model and
-    checked, `spd5118` JEDEC, `kraken` per product ID). Tests: `perfy-model` `board::tests::nct`
+    checked, `spd5118` JEDEC, the cooler per product ID). Tests: `perfy-model` `board::tests::nct`
     `the_profile_follows_the_board`, `the_generic_profile_reads_the_chip_inputs_under_the_msi_numbers`;
     `pawnio_helper::tests` `each_super_io_layout_reads_its_own_registers`, `the_start_names_the_super_io_layout`,
     `the_board_product_chooses_the_super_io_layout`.
@@ -3562,11 +3562,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a chip reports every input it has, connected or not; an unconnected input reads a constant 0, and a
   page that shows every input shows it as a measurement (`0.0 °C`), which reads as a fault or a cold sensor.
-- **Seen in**: Now's board card showed `0.0 °C` for the NCT6687D-R temperatures 4-10 of the development board, which HWiNFO does
+- **Seen in**: Now's board card showed `0.0 °C` for the sensor chip's temperatures 4-10 of the development board, which HWiNFO does
   not list (2026-10-06).
 - **Search**: the pages and reports that list every series of a domain (`by_domain`, `domain_rows_where`,
   `series.values()`), and the consumers of `board.temp` and `board.voltage` (`rg -n 'board\.(temp|voltage)'`).
-  Not changed: GPU fans and the Kraken's fans (0 rpm is a normal zero-speed mode).
+  Not changed: GPU fans and the AIO cooler's fans (0 rpm is a normal zero-speed mode).
 - **Prevention**: `Model::is_unconnected`: a Super I/O input without a name in the board profile that read exactly
   0 over its whole 15-minute ring is not shown; a named input that reads 0 (a stopped fan) keeps its row. A named
   fan header at 0 rpm over at least a minute of its ring reads "no fan detected" in the weak colour, with the
@@ -3784,7 +3784,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`perfy_model::metrics` resolutions and the providers' units), and every comparison of two sources' values
   (`rg -n "exceeded|DISAGREE|agrees|relative" crates`) for its unit floor and its pairing key. Checked: Tctl 2 °C,
   GPU load 5 points, GPU temperature 2 °C; `perfy-collector` `agent_gpu` (absolute 10 °C over 10 s, keyed by
-  entity); fan speeds, power and the board against the Kraken are not in the preference table.
+  entity); fan speeds, power and the board against the AIO cooler are not in the preference table.
 - **Prevention**: `Tolerance::Relative` carries a floor in the quantity's unit (VRAM: 5 % and at least 16 MiB);
   the table's comment gives each pair's granularity; `sources::resolve` matches candidates on the entity key.
 - **Regression test**: `perfy` `ui::sources::tests::vram_sources_differ_only_beyond_their_tolerance`,
@@ -3796,7 +3796,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: the entities of one card share one table, each introduced by a heading row in the style of the data
   rows and named by an identifier (a PCI id), so the rows of the second entity read as more rows of the first.
-- **Seen in**: 2026-10-09, 0.1.143: on Now, the GPU card's "GPU 1002:13C0" heading row sat in the middle
+- **Seen in**: 2026-10-09, 0.1.143: on Now, the GPU card's "GPU 1002:<device id>" heading row sat in the middle
   of the discrete GPU's table, and the integrated GPU's rows were read as the discrete GPU's.
 - **Search**: every card that lays out several entities in one grid with heading rows
   (`rg -n "Grid::new|end_row" crates/perfy/src/ui/pages`). Not instances: the CPU card's CCD table, Memory, Board,
@@ -4268,7 +4268,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ui::pages::history::legend::tests::column_values_show_no_decimal_finer_than_the_resolution` and `ui_shell`
   `a_whole_kelvin_temperature_reads_in_whole_degrees`.
 - **Instances**:
-  - 2026-10-09: Now's NVMe temperature, the Kraken pump duty, the GPU fan duty and network rates (fixed).
+  - 2026-10-09: Now's NVMe temperature, the AIO cooler's pump duty, the GPU fan duty and network rates (fixed).
   - 2026-10-10 (glue track): the History legend's column value and range, `legend::column_text` (fixed).
 
 ### BC-350 A short contention that costs a whole sampling period
@@ -4401,13 +4401,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: text a user reads (a trace line, a note, a header) is built from an enum's code name (`CPU_1T`,
   `DOMINANT_MAX`, `GAME`), an indexed code (`GPU[0]`), a `{:?}` rendering (`Some(false)`, `["DISK[1]"]`,
-  `BrokerNotRunning`) or a raw identifier (`1002:7550`) where the UI glossary has a display name or the inventory
+  `BrokerNotRunning`) or a raw identifier (`1002:<device id>`) where the UI glossary has a display name or the inventory
   names the device.
 - **Seen in**: 2026-10-10, Timeline's Explain panel ("Classifier trace"): "state LIMITED, dominant CPU_1T, reason
-  CAPPED_VSYNC", "evictions rising Some(false)", "GPU[0] = 1002:7550".
+  CAPPED_VSYNC", "evictions rising Some(false)", "GPU[0] = 1002:<device id>".
 - **Search**: `rg -n '\{:\?\}|\.name\(\)|\[\{\}\]|\[\{i\}\]' crates/perfy-analyze/src crates/perfy-collector/src`
   for strings that reach the Explain trace, a report or the UI. Not changed: the wire share and limiter names
-  (`resource_label`, `LIMITED`, `GPU 1002:7550`, mapped by the UI glossary); tag codes (`ppt_limit`); the console
+  (`resource_label`, `LIMITED`, `GPU 1002:<device id>`, mapped by the UI glossary); tag codes (`ppt_limit`); the console
   host's provider status log lines (`host.rs`); `query timeline` console text.
 - **Prevention**: `perfy_analyze::explain::{kind_text, resource_text, state_text, reason_text, workload_text}`
   hold the glossary's display names for service-side text; the trace header names GPUs from the inventory;
@@ -4502,7 +4502,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   not installed) still has series in the catalogue; the card draws each of them as a failed row in the error
   colour next to the one line that already says why, and that line lists values other sources do deliver.
 - **Seen in**: 2026-10-10, pre-install audit PA-02 (Major), PA-06, PA-07: without the agent the Cooler card showed
-  five red rows "source error · kraken Unavailable" under "Needs the Perfy agent"; the GPU line listed values that
+  five red rows "source error · <cooler source> Unavailable" under "Needs the Perfy agent"; the GPU line listed values that
   D3DKMT and PDH delivered; absence reasons named raw source ids.
 - **Search**: every row and line of Now drawn for a source that is not Ok (`rg -n "absence_reason|state_cell|
   source_status" crates/perfy/src/ui/pages/now`). A source that fails (broker not running, driver not running,
@@ -4521,7 +4521,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a view names a GPU, drive or network adapter by the label the catalogue derives from its entity key
   (PCI ids, a position) although the inventory gives its name, so one device reads differently on two pages.
-- **Seen in**: 2026-10-10, pre-install audit PA-03 (Major): History named its series "GPU 1002:13C0: Temperature"
+- **Seen in**: 2026-10-10, pre-install audit PA-03 (Major): History named its series "GPU 1002:<device id>: Temperature"
   and "Network adapter 1: Received" while Now headed the same devices by name.
 - **Search**: every reader of `SeriesInfo::entity_label` and `caption` (`rg -n "entity_label|caption\(\)"
   crates/perfy/src/ui`); every `glossary::share_name`, `timeline::lane_name` and `DeviceNames::default()` outside
@@ -5397,7 +5397,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   callers use `is_some()`/`is_none()` as a presence test: `rg -n "is_none\(\)|is_some\(\)" crates/perfy-broker/src`
   next to each decoder call, and `rg -n "0xFF|u32::MAX|u16::MAX|-1\.0" crates/perfy-model/src/board.rs
   crates/perfy-gpu-nvidia/src/units.rs crates/perfy-wire/src/broker.rs`. Already explicit: SPD5118 all-ones word,
-  Super I/O 0xFF pairs, Kraken coolant tenths byte, NVML unknown performance state, the SDK's -1.
+  Super I/O 0xFF pairs, the AIO cooler's coolant tenths byte, NVML unknown performance state, the SDK's -1.
 - **Prevention**: sentinels are refused by an explicit test next to the decoder, never by a range; detection calls
   `board::plausible` itself.
 - **Regression test**: `perfy-model` `board::tests::nct::temperatures_are_whole_degrees_plus_the_half_bit`,
@@ -6577,7 +6577,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   driven fan that does not turn.
 - **Seen in**: LB-18 live audit of 0.1.228, 2026-10-10: "CPU_FAN1 no fan detected, Duty 100 %".
 - **Search**: `rg -n "is_empty_fan_header|fan\.duty|\.duty" crates/perfy/src/ui`. Fine: generic rows (a fan that has
-  a speed), the Kraken pump duty.
+  a speed), the AIO cooler's pump duty.
 - **Prevention**: the duty cell of a header judged empty by `Model::is_empty_fan_header` reads a dash and the hover
   text says it is the board's output.
 - **Regression test**: `crates/perfy/tests/ui_now.rs` `the_duty_of_a_header_with_no_fan_reads_a_dash` (both themes).
@@ -7167,15 +7167,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 ### BC-1040 A section drawn for a device the PC does not have
 
 - **Class**: a card draws its section heading and an "absent" line for a vendor device that the service reports
-  `NotPresent` ("no NZXT Kraken found" on a PC with an air cooler). "Not supported" belongs on Sensors & coverage.
+  `NotPresent` (no supported AIO cooler found, on a PC with an air cooler). "Not supported" belongs on Sensors & coverage.
 - **Seen in**: 2026-10-14, bug hunt H2-16 (Low): the "Board, fans and cooler" card of Now.
 - **Search**: `rg -n "Expected \{" crates/perfy/src/ui/pages/now` (every `Expected` source). The PawnIO, ADLX and
   PresentMon lines say a missing setup or agent the user can act on (BC-480), and stay.
 - **Prevention**: `cards::device_not_present` lists the vendor devices whose absence is normal; the section draws
   only with values or a line to show (`cards::has_content`).
-- **Regression test**: `crates/perfy/tests/ui_now.rs` `a_pc_without_a_kraken_has_no_cooling_section_on_now`.
+- **Regression test**: the test of `crates/perfy/tests/ui_now.rs` for a PC without the supported AIO cooler (no
+  cooling section on Now).
 - **Instances**:
-  - 2026-10-14: the Cooler heading and Kraken line on Now (H2-16).
+  - 2026-10-14: the Cooler heading and the AIO cooler line on Now (H2-16).
 
 ### BC-1041 A classifier score charted or listed as the answer
 
@@ -8093,7 +8094,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a rule, an Explain text or a missing-source name meant for one CPU vendor (E-cores, P-cores, the Ryzen
   Master SDK) is applied from a structural fact (two efficiency classes, no `sdk` series) that another vendor's part
   can have too, so the trace names hardware or software that part does not have (cpu-support.md §7.1).
-- **Seen in**: 2026-10-15, review N3C-F08 (the 9950X3D with two classes gave `x3d_misplaced` and `ecore_misplaced`)
+- **Seen in**: 2026-10-15, review N3C-F08 (a dual-CCD X3D layout with two classes gave `x3d_misplaced` and `ecore_misplaced`)
   and N3C-F10 (an Intel machine without the broker listed the Ryzen Master SDK as missing).
 - **Search**: `rg -n "E-core|P-core|V-Cache|CCD|Ryzen Master|RyzenMasterSdk|IntelMSR" crates/perfy-analyze/src --glob
   '!*tests*'`, then each against the vendor or V-Cache fact it needs. GPU vendor (PG-10): `rg -n "FSR|DLSS|XeSS|Smart
@@ -10509,7 +10510,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a CLI report renders a reply's fields as they come (state codes, a device's PCI id, one line per status
   entry, every catalogue source) while the window names and counts the same data its own way, so report and page
   disagree for one machine.
-- **Seen in**: LV-08 (2026-11-03, live audit of 0.1.798, `cli/report.md`, `cli/hw.md`): "GPU 1002:7550" where Advice
+- **Seen in**: LV-08 (2026-11-03, live audit of 0.1.798, `cli/report.md`, `cli/hw.md`): "GPU 1002:<device id>" where Advice
   names the card; "LIMITED"; "pdh: ok" twice; "22 sources listed, 1 not ok" against the window's "20 of 21 Ok".
 - **Search**: the fields of `cli::report` and `cli::hwreport` that the window also shows. Kept by design: change
   events' and evidence's inventory keys, items' scores and the order line (quoted as recorded for an issue, H2-05).
@@ -10524,7 +10525,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (golden `advice-after-bios-igpu-off.txt`).
 - **Instances**:
   - 2026-11-03 (LV-08): `cli::report::Writer::workload` shares, the appendix, `cli::hwreport::render` summary (fixed).
-  - 2026-11-03 (LV-08, rest): `advice::watch::gpu_name` showed "1002:13C0" in post-BIOS notes (fixed: snapshot name).
+  - 2026-11-03 (LV-08, rest): `advice::watch::gpu_name` showed "1002:<device id>" in post-BIOS notes (fixed: snapshot name).
   - 2026-11-18 (item 338): fixed: after item 309 the window shows each of the agent's GPU sources (`adlx`, `adl`,
     `nvml`) by its own part of the agent's merged GPU status, but the hardware report's Sources table and summary,
     `perfy report`'s sources and Know your PC's `source(NAME)` conditions and `{source_count}` slot still read the
@@ -10916,7 +10917,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crates/perfy-gpu-nvidia/src`: can a record of zeros pass? Not judged yet: NVML records and ADLX values (judged on
   their sample's timestamp only, item 309; zeros are possible readings there); follow up when one returns a false
   success. PawnIO chip reads are judged since item 309 where a zero is impossible on a running PC
-  (`perfy_model::board`: ATX rails, Tctl, SPD5118, the Kraken's coolant and pump together) and for fan speed steps
+  (`perfy_model::board`: ATX rails, Tctl, SPD5118, the AIO cooler's coolant and pump together) and for fan speed steps
   (the collector's `broker_client::FanSteps`); for a register or report decoder, ask which of its zeros no running
   PC reads. A judge on one kind of
   nonsense misses the others: a record that a caller zeroes before the call holds 0 in every field the vendor did
@@ -10967,8 +10968,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Intel core temperatures (valid bit 31), ACPI thermal zones (0 K is out of range, flagged IMPLAUSIBLE), NVML (an
     error code, not 0, when not read). Checked in 8 days of stored data (2026-11-08 to 2026-11-15, every stored
     temperature series of the development PC): no value at or below 0.5 °C from the `pawnio` Tctl (lowest 42.5),
-    CCDs, DIMMs (SPD5118), the Kraken coolant, ADLX and D3DKMT GPU temperatures, NVMe and SATA drives; the 12
-    unnamed NCT6687D-R inputs (`board.temp`, temp4 to temp15) read 0 throughout: unconnected inputs, BC-286, which
+    CCDs, DIMMs (SPD5118), the AIO cooler's coolant, ADLX and D3DKMT GPU temperatures, NVMe and SATA drives; the 12
+    unnamed inputs of the board's sensor chip (`board.temp`, temp4 to temp15) read 0 throughout: unconnected inputs, BC-286, which
     Now and Components hide (`Model::is_unconnected`).
   - 2026-11-16 (item 292, security review L3): the limits were judged from below only (`MIN_LIMIT`; the store's
     `P_LIMIT` reaches 1e9), so the same SDK failure stored a TDC limit of 3 910.9 A, an EDC limit of 9.8e8 A and a
@@ -10988,7 +10989,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`PAGE_FREE`), which a floating range does.
   - 2026-11-18 (item 309, ING-02): PawnIO chip reads, judged now for fan speeds: the EC's tach miscounts on the
     development board's PUMP_SYS1 header (1,929 to 2,511 a day, at about 4/3, 1.82, 5/6 and 6/7 of the speed the
-    Kraken reported for the same pump) lay inside DEC-125's 0 to 30,000 rpm and were stored as readings. Fixed in
+    AIO cooler reported for the same pump) lay inside DEC-125's 0 to 30,000 rpm and were stored as readings. Fixed in
     the collector's `pawnio` provider: a fan speed more than 25 % above or 13 % below the last one written waits
     for the next reading to confirm it (within 10 %); while it is pending nothing is written for its cycle, and
     every third pending cycle in a row is SOURCE_ERROR (it was SOURCE_ERROR at each unconfirmed cycle at first, a
@@ -11000,7 +11001,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `real_speed_changes_are_written_at_once_or_one_cycle_late`,
     `an_absent_or_garbage_fan_speed_does_not_open_the_check`; the first two fail without the check, the second
     also with a 25 % bound downwards). Searched: the other speeds Perfy stores, in the readings of 2026-11-16
-    (`perfy export`, a reading that leaves both neighbours by these bounds while they agree): the Kraken's pump and
+    (`perfy export`, a reading that leaves both neighbours by these bounds while they agree): the AIO cooler's pump and
     fan and ADLX's GPU fan had none, the board's PUMP_SYS1 2,720 and its four system fans none. The PawnIO
     temperature and voltage inputs: their torn two-byte reads (ING-10) belong to the broker part of item 309.
     Security review of item 309, L2: after its one fault a header that never settled wrote nothing for good, and the
@@ -11074,7 +11075,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     evidence and the counts stay as they are.
   - 2026-11-18 (item 309, ING-05, ING-06): the PawnIO chip reads, "not judged yet" above, are judged on facts no
     running PC breaks: a Super I/O image whose ATX rails all read 0 V is refused whole, as the all-0xFF image is
-    (SG5-F05); a Tctl register whose bits 31-21 are 0 and an SPD5118 word of 0x0000 are absent; a Kraken report with
+    (SG5-F05); a Tctl register whose bits 31-21 are 0 and an SPD5118 word of 0x0000 are absent; an AIO cooler report with
     coolant at 0.0 °C and the pump at 0 rpm is refused whole. Instance details and tests under BC-08. Still not
     judged here: ADLX and NVML records (the first half of item 309 judges ADLX samples that do not advance).
 
@@ -13222,7 +13223,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the broker client's connected read, the agent's link, the window's single-instance stand-in (fixed,
     item 255; tests of the loop turns of an idle connection and of the wake-ups of a source).
   - open (item 255): the accept loop of `perfy-broker` (50 ms) and the broker's helpers (100 ms); the
-    console host's stop flag (250 ms); the agent's cooler drain (100 ms while a Kraken is open).
+    console host's stop flag (250 ms); the agent's cooler drain (100 ms while an AIO cooler is open).
   - left as they are, since they exist only while something runs: the 50 ms slices of a running Advice
     evaluation, `read_turns::take_relabel`, the 2 to 10 ms polls of the stop paths.
 
@@ -13790,7 +13791,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     zeros, `perfy-broker` `broker::rmsdk_version_tests`), and the stored records are repaired (BC-2998). At the
     integration the judgement took the helper's order and exception: the records of zeros are judged before the
     limits, and a single limit below 1 other than the PPT limit is dropped whatever its value. Checked, not affected:
-    the Kraken status report (each field from its own sensor, a missing one as 0xFF, `board::kraken::status`), the
+    the AIO cooler's status report (each field from its own sensor, a missing one as 0xFF, the cooler module's `status`), the
     PawnIO board samples (one register read per value), NVML (one call and one result per value), ADLX
     `GetCurrentGPUMetrics` (a support flag and a result per metric; no false success seen).
 
@@ -13851,7 +13852,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crates/perfy/src`), and for each: can it show the key, its tail, or an identifier the collector put in a code?
 - **Prevention**: a classifier resource is named by `scores::resource_name` and `scores::resource_names`: the
   device as `DeviceNames::resource_device` names it, as the Limited-by lane and the verdict do ("Disk D:
-  ST8000DM004-2CX188 (HDD)"; a drive the inventory does not list by the model its key holds), and a device known by
+  <model> (HDD)"; a drive the inventory does not list by the model its key holds), and a device known by
   identifiers only by its PCI ids or its place among those of its kind, an adapter by its place among the catalogue's
   adapters, as Measurements numbers it ("Network adapter 2"; `Model::adapter_order`,
   `DeviceNames::adapter_number`). A catalogue entity
@@ -14283,7 +14284,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 ### BC-3028 A name's form decided over items that are not shown
 
-- **Class**: a list chooses between a short name ("GPU") and a long one ("GPU AMD Radeon RX 9070") by counting every
+- **Class**: a list chooses between a short name ("GPU") and a long one ("GPU <card name>") by counting every
   item of its kind in the data, including items it then leaves out, so the one item shown carries a long name cut
   with "…".
 - **Seen in**: 2026-11-18, Bottlenecks' Explain panel: "GPU AMD Radeo…" and "VRAM AMD Radeo…" for the only GPU
@@ -14452,7 +14453,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   QPC); a reading is written once, at the first tick that finds it; a later tick that finds the same reading writes
   nothing for the series (no sample at that tick, which the window shows as the reading still current); the
   carry lasts one period of the source's cycle plus 0.8 s, then STALE (0.3 s to spare over the latest a source
-  that keeps sending can be: a retried helper cycle, a Kraken report waiting for the agent's send; security
+  that keeps sending can be: a retried helper cycle, an AIO cooler report waiting for the agent's send; security
   review L5). A sender re-sends nothing it sent. The classifier holds the series' last value through the ticks
   without a sample, at most two periods and the slack (`mapper::CARRY_US`), so its labels are those of a value
   written again (security review M1: a contended second lost the PPT tag and reset the thermal run).
@@ -14468,7 +14469,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_analysed_inputs_leave_out_the_seconds_without_a_sample`.
 - **Instances**:
   - 2026-11-18 (item 309, ING-12): `broker_client::PawnioProvider` (fixed, with its contended carry, LUI-04).
-  - 2026-11-18 (item 309, ING-12): the Kraken path: the agent's cooler source sent its last report again at every
+  - 2026-11-18 (item 309, ING-12): the AIO cooler path: the agent's cooler source sent its last report again at every
     send for 3 s, and `agent_cooler::CoolerProvider` wrote the latest message at every tick for 5 s (both fixed;
     `perfy-agent` `cooler::tests` `each_report_is_sent_once`, `a_report_older_than_one_send_period_is_not_sent`;
     `agent_cooler::tests` `a_cooler_message_is_written_once_and_carried_one_period_and_the_slack`).
@@ -14493,7 +14494,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`broker_client::ingest_tests::a_super_io_sample_without_values_is_a_source_error_once_and_never_carried`, fails
     without the change). Searched: the other carries of the collector. The `rmsdk` provider carries, under a
     Contended status, only a sample the helper's judge kept, which holds a reading (a record of zeros is refused and
-    never sent); the `adlx`, `adl`, `nvml` and `kraken` providers carry a message over the ticks of its own period
+    never sent); the `adlx`, `adl`, `nvml` and AIO cooler providers carry a message over the ticks of its own period
     only, with no carry over a skipped cycle.
 
 ### BC-3060 A value of several bytes read in separate transactions and joined without a check
@@ -14501,7 +14502,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a reading wider than one transfer (a two-byte register pair behind an index port, a 64-bit counter read
   as two halves) is read one part at a time while the device keeps updating it; a joined value whose parts come from
   two different values is a value the device never held, within its range and stored as a reading.
-- **Seen in**: item 309, ING-10 (audit of 2026-11-18): the NCT6687D's +12 V read 11.904 V at 2026-11-14T18:19:50Z
+- **Seen in**: item 309, ING-10 (audit of 2026-11-18): the board sensor chip's +12 V read 11.904 V at 2026-11-14T18:19:50Z
   and 12.264 V at 2026-11-15T10:30:13Z between readings of 12.096 V and 12.072 V, each one high-byte step (16 mV
   x12) away while the value crossed 1 008 mV, stored for 2 s with flag NONE; fan speeds (big endian) can tear by
   256 rpm the same way.
@@ -14520,7 +14521,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-18 (item 309, ING-10): the Super I/O two-byte inputs (fixed: `Profile::reads` reads each high byte again,
     `nct6687::untorn` leaves a torn input out). Checked, not affected: the SPD5118 temperature (one SMBus word
-    transfer), the SMN and MSR registers (one 32- or 64-bit read each), the Kraken report (one HID report), the EMI
+    transfer), the SMN and MSR registers (one 32- or 64-bit read each), the AIO cooler's report (one HID report), the EMI
     measurement (one IOCTL per channel set), the config words of the Super I/O detection (`ioctl_superio_inw`, one
     module call; the base address is read twice and must agree).
 
@@ -16088,7 +16089,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 ### BC-3144 A plausible range narrower than a valid reading of its source
 
 - **Class**: the catalogue's plausible range of a share (-5 % to 105 %, `P_SHARE`) assumes a counter that cannot
-  exceed one engine's time, but PDH's `Video Codec Engine` of the RX 9070 XT reads up to about 200 % (one engine
+  exceed one engine's time, but PDH's `Video Codec Engine` of the development PC's graphics card reads up to about 200 % (one engine
   node, one process: about 196 % under a saturated HEVC encode, as if two codec units were counted in it), so the GPU
   provider flags the reading IMPLAUSIBLE (DEC-125) and the classifier gets no `gpu.util.video_codec` and no PDH
   `gpu.util` in exactly the seconds the encoder is saturated: `encoder_bound`, RENDER's hardware-encode route and

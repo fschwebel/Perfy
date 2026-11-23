@@ -1,7 +1,7 @@
 # Sensors: sources, placement, probing and collector runtime
 
-This document lists every sensor source Perfy reads on the reference desktop (Ryzen 9 9950X3D, MSI MPG X870E CARBON WIFI,
-RX 9070): where it runs (collector, agent or broker helper), what it needs and how often it is read. It also fixes
+This document lists every sensor source Perfy reads on the development PC (an AMD processor, board and graphics
+card): where it runs (collector, agent or broker helper), what it needs and how often it is read. It also fixes
 the vendor code loading rules, the M0b probe protocol, the collector runtime and threading model, the time base, entity
 identity and the status reason codes.
 
@@ -79,7 +79,7 @@ Values measured on this machine during planning are marked "measured"; anything 
 | Inventory, changes | SMBIOS, PCIe link, BAR size, EDID, power scheme and mode, microcode, pagefile, `.wslconfig` hash, versions, HAGS, VBS/HVCI, PATH ACL hygiene, batteries, chassis, lid, Modern Standby, Windows build; BitLocker shell property | snapshots and change events | none | start, resume, hourly, device change | C (+A) | M2b / M7a |
 | Frame timing | PresentMon 2.6.0 console child | frame time, GPU busy, CPU busy / wait, display latency | Performance Log Users (FrameTiming feature) | per frame, reduced per second | C | M8 |
 | Board, fans, DIMMs | PawnIO: LpcIO, AMDFamily17, SmbusPIIX4 | VRM / chipset / system temperatures, 14 voltages, 8 fans, Tctl and per-CCD temperatures, DIMM temperatures (SPD / EXPO data: not in v1, DEC-105 Q3) | admin (PawnIO device), installed PawnIO | 1 Hz *(unverified)*; SPD5118 temperatures 2-5 s | B | M9 |
-| Cooler | NZXT Kraken HID, passive read only (DEC-105 Q6) | coolant °C, pump and fan rpm and duty | HID access in the user session | 1-2 s | A *(unverified)* | M9 |
+| Cooler | the supported AIO cooler's HID interface, passive read only (DEC-105 Q6) | coolant °C, pump and fan rpm and duty | HID access in the user session | 1-2 s | A *(unverified)* | M9 |
 | Display refresh (active) | the foreground window's monitor (`MonitorFromWindow`, `GetMonitorInfoW`), the active display path of that source (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo`) and its `targetInfo.refreshRate` ([ipc.md](ipc.md) §7.2, agent protocol 6) | the refresh rate Windows runs the display that shows the foreground window at, Hz (`session.display.refresh`); the EDID in the inventory gives only the monitor's preferred timing | user session (the service in session 0 is refused) | the window and its monitor looked at every second; read at a change and every 5 s | A | 406 |
 
 No native CPU or motherboard temperature exists on this board: no ACPI thermal zone, `Thermal Zone Information` and
@@ -151,7 +151,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   highest class form one group and each lower class one group per shared level-2 cache (an E-core cluster). Groups
   are numbered within the package by their lowest logical processor; cores keep their global rank. No decision uses
   the processor numbering. Here (one class, two dies) this gives the same two CCDs and keys as before (checked by the
-  `ryzen-9-9950x3d` fixture and the `hw_` test against this machine). Synthetic layouts of seven other CPUs and their
+  fixture of this layout and the `hw_` test against this machine). Synthetic layouts of seven other CPUs and their
   goldens: `crates/perfy-collect/tests/fixtures/cpu/`, `tests/golden/cpu-layout-<name>.txt` (unverified until a
   tester report, T2).
 - `GetSystemCpuSetInformation`: Parked bit (bit 0 of AllFlags) every tick; SchedulingClass (undocumented) recorded.
@@ -584,7 +584,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 - Filter (`perfy_win::d3dkmt::classify`; the 14 type bits of `D3DKMT_ADAPTERTYPE` from the SDK's `d3dkmthk.h`,
   2128-2167): keep adapters with RenderSupported set and SoftwareDevice, IndirectDisplayDevice and ComputeOnly
   (WDDM 2.6) clear. This drops the Meta Virtual Monitor indirect-display adapter (ADAPTERTYPE 0x342), which aliases
-  the RX 9070's IDs, PnP key and performance data and would double-count (a VRAM-size filter would keep it), the
+  the graphics card's IDs, PnP key and performance data and would double-count (a VRAM-size filter would keep it), the
   Microsoft Basic Render Driver (0x105), and a compute-only (MCDM) adapter such as an NPU whatever RenderSupported
   says (NPU-EXCLUDE, BC-2660; no NPU here: whether `D3DKMTEnumAdapters2` lists one and which bits it sets are
   unverified). Their LUIDs are ignored by the PDH sources (§5.2). Seconds stored before NPU-EXCLUDE keep an NPU that
@@ -606,7 +606,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   (`DEVPKEY_Device_PowerData`; whether it follows a GPU's runtime D3 is unverified) and the PDH engine type names of
   its LUID (escaped, at most 16 of 32 bytes), with no LUID or instance id (compatibility.md §5). Read once per run,
   as the user; the service never reads the power state. This desktop on 2026-11-01: the virtual monitor (0x342,
-  ignored), the RX 9070 (0x230B, D0, engines `3D`, `Compute 0`, `Copy`, `Security 1`, `Timer 0`,
+  ignored), the graphics card (0x230B, D0, engines `3D`, `Compute 0`, `Copy`, `Security 1`, `Timer 0`,
   `Video Codec Engine`, `Video JPEG 0`) and the Basic Render Driver (0x105, ignored, D0); the integrated GPU is
   switched off.
 - Identity: entity `gpu/<PnP instance id>` from PHYSICALADAPTERPNPKEY (equal to `Win32_VideoController.PNPDeviceID`
@@ -617,7 +617,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 - VRAM: the D3DKMT dedicated segment size, 16,974,905,344 B (managed by VidMm; denominator for usage % and spill), and
   the registry `HardwareInformation.qwMemorySize`, 17,095,983,104 B (physical size reported by the driver); both are
   stored. `Win32_VideoController.AdapterRAM` is never used (capped at 4,293,918,720).
-- HAGS from WDDM_2_7_CAPS, not from the registry: 0xB on the RX 9070 (supported and enabled), 0x8 on the iGPU.
+- HAGS from WDDM_2_7_CAPS, not from the registry: 0xB on the graphics card (supported and enabled), 0x8 on the iGPU.
   PresentMon GPU timings therefore carry a bias of about 0.5 ms (§8).
 
 ### 5.2 PDH GPU counters (collector)
@@ -759,7 +759,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   range from `GetSamplingIntervalRange`), `SetMaxPerformanceMetricsHistorySize` in s, `GetGPUMetricsHistory(gpu,
   startMs, stopMs)` with ms-before-now arguments; read every 1-5 s. ADLX timestamps are mapped to QPC at read time.
 - Every metric is checked with its `IsSupported*` call; the support mask is logged once per GPU. RDNA 4 support
-  (M0b.6, [capabilities.md](../hardware/capabilities.md) §6): 12 of 16 metrics on the RX 9070; board power present,
+  (M0b.6, [capabilities.md](../hardware/capabilities.md) §6): 12 of 16 metrics on the graphics card; board power present,
   chip power, intake temperature and the NPU metrics absent; memory temperature supported without a range (a supported
   metric may have no range). ADLX "MB" is MiB (M0b.6, against D3DKMT bytes); values are stored in bytes.
 - In a service, ADLX ≥ 1.4 is limited and returns `ADLX_ORPHAN_OBJECTS` after logoff (R3), hence the agent. ADLX is
@@ -794,13 +794,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   source is Degraded `NotSupported` naming the GPU. With a kept timestamp, three reads in a row that repeat both
   the timestamp and the values are a frozen sample: nothing is sent and the source is Degraded `Hung`, which an
   advance or new values end. Without one, a frozen sample takes 60 reads in a row that repeat the values
-  (`gpu::UNKEPT_FROZEN_READS`): on 2026-11-16 the RX 9070's 13 stored ADLX values stayed the same at idle, while
+  (`gpu::UNKEPT_FROZEN_READS`): on 2026-11-16 the graphics card's 13 stored ADLX values stayed the same at idle, while
   its timestamp advanced, for up to 14 reads in a row (security review of item 309, N2: at three, an idle GPU was
   judged frozen and its state flipped with its load, a warning each time). Values compare bit for bit (a NaN
   repeats as itself); each change of state is logged. Three reads: a sample ADLX gives again repeats its values
   exactly, so one read within ADLX's own refresh does not decide, and a GPU loses at most 3 s of values. The
   collector writes the values of a Degraded agent source and reports the source Degraded with the agent's reason
-  (`FrameWriter::degraded`; it was dropped). Live here (2026-10-04, idle): 17 series (11 on the RX 9070, 6 on
+  (`FrameWriter::degraded`; it was dropped). Live here (2026-10-04, idle): 17 series (11 on the graphics card, 6 on
   the iGPU); edge temperatures equal to D3DKMT's (31 and 53 °C), used VRAM equal to PDH dedicated usage (2.25 GiB,
   3.0 MiB).
 
@@ -974,7 +974,7 @@ definition; a threshold needs load measurements)*.
   idle versus transfers in flight: background activity (200-700 IOPS) 0.07-0.21 versus 0.014-0.11; one synchronous
   4 KiB writer with a flush per write (1,600-3,300 IOPS) 0.92-0.96 versus 0.17-0.53; four such writers (4,000-4,500
   IOPS) 0.99-1.00 versus 1.05-4.1 (stored as 1). The idle HDD reads 0 with both.
-- On this machine: C: is the WD_BLACK SN850X 4000GB (NVMe, no seek penalty); D: is the WDC WD80EAAZ 8 TB
+- On the development PC: C: is an NVMe SSD (no seek penalty); D: is an 8 TB hard disk
   (SATA, drive-managed SMR, seek penalty, not reported as zoned).
 
 ### 6.2 Health (slow lane)
@@ -1266,7 +1266,7 @@ definition; a threshold needs load measurements)*.
   follow-up FPSGAP-2, BC-2733).
 - Target on this machine (M8.16, M8.17, `hw_a_3d_window_in_the_foreground_is_named_the_frame_target`,
   non-elevated, in the one-at-a-time `etw` test group so that it never covers the PresentMon test window): a
-  2560×1440 WPF window with six rotating gradients under a Gaussian blur of radius 400 drives the RX 9070's 3D
+  2560×1440 WPF window with six rotating gradients under a Gaussian blur of radius 400 drives the graphics card's 3D
   engine at 0.37-0.42 every second (process provider rows, M8.12). Three parts: detection (≥ 0.30, the GAME rule's
   threshold), naming (with the window as the stored foreground, the collector's path, foreground row, stored form,
   mapper, target rule without configuration and 2 s debounce, names it, and nothing else, from the second sampled
@@ -1487,11 +1487,11 @@ Rules:
   2026-11-12 and 2026-11-16 PUMP_SYS1 had runs of 1 pending cycle (2,899 and 2,743 a day), 2 (2 and 3) and 3 (4
   and 1, each after a pair of miscounts had confirmed each other), never more. The EC of the development board
   miscounts the PUMP_SYS1 tach pulses: 1,929 to 2,511
-  single-cycle jumps a day from 2026-11-08 to 2026-11-16, at about 4/3 and 1.82 times the speed the Kraken
+  single-cycle jumps a day from 2026-11-08 to 2026-11-16, at about 4/3 and 1.82 times the speed the AIO cooler
   reported for the same pump (at least 1.29 times) and at about 5/6 and 6/7 of it, while the pump's real steps on
   its curve were +13 % (1,380 to 1,560 rpm) and -11.5 %. Simulated on the stored readings of 2026-11-12 and
   2026-11-16 (`perfy export`), the rule refuses 2,893 and 2,739 of the 2,941 and 2,886 readings more than 10 % from
-  the Kraken's, keeps 48 and 147 (pairs of miscounts in a row, which confirm each other, and 6/7 miscounts after a
+  the cooler's, keeps 48 and 147 (pairs of miscounts in a row, which confirm each other, and 6/7 miscounts after a
   low reading), and refuses 22 and 13 real changes for one cycle; a symmetric 25 % bound refused 2,474 and 2,259
   and kept 467 and 627, nearly all below the true speed. The four system fans had 2 refusals over both days. The
   names and
@@ -1541,7 +1541,7 @@ sources the firmware (or another tool) selected, which is why several of LibreHa
 this board.
 
 Reference reading: the staged PawnIO batch of 2026-10-06 19:48Z (`pawnio-values-20261006T194831Z.csv`) and HWiNFO's
-"MSI MPG X870E CARBON WIFI (MS-7E49) (Nuvoton NCT6687D)" section a few minutes apart, under load. Tolerances:
+section for the board's sensor chip a few minutes apart, under load. Tolerances:
 stable rails 2 %, temperatures 2 °C; CPU temperature, Vcore and the pump only roughly. "Before" is what the batch
 reported, "after" the same register image decoded by the corrected table (golden test `perfy-model`
 `board::tests::nct::the_msi800_batch_decode_is_golden`).
@@ -1600,34 +1600,28 @@ reported, "after" the same register image decoded by the corrected table (golden
   source (Linux `nct6683` source codes: 0x60 VCC, 0x61 VSB, 0x62 AVSB, 0x63 VTT, 0x64 VBAT, 0x65 VREF, then VIN0
   onwards) instead of by comparison.
 
-## 11. Cooler: NZXT Kraken (agent, M9)
+## 11. Cooler: the supported AIO cooler (agent, M9)
 
-- Models (USB HID vendor 1E71, vendor-defined HID interface; `perfy_model::board::kraken::MODELS`): the coolers
-  whose status report has the Kraken 2023 layout below. The agent opens the first listed one it finds and names it
-  by its product ID; it never opens another NZXT product.
+- Models (one vendor's USB HID devices, vendor-defined HID interface; the `MODELS` list of the cooler module of
+  `perfy_model::board`, with each model's product ID and name): five product IDs of the supported AIO cooler family
+  whose status reports share the layout below. The agent opens the first listed one it finds and names it by its
+  product ID; it never opens another product of that vendor. Each model is marked unverified; one of the listed
+  models was measured (below), and one is listed by liquidctl only.
 
-  | Product ID | Model | Status |
-  |---|---|---|
-  | 0x300E | NZXT Kraken 2023 | *(unverified; one listed model was measured, see below)* |
-  | 0x300C | NZXT Kraken 2023 Elite | *(unverified)* |
-  | 0x3012 | NZXT Kraken 2024 Elite RGB | *(unverified)* |
-  | 0x3014 | NZXT Kraken 2024 Plus | *(unverified; listed by liquidctl only)* |
-  | 0x3008 | NZXT Kraken Z53/Z63/Z73 | *(unverified)* |
-
-  Sources (facts only, no code taken): liquidctl `liquidctl/driver/kraken3.py` and `docs/kraken-x3-z3-guide.md`
-  (GPL-3.0), Linux `drivers/hwmon/nzxt-kraken3.c` and `Documentation/hwmon/nzxt-kraken3.rst` (GPL-2.0). They give
+  Sources (facts only, no code taken): liquidctl's driver and guide for these coolers (GPL-3.0), and the Linux
+  hwmon driver for them with its documentation (GPL-2.0). They give
   the same status layout for these models (report ID 0x75; coolant at bytes 15-16, pump rpm 17-18 little endian,
   pump duty 19, fan rpm 23-24, fan duty 25; 0xFF 0xFF for a faulty temperature), and say that the coolers send
   the report in answer to the status request `0x74 0x01`, which Perfy never sends. The unverified models may
   therefore send nothing that Perfy can read: the agent then reports the cooler as `Degraded{NotSupported}` with
   the detail "<model>: no status report from the cooler yet; Perfy does not ask the cooler for one", which Now and
   Components show as a passing state naming the model, not as an error. While values arrive, the window
-  says "NZXT Kraken" (the agent's Ok state carries no model).
-- Not supported: the Kraken X53/X63/X73 (0x2007, 0x2014) send their status only after an initialisation command
+  names the cooler family without a model (the agent's Ok state carries no model).
+- Not supported: the family's older models send their status only after an initialisation command
   (same sources), and Perfy sends nothing to a cooler (DEC-105 Q6, DEC-107).
 - Read in user mode without a driver; placement A *(unverified: M9 decides whether Session 0 HID access works)*.
   Measured without the cooler vendor's software running *(unverified alongside it)*.
-- Protocol (from LibreHardwareMonitor's KrakenV3 logic, MPL-2.0; no liquidctl code, which is GPL-3.0)
+- Protocol (from LibreHardwareMonitor's logic for these coolers, MPL-2.0; no liquidctl code, which is GPL-3.0)
   *(unverified)*: write `0x10 0x01` (firmware query) and `0x74 0x01` (status request; neither is sent in v1, see
   below); parse the `0x75 0x01` report:
   coolant temperature in bytes 15-16 (°C and tenths), pump rpm 17-18, pump duty 19, fan rpm 23-24, fan duty 25.
@@ -1643,8 +1637,8 @@ reported, "after" the same register image decoded by the corrected table (golden
 - Implemented (M9.9): the agent's cooler source reads those reports passively and writes nothing to the cooler
   (it drains the buffered reports every 100 ms while the interface is open; without a cooler it wakes only to open
   again, 1 s doubling to 60 s, item 255); once a second it sends `Cooler{qpc, values}` (agent protocol 2) and its state as `CoolerStatus`; the collector's
-  `kraken` provider writes `cooler.temp.coolant`, `cooler.pump.speed`, `cooler.pump.duty`, `cooler.fan.speed` and
-  `cooler.fan.duty` on `chip/kraken`.
+  cooler provider writes `cooler.temp.coolant`, `cooler.pump.speed`, `cooler.pump.duty`, `cooler.fan.speed` and
+  `cooler.fan.duty` on the cooler's chip entity.
 - A speed of 0xFFFF and a duty of 0xFF decode as absent (the all-ones "no reading" of a header without a fan,
   BC-08; D32, DEC-137, without a confirming capture: the user does not unplug the fan); a coolant whose tenths
   byte is not 0-9 (0xFF 0xFF for a missing probe) is absent too. A report with a coolant of 0.0 °C and a pump at
@@ -1653,7 +1647,7 @@ reported, "after" the same register image decoded by the corrected table (golden
   silent after 10 s). Other values are kept as read (DEC-125).
 - Each report is sent once and each message written once (item 309, ING-12, DEC-223): the agent sends a decoded
   report at the first send after it, never again, and none that waited more than 1.1 s (one send period and one
-  drain; `cooler::MAX_AGE`, it was 3 s of the same report re-sent); the `kraken` provider writes a message at the
+  drain; `cooler::MAX_AGE`, it was 3 s of the same report re-sent); the cooler provider writes a message at the
   first tick that finds it, nothing at the next ticks while it is within 1.8 s (`agent_cooler::CARRY`), then STALE
   (it wrote the latest message at every tick for 5 s).
 
@@ -1728,7 +1722,7 @@ reported, "after" the same register image decoded by the corrected table (golden
     `integrated` or `discrete`: from the `HybridIntegrated` / `HybridDiscrete` adapter-type flags on hybrid
     (switchable graphics) systems, otherwise from the segment groups (`KMTQAITYPE_GETSEGMENTGROUPSIZE`): a UMA
     adapter has no non-local budget (the DXGI rule for the non-local segment group). A desktop sets no hybrid flag
-    (here 0x230B and 0x2303); the non-local budget is 0 on the integrated GPU and 45.6 GiB on the RX 9070.
+    (here 0x230B and 0x2303); the non-local budget is 0 on the integrated GPU and 45.6 GiB on the graphics card.
     `unknown` when neither query answers.
 For the classifier
     (M6b, [analytics.md](analytics.md) §3.1): `gpu.<i>.{kind,dedicated_bytes,hags}`: `kind` as below, the
@@ -1926,11 +1920,11 @@ For the classifier
       `game_bar` (`present`, `absent`, `unknown`: a package query of the user's, `GetPackagesByPackageFamily`, so the
       collector writes no key for it) ([advisor.md](advisor.md) §11).
     - Measured here 2026-10-04 after M2b.26 (hw test): 99 items in 3.5 ms; BIOS 1.A50 dated 2025-02-14, microcode
-      `0x0B404027`, 2 of 4 slots with F5-6000J3040G32GX2-FX5 32 GiB DDR5 at 4800 MT/s and 1100 mV, the V-Cache
-      service running (automatic) and driver 1.0.0.12 running, the RX 9070
+      `0x0B404027`, 2 of 4 slots with 32 GiB DDR5 modules at 4800 MT/s and 1100 mV, the V-Cache
+      service running (automatic) and driver 1.0.0.12 running, the graphics card
       `discrete` and the integrated GPU `integrated`.
   - Measured here 2026-10-04 (hw test): 61 items in 1.8-2.3 ms; two known monitors (the same model, 60 Hz, range
-    limits 30-75 Hz without the "range limits only" flag, so no VRR range); RX 9070 BAR 16 GiB for 15.8 GiB of
+    limits 30-75 Hz without the "range limits only" flag, so no VRR range); the graphics card's BAR 16 GiB for 15.8 GiB of
     dedicated VRAM (Resizable BAR on) next to the integrated GPU (256 MiB); 2 of 15 PATH directories writable by
     non-admins (Authenticated Users, and a service SID with full control).
 
@@ -2206,7 +2200,7 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   | GPU | `gpu/<PnP instance id>` | LUID only as a per-boot join key |
   | Disk | `disk/<model>/<serial>` | PDH disk numbers remapped when the instance set changes; without serial: `no-serial-<12 hex>` from the device instance key (§6.1) |
   | Network | `net/<InterfaceGuid>` | never ifIndex or PDH names |
-  | Chips | `chip/<chip>[.<input>]` | one part: the chip, and for a chip with several inputs a dot and the input (`chip/nct6687d-r.temp3`, `chip/nct6687d-r.vin0`, `chip/nct6687d-r.fan1`, `chip/spd5118-51`, `chip/kraken`; fixed at M9.7) |
+  | Chips | `chip/<chip>[.<input>]` | one part: the chip, and for a chip with several inputs a dot and the input (`chip/nct6687d-r.temp3`, `chip/nct6687d-r.vin0`, `chip/nct6687d-r.fan1`, `chip/spd5118-51` and the AIO cooler's; fixed at M9.7) |
 
   Processes are not series: they are keyed by (PID, CreateTime) in the process tables.
 - Series = UNIQUE(metric, entity, source), with unit, kind, value type, resolution and counter bits. A unit or

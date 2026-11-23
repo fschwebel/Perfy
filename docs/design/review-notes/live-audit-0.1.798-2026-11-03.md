@@ -155,8 +155,8 @@ report "14 sessions on 1 day, 2026-10-16". HDD CRC <n> (Now, Components) against
 
 ### LV-08 Polish | Report, hardware report | The GPU named by its PCI id, state codes, a source listed twice, a source count that differs from the window
 
-- `cli/report.md`: "Limiters ...: GPU 1002:7550 42.4 %", "VRAM 1002:7550 81.3 %" (lines 213, 255, 276, 314) where the
-  window says "GPU <graphics card name>" (`r1-adv-01`); D1 note "The graphics adapter 1002:13C0 was listed before";
+- `cli/report.md`: "Limiters ...: GPU <PCI ids> 42.4 %", "VRAM <PCI ids> 81.3 %" (lines 213, 255, 276, 314) where the
+  window says "GPU <graphics card name>" (`r1-adv-01`); D1 note "The graphics adapter <integrated GPU's PCI ids> was listed before";
   "States: LIMITED 52.7 %, CAPPED 41.2 %, UNCONSTRAINED 6.1 %" where the window says "Limited, Capped,
   Unconstrained"; the appendix lists "pdh: ok" twice. `cli/hw.md`: "22 sources listed, 1 not ok", with an `analytics`
   row "not in the status", 0 reads, where Sensors & coverage says "20 of 21 sources Ok". Fix: name devices and states
@@ -198,7 +198,7 @@ report "14 sessions on 1 day, 2026-10-16". HDD CRC <n> (Now, Components) against
 |---|---|---|
 | LE-01 | Fixed | No sleep since the 0.1.798 install; after the wake of 2026-11-02 (0.1.760) stored `self.cpu.time` in the 30 min after it: mean 17.6 ms/s, median 11.1 ms/s, p95 15.6 ms/s (`cli/self-wake.csv`), no factor. |
 | LE-02 | Fixed | 10 min of a game of 2026-11-02: 40 seconds at or above 0.97 x `gpu.power.limit`, 40 tagged power (`label.version` 9, relabelled); report GAME.gpupower "board power at its limit 54 % of gaming time". Live 0.1.798 labels of a game: not checkable (no game since the install). |
-| LE-03 | Fixed | Report "0 alerts"; D1 post-BIOS "No regression ... The graphics adapter 1002:13C0 ... was not compared". |
+| LE-03 | Fixed | Report "0 alerts"; D1 post-BIOS "No regression ... The graphics adapter <integrated GPU's PCI ids> ... was not compared". |
 | LE-04 | Not checkable | The relabel runs (cost card mean 54-64 ms/s, of which up to 45 ms/s relabel). Advice evaluation "last took 7.6 s (slowest part: cross scan, 3.8 s)" and 4.6 s (2.4 s) (`r1-sens-01`, `r3-sens-01`), during the relabel. Re-measure after it ends. |
 | LE-05 | Fixed | Compare default, 24 h each side: "Not comparable. Workload mix differs: GAME is 82 % ... on A against 0 % on B" (`r4-cmp-01`). |
 | LE-06 | Fixed | "Handles 217 680" in full at 640 pt (`r3-now-09`). |
@@ -206,7 +206,7 @@ report "14 sessions on 1 day, 2026-10-16". HDD CRC <n> (Now, Components) against
 | LE-08 | Fixed | Report AI.vram: "peak dedicated VRAM of the AI process during the sessions (its own memory): <inference server> 10.6 GiB in 14 sessions". |
 | LE-09 | Not checkable | Decided A (leave); no local AI session since the install to check new seconds. |
 | LE-10 | Not checkable | Decided A; not re-checked: the 2026-10-31 game session was not expanded, and the games of 2026-11-02 were CPU-limited. |
-| LE-11 | Still present (part) | Default charts list only read devices (`r1-meas-03`: GPU temperatures of the discrete card only; Disk throughput C: and D: only). Now still names the removed GPU by its id: "AMD GPU 1002:13C0 (not present): no activity data" (`r1-now-03`, `r3-now-04`). |
+| LE-11 | Still present (part) | Default charts list only read devices (`r1-meas-03`: GPU temperatures of the discrete card only; Disk throughput C: and D: only). Now still names the removed GPU by its id: "AMD GPU <integrated GPU's PCI ids> (not present): no activity data" (`r1-now-03`, `r3-now-04`). |
 | LE-12 | Fixed | "At cursor" values in every chart at six cursor positions (`r1-meas-02` to `-07`); "no data" only for the frame rate, which has no sample in the range. |
 | LE-13 | Fixed | "perfy_collector-a686a7….exe", one ellipsis (`r3-now-09`). |
 | LE-14 | Fixed | "Largest GPU memory user (PID) 2732" (`r3-now-04`). Min and Max of PIDs: LV-09. |

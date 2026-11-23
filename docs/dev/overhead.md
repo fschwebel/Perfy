@@ -31,7 +31,7 @@ service; agent, broker, helpers and PresentMon only through the soak records); n
   `K32GetProcessMemoryInfo` every second (maximum of private bytes and working set).
 - Breakdown: `runtime::tests::slow_native_providers_cpu_per_sample` (release, `--cargo-profile release`): process
   cycle time around one `sample()` of each provider, median of 5 samples 1 s apart.
-- Machine: Ryzen 9 9950X3D, Windows 11 build 26200, about 400 processes and 9,000 threads, unless a section says
+- Machine: the development PC (16 cores, 32 logical processors), Windows 11 build 26200, about 400 processes and 9,000 threads, unless a section says
   otherwise. Other builds ran at times, so figures vary by 1-3 ms/s between periods; compare runs of the same period.
 
 ## 2. Results

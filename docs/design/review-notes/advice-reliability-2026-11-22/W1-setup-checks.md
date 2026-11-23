@@ -44,8 +44,8 @@ D11's QLC threshold read keys no crate writes; a D4 test asserts the absence of 
     concerns a flaw that needs administrator privilege (AMD-SB-7033 summary); its severity is a product choice.
 - Evidence today: 25 unit tests (rules_tests.rs), 13 OEM (rules_oem_tests.rs), 5 Intel (rules_cpu_tests.rs), 3 facts,
   1 laptop test; goldens advised (this-machine, edge-*, cpu-i9-13900k*), stale (after-bios-igpu-off), insufficient
-  (others); the "current" branch is in no golden. Real: the reference PC (MSI X870E, Ryzen 9 9950X3D) was advised and
-  flashed on 2026-10-10 (live audit 0.1.448, LE-03); review AR-10 found D1 calling a BIOS newer than the facts'
+  (others); the "current" branch is in no golden. Real: advised, then
+  followed by a BIOS update (live audit 0.1.448, LE-03); review AR-10 found D1 calling a BIOS newer than the facts'
   newest "current" (fixed by item 250). Never observed: another board vendor, an OEM system, an Intel processor.
 - Depends on: `boards.tsv` (as of 2026-10-06, never refreshed: git log shows only 2026-10-06 commits),
   `oem.tsv` (Dell and HP 2026-10-06, Lenovo 2026-11-12), microcode fact (2026-10-03, "revision number from secondary
@@ -239,7 +239,7 @@ D11's QLC threshold read keys no crate writes; a D4 test asserts the absence of 
   - False positive, observed: an inventory up to 1 h old advised starting a service that was running (LC-06,
     live audit 0.1.352, 2026-10-15).
 - Evidence today: 7 + 5 + 1 unit tests, 5 history tests; goldens ok (this-machine, ssd-fill), advised
-  (after-bios-flash, four-dimms), not applicable (CPU fixtures); real: ok on the reference 9950X3D, LC-06 once. The
+  (after-bios-flash, four-dimms), not applicable (CPU fixtures); real: ok on the development PC, LC-06 once. The
   parking effect has never been measured.
 - Depends on: CPU table (offline knowledge), agent Game Mode, community guidance.
 - Confidence: detection Medium: the four settings are read exactly, the Game Bar and the BIOS are not; advice
@@ -262,7 +262,7 @@ D11's QLC threshold read keys no crate writes; a D4 test asserts the absence of 
     the 2.5-inch WD and Seagate SMR models *(unverified list)*.
   - False positive, possible *(unverified)*: a count that rises with link power management or hot-plug rather than
     a bad cable; the 2-rise rule damps it.
-  - Document inconsistency: advisor.md:56 and :1545 call the WD80EAAZ an SMR disk; facts.rs:478 treats it as CMR.
+  - Document inconsistency: advisor.md:56 and :1545 call the reference desktop's hard disk an SMR disk; facts.rs:478 treats its model as CMR.
 - Evidence today: 8 unit tests; goldens watching (this-machine, after-bios-*, ssd-fill), advised (edge-rebar-off);
   real: the reference HDD's count unchanged since 2026-10-04 (live audits 0.1.448, 0.1.798): watching. No rise seen.
 - Depends on: ATA SMART reads; SMR facts (fixed, as of 2026-10-03); raw history kept 30 days.

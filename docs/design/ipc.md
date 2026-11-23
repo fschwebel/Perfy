@@ -716,7 +716,7 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   append-only catalogue. At most 256 series per agent.
 - Rate limits: ≤ 2 samples/s per series, ≤ 64 KiB/s per agent.
 - Samples carry raw QPC values; the assembler maps them to ticks and sets LATE or STALE ([sensors.md](sensors.md) §14).
-- Hardware series (GPU sensors, NZXT Kraken) are used only from the agent of the active console session. They are
+- Hardware series (GPU sensors, the AIO cooler) are used only from the agent of the active console session. They are
   cross-checked against the D3DKMT temperature and the PDH GPU engine data; on disagreement they are marked Degraded
   and excluded from advice.
 - `Foreground`, `InputIdle` and `GameMode` apply only to the sending agent's own session; a foreground outside
