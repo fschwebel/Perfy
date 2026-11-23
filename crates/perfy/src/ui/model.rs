@@ -205,6 +205,8 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("gpu.pcie.rx", "PCIe received"),
     ("gpu.pcie.gen", "PCIe generation"),
     ("gpu.pcie.width", "PCIe lanes"),
+    ("gpu.pcie.gen.max", "PCIe generation, highest allowed"),
+    ("gpu.pcie.width.max", "PCIe lanes, highest allowed"),
     ("gpu.fan.speed", "Fan"),
     ("gpu.fan.duty", "Fan duty"),
     ("gpu.voltage", "Voltage"),

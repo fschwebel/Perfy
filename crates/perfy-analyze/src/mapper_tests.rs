@@ -2098,3 +2098,137 @@ fn the_running_refresh_rate_maps_when_plausible() {
         i.unavailable
     );
 }
+
+/// Item 411 (G-04, G-05, G-12): an NVIDIA card's clock-event reasons (`gpu.clock.reasons`) are the driver's throttle
+/// status: SW Power Cap (0x4) the power limit, SW or HW Thermal Slowdown (0x20, 0x40) the temperature limit, HW Thermal
+/// Slowdown alone the hardware's cut for heat; HW Slowdown (0x8) and the power brake (0x80) name no cause Perfy reads.
+/// A value that is no mask is no reading. On a model without a prior, the reasons alone give the `power` and `thermal`
+/// tags, which an NVIDIA card never had. The edge temperature, the fan and the link reach the signals; a reading of
+/// them alone is no reading of the adapter.
+#[test]
+fn nvidias_clock_event_reasons_are_the_drivers_throttle_status() {
+    use crate::label::Tag;
+    let g = synth::gpu_entities()[0].clone();
+    let keys = vec![
+        key("gpu.util", g.clone()),
+        key("gpu.clock.reasons", g.clone()),
+        key("gpu.temp", g.clone()),
+        key("gpu.fan.speed", g.clone()),
+        key("gpu.pcie.gen", g.clone()),
+        key("gpu.pcie.width", g.clone()),
+        key("gpu.pcie.gen.max", g.clone()),
+        key("gpu.pcie.width.max", g),
+    ];
+    let l = layout(&keys);
+    let mut inv = l.inventory(&MachineFacts::from_items(&synth::reference_facts()));
+    inv.gpus[0].power_cap_w = 0.0;
+    inv.gpus[0].hotspot_limit_c = None;
+    let second = |reasons: Option<f64>| {
+        let mut m = Mapper::new(l.clone());
+        let values = [
+            Some(0.97),
+            reasons,
+            Some(71.0),
+            Some(1450.0),
+            Some(3.0),
+            Some(16.0),
+            Some(4.0),
+            Some(16.0),
+        ];
+        let samples: Vec<(SeriesId, Option<f64>)> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (SeriesId(i as u32), *v))
+            .collect();
+        m.second(Timestamp::from_secs(1), &samples, None)
+    };
+    let status = |reasons: Option<f64>| {
+        let i = second(reasons);
+        let g = i.gpus[0];
+        (g.power_throttle, g.thermal_throttle, g.hw_thermal_slowdown)
+    };
+    assert_eq!(status(Some(4.0)), (Some(true), Some(false), Some(false)));
+    assert_eq!(status(Some(32.0)), (Some(false), Some(true), Some(false)));
+    assert_eq!(status(Some(64.0)), (Some(false), Some(true), Some(true)));
+    assert_eq!(
+        status(Some(f64::from(0x8 | 0x80 | 0x1))),
+        (Some(false), Some(false), Some(false))
+    );
+    for bad in [
+        None,
+        Some(f64::NAN),
+        Some(-1.0),
+        Some(1.5),
+        Some(8_589_934_592.0),
+    ] {
+        assert_eq!(status(bad), (None, None, None), "{bad:?}");
+    }
+    let i = second(Some(4.0));
+    let g = i.gpus[0];
+    assert_eq!(
+        (
+            g.edge_c,
+            g.fan_rpm,
+            g.pcie_gen,
+            g.pcie_width,
+            g.pcie_gen_max,
+            g.pcie_width_max
+        ),
+        (
+            Some(71.0),
+            Some(1450.0),
+            Some(3.0),
+            Some(16.0),
+            Some(4.0),
+            Some(16.0)
+        )
+    );
+    let tags = |reasons: f64| {
+        let input = second(Some(reasons));
+        let ctx = crate::score::ScoreContext {
+            inv: &inv,
+            wan_bps: None,
+            workload: None,
+            frames: None,
+            frames_applicable: false,
+            vram: &[],
+            render_gpu: inv.dgpu(),
+            model_gpu: inv.dgpu(),
+        };
+        let capped = crate::label::CappedTest::default();
+        let ti = crate::tags::TagInputs {
+            input: &input,
+            ctx: &ctx,
+            top: None,
+            cpu_all_smoothed: None,
+            capped: &capped,
+            vram: &[],
+            gpu_on: &[0],
+            net_on: &[],
+        };
+        crate::tags::TagState::new().evaluate(&ti).0
+    };
+    let t = tags(4.0);
+    assert!(t.contains(Tag::Power) && !t.contains(Tag::Thermal), "{t}");
+    assert!(
+        t.contains(Tag::PcieSlow),
+        "generation 3 of 4 while busy: {t}"
+    );
+    let t = tags(64.0);
+    assert!(
+        t.contains(Tag::Thermal) && t.contains(Tag::GpuHwThermal),
+        "{t}"
+    );
+    // The cooling and link readings alone are no reading of the adapter.
+    let mut m = Mapper::new(l.clone());
+    let i = m.second(
+        Timestamp::from_secs(1),
+        &[
+            (SeriesId(1), Some(4.0)),
+            (SeriesId(2), Some(71.0)),
+            (SeriesId(6), Some(4.0)),
+        ],
+        None,
+    );
+    assert!(i.gpus.is_empty(), "{:?}", i.gpus);
+}

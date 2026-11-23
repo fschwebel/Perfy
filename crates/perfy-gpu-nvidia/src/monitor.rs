@@ -335,6 +335,8 @@ pub fn read_raw(nvml: &Nvml, device: Device<'_>, field: Field) -> Call<u64> {
         Field::PcieWidth => nvml.pcie_width(device).map(u),
         Field::PcieTx => nvml.pcie_tx(device).map(u),
         Field::PcieRx => nvml.pcie_rx(device).map(u),
+        Field::PcieGenerationMax => nvml.pcie_generation_max(device).map(u),
+        Field::PcieWidthMax => nvml.pcie_width_max(device).map(u),
     }
 }
 

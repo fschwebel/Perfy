@@ -6,7 +6,7 @@
 //! labels whether the live classifier stored them or the relabel (DEC-153) recomputed them. The sessions' busiest
 //! programs only choose the wording of a step (a 3D renderer or a video export).
 
-use super::super::rules::{GpuVendor, gpu_vendor};
+use super::super::rules::GpuVendor;
 use super::*;
 
 /// RENDER: a kind of render (`render_gpu`, `render_hwenc`) on less than this share of the rendering time counts as
@@ -59,7 +59,8 @@ fn among(top: &BTreeSet<String>, names: &[&str]) -> bool {
     names.iter().any(|n| top.contains(*n))
 }
 
-/// The GPU's video encoder by the primary GPU's vendor (PG-10's vendor naming). 384: "GPU", not "graphics card": the
+/// The GPU's video encoder by the vendor of the GPU the renders used (PG-10's vendor naming; BC-3150:
+/// `workload_device::card_vendor`, the primary GPU's only without one). 384: "GPU", not "graphics card": the
 /// step is offered for integrated graphics too (Quick Sync is mostly Intel's integrated graphics).
 fn video_encoder_step(vendor: Option<GpuVendor>) -> &'static str {
     match vendor {
@@ -150,8 +151,11 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
                     .iter()
                     .any(|e| !CLI_SOFTWARE_ENCODERS.contains(e) && top.contains(*e));
             if !cli_only {
-                item.actions
-                    .push(video_encoder_step(gpu_vendor(ctx.inv())).to_owned());
+                // BC-3150: the encoder of the GPU the renders used, the primary GPU's only without one.
+                item.actions.push(
+                    video_encoder_step(super::device::card_vendor(ctx, a, ResourceKind::Gpu))
+                        .to_owned(),
+                );
             } else {
                 item.actions.push(
                     "x264, x265 and SvtAv1EncApp encode on the processor only: to use the GPU's video encoder, \

@@ -78,9 +78,10 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// more discrete GPUs, move seconds between GAME (its fallback's GAME-LOWFPS streak reads the render card) and BUILD,
 /// RENDER, AI, VM, MEDIA and OTHER; VR is left out (rule 1 reads no render card). Its row lists those workloads on
 /// every machine: Compare does not read the GPU count of a unit, so a unit of a machine with one discrete GPU is
-/// counted as reached, a "not comparable" that the labels themselves would not need.
+/// counted as reached, a "not comparable" that the labels themselves would not need; v19 (411, G-04, G-05, G-12) changes
+/// tags only: NVIDIA's clock-event reasons set the GPU `power` and `thermal` tags, and four GPU tags are new.
 /// A raise needs its row here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 17] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 18] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -214,6 +215,8 @@ const LABEL_CHANGES: [(u32, &[Workload]); 17] = [
             Workload::Other,
         ],
     ),
+    // 411: tags only (NVIDIA's clock-event reasons and four GPU tags); states and roles are unchanged.
+    (19, &[]),
 ];
 
 /// The raises of [`LABEL_CHANGES`] that change labels only on a machine whose inventory lists a disk model with a

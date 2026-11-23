@@ -2165,6 +2165,52 @@ pub fn d4_no_page_file_size(item: &Item) -> bool {
         })
 }
 
+/// BC-3135 (item 411): whether D4's item shows a step that frees memory (a WSL memory cap, unloading models): the
+/// steps X.memory's RAM purchase waits for. Its page file steps free none.
+pub fn d4_frees_memory(item: &Item) -> bool {
+    item.rule == RuleId::D4
+        && item.check == Check::DayZero
+        && item.state == State::Advised
+        && item
+            .actions
+            .iter()
+            .any(|a| a.contains(WSL_CAP_STEP) || a.contains(UNLOAD_STEP))
+}
+
+/// D4's WSL memory cap step and its model step, as [`d4_frees_memory`] finds them.
+const WSL_CAP_STEP: &str = "To cap it, create that file";
+const UNLOAD_STEP: &str = "unload the models you are not using";
+
+/// BC-3135 (item 411): what the step of an advised D2 item does, for the items that chain to it (AI.membw).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D2Step {
+    /// It enables a memory profile.
+    Profile,
+    /// It sets a memory speed by hand (the processor's official speed with two modules on a channel, or the slower
+    /// kit's rated speed with two kits).
+    Speed,
+    /// The stability watch logged errors: it sets a speed below the one that logged them, or keeps JEDEC.
+    AfterWatch,
+}
+
+/// The step of D2's item as [`D2Step`] (the first step after a laptop's); `None` when D2 is not advised or its step
+/// is none of them.
+pub fn d2_step(inv: Inv<'_>, item: &Item) -> Option<D2Step> {
+    if item.rule != RuleId::D2 || item.check != Check::DayZero || item.state != State::Advised {
+        return None;
+    }
+    let step = item.actions.get(usize::from(is_laptop(inv)))?;
+    if step.starts_with(D2_AFTER_WATCH_ALERT) {
+        Some(D2Step::AfterWatch)
+    } else if step.starts_with("Set the memory speed") {
+        Some(D2Step::Speed)
+    } else if step.starts_with("Enable ") {
+        Some(D2Step::Profile)
+    } else {
+        None
+    }
+}
+
 /// D4's initial page file size in MiB (REL-F01): the size that keeps the typical peak `peak` at or below
 /// [`PAGEFILE_TARGET_RATIO`] of the commit limit with `ram` bytes of RAM (peak / 0.85 − RAM), rounded up to whole
 /// GiB, or to whole MiB where whole GiB would exceed the RAM, and at least [`PAGEFILE_MIN`] (at most the RAM). `Err`

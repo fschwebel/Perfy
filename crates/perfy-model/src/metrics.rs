@@ -631,6 +631,9 @@ pub const METRICS: &[MetricSpec] = &[
     nvml("gpu.pcie.rx", Unit::BytePerSecond, Gauge, KIB_S, "PCIe receive throughput over 20 ms (NVML, KB/s read as KiB/s)"),
     nvml("gpu.pcie.gen", Unit::Count, State, 1.0, "current PCIe link generation (lower at idle when the link saves power)"),
     nvml("gpu.pcie.width", Unit::Count, State, 1.0, "current PCIe link width, lanes"),
+    // Item 411 (G-12): what the current link is compared with under load.
+    row("gpu.pcie.gen.max", &[Gpu], Unit::Count, State, 1.0, "nvml", "agent NVML", Implemented("411"), "highest PCIe link generation this card and the system allow (NVML `nvmlDeviceGetMaxPcieLinkGeneration`)"),
+    row("gpu.pcie.width.max", &[Gpu], Unit::Count, State, 1.0, "nvml", "agent NVML", Implemented("411"), "widest PCIe link this card and the system allow, lanes (NVML `nvmlDeviceGetMaxPcieLinkWidth`)"),
     // Disks.
     disk("disk.busy", Unit::Ratio, RATIO, "1 - `% Idle Time`"),
     disk("disk.read.bytes", Unit::BytePerSecond, KIB_S, "`Disk Read Bytes/sec`"),
@@ -963,6 +966,8 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("gpu.pcie.rx", P_BYTE_RATE),
     ("gpu.pcie.gen", Plausible::new(0.0, 16.0)),
     ("gpu.pcie.width", Plausible::new(0.0, 64.0)),
+    ("gpu.pcie.gen.max", Plausible::new(0.0, 16.0)),
+    ("gpu.pcie.width.max", Plausible::new(0.0, 64.0)),
     ("disk.busy", P_SHARE),
     ("disk.read.bytes", P_BYTE_RATE),
     ("disk.write.bytes", P_BYTE_RATE),

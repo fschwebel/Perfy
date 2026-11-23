@@ -632,6 +632,17 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   instances are `luid_…_phys_N`; local and non-local instances are `luid_…_phys_N[_part_M]`.
 - Stored engine classes per adapter and per process: 3D, Compute, Copy, VideoCodec, Other. Values are summed over PIDs
   per engine and clamped to 100 % (one instance read 101.5 %); adapter GPU % = the busiest engine (Task Manager rule).
+  Item 411 (BC-3144): a node of the VideoCodec class can run its work on several hardware units, and PDH gives its
+  running time over the second, so it reads up to that many times 100 %: on an AMD card with two media units, the
+  `Video Codec Engine` node of one process read 195.5-196.6 % under a saturated HEVC encode (item 404's measurement),
+  and the provider passed the reading as read, which the runtime flags IMPLAUSIBLE (above 105 %), so neither
+  `gpu.util.video_codec` nor PDH's `gpu.util` reached the classifier in exactly the saturated seconds. Windows gives no
+  count of the units behind a node (D3DKMT's node metadata names its engine type only), so the reading is not divided
+  by such a count: up to `VIDEO_CODEC_UNITS_MAX` (4) units' time plus the 5 % drift, it is a saturated engine, stored
+  as 100 % with CLAMPED (`providers::gpu::clamp_engine_ratio`, for the class and for the adapter's busiest engine when
+  it is a codec node); above that, implausible. The other classes keep one engine's range. A node of two units with one
+  unit busy also reads 100 %; a stream on that unit is then encoder-bound, while a second stream could use the other
+  unit, which the reading cannot show.
 - Per-process memory includes cross-process shared allocations, so process values are never summed. The dGPU adapter
   `Shared Usage` baseline is not zero (1.79 GB measured): spill detection uses per-process trends.
 - Instance churn: about 470-900 engine instances; one wildcard query; 0.44-0.56 ms per collection (measured).
@@ -869,8 +880,8 @@ definition; a threshold needs load measurements)*.
   (`vendor::audit_modules`, R26-F02 option a); every field read.
 - Declarations (C-D1): written by hand from NVIDIA's public NVML API Reference (2026-09-09; numeric values the current
   pages do not print from the archived R535 reference); no header text is used or committed, so NVIDIA's header
-  disclaimer does not apply ([dependencies.md](../security/dependencies.md) §11). 22 read-only symbols resolved with
-  `GetProcAddress`, with the documented fallbacks: `nvmlInit_v2` to `nvmlInit`, the `_v2` count and handle pair to the
+  disclaimer does not apply ([dependencies.md](../security/dependencies.md) §11). 24 read-only symbols (22 before item
+  411) resolved with `GetProcAddress`, with the documented fallbacks: `nvmlInit_v2` to `nvmlInit`, the `_v2` count and handle pair to the
   unversioned pair (never mixed), `nvmlDeviceGetFanSpeed_v2` to `nvmlDeviceGetFanSpeed`,
   `nvmlDeviceGetCurrentClocksEventReasons` to the deprecated `nvmlDeviceGetCurrentClocksThrottleReasons`. Versioned
   structures whose version encoding the documentation does not state are avoided: `nvmlDeviceGetMemoryInfo` (v1) and
@@ -890,9 +901,14 @@ definition; a threshold needs load measurements)*.
   | `gpu.clock.reasons` | `nvmlDeviceGetCurrentClocksEventReasons` | bit mask | low 32 bits; 0x4 power cap, 0x8 hardware slowdown, 0x20/0x40 thermal, 0x80 power brake |
   | `gpu.pcie.tx`, `gpu.pcie.rx` | `nvmlDeviceGetPcieThroughput` | KB/s over 20 ms | read as KiB/s *(unverified)* |
   | `gpu.pcie.gen`, `gpu.pcie.width` | `nvmlDeviceGetCurrPcieLinkGeneration`, `...Width` | | the link slows down at idle |
+  | `gpu.pcie.gen.max`, `gpu.pcie.width.max` | `nvmlDeviceGetMaxPcieLinkGeneration`, `nvmlDeviceGetMaxPcieLinkWidth` | | item 411 (G-12): the highest generation and width "possible with this device and system" (a generation 2 card on a generation 1 bus reports 1); the `pcie_slow` tag compares the current link with them while the card is busy |
 
   The energy counter (`nvmlDeviceGetTotalEnergyConsumption`, mJ) and the total memory are read for the probe report
-  only. New series: `gpu.pstate`, `gpu.clock.reasons`, `gpu.pcie.tx`, `gpu.pcie.rx`, `gpu.pcie.gen`, `gpu.pcie.width`.
+  only. New series: `gpu.pstate`, `gpu.clock.reasons`, `gpu.pcie.tx`, `gpu.pcie.rx`, `gpu.pcie.gen`, `gpu.pcie.width`;
+  item 411: `gpu.pcie.gen.max`, `gpu.pcie.width.max` (agent metrics 29 and 30). The classifier reads the clock-event
+  reasons as the driver's throttle status (SW Power Cap the `power` tag; SW or HW Thermal Slowdown the `thermal` tag;
+  HW Thermal Slowdown alone the `gpu_hw_thermal` tag; analytics.md §6). NVIDIA's power limit is not read: the SW Power
+  Cap reason is the driver's statement that the limit set the clock, and no item gives the limit's value.
 - GPU identity: NVML's PCI bus id is matched to the one present PCI device of vendor 0x10DE at the same bus, device
   and function (`perfy_win::pci::location`); its PnP instance id gives the entity `gpu/<PnP instance id>`, the same as
   D3DKMT's and the AMD path's. No match, or several (Windows does not give the PCI segment): not declared, logged.

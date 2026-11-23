@@ -236,26 +236,58 @@ fn the_item_is_not_counted_and_ranks_last() {
     assert_eq!(counted, ids.len() - 1);
 }
 
+/// The week of [`week`] with its GPU resource named `device` (the card the rollups name).
+fn week_on(w: Workload, n: i64, power: f64, thermal: f64, device: &str) -> WorkloadTelemetry {
+    let mut t = week(w, n, power, thermal);
+    let card = ResourceRef::new(ResourceKind::Gpu, device);
+    for d in &mut t.days {
+        for (r, _) in d.dominant.iter_mut().chain(d.on.iter_mut()) {
+            *r = card.clone();
+        }
+    }
+    for s in &mut t.sessions {
+        for (r, _) in &mut s.peaks {
+            *r = card.clone();
+        }
+    }
+    t
+}
+
+/// The setting is named for the vendor of the card the item is about (BC-3150: the card of the gaming time's GPU
+/// seconds, as its device line; the inventory's primary GPU only when the rollups name no card).
 #[test]
 fn the_setting_is_named_for_the_card_s_vendor() {
-    let notes = |inv: Option<&Snapshot>| {
-        let a = run(&week(Workload::Game, 4, 0.4, 0.0), inv);
+    let notes = |device: &str, inv: Option<&Snapshot>| {
+        let a = run(&week_on(Workload::Game, 4, 0.4, 0.0, device), inv);
         items(&a, RuleKey::GameGpuPower)
             .first()
             .map(|i| i.notes.join(" "))
             .unwrap()
     };
-    assert!(notes(Some(&inventory("1002:7550"))).contains("AMD Software (Performance, Tuning)"));
-    for other in [
-        Some(inventory("10DE:2684")),
-        Some(inventory("8086:56A0")),
-        Some(inventory("garbage")),
-        None,
+    assert!(
+        notes("1002:7550", Some(&inventory("1002:7550")))
+            .contains("AMD Software (Performance, Tuning)")
+    );
+    // The rollups' card decides, whatever the inventory's primary GPU.
+    assert!(notes("1002:7550", Some(&inventory("10DE:2684"))).contains("AMD Software"));
+    assert!(notes("1002:7550", None).contains("AMD Software"));
+    for (device, inv) in [
+        ("10DE:2684", Some(inventory("1002:7550"))),
+        ("8086:56A0", Some(inventory("1002:7550"))),
+        ("garbage", Some(inventory("1002:7550"))),
+        ("", Some(inventory("10DE:2684"))),
+        ("", Some(inventory("garbage"))),
+        ("", None),
     ] {
-        let text = notes(other.as_ref());
-        assert!(text.contains("its vendor's tuning software"), "{text}");
-        assert!(!text.contains("AMD"), "{text}");
+        let text = notes(device, inv.as_ref());
+        assert!(
+            text.contains("its vendor's tuning software"),
+            "{device} {text}"
+        );
+        assert!(!text.contains("AMD"), "{device} {text}");
     }
+    // A card the rollups do not name: the primary GPU's vendor.
+    assert!(notes("", Some(&inventory("1002:7550"))).contains("AMD Software"));
     assert_eq!(GpuVendor::of_device("1002:7550"), Some(GpuVendor::Amd));
     assert_eq!(GpuVendor::of_device("10de:2684"), Some(GpuVendor::Nvidia));
     assert_eq!(GpuVendor::of_device(" 8086:56A0 "), Some(GpuVendor::Intel));

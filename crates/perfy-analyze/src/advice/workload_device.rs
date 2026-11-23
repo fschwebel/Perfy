@@ -76,6 +76,8 @@ pub(super) fn about(rule: RuleKey) -> About {
         | RuleKey::CrossPower
         | RuleKey::CrossVrm
         | RuleKey::RenderCpu => About::Nothing,
+        // Item 411: cross-workload items, whose time is no one workload's, so no card is read from it.
+        RuleKey::CrossGpuCooling | RuleKey::CrossPcie => About::Nothing,
     }
 }
 
@@ -113,6 +115,22 @@ pub(super) fn card_device(a: &Agg, first: ResourceKind) -> Option<&str> {
         ]
     };
     order.iter().find_map(|(list, k)| busiest(list, *k))
+}
+
+/// BC-3150: the vendor that names a vendor-specific step of a workload's item (GAME.gpu's upscaler, GAME.gpupower's
+/// setting, RENDER.cpu's video encoder): the vendor of the card the workload's time used ([`card_device`], read first
+/// from the resources of `first`); `None` for a card of another vendor or an unreadable id (the generic text). Only
+/// when the workload's time names no card, the primary GPU's vendor (PG-10, [`crate::advice::rules::gpu_vendor`]).
+/// With two cards of different vendors, the primary GPU named the upscaler of a card that did not run the game.
+pub(super) fn card_vendor(
+    ctx: &Ctx<'_>,
+    a: &Agg,
+    first: ResourceKind,
+) -> Option<crate::advice::rules::GpuVendor> {
+    match card_device(a, first) {
+        Some(device) => crate::advice::rules::GpuVendor::of_device(device),
+        None => crate::advice::rules::gpu_vendor(ctx.inv()),
+    }
 }
 
 /// The drives of a disk item ([`About::Drives`]), as `DISK <model>`, in name order, at most [`MAX_DEVICES`].

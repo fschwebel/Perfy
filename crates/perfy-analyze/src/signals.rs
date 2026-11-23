@@ -263,9 +263,25 @@ pub struct GpuSignals {
     pub hotspot_limit_c: Option<f64>,
     /// ADL PMLog `INFO_ACTIVITY_MEM`, 0-1.
     pub mem_activity: Option<f64>,
-    /// ADL PMLog throttle status, when available (refines the `power` and `thermal` tags).
+    /// The driver's throttle status, when available (refines the `power` and `thermal` tags): NVIDIA's clock-event
+    /// reasons (item 411, G-04: SW Power Cap; SW or HW Thermal Slowdown, `mapper::NVML_POWER_CAP`), the ADL PMLog
+    /// throttler status where an AMD card offers it.
     pub power_throttle: Option<bool>,
     pub thermal_throttle: Option<bool>,
+    /// Item 411 (G-05): NVIDIA's HW Thermal Slowdown reason (`mapper::NVML_HW_THERMAL`): the hardware cut the clocks by
+    /// half or more because the GPU was too hot.
+    pub hw_thermal_slowdown: Option<bool>,
+    /// Item 411 (G-05): the edge temperature (D3DKMT, ADLX) or the die temperature (NVML), °C; the card's fan speed
+    /// (ADLX, rpm) and duty (ADLX, or NVML's intended speed, a ratio that may exceed 1).
+    pub edge_c: Option<f64>,
+    pub fan_rpm: Option<f64>,
+    pub fan_duty: Option<f64>,
+    /// Item 411 (G-12): the current PCIe link generation and width (NVML) and the highest this card and the system
+    /// allow (NVML `MaxPcieLinkGeneration`, `MaxPcieLinkWidth`).
+    pub pcie_gen: Option<f64>,
+    pub pcie_width: Option<f64>,
+    pub pcie_gen_max: Option<f64>,
+    pub pcie_width_max: Option<f64>,
 }
 
 impl GpuSignals {

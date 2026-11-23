@@ -147,9 +147,14 @@ pub enum Tag {
     RenderCpu = 44,
     RenderGpu = 45,
     RenderHwenc = 46,
+    // Item 411 (G-05, G-12): the graphics card's cooling and PCIe link.
+    GpuHwThermal = 47,
+    GpuFanStopped = 48,
+    GpuHotGap = 49,
+    PcieSlow = 50,
 }
 
-const ALL_TAGS: [Tag; 47] = [
+const ALL_TAGS: [Tag; 51] = [
     Tag::PptLimit,
     Tag::TdcLimit,
     Tag::EdcLimit,
@@ -197,6 +202,10 @@ const ALL_TAGS: [Tag; 47] = [
     Tag::RenderCpu,
     Tag::RenderGpu,
     Tag::RenderHwenc,
+    Tag::GpuHwThermal,
+    Tag::GpuFanStopped,
+    Tag::GpuHotGap,
+    Tag::PcieSlow,
 ];
 
 impl Tag {
@@ -253,6 +262,10 @@ impl Tag {
             Tag::RenderCpu => "render_cpu",
             Tag::RenderGpu => "render_gpu",
             Tag::RenderHwenc => "render_hwenc",
+            Tag::GpuHwThermal => "gpu_hw_thermal",
+            Tag::GpuFanStopped => "gpu_fan_stopped",
+            Tag::GpuHotGap => "gpu_hot_gap",
+            Tag::PcieSlow => "pcie_slow",
         }
     }
 
@@ -1020,7 +1033,7 @@ mod tests {
             ],
             "cpu-support.md §6.3, after the AI codes"
         );
-        let render: Vec<(u8, &str)> = Tag::all()[44..]
+        let render: Vec<(u8, &str)> = Tag::all()[44..47]
             .iter()
             .map(|t| (*t as u8, t.name()))
             .collect();
@@ -1028,6 +1041,20 @@ mod tests {
             render,
             [(44, "render_cpu"), (45, "render_gpu"), (46, "render_hwenc")],
             "DEC-172, after the CPU support codes"
+        );
+        let gpu: Vec<(u8, &str)> = Tag::all()[47..]
+            .iter()
+            .map(|t| (*t as u8, t.name()))
+            .collect();
+        assert_eq!(
+            gpu,
+            [
+                (47, "gpu_hw_thermal"),
+                (48, "gpu_fan_stopped"),
+                (49, "gpu_hot_gap"),
+                (50, "pcie_slow")
+            ],
+            "item 411, after the RENDER codes"
         );
         assert!(Tag::Pl1Limit.gated_on_cpu_all() && !Tag::Prochot.gated_on_cpu_all());
         let names: std::collections::BTreeSet<&str> = Tag::all().iter().map(|t| t.name()).collect();
@@ -1038,7 +1065,7 @@ mod tests {
     /// A stored bitset with codes this build does not know (a newer build's tags) keeps the known ones.
     #[test]
     fn unknown_stored_tag_bits_are_dropped() {
-        let t = Tags::from_bits((1 << 37) | (1 << 50) | (1 << 63));
+        let t = Tags::from_bits((1 << 37) | (1 << 51) | (1 << 63));
         assert_eq!(t.iter().collect::<Vec<_>>(), [Tag::CpuSplit]);
     }
 

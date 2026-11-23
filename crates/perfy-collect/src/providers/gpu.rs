@@ -322,6 +322,46 @@ pub fn clamp_ratio(v: f64) -> (f64, SampleFlags) {
     }
 }
 
+/// BC-3144: the most hardware units whose busy time one PDH `GPU Engine` node of the video codec class is taken to add
+/// up. PDH gives a node's running time over the second, so a node whose work runs on several units at once reads
+/// more than 100 %: the video codec node of an AMD card with two media units read 195.5 to 196.6 % for one process
+/// under a saturated HEVC encode (item 404's measurement, 2026-11-22), and the series was flagged IMPLAUSIBLE in
+/// exactly the seconds the encoder was saturated. Windows gives no count of the units behind a node (the node
+/// metadata of D3DKMT names its engine type only), so the reading is not divided by such a count: a reading up to
+/// this many units' time is a saturated engine, clamped to 1 and flagged CLAMPED, and one above it stays implausible.
+/// The other classes keep the range of one engine's time.
+pub const VIDEO_CODEC_UNITS_MAX: f64 = 4.0;
+
+/// [`clamp_ratio`] for a reading of engine class `class` (the adapter's busiest engine: the class of that engine):
+/// the video codec class is plausible up to [`VIDEO_CODEC_UNITS_MAX`] engines' time (BC-3144), with the tolerance of
+/// `gpu.util`'s range above it; every other class has `gpu.util`'s range.
+pub fn clamp_engine_ratio(class: EngineClass, v: f64) -> (f64, SampleFlags) {
+    let plausible = match perfy_model::metrics::plausible_range("gpu.util") {
+        Some(r) if class == EngineClass::VideoCodec => {
+            v.is_finite() && r.min <= v && v <= VIDEO_CODEC_UNITS_MAX + (r.max - 1.0)
+        }
+        Some(r) => r.contains(v),
+        None => false,
+    };
+    if !plausible {
+        (v, SampleFlags::NONE)
+    } else if v > 1.0 + CLAMP_TOLERANCE || v < -CLAMP_TOLERANCE {
+        (v.clamp(0.0, 1.0), SampleFlags::CLAMPED)
+    } else {
+        (v.clamp(0.0, 1.0), SampleFlags::NONE)
+    }
+}
+
+/// BC-3144: the class of an adapter's busiest engine, from its busiest engine per class (`classes`, in
+/// [`EngineClass::ALL`] order): the first class whose busiest engine reads `busiest`; 3D when none does (no engine).
+fn busiest_class(busiest: f64, classes: &[f64; 5]) -> EngineClass {
+    EngineClass::ALL
+        .iter()
+        .zip(classes.iter())
+        .find(|(_, c)| **c >= busiest)
+        .map_or(EngineClass::ThreeD, |(k, _)| *k)
+}
+
 /// A `GPU Process Memory` instance name, `pid_<pid>_luid_0x<High>_0x<Low>_phys_<idx>`, as (PID, LUID, physical
 /// index).
 pub fn parse_process_memory_instance(name: &str) -> Option<(u32, u64, u32)> {
@@ -1183,10 +1223,13 @@ impl GpuPdh {
                 }
                 Some(AdapterUtil::Invalid) => self.invalid_util(out, i, SampleFlags::NONE),
                 Some(AdapterUtil::Value { busiest, classes }) => {
-                    let (v, f) = clamp_ratio(*busiest);
+                    // BC-3144: each reading is judged against the range of its engine's class.
+                    let (v, f) = clamp_engine_ratio(busiest_class(*busiest, classes), *busiest);
                     put(out, g.at(UTIL), v, f);
-                    for (c, &value) in classes.iter().enumerate() {
-                        let (v, f) = clamp_ratio(value);
+                    for (c, (&value, &class)) in
+                        classes.iter().zip(EngineClass::ALL.iter()).enumerate()
+                    {
+                        let (v, f) = clamp_engine_ratio(class, value);
                         put(out, g.at(CLASS0.saturating_add(c)), v, f);
                     }
                 }
@@ -1993,6 +2036,70 @@ mod tests {
         assert_eq!(clamp_ratio(1.5), (1.5, SampleFlags::NONE));
         assert_eq!(clamp_ratio(-0.5), (-0.5, SampleFlags::NONE));
         assert_eq!(clamp_ratio(0.25), (0.25, SampleFlags::NONE));
+    }
+
+    /// Regression (BC-3144): the video codec node of an AMD card with two media units read 196 % for one process under
+    /// a saturated encode, and the reading was kept as read for the runtime, which flags it IMPLAUSIBLE: the classifier
+    /// lost `gpu.util.video_codec` and PDH's `gpu.util` in exactly those seconds. It is a saturated engine: clamped to 1
+    /// and flagged CLAMPED, for the class and for the adapter's busiest engine; the other classes keep one engine's
+    /// range, and a reading above the codec's bound, a NaN or an infinity stays implausible.
+    #[test]
+    fn a_video_codec_node_above_one_engines_time_is_a_saturated_engine() {
+        let codec = EngineClass::VideoCodec;
+        assert_eq!(
+            clamp_engine_ratio(codec, 1.966),
+            (1.0, SampleFlags::CLAMPED)
+        );
+        assert_eq!(clamp_engine_ratio(codec, 0.88), (0.88, SampleFlags::NONE));
+        assert_eq!(clamp_engine_ratio(codec, 4.05), (1.0, SampleFlags::CLAMPED));
+        assert_eq!(clamp_engine_ratio(codec, 4.2), (4.2, SampleFlags::NONE));
+        assert_eq!(clamp_engine_ratio(codec, -0.5), (-0.5, SampleFlags::NONE));
+        assert!(clamp_engine_ratio(codec, f64::NAN).0.is_nan());
+        assert_eq!(
+            clamp_engine_ratio(codec, f64::INFINITY),
+            (f64::INFINITY, SampleFlags::NONE)
+        );
+        for other in [
+            EngineClass::ThreeD,
+            EngineClass::Compute,
+            EngineClass::Copy,
+            EngineClass::Other,
+        ] {
+            assert_eq!(clamp_engine_ratio(other, 1.966), (1.966, SampleFlags::NONE));
+            assert_eq!(clamp_engine_ratio(other, 1.04), (1.0, SampleFlags::CLAMPED));
+            assert_eq!(clamp_engine_ratio(other, 0.5), (0.5, SampleFlags::NONE));
+        }
+        // The adapter's busiest engine is the codec node: judged by the codec's range.
+        let encode = [
+            item(&engine(4, 0x10, 0, "3D"), 1.3, VALID),
+            item(&engine(4, 0x10, 7, "Video Codec Engine"), 196.6, VALID),
+        ];
+        let Some(AdapterUtil::Value { busiest, classes }) =
+            aggregate_engines(&samples(&encode)).get(&0x10).copied()
+        else {
+            panic!("one adapter");
+        };
+        assert_eq!(busiest_class(busiest, &classes), EngineClass::VideoCodec);
+        assert_eq!(
+            clamp_engine_ratio(busiest_class(busiest, &classes), busiest),
+            (1.0, SampleFlags::CLAMPED)
+        );
+        // A 3D engine at 150 % is not a codec node: still implausible as the busiest engine.
+        let garbage = [
+            item(&engine(4, 0x10, 0, "3D"), 150.0, VALID),
+            item(&engine(4, 0x10, 7, "Video Codec Engine"), 120.0, VALID),
+        ];
+        let Some(AdapterUtil::Value { busiest, classes }) =
+            aggregate_engines(&samples(&garbage)).get(&0x10).copied()
+        else {
+            panic!("one adapter");
+        };
+        assert_eq!(busiest_class(busiest, &classes), EngineClass::ThreeD);
+        assert_eq!(
+            clamp_engine_ratio(busiest_class(busiest, &classes), busiest),
+            (1.5, SampleFlags::NONE)
+        );
+        assert_eq!(busiest_class(0.0, &[0.0; 5]), EngineClass::ThreeD);
     }
 
     #[test]

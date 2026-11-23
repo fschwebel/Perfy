@@ -146,6 +146,10 @@ wire_enum! {
         PowerLimit = 27,
         /// Hotspot temperature limit, °C (maximum of the ADLX hotspot sensor range; #79).
         HotspotLimit = 28,
+        /// NVML highest PCIe link generation this card and the system allow (item 411, G-12).
+        NvmlPcieGenerationMax = 29,
+        /// NVML widest PCIe link this card and the system allow, lanes (item 411, G-12).
+        NvmlPcieWidthMax = 30,
     }
 }
 
@@ -181,6 +185,8 @@ impl AgentMetric {
             AgentMetric::NvmlPcieWidth => "gpu.pcie.width",
             AgentMetric::PowerLimit => "gpu.power.limit",
             AgentMetric::HotspotLimit => "gpu.temp.hotspot.limit",
+            AgentMetric::NvmlPcieGenerationMax => "gpu.pcie.gen.max",
+            AgentMetric::NvmlPcieWidthMax => "gpu.pcie.width.max",
         }
     }
 
@@ -202,7 +208,9 @@ impl AgentMetric {
             | AgentMetric::NvmlPcieTx
             | AgentMetric::NvmlPcieRx
             | AgentMetric::NvmlPcieGeneration
-            | AgentMetric::NvmlPcieWidth => "nvml",
+            | AgentMetric::NvmlPcieWidth
+            | AgentMetric::NvmlPcieGenerationMax
+            | AgentMetric::NvmlPcieWidthMax => "nvml",
             _ => "adlx",
         }
     }
@@ -237,8 +245,8 @@ impl AgentMetric {
             AgentMetric::NvmlClockEventReasons => (0.0, 4_294_967_295.0),
             // PCIe 6.0 x16 carries about 128 GB/s in each direction.
             AgentMetric::NvmlPcieTx | AgentMetric::NvmlPcieRx => (0.0, 256e9),
-            AgentMetric::NvmlPcieGeneration => (1.0, 8.0),
-            AgentMetric::NvmlPcieWidth => (1.0, 32.0),
+            AgentMetric::NvmlPcieGeneration | AgentMetric::NvmlPcieGenerationMax => (1.0, 8.0),
+            AgentMetric::NvmlPcieWidth | AgentMetric::NvmlPcieWidthMax => (1.0, 32.0),
         }
     }
 

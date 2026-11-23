@@ -942,6 +942,11 @@ pub fn tag_name(code: &str, cpu: &CpuFacts) -> String {
         "vram_taken" => "VRAM held by other programs",
         "kv_growth" => "AI context cache growing",
         "cpu_split" => "AI layers on every CPU core",
+        // Item 411: the graphics card's cooling and PCIe link.
+        "gpu_hw_thermal" => "GPU clock cut for heat",
+        "gpu_fan_stopped" => "GPU fan stopped at its temperature limit",
+        "gpu_hot_gap" => "GPU hotspot far above its edge temperature",
+        "pcie_slow" => "GPU link below its capability",
         other => return safe(other).replace('_', " "),
     };
     words.to_owned()

@@ -1524,9 +1524,11 @@ fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'
 /// limit lifted the Medium cap of the discrete card's item).
 pub(crate) fn gpu_power_limit_read(entries: &[SeriesEntry], from: Timestamp) -> bool {
     let recent = |e: &&SeriesEntry| e.last_ts.is_some_and(|t| t >= from);
+    // Item 411 (G-04): an NVIDIA card's clock-event reasons (`gpu.clock.reasons`) state the power cap themselves (SW
+    // Power Cap), so its `power` tag compares nothing with a model's typical limit.
     let limits: Vec<&str> = entries
         .iter()
-        .filter(|e| e.metric == "gpu.power.limit")
+        .filter(|e| e.metric == "gpu.power.limit" || e.metric == "gpu.clock.reasons")
         .filter(recent)
         .map(|e| e.entity.as_str())
         .collect();
@@ -1536,6 +1538,20 @@ pub(crate) fn gpu_power_limit_read(entries: &[SeriesEntry], from: Timestamp) -> 
             .filter(|e| e.metric == "gpu.power.board")
             .filter(recent)
             .all(|e| limits.contains(&e.entity.as_str()))
+}
+
+/// Item 411 (G-04): whether the processor's temperature against its limit was read in the window: a series that the
+/// `thermal_limit` tag reads (`cpu.tctl`, from the Ryzen Master SDK or PawnIO; `cpu.temp.package` and `cpu.throttle`,
+/// from PawnIO's IntelMSR module) with a sample at or after `from`. From the catalogue's last committed tick (no sample
+/// read), as [`gpu_power_limit_read`]. Without one, X.cooling cannot tell a temperature limit from another cause of a
+/// clock loss.
+pub(crate) fn cpu_temperature_read(entries: &[SeriesEntry], from: Timestamp) -> bool {
+    entries.iter().any(|e| {
+        matches!(
+            e.metric.as_str(),
+            "cpu.tctl" | "cpu.temp.package" | "cpu.throttle"
+        ) && e.last_ts.is_some_and(|t| t >= from)
+    })
 }
 
 /// The median headroom over the CAPPED seconds of each workload, and the same median per UTC day (D25, DEC-135).
@@ -2739,6 +2755,7 @@ pub(crate) fn telemetry_read(
         gpu_power_limit_read: Some(gpu_power_limit_read(&entries, from)),
         nvme_temp_peaks,
         game_seconds,
+        cpu_temperature_read: Some(cpu_temperature_read(&entries, from)),
     };
     mark("AI placement");
     Ok((telemetry, notes))

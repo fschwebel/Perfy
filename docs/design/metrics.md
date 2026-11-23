@@ -188,6 +188,8 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `gpu.pcie.rx` | gpu | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `nvml` | agent NVML | CP.1 | PCIe receive throughput over 20 ms (NVML, KB/s read as KiB/s) |
 | `gpu.pcie.gen` | gpu | count | 1 | 0 to 16 | state | `nvml` | agent NVML | CP.1 | current PCIe link generation (lower at idle when the link saves power) |
 | `gpu.pcie.width` | gpu | count | 1 | 0 to 64 | state | `nvml` | agent NVML | CP.1 | current PCIe link width, lanes |
+| `gpu.pcie.gen.max` | gpu | count | 1 | 0 to 16 | state | `nvml` | agent NVML | 411 | highest PCIe link generation this card and the system allow (NVML `nvmlDeviceGetMaxPcieLinkGeneration`) |
+| `gpu.pcie.width.max` | gpu | count | 1 | 0 to 64 | state | `nvml` | agent NVML | 411 | widest PCIe link this card and the system allow, lanes (NVML `nvmlDeviceGetMaxPcieLinkWidth`) |
 | `disk.busy` | disk | 1 | 0.1 % | -5 % to 105 % | gauge | `pdh` | disk | M2b | 1 - `% Idle Time` |
 | `disk.read.bytes` | disk | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `pdh` | disk | M2b | `Disk Read Bytes/sec` |
 | `disk.write.bytes` | disk | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `pdh` | disk | M2b | `Disk Write Bytes/sec` |

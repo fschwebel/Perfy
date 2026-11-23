@@ -1792,6 +1792,10 @@ pub fn resource_tags(tags: Tags, kind: ResourceKind) -> Tags {
             // RENDER (DEC-172): a CPU render describes the cores, a GPU render and a hardware encode the card.
             Tag::RenderCpu => kind == ResourceKind::CpuAll,
             Tag::RenderGpu | Tag::RenderHwenc => kind == ResourceKind::Gpu,
+            // Item 411 (G-05, G-12): the card's cooling and its PCIe link.
+            Tag::GpuHwThermal | Tag::GpuFanStopped | Tag::GpuHotGap | Tag::PcieSlow => {
+                kind == ResourceKind::Gpu
+            }
         };
         out.set(t, belongs);
     }

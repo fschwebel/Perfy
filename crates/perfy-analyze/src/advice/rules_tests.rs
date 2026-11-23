@@ -894,6 +894,23 @@ fn d2_with_four_dimms_below_the_official_speed_targets_that_speed() {
             .first()
             .is_some_and(|a| a.starts_with("Set the memory speed to 3600 MT/s"))
     );
+    // BC-3135 (item 411): the items that chain to D2 read which step it shows.
+    assert_eq!(d2_step(Inv(Some(&s)), &item), Some(D2Step::Speed));
+    let mut watched = item.clone();
+    d2_after_watch_alert(Inv(Some(&s)), &mut watched);
+    assert_eq!(d2_step(Inv(Some(&s)), &watched), Some(D2Step::AfterWatch));
+    let two = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let profile = d2(
+        Inv(Some(&two)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(profile.state, State::Advised, "{profile:?}");
+    assert_eq!(d2_step(Inv(Some(&two)), &profile), Some(D2Step::Profile));
+    let mut ok = profile.clone();
+    ok.state = State::Ok;
+    assert_eq!(d2_step(Inv(Some(&two)), &ok), None);
 }
 
 #[test]
@@ -1490,6 +1507,9 @@ fn d4_names_wsl_only_when_it_ran() {
         "{:?}",
         at_cap.actions
     );
+    // BC-3135 (item 411): X.memory waits only for a step that frees memory, not for the page file's.
+    assert!(!d4_frees_memory(&none) && !d4_frees_memory(&at_cap));
+    assert!(d4_frees_memory(&ran) && d4_frees_memory(&unknown));
     // Item 387 (T4-09, BC-3118): the tag adds up every virtual machine's memory at any time of the labels' window;
     // the note names neither WSL alone nor a compiling item that may not exist. Item 410 (BC-3156): half of the RAM is
     // WSL's cap only while .wslconfig sets no other, which Perfy does not read; the note no longer calls it the default

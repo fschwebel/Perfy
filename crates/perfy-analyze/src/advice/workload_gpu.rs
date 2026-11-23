@@ -15,7 +15,7 @@
 //! likely gain (estimated, not measured) and how to undo it. It names no value to type, has no step and is
 //! information (`ok`): not counted in "To act on" nor in the side-bar badge.
 
-use super::super::rules::{GpuVendor, gpu_vendor};
+use super::super::rules::GpuVendor;
 use super::*;
 
 /// GAME.gpupower and VR.gpupower: share of the workload's seconds with the GPU `power` tag [P] (as X.power's 20 % of
@@ -51,6 +51,14 @@ pub(super) fn gpu_power(
         RuleKey::GameGpuPower
     };
     let activity = words::activity(w);
+    // Item 411 (G-04): on an NVIDIA card the tags come from the driver's clock-event reasons (SW Power Cap; SW or HW
+    // Thermal Slowdown, which concern the GPU's own temperature), and NVML reads no hotspot.
+    let card = super::device::card_vendor(ctx, a, ResourceKind::Gpu);
+    let temperature = if card == Some(GpuVendor::Nvidia) {
+        "temperature"
+    } else {
+        "hotspot temperature"
+    };
     // 384: the hotspot limit may hold in up to GPU_POWER_THERMAL_MAX of the power seconds (counted over the whole
     // workload, so at most that share within them), so the text gives that bound instead of "stayed below".
     let mut item = TelemetryItem::new(
@@ -58,8 +66,8 @@ pub(super) fn gpu_power(
         Some(w),
         share,
         format!(
-            "The graphics card held its board power at its limit in {} of {}, while its hotspot temperature was at \
-             its limit in less than {} of that time: the power budget, not the temperature, set its clock in those \
+            "The graphics card held its board power at its limit in {} of {}, while its {temperature} was at its \
+             limit in less than {} of that time: the power budget, not the temperature, set its clock in those \
              seconds.",
             words::pct(share),
             words::time_of(w, a.seconds, a.days.len()),
@@ -81,7 +89,12 @@ pub(super) fn gpu_power(
     item.evidence.push(ev(
         "label.tags",
         format!(
-            "hotspot at its limit {} of {activity} time",
+            "{} at its limit {} of {activity} time",
+            if card == Some(GpuVendor::Nvidia) {
+                "temperature"
+            } else {
+                "hotspot"
+            },
             words::pct(a.share(thermal))
         ),
     ));
@@ -176,11 +189,11 @@ pub(super) fn gpu_power(
         )),
         _ => {}
     }
-    // The setting's place by the vendor of the primary GPU (the window's order: discrete, then the most VRAM); none
-    // when the limit was the battery's (G-08).
+    // The setting's place by the vendor of the card the item is about (BC-3150: the card of the workload's GPU seconds,
+    // its device line; the primary GPU only without one); none when the limit was the battery's (G-08).
     if mostly_battery {
         // G-08: no setting of the card to name, the limit was the battery's.
-    } else if gpu_vendor(ctx.inv()) == Some(GpuVendor::Amd) {
+    } else if card == Some(GpuVendor::Amd) {
         item.notes.push(
             "The power limit is a setting of the card in AMD Software (Performance, Tuning); changing it is your \
              choice, and Perfy does not change it."

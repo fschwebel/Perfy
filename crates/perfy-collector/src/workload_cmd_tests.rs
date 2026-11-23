@@ -3094,6 +3094,61 @@ fn the_gpu_power_limit_is_read_only_with_a_sample_in_the_window() {
         ],
         from
     ));
+    // Item 411 (G-04): an NVIDIA card's clock-event reasons state its power cap; before, its board power without a
+    // limit series left GAME.gpupower on a model's typical limit the card has none of.
+    assert!(gpu_power_limit_read(
+        &[
+            on("gpu.clock.reasons", "gpu/10de:2684/0"),
+            on("gpu.power.board", "gpu/10de:2684/0"),
+        ],
+        from
+    ));
+    assert!(!gpu_power_limit_read(
+        &[
+            on("gpu.clock.reasons", "gpu/10de:2684/0"),
+            on("gpu.power.board", "gpu/1002:7550/0"),
+        ],
+        from
+    ));
+}
+
+/// Item 411 (G-04): the processor's temperature counts as read with a sample in the window of a series the
+/// `thermal_limit` tag reads; the package power alone (RAPL, read on every PC) is not one.
+#[test]
+fn the_processors_temperature_is_read_only_with_a_sample_of_a_series_the_tag_reads() {
+    let entry = |metric: &str, last: Option<i64>| SeriesEntry {
+        id: perfy_model::identity::SeriesId(1),
+        metric: metric.to_owned(),
+        entity: "cpu/pkg0".to_owned(),
+        source: "pawnio".to_owned(),
+        unit: 0,
+        kind: 0,
+        scale: 1.0,
+        counter_bits: None,
+        group: perfy_model::frame::GroupId(1),
+        first_ts: None,
+        last_ts: last.map(Timestamp::from_secs),
+    };
+    let from = Timestamp::from_secs(1_000);
+    for metric in ["cpu.tctl", "cpu.temp.package", "cpu.throttle"] {
+        assert!(
+            cpu_temperature_read(&[entry(metric, Some(1_000))], from),
+            "{metric}"
+        );
+        assert!(
+            !cpu_temperature_read(&[entry(metric, Some(999))], from),
+            "{metric}"
+        );
+        assert!(
+            !cpu_temperature_read(&[entry(metric, None)], from),
+            "{metric}"
+        );
+    }
+    assert!(!cpu_temperature_read(
+        &[entry("cpu.power.package", Some(2_000))],
+        from
+    ));
+    assert!(!cpu_temperature_read(&[], from));
 }
 
 /// BC-2952 (item 302): a limiter disk takes its medium from the inventory class of its model, which `disk.N.model`

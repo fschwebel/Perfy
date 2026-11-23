@@ -141,6 +141,7 @@ pub fn base(t: i64) -> SecondInput {
         mem_activity: Some(0.05),
         power_throttle: None,
         thermal_throttle: None,
+        ..GpuSignals::default()
     }];
     i.disks = vec![
         DiskSignals {

@@ -44,8 +44,11 @@
 //! - GPU values of the agent (DEC-100 item 5): `gpu.power.board` (ADLX) gives the board power,
 //!   `gpu.util.memory` (ADL PMLog, memory controller activity) the memory activity of the `vram_bw` tag, and
 //!   `gpu.vram.used` (ADLX) the local memory in use when the adapter has no `gpu.vram.dedicated` value that
-//!   second. `gpu.temp.hotspot` (ADLX) was read before. The other ADLX values (clocks, edge and memory
-//!   temperature, fan, voltage) have no classifier signal.
+//!   second. `gpu.temp.hotspot` (ADLX) was read before. Item 411 (G-04, G-05, G-12): `gpu.clock.reasons` (NVML's
+//!   clock-event reasons: SW Power Cap, SW and HW Thermal Slowdown, [`NVML_POWER_CAP`]) gives the driver's throttle
+//!   status of the `power` and `thermal` tags, and `gpu.temp` (the edge or die temperature), `gpu.fan.speed`,
+//!   `gpu.fan.duty` and NVML's current and maximum PCIe link the cooling and link tags; none of them alone is a
+//!   reading of the adapter. The other ADLX values (clocks, memory temperature, voltage) have no classifier signal.
 //! - Overall GPU utilisation (#83): `gpu.util` is read from every source that offers it (ADLX, NVML, PDH)
 //!   and the highest value of the second is kept ([`GpuSignals::util`]): a source whose counters miss the load
 //!   (PDH engines read 0 under Vulkan compute) must not mask a source that sees it. The vendor libraries'
@@ -111,6 +114,17 @@ pub const VENDOR_UTIL_SOURCES: [&str; 2] = ["adlx", "nvml"];
 /// them is carried at most one period and the slack). Two seconds at most are held.
 pub const CARRY_US: i64 = 2_800_000;
 
+/// Item 411 (G-04, G-05): the NVML clock-event reasons the GPU tags read, as NVIDIA documents them (NVML API Reference,
+/// `nvmlClocksEventReasons`, R550, read 2026-11-23): 0x4 SW Power Cap, "the clocks have been optimized to ensure not to
+/// exceed currently set power limits" (the `power` tag); 0x20 SW Thermal Slowdown, the clocks kept so that the GPU and
+/// memory stay below their maximum operating temperatures, and 0x40 HW Thermal Slowdown, "reducing the core clocks by a
+/// factor of 2 or more", an indicator that the temperature is too high (the `thermal` tag; 0x40 alone the
+/// `gpu_hw_thermal` tag). 0x8 HW Slowdown is not read: NVIDIA lists heat, an external power brake, a power draw too
+/// high and a performance-state change among its causes, so it names none of them.
+pub const NVML_POWER_CAP: u64 = 0x4;
+pub const NVML_SW_THERMAL: u64 = 0x20;
+pub const NVML_HW_THERMAL: u64 = 0x40;
+
 use EntityForm::{CpuCcd, CpuLogical, CpuPackage, Disk, Gpu, Mem, Net, Sys};
 
 /// Every (metric, entity form) the mapper reads (analytics.md §3.1). Each pair is in the catalogue
@@ -164,6 +178,14 @@ pub const READS: &[(&str, EntityForm)] = &[
     ("gpu.proc.second.non_local", Gpu),
     ("gpu.power.limit", Gpu),
     ("gpu.temp.hotspot.limit", Gpu),
+    ("gpu.clock.reasons", Gpu),
+    ("gpu.temp", Gpu),
+    ("gpu.fan.speed", Gpu),
+    ("gpu.fan.duty", Gpu),
+    ("gpu.pcie.gen", Gpu),
+    ("gpu.pcie.width", Gpu),
+    ("gpu.pcie.gen.max", Gpu),
+    ("gpu.pcie.width.max", Gpu),
     ("disk.busy", Disk),
     ("disk.read.bytes", Disk),
     ("disk.write.bytes", Disk),
@@ -298,8 +320,22 @@ enum GpuField {
     // adapter (`GPU_ADAPTER_FIELDS`).
     PowerLimit,
     HotspotLimit,
+    // Item 411 (G-04, G-05, G-12): the cooling and link readings the GPU tags read; after the limits, so that they
+    // alone are no reading of the adapter either.
+    /// `gpu.clock.reasons` (NVML clock-event reasons, a bit mask).
+    ClockReasons,
+    /// `gpu.temp`: the edge temperature (D3DKMT, ADLX) or the die temperature (NVML).
+    EdgeTemp,
+    /// `gpu.fan.speed` (ADLX, rpm) and `gpu.fan.duty` (ADLX or NVML's intended speed, ratio).
+    FanSpeed,
+    FanDuty,
+    /// `gpu.pcie.gen`, `gpu.pcie.width` (NVML, the current link) and their maxima with this card and system.
+    PcieGen,
+    PcieWidth,
+    PcieGenMax,
+    PcieWidthMax,
 }
-const GPU_FIELDS: usize = GpuField::HotspotLimit as usize + 1;
+const GPU_FIELDS: usize = GpuField::PcieWidthMax as usize + 1;
 /// The adapter's own measured fields, before the per-process ones and the limits.
 const GPU_ADAPTER_FIELDS: usize = GpuField::FirstPid as usize;
 
@@ -408,6 +444,14 @@ fn field(metric: &str, form: EntityForm) -> Option<Field> {
         ("gpu.proc.second.non_local", Gpu) => Field::Gpu(G::SecondNonLocal),
         ("gpu.power.limit", Gpu) => Field::Gpu(G::PowerLimit),
         ("gpu.temp.hotspot.limit", Gpu) => Field::Gpu(G::HotspotLimit),
+        ("gpu.clock.reasons", Gpu) => Field::Gpu(G::ClockReasons),
+        ("gpu.temp", Gpu) => Field::Gpu(G::EdgeTemp),
+        ("gpu.fan.speed", Gpu) => Field::Gpu(G::FanSpeed),
+        ("gpu.fan.duty", Gpu) => Field::Gpu(G::FanDuty),
+        ("gpu.pcie.gen", Gpu) => Field::Gpu(G::PcieGen),
+        ("gpu.pcie.width", Gpu) => Field::Gpu(G::PcieWidth),
+        ("gpu.pcie.gen.max", Gpu) => Field::Gpu(G::PcieGenMax),
+        ("gpu.pcie.width.max", Gpu) => Field::Gpu(G::PcieWidthMax),
         ("disk.busy", Disk) => Field::Disk(D::Busy),
         ("disk.read.bytes", Disk) => Field::Disk(D::ReadBytes),
         ("disk.write.bytes", Disk) => Field::Disk(D::WriteBytes),
@@ -1660,6 +1704,12 @@ impl Mapper {
             if a.iter().take(GPU_ADAPTER_FIELDS).all(Option::is_none) {
                 continue;
             }
+            // The NVML clock-event mask (low 32 bits); a value that is not a mask is no reading.
+            let reasons = get(GpuField::ClockReasons)
+                .filter(|r| {
+                    r.is_finite() && *r >= 0.0 && *r <= f64::from(u32::MAX) && r.fract() == 0.0
+                })
+                .map(|r| r as u64);
             out.push(GpuSignals {
                 adapter: i,
                 util_3d: get(GpuField::Util3d),
@@ -1686,7 +1736,17 @@ impl Mapper {
                 hotspot_limit_c: get(GpuField::HotspotLimit),
                 board_power_w: get(GpuField::BoardPower).filter(|w| *w >= 0.0),
                 mem_activity: get(GpuField::MemActivity).map(|a| a.clamp(0.0, 1.0)),
-                ..GpuSignals::default()
+                // Item 411 (G-04): NVIDIA's clock-event reasons are the driver's own throttle status.
+                power_throttle: reasons.map(|r| r & NVML_POWER_CAP != 0),
+                thermal_throttle: reasons.map(|r| r & (NVML_SW_THERMAL | NVML_HW_THERMAL) != 0),
+                hw_thermal_slowdown: reasons.map(|r| r & NVML_HW_THERMAL != 0),
+                edge_c: get(GpuField::EdgeTemp),
+                fan_rpm: get(GpuField::FanSpeed),
+                fan_duty: get(GpuField::FanDuty),
+                pcie_gen: get(GpuField::PcieGen),
+                pcie_width: get(GpuField::PcieWidth),
+                pcie_gen_max: get(GpuField::PcieGenMax),
+                pcie_width_max: get(GpuField::PcieWidthMax),
             });
         }
         out

@@ -625,6 +625,13 @@ that gives it (a new `Gpus` right before that read's `Samples`; a declared limit
 read, re-read every 60 s; after a failed re-read no power limit is sent until a good one, while the hotspot limit, which
 needs no tuning read, still is (N4-GPUCAP-02). Review: docs/security/audits/N3-review-2026-10-19-gpucap.md.
 
+Item 411 (G-12, still agent protocol 3 for the same reason as CP.1): `AgentMetric` codes 29 `NvmlPcieGenerationMax`
+(`gpu.pcie.gen.max`, 1-8) and 30 `NvmlPcieWidthMax` (`gpu.pcie.width.max`, lanes, 1-32), source `nvml`: the highest
+PCIe link generation and width that the card and the system allow, read with the read-only getters
+`nvmlDeviceGetMaxPcieLinkGeneration` and `nvmlDeviceGetMaxPcieLinkWidth` and declared like the other NVML metrics (a
+driver without them declares them unsupported). Agent and collector of one build only talk (§2.3), so an older peer
+never sees the codes.
+
 Agent protocol version 2 (M9.9): two more agent messages, tags 0x28 and 0x29: `Cooler{qpc, values}` (at most five
 values of the closed `CoolerMetric` enum, each metric once: coolant temperature, pump speed and duty, fan speed and
 duty, SI units) and `CoolerStatus` (the agent's cooler source status). The collector keeps every finite value (a

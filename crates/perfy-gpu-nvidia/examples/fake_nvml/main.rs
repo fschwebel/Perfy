@@ -230,6 +230,25 @@ pub unsafe extern "C" fn nvmlDeviceGetCurrPcieLinkWidth(d: *mut c_void, out: *mu
 /// # Safety
 /// NVML contract: `out` is null or valid.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetMaxPcieLinkGeneration(
+    d: *mut c_void,
+    out: *mut c_uint,
+) -> c_int {
+    // SAFETY: forwarded from the caller.
+    unsafe { common::u32_field(d, "pcie_gen_max", out) }
+}
+
+/// # Safety
+/// NVML contract: `out` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvmlDeviceGetMaxPcieLinkWidth(d: *mut c_void, out: *mut c_uint) -> c_int {
+    // SAFETY: forwarded from the caller.
+    unsafe { common::u32_field(d, "pcie_width_max", out) }
+}
+
+/// # Safety
+/// NVML contract: `out` is null or valid.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nvmlDeviceGetPcieThroughput(
     d: *mut c_void,
     c: c_int,

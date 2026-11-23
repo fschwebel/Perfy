@@ -6,7 +6,8 @@
 //! `nvml` (version texts). Per device N: `dN.name`, `dN.pci` (`domain:bus:device.function`), `dN.pci_id` (hex),
 //! `dN.temp`, `dN.power_mw`, `dN.energy_mj`, `dN.clock_graphics`, `dN.clock_mem`, `dN.fans`, `dN.fanK` (per fan),
 //! `dN.fan` (the unversioned call), `dN.mem_total`, `dN.mem_used`, `dN.util_gpu`, `dN.util_mem`, `dN.pstate`,
-//! `dN.reasons`, `dN.pcie_gen`, `dN.pcie_width`, `dN.pcie_tx`, `dN.pcie_rx`. A value `!code` makes the call return
+//! `dN.reasons`, `dN.pcie_gen`, `dN.pcie_width`, `dN.pcie_tx`, `dN.pcie_rx`, `dN.pcie_gen_max`, `dN.pcie_width_max`.
+//! A value `!code` makes the call return
 //! that NVML code; a missing key returns NOT_SUPPORTED (3). Every call before a successful init returns
 //! UNINITIALIZED (1). Each loaded copy of the DLL has its own state, so tests load their own copy.
 

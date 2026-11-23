@@ -202,6 +202,48 @@ fn a_cpu_export_names_the_vendors_video_encoder() {
     }
 }
 
+/// BC-3150: the export step names the encoder of the GPU the renders used (its seconds in the rollups), not the
+/// primary GPU's: an NVIDIA card is the primary GPU and the renders used the Intel GPU, so Quick Sync (before the fix,
+/// NVENC). Without a GPU in the renders' rollups, the primary GPU's encoder.
+#[test]
+fn a_cpu_export_names_the_encoder_of_the_gpu_the_renders_used() {
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![
+            InvItem::new("gpu.0.device", "10DE:2684").unwrap(),
+            InvItem::new("gpu.0.kind", "discrete").unwrap(),
+            InvItem::new("gpu.0.vram", "24 GiB").unwrap(),
+            InvItem::new("gpu.1.device", "8086:A780").unwrap(),
+            InvItem::new("gpu.1.kind", "integrated").unwrap(),
+            InvItem::new("gpu.1.vram", "128 MiB").unwrap(),
+        ],
+    )
+    .unwrap();
+    let encoder = |t: &WorkloadTelemetry| {
+        let a = run(t, Some(&inv));
+        let i = item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).expect("RENDER.cpu");
+        assert_eq!(a.wording_problems(), Vec::<String>::new());
+        i.actions
+            .iter()
+            .find(|s| s.starts_with("Export with the GPU's video encoder"))
+            .cloned()
+            .expect("the encoder step")
+    };
+    let mut used = renders(3, false, &["HandBrake.Worker.exe"], &[Tag::RenderCpu]);
+    for d in &mut used.days {
+        d.on.push((ResourceRef::new(ResourceKind::Gpu, "8086:A780"), 600));
+    }
+    let step = encoder(&used);
+    assert!(step.contains("(Quick Sync in"), "{step}");
+    let primary = encoder(&renders(
+        3,
+        false,
+        &["HandBrake.Worker.exe"],
+        &[Tag::RenderCpu],
+    ));
+    assert!(primary.contains("(NVENC in"), "{primary}");
+}
+
 /// 247 (DEC-204, AR-05): a GPU-bound render on the card is designed behaviour: information without a purchase, since
 /// Perfy cannot bound the gain of another card; the card must suit the renderer. No CPU item.
 #[test]

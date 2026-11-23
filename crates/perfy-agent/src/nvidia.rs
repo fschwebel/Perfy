@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Each [`AgentMetric`] of source `nvml` with the NVML field it carries (values already in SI units).
-pub const MAP: [(AgentMetric, Field); 14] = [
+pub const MAP: [(AgentMetric, Field); 16] = [
     (AgentMetric::NvmlUsage, Field::GpuUtilization),
     (AgentMetric::NvmlMemoryActivity, Field::MemoryUtilization),
     (AgentMetric::NvmlClock, Field::GraphicsClock),
@@ -47,6 +47,9 @@ pub const MAP: [(AgentMetric, Field); 14] = [
     (AgentMetric::NvmlPcieRx, Field::PcieRx),
     (AgentMetric::NvmlPcieGeneration, Field::PcieGeneration),
     (AgentMetric::NvmlPcieWidth, Field::PcieWidth),
+    // Item 411 (G-12): the link the card and the system allow.
+    (AgentMetric::NvmlPcieGenerationMax, Field::PcieGenerationMax),
+    (AgentMetric::NvmlPcieWidthMax, Field::PcieWidthMax),
 ];
 
 /// The metric of `field`, if one carries it (the total memory and the energy counter are logged only).

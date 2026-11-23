@@ -785,7 +785,18 @@ pub(super) fn cross_power(
         });
     } else if intel {
         // N3A-F08: Intel's stability advice concerns the 13th and 14th generation, the rows with a default profile.
+        // BC-3136, BC-3138: PL1's bound is the base power where D14 compares PL1 with it.
         item.notes.push(match row.map(|m| (m.name(), m.spec.power)) {
+            Some((
+                name,
+                Power::Intel {
+                    base_w, turbo_w, ..
+                },
+            )) if row.is_some_and(pl1_at_base) => format!(
+                "PL1 and PL2 are BIOS settings: Intel's figures for the {name}, its base power ({base_w} W) for PL1 and \
+                 its maximum turbo power ({turbo_w} W) for PL2, are the upper bounds Perfy describes. Perfy does not \
+                 change them."
+            ),
             Some((
                 name,
                 Power::Intel {
@@ -936,18 +947,40 @@ fn laptop_power_ceiling(l: &Laptop, unknown_cause: bool) -> String {
     }
 }
 
-/// N3V-F07: Intel's figure for the model as the ceilings name it: its default profile of 2024, else its maximum turbo
-/// power, else (a model outside the table) Intel's figures for the processor.
-fn intel_figure(row: Option<CpuMatch>) -> String {
-    match row.map(|m| (m.name(), m.spec.power)) {
+/// Whether X.power holds PL1 to the base power, as D14 does (BC-3136, BC-3138): a row without a default profile whose
+/// default PL1 Intel's documents give (the Core i5-12400's 65 W, the datasheet's recommended PL1 for its line). D14
+/// compares PL1 with that figure, so a higher PL1 that X.power described (up to the maximum turbo power, 117 W on the
+/// Core i5-12400) made D14 advise the board's default limits again.
+fn pl1_at_base(m: CpuMatch) -> bool {
+    matches!(
+        m.spec.power,
+        Power::Intel {
+            default_profile_w: None,
+            ..
+        }
+    ) && m.spec.intel_pl1_default_documented()
+}
+
+/// N3V-F07: Intel's figure for the model's `limit` (PL2 when `pl2`, else PL1) as the ceilings name it, the one D14
+/// compares that limit with (BC-3136, BC-3138): its default profile of 2024; else, for PL1 where Intel's documents give
+/// it ([`pl1_at_base`]), its base power; else its maximum turbo power (PL2, and PL1 on the rows where Intel's documents
+/// give no default PL1, which D14 does not judge); else (a model outside the table) Intel's figures for the processor.
+fn intel_figure(row: Option<CpuMatch>, pl2: bool) -> String {
+    match row.map(|m| (m, m.spec.power)) {
         Some((
-            name,
+            m,
             Power::Intel {
                 default_profile_w: Some(_),
                 ..
             },
-        )) => format!("Intel's default profile for the {name}"),
-        Some((name, Power::Intel { .. })) => format!("Intel's maximum turbo power for the {name}"),
+        )) => format!("Intel's default profile for the {}", m.name()),
+        Some((m, Power::Intel { base_w, .. })) if !pl2 && pl1_at_base(m) => format!(
+            "Intel's base power for the {} ({base_w} W), its figure for PL1",
+            m.name()
+        ),
+        Some((m, Power::Intel { .. })) => {
+            format!("Intel's maximum turbo power for the {}", m.name())
+        }
         _ => "Intel's figures for this processor".to_owned(),
     }
 }
@@ -997,9 +1030,10 @@ fn intel_gain(
     pl2_named: bool,
 ) -> IntelGain {
     let unread = || IntelGain::Unread {
-        figure: intel_figure(row),
+        figure: intel_figure(row, pl2_named),
     };
     let Some(Power::Intel {
+        base_w,
         turbo_w,
         default_profile_w,
         ..
@@ -1014,16 +1048,22 @@ fn intel_gain(
             default_profile_w.map_or(turbo_w, |p| p.1),
         )
     } else {
+        // BC-3136, BC-3138: D14's PL1 figure, the base power where Intel's documents give it as the default PL1.
+        let without_profile = if row.is_some_and(pl1_at_base) {
+            base_w
+        } else {
+            turbo_w
+        };
         (
             "PL1",
             limits.and_then(|l| l.pl1_w),
-            default_profile_w.map_or(turbo_w, |p| p.0),
+            default_profile_w.map_or(without_profile, |p| p.0),
         )
     };
     let Some(reading) = reading.filter(|w| w.is_finite() && *w > 0.0) else {
         return unread();
     };
-    let figure = intel_figure(row);
+    let figure = intel_figure(row, pl2_named);
     if reading < f64::from(watts) - 1.0 {
         IntelGain::Below { limit, figure }
     } else {

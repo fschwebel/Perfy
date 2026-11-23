@@ -5,7 +5,7 @@ Summary: 0 items to act on (0 alerts). Workloads with data: BUILD (evidence mini
 As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 - Generated: 2026-10-11T12:05:00Z
-- Perfy version: <version>; classifier version: 18
+- Perfy version: <version>; classifier version: 19
 - Inventory: no snapshot
 - Coverage: labels over the last 30 days: 3310 labelled active seconds on 6 days, 13 sessions, 16 episodes
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)

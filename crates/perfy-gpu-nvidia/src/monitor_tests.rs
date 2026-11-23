@@ -28,6 +28,8 @@ d0.pcie_gen = 4
 d0.pcie_width = 16
 d0.pcie_tx = 12000
 d0.pcie_rx = 3500
+d0.pcie_gen_max = 4
+d0.pcie_width_max = 16
 d1.name = NVIDIA GeForce GTX 1650
 d1.pci = 0000:0a:00.0
 d1.temp = 38
@@ -195,6 +197,9 @@ fn a_read_converts_to_si_and_leaves_out_failed_fields() {
     assert_eq!(value(0, Field::PcieWidth), Some(16.0));
     assert_eq!(value(0, Field::PcieTx), Some(12_288_000.0));
     assert_eq!(value(0, Field::PcieRx), Some(3_584_000.0));
+    // Item 411 (G-12): the link the card and the system allow.
+    assert_eq!(value(0, Field::PcieGenerationMax), Some(4.0));
+    assert_eq!(value(0, Field::PcieWidthMax), Some(16.0));
     assert_eq!(value(1, Field::Power), None, "NOT_SUPPORTED");
     assert_eq!(value(1, Field::PerformanceState), Some(8.0));
     fake.script(&format!("{TWO_GPUS}\nd0.temp = !15\nd0.pstate = 32\n"));

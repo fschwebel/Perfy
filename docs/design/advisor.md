@@ -1332,6 +1332,10 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   AI.vram, AI.membw and RENDER.vram give no graphics card purchase, no graphics memory class and no gain of a faster
   card, keep their free steps, and note `LAPTOP_NO_GPU_PURCHASE` ("This PC is a laptop: its graphics chip is part of
   the laptop's board and cannot be replaced, ...").
+  Item 411 (BC-3150): the vendor-named steps (this upscaler, GAME.gpupower's setting and RENDER.cpu's video encoder)
+  name the vendor of the card the workload's time used (`workload_device::card_vendor`: the card of the item's device
+  line, the GPU with the most limiting seconds, else the most ON seconds, from its PCI vendor id), and the primary GPU's
+  only when the rollups name no card; with an NVIDIA primary GPU and an AMD card that ran the game, the step named DLSS.
 - Board power limit (`GAME.gpupower`, #80, module `advice::workload_gpu`; decided 2026-10-16, wording
   W2 with the rollback sentence of W3, GP-01 to GP-07 of the retired review note [gpu-power-tag](review-notes/RETIRED.md)): with the
   evidence minimum met, the GPU `power` tag (#79) on ≥ 20 % of GAME time [P] and the hotspot limit (`thermal` tag)
@@ -1354,6 +1358,13 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   battery's, not a setting of the card, that plugged in the card can draw more, and that Perfy gives no figure; the
   notes on the card's setting are left out. With some seconds on battery, a note gives their share and says that the
   limit in them was the battery's; a laptop without counts gets a note that the power source was not read.
+  Item 411 (G-04): on an NVIDIA card the `power` and `thermal` tags come from the driver's clock-event reasons
+  (classifier version 19: SW Power Cap, "the clocks have been optimized to ensure not to exceed currently set power
+  limits"; SW or HW Thermal Slowdown; NVML API Reference, `nvmlClocksEventReasons`, R550, read 2026-11-23), so the item
+  is given on NVIDIA cards, which had no per-model prior and never the tag; the texts there say "its temperature" (NVML
+  reads no hotspot), and the reasons count as the driver's reading (`gpu_power_limit_read`), so no Medium cap for a
+  model's typical limit. The agent does not read NVIDIA's power limit itself: the power-cap reason is the driver's
+  statement that the limit set the clock, and no text gives the limit's value.
 - CPU_1T → only the step that applies (X3D-PLACEMENT). Placed: the V-Cache CCD ran the game (`x3d_misplaced` on no
   second, and the CCD without V-Cache parked during ≥ 50 % of the measured GAME seconds [P]) → "The V-Cache CCD
   ran the game: CCD1 was parked n % of the game's time.", no action, state ok. Misplaced (`x3d_misplaced` on some
@@ -1383,6 +1394,13 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   the step sets that rate first ("Set the refresh rate to 144 Hz ...: game.exe ran at a median 100 frames per second,
   above the 60 Hz Windows ran the display at, and the monitor advertises up to 144 Hz."), and the evaluation at the new
   rate decides the cap. Without a reading, no cap step.
+  Item 411 (BC-3135): the chain to X3D configuration names what that item shows. While it is advised, "Apply the steps
+  of X3D configuration first (see X3D configuration): they restore the part of the configuration that keeps games on
+  the cores with V-Cache that it found missing." and the item waits for it; while it has no conclusion (or none was
+  evaluated), the check of the four parts (`D5_CHECK`); when it found the configuration in place, or does not apply,
+  no X3D configuration step for a misplaced game. Before, "Restore the X3D configuration ...: Balanced power plan,
+  Game Mode on, the V-Cache driver and service running." came whenever it was not ok, also without a conclusion, and
+  named four parts while it may show one (such as installing the Xbox Game Bar).
 - GAME.ecores (CS-C4, [cpu-support.md](cpu-support.md) §7.3, module `advice::workload_cpu`): `ecore_misplaced` on
   ≥ 5 % of GAME time [P] (a hybrid processor; inferred from the load of each core group, so the certainty says
   inferred and the confidence is at most Medium) → "Game threads ran on the E-cores": the summary gives the share
@@ -1511,6 +1529,12 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   above ([ai-inference.md](ai-inference.md) §5, AI.5). The placement (`offload` share, the AI process's VRAM and
   system-memory parts) is evidence, and the ceiling is the formula of ai-inference.md §4.4: now, all in VRAM and
   with EXPO.
+  Item 411 (BC-3135): the memory step names the step Memory profile shows (`rules::d2_step`): "Then enable the memory
+  profile (EXPO, see Memory profile)." for its profile step; "Then set the memory speed that Memory profile gives (see
+  Memory profile)." for a speed it sets by hand (two modules on a channel, or two kits), the gain then "With the memory
+  speed of Memory profile"; and "Then follow the step of Memory profile (see Memory profile)." after the stability
+  watch's alert, with no gain (its speed lies below the one that logged the errors). "After the BIOS update" is named
+  when Memory profile waits for it (its `after`), no longer by BIOS update's state alone.
   249 (AR-09): AI.membw also fires on `offload` ≥ 20 % of AI time (a partial offload with free VRAM shows no MEM_BW
   but still runs layers from system memory). Its first step compares the model's need (1.15 × the AI process's
   typical session peak) with the installed VRAM: a model that fits is told to put every layer on the GPU with the
@@ -1614,6 +1638,10 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   nearly reached while RAM was free", T4-37) adds the step to close or restart the programs that hold the most commit
   while it is advised (T4-39), names the page file dialog as D4 does, and its no-purchase note says that more RAM
   would also raise the limit but a larger page file does it for free (T4-38).
+  Item 411 (BC-3135): X.memory's step "Apply the steps of the Commit pressure check that free memory (a WSL memory cap,
+  unloading models); its page file size frees none.", its wait for that check and its RAM purchase queued behind it
+  need the check to show such a step (`rules::d4_frees_memory`); a Commit pressure check advised with page file steps
+  only is not waited for, and the purchase follows its own free steps (it waited behind the check's state).
 - RAM purchase after the free steps (D-11, 2026-11-22; T4-35, report-style.md §5): X.memory's free steps appear from
   its third day with ≥ 10 min of memory shortage, as before; its RAM purchase appears only once memory still ran short
   on 3 more such days after the day the item first met its recurrence (the third such day, the day its free steps
@@ -1659,6 +1687,20 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   no step, no cooler purchase (not even as an option) and no `1 / (1 − loss)` figure; its summary ends "Perfy does not
   know whether this processor boosts until its temperature limit by design, so it does not advise on cooling from
   this.". Unchanged on the processors the table knows to boost until their limit.
+  Item 411 (G-04, `advice::workload_checks::cooling_unread`): `thermal_limit` needs the processor's temperature
+  (PawnIO on Intel; the Ryzen Master SDK or PawnIO on AMD), while `clock_deficit` is measured on every processor, so
+  on most Intel PCs X.cooling, X.vrm and D14 had nothing to say, which reads as "no problem". When the collector finds
+  no sample of `cpu.tctl`, `cpu.temp.package` or `cpu.throttle` in the window (`WorkloadTelemetry::cpu_temperature_read`
+  false; not checked: no item) and, over the cross days of the share's workloads, the `clock_deficit` seconds less the
+  seconds at a power limit (per day, a lower bound of the loss no power limit explains; the plateau rule's inferred
+  limit is X.power's) reach the 20 % of CPU-bound time, X.cooling is insufficient evidence, titled "All-core clock lost,
+  temperature not read": "In at least 50 % of the 3.3 h during which all its cores were busy (by workload: compiling
+  100 %), the processor ran at least 10 % below the clock of the first seconds of the same runs, and no power limit
+  Perfy reads explains it: Perfy does not read this processor's temperature, so it cannot tell whether the temperature
+  limit lowered the clock.", the missing input "telemetry cpu.temp.package (the processor's temperature and its limit;
+  Perfy reads them through PawnIO)", a note that without it Perfy cannot tell a temperature limit from the board
+  slowing the processor or a current limit (the cases of X.vrm), no step, no purchase, confidence Low; its days the
+  cross items' (3 with 10 min). D14 says why it is skipped without PawnIO (item 383) and is unchanged.
 - Power (X.power, CS-C5, "Power limit sets the all-core clock"): `pl1_limit`, `pl2_limit`, `ppt_limit` and
   `probable_power_limit` together on ≥ 20 % of CPU-bound time [P], information (it describes designed behaviour); with ≥ 3 days of ≥ 10 min its
   confidence is the label class, else Low (246, DEC-203: never an early signal). A second at several of them counts once (N3A-F01): the cross scan counts the seconds it read, and
@@ -1692,6 +1734,13 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   time, and the ceiling of an unknown cause (a higher limit if a power limit held the clock, a cooler that removes
   more heat if the temperature limit did). The inferred limit keeps its text: its tag needs the temperature below the
   limit in its seconds (RunA S7 had `ppt_limit` 21 s and `thermal_limit` 118 of 118 s).
+  Item 411 (BC-3136, BC-3138): the PL1 figure of the ceilings is the one D14 compares PL1 with: on a row without a
+  default profile whose default PL1 Intel's documents give (the Core i5-12400: its base power, 65 W, the datasheet's
+  recommended PL1 for its line), "Intel's base power for the Core i5-12400 (65 W), its figure for PL1", and the BIOS
+  note names both figures ("its base power (65 W) for PL1 and its maximum turbo power (117 W) for PL2"); it named the
+  maximum turbo power (117 W) for PL1, so following X.power made D14 advise the default limits again. The rows with a
+  default profile keep it, and the K rows whose default PL1 Intel's documents do not give (D14 does not judge PL1
+  there, REL-F09) keep the maximum turbo power.
 - Board (X.vrm, CS-C5, "The board slowed the processor"): `prochot` ≥ 60 s [P] over the window on ≥ 2 days [P] (one
   day: early signal) → check the airflow over the voltage-regulator heatsinks next to the socket; a BIOS update can
   change the board's limits. 248 (DEC-205, AR-04): only the seconds while the processor was busy count: per day
@@ -1703,6 +1752,45 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   signal" ("can remove it"), and the summary gives the busy time with the signal as "up to" (T4-46). A note says that
   Perfy reads the signal on Intel processors only. The cause and when lines come from the CPU_ALL episodes tagged
   `prochot`, when there are some.
+- GPU cooling (X.gpucooling, item 411, G-05, `advice::workload_checks::gpu_cooling`; title by finding): the GPU tags
+  of classifier version 19 over every workload's time, against the time the card was busy (per workload the ON
+  seconds of its busiest GPU, summed). A card at its temperature limit is designed behaviour, never called a fault:
+  AMD states that a junction (hotspot) temperature of up to 110 °C during typical gaming is expected and within
+  specification (AMD's statement on the RX 5700 series, as reported by Tom's Hardware and PC Gamer in 2019; source S25
+  of the coverage catalogue), and NVIDIA's driver keeps the GPU below its maximum operating temperature by lowering
+  its clocks (SW Thermal Slowdown, NVML API Reference, `nvmlClocksEventReasons`, R550, read 2026-11-23). So the
+  `thermal` tag on ≥ 20 % [P] (`GPU_COOLING_SHARE`) of the busy time gives an information item, "Graphics card at its
+  temperature limit": "The graphics card ran at its temperature limit in 50 % of the 3.3 h it was busy (by workload:
+  gaming 100 %): at the limit it runs at the clock its cooling allows, which is how it is designed to work.", the
+  vendor's statement as a note, its confidence the label class with 3 days of 10 min, else Low. The hotspot 30 °C
+  [P] (`tags::GPU_HOT_GAP_C`) or more above the edge temperature at the limit (`gpu_hot_gap`) is stated, not judged:
+  no card maker gives a limit for that difference (an AMD employee's forum reply on the RX 7900 XTX reports, quoted by
+  the press, is no document). Two signals are faults and give advice (`GPU_FAULT_SECONDS` 60 s over the window, 30 s
+  on each of 2 days, X.vrm's thresholds; one day: an early signal): the fan reading 0 while the card was at its
+  temperature limit (`gpu_fan_stopped`: ADLX's rpm, else NVML's intended speed; in a zero-rpm mode the card is cool),
+  title "Graphics card fan stopped at its temperature limit", and NVIDIA's HW Thermal Slowdown (`gpu_hw_thermal`:
+  "reducing the core clocks by a factor of 2 or more", an indicator that the temperature is too high), title
+  "Graphics card slowed by overheating". Their steps are a card maker's guide's (ASUS, "[Graphics Card] Cooling –
+  Troubleshooting Guide", FAQ 1056058, last updated 2025-12-16, read 2026-11-23): for the fan, check that the fans
+  turn under load and that nothing blocks them, then whether a fan stop mode (0 dB or Zero RPM) keeps them off, then
+  the card maker's support; then clean the dust from the card's fans and heatsink, the case fans and filters; keep
+  space around the case's vents and check that the case fans move air; return an overclocked card to its default
+  clocks. On a laptop: the fans (then the PC maker's support), the vents and the maker's strongest cooling mode (the
+  steps of X.cooling on a laptop). A note says that a card cooled by a water block has no fan of its own, so its fan
+  reading of 0 says nothing there. No purchase. The cause and when lines come from the GPU episodes with the tag of the
+  finding.
+- PCIe link (X.pcie, item 411, G-12, `advice::workload_checks::pcie_link`, "Graphics card link below its capability"):
+  `pcie_slow` (an NVIDIA card busy, GPU ON, while its link generation or width was below the highest that the card and
+  the system allow: NVML `nvmlDeviceGetMaxPcieLinkGeneration`, "the maximum PCIe link generation possible with this
+  device and system", and `...Width`, read since item 411) on ≥ 20 % [P] (`PCIE_SLOW_SHARE`) of the busy time, with 10
+  min on each of 2 days for advice (one day: an early signal). Only busy seconds count: cards lower their link while
+  they idle to save power (ASUS, "[Graphics Card/Motherboard] PCIE Interface Operation Mode (Speed) Confirmation", FAQ
+  1055579, last updated 2026-05-06, read 2026-11-23). The steps are that page's: check the BIOS PCIe link speed setting
+  of the card's slot (Auto, or the highest generation the card supports); check in the board's manual whether an M.2
+  drive or a card in another slot shares lanes with the card's slot; seat the card fully, and check the slot and the
+  card's contacts for dust or damage. A riser cable is not in it: a note only. No figure (the cost of a slower link
+  depends on the work; one review measured a few percent in games on one card, S42, no document). On a laptop,
+  information without steps (its graphics chip is part of the board). AMD cards: no per-second link reading, no item.
 - NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check that the drive sits under a heatsink (many boards ship one
   per M.2 slot), its thermal pad and the airflow (free; T4-48: the step no longer assumes a heatsink). Then (D-13,
   2026-11-22) a purchase, low cost, "only if the limit remains after the free fixes": "an M.2 heatsink for the drive,
@@ -1769,6 +1857,8 @@ pattern.", and every such item has the evidence line "recurrence" with the same 
 | RENDER.cpu, RENDER.vram | 10 min (CPU_ALL dominant, VRAM ON) | 3 | one render limited by it for 2 h (DEC-172) |
 | X.nvme, X.hdd, X.network | 60 s of the item's episodes | 3 | one episode of 10 min |
 | X.vrm | 30 s of `prochot` while busy | 2 | |
+| X.gpucooling (its faults, item 411) | 30 s of `gpu_fan_stopped` or `gpu_hw_thermal` | 2 | |
+| X.pcie (item 411) | 10 min of `pcie_slow` | 2 | |
 
 X.memory, X.commit, X.cooling and X.power already needed 3 days with 10 min (§6.2), a day summing the seconds of the
 workloads their share counts (DEC-213). GAME's evidence minimum also needs

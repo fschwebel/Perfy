@@ -120,8 +120,10 @@ pub const X3D_PARKED_SHARE: f64 = 0.5;
 pub const GAME_BAR_STEP: &str = "In Xbox Game Bar (Win+G, Settings), tick \"Remember this is a game\" while the \
      game runs: Windows does not list it as a game, so the V-Cache driver does not park the cores without V-Cache \
      (put them to sleep) for it.";
-pub const D5_STEP: &str = "Restore the X3D configuration (see X3D configuration): Balanced power plan, Game Mode \
-     on, the V-Cache driver and service running.";
+/// BC-3135 (item 411): the steps X3D configuration shows while it is advised, whichever part of the configuration they
+/// restore (it named the four parts, while that item may show only one of them, such as installing the Xbox Game Bar).
+pub const D5_STEP: &str = "Apply the steps of X3D configuration first (see X3D configuration): they restore the part \
+     of the configuration that keeps games on the cores with V-Cache that it found missing.";
 pub const D5_CHECK: &str = "Check that the X3D configuration is intact (see X3D configuration): Balanced power \
      plan, Game Mode on, the V-Cache driver and service running.";
 /// GAME.cpu1t on a processor without V-Cache on one of two CCDs (H1-09): the step that applies.
@@ -524,6 +526,10 @@ pub struct WorkloadTelemetry {
     /// ran the display at per session (RD-08), the power source of the CAPPED, `ecore_misplaced` and GPU power-limit
     /// seconds (G-08) and the headroom of each game (BC-3155). Default: not read.
     pub game_seconds: GameSeconds,
+    /// Item 411 (G-04): whether a reading of the processor's temperature against its limit (`cpu.tctl`,
+    /// `cpu.temp.package` or `cpu.throttle`, what the `thermal_limit` tag reads) has a sample in the window: without
+    /// one X.cooling cannot tell a temperature limit from another cause of a clock loss. `None`: not checked.
+    pub cpu_temperature_read: Option<bool>,
 }
 
 /// The clocks of the `thermal_limit` seconds that also had `clock_deficit`, without the stress-tool seconds
@@ -624,6 +630,7 @@ impl WorkloadTelemetry {
             gpu_power_limit_read: None,
             nvme_temp_peaks: Vec::new(),
             game_seconds: GameSeconds::default(),
+            cpu_temperature_read: None,
         }
     }
 }
@@ -782,6 +789,10 @@ pub enum RuleKey {
     RenderCpu,
     RenderGpu,
     RenderVram,
+    /// Item 411 (G-05): the graphics card at its temperature limit, slowed by overheating, or with a stopped fan.
+    CrossGpuCooling,
+    /// Item 411 (G-12): the graphics card's PCIe link below what the card and the system allow, under load.
+    CrossPcie,
 }
 
 impl RuleKey {
@@ -821,6 +832,8 @@ impl RuleKey {
             RuleKey::RenderCpu => "RENDER.cpu",
             RuleKey::RenderGpu => "RENDER.gpu",
             RuleKey::RenderVram => "RENDER.vram",
+            RuleKey::CrossGpuCooling => "X.gpucooling",
+            RuleKey::CrossPcie => "X.pcie",
         }
     }
 
@@ -859,6 +872,8 @@ impl RuleKey {
             RuleKey::RenderCpu => "All-core CPU-bound renders",
             RuleKey::RenderGpu => "GPU-bound renders",
             RuleKey::RenderVram => "VRAM spill during renders",
+            RuleKey::CrossGpuCooling => "Graphics card at its temperature limit",
+            RuleKey::CrossPcie => "Graphics card link below its capability",
         }
     }
 }
@@ -1647,10 +1662,12 @@ impl Ctx<'_> {
     }
 
     fn day0(&self, rule: RuleId) -> Option<Day0State> {
-        self.inputs
-            .day0
-            .and_then(|a| a.item(rule, Check::DayZero))
-            .map(|i| i.state)
+        self.day0_item(rule).map(|i| i.state)
+    }
+
+    /// BC-3135: the day-0 item itself, so that a chain names the step it shows, not only its state.
+    fn day0_item(&self, rule: RuleId) -> Option<&super::Item> {
+        self.inputs.day0.and_then(|a| a.item(rule, Check::DayZero))
     }
 
     fn inv(&self) -> Inv<'_> {
@@ -3389,8 +3406,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 met,
             )
         } else {
+            // BC-3150: the upscaler of the card that limited the game, not of the primary GPU.
             item.actions
-                .push(upscaling_step(super::rules::gpu_vendor(inv)).to_owned());
+                .push(upscaling_step(device::card_vendor(ctx, a, ResourceKind::Gpu)).to_owned());
             item.actions
                 .push("Lower the most expensive graphics settings.".to_owned());
             // 247 (DEC-204): any faster card speeds up only the GPU-bound share of the time, and the display shows at
@@ -3578,18 +3596,34 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 Listed::Unknown => item.actions.push(GAME_BAR_CHECK.to_owned()),
                 Listed::Yes => {}
             }
-            if !matches!(d5, Some(Day0State::Ok | Day0State::Watching { .. })) {
-                item.actions.push(D5_STEP.to_owned());
+            // BC-3135 (item 411): the chain names what X3D configuration shows: its steps while it is advised, a check
+            // while it has no conclusion; nothing when it found the configuration in place or does not apply.
+            match d5 {
+                Some(Day0State::Advised) => item.actions.push(D5_STEP.to_owned()),
+                Some(Day0State::InsufficientEvidence) | None => {
+                    item.actions.push(D5_CHECK.to_owned())
+                }
+                _ => {}
             }
             if item.actions.is_empty() {
+                // BC-3135: "in place" only when X3D configuration says so.
                 item.notes.push(
-                    "Windows lists the game as a game and the X3D configuration is in place, yet the cores without \
-                     V-Cache ran the game."
-                        .to_owned(),
+                    if matches!(d5, Some(Day0State::Ok | Day0State::Watching { .. })) {
+                        "Windows lists the game as a game and the X3D configuration is in place, yet the cores \
+                         without V-Cache ran the game."
+                    } else {
+                        "Windows lists the game as a game, yet the cores without V-Cache ran the game."
+                    }
+                    .to_owned(),
                 );
             }
         } else {
-            item.actions.push(D5_CHECK.to_owned());
+            // BC-3135: while X3D configuration is advised, its steps; otherwise the check, as before.
+            item.actions.push(if d5 == Some(Day0State::Advised) {
+                D5_STEP.to_owned()
+            } else {
+                D5_CHECK.to_owned()
+            });
             item.actions.push(GAME_BAR_CHECK.to_owned());
             // 384: no parking reading, or one below X3D_PARKED_SHARE: the note says which.
             item.notes.push(match &parked {
@@ -4881,36 +4915,57 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                  context (Perfy did not compare the model's size with the VRAM: one of them was not read)."
             )),
         }
+        // BC-3135 (item 411): the chain names the step Memory profile shows (a profile, a speed set by hand, or the
+        // stability watch's lower speed), and the BIOS update only when that item waits for it.
+        let d2_item = ctx.day0_item(RuleId::D2);
+        let d2_step = d2_item.and_then(|i| super::rules::d2_step(ctx.inv(), i));
+        let bios_first = d2_item.is_some_and(|i| i.after.contains(&RuleId::D1));
         // T4-03 (BC-3111): the memory profile's gain from the speeds the Memory profile check compares, not a fixed
-        // DDR5-4800 to 6000 ratio.
-        let profile = (d2 == Some(Day0State::Advised))
-            .then(|| ctx.profile_speeds())
-            .flatten();
+        // DDR5-4800 to 6000 ratio. BC-3135: not after the stability watch's alert, whose speed is below the one that
+        // logged the errors.
+        let profile = (d2 == Some(Day0State::Advised)
+            && d2_step != Some(super::rules::D2Step::AfterWatch))
+        .then(|| ctx.profile_speeds())
+        .flatten();
         let expo = profile.map(|(from, to)| f64::from(to) / f64::from(from.max(1)));
         match d2 {
             Some(Day0State::Advised) => {
-                // H1-18 (BC-1011): the BIOS update is named only while it is advised.
-                item.actions.push(format!(
-                    "Then enable the memory profile ({}see Memory profile){}.",
-                    // #113 (BC-2881): no profile named when the platform does not tell it.
-                    cpu::profile_name(ctx)
-                        .map(|n| format!("{n}, "))
-                        .unwrap_or_default(),
-                    if ctx.day0(RuleId::D1) == Some(Day0State::Advised) {
-                        ", after the BIOS update"
-                    } else {
-                        ""
-                    }
-                ));
+                // H1-18 (BC-1011): the BIOS update is named only while Memory profile waits for it (BC-3135).
+                let after_bios = if bios_first {
+                    ", after the BIOS update"
+                } else {
+                    ""
+                };
+                item.actions.push(match d2_step {
+                    Some(super::rules::D2Step::Profile) => format!(
+                        "Then enable the memory profile ({}see Memory profile){after_bios}.",
+                        // #113 (BC-2881): no profile named when the platform does not tell it.
+                        cpu::profile_name(ctx)
+                            .map(|n| format!("{n}, "))
+                            .unwrap_or_default(),
+                    ),
+                    Some(super::rules::D2Step::Speed) => format!(
+                        "Then set the memory speed that Memory profile gives (see Memory profile){after_bios}."
+                    ),
+                    Some(super::rules::D2Step::AfterWatch) | None => format!(
+                        "Then follow the step of Memory profile (see Memory profile){after_bios}."
+                    ),
+                });
                 item.after.push("D2".to_owned());
                 if let (Some((from, to)), Some(k)) = (profile, expo) {
                     let r = amdahl(share, k);
+                    // BC-3135: the change the step makes, a profile or a speed set by hand.
+                    let with = if d2_step == Some(super::rules::D2Step::Profile) {
+                        "With the memory profile"
+                    } else {
+                        "With the memory speed of Memory profile"
+                    };
                     // REL-F04 (BC-3148): the kind of the figure, in its text.
                     item.ceiling = words::gain(r, r, "tokens per second").map(|g| {
                         format!(
-                            "With the memory profile (memory from {from} to {to} MT/s, about {k:.2} times as fast): \
-                             {g}, an upper bound: system memory limited {} of the time, at most that part speeds up \
-                             with the memory, and the rest does not.",
+                            "{with} (memory from {from} to {to} MT/s, about {k:.2} times as fast): {g}, an upper \
+                             bound: system memory limited {} of the time, at most that part speeds up with the \
+                             memory, and the rest does not.",
                             words::pct(share)
                         )
                     });
@@ -5892,12 +5947,18 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 .to_owned(),
         );
         item.notes.extend(note.clone());
-        if d4 == Some(Day0State::Advised) {
+        // BC-3135 (item 411): the chain and the purchase's wait need a step of the Commit pressure check that frees
+        // memory (a WSL memory cap, unloading models); its page file steps free none, so an advised check without
+        // them is not waited for.
+        let d4_frees = ctx
+            .day0_item(RuleId::D4)
+            .is_some_and(super::rules::d4_frees_memory);
+        if d4_frees {
             // T4-36: the item's order already puts it after the Commit pressure check, and a page file frees no
             // memory.
             item.actions.push(
-                "Apply the fixes of the Commit pressure check: where it lists them, a WSL memory cap and unloading \
-                 models also free memory; its page file size does not."
+                "Apply the steps of the Commit pressure check that free memory (a WSL memory cap, unloading models); \
+                 its page file size frees none."
                     .to_owned(),
             );
             item.after.push("D4".to_owned());
@@ -5959,7 +6020,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         item.purchase = kit.map(|text| Purchase {
             text,
             cost: Cost::Medium,
-            status: if d4 == Some(Day0State::Advised) {
+            status: if d4_frees {
                 PurchaseStatus::Queued {
                     behind: vec![super::family_title(RuleId::D4, ctx.inv()).to_owned()],
                 }
@@ -6564,6 +6625,16 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 e.tags.contains(Tag::ThermalLimit) && of_workloads(&clean, e.workload)
             });
             out.push(item);
+        } else {
+            // Item 411 (G-04): without the processor's temperature, the clock lost that no power limit explains.
+            checks::cooling_unread(
+                ctx,
+                &clean,
+                (&clean_days, &power_days),
+                cpu_on,
+                mean_conf,
+                out,
+            );
         }
     }
     // CS-C5: a power limit set the all-core clock; the board slowed the processor.
@@ -6576,6 +6647,9 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         out,
     );
     cpu::cross_vrm(ctx, aggs, mean_conf, out);
+    // Item 411 (G-05, G-12): the graphics card's cooling and its PCIe link.
+    checks::gpu_cooling(ctx, aggs, mean_conf, out);
+    checks::pcie_link(ctx, aggs, mean_conf, out);
     // NVMe thermal: ≥ 3 NVMe episodes tagged nvme_thermal, on ≥ 2 days for normal advice (H1-05).
     // 249 (AR-08): the tag set is per second, not per device, so only the episodes of an NVMe drive count (an HDD
     // episode in the same second carries the tag too).
@@ -6818,11 +6892,22 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
              which bands the adapter supports)."
                 .to_owned(),
             "Update the Wi-Fi adapter's driver from the PC's or the adapter's maker.".to_owned(),
-            "Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads (see \
-             Network link)."
-                .to_owned(),
         ]);
-        item.after.push("D7".to_owned());
+        // BC-3135 (item 411): the chain to Network link only while that check advises the wired link; otherwise the
+        // step stands on its own (it waited for that check and pointed to it whatever it showed).
+        if ctx.day0(RuleId::D7) == Some(Day0State::Advised) {
+            item.actions.push(
+                "Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads \
+                 (see Network link)."
+                    .to_owned(),
+            );
+            item.after.push("D7".to_owned());
+        } else {
+            item.actions.push(
+                "Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads."
+                    .to_owned(),
+            );
+        }
         if wan > 0 {
             item.evidence.push(ev(
                 "episode.tags",
@@ -7288,3 +7373,11 @@ mod config_tests;
 #[cfg(test)]
 #[path = "workload_reliability_tests.rs"]
 mod reliability_tests;
+
+/// The checks of item 411: the graphics card's cooling and PCIe link, X.cooling without the processor's temperature.
+#[path = "workload_checks.rs"]
+mod checks;
+pub use checks::{
+    GPU_COOLING_SHARE, GPU_FAULT_DAY_SECONDS, GPU_FAULT_DAYS, GPU_FAULT_SECONDS, PCIE_DAY_SECONDS,
+    PCIE_DAYS, PCIE_SLOW_SHARE,
+};

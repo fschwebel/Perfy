@@ -95,8 +95,11 @@ use perfy_model::time::Timestamp;
 /// graphics and compute load (`GpuSignals::load`) instead of the activity of every engine, so a card that only encodes
 /// is not taken for the one the frames are drawn on: the GAME fallback's streak (GAME-LOWFPS) and the frame-related
 /// rules read the right card, which can move seconds between GAME and the workloads after it. The relabel of DEC-153
-/// recomputes the stored seconds.
-pub const CLASSIFIER_VERSION: u32 = 18;
+/// recomputes the stored seconds. 19 (411, G-04, G-05, G-12; tags only): NVIDIA's clock-event reasons set the GPU
+/// `power` (SW Power Cap) and `thermal` (SW or HW Thermal Slowdown) tags, which an NVIDIA card never had (no per-model
+/// prior); and four GPU tags are new: `gpu_hw_thermal`, `gpu_fan_stopped`, `gpu_hot_gap` and `pcie_slow`. States,
+/// roles and dominant resources are unchanged; the relabel of DEC-153 recomputes the stored seconds' tags.
+pub const CLASSIFIER_VERSION: u32 = 19;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

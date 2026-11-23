@@ -72,6 +72,18 @@ pub const VM_CAP_RATIO: f64 = 0.95;
 pub const VM_CAP_SECONDS: u32 = 60;
 /// GPU `thermal`: hotspot ≥ limit − 3 °C [P].
 pub const GPU_THERMAL_MARGIN_C: f64 = 3.0;
+/// Item 411 (G-05): `gpu_hot_gap`: the hotspot at its limit while at least this much above the edge temperature [P].
+/// AMD gives no limit for the difference (its statement that a 110 °C junction temperature is within specification
+/// covers the hotspot alone), so the tag describes: GPU cooling states its share and judges nothing from it.
+pub const GPU_HOT_GAP_C: f64 = 30.0;
+/// Item 411 (G-05): `gpu_fan_stopped`: a fan reading at or below this is a stopped fan: 0 rpm (ADLX reads 0 in its
+/// zero-rpm mode), or, without an rpm reading, an intended speed of 0 % (NVML) [P].
+pub const GPU_FAN_STOPPED_RPM: f64 = 0.5;
+pub const GPU_FAN_STOPPED_DUTY: f64 = 0.005;
+/// Item 411 (G-12): `pcie_slow`: PCIe link readings outside these are no reading: generations 1 to 8, widths 1 to 32
+/// lanes (the range of the agent's metrics).
+pub const PCIE_GENERATIONS: std::ops::RangeInclusive<f64> = 1.0..=8.0;
+pub const PCIE_WIDTHS: std::ops::RangeInclusive<f64> = 1.0..=32.0;
 /// `encoder_bound`: VideoCodec ≥ 0.90 for ≥ 5 s [P].
 pub const ENCODER_BUSY: f64 = 0.90;
 pub const ENCODER_SECONDS: u32 = 5;
@@ -977,11 +989,76 @@ impl TagState {
             );
             let hot = matches!((finite(g.hotspot_c), crate::score::gpu_hotspot_limit_c(inv, g)),
                 (Some(t), Some(l)) if t >= l - GPU_THERMAL_MARGIN_C);
+            let at_limit = hot || g.thermal_throttle == Some(true);
             put(
                 &mut tags,
                 Tag::Thermal,
-                hot || g.thermal_throttle == Some(true),
+                at_limit,
                 format!("hotspot >= limit - {GPU_THERMAL_MARGIN_C} °C, or throttle status [P]"),
+            );
+            // Item 411 (G-05): the card's cooling.
+            put(
+                &mut tags,
+                Tag::GpuHwThermal,
+                g.hw_thermal_slowdown == Some(true),
+                "the driver reported HW Thermal Slowdown (clocks cut by half or more for heat)"
+                    .into(),
+            );
+            let (stopped, fan) = match (finite(g.fan_rpm), finite(g.fan_duty)) {
+                (Some(rpm), _) => (rpm <= GPU_FAN_STOPPED_RPM, format!("fan {rpm:.0} rpm")),
+                (None, Some(duty)) => (
+                    duty <= GPU_FAN_STOPPED_DUTY,
+                    format!("fan duty {:.0} %", duty * 100.0),
+                ),
+                (None, None) => (false, "no fan reading".to_owned()),
+            };
+            put(
+                &mut tags,
+                Tag::GpuFanStopped,
+                at_limit && stopped,
+                format!("{fan} while the card was at its temperature limit [P]"),
+            );
+            let gap = match (finite(g.hotspot_c), finite(g.edge_c)) {
+                (Some(h), Some(e)) => Some(h - e),
+                _ => None,
+            };
+            put(
+                &mut tags,
+                Tag::GpuHotGap,
+                hot && gap.is_some_and(|d| d >= GPU_HOT_GAP_C),
+                format!(
+                    "hotspot at its limit {:.0} °C above the edge temperature (>= {GPU_HOT_GAP_C} °C) [P]",
+                    gap.unwrap_or(0.0)
+                ),
+            );
+            // Item 411 (G-12): only while the card is busy, since cards slow the link at idle by design.
+            let link = |v: Option<f64>, range: &std::ops::RangeInclusive<f64>| {
+                finite(v).filter(|x| range.contains(x))
+            };
+            let slow = match (
+                link(g.pcie_gen, &PCIE_GENERATIONS),
+                link(g.pcie_gen_max, &PCIE_GENERATIONS),
+                link(g.pcie_width, &PCIE_WIDTHS),
+                link(g.pcie_width_max, &PCIE_WIDTHS),
+            ) {
+                (Some(generation), Some(gen_max), Some(width), Some(width_max)) => {
+                    generation <= gen_max
+                        && width <= width_max
+                        && (generation < gen_max || width < width_max)
+                }
+                _ => false,
+            };
+            put(
+                &mut tags,
+                Tag::PcieSlow,
+                ti.gpu_on.contains(&g.adapter) && slow,
+                format!(
+                    "PCIe link generation {} x{} below the card's and the system's {} x{} while GPU is ON",
+                    g.pcie_gen.unwrap_or(0.0),
+                    g.pcie_width.unwrap_or(0.0),
+                    g.pcie_gen_max.unwrap_or(0.0),
+                    g.pcie_width_max.unwrap_or(0.0)
+                ),
             );
             if ratio(g.util_video_codec).is_some_and(|v| v >= ENCODER_BUSY) {
                 encoder_now = true;
@@ -2212,5 +2289,115 @@ mod tests {
                 .collect();
             assert_eq!(held, expected, "row {n}: {}", tag.name());
         }
+    }
+
+    /// Item 411 (G-05, G-12): the cooling and link tags of a card. `gpu_fan_stopped` needs the card at its temperature
+    /// limit with a fan reading of 0 (rpm, else the intended duty): a card idling in its zero-rpm mode is not one;
+    /// `gpu_hot_gap` needs the hotspot at its limit and 30 °C above the edge temperature; `pcie_slow` needs the card
+    /// busy (GPU ON), since cards lower the link while they idle, and plausible link readings below their maxima.
+    #[test]
+    fn the_cooling_and_link_tags_need_their_whole_condition() {
+        let inv = Inventory::reference_machine();
+        let dgpu = inv.dgpu().expect("a discrete GPU");
+        let card = |f: &dyn Fn(&mut crate::signals::GpuSignals)| {
+            let mut g = crate::signals::GpuSignals {
+                adapter: dgpu,
+                util: Some(0.97),
+                hotspot_c: Some(108.0),
+                hotspot_limit_c: Some(110.0),
+                edge_c: Some(70.0),
+                fan_rpm: Some(1500.0),
+                pcie_gen: Some(4.0),
+                pcie_width: Some(16.0),
+                pcie_gen_max: Some(4.0),
+                pcie_width_max: Some(16.0),
+                ..crate::signals::GpuSignals::default()
+            };
+            f(&mut g);
+            g
+        };
+        let tags = |g: crate::signals::GpuSignals, busy: bool| {
+            let mut input = SecondInput::empty(Timestamp::from_secs(1));
+            input.gpus.push(g);
+            let ctx = ScoreContext {
+                inv: &inv,
+                wan_bps: None,
+                workload: None,
+                frames: None,
+                frames_applicable: false,
+                vram: &[],
+                render_gpu: inv.dgpu(),
+                model_gpu: inv.dgpu(),
+            };
+            let capped = CappedTest::default();
+            let on = [dgpu];
+            let ti = TagInputs {
+                input: &input,
+                ctx: &ctx,
+                top: None,
+                cpu_all_smoothed: None,
+                capped: &capped,
+                vram: &[],
+                gpu_on: if busy { &on } else { &[] },
+                net_on: &[],
+            };
+            TagState::new().evaluate(&ti).0
+        };
+        // At the limit, the fan turning, the hotspot 38 °C above the edge, the link at its maximum.
+        let t = tags(card(&|_| {}), true);
+        assert!(
+            t.contains(Tag::Thermal) && t.contains(Tag::GpuHotGap),
+            "{t}"
+        );
+        assert!(
+            !t.contains(Tag::GpuFanStopped) && !t.contains(Tag::PcieSlow),
+            "{t}"
+        );
+        // A stopped fan at the limit; by NVML's intended duty without an rpm reading; not while the card is cool.
+        assert!(tags(card(&|g| g.fan_rpm = Some(0.0)), true).contains(Tag::GpuFanStopped));
+        let duty = card(&|g| {
+            g.fan_rpm = None;
+            g.fan_duty = Some(0.0);
+        });
+        assert!(tags(duty, true).contains(Tag::GpuFanStopped));
+        let cool = card(&|g| {
+            g.fan_rpm = Some(0.0);
+            g.hotspot_c = Some(55.0);
+        });
+        assert!(
+            !tags(cool, true).contains(Tag::GpuFanStopped),
+            "zero-rpm mode"
+        );
+        for bad in [Some(f64::NAN), None] {
+            let g = card(&|g| g.fan_rpm = bad);
+            assert!(!tags(g, true).contains(Tag::GpuFanStopped), "{bad:?}");
+        }
+        // The gap: 23 °C is below the bound; no edge reading, or the limit from the driver's status alone, is none.
+        assert!(!tags(card(&|g| g.edge_c = Some(85.0)), true).contains(Tag::GpuHotGap));
+        assert!(!tags(card(&|g| g.edge_c = Some(f64::NAN)), true).contains(Tag::GpuHotGap));
+        let status_only = card(&|g| {
+            g.hotspot_c = None;
+            g.thermal_throttle = Some(true);
+        });
+        let t = tags(status_only, true);
+        assert!(
+            t.contains(Tag::Thermal) && !t.contains(Tag::GpuHotGap),
+            "{t}"
+        );
+        assert!(
+            tags(card(&|g| g.hw_thermal_slowdown = Some(true)), true).contains(Tag::GpuHwThermal)
+        );
+        // The link: below its maximum generation or width only while busy; garbage readings are none.
+        assert!(tags(card(&|g| g.pcie_gen = Some(3.0)), true).contains(Tag::PcieSlow));
+        assert!(tags(card(&|g| g.pcie_width = Some(8.0)), true).contains(Tag::PcieSlow));
+        assert!(
+            !tags(card(&|g| g.pcie_gen = Some(1.0)), false).contains(Tag::PcieSlow),
+            "idle"
+        );
+        for bad in [Some(f64::NAN), Some(9.0), Some(0.0), Some(5.0), None] {
+            let g = card(&|g| g.pcie_gen = bad);
+            assert!(!tags(g, true).contains(Tag::PcieSlow), "{bad:?}");
+        }
+        assert!(!tags(card(&|g| g.pcie_width_max = Some(64.0)), true).contains(Tag::PcieSlow));
     }
 }

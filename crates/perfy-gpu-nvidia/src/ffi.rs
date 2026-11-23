@@ -131,7 +131,7 @@ type UtilizationFn = unsafe extern "C" fn(RawDevice, *mut Utilization) -> c_int;
 type PstateFn = unsafe extern "C" fn(RawDevice, *mut c_int) -> c_int;
 
 /// The symbols Perfy resolves, by role, each with its documented fallback name: (preferred, fallback).
-pub const SYMBOLS: [(&str, Option<&str>); 22] = [
+pub const SYMBOLS: [(&str, Option<&str>); 24] = [
     ("nvmlInit_v2", Some("nvmlInit")),
     ("nvmlShutdown", None),
     ("nvmlDeviceGetCount_v2", Some("nvmlDeviceGetCount")),
@@ -160,6 +160,9 @@ pub const SYMBOLS: [(&str, Option<&str>); 22] = [
     ("nvmlDeviceGetCurrPcieLinkGeneration", None),
     ("nvmlDeviceGetCurrPcieLinkWidth", None),
     ("nvmlDeviceGetPcieThroughput", None),
+    // Item 411 (G-12): the link the card and the system allow, which the current link is compared with under load.
+    ("nvmlDeviceGetMaxPcieLinkGeneration", None),
+    ("nvmlDeviceGetMaxPcieLinkWidth", None),
 ];
 
 /// Why the NVML session could not start.
@@ -259,6 +262,8 @@ pub struct Nvml {
     pcie_gen: Option<U32Fn>,
     pcie_width: Option<U32Fn>,
     pcie_throughput: Option<EnumU32Fn>,
+    pcie_gen_max: Option<U32Fn>,
+    pcie_width_max: Option<U32Fn>,
     /// The names resolved, in [`SYMBOLS`] order (`None`: neither name exported).
     resolved: Vec<Option<&'static str>>,
     module: VendorModule,
@@ -319,6 +324,8 @@ impl Nvml {
         let pcie_gen = take!(19, U32Fn);
         let pcie_width = take!(20, U32Fn);
         let pcie_throughput = take!(21, EnumU32Fn);
+        let pcie_gen_max = take!(22, U32Fn);
+        let pcie_width_max = take!(23, U32Fn);
         // SAFETY: `nvmlInit_v2` (or `nvmlInit`) takes no argument; NVML reference-counts initialisations and
         // `Drop` calls `nvmlShutdown` once for this one.
         let r = unsafe { init() };
@@ -347,6 +354,8 @@ impl Nvml {
             pcie_gen,
             pcie_width,
             pcie_throughput,
+            pcie_gen_max,
+            pcie_width_max,
             resolved,
             module,
         })
@@ -538,6 +547,16 @@ impl Nvml {
     /// `nvmlDeviceGetPcieThroughput(RX)`: KB/s over a 20 ms window.
     pub fn pcie_rx(&self, device: Device<'_>) -> Call<u32> {
         Self::enum_u32_of(self.pcie_throughput, device, PCIE_UTIL_RX_BYTES)
+    }
+
+    /// `nvmlDeviceGetMaxPcieLinkGeneration`: the highest generation this device and the system allow.
+    pub fn pcie_generation_max(&self, device: Device<'_>) -> Call<u32> {
+        Self::u32_of(self.pcie_gen_max, device)
+    }
+
+    /// `nvmlDeviceGetMaxPcieLinkWidth`: the widest link this device and the system allow, lanes.
+    pub fn pcie_width_max(&self, device: Device<'_>) -> Call<u32> {
+        Self::u32_of(self.pcie_width_max, device)
     }
 }
 

@@ -86,6 +86,20 @@ fn day0(rule: RuleId, state: Day0State) -> Advice {
     )
 }
 
+/// BC-3135: an advised day-0 item of `rule` that shows `actions` and waits for `after`.
+fn day0_shown(rule: RuleId, actions: &[&str], after: &[RuleId]) -> Item {
+    let mut i = Item::new(rule, Check::DayZero, Day0State::Advised, "fixture");
+    i.actions = actions.iter().map(|a| (*a).to_owned()).collect();
+    i.after = after.to_vec();
+    i
+}
+
+/// D2's profile step and D4's WSL memory cap step, as rules.rs words them (BC-3135).
+const D2_PROFILE_STEP: &str = "Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.";
+const D4_WSL_STEP: &str = "A WSL2 or Hyper-V virtual machine ran in the last 30 days: without a \
+     %USERPROFILE%\\.wslconfig file, WSL2 may take up to half of the RAM. To cap it, create that file with a [wsl2] \
+     section and a memory= line, then run wsl --shutdown.";
+
 fn section(a: &WorkloadAdvice, w: Workload) -> &WorkloadSection {
     a.sections
         .iter()
@@ -351,12 +365,14 @@ fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
         "{:?}",
         i.actions
     );
+    // BC-3135: the BIOS update is named when Memory profile waits for it (its `after`, which the day-0 evaluation sets
+    // while BIOS update is advised), with the step Memory profile shows.
     let both = Advice::new(
         day(0),
         None,
         vec![
             Item::new(RuleId::D1, Check::DayZero, Day0State::Advised, "fixture"),
-            Item::new(RuleId::D2, Check::DayZero, Day0State::Advised, "fixture"),
+            day0_shown(RuleId::D2, &[D2_PROFILE_STEP], &[RuleId::D1]),
         ],
     );
     let a = run(&membw_ai(), Some(&both));
@@ -364,7 +380,8 @@ fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
     assert!(
         i.actions
             .iter()
-            .any(|x| x.ends_with("after the BIOS update.")),
+            .any(|x| x
+                == "Then enable the memory profile (see Memory profile), after the BIOS update."),
         "{:?}",
         i.actions
     );
@@ -416,7 +433,12 @@ fn kit(part: &'static str, configured: &'static str) -> Vec<(&'static str, &'sta
 /// second, not 11 %. Seen failing before the fix: "memory about 1.25 times as fast ... (1.11 ×)".
 #[test]
 fn the_memory_profile_gain_follows_the_kits_rated_speed() {
-    let advised = day0(RuleId::D2, Day0State::Advised);
+    // BC-3135: Memory profile shows its profile step.
+    let advised = Advice::new(
+        day(0),
+        None,
+        vec![day0_shown(RuleId::D2, &[D2_PROFILE_STEP], &[])],
+    );
     let a = run_on(
         &membw_ai(),
         Some(&advised),
@@ -1234,7 +1256,12 @@ fn a_memory_purchase_needs_six_days_and_waits_for_the_commit_fixes() {
         "{:?}",
         m.notes
     );
-    let d4 = day0(RuleId::D4, Day0State::Advised);
+    // BC-3135: the Commit pressure check shows a step that frees memory, which the purchase waits for.
+    let d4 = Advice::new(
+        day(0),
+        None,
+        vec![day0_shown(RuleId::D4, &[D4_WSL_STEP], &[])],
+    );
     let inv = memory_inventory("DDR5", 2, 32, 4, &[]);
     let a = evaluate(&WorkloadInputs {
         now: Timestamp::from_secs(NOW),
@@ -1361,7 +1388,12 @@ fn a_ram_purchase_does_not_rest_on_days_not_checked_for_a_stress_tool() {
 /// the fixes; with one module it is one channel.
 #[test]
 fn x_memory_steps_cover_the_whole_pc_and_its_ceiling_the_channels() {
-    let d4 = day0(RuleId::D4, Day0State::Advised);
+    // BC-3135: the Commit pressure check shows a step that frees memory.
+    let d4 = Advice::new(
+        day(0),
+        None,
+        vec![day0_shown(RuleId::D4, &[D4_WSL_STEP], &[])],
+    );
     let inv = memory_inventory(
         "DDR5",
         1,
@@ -1385,7 +1417,7 @@ fn x_memory_steps_cover_the_whole_pc_and_its_ceiling_the_channels() {
         "Task Manager (Ctrl+Shift+Esc, Processes, sorted by Memory)",
         "browser tabs and background programs",
         "Startup apps",
-        "its page file size does not",
+        "its page file size frees none",
     ] {
         assert!(steps.contains(needed), "{needed} missing in {steps}");
     }

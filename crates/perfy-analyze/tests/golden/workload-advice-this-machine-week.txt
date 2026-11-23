@@ -161,12 +161,11 @@ Cross-workload:
       - when: 4 times on 4 days, 20 min in all; longest 5 min on 2026-10-01 10:00 UTC, 5 min on 2026-10-02 10:00, 5 min on 2026-10-03 10:00
       - telemetry episode.tags: weak Wi-Fi in 4 network episodes on 4 days
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
-    After: D7
     Free fixes:
       1. Move the router or the PC so that fewer walls and floors lie between them, and keep the router in the open, away from metal and other radios.
       2. If the Wi-Fi adapter and the router support it, connect on the 5 GHz or 6 GHz band (Perfy does not read which bands the adapter supports).
       3. Update the Wi-Fi adapter's driver from the PC's or the adapter's maker.
-      4. Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads (see Network link).
+      4. Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads.
   X.nvme NVMe thermal throttling: advised (cost free, score 0.006, confidence High)
     The NVMe drive WD_BLACK SN850X 2000GB slowed itself to lower its temperature 3 times for 15 min in all, as its thermal-management counters show: while a drive does this, its reads and writes may be slower. Confidence high: 3 episodes on 3 days.
     Evidence:

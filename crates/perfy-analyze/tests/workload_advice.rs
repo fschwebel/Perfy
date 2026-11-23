@@ -310,6 +310,7 @@ fn this_machine_week() -> WorkloadTelemetry {
         gpu_power_limit_read: None,
         nvme_temp_peaks: Vec::new(),
         game_seconds: GameSeconds::default(),
+        cpu_temperature_read: Some(true),
     }
 }
 
@@ -659,25 +660,77 @@ fn a_card_at_its_power_limit_gets_an_information_item_in_game_and_vr() {
     golden("gpu-power", &a);
 }
 
-/// PG-10: GAME.gpu's upscaling step names the upscaler of the primary GPU's vendor, with FSR, which runs on any card,
-/// and a generic step for another vendor or without an inventory; the texts pass the writing rules.
+/// The GPU-power week with the GPU resource of every day and session renamed `device` (the card the rollups name).
+fn gpu_power_week_on(device: &str) -> WorkloadTelemetry {
+    let mut t = gpu_power_week();
+    let card = r(ResourceKind::Gpu, device);
+    for d in &mut t.days {
+        for (res, _) in d.dominant.iter_mut().chain(d.on.iter_mut()) {
+            if res.kind == ResourceKind::Gpu {
+                *res = card.clone();
+            }
+        }
+    }
+    for s in &mut t.sessions {
+        for (res, _) in &mut s.limiters {
+            if res.kind == ResourceKind::Gpu {
+                *res = card.clone();
+            }
+        }
+    }
+    t
+}
+
+/// PG-10: GAME.gpu's upscaling step names the upscaler of the card's vendor, with FSR, which runs on any card, and a
+/// generic step for another vendor; BC-3150: the card is the one that limited the game (the rollups' GPU), and the
+/// primary GPU of the inventory only when the rollups name no card. The texts pass the writing rules.
 #[test]
 fn the_upscaling_step_follows_the_gpu_vendor() {
     // 247 (DEC-204): below the display's refresh, so that GAME.gpu gives its steps (at the refresh it is information).
-    let mut t = gpu_power_week();
-    for s in t
-        .sessions
-        .iter_mut()
-        .filter(|s| s.workload == Workload::Game)
-    {
-        s.fps_p50 = Some(40.0);
-    }
+    let slow = |mut t: WorkloadTelemetry| {
+        for s in t
+            .sessions
+            .iter_mut()
+            .filter(|s| s.workload == Workload::Game)
+        {
+            s.fps_p50 = Some(40.0);
+        }
+        t
+    };
     let step = |device: Option<&str>| {
+        let t = slow(gpu_power_week_on(device.unwrap_or("1002:7550")));
         let inv = device.map(|d| cpu_inventory("this-machine", &[("gpu.1.device", d)]));
         let a = run(&t, inv.as_ref(), None);
         assert_eq!(a.wording_problems(), Vec::<String>::new(), "{device:?}");
         item(&a, "GAME.gpu").and_then(|i| i.actions.first().cloned())
     };
+    // BC-3150: an NVIDIA card is the primary GPU (gpu.1, discrete) and an AMD card (gpu.2) ran the game: FSR, not DLSS.
+    // Before the fix, the primary GPU's vendor named DLSS.
+    let two = cpu_inventory(
+        "this-machine",
+        &[
+            ("gpu.1.device", "10DE:2684"),
+            ("gpu.1.vram", "24564 MiB"),
+            ("gpu.2.device", "1002:7550"),
+            ("gpu.2.kind", "discrete"),
+            ("gpu.2.vram", "16188.5 MiB"),
+            ("gpu.count", "3"),
+        ],
+    );
+    let a = run(&slow(gpu_power_week_on("1002:7550")), Some(&two), None);
+    assert_eq!(
+        item(&a, "GAME.gpu")
+            .and_then(|i| i.actions.first().cloned())
+            .as_deref(),
+        Some("Enable FSR (upscaling) in the games that support it.")
+    );
+    let a = run(&slow(gpu_power_week_on("10DE:2684")), Some(&two), None);
+    assert_eq!(
+        item(&a, "GAME.gpu")
+            .and_then(|i| i.actions.first().cloned())
+            .as_deref(),
+        Some("Enable DLSS or FSR (upscaling) in the games that support them.")
+    );
     assert_eq!(
         step(Some("1002:7550")).as_deref(),
         Some("Enable FSR (upscaling) in the games that support it.")
@@ -690,13 +743,31 @@ fn the_upscaling_step_follows_the_gpu_vendor() {
         step(Some("8086:E20B")).as_deref(),
         Some("Enable XeSS or FSR (upscaling) in the games that support them.")
     );
-    for unknown in [Some("5143:0001"), Some("not a device"), None] {
+    for unknown in [Some("5143:0001"), Some("not a device")] {
         assert_eq!(
             step(unknown).as_deref(),
             Some("Enable upscaling (FSR, DLSS or XeSS) in the games that support it."),
             "{unknown:?}"
         );
     }
+    // Without an inventory, the card the rollups name still tells its vendor.
+    assert_eq!(
+        step(None).as_deref(),
+        Some("Enable FSR (upscaling) in the games that support it.")
+    );
+    // A GPU without a name in the rollups names no card: the primary GPU's vendor, else the generic step.
+    let unnamed = slow(gpu_power_week_on(""));
+    let primary = |inv: Option<&Snapshot>| {
+        item(&run(&unnamed, inv, None), "GAME.gpu").and_then(|i| i.actions.first().cloned())
+    };
+    assert_eq!(
+        primary(Some(&two)).as_deref(),
+        Some("Enable DLSS or FSR (upscaling) in the games that support them.")
+    );
+    assert_eq!(
+        primary(None).as_deref(),
+        Some("Enable upscaling (FSR, DLSS or XeSS) in the games that support it.")
+    );
 }
 
 fn shuffle<T>(rng: &mut Rng, v: &mut [T]) {
@@ -895,6 +966,8 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         gpu_power_limit_read: rng.chance(0.5).then(|| rng.chance(0.5)),
         nvme_temp_peaks: Vec::new(),
         game_seconds: random_game_seconds(rng, &game_starts),
+        // Item 411 (G-04): read, not read or not checked.
+        cpu_temperature_read: [Some(true), Some(false), None][rng.below(3) as usize],
     }
 }
 

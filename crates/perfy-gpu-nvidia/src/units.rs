@@ -35,11 +35,16 @@ pub enum Field {
     PcieTx,
     /// PCIe receive throughput, B/s (same call).
     PcieRx,
+    /// Item 411 (G-12): the highest PCIe link generation this card and the system allow
+    /// (`nvmlDeviceGetMaxPcieLinkGeneration`: a generation 2 card on a generation 1 bus reports 1).
+    PcieGenerationMax,
+    /// The widest PCIe link this card and the system allow, lanes (`nvmlDeviceGetMaxPcieLinkWidth`).
+    PcieWidthMax,
 }
 
 impl Field {
     /// Every field, in read order.
-    pub const ALL: [Field; 16] = [
+    pub const ALL: [Field; 18] = [
         Field::Temperature,
         Field::Power,
         Field::Energy,
@@ -56,6 +61,8 @@ impl Field {
         Field::PcieWidth,
         Field::PcieTx,
         Field::PcieRx,
+        Field::PcieGenerationMax,
+        Field::PcieWidthMax,
     ];
 
     /// A stable lower-case name (the probe report's keys).
@@ -77,6 +84,8 @@ impl Field {
             Field::PcieWidth => "pcie_width",
             Field::PcieTx => "pcie_tx_bytes_per_s",
             Field::PcieRx => "pcie_rx_bytes_per_s",
+            Field::PcieGenerationMax => "pcie_generation_max",
+            Field::PcieWidthMax => "pcie_width_max",
         }
     }
 }
@@ -127,6 +136,8 @@ pub fn to_si(field: Field, raw: u64) -> Option<f64> {
         Field::Temperature
         | Field::PcieGeneration
         | Field::PcieWidth
+        | Field::PcieGenerationMax
+        | Field::PcieWidthMax
         | Field::MemoryUsed
         | Field::MemoryTotal => v,
         Field::Power | Field::Energy => v / 1000.0,

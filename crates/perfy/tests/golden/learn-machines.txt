@@ -204,7 +204,7 @@ Cards limit their clock on a chip temperature. On many cards it is the hotspot, 
 AMD's specifications give each card a Typical Board Power; its firmware allows the limit to move only within a range around it. Perfy reads the hotspot of AMD cards with their board power.
 [More detail]
 ## What Perfy marks
-Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own.
+Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own. When the card's driver reports which limit lowered its clock, both marks come from that report.
 ## Power, voltage and clock
 A chip's power grows with its clock and with the square of its voltage, and a higher clock needs a higher voltage. Each extra watt therefore buys less clock than the one before, and the top of a card's power range adds heat and fan noise faster than speed.
 ## Which limit held
@@ -667,10 +667,10 @@ Every program that draws with the card holds some VRAM, the Windows desktop incl
 3.3 Board power limit and hotspot
 A graphics card runs at the highest clock its limits allow, and the two that count most are board power and temperature. Board power is what the whole card draws: the graphics processor, its memory, its voltage regulators and its fans. Under a heavy game many cards reach their power limit first, and their clock then follows the power budget from moment to moment. That is how they are designed to run.
 Cards limit their clock on a chip temperature. On many cards it is the hotspot, also called the junction temperature: the highest of many sensors across the chip, well above the edge temperature.
-NVIDIA's specifications give each card a Total Graphics Power, the default of its power limit. NVIDIA cards limit on their die temperature and give Perfy no hotspot, so Perfy marks no temperature limit for them.
+NVIDIA's specifications give each card a Total Graphics Power, the default of its power limit. NVIDIA cards limit on their die temperature and give Perfy no hotspot; their driver reports when the power limit or the temperature limit lowers the clock, and Perfy marks the limits from that report.
 [More detail]
 ## What Perfy marks
-Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own.
+Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own. When the card's driver reports which limit lowered its clock, both marks come from that report.
 ## Power, voltage and clock
 A chip's power grows with its clock and with the square of its voltage, and a higher clock needs a higher voltage. Each extra watt therefore buys less clock than the one before, and the top of a card's power range adds heat and fan noise faster than speed.
 ## Which limit held
@@ -2273,10 +2273,10 @@ Every program that draws with the card holds some VRAM, the Windows desktop incl
 3.3 Board power limit and hotspot
 A graphics card runs at the highest clock its limits allow, and the two that count most are board power and temperature. Board power is what the whole card draws: the graphics processor, its memory, its voltage regulators and its fans. Under a heavy game many cards reach their power limit first, and their clock then follows the power budget from moment to moment. That is how they are designed to run.
 Cards limit their clock on a chip temperature. On many cards it is the hotspot, also called the junction temperature: the highest of many sensors across the chip, well above the edge temperature.
-NVIDIA's specifications give each card a Total Graphics Power, the default of its power limit. NVIDIA cards limit on their die temperature and give Perfy no hotspot, so Perfy marks no temperature limit for them.
+NVIDIA's specifications give each card a Total Graphics Power, the default of its power limit. NVIDIA cards limit on their die temperature and give Perfy no hotspot; their driver reports when the power limit or the temperature limit lowers the clock, and Perfy marks the limits from that report.
 [More detail]
 ## What Perfy marks
-Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own.
+Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own. When the card's driver reports which limit lowered its clock, both marks come from that report.
 ## Power, voltage and clock
 A chip's power grows with its clock and with the square of its voltage, and a higher clock needs a higher voltage. Each extra watt therefore buys less clock than the one before, and the top of a card's power range adds heat and fan noise faster than speed.
 ## Which limit held
@@ -2873,7 +2873,7 @@ Cards limit their clock on a chip temperature. On many cards it is the hotspot, 
 AMD's specifications give each card a Typical Board Power; its firmware allows the limit to move only within a range around it. Perfy reads the hotspot of AMD cards with their board power.
 [More detail]
 ## What Perfy marks
-Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own.
+Perfy's Bottlenecks page marks "GPU at its power limit" when the board power is at least 97 % of the card's limit, and "GPU at its temperature limit" when the hotspot is within 3 degrees Celsius of its own. When the card's driver reports which limit lowered its clock, both marks come from that report.
 ## Power, voltage and clock
 A chip's power grows with its clock and with the square of its voltage, and a higher clock needs a higher voltage. Each extra watt therefore buys less clock than the one before, and the top of a card's power range adds heat and fan noise faster than speed.
 ## Which limit held
