@@ -12036,7 +12036,6 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-12 (225): `inventory::battery::read_batteries`, `providers::battery::statics` (fixed).
 
-
 ### BC-2941 A gate scanner reads only the git index while the gate is run before staging
 
 - **Class**: a repository scanner of the per-commit gate (leakcheck, licence) reads the files of the git index,
@@ -14974,8 +14973,6 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-20 (item 343): Now's six data tiles, Components' key values and Live values, Now's process count, About's
     collector rows (fixed).
 
-
-
 ### BC-3074 A fixed-width value cell sized for the ordinary value only, so the age of a stale value is cut
 
 - **Class**: a live-value cell has the width of the widest ordinary text of its unit (BC-600) and cuts a longer text
@@ -15708,6 +15705,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the fix: D4 gave a size as large as the RAM for a peak of 1.75 times it, and X.commit chained to it).
 - **Instances**:
   - 2026-11-22 (item 403): X.commit's chain to D4 (fixed).
+- **Item 411 (2026-11-23)**: Instances: - 2026-11-23 (item 411): AI.membw's memory step and its "after the BIOS
+  update" (fixed: `rules::d2_step`, Memory profile's own `after`); GAME.cpu1t's chain to X3D configuration (fixed: its
+  steps only while advised, the check without a conclusion); X.memory's step, wait and queued RAM purchase behind the
+  Commit pressure check (fixed: `rules::d4_frees_memory`); X.network's wait for Network link, found by the class
+  search (fixed: only while it advises). Regression test: `perfy-analyze`
+  `advice::workload_rules::checks::tests::ai_membw_names_the_step_memory_profile_shows`,
+  `game_cpu1t_names_what_x3d_configuration_shows`,
+  `x_memory_waits_for_the_commit_check_only_when_it_shows_a_step_that_frees_memory`,
+  `x_network_waits_for_network_link_only_while_it_advises_the_wired_link`.
 
 ### BC-3136 A vendor figure used as a default the vendor's documents do not give
 
@@ -15726,6 +15732,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (fails before the fix: advised at 241/241 W with "125 W for PL1 (base power)").
 - **Instances**:
   - 2026-11-22 (item 403): D14 on the 12900K, 245K, 265K and 285K rows (fixed).
+- **Item 411 (2026-11-23)**: Instances: 2026-11-23 (item 411): X.power's PL1 ceiling up to the maximum turbo power on
+  the Core i5-12400 while D14 holds PL1 to its 65 W base power (fixed: X.power's PL1 figure is D14's figure).
+  Regression test: `perfy-analyze`
+  `advice::workload_rules::checks::tests::x_power_holds_pl1_to_the_figure_d14_compares_it_with` (follow-the-advice:
+  D14 ok at the 65 W X.power describes, advised at the 117 W it described before).
 
 ### BC-3137 A generic way back that a maker's guidance rules out for its hardware
 
@@ -15761,6 +15772,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   limit).
 - **Instances**:
   - 2026-11-22 (item 403): D2's profile step after the SoC voltage alert (fixed).
+- **Item 411 (2026-11-23)**: Instances: 2026-11-23 (item 411): X.power's PL1 ceiling up to the maximum turbo power on
+  the Core i5-12400 while D14 holds PL1 to its 65 W base power (fixed: X.power's PL1 figure is D14's figure).
+  Regression test: `perfy-analyze`
+  `advice::workload_rules::checks::tests::x_power_holds_pl1_to_the_figure_d14_compares_it_with` (follow-the-advice:
+  D14 ok at the 65 W X.power describes, advised at the 117 W it described before).
 
 ### BC-3139 A post-change check that reads a change Perfy's own advice makes as the flash's doing
 
@@ -15890,6 +15906,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (fails before the fix: the 20.7 GiB need "fits in the installed 24.0 GiB" of the first card).
 - **Instances**:
   - 2026-11-22 (item 405): the AI items above (fixed); the vendor-named steps (open).
+- **Item 411 (2026-11-23)**: Instances: 2026-11-23 (item 411): the vendor-named steps (GAME.gpu's upscaler,
+  GAME.gpupower's setting note, RENDER.cpu's video encoder) follow the card the workload's time used
+  (`workload_device::card_vendor`), the primary GPU only without a named card (fixed). The test that asserted the
+  primary GPU's vendor was replaced. Regression test: `perfy-analyze::workload_advice`
+  `the_upscaling_step_follows_the_gpu_vendor`,
+  `advice::workload_rules::gpu::tests::the_setting_is_named_for_the_card_s_vendor`,
+  `advice::workload_rules::render::tests::a_cpu_export_names_the_encoder_of_the_gpu_the_renders_used`.
 
 ### BC-3151 A size drawn from readings that cannot measure the need
 
@@ -16107,6 +16130,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 404): open, outside item 404's files (`perfy-collect` `providers/gpu.rs` `clamp_ratio`,
     `perfy-model` `metrics.rs`): the engine's scale (two units in one node, up to 200 %) needs a decision, a
     per-engine maximum or a normalisation by the provider, and the same check on other cards.
+- **Item 411 (2026-11-23)**: Instances: 2026-11-22 (item 404) found; 2026-11-23 (item 411): fixed by a wider range for
+  the video codec class (up to 4 units' time plus the 5 % drift, stored as 1 with CLAMPED), not a normalisation:
+  Windows gives no count of the units behind a node. Other classes keep one engine's range. - **Regression test**:
+  `perfy-collect` `providers::gpu::tests::a_video_codec_node_above_one_engines_time_is_a_saturated_engine`.
 
 ### BC-3160 A monitor's advertised timing read as the rate Windows runs
 
@@ -16443,3 +16470,182 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `perfy-collector` `system_log::tests::a_flood_is_read_in_bounded_reads_and_capped_per_day`.
 - **Instances**:
   - 2026-11-22 (item 409): `system_event` (capped in its design); the others were already capped.
+
+### BC-3190 A limit item whose only input one vendor or an optional component gives
+
+- **Class**: an item reads its condition from a source that only one vendor's hardware or an optional component gives
+  (an AMD card's limits or per-model prior, PawnIO's processor temperature) and gives nothing where the source is
+  absent, which reads as "no problem" on the most common hardware.
+- **Seen in**: item 411 (2026-11-23, G-04 of docs/design/review-notes/advice-reliability-2026-11-22/W5-coverage.md §16):
+  GAME.gpupower and VR.gpupower never fired on an NVIDIA card (no ADLX limit, no prior; NVML's clock-event reasons were
+  stored and read by no rule); X.cooling never fired without the processor's temperature (most Intel PCs, without
+  PawnIO), though `clock_deficit` measured the clock loss.
+- **Search**: the tags and items whose input one vendor or PawnIO gives (`rg -n "power_throttle|thermal_throttle|
+  gpu_prior|PawnIO" crates/perfy-analyze/src/tags.rs crates/perfy-analyze/src/advice/workload*.rs`): GAME.gpupower and
+  VR.gpupower (fixed: NVML's reasons); X.cooling (fixed: insufficient evidence without the temperature); X.power (fires
+  on Intel without PawnIO through the RAPL plateau, which every PC reads: fine); D14 (says it is skipped without
+  PawnIO, item 383: fine); X.vrm (PROCHOT only with PawnIO on Intel: no item of its own, X.cooling's note names the
+  case: open); Intel Arc cards (no vendor library, so no GPU limit tags: open); X.pcie on AMD cards (no per-second link
+  reading; the ADL PMLog bus sensors are not read: open).
+- **Prevention**: where an item's input is absent but the effect it explains is measured (a clock loss), the item says
+  so as insufficient evidence and names the input, instead of staying silent.
+- **Regression test**: `perfy-analyze`
+  `advice::workload_rules::checks::tests::x_cooling_without_the_processors_temperature_states_the_loss_and_names_the_reading`
+  (no item before) and `mapper::tests::nvidias_clock_event_reasons_are_the_drivers_throttle_status` (no `power` tag on
+  a card without a prior before).
+- **Instances**:
+  - 2026-11-23 (item 411): GAME.gpupower and VR.gpupower on NVIDIA cards, X.cooling without the temperature (fixed);
+    X.vrm without PawnIO, Intel Arc cards, X.pcie on AMD cards (open).
+
+### BC-3191 A signal field documented as a tag input that no mapper sets
+
+- **Class**: a field of the classifier's signals is documented as an input of a tag and read by the tag, while no mapper
+  sets it outside tests, though a stored series carries the reading.
+- **Seen in**: item 411 (2026-11-23): `GpuSignals::power_throttle` and `thermal_throttle` ("refines the `power` and
+  `thermal` tags"), with NVML's `gpu.clock.reasons` stored since CP.1.
+- **Search**: each `pub` field of `crates/perfy-analyze/src/signals.rs` against `crates/perfy-analyze/src/mapper.rs`
+  (a field the mapper never names): the two GPU throttle fields (fixed); `SdkSignals::tdc_a`, `tdc_limit_a`, `edc_a`,
+  `edc_limit_a`, read by the `tdc_limit` and `edc_limit` tags (analytics.md §6: "SDK value / limit ≥ .97") while the
+  mapper reads none of `cpu.tdc`, `cpu.tdc.limit`, `cpu.edc`, `cpu.edc.limit` (stored by the Ryzen Master SDK source),
+  so the two tags never hold on the live path (open: a classifier change for AMD processors with the SDK, outside this
+  track; X.power does not count them); `processes_thinned` is set by the collector (fine).
+- **Prevention**: a signal field that a tag reads has its mapper line, and a test that maps a stored series into it.
+- **Regression test**: `perfy-analyze` `mapper::tests::nvidias_clock_event_reasons_are_the_drivers_throttle_status`.
+- **Instances**:
+  - 2026-11-23 (item 411): the GPU throttle fields (fixed); the SDK's TDC and EDC fields (open).
+
+### BC-3200 A text that claims more than its check verified, true only while an input was missing
+
+- **Class**: an item's ok or "fine" text states a conclusion that holds only for the inputs of its time (an input
+  always passed as not known); once a reading records the input, a reachable case contradicts the text.
+- **Seen in**: item 419 (2026-11-23): D19 called a link at 10 Mbit/s of an adapter of at most 100 Mbit/s fine ("no wired
+  link fell back to a lower speed"), and said the same of a 2.5 Gbit/s adapter at 1 Gbit/s; both unreachable while
+  item 410 passed `max_bits` as `None`.
+- **Search**: the setup-check branches on the inputs item 410 passed as not known (`rg -n "max_bits|ethernet|drive_free"
+  crates/perfy-analyze/src/advice`) and their ok sentences (`rg -n "fell back|nothing to change"
+  crates/perfy-analyze/src/advice`): D19 only; D17's new branches written for every case.
+- **Regression test**: `perfy-analyze` `advice::wired_link::tests::a_link_below_the_highest_speed_of_a_slower_adapter_is_information`
+  and `a_faster_adapter_on_a_gigabit_link_is_ok` (fail before: "no wired link fell back to a lower speed").
+- **Instances**:
+  - 2026-11-23 (item 419): D19's branch for adapters under 1 Gbit/s and its ok sentence (fixed).
+
+### BC-3201 A text that says Perfy does not record what it records
+
+- **Class**: an item text or a design note says an input is not recorded ("Perfy records how full the drive is, not its
+  size", "Perfy does not record the adapter's type or its highest speed") and stays after the input is stored, so it
+  misinforms and hides what is really missing.
+- **Seen in**: item 419 (2026-11-23): D17 and D19 (item 410's texts).
+- **Search**: `rg -n "does not record|records how full|not its size|no reading writes|not in the inventory yet|records no
+  sizes|stores only the share|stores neither|a later item" crates docs/design docs/dev` (the Learn lessons included).
+- **Regression test**: `perfy-analyze` `advice::system_volume::tests::without_a_free_space_reading_the_fill_level_is_information`
+  and `advice::wired_link::tests::a_slow_link_of_an_adapter_whose_maximum_is_unknown_is_information` (fail before: the
+  former sentences).
+- **Instances**:
+  - 2026-11-23 (item 419): D17's fill-level sentence, D19's unknown-type sentence, the module documentation of
+    `system_volume.rs`, `wired_link.rs` and `advice_cmd::wired_links`, advisor.md D17 and D19 (fixed). The Learn lessons
+    `m4/l4_3.md` ("Perfy records how full each drive is", true) and `m5/l5_3.md` (conditional on the source): fine.
+
+### BC-3202 A count written in the plural whatever its value
+
+- **Class**: a sentence writes `"{n} more things are ..."` with a count that can be 1 ("1 more wired adapters run").
+- **Seen in**: item 419 (2026-11-23): D19's summary with two slow adapters.
+- **Search**: `rg -n "\{[^}]*\} more [a-z]+s " crates --glob '!*_tests.rs'`.
+- **Regression test**: `perfy-analyze` `advice::wired_link::tests::a_second_slow_adapter_is_counted` (fails before: "1
+  more wired adapters run below their highest speed").
+- **Instances**:
+  - 2026-11-23 (item 419): D19 (fixed). Open, outside the item's files: `perfy` `ui/pages/compare.rs:958` ("{} more
+    events of the last 30 days are not listed") and `ui/pages/sessions.rs:1011` ("{} more episodes are not listed"),
+    both reachable with a count of 1; `perfy-collector` `analytics.rs:764` ("series", singular and plural): fine.
+
+### BC-3203 A rounded amount that rounding moves across the threshold it was compared with
+
+- **Class**: a text shows an amount rounded to nearest next to a threshold it was compared with exactly, so the shown
+  value can sit on the threshold's other side ("2.96 GB" written "3.0 GB free" beside "less than 3 GB").
+- **Seen in**: item 419 (2026-11-23), built against it: D17 writes the free space rounded down and an amount to free
+  rounded up, so each statement stays true.
+- **Search**: the amounts the setup checks print beside their thresholds (`rg -n "gib_text|\{:\.0\} MiB|\{:\.1\} GB"
+  crates/perfy-analyze/src/advice`): D12's reservation under 1 GiB in whole MiB rounded to nearest (`cpu_rules.rs:113`,
+  `reserve_text`): 1023.5 MiB or more would read "1024 MiB: less than 1 GiB" (open; reservations are whole MiB, so
+  practically unreachable); D4's GiB figures are compared as ratios: fine.
+- **Regression test**: `perfy-analyze` `advice::system_volume::tests::amounts_round_toward_what_stays_true` and the
+  boundaries of `from_what_a_feature_update_needs_the_drive_is_ok`.
+- **Instances**:
+  - 2026-11-23 (item 419): D17 (built that way); D12 (open, outside the item's files).
+
+### BC-3204 A registry value that names another key without a check
+
+- **Class**: a value read from the registry (a device instance id, a driver key name) is joined into another key path
+  unchecked, so a malformed or hostile value reads a key it should not.
+- **Seen in**: item 419 (2026-11-23), built against it: the network speed list reads `Enum\<PnPInstanceId>` and
+  `Control\Class\<Driver>`, each value checked first (`inventory::instance_path`, `driver_key`).
+- **Search**: the registry reads whose key is built at run time (`rg -n "hklm_strings\(&|hklm_dword\(&|hklm_binary\(&|
+  hklm_key_strings\(&" crates`): `perfy-win` `eventlog.rs:123` (the source name is the caller's constant), `perfy-broker`
+  `settings.rs:161` (its own constant key), `perfy` `ui/tz.rs:219` (a fixed key): none built from a registry value.
+- **Regression test**: `perfy-collect` `inventory::tests::a_malformed_device_id_or_driver_key_is_refused` and
+  `any_registry_answers_give_a_listed_speed_or_none`.
+- **Instances**:
+  - 2026-11-23 (item 419): the network speed list (built that way).
+
+### BC-3206 A document that names the development PC's hardware models
+
+- **Class**: a document or a commit message describes the development PC ("this machine", "this PC", "the
+  reference desktop") by its parts' model names, PCI or chip ids or part numbers, so the public repository tells
+  which hardware its developer owns, where generic parts ("its processor", "a 16 GiB graphics card", "an NVMe SSD")
+  serve the reader.
+- **Seen in**: item 415 (2026-11-23): 267 mentions in 45 tracked documents (design documents, review notes, audits,
+  runs, PROGRESS.md, decisions.md, the changelog, AGENTS.md and this catalogue), the AIO cooler's brand and model
+  among them also where a document describes Perfy's support for it.
+- **Search**: `cargo xtask leakcheck` with the parts' model words as `doc:` lines of the private terms file
+  (publishing.md section 1); `git grep -n -i -E '<model words of the machine profile>' -- '*.md'`; the parentheses
+  after "this machine", "this PC", "the development PC" and "the reference desktop", and the examples of on-screen
+  texts (PCI ids, card and drive names). Tables and facts of supported hardware keep their device names
+  (AGENTS.md section 8).
+- **Prevention**: AGENTS.md section 8; leakcheck's document terms (`doc:` lines, `leak::is_document`), checked by
+  every gate and by the commit-msg hook.
+- **Regression test**: `xtask` `leak::tests::a_document_term_is_found_in_documents_only`,
+  `a_commit_message_is_checked_for_document_terms`, `documents_are_markdown_and_text_files_outside_test_data`
+  (default tier); the gate's leakcheck step once the terms are listed.
+- **Instances**:
+  - 2026-11-23 (item 415): 267 mentions in 45 documents (fixed); the generated metric catalogue keeps the cooler
+    source's identifier and entity key (open, BC-3207).
+
+### BC-3207 A code identifier or test name named after one hardware product
+
+- **Class**: a source identifier, entity key, module, test group or test is named after a vendor's product (the
+  development PC's cooler or processor) instead of its role, so every document, generated table and commit message
+  that cites it names the product.
+- **Seen in**: item 415 (2026-11-23), the document cleanup: the cooler source's identifier and entity key in the
+  generated metric catalogue, the cooler module, its nextest group and eight test names, and two test names with
+  the processor model, all cited by documents.
+- **Search**: `git grep -n -i -E 'fn [a-z0-9_]*(<model words>)' -- '*.rs'`; `git ls-files | grep -i -E
+  '<model words>'`; the group names of `.config/nextest.toml`; the descriptions of `perfy_model::metrics::METRICS`.
+- **Prevention**: an identifier names the role (cooler, AIO, board sensor chip); a product name lives in a data
+  table (the cooler module's model list, the CPU facts) and in the on-screen text read from it.
+- **Regression test**: none yet (the renames are open).
+- **Instances**:
+  - 2026-11-23 (item 415), open: the cooler's source identifier and entity key (perfy-model metrics and identity,
+    perfy-collector `agent_cooler.rs`, perfy-wire agent protocol; stored and wire: needs a migration of series
+    keys); the cooler module of `perfy_model::board` and the nextest group `hid-...` in `.config/nextest.toml`
+    (no test assigned); tests in `crates/perfy-agent/src/cooler.rs` (3), `crates/perfy-model/src/board_tests.rs`
+    (2), `crates/perfy-win/src/hid.rs` (1), `crates/perfy/src/ui/support.rs` (1), `crates/perfy/tests/ui_now.rs`
+    (1); with the processor model, `crates/perfy-collect/src/providers/cpu_layout_tests.rs` (1, hw tier) and
+    `crates/perfy-analyze/src/advice/cpus_tests.rs` (1). Fixture files named after supported CPUs are test data.
+
+### BC-3208 A publication path that checks fewer private values than the commit-time check
+
+- **Class**: a path that publishes or packages the work reads only the machine identifiers while the gate, the
+  commit-msg hook, `cargo xtask snapshot` and `leakcheck --artefacts` also read the private terms, so a term added
+  to the terms file after a commit was made is never applied to that commit before it is published.
+- **Seen in**: item 415 (2026-11-23), while adding document terms: `snapshot --replay` (`xtask/src/replay.rs`,
+  item 195) calls `leak::read_identifiers`; the private terms (item 194b) came 41 minutes later and were wired
+  into `snapshot` only, while publishing.md sections 1 and 5 describe the replay's check as the leak check with
+  the terms. `cargo xtask msi` step 7 (`xtask/src/msi.rs`) also reads identifiers only.
+- **Search**: `rg -n "read_identifiers(_and_terms)?" xtask/src`: leakcheck, `--message`, `--artefacts` and
+  `snapshot` read the terms; `replay` and `msi` do not; `scrub` reads identifiers by design (it replaces
+  identifiers in fixtures).
+- **Prevention**: every publication and packaging path takes `read_identifiers_and_terms`; document terms then
+  apply through `files_problems` and `message_problems` as at commit time, and `check_artefacts` drops them.
+- **Regression test**: none yet (open, outside this track's files).
+- **Instances**:
+  - 2026-11-23 (item 415), open: `xtask/src/replay.rs:606` and `xtask/src/msi.rs:1042` (see section 3, "Timing").
+
