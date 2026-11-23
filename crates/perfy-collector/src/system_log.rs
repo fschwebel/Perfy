@@ -12,6 +12,14 @@
 //! read twice once). The first read ever covers the last [`FIRST_READ_DAYS`] days, or the log's oldest record when
 //! it is younger.
 //!
+//! Coverage (R412-F01): such a read first reads the log's oldest record, since the log holds nothing before it. When
+//! that record is later than the covered end less the margin (a log cleared or overwritten while the collector did not
+//! read it: the records between are gone), or that time is more than [`FIRST_READ_DAYS`] days back (further than a
+//! read reaches), the coverage restarts at the read's start ([`Batch::restart`]) instead of going on from its stored
+//! start, so that D15 and the stability watch never count as read a time whose records nobody read. A first read
+//! restarts it too (it replaces a stored coverage it does not continue), and a log that holds no record covers no time
+//! before the poll.
+//!
 //! Period (5 min, sample group 5): the Advice reads these events per UTC day, and the stability watch and the setup
 //! check over 14 and 30 days, so minutes of delay change no conclusion; after an unexpected restart the events reach
 //! the store within 5 minutes of the collector's start. A poll costs the event log service about 1 to 20 ms (the seek
@@ -21,13 +29,18 @@
 //!
 //! A read is bounded ([`MAX_PER_READ`] events, [`READ_BUDGET`]); a flood is read [`MAX_PER_READ`] events a poll from
 //! the position, and the store keeps at most `MAX_PER_KIND_DAY` events of one kind per UTC day. An event whose time is
-//! before 2000 or more than a day after the tick is refused as absurd. A hang is the lane watchdog's: the call is
-//! given up after 60 s (`Unavailable{Hung}`), and the other sources keep sampling on their lanes.
+//! before 2000 or more than a day after the tick is refused as absurd. A poll is bounded too (R412-F05): its reads (at
+//! most four) and its waits for the store (at most two) share one deadline, [`POLL_BUDGET`] after the poll starts,
+//! each given the time left (at most [`READ_BUDGET`] or [`STORE_WAIT`]), and a poll whose time ran out ends
+//! `Transient` before its next call, so that it ends below the lane's 60 s hard limit. `EvtQuery`, `EvtSeek` and
+//! `EvtRender` have no time limit of their own: a call that hangs is the lane watchdog's, given up after 60 s
+//! (`Unavailable{Hung}`), and the other sources keep sampling on their lanes.
 //!
 //! Failures (AGENTS.md section 15): a refused read (the System log's access list does not admit the account) makes
 //! the source `Unavailable{NeedsElevation}`, an absent channel `Unavailable{NotPresent}`, a filter the event log
-//! service refuses `Unavailable{NotSupported}`; a service that cannot be reached, a time-out or a store that does not
-//! take the batch is `Transient`, and the batch is sent again at the next poll. Nothing stops the collector's start.
+//! service refuses `Unavailable{NotSupported}`; a service that cannot be reached, a time-out, a poll whose time ran
+//! out or a store that does not take the batch is `Transient`, and a batch read is sent again at the next poll.
+//! Nothing stops the collector's start.
 
 #![deny(
     clippy::indexing_slicing,
@@ -44,7 +57,7 @@ use perfy_store::system_event::{Batch, EventRow, Position, ReaderState, Stored};
 use perfy_store::writer_thread::FrameSender;
 use perfy_win::systemlog::{self, Read, Record};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Source name of the System-log reader.
 pub const SOURCE: &str = "eventlog";
@@ -58,6 +71,10 @@ pub const MAX_PER_READ: usize = 2048;
 pub const READ_BUDGET: Duration = Duration::from_secs(20);
 /// How long a poll waits for the store's commit of its batch.
 pub const STORE_WAIT: Duration = Duration::from_secs(10);
+/// The time a whole poll may take (R412-F05): its reads and its waits for the store share it, each given the time
+/// left. 15 s below the lane's 60 s hard limit, for the parts of a call that have no time limit (`EvtQuery`,
+/// `EvtSeek`, `EvtRender`).
+pub const POLL_BUDGET: Duration = Duration::from_secs(45);
 /// The time read again before the end of the covered time when the position is lost (an event logged with a time
 /// slightly before the end of the previous read).
 pub const MARGIN_US: i64 = 600_000_000;
@@ -66,24 +83,62 @@ const DAY_US: i64 = 86_400_000_000;
 /// 2000-01-01T00:00:00Z: an event time before it is absurd.
 const EARLIEST_US: i64 = 946_684_800_000_000;
 
-/// The event log reads of [`SystemLogProvider`]: the System log on Windows ([`WinLog`]), or a script in tests.
+/// The event log reads of [`SystemLogProvider`]: the System log on Windows ([`WinLog`]), or a script in tests. Each
+/// call waits for events at most `budget`.
 pub trait LogOs: Send {
     /// The newest record of the log (`None`: the log holds none).
-    fn newest(&mut self) -> Result<Option<Record>, perfy_win::Error>;
+    fn newest(&mut self, budget: Duration) -> Result<Option<Record>, perfy_win::Error>;
     /// The records matching `query` after the record ID `after` (0: from the oldest), at most `max`.
-    fn read(&mut self, query: &str, after: u64, max: usize) -> Result<Read, perfy_win::Error>;
+    fn read(
+        &mut self,
+        query: &str,
+        after: u64,
+        max: usize,
+        budget: Duration,
+    ) -> Result<Read, perfy_win::Error>;
 }
 
 /// [`LogOs`] on this PC's System log.
 pub struct WinLog;
 
 impl LogOs for WinLog {
-    fn newest(&mut self) -> Result<Option<Record>, perfy_win::Error> {
-        systemlog::newest(systemlog::SYSTEM, READ_BUDGET)
+    fn newest(&mut self, budget: Duration) -> Result<Option<Record>, perfy_win::Error> {
+        systemlog::newest(systemlog::SYSTEM, budget)
     }
 
-    fn read(&mut self, query: &str, after: u64, max: usize) -> Result<Read, perfy_win::Error> {
-        systemlog::read(systemlog::SYSTEM, query, after, max, READ_BUDGET)
+    fn read(
+        &mut self,
+        query: &str,
+        after: u64,
+        max: usize,
+        budget: Duration,
+    ) -> Result<Read, perfy_win::Error> {
+        systemlog::read(systemlog::SYSTEM, query, after, max, budget)
+    }
+}
+
+/// The end of a poll's time ([`POLL_BUDGET`] after its start, R412-F05).
+#[derive(Debug, Clone, Copy)]
+struct Deadline(Option<Instant>);
+
+impl Deadline {
+    fn after(budget: Duration) -> Deadline {
+        Deadline(Instant::now().checked_add(budget))
+    }
+
+    /// The time `what` may take: what is left of the poll, at most `cap` (`cap` alone when the end of the poll is
+    /// beyond `Instant`'s range); `Transient` when nothing is left, so that the call is not made.
+    fn left(self, cap: Duration, what: &str) -> Result<Duration, ProviderError> {
+        let left = self
+            .0
+            .map_or(cap, |end| end.saturating_duration_since(Instant::now()))
+            .min(cap);
+        if left.is_zero() {
+            return Err(ProviderError::Transient(format!(
+                "System log: the poll's time ran out before {what}"
+            )));
+        }
+        Ok(left)
     }
 }
 
@@ -214,6 +269,7 @@ pub struct SystemLogProvider {
     /// A batch the store did not take, sent again at the next poll before any read.
     pending: Option<Batch>,
     store_wait: Duration,
+    poll_budget: Duration,
     counts: Counts,
 }
 
@@ -231,6 +287,7 @@ impl SystemLogProvider {
             state: ReaderState::default(),
             pending: None,
             store_wait: STORE_WAIT,
+            poll_budget: POLL_BUDGET,
             counts: Counts::default(),
         }
     }
@@ -242,18 +299,44 @@ impl SystemLogProvider {
         self
     }
 
+    /// The same with another time for a whole poll (the tests' slow event log).
+    #[cfg(test)]
+    pub fn with_poll_budget(mut self, budget: Duration) -> SystemLogProvider {
+        self.poll_budget = budget;
+        self
+    }
+
     #[cfg(test)]
     pub fn counts(&self) -> Counts {
         self.counts
     }
 
-    /// Sends `batch` to the store; on success the state follows it, on failure it is kept for the next poll.
-    fn send(&mut self, sender: &FrameSender, batch: Batch) -> Result<(), ProviderError> {
-        match sender.try_system_events(batch.clone(), self.store_wait) {
+    /// Sends `batch` to the store, waiting for its commit at most the poll's time left; on success the state follows
+    /// it (replaced by a batch that restarts the coverage), on failure it is kept for the next poll.
+    fn send(
+        &mut self,
+        sender: &FrameSender,
+        batch: Batch,
+        deadline: Deadline,
+    ) -> Result<(), ProviderError> {
+        let wait = match deadline.left(self.store_wait, "the store's commit") {
+            Ok(wait) => wait,
+            Err(e) => {
+                self.pending = Some(batch);
+                return Err(e);
+            }
+        };
+        match sender.try_system_events(batch.clone(), wait) {
             Ok(stored) => {
-                self.state.from = Some(self.state.from.map_or(batch.from, |f| f.min(batch.from)));
-                self.state.until =
-                    Some(self.state.until.map_or(batch.until, |u| u.max(batch.until)));
+                if batch.restart {
+                    self.state.from = Some(batch.from);
+                    self.state.until = Some(batch.until);
+                } else {
+                    self.state.from =
+                        Some(self.state.from.map_or(batch.from, |f| f.min(batch.from)));
+                    self.state.until =
+                        Some(self.state.until.map_or(batch.until, |u| u.max(batch.until)));
+                }
                 if batch.position.is_some() {
                     self.state.position = batch.position;
                 }
@@ -276,63 +359,108 @@ impl SystemLogProvider {
         &mut self,
         position: Position,
         newest: Option<&Record>,
+        deadline: Deadline,
     ) -> Result<bool, ProviderError> {
         if position.record == 0 || newest.is_none_or(|n| n.record_id < position.record) {
             return Ok(false);
         }
+        let what = "the record of the last read";
         let at = self
             .os
-            .read("*", position.record.saturating_sub(1), 1)
-            .map_err(|e| error_status("the record of the last read", &e))?;
+            .read(
+                "*",
+                position.record.saturating_sub(1),
+                1,
+                deadline.left(READ_BUDGET, what)?,
+            )
+            .map_err(|e| error_status(what, &e))?;
         Ok(at.records.first().is_some_and(|r| {
             r.record_id == position.record && micros_of(r.time_created) == position.time.micros()
         }))
     }
 
-    /// One poll at `now` (see the module documentation).
-    fn poll(&mut self, sender: &FrameSender, now: Timestamp) -> Result<(), ProviderError> {
+    /// A read from the oldest record with a time condition (the first read, or a lost position): from the covered
+    /// end less [`MARGIN_US`], or the first read's days, never more than those. Returns the read, the start of the
+    /// coverage after it and whether the coverage restarts there (R412-F01, module documentation): the log holds
+    /// nothing before its oldest record, so a read that cannot reach back to the covered end less the margin leaves a
+    /// time nobody read, and the coverage starts again at the read's start.
+    fn full_read(
+        &mut self,
+        now: Timestamp,
+        first_cover: Timestamp,
+        covered: Option<(Timestamp, Timestamp)>,
+        deadline: Deadline,
+    ) -> Result<(Read, Timestamp, bool), ProviderError> {
+        self.counts.full_reads = self.counts.full_reads.saturating_add(1);
+        let resume = covered
+            .map(|(_, until)| Timestamp::from_micros(until.micros().saturating_sub(MARGIN_US)));
+        let since = resume.map_or(first_cover, |r| r.max(first_cover));
+        let what = "the oldest record";
+        let oldest = self
+            .os
+            .read("*", 0, 1, deadline.left(READ_BUDGET, what)?)
+            .map_err(|e| error_status(what, &e))?;
+        let start = match oldest.records.first() {
+            Some(o) => since.max(Timestamp::from_micros(micros_of(o.time_created))),
+            // A log that holds no record covers no earlier time.
+            None if oldest.malformed == 0 => now,
+            // An oldest record that does not render: the read's own start.
+            None => since,
+        };
+        let within_ms =
+            u64::try_from(now.micros().saturating_sub(since.micros()) / 1000).unwrap_or(0);
+        let what = "the events";
+        let read = self
+            .os
+            .read(
+                &filter(Some(within_ms)),
+                0,
+                MAX_PER_READ,
+                deadline.left(READ_BUDGET, what)?,
+            )
+            .map_err(|e| error_status(what, &e))?;
+        Ok(match (covered, resume) {
+            (Some((from, _)), Some(resume)) if start <= resume => (read, from, false),
+            _ => (read, start, true),
+        })
+    }
+
+    /// One poll at `now`, within `deadline` (see the module documentation).
+    fn poll(
+        &mut self,
+        sender: &FrameSender,
+        now: Timestamp,
+        deadline: Deadline,
+    ) -> Result<(), ProviderError> {
+        let what = "the newest record";
         let newest = self
             .os
-            .newest()
-            .map_err(|e| error_status("the newest record", &e))?;
+            .newest(deadline.left(READ_BUDGET, what)?)
+            .map_err(|e| error_status(what, &e))?;
         let first_cover = Timestamp::from_micros(
             now.micros()
                 .saturating_sub(FIRST_READ_DAYS.saturating_mul(DAY_US)),
         );
-        let continuous = match self.state.position {
-            Some(p) => self.continuous(p, newest.as_ref())?,
-            None => false,
+        let covered = self.state.from.zip(self.state.until);
+        let continuous = match (self.state.position, covered) {
+            (Some(p), Some(_)) => self.continuous(p, newest.as_ref(), deadline)?,
+            _ => false,
         };
-        let mut from = first_cover;
-        let read = if let (true, Some(p)) = (continuous, self.state.position) {
-            self.os
-                .read(&filter(None), p.record, MAX_PER_READ)
-                .map_err(|e| error_status("the new events", &e))?
-        } else {
-            self.counts.full_reads = self.counts.full_reads.saturating_add(1);
-            // From the end of what was covered (less the margin), or the first read's days; never more than those.
-            let since = self
-                .state
-                .until
-                .map_or(first_cover, |u| {
-                    Timestamp::from_micros(u.micros().saturating_sub(MARGIN_US))
-                })
-                .max(first_cover);
-            if self.state.from.is_none() {
-                // The first read covers the log's oldest record at the earliest.
-                let oldest = self
+        let (read, from, restart) = match (continuous, self.state.position, covered) {
+            (true, Some(p), Some((from, _))) => {
+                let what = "the new events";
+                let read = self
                     .os
-                    .read("*", 0, 1)
-                    .map_err(|e| error_status("the oldest record", &e))?;
-                if let Some(o) = oldest.records.first() {
-                    from = from.max(Timestamp::from_micros(micros_of(o.time_created)));
-                }
+                    .read(
+                        &filter(None),
+                        p.record,
+                        MAX_PER_READ,
+                        deadline.left(READ_BUDGET, what)?,
+                    )
+                    .map_err(|e| error_status(what, &e))?;
+                (read, from, false)
             }
-            let within_ms =
-                u64::try_from(now.micros().saturating_sub(since.micros()) / 1000).unwrap_or(0);
-            self.os
-                .read(&filter(Some(within_ms)), 0, MAX_PER_READ)
-                .map_err(|e| error_status("the events", &e))?
+            _ => self.full_read(now, first_cover, covered, deadline)?,
         };
         let (events, left_out) = rows_of(&read.records, now);
         self.counts.left_out = left_out.saturating_add(read.malformed);
@@ -351,14 +479,15 @@ impl SystemLogProvider {
         };
         let batch = Batch {
             events,
-            from: self.state.from.unwrap_or(from).min(until),
+            from: from.min(until),
             until,
             position: position.map(|r| Position {
                 record: r.record_id,
                 time: Timestamp::from_micros(micros_of(r.time_created)),
             }),
+            restart,
         };
-        self.send(sender, batch)
+        self.send(sender, batch, deadline)
     }
 }
 
@@ -379,6 +508,7 @@ impl Provider for SystemLogProvider {
     }
 
     fn sample(&mut self, ctx: &TickCtx, _out: &mut FrameWriter) -> Result<(), ProviderError> {
+        let deadline = Deadline::after(self.poll_budget);
         if let Some(a) = self.link.take() {
             self.sender = Some(a.sender);
             self.state = a.state;
@@ -389,9 +519,9 @@ impl Provider for SystemLogProvider {
             ));
         };
         if let Some(batch) = self.pending.take() {
-            self.send(&sender, batch)?;
+            self.send(&sender, batch, deadline)?;
         }
-        self.poll(&sender, ctx.tick)
+        self.poll(&sender, ctx.tick, deadline)
     }
 }
 

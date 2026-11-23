@@ -53,6 +53,8 @@ enum Answer {
     Fail(perfy_win::Error),
     /// Blocks until the test drops the sender (or sends), after telling it that the call started.
     Hang(mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>),
+    /// Answers from the log after this long, whatever its budget (as `EvtQuery`, which has no time limit).
+    Slow(Duration),
 }
 
 /// A System log in memory: `*` reads every record, the source's filter the seven events (and, with its time
@@ -63,6 +65,8 @@ struct FakeLog {
     now: Arc<Mutex<i64>>,
     answer: Arc<Mutex<Answer>>,
     calls: Arc<Mutex<Vec<String>>>,
+    /// The budget each call was given, in call order.
+    budgets: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl FakeLog {
@@ -72,7 +76,12 @@ impl FakeLog {
             now: Arc::new(Mutex::new(NOW)),
             answer: Arc::new(Mutex::new(Answer::Log)),
             calls: Arc::new(Mutex::new(Vec::new())),
+            budgets: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn budgets(&self) -> Vec<Duration> {
+        std::mem::take(&mut *self.budgets.lock().unwrap())
     }
 
     fn set(&self, answer: Answer) {
@@ -97,18 +106,29 @@ impl FakeLog {
                 let _ = release.lock().unwrap().recv();
                 Err(perfy_win::Error::Timeout { api: "EvtNext" })
             }
+            Answer::Slow(took) => {
+                std::thread::sleep(took);
+                Ok(())
+            }
         }
     }
 }
 
 impl LogOs for FakeLog {
-    fn newest(&mut self) -> Result<Option<Record>, perfy_win::Error> {
+    fn newest(&mut self, budget: Duration) -> Result<Option<Record>, perfy_win::Error> {
         self.calls.lock().unwrap().push("newest".to_owned());
+        self.budgets.lock().unwrap().push(budget);
         self.answer()?;
         Ok(self.records.lock().unwrap().last().cloned())
     }
 
-    fn read(&mut self, query: &str, after: u64, max: usize) -> Result<Read, perfy_win::Error> {
+    fn read(
+        &mut self,
+        query: &str,
+        after: u64,
+        max: usize,
+        budget: Duration,
+    ) -> Result<Read, perfy_win::Error> {
         let kind = if query == "*" {
             "all"
         } else if query.contains("timediff") {
@@ -120,6 +140,7 @@ impl LogOs for FakeLog {
             .lock()
             .unwrap()
             .push(format!("{kind} after {after}"));
+        self.budgets.lock().unwrap().push(budget);
         self.answer()?;
         let within_us = query
             .split("<= ")
@@ -225,13 +246,13 @@ fn the_filter_names_each_provider_with_its_event_id() {
 fn os_the_filter_reads_this_pcs_system_log() {
     let mut log = WinLog;
     let newest = log
-        .newest()
+        .newest(READ_BUDGET)
         .expect("the newest record")
         .expect("a System log holds records");
     assert!(newest.record_id > 0);
     let within = u64::try_from(FIRST_READ_DAYS * DAY_US / 1000).expect("ms");
     let read = log
-        .read(&filter(Some(within)), 0, MAX_PER_READ)
+        .read(&filter(Some(within)), 0, MAX_PER_READ, READ_BUDGET)
         .expect("the service accepts the filter");
     assert_eq!(read.malformed, 0);
     for r in &read.records {
@@ -243,7 +264,7 @@ fn os_the_filter_reads_this_pcs_system_log() {
         );
     }
     let after = log
-        .read(&filter(None), newest.record_id, MAX_PER_READ)
+        .read(&filter(None), newest.record_id, MAX_PER_READ, READ_BUDGET)
         .expect("a read after the newest record");
     assert!(after.records.iter().all(|r| r.record_id > newest.record_id));
 }
@@ -307,9 +328,20 @@ fn the_coverage_starts_at_the_oldest_record_of_a_younger_log() {
     store.shutdown().expect("shutdown");
 }
 
+/// The stored coverage (`system_log/from` and `system_log/until`), from NOW.
+fn coverage(dir: &TestDir, store: &WriterHandle) -> (Option<i64>, Option<i64>) {
+    let (_, state) = stored(dir, store);
+    (
+        state.from.map(|t| t.micros() - NOW),
+        state.until.map(|t| t.micros() - NOW),
+    )
+}
+
 /// A service restart resumes at the stored position; a log cleared since (the record at the position is gone, or
 /// another record has its ID) is read again from its oldest record, from the end of the covered time less the
-/// margin, and its events are stored although their record IDs were used before.
+/// margin, and its events are stored although their record IDs were used before. The coverage restarts at the
+/// cleared log's oldest record (R412-F01): the time between the last read and the clear, whose records are gone, is
+/// never counted as read, and the Advice's window holds only the read after the last clear.
 #[test]
 fn a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again() {
     let (dir, store) = store("eventlog-cleared");
@@ -324,12 +356,25 @@ fn a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again() {
     log.calls();
     sample(&mut p, NOW + 300 * S).expect("after a restart");
     assert_eq!(log.calls(), ["newest", "all after 1", "events after 2"]);
+    assert_eq!(
+        coverage(&dir, &store),
+        (Some(-HOUR), Some(300 * S)),
+        "the read after the position continues the coverage"
+    );
     // The log is cleared: its records start again at 1 with later times, fewer than the position (3), which no read
     // needs to look at.
     *log.records.lock().unwrap() = vec![other(1, NOW + 400 * S), restart(2, NOW + 500 * S)];
     *log.now.lock().unwrap() = NOW + 600 * S;
     sample(&mut p, NOW + 600 * S).expect("after a clear");
-    assert_eq!(log.calls(), ["newest", "events within after 0"]);
+    assert_eq!(
+        coverage(&dir, &store),
+        (Some(400 * S), Some(600 * S)),
+        "the coverage restarts at the cleared log's oldest record"
+    );
+    assert_eq!(
+        log.calls(),
+        ["newest", "all after 0", "events within after 0"]
+    );
     // Cleared again, and grown past the position (2): the record of that ID has another time.
     *log.records.lock().unwrap() = vec![
         other(1, NOW + 700 * S),
@@ -338,9 +383,15 @@ fn a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again() {
     ];
     *log.now.lock().unwrap() = NOW + 900 * S;
     sample(&mut p, NOW + 900 * S).expect("after a second clear");
+    assert_eq!(coverage(&dir, &store), (Some(700 * S), Some(900 * S)));
     assert_eq!(
         log.calls(),
-        ["newest", "all after 1", "events within after 0"]
+        [
+            "newest",
+            "all after 1",
+            "all after 0",
+            "events within after 0"
+        ]
     );
     let (rows, state) = stored(&dir, &store);
     assert_eq!(
@@ -358,6 +409,170 @@ fn a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again() {
         2,
         "the two clears (the first read was the first source's)"
     );
+    // The Advice's 30 days: from the last clear's oldest record, with the stop error read after it only.
+    let view = perfy_store::view::StoreView::open(&dir.join("perfy.db")).expect("view");
+    let w = view
+        .system_log(
+            Timestamp::from_micros(NOW + 900 * S - 30 * 24 * HOUR),
+            Timestamp::from_micros(NOW + 900 * S),
+        )
+        .expect("window")
+        .expect("covered");
+    assert_eq!(
+        (w.from.micros() - NOW, w.to.micros() - NOW),
+        (700 * S, 900 * S)
+    );
+    let kinds: Vec<(u8, u32)> = w.days.iter().map(|d| (d.kind, d.count)).collect();
+    assert_eq!(kinds, [(5, 1)]);
+    store.shutdown().expect("shutdown");
+}
+
+/// R412-F01 from the source to the Advice: the reader covered 25 to 20 days back (an unexpected restart 21 days
+/// back), then the collector did not read while a stop error was logged 10 days back and the log was cleared 2 days
+/// back (Windows writes the clear's own record first). The poll after it restarts the coverage at that record: D15
+/// and the Inputs paragraph state the 2 days the log still holds, never the time whose records are gone, and the
+/// restart read before the clear is outside the span stated.
+#[test]
+fn a_log_cleared_while_it_was_not_read_is_never_stated_as_read() {
+    use perfy_analyze::advice::{Check, RuleId, State};
+    let (dir, store) = store("eventlog-cleared-advice");
+    let log = FakeLog::new(vec![
+        other(1, NOW - 25 * 24 * HOUR),
+        restart(2, NOW - 21 * 24 * HOUR),
+        other(3, NOW - 20 * 24 * HOUR - HOUR),
+    ]);
+    *log.now.lock().unwrap() = NOW - 20 * 24 * HOUR;
+    let mut p = source(&log, &store, ReaderState::default());
+    sample(&mut p, NOW - 20 * 24 * HOUR).expect("the first read");
+    let (_, state) = stored(&dir, &store);
+    drop(p);
+    // The stop error of 10 days back went with the clear: the log holds the clear's record only.
+    *log.records.lock().unwrap() = vec![other(1, NOW - 2 * 24 * HOUR)];
+    *log.now.lock().unwrap() = NOW;
+    let mut p = source(&log, &store, state);
+    sample(&mut p, NOW).expect("the poll after the clear");
+    store.flush().expect("flush");
+    let view = perfy_store::view::StoreView::open(&dir.join("perfy.db")).expect("view");
+    let advice = crate::advice_cmd::evaluate(&view, Timestamp::from_micros(NOW)).expect("advice");
+    let d15 = advice
+        .day0
+        .item(RuleId::D15, Check::DayZero)
+        .expect("D15")
+        .clone();
+    assert!(
+        d15.summary.starts_with(
+            "The System log records no stop error, fatal hardware error, unexpected restart or graphics driver \
+             reset from 2026-10-30 to 2026-11-01."
+        ),
+        "{}",
+        d15.summary
+    );
+    assert_eq!(d15.state, State::Ok);
+    assert!(
+        advice
+            .inputs
+            .contains("System log from 2026-10-30T00:00:00Z to 2026-11-01T00:00:00Z: 0 event(s)"),
+        "{}",
+        advice.inputs
+    );
+    store.shutdown().expect("shutdown");
+}
+
+/// A position that no longer matches (here another time at its record ID) while the log still holds the records
+/// from before the covered end less the margin: the read from that time leaves no gap, so the coverage goes on from
+/// its start (R412-F01 changes nothing here).
+#[test]
+fn a_lost_position_whose_log_reaches_back_to_the_covered_end_keeps_the_coverage() {
+    let (dir, store) = store("eventlog-lost-kept");
+    let log = FakeLog::new(vec![
+        other(1, NOW - 2 * HOUR),
+        restart(2, NOW - 30 * 60 * S),
+    ]);
+    let mut p = source(&log, &store, ReaderState::default());
+    sample(&mut p, NOW).expect("the first read");
+    log.records.lock().unwrap()[1] = restart(2, NOW - 29 * 60 * S);
+    log.push(stop_error(3, NOW + 100 * S));
+    *log.now.lock().unwrap() = NOW + 300 * S;
+    log.calls();
+    sample(&mut p, NOW + 300 * S).expect("the read after the lost position");
+    assert_eq!(
+        log.calls(),
+        [
+            "newest",
+            "all after 1",
+            "all after 0",
+            "events within after 0"
+        ]
+    );
+    assert_eq!(coverage(&dir, &store), (Some(-2 * HOUR), Some(300 * S)));
+    let (rows, _) = stored(&dir, &store);
+    assert_eq!(rows.last(), Some(&(100 * S, 5, 3)));
+    store.shutdown().expect("shutdown");
+}
+
+/// A lost position after more than 30 days without a read: the read reaches back 30 days only, so the coverage
+/// restarts there (R412-F01, same class: the days between the covered end and the read's start were never read),
+/// even though the log still holds older records.
+#[test]
+fn a_lost_position_after_more_than_30_days_restarts_the_coverage_30_days_back() {
+    let (dir, store) = store("eventlog-lost-old");
+    let log = FakeLog::new(vec![
+        other(1, NOW - 50 * 24 * HOUR),
+        restart(2, NOW - 45 * 24 * HOUR),
+    ]);
+    *log.now.lock().unwrap() = NOW - 40 * 24 * HOUR;
+    let mut p = source(&log, &store, ReaderState::default());
+    sample(&mut p, NOW - 40 * 24 * HOUR).expect("the first read");
+    assert_eq!(
+        coverage(&dir, &store),
+        (Some(-50 * 24 * HOUR), Some(-40 * 24 * HOUR))
+    );
+    log.records.lock().unwrap()[1] = restart(2, NOW - 44 * 24 * HOUR);
+    *log.now.lock().unwrap() = NOW;
+    sample(&mut p, NOW).expect("the read 40 days later");
+    assert_eq!(coverage(&dir, &store), (Some(-30 * 24 * HOUR), Some(0)));
+    store.shutdown().expect("shutdown");
+}
+
+/// A first read with no state (a state the host could not read) on a store that holds an older coverage: the read
+/// does not continue it, so it replaces it (R412-F01, same class), instead of keeping its start across the days
+/// between its end and the read's start.
+#[test]
+fn a_first_read_replaces_a_coverage_it_does_not_continue() {
+    let (dir, store) = store("eventlog-state-lost");
+    let log = FakeLog::new(vec![
+        other(1, NOW - 60 * 24 * HOUR),
+        restart(2, NOW - 45 * 24 * HOUR),
+    ]);
+    *log.now.lock().unwrap() = NOW - 40 * 24 * HOUR;
+    let mut p = source(&log, &store, ReaderState::default());
+    sample(&mut p, NOW - 40 * 24 * HOUR).expect("the first read");
+    assert_eq!(
+        coverage(&dir, &store),
+        (Some(-60 * 24 * HOUR), Some(-40 * 24 * HOUR))
+    );
+    drop(p);
+    *log.now.lock().unwrap() = NOW;
+    let mut p = source(&log, &store, ReaderState::default());
+    sample(&mut p, NOW).expect("a first read again");
+    assert_eq!(coverage(&dir, &store), (Some(-30 * 24 * HOUR), Some(0)));
+    store.shutdown().expect("shutdown");
+}
+
+/// A log that holds no record covers no earlier time: the first read's coverage starts at the poll, not 30 days
+/// back (R412-F01, same class); once a record is written, the coverage starts at it.
+#[test]
+fn an_empty_log_covers_no_earlier_time() {
+    let (dir, store) = store("eventlog-empty");
+    let log = FakeLog::new(Vec::new());
+    let mut p = source(&log, &store, ReaderState::default());
+    sample(&mut p, NOW).expect("a read of the empty log");
+    assert_eq!(coverage(&dir, &store), (Some(0), Some(0)));
+    log.push(restart(1, NOW + 100 * S));
+    *log.now.lock().unwrap() = NOW + 300 * S;
+    sample(&mut p, NOW + 300 * S).expect("a read of its first record");
+    assert_eq!(coverage(&dir, &store), (Some(100 * S), Some(300 * S)));
+    assert_eq!(stored(&dir, &store).0, [(100 * S, 4, 1)]);
     store.shutdown().expect("shutdown");
 }
 
@@ -502,6 +717,72 @@ fn a_batch_the_store_refused_is_sent_again_first() {
     sample(&mut p, NOW + 300 * S).expect("sent again, then read");
     let (rows, _) = stored(&dir, &store);
     assert_eq!(rows, [(-HOUR, 4, 1)]);
+    store.shutdown().expect("shutdown");
+}
+
+/// R412-F05: the reads of a poll share one deadline. With an event log that takes 1.2 s a call and a poll of 2 s,
+/// the first read is given at most the poll's time, the second at most what the first left, and no third read is
+/// made: the poll ends Transient before it, with nothing stored. The next poll, with its time, reads as before, each
+/// read given at most its own budget.
+#[test]
+fn the_reads_of_a_poll_share_its_time() {
+    let (dir, store) = store("eventlog-deadline");
+    let log = FakeLog::new(vec![restart(1, NOW - HOUR)]);
+    let link = Link::default();
+    link.attach(store.sender(), ReaderState::default());
+    let poll = Duration::from_secs(2);
+    let call = Duration::from_millis(1200);
+    let mut p = SystemLogProvider::with_os(Box::new(log.clone()), link).with_poll_budget(poll);
+    log.set(Answer::Slow(call));
+    let status = sample(&mut p, NOW);
+    assert!(
+        matches!(&status, Err(ProviderError::Transient(t)) if t.contains("time ran out before the events")),
+        "{status:?}"
+    );
+    assert_eq!(log.calls(), ["newest", "all after 0"]);
+    let budgets = log.budgets();
+    assert!(
+        budgets.len() == 2 && budgets[0] <= poll && budgets[1] <= poll - call,
+        "{budgets:?}"
+    );
+    assert_eq!(stored(&dir, &store).0, []);
+    log.set(Answer::Log);
+    let mut p = p.with_poll_budget(POLL_BUDGET);
+    sample(&mut p, NOW).expect("a poll with its time");
+    assert_eq!(
+        log.calls(),
+        ["newest", "all after 0", "events within after 0"]
+    );
+    assert!(log.budgets().iter().all(|b| *b <= READ_BUDGET));
+    assert_eq!(stored(&dir, &store).0, [(-HOUR, 4, 1)]);
+    store.shutdown().expect("shutdown");
+}
+
+/// R412-F05: the wait for the store's commit shares the poll's deadline too. A writer that takes the batch and never
+/// answers holds the poll for what is left of its time, not for the store's own wait (10 s), and the batch is kept
+/// and sent first at the next poll.
+#[test]
+fn the_wait_for_the_store_shares_the_polls_time() {
+    let log = FakeLog::new(vec![restart(1, NOW - HOUR)]);
+    let link = Link::default();
+    let (silent, queue) = writer_thread::unread(4);
+    link.attach(silent, ReaderState::default());
+    let mut p = SystemLogProvider::with_os(Box::new(log.clone()), link.clone())
+        .with_poll_budget(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let status = sample(&mut p, NOW);
+    let took = started.elapsed();
+    drop(queue);
+    assert!(
+        matches!(&status, Err(ProviderError::Transient(_))),
+        "{status:?}"
+    );
+    assert!(took < STORE_WAIT / 2, "{took:?}");
+    let (dir, store) = store("eventlog-silent");
+    link.attach(store.sender(), ReaderState::default());
+    let mut p = p.with_poll_budget(POLL_BUDGET);
+    sample(&mut p, NOW + 300 * S).expect("sent again, then read");
+    assert_eq!(stored(&dir, &store).0, [(-HOUR, 4, 1)]);
     store.shutdown().expect("shutdown");
 }
 

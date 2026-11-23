@@ -30,6 +30,7 @@ fn batch(events: Vec<EventRow>, from: i64, until: i64) -> Batch {
         from: at(from),
         until: at(until),
         position: None,
+        restart: false,
     }
 }
 
@@ -82,6 +83,55 @@ fn each_event_is_stored_once_and_the_coverage_only_grows() {
                 time: at(D0 + 5 * HOUR)
             }),
         }
+    );
+}
+
+/// R412-F01: a batch that restarts the coverage replaces both marks, even with a later start and an earlier end than
+/// the stored ones; the events stored before stay (an event read again is still stored once), and the window serves
+/// the new coverage only. A later batch that continues it keeps its start again.
+#[test]
+fn a_restart_replaces_the_coverage() {
+    let (_dir, mut conn) = store("sysev-restart");
+    record(
+        &mut conn,
+        &batch(
+            vec![event(D0 + HOUR, 5, 10)],
+            D0 - 10 * 24 * HOUR,
+            D0 + 5 * HOUR,
+        ),
+    )
+    .expect("record");
+    let restart = Batch {
+        restart: true,
+        ..batch(
+            vec![event(D0 + 4 * HOUR, 4, 2)],
+            D0 + 3 * HOUR,
+            D0 + 4 * HOUR + 1,
+        )
+    };
+    assert_eq!(record(&mut conn, &restart).expect("record").stored, 1);
+    let state = reader_state(&conn).expect("state");
+    assert_eq!(
+        (state.from, state.until),
+        (Some(at(D0 + 3 * HOUR)), Some(at(D0 + 4 * HOUR + 1)))
+    );
+    assert_eq!(rows(&conn), 2, "the event read before the restart is kept");
+    let w = window(&conn, at(D0 - 30 * 24 * HOUR), at(D0 + 24 * HOUR))
+        .expect("window")
+        .expect("read");
+    assert_eq!((w.from, w.to), (at(D0 + 3 * HOUR), at(D0 + 4 * HOUR + 1)));
+    let kinds: Vec<(u8, u32)> = w.days.iter().map(|d| (d.kind, d.count)).collect();
+    assert_eq!(
+        kinds,
+        [(4, 1)],
+        "the stop error before the restart is outside"
+    );
+    record(&mut conn, &batch(Vec::new(), D0 + 2 * HOUR, D0 + 6 * HOUR)).expect("record");
+    let state = reader_state(&conn).expect("state");
+    assert_eq!(
+        (state.from, state.until),
+        (Some(at(D0 + 2 * HOUR)), Some(at(D0 + 6 * HOUR))),
+        "a batch that continues keeps the earlier of the two starts and the later end"
     );
 }
 
