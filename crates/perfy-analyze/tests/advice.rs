@@ -19,6 +19,7 @@ use perfy_analyze::advice::inputs::{
     PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog,
 };
 use perfy_analyze::advice::power_settings::{PowerReading, PowerState};
+use perfy_analyze::advice::system_volume::DriveFree;
 use perfy_analyze::advice::wired_link::WiredLink;
 use perfy_analyze::advice::{
     Advice, ChangeEvent, Check, CpuTelemetry, Inputs, NO_STEP_NOTE, PlatformFacts, RuleId,
@@ -536,6 +537,44 @@ fn a_failing_drive_energy_saver_and_a_slow_wired_link_get_the_new_setup_checks()
     assert_eq!(state(&a, RuleId::D18), State::Advised);
     assert_eq!(state(&a, RuleId::D19), State::Ok);
     golden("new-setup-checks", &a);
+}
+
+/// Item 419: with the inputs recorded, the Windows drive with 5.2 GB free is advised (a feature update can need
+/// 11 GB, as Microsoft gives it) and a wired adapter that supports up to 2.5 Gbit/s linked at 100 Mbit/s is advised
+/// with the cable and port steps; a Wi-Fi link is the primary one. The inventory holds the disk only (generic names),
+/// so the other checks lack their inputs.
+#[test]
+fn the_free_space_and_the_adapters_highest_speed_give_the_advised_checks() {
+    let items = [
+        ("disk.count", "1"),
+        ("disk.0.model", "Fixture NVMe 2TB"),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "C:"),
+        ("disk.0.system", "yes"),
+    ]
+    .iter()
+    .map(|(k, v)| Item::new(k, v).expect("valid inventory item"))
+    .collect();
+    let inventory = Snapshot::new(ts(0), items).expect("snapshot");
+    let telemetry = Telemetry {
+        network: Some(network(LinkKind::WiFi, 0, 0)),
+        drive_free: vec![DriveFree {
+            model: "Fixture NVMe 2TB".to_owned(),
+            at: Timestamp::from_secs(NOW - 120),
+            bytes: 5.2e9,
+        }],
+        wired_links: vec![WiredLink {
+            at: Timestamp::from_secs(NOW - 60),
+            bits: 100e6,
+            max_bits: Some(2.5e9),
+            ethernet: Some(true),
+        }],
+        ..Telemetry::default()
+    };
+    let a = run(Some(&inventory), &[], &telemetry, &PlatformFacts::builtin());
+    assert_eq!(state(&a, RuleId::D17), State::Advised);
+    assert_eq!(state(&a, RuleId::D19), State::Advised);
+    golden("free-space-and-link-speed", &a);
 }
 
 #[test]
@@ -1816,6 +1855,15 @@ fn random_case(rng: &mut Rng) -> Case {
         Vec::new()
     };
     let (drive_health, power_state, wired_links) = random_new_checks(rng);
+    // Item 419: D17's free space, absurd values included, on the model of the Windows disk of the pool.
+    const FREE: [f64; 9] = [0.0, 1.5e9, 2.99e9, 3e9, 7.4e9, 11e9, 412e9, f64::NAN, -1.0];
+    let drive_free = (0..rng.below(3))
+        .map(|_| DriveFree {
+            model: nvme().model,
+            at: Timestamp::from_secs(NOW - rng.range_i64(0, DAY)),
+            bytes: FREE[usize::try_from(rng.below(9)).unwrap_or(0)],
+        })
+        .collect();
     Case {
         items,
         changes,
@@ -1830,6 +1878,7 @@ fn random_case(rng: &mut Rng) -> Case {
             drive_health,
             power_state,
             wired_links,
+            drive_free,
         },
         cpu: random_cpu(rng),
     }
@@ -1919,7 +1968,10 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
                         RuleId::D13 => case.cpu.ac.is_some(),
                         RuleId::D14 => case.cpu.power_limits.is_some(),
                         RuleId::D16 => !case.telemetry.drive_health.is_empty(),
-                        RuleId::D17 => !case.telemetry.drive_writes.is_empty(),
+                        RuleId::D17 => {
+                            !case.telemetry.drive_writes.is_empty()
+                                || !case.telemetry.drive_free.is_empty()
+                        }
                         RuleId::D18 => case.telemetry.power_state.is_some(),
                         RuleId::D19 => !case.telemetry.wired_links.is_empty(),
                         _ => false,
@@ -1954,7 +2006,7 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
 #[test]
 fn rules_without_their_input_family_never_fire() {
     type Strip = fn(&mut Case);
-    let families: [(RuleId, Check, Strip); 22] = [
+    let families: [(RuleId, Check, Strip); 23] = [
         (RuleId::D1, Check::DayZero, |c| {
             c.items.retain(|i| {
                 !(i.key.starts_with("bios.")
@@ -2025,6 +2077,10 @@ fn rules_without_their_input_family_never_fire() {
         (RuleId::D19, Check::DayZero, |c| {
             c.telemetry.wired_links.clear()
         }),
+        // Item 419: without its free space, D17 states a fill level at most and never fires.
+        (RuleId::D17, Check::DayZero, |c| {
+            c.telemetry.drive_free.clear()
+        }),
     ];
     perfy_testkit::prop::check("advice-input-families", 2_000, |rng, _| {
         let base = random_case(rng);
@@ -2069,9 +2125,10 @@ fn advice_does_not_depend_on_input_order() {
         if let Some(log) = shuffled.telemetry.system_log.as_mut() {
             shuffle(rng, &mut log.days);
         }
-        // Item 410: D16's drives and D19's links.
+        // Item 410: D16's drives and D19's links; item 419: D17's free space.
         shuffle(rng, &mut shuffled.telemetry.drive_health);
         shuffle(rng, &mut shuffled.telemetry.wired_links);
+        shuffle(rng, &mut shuffled.telemetry.drive_free);
         let second = eval_case(&shuffled, shuffled.items.clone()).render();
         if first != second {
             return Err(format!("order changed the advice:\n{first}\n---\n{second}"));
@@ -2186,6 +2243,14 @@ fn absurd_inputs_never_panic_and_give_well_formed_advice() {
         for l in &mut case.telemetry.wired_links {
             l.bits =
                 [f64::MAX, f64::MIN_POSITIVE, 100e6][usize::try_from(rng.below(3)).unwrap_or(0)];
+        }
+        // Item 419: D17's free space and model.
+        for f in &mut case.telemetry.drive_free {
+            f.bytes = [f64::MAX, f64::INFINITY, -0.0, 1e300, 2e18]
+                [usize::try_from(rng.below(5)).unwrap_or(0)];
+            if rng.chance(0.3) {
+                f.model = pick(rng, ABSURD).to_owned();
+            }
         }
         let items = case.items.clone();
         let advice =

@@ -36,8 +36,9 @@ pub const WORKLOAD_DAYS: i64 = 30;
 /// D15, D4's low virtual memory warnings and the stability watch: days of System-log events read
 /// (`advice_cmd::SYSTEM_LOG_DAYS`; G-01).
 pub const SYSTEM_LOG_DAYS: i64 = 30;
-/// D17, D18 and D19 (item 410): the newest readings of the last 24 h (D11's latest fill level of the Windows disk,
-/// `advice_cmd::power_state`, `advice_cmd::wired_links`).
+/// D17, D18 and D19 (item 410): the newest readings of the last 24 h (the Windows disk's latest free space,
+/// `advice_cmd::drive_free` since item 419, else D11's latest fill level; `advice_cmd::power_state`,
+/// `advice_cmd::wired_links`).
 pub const LATEST_DAYS: i64 = 1;
 
 /// The rule, or group of rules, a lookback belongs to.
@@ -181,7 +182,7 @@ pub const LOOKBACKS: [Lookback; 17] = [
         reader: Reader::Day0(RuleId::D17),
         days: LATEST_DAYS,
         kept: Kept::Raw,
-        checks: "how full the disk that holds Windows is",
+        checks: "the free space of the disk that holds Windows",
     },
     Lookback {
         reader: Reader::Day0(RuleId::D18),

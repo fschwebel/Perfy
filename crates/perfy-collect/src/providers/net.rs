@@ -251,6 +251,52 @@ pub fn describable(i: &net::Interface) -> bool {
     keep(i) && i.oper_status == IF_OPER_STATUS_UP
 }
 
+/// IANA `ifType` of an Ethernet interface (`IF_TYPE_ETHERNET_CSMACD`, ipifcons.h).
+const IF_TYPE_ETHERNET: u32 = 6;
+/// IANA `ifType` of an IEEE 802.11 wireless interface (`IF_TYPE_IEEE80211`).
+const IF_TYPE_IEEE80211: u32 = 71;
+/// `NdisPhysicalMediumWirelessLan` (ntddndis.h): a wireless LAN through a miniport of the 802.11 interface.
+const MEDIUM_WIRELESS_LAN: i32 = 1;
+/// `NdisPhysicalMediumNative802_11`: a wireless LAN through a miniport of the Native 802.11 interface.
+const MEDIUM_NATIVE_802_11: i32 = 9;
+/// `NdisPhysicalMedium802_3`: an Ethernet (802.3) network.
+const MEDIUM_802_3: i32 = 14;
+
+/// The kind of a network interface, as the inventory writes it (`net.N.kind`, item 419, sensors.md section 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// An Ethernet interface over an Ethernet (802.3) medium: a network cable.
+    Wired,
+    /// An IEEE 802.11 interface, or one over a wireless LAN medium.
+    WiFi,
+    /// Any other: Bluetooth, mobile broadband, an Ethernet interface over another or an unspecified medium.
+    Other,
+}
+
+impl Kind {
+    /// The inventory value: `wired`, `wifi` or `other`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Kind::Wired => "wired",
+            Kind::WiFi => "wifi",
+            Kind::Other => "other",
+        }
+    }
+}
+
+/// The kind of an interface row from its `Type` (the IANA `ifType`) and its `PhysicalMediumType` (Microsoft Learn,
+/// "MIB_IF_ROW2 structure (netioapi.h)", read 2026-11-23: 6 "An Ethernet network interface", 71 "An IEEE 802.11
+/// wireless network interface"; media 1 and 9, wireless LAN through the 802.11 and the Native 802.11 interfaces, 14
+/// "an Ethernet (802.3) network"). A wireless medium decides first: a wireless LAN driver may present its interface as
+/// Ethernet. Values no row has are other, never wired.
+pub fn kind(if_type: u32, physical_medium: i32) -> Kind {
+    match (if_type, physical_medium) {
+        (IF_TYPE_IEEE80211, _) | (_, MEDIUM_WIRELESS_LAN | MEDIUM_NATIVE_802_11) => Kind::WiFi,
+        (IF_TYPE_ETHERNET, MEDIUM_802_3) => Kind::Wired,
+        _ => Kind::Other,
+    }
+}
+
 /// The series of one described interface from its current row. A row that is no longer operational gives
 /// invalid samples without a flag (no traffic is not zero traffic, BC-08); its counters still become the
 /// previous read, so the first sample after it comes back up is valid.
@@ -1426,5 +1472,70 @@ mod tests {
             "net: {} described, {present_down} present hardware rows down",
             p.ifaces.len()
         );
+    }
+
+    // --- kind (item 419) ---------------------------------------------------------------------------------
+
+    /// Item 419: an Ethernet interface over Ethernet is wired, an 802.11 interface or a wireless LAN medium is Wi-Fi
+    /// (a wireless medium decides first), anything else is other.
+    #[test]
+    fn the_kind_follows_the_interface_type_and_the_physical_medium() {
+        assert_eq!(kind(6, 14), Kind::Wired);
+        assert_eq!(kind(71, 9), Kind::WiFi);
+        assert_eq!(kind(71, 0), Kind::WiFi, "an 802.11 interface");
+        assert_eq!(
+            kind(6, 1),
+            Kind::WiFi,
+            "a wireless LAN driver that presents Ethernet"
+        );
+        assert_eq!(kind(6, 9), Kind::WiFi);
+        assert_eq!(kind(6, 10), Kind::Other, "Bluetooth");
+        assert_eq!(kind(6, 0), Kind::Other, "an unspecified medium");
+        assert_eq!(kind(243, 8), Kind::Other, "mobile broadband");
+        assert_eq!(
+            kind(wifi_row(1, 0).if_type, wifi_row(1, 0).physical_medium),
+            Kind::WiFi
+        );
+        assert_eq!(
+            [Kind::Wired, Kind::WiFi, Kind::Other].map(Kind::text),
+            ["wired", "wifi", "other"]
+        );
+    }
+
+    /// AGENTS.md §15: values no interface row has (any type, any medium, negative media) are a kind, never a panic,
+    /// and only the Ethernet type over the Ethernet medium is wired.
+    #[test]
+    fn any_type_and_medium_give_a_kind() {
+        check("net-kind", 20_000, |rng, _| {
+            let if_type = match rng.below(3) {
+                0 => [6, 71, 0, 1, 24, 131, 243][rng.below(7) as usize],
+                1 => u32::MAX - rng.below(4) as u32,
+                _ => rng.below(u64::from(u32::MAX)) as u32,
+            };
+            let medium = match rng.below(3) {
+                0 => [0, 1, 9, 10, 14, 19, -1][rng.below(7) as usize],
+                1 => i32::MIN + rng.below(4) as i32,
+                _ => rng.below(u64::from(u32::MAX)) as u32 as i32,
+            };
+            let k = kind(if_type, medium);
+            let wired = if_type == 6 && medium == 14;
+            if (k == Kind::Wired) != wired {
+                return Err(format!("{if_type} {medium}: {k:?}"));
+            }
+            Ok(())
+        });
+    }
+
+    /// This machine: every present hardware interface gets a kind; prints the kinds (no names).
+    #[test]
+    fn os_every_present_interface_gets_a_kind() {
+        let table = net::interfaces().unwrap();
+        let kinds: Vec<&str> = table
+            .iter()
+            .filter(|t| keep(t))
+            .map(|t| kind(t.if_type, t.physical_medium).text())
+            .collect();
+        eprintln!("net kinds of the present hardware interfaces: {kinds:?}");
+        assert!(kinds.iter().all(|k| ["wired", "wifi", "other"].contains(k)));
     }
 }

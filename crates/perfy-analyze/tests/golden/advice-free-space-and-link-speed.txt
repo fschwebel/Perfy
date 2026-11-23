@@ -1,0 +1,118 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+19 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+
+D17 Free space on the Windows drive: advised (Info, free, confidence high)
+  The Windows drive (C:) has 5.2 GB free at the latest readings (the median of the 15 min to 2026-10-04 11:58 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB or more for a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them, so a feature update can need more than is free. Confidence high: the free space is read from Windows every minute.
+  Evidence:
+    - inventory disk.0.system: yes
+    - inventory disk.0.model: Fixture NVMe 2TB
+    - inventory disk.0.volumes: C:
+    - telemetry disk.free of Fixture NVMe 2TB: 5.2 GB (the median of the 15 min to 2026-10-04 11:58 UTC)
+  Actions:
+    1. Free at least 5.8 GB on the Windows drive (C:) for a feature update: in Settings, System, Storage, select Cleanup recommendations, review the suggested files and select Clean up.
+    2. Turn on Storage Sense on the same page, so that Windows removes temporary files on its own.
+  Notes:
+    - Where Windows keeps reserved storage for updates, an update uses it before the free space; Perfy does not read whether this PC has some.
+
+D19 Wired network speed: advised (Info, free, confidence high)
+  A wired Ethernet adapter that supports up to 2.5 Gbit/s is linked at 100 Mbit/s (latest reading 2026-10-04 11:59 UTC): a wired link falls back to 100 Mbit/s or 10 Mbit/s when its cable is damaged or has fewer than the four working pairs that 1 Gbit/s needs, or when a port at either end is slower. Confidence high: the link speed is read from Windows.
+  Evidence:
+    - telemetry net.link.rx: 100 Mbit/s at 2026-10-04 11:59 UTC; the adapter supports up to 2.5 Gbit/s; wired Ethernet
+  Actions:
+    1. Replace the network cable with one labelled Cat 5e or better (Cat 6 preferred), and check that both plugs click into place.
+    2. If the link stays slow, plug the cable into another port of the router or switch, one that supports 1 Gbit/s, and switch the router or switch off and on again. Leave the adapter's speed setting on Auto Negotiation.
+  Ceiling: Transfers through this link at most 10 times as fast (1 Gbit/s against 100 Mbit/s), an upper bound: a connection to the Internet that is slower than the link gains nothing.
+
+D7 Network link: ok (Info, free, confidence high)
+  The PC uses Wi-Fi, and the link was never weak while the network limited the PC between 2026-09-04 and 2026-10-04: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  Evidence:
+    - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
+    - telemetry net.wifi.rssi: median -58 dBm
+    - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+
+D1 BIOS update: insufficient evidence (Info, free)
+  The BIOS and microcode cannot be compared with known releases.
+  Missing:
+    - inventory bios.date
+    - inventory board.product
+    - inventory cpu.microcode
+
+D2 Memory profile: insufficient evidence (Info, free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D3 Resizable BAR: insufficient evidence (Info, free)
+  No GPU is in the inventory.
+  Missing:
+    - inventory gpu.<i>.bar_max
+    - inventory gpu.<i>.resizable_bar
+
+D4 Commit pressure: insufficient evidence (Info, free)
+  No memory telemetry is stored.
+  Missing:
+    - telemetry mem.commit, mem.commit.limit, mem.available, mem.total
+
+D6 SMR hard disk and SATA link: insufficient evidence (Info, free)
+  No disk health telemetry is stored.
+  Missing:
+    - telemetry disk health (disk.crc_errors and disk models)
+
+D8 PATH folder permissions: insufficient evidence (Info, free)
+  The permissions of the machine PATH folders are not in the inventory.
+  Missing:
+    - inventory path.<nnn>.acl
+
+D9 Memory slot population: insufficient evidence (Info, free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.bank or memory.<i>.locator
+
+D10 OEM update tool: insufficient evidence (Info, free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, free)
+  The write speed of the drives is not stored yet.
+  Missing:
+    - telemetry disk.write.bytes (the write rate of each drive)
+
+D12 Integrated graphics memory: insufficient evidence (Info, free)
+  No GPU is in the inventory.
+  Missing:
+    - inventory gpu.<i>.kind
+    - inventory gpu.<i>.vram
+
+D13 Hybrid processor setup: insufficient evidence (Info, free)
+  Whether the processor has two types of core is not in the inventory.
+  Missing:
+    - inventory cpu.hybrid
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive health readings of the last 30 days are stored.
+  Missing:
+    - telemetry disk health (disk.reallocated, disk.pending, disk.uncorrectable, disk.media_errors, disk.critical_warning, disk.spare, disk.wear)
+
+D18 Power settings: insufficient evidence (Info, free)
+  The power plan, the power mode and Energy saver are not recorded.
+  Missing:
+    - inventory power.plan
+    - telemetry power.effective_mode and power.saver of the last 24 h
+
+D5 X3D configuration: insufficient evidence (Info)
+  The processor model is not in the inventory.
+  Missing:
+    - inventory cpu.name
+
+D14 Power limits: insufficient evidence (Info)
+  The processor's vendor is not in the inventory.
+  Missing:
+    - inventory cpu.vendor

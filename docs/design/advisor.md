@@ -69,9 +69,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D14 | Intel PL1 or PL2 above Intel's figure for the model, or no effective limit (CS-C3) | not applicable (AMD) | Information: the limits are BIOS settings the user decides | - |
 | D15 | stop errors, fatal hardware errors, unexpected restarts or graphics driver resets in the System log over 30 days (G-01) | read from the System log once the `eventlog` source has stored it | Microsoft's steps for a stop error or a fatal hardware error; information with the counts otherwise | free |
 | D16 | a drive's SMART 5, 197 or 198 count or NVMe media errors rose in the last 30 days, an NVMe critical warning, or 100 % of its rated endurance used (item 410) | no health reading in the fixture summary | Back up the drive's data first, then run its maker's diagnostic tool | free |
-| D17 | how full the disk that holds Windows is (item 410) | the capture predates `disk.<i>.system` | Information: Microsoft's free space figures for updates, and where Windows shows and frees space | - |
+| D17 | less free space on the Windows drive than Microsoft gives for updates: below 3 GB (a monthly quality update, Warning) or 11 GB (a feature update, Info) (item 410; item 419) | the capture predates `disk.<i>.system` and `disk.free` | Free at least the missing amount with Cleanup recommendations, and turn on Storage Sense; information with several drive letters and enough space, or with the fill level alone | free |
 | D18 | the Power saver plan, the Best power efficiency mode or Energy saver while plugged in, on every PC (item 410) | Balanced plan; the power readings not in the fixture summary | Select Balanced, another power mode, or turn Energy saver off, unless X3D configuration or Hybrid processor setup gives the step | free |
-| D19 | a wired link at 10 or 100 Mbit/s of an adapter that supports 1 Gbit/s (item 410) | Wi-Fi only | Check the cable (Cat 5e or better) and the port; information while the adapter's highest speed is not in the inventory | free |
+| D19 | a wired link at 10 or 100 Mbit/s of an adapter that supports 1 Gbit/s (item 410; its type and highest speed in the inventory since item 419) | Wi-Fi only | Check the cable (Cat 5e or better) and the port; information while the adapter's type or highest speed is not in the inventory | free |
 
 ### D1 BIOS update
 
@@ -969,30 +969,57 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
 
 ### D17 Free space on the Windows drive
 
-- Item 410 (2026-11-22, gap G-13): how full the disk that holds Windows is, from the fill level stored every minute
-  (`disk.fill`, [sensors.md](sensors.md) §6.3) as D11 reads it (`DriveWrites::latest_fill`: the median of the 15
-  minutes up to the newest reading of the last 24 h). Module `advice::system_volume`. The disk is the one whose
-  `disk.<i>.system` is `yes`; its model finds its stored fill (two disks of one model cannot be told apart:
-  insufficient evidence); a disk with several letters gives the share of all of them together, and the text says so.
-- No documented threshold applies: Microsoft gives the free space updates need in GB ("Free up space for Windows
-  updates", Microsoft Support, read 2026-11-22: "Typically, feature updates require 6 GB – 11 GB or more of free
-  space, while quality updates require 2 GB – 3 GB or more"; with reserved storage, "an update will first use the
-  reserved storage space before using other disk space"), and Perfy stores the share used, not the drive's size (the
-  inventory records no sizes, sensors.md §6.3). So the item is information (ok, Info) that states the reading and
-  Microsoft's figures and gives no step: "The Windows drive (C:) is 93 % full at the latest readings (the median of
-  the 15 min to 2026-10-04 11:50 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB
-  or more for a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them. Perfy
-  records how full the drive is, not its size, so it cannot tell whether that much is free." Confidence high: the
-  fill level is read from Windows every minute.
-- Note: where Windows shows the free space and frees some ("Settings, System, Storage shows how much space is free;
-  its Cleanup recommendations and Storage Sense remove temporary files and other files Windows no longer needs.",
-  Microsoft's "Free up space for Windows updates" and "Free up drive space in Windows", read 2026-11-22). No duplicated
-  step: when SSD fill level advises freeing space on this drive (its step names the drive), the note reads "SSD fill
-  level advises freeing space on this drive." instead.
-- Insufficient evidence without `disk.<i>.system`, with several disks marked, without the disk's model, or without
-  a usable level in the last 24 h (NaN, infinities, below 0 or above 1.05 are no reading). A step with a threshold
-  needs the drive's free bytes or size in the store (a later item: the fill provider reads both from
-  `GetDiskFreeSpaceExW` and stores only the share).
+- Item 410 (2026-11-22, gap G-13), advised branch item 419 (2026-11-23): how much space is free on the disk that holds
+  Windows. Module `advice::system_volume`. The disk is the one whose `disk.<i>.system` is `yes`; its model finds its
+  stored readings (two disks of one model cannot be told apart: insufficient evidence). Input (item 419,
+  `Telemetry::drive_free`, `perfy-collector` `advice_cmd::drive_free`): the free bytes of the disk's fixed volumes
+  (`disk.free`, [sensors.md](sensors.md) §6.3), the median of its readings of the 15 minutes up to the newest one of
+  the last 24 h, as D11 reads the fill level (of an even count the upper middle, so that a drive freed a minute ago is
+  judged by its new reading). Without such a reading (a store from before item 419), the fill level D11 reads
+  (`DriveWrites::latest_fill`) is stated as item 410 did.
+- Source (Microsoft Support, "Free up space for Windows updates", read 2026-11-23): "The total free disk space your
+  device requires to complete an update varies. Typically, feature updates require 6 GB – 11 GB or more of free space,
+  while quality updates require 2 GB – 3 GB or more."; "For devices with reserved storage, an update will first use the
+  reserved storage space before using other disk space."; the steps under "Start > Settings > System > Storage": "Turn
+  on Storage Sense" and "Select Cleanup recommendations, review the suggested files, and then select Clean up."
+- Rule (item 419): the upper end of each range is the threshold, in GB of 10^9 bytes. Below 3 GB a monthly quality
+  update can need more than is free: advised, Warning (the monthly updates carry the security fixes). Below 11 GB a
+  feature update can: advised, Info. From 11 GB: ok. Why the upper ends: Microsoft gives each need as a range "or
+  more", so a drive below the upper end lacks the space that some update of that kind needs, which the step remedies,
+  and Perfy cannot tell which update comes next. Why 10^9 bytes: Windows writes sizes in binary units labelled GB, so
+  Microsoft's GB may be 2^30 bytes; less than 3 x 10^9 bytes is less than 3 GB in either reading. Reserved storage is
+  not read (no documented reading without administrator rights), so every advised text has the note "Where Windows
+  keeps reserved storage for updates, an update uses it before the free space; Perfy does not read whether this PC has
+  some."
+- Texts. Summary: "The Windows drive (C:) has 5.2 GB free at the latest readings (the median of the 15 min to
+  2026-10-04 11:58 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB or more for
+  a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them, so a feature update
+  can need more than is free." (below 3 GB: "so even a monthly update can need more than is free"). Steps: "Free at
+  least 5.8 GB on the Windows drive (C:) for a feature update: in Settings, System, Storage, select Cleanup
+  recommendations, review the suggested files and select Clean up." (below 3 GB: "Free at least 1.2 GB on the Windows
+  drive (C:) for the monthly updates, and 9.2 GB in all for a feature update: ..."), then "Turn on Storage Sense on the
+  same page, so that Windows removes temporary files on its own." The amounts are arithmetic on the reading: the free
+  space rounded down (the drive has at least that much), an amount to free rounded up (at least that much frees
+  enough); MB below 1 GB, one decimal below 100 GB. Ok: "... so updates have room." with the note "Settings, System,
+  Storage shows how much space is free; its Cleanup recommendations and Storage Sense remove temporary files and other
+  files Windows no longer needs." Confidence high: the free space is read from Windows every minute.
+- Several drive letters on the Windows disk: the free space is theirs together (no volume entity exists,
+  sensors.md §6.3), so the Windows drive has at most that much. A shortage is certain and advised ("..., so a feature
+  update can need more than is free on the Windows drive, which has at most that much."); enough space is not:
+  information, "Perfy records the free space of the whole disk, not of each drive, so it cannot tell how much of it is
+  on the Windows drive." Without `disk.<i>.volumes` the same.
+- No duplicated step (BC-3172): when SSD fill level advises freeing space on this drive (its step names the drive),
+  D17 is information that states its reading, with the note "SSD fill level advises freeing space on this drive." (and
+  the reserved storage note when the drive is short). D17 judges again at each evaluation and gives its own step once
+  SSD fill level no longer advises freeing space there while the drive is still short.
+- Fill level only (item 410's information, a store from before item 419): "The Windows drive (C:) is 93 % full at the
+  latest readings (...): Windows needs free space on its drive to install updates, .... Perfy has no reading of the
+  drive's free space in the last 24 hours, so it cannot tell whether that much is free.", with the free space named
+  among the missing inputs. Confidence high: the fill level is read from Windows every minute.
+- Insufficient evidence without `disk.<i>.system`, with several disks marked, without the disk's model, with two
+  stored disks of its model, or without a usable free space or fill level in the last 24 h (a free space that is
+  NaN, infinite, negative or above 2^60 bytes, a fill level that is NaN, infinite, below 0 or above 1.05, is no
+  reading); an absurd free space never fires the item.
 
 ### D18 Power settings
 
@@ -1040,10 +1067,13 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
 - Item 410 (2026-11-22, gap G-15): a wired Ethernet link at 10 or 100 Mbit/s of an adapter that supports 1 Gbit/s
   or more. Module `advice::wired_link`. Inputs (`Telemetry::wired_links`, `perfy-collector` `advice_cmd::wired_links`):
   per interface without a Wi-Fi signal series, its newest receive link speed (`net.link.rx`, stored in B/s, passed in
-  bit/s) of the last 24 h. The adapter's type (Ethernet or another kind, such as Bluetooth or a phone's USB link) and
-  its highest speed are not in the inventory (sensors.md §12 lists `net.N.entity` and `net.N.alias` only); the input
-  carries both as not known until a reading records them (the `net` provider reads `IfType` and the physical medium
-  but stores neither; the highest speed needs the driver's `*SpeedDuplex` values, a later item).
+  bit/s) of the last 24 h. Item 419 (2026-11-23): with the adapter's kind and highest speed from the inventory
+  (sensors.md §12, joined by `net.<i>.entity`): `net.<i>.kind` (`wired` from the interface type Ethernet over an
+  Ethernet medium, `wifi`, `other`; `wired_link::kind_is_wired`) and `net.<i>.speed_max` (the highest speed the
+  driver lists in its standardized `*SpeedDuplex` keyword, `<n> Mbit/s`; `wired_link::speed_max_bits`, which takes
+  1 Mbit/s to 1 Tbit/s and nothing else). An interface the inventory names Wi-Fi is left out as one with a signal
+  series is. Either value absent (an inventory from before item 419, a driver that lists no speed, an interface the
+  inventory does not list) or one no adapter has (another word, another unit, 0, above 1 Tbit/s) is not known.
 - Source of the threshold: Gigabit Ethernet over copper (1000BASE-T, IEEE 802.3 clause 40) needs all four pairs of a
   category 5 or better cable, and a link whose cable or port cannot carry it falls back to 100 Mbit/s or 10 Mbit/s
   (a link at 10 or 100 Mbit/s within 0.5 %). Source of the steps: Intel, "Ethernet Link Speed Capped at 100 Mbps"
@@ -1057,14 +1087,28 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   that supports 1 Gbit/s, and switch the router or switch off and on again. Leave the adapter's speed setting on Auto
   Negotiation.", and the ceiling "Transfers through this link at most 10 times as fast (1 Gbit/s against 100 Mbit/s),
   an upper bound: a connection to the Internet that is slower than the link gains nothing."; information (ok) while
-  the type or the highest speed is not known, which is every PC today: "A network adapter other than Wi-Fi is linked
-  at 100 Mbit/s (latest reading ...): a wired link falls back to 100 Mbit/s or 10 Mbit/s when its cable is damaged or
-  has fewer than the four working pairs that 1 Gbit/s needs, or when a port at either end is slower. Perfy does not
-  record the adapter's type or its highest speed, so it cannot tell whether this link runs below what it could.", with
-  the cable and port check as a note; ok for links at other speeds, an adapter of 100 Mbit/s at most, or one that is
-  not Ethernet; not applicable when the network data has no link other than Wi-Fi; insufficient evidence without
-  network data. Speeds no link has (NaN, 0, negative, above 1 Tbit/s) are left out. Confidence high: the link speed is
-  read from Windows.
+  the type or the highest speed is not known: "A network adapter other than Wi-Fi is linked at 100 Mbit/s (latest
+  reading ...): a wired link falls back to 100 Mbit/s or 10 Mbit/s when its cable is damaged or has fewer than the four
+  working pairs that 1 Gbit/s needs, or when a port at either end is slower. Perfy has not recorded the adapter's type
+  and highest speed, so it cannot tell whether this link runs below what it could." (a wired adapter whose driver
+  lists no speed: "A wired Ethernet adapter is linked at 100 Mbit/s (...): .... Its driver does not list the speeds
+  the adapter supports, so Perfy cannot tell whether this link runs below what it could."), with the cable and port
+  check as a note. Item 419: a wired adapter of less than 1 Gbit/s linked below its highest speed (10 Mbit/s on a
+  100 Mbit/s one) is information that says so, outside the advised rule's source: "A wired Ethernet adapter that
+  supports up to 100 Mbit/s is linked at 10 Mbit/s (...): a wired link runs below its adapter's highest speed when its
+  cable is damaged or a port at either end is slower." Ok for links at other speeds, at their adapter's highest speed
+  (within 0.5 %), or of an adapter that is not Ethernet; the text says what was checked: "The wired network adapter is
+  linked at 1 Gbit/s: no wired link fell back to 100 Mbit/s or 10 Mbit/s below what its adapter supports." ("wired"
+  when the inventory names every link so, else "network adapter other than Wi-Fi"; a 2.5 Gbit/s adapter at 1 Gbit/s
+  is not judged, a port of 1 Gbit/s gives 1 Gbit/s). Not applicable when the network data has no link other than
+  Wi-Fi; insufficient evidence without network data. Speeds no link has (NaN, 0, negative, above 1 Tbit/s) are left
+  out. Confidence high: the link speed is read from Windows.
+- Measured here (item 419, 2026-11-23: the non-elevated console host for 150 s on this PC, then `perfy-collector query
+  advice` on its store): the wired adapter's driver lists 0, 1, 2, 3, 4, 6 and 2500, so its `net.<i>.speed_max` is
+  `2500 Mbit/s` and its kind `wired`; its link ran at 1 Gbit/s, so D19 was ok ("The wired network adapter is linked at
+  1 Gbit/s: ...", evidence "1 Gbit/s at ...; the adapter supports up to 2.5 Gbit/s; wired Ethernet"), and the Wi-Fi
+  interface was left out (the Inputs line counted 1 adapter). D17 read `disk.free` of the Windows disk (one letter,
+  C:; far more than 11 GB free) and was ok ("..., so updates have room."), with its fill level in the evidence.
 
 ## 4. Change events and post-change checks
 

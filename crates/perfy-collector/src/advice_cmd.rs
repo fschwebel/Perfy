@@ -21,7 +21,8 @@
 //! - item 410: per disk, D16's error counts with their rises of the last [`D16_RISE_DAYS`] days and its latest
 //!   warning, spare and wear readings ([`drive_health`]); D18's newest power mode, Energy saver and power source
 //!   readings ([`power_state`]); D19's newest link speed of each interface without a Wi-Fi signal series
-//!   ([`wired_links`]).
+//!   ([`wired_links`]), with the adapter's kind and highest speed from the inventory (item 419);
+//! - item 419: per disk with a `disk.free` series, D17's free space at the latest readings ([`drive_free`]).
 //!
 //! - G-01: the System-log events of the last [`SYSTEM_LOG_DAYS`] days per UTC day and kind, as the `eventlog` source
 //!   stored them ([`crate::system_log`]), for D4, the stability watch and D15.
@@ -43,6 +44,10 @@ use perfy_analyze::advice::inputs::{
 use perfy_analyze::advice::power_settings::{POWER_HOURS, PowerReading, PowerState};
 use perfy_analyze::advice::rules::D6_RISE_DAYS;
 use perfy_analyze::advice::wired_link::{LINK_HOURS, WiredLink};
+// Item 419: D17's free space and D19's inventory facts.
+use perfy_analyze::advice::inputs::FILL_LEVEL_MINUTES;
+use perfy_analyze::advice::system_volume::{DriveFree, FREE_HOURS};
+use perfy_analyze::advice::wired_link::{kind_is_wired, speed_max_bits};
 use perfy_analyze::advice::workload_history::{
     GameListedSeconds, StoredHistory, VramPeak, X3dPlacement,
 };
@@ -1783,12 +1788,38 @@ pub(crate) fn power_state(
     }))
 }
 
+/// D19 (item 419): the inventory's `net.N.kind` and `net.N.speed_max` of the interface `entity` (the index whose
+/// `net.N.entity` it is); `None` each when the inventory does not list the interface or records no such value.
+fn interface_facts<'a>(
+    inventory: Option<&'a perfy_model::inventory::Snapshot>,
+    entity: &str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let Some(s) = inventory else {
+        return (None, None);
+    };
+    let index = s.items().iter().find_map(|i| {
+        let n = i.key.strip_prefix("net.")?.strip_suffix(".entity")?;
+        let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        (digits && i.value == entity).then_some(n)
+    });
+    let Some(n) = index else {
+        return (None, None);
+    };
+    (
+        s.get(&format!("net.{n}.kind")),
+        s.get(&format!("net.{n}.speed_max")),
+    )
+}
+
 /// D19 (item 410): per network interface without a Wi-Fi signal series, its newest receive link speed of the last
-/// [`LINK_HOURS`] hours, in bit/s (`net.link.rx` is stored in B/s). The adapter's type and highest speed are not in
-/// the inventory yet, so they are passed as not known.
+/// [`LINK_HOURS`] hours, in bit/s (`net.link.rx` is stored in B/s). Item 419: with the adapter's kind and highest
+/// speed from the inventory (`net.N.kind`, `net.N.speed_max`, joined by `net.N.entity`; not known when the inventory
+/// does not list the interface or records neither), and an interface the inventory names Wi-Fi left out like one
+/// with a signal series.
 pub(crate) fn wired_links(
     view: &StoreView,
     entries: &[SeriesEntry],
+    inventory: Option<&perfy_model::inventory::Snapshot>,
     now: Timestamp,
 ) -> Result<Vec<WiredLink>, String> {
     let from = before(now, LINK_HOURS * HOUR_US);
@@ -1803,12 +1834,79 @@ pub(crate) fn wired_links(
         .iter()
         .filter(|e| e.metric == "net.link.rx" && !wifi.contains(e.entity.as_str()))
     {
+        let (kind, speed_max) = interface_facts(inventory, &e.entity);
+        if kind.map(str::trim) == Some("wifi") {
+            continue;
+        }
         if let Some((at, bytes)) = newest_where(view, e, from, to, |v| v > 0.0)? {
             out.push(WiredLink {
                 at,
                 bits: bytes * 8.0,
-                max_bits: None,
-                ethernet: None,
+                max_bits: speed_max.and_then(speed_max_bits),
+                ethernet: kind.and_then(kind_is_wired),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// D17 (item 419): per disk entity with a `disk.free` series (sensors.md §6.3), its model (never the serial) and its
+/// free space at the latest readings: the median of its raw readings of the [`FILL_LEVEL_MINUTES`] up to the newest
+/// one of the [`FREE_HOURS`] hours before the minute of `now`, in one column per UTC minute, as D11 reads the fill
+/// level (`advice_drive::latest_fill`); of an even count the upper middle, so that of two readings one low one does
+/// not keep a freed drive judged short. A disk without a raw reading in the window is left out (a store from before
+/// item 419 has no such series: not recorded, never 0). BOUND (BC-975): only the series with a sample in the window
+/// (`last_ts`; a disk removed long ago keeps its series row) are read, at most [`crate::advice_drive::DRIVES_MAX`]
+/// of them, one query each.
+pub(crate) fn drive_free(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Vec<DriveFree>, String> {
+    const MINUTE_US: i64 = 60_000_000;
+    let to = Timestamp::from_micros(now.micros().div_euclid(MINUTE_US).saturating_mul(MINUTE_US));
+    let from = Timestamp::from_micros(to.micros().saturating_sub(FREE_HOURS * HOUR_US));
+    let columns = u32::try_from(FREE_HOURS.saturating_mul(60)).unwrap_or(u32::MAX);
+    let mut out = Vec::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.metric == "disk.free" && e.last_ts.is_some_and(|t| t >= from))
+        .take(crate::advice_drive::DRIVES_MAX)
+    {
+        let Some(model) = disk_model(&e.entity) else {
+            continue;
+        };
+        checkpoint()?;
+        let r = view
+            .query_series(e.id, from, to, columns)
+            .map_err(ctx("disk.free (latest)"))?;
+        if r.tier != perfy_store::query::Tier::Raw {
+            continue;
+        }
+        let readings: Vec<(u32, f64)> = r
+            .columns
+            .iter()
+            .filter(|c| c.last.is_finite())
+            .map(|c| (c.index, c.last))
+            .collect();
+        let Some(newest) = readings.iter().map(|(i, _)| *i).max() else {
+            continue;
+        };
+        let oldest = newest.saturating_sub(FILL_LEVEL_MINUTES.saturating_sub(1));
+        let mut recent: Vec<f64> = readings
+            .iter()
+            .filter(|(i, _)| *i >= oldest)
+            .map(|(_, b)| *b)
+            .collect();
+        recent.sort_by(f64::total_cmp);
+        if let Some(&bytes) = recent.get(recent.len() / 2) {
+            out.push(DriveFree {
+                model,
+                at: Timestamp::from_micros(
+                    from.micros()
+                        .saturating_add(i64::from(newest).saturating_mul(MINUTE_US)),
+                ),
+                bytes,
             });
         }
     }
@@ -2077,8 +2175,10 @@ pub(crate) fn evaluate_bounded(
     // Item 410: D16, D18 and D19 are optional: a read that fails passes nothing and is named below.
     let health_read = optional(drive_health(view, &entries, now))?;
     let power_read = optional(power_state(view, &entries, now))?;
-    let links_read = optional(wired_links(view, &entries, now))?;
-    mark("drive health, power settings and wired links (D16, D18, D19)");
+    let links_read = optional(wired_links(view, &entries, inventory.as_ref(), now))?;
+    // Item 419: D17's free space, optional in the same way.
+    let free_read = optional(drive_free(view, &entries, now))?;
+    mark("drive health, power settings, wired links and free space (D16 to D19)");
     let health_line = match &health_read {
         Ok(d) => {
             // The drives with a reading in the window (a series whose readings are all older counts as none).
@@ -2121,6 +2221,14 @@ pub(crate) fn evaluate_bounded(
         ),
         Err(e) => format!("read error ({e})"),
     };
+    let free_line = match &free_read {
+        Ok(f) => format!(
+            "{} {}",
+            f.len(),
+            if f.len() == 1 { "drive" } else { "drives" }
+        ),
+        Err(e) => format!("read error ({e})"),
+    };
     let telemetry = Telemetry {
         memory: memory_read.summary,
         soc_voltage: soc_voltage(view, &entries, now)?,
@@ -2132,6 +2240,7 @@ pub(crate) fn evaluate_bounded(
         drive_health: health_read.unwrap_or_default(),
         power_state: power_read.ok().flatten(),
         wired_links: links_read.unwrap_or_default(),
+        drive_free: free_read.unwrap_or_default(),
     };
     mark("SoC voltage, disks and the System log");
     // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
@@ -2374,14 +2483,16 @@ pub(crate) fn evaluate_bounded(
     });
     out.push_str("  platform facts: built in, as of 2026-10-03\n");
     // Item 410: D16, D18 and D19 by their titles (T5-30), in one line and last: the reply carries at most 16 Inputs
-    // lines (`perfy_wire::advice::MAX_INPUTS`), so the lines above keep their place under that cap.
+    // lines (`perfy_wire::advice::MAX_INPUTS`), so the lines above keep their place under that cap. Item 419: D17's
+    // free space at the end of the same line.
     out.push_str(&format!(
         "  {} over the last {D16_RISE_DAYS} days: {health_line}; {} (power mode and Energy saver over the last \
          {POWER_HOURS} h): {power_line}; {} (link speed of the network adapters other than Wi-Fi over the last \
-         {LINK_HOURS} h): {links_line}\n",
+         {LINK_HOURS} h): {links_line}; {} (free space of the disks over the last {FREE_HOURS} h): {free_line}\n",
         advice::RuleId::D16.title(),
         advice::RuleId::D18.title(),
-        advice::RuleId::D19.title()
+        advice::RuleId::D19.title(),
+        advice::RuleId::D17.title()
     ));
     let workload = workload_rules::evaluate(&WorkloadInputs {
         now,

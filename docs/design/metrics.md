@@ -284,6 +284,7 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `battery.capacity.full` | sys | J | 3.6 J | 0 J to 3.6e7 J | gauge | `battery` | battery | LAP-04 | full-charge capacity, sum over the system batteries (`BATTERY_INFORMATION` FullChargedCapacity in mWh) |
 | `battery.capacity.design` | sys | J | 3.6 J | 0 J to 3.6e7 J | gauge | `battery` | battery | LAP-04 | design capacity, sum over the system batteries (`BATTERY_INFORMATION` DesignedCapacity in mWh) |
 | `battery.cycles` | sys | count | 1 | 0 to 1000000 | gauge | `battery` | battery | LAP-04 | charge cycles of the system battery when there is exactly one (`BATTERY_INFORMATION` CycleCount) |
+| `disk.free` | disk | B | 1 MiB | 0 B to 1 EiB | gauge | `volume` | disk_fill | CHECKS-INPUTS | free bytes of the disk's fixed volumes together (`GetDiskFreeSpaceExW` total free bytes, whatever the quotas) |
 <!-- metrics:end -->
 
 ## 3. Checks

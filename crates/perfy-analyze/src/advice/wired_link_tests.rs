@@ -61,8 +61,9 @@ fn a_gigabit_adapter_at_100_mbit_s_is_advised_with_the_cable_and_the_port() {
     assert_eq!(after.state, State::Ok);
 }
 
-/// The inventory records neither the adapter's type nor its highest speed yet: a link at 10 or 100 Mbit/s is
-/// information that states the reading, never advice.
+/// When the inventory does not record the adapter's type (an inventory from before item 419), or the driver of a wired
+/// adapter lists no speed, a link at 10 or 100 Mbit/s is information that states the reading and what is not known,
+/// never advice.
 #[test]
 fn a_slow_link_of_an_adapter_whose_maximum_is_unknown_is_information() {
     for bits in [10e6, 100e6] {
@@ -71,7 +72,7 @@ fn a_slow_link_of_an_adapter_whose_maximum_is_unknown_is_information() {
         assert!(item.actions.is_empty() && item.ceiling.is_none());
         assert!(
             item.summary.ends_with(
-                "Perfy does not record the adapter's type or its highest speed, so it cannot tell whether this link \
+                "Perfy has not recorded the adapter's type and highest speed, so it cannot tell whether this link \
                  runs below what it could."
             ),
             "{}",
@@ -79,10 +80,23 @@ fn a_slow_link_of_an_adapter_whose_maximum_is_unknown_is_information() {
         );
         assert_eq!(item.notes.len(), 1);
         plain(&item);
+        let unlisted = eval(vec![link(bits, None, Some(true))]);
+        assert_eq!(unlisted.state, State::Ok, "{bits}");
+        assert!(
+            unlisted.summary.starts_with("A wired Ethernet adapter is linked at")
+                && unlisted.summary.ends_with(
+                    "Its driver does not list the speeds the adapter supports, so Perfy cannot tell whether this \
+                     link runs below what it could."
+                ),
+            "{}",
+            unlisted.summary
+        );
+        plain(&unlisted);
     }
 }
 
-/// An adapter of 100 Mbit/s at most, one that is not Ethernet, and links at other speeds are fine.
+/// An adapter of 100 Mbit/s at most linked at 100 Mbit/s, one that is not Ethernet, and links at other speeds are
+/// fine; the text says what was checked (item 419: "fell back to a lower speed" was not true of every such case).
 #[test]
 fn links_at_their_highest_speed_are_fine() {
     let item = eval(vec![
@@ -94,9 +108,91 @@ fn links_at_their_highest_speed_are_fine() {
     assert_eq!(
         item.summary,
         "The network adapters other than Wi-Fi are linked at 100 Mbit/s, 100 Mbit/s and 2.5 Gbit/s: no wired link \
-         fell back to a lower speed."
+         fell back to 100 Mbit/s or 10 Mbit/s below what its adapter supports."
     );
     plain(&item);
+}
+
+/// Item 419 (this PC's case): a wired adapter that supports up to 2.5 Gbit/s linked at 1 Gbit/s is ok, named wired, and
+/// its highest speed is in the evidence; the text claims no more than the check (a port of 1 Gbit/s gives 1 Gbit/s).
+#[test]
+fn a_faster_adapter_on_a_gigabit_link_is_ok() {
+    let item = eval(vec![link(1e9, Some(2.5e9), Some(true))]);
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "The wired network adapter is linked at 1 Gbit/s: no wired link fell back to 100 Mbit/s or 10 Mbit/s below \
+         what its adapter supports."
+    );
+    assert_eq!(
+        item.evidence[0].value,
+        "1 Gbit/s at 2026-10-04 11:59 UTC; the adapter supports up to 2.5 Gbit/s; wired Ethernet"
+    );
+    plain(&item);
+}
+
+/// Item 419: a wired adapter of 100 Mbit/s at most linked at 10 Mbit/s runs below its highest speed: information that
+/// says so (the advised rule's source covers adapters of 1 Gbit/s or more). Fails on the former code, which called it
+/// fine ("no wired link fell back to a lower speed").
+#[test]
+fn a_link_below_the_highest_speed_of_a_slower_adapter_is_information() {
+    let item = eval(vec![link(10e6, Some(100e6), Some(true))]);
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "A wired Ethernet adapter that supports up to 100 Mbit/s is linked at 10 Mbit/s (latest reading 2026-10-04 \
+         11:59 UTC): a wired link runs below its adapter's highest speed when its cable is damaged or a port at either \
+         end is slower."
+    );
+    assert!(item.actions.is_empty() && item.ceiling.is_none());
+    assert_eq!(item.notes.len(), 1);
+    plain(&item);
+}
+
+/// Two adapters below their highest speed: the second is counted in the summary, in the singular.
+#[test]
+fn a_second_slow_adapter_is_counted() {
+    let item = eval(vec![
+        link(100e6, Some(1e9), Some(true)),
+        link(100e6, Some(2.5e9), Some(true)),
+    ]);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.summary
+            .ends_with(" 1 more wired adapter runs below its highest speed in the same way."),
+        "{}",
+        item.summary
+    );
+    plain(&item);
+}
+
+/// Item 419: the inventory's values, `<n> Mbit/s` and the kind words, and anything else as not known (AGENTS.md §15).
+#[test]
+fn the_inventory_values_parse_strictly() {
+    assert_eq!(speed_max_bits("2500 Mbit/s"), Some(2.5e9));
+    assert_eq!(speed_max_bits(" 100 Mbit/s "), Some(1e8));
+    assert_eq!(speed_max_bits("1000000 Mbit/s"), Some(1e12));
+    for absurd in [
+        "",
+        "0 Mbit/s",
+        "1000001 Mbit/s",
+        "18446744073709551616 Mbit/s",
+        "-100 Mbit/s",
+        "2.5 Gbit/s",
+        "2500",
+        "2500 mbit/s",
+        "NaN Mbit/s",
+        "+100 Mbit/s",
+        " Mbit/s",
+    ] {
+        assert_eq!(speed_max_bits(absurd), None, "{absurd:?}");
+    }
+    assert_eq!(kind_is_wired("wired"), Some(true));
+    assert_eq!(kind_is_wired("wifi"), Some(false));
+    assert_eq!(kind_is_wired("other"), Some(false));
+    for absurd in ["", "Wired", "ethernet", "unknown", "wired other"] {
+        assert_eq!(kind_is_wired(absurd), None, "{absurd:?}");
+    }
 }
 
 #[test]

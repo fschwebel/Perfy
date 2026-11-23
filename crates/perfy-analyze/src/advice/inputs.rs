@@ -724,6 +724,8 @@ pub struct Telemetry {
     pub power_state: Option<super::power_settings::PowerState>,
     /// D19 (item 410): the link speed of each network adapter other than Wi-Fi; empty when none was recorded.
     pub wired_links: Vec<super::wired_link::WiredLink>,
+    /// D17 (item 419): the free space of each disk with a recent `disk.free` reading; empty when none was recorded.
+    pub drive_free: Vec<super::system_volume::DriveFree>,
 }
 
 /// Labelled seconds of the telemetry window that tell whether a day-0 step applies (H1-07, H1-22): D4 names WSL and

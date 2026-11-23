@@ -283,6 +283,7 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("disk.uncorrectable", "Uncorrectable sectors"),
     ("disk.crc_errors", "CRC errors"),
     ("disk.fill", "Fill level"),
+    ("disk.free", "Free space"),
     ("net.rx", "Received"),
     ("net.tx", "Sent"),
     ("net.rx.errors", "Receive errors"),

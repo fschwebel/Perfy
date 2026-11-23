@@ -739,6 +739,9 @@ pub const METRICS: &[MetricSpec] = &[
     row("battery.capacity.full", &[Sys], Unit::Joule, Gauge, 3.6, "battery", "battery", Implemented("LAP-04"), "full-charge capacity, sum over the system batteries (`BATTERY_INFORMATION` FullChargedCapacity in mWh)"),
     row("battery.capacity.design", &[Sys], Unit::Joule, Gauge, 3.6, "battery", "battery", Implemented("LAP-04"), "design capacity, sum over the system batteries (`BATTERY_INFORMATION` DesignedCapacity in mWh)"),
     row("battery.cycles", &[Sys], Unit::Count, Gauge, 1.0, "battery", "battery", Implemented("LAP-04"), "charge cycles of the system battery when there is exactly one (`BATTERY_INFORMATION` CycleCount)"),
+    // Free space (item 419, `providers::disk_fill`, sensors.md §6.3): read with the fill level every 60 s, for the
+    // free space advice on the Windows drive (advisor.md D17).
+    row("disk.free", &[Disk], Unit::Byte, Gauge, MIB, "volume", "disk_fill", Implemented("CHECKS-INPUTS"), "free bytes of the disk's fixed volumes together (`GetDiskFreeSpaceExW` total free bytes, whatever the quotas)"),
 ];
 
 /// The sources sampled less often than once a second, with their period in µs (sensors.md §14): the system batteries
@@ -1063,6 +1066,8 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("battery.capacity.full", P_BATTERY_ENERGY),
     ("battery.capacity.design", P_BATTERY_ENERGY),
     ("battery.cycles", Plausible::new(0.0, 1e6)),
+    // Free bytes of a disk's volumes (item 419): a byte count like any size.
+    ("disk.free", P_BYTES),
 ];
 
 /// The plausible range of `metric` (`None`: no physical range, or not catalogued).

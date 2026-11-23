@@ -4,10 +4,12 @@
 //! carry it falls back to 100 Mbit/s or 10 Mbit/s.
 //!
 //! Inputs ([`WiredLink`], `perfy-collector` `advice_cmd::wired_links`): per network adapter that has no Wi-Fi signal
-//! series, its newest receive link speed (`net.link.rx`) of the last [`LINK_HOURS`] hours. The adapter's type and its
-//! highest speed are not in the inventory yet (sensors.md §12 lists `net.N.entity` and `net.N.alias` only): until a
-//! reading records them, a link at 10 or 100 Mbit/s is information that states the reading, since the adapter may be
-//! a 100 Mbit/s one, or another kind of adapter than Ethernet.
+//! series and that the inventory does not name Wi-Fi, its newest receive link speed (`net.link.rx`) of the last
+//! [`LINK_HOURS`] hours, with the adapter's kind (`net.N.kind`, [`kind_is_wired`]) and its highest speed
+//! (`net.N.speed_max`, [`speed_max_bits`]) from the inventory (item 419, sensors.md §12: the interface's type and
+//! physical medium, and the highest speed its driver lists in the standardized `*SpeedDuplex` keyword). While either
+//! is not recorded (an inventory from before item 419, a driver that lists no speed), a link at 10 or 100 Mbit/s is
+//! information that states the reading, since the adapter may be a 100 Mbit/s one, or another kind than Ethernet.
 //!
 //! Source of the step: Intel, "Ethernet Link Speed Capped at 100 Mbps" (support article 000058908, last reviewed
 //! 2021-07-08, read 2026-11-22): a Gigabit adapter "reporting as 100 Mbps is almost certainly a physical issue with the
@@ -33,11 +35,37 @@ pub struct WiredLink {
     pub at: Timestamp,
     /// The newest receive link speed, in bit/s.
     pub bits: f64,
-    /// The adapter's highest link speed in bit/s, when the inventory records it (no reading writes it yet).
+    /// The adapter's highest link speed in bit/s, when the inventory records it (`net.N.speed_max`, item 419).
     pub max_bits: Option<f64>,
-    /// Whether the inventory records the adapter as wired Ethernet; `None` when it records no type (no reading writes
-    /// it yet).
+    /// Whether the inventory records the adapter as wired Ethernet (`net.N.kind`, item 419); `None` when it records
+    /// no kind.
     pub ethernet: Option<bool>,
+}
+
+/// The longest `net.N.speed_max` number read, in Mbit/s: 1 Tbit/s ([`usable`]).
+const MAX_SPEED_MBPS: u64 = 1_000_000;
+
+/// The highest speed of an inventory `net.N.speed_max` value (`<n> Mbit/s`, whole Mbit/s, item 419), in bit/s;
+/// `None` for any other text and for a speed no adapter has (0, above 1 Tbit/s).
+pub fn speed_max_bits(text: &str) -> Option<f64> {
+    let digits = text.trim().strip_suffix(" Mbit/s")?;
+    if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mbps: u64 = digits.parse().ok()?;
+    (1..=MAX_SPEED_MBPS)
+        .contains(&mbps)
+        .then_some(mbps as f64 * 1e6)
+}
+
+/// Whether an inventory `net.N.kind` value (item 419) names a wired Ethernet adapter: `Some(true)` for `wired`,
+/// `Some(false)` for `wifi` and `other`, `None` for any other text.
+pub fn kind_is_wired(text: &str) -> Option<bool> {
+    match text.trim() {
+        "wired" => Some(true),
+        "wifi" | "other" => Some(false),
+        _ => None,
+    }
 }
 
 /// A link speed in words: "100 Mbit/s", "1 Gbit/s", "2.5 Gbit/s".
@@ -103,7 +131,8 @@ pub fn d19(telemetry: &Telemetry) -> Item {
             .then(max(a).1.total_cmp(&max(b).1))
             .then(a.ethernet.cmp(&b.ethernet))
     });
-    let (mut slow, mut unsure, mut fine) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut slow, mut below, mut unsure, mut fine) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for l in &links {
         let max = l.max_bits.filter(|m| usable(*m));
         let mut line = format!("{} at {}", speed_text(l.bits), utc_minute_text(l.at));
@@ -116,13 +145,16 @@ pub fn d19(telemetry: &Telemetry) -> Item {
             None => line.push_str("; type not recorded"),
         }
         item.evidence.push(Evidence::telemetry("net.link.rx", line));
-        if !fallback(l.bits) || l.ethernet == Some(false) {
+        // A link at its adapter's highest speed (within 0.5 %) runs as fast as the adapter can.
+        let at_max = max.is_some_and(|m| l.bits >= m * 0.995);
+        if !fallback(l.bits) || l.ethernet == Some(false) || at_max {
             fine.push(speed_text(l.bits));
         } else if l.ethernet == Some(true) && max.is_some_and(|m| m >= GIGABIT) {
             slow.push((l, max.unwrap_or(GIGABIT)));
-        } else if max.is_some_and(|m| m < GIGABIT) {
-            // An adapter of 100 Mbit/s at most runs at its highest speed.
-            fine.push(speed_text(l.bits));
+        } else if let (Some(true), Some(m)) = (l.ethernet, max) {
+            // Item 419: below the highest speed of an adapter of less than 1 Gbit/s (10 Mbit/s on a 100 Mbit/s one),
+            // outside the advised rule's source: information that says so, never "fine".
+            below.push((l, m));
         } else {
             unsure.push(l);
         }
@@ -140,11 +172,15 @@ pub fn d19(telemetry: &Telemetry) -> Item {
             speed_text(l.bits),
             utc_minute_text(l.at)
         );
-        if slow.len() > 1 {
-            item.summary.push_str(&format!(
+        match slow.len() {
+            0 | 1 => {}
+            2 => item
+                .summary
+                .push_str(" 1 more wired adapter runs below its highest speed in the same way."),
+            n => item.summary.push_str(&format!(
                 " {} more wired adapters run below their highest speed in the same way.",
-                slow.len().saturating_sub(1)
-            ));
+                n.saturating_sub(1)
+            )),
         }
         item.actions = vec![
             "Replace the network cable with one labelled Cat 5e or better (Cat 6 preferred), and check that both \
@@ -165,26 +201,64 @@ pub fn d19(telemetry: &Telemetry) -> Item {
         return item;
     }
     item.state = State::Ok;
-    if let Some(l) = unsure.first() {
+    const CABLE_NOTE: &str = "If the adapter and the router or switch support 1 Gbit/s, use a cable labelled Cat 5e or \
+                              better (Cat 6 preferred) and try another port of the router or switch.";
+    if let Some((l, max)) = below.first() {
         item.summary = format!(
-            "A network adapter other than Wi-Fi is linked at {} (latest reading {}): {WHY}. Perfy does not record \
-             the adapter's type or its highest speed, so it cannot tell whether this link runs below what it could.",
+            "A wired Ethernet adapter that supports up to {} is linked at {} (latest reading {}): a wired link runs \
+             below its adapter's highest speed when its cable is damaged or a port at either end is slower.",
+            speed_text(*max),
             speed_text(l.bits),
             utc_minute_text(l.at)
         );
         item.notes.push(
-            "If the adapter and the router or switch support 1 Gbit/s, use a cable labelled Cat 5e or better (Cat 6 \
-             preferred) and try another port of the router or switch."
+            "Use a cable labelled Cat 5e or better and try another port of the router or switch, one that supports \
+             the adapter's highest speed."
                 .to_owned(),
         );
         return item;
     }
+    if let Some(l) = unsure.first() {
+        // Item 419: what is not recorded, the adapter's kind (an inventory from before the kinds) or, for a wired
+        // adapter, its highest speed (a driver that lists none).
+        item.summary = if l.ethernet == Some(true) {
+            format!(
+                "A wired Ethernet adapter is linked at {} (latest reading {}): {WHY}. Its driver does not list the \
+                 speeds the adapter supports, so Perfy cannot tell whether this link runs below what it could.",
+                speed_text(l.bits),
+                utc_minute_text(l.at)
+            )
+        } else {
+            format!(
+                "A network adapter other than Wi-Fi is linked at {} (latest reading {}): {WHY}. Perfy has not \
+                 recorded the adapter's type and highest speed, so it cannot tell whether this link runs below what \
+                 it could.",
+                speed_text(l.bits),
+                utc_minute_text(l.at)
+            )
+        };
+        item.notes.push(CABLE_NOTE.to_owned());
+        return item;
+    }
+    // Item 419: adapters the inventory records as wired are named so. What the check verified is said as such: no
+    // wired link is at 100 or 10 Mbit/s below what its adapter supports (a 2.5 Gbit/s adapter at 1 Gbit/s may sit on
+    // a port of 1 Gbit/s; Perfy does not judge it).
+    let which = if links.iter().all(|l| l.ethernet == Some(true)) {
+        "wired network"
+    } else {
+        "network"
+    };
+    let other = if which == "network" {
+        " other than Wi-Fi"
+    } else {
+        ""
+    };
+    const NONE_FELL: &str =
+        "no wired link fell back to 100 Mbit/s or 10 Mbit/s below what its adapter supports";
     item.summary = match fine.as_slice() {
-        [one] => format!(
-            "The network adapter other than Wi-Fi is linked at {one}: no wired link fell back to a lower speed."
-        ),
+        [one] => format!("The {which} adapter{other} is linked at {one}: {NONE_FELL}."),
         many => format!(
-            "The network adapters other than Wi-Fi are linked at {}: no wired link fell back to a lower speed.",
+            "The {which} adapters{other} are linked at {}: {NONE_FELL}.",
             and_list(many)
         ),
     };

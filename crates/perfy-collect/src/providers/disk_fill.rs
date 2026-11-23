@@ -1,18 +1,21 @@
 //! Disk fill level provider (docs/design/sensors.md section 6.3, DEC-147, SSD-FILL), source `volume`, every 60 s:
-//! `disk.fill`, the used share of each physical disk's fixed volumes, for the SSD fill advice (advisor.md D11).
+//! `disk.fill`, the used share of each physical disk's fixed volumes, for the SSD fill advice (advisor.md D11), and
+//! (item 419) `disk.free`, the free bytes of the same volumes together, for the free space advice on the Windows drive
+//! (advisor.md D17), from the same space queries.
 //!
 //! The volumes of a disk are the drive letters of the inventory's `disk.N.volumes` ([`letters_on`], shared with
 //! `inventory::disk_volume_items`): the fixed local letters (`perfy_win::volume::fixed_drive_letters`; removable,
 //! network, `subst` and optical drives are left out) whose disk extents (`perfy_win::volume::disk_numbers`)
 //! include one of the disk's numbers. The fill level is the sum over those letters of size minus free bytes over
-//! the sum of their sizes (`GetDiskFreeSpaceExW`, total free bytes whatever the quotas). A volume spanning two
-//! disks counts on each. A letter whose extents cannot be read is on no disk (as in the inventory). Disks are
-//! keyed `disk/<model>/<serial>` exactly as by the PDH provider ([`super::disk::keyed_disks`]) and resolved again
-//! at every sample (BC-04). No privilege: zero-access handles and the space query of a drive root.
+//! the sum of their sizes (`GetDiskFreeSpaceExW`, total free bytes whatever the quotas); the free space is the sum of
+//! their free bytes. A volume spanning two disks counts on each. A letter whose extents cannot be read is on no disk
+//! (as in the inventory). Disks are keyed `disk/<model>/<serial>` exactly as by the PDH provider
+//! ([`super::disk::keyed_disks`]) and resolved again at every sample (BC-04). No privilege: zero-access handles and
+//! the space query of a drive root.
 //!
-//! A disk sample is left out (invalid) with a reason ([`NoFill`]): no fixed volume (no flag), or a volume whose
-//! space cannot be read (missing, access denied, a locked BitLocker volume) or whose sizes are absurd (no size,
-//! more free than size, more than 2^60 bytes): SOURCE_ERROR, and the other disks are still sampled.
+//! A disk sample is left out (invalid, both series) with a reason ([`NoFill`]): no fixed volume (no flag), or a
+//! volume whose space cannot be read (missing, access denied, a locked BitLocker volume) or whose sizes are absurd
+//! (no size, more free than size, more than 2^60 bytes): SOURCE_ERROR, and the other disks are still sampled.
 
 #![deny(
     clippy::indexing_slicing,
@@ -27,10 +30,12 @@ use perfy_model::metrics;
 use perfy_model::status::ReasonCode;
 use perfy_win::volume::{self, Space};
 
-/// Source of the fill level series.
+/// Source of the fill level and free space series.
 pub const SOURCE: &str = "volume";
-/// The series.
+/// The fill level series.
 pub const METRIC: &str = "disk.fill";
+/// The free space series (item 419).
+pub const METRIC_FREE: &str = "disk.free";
 /// Sampling period: 60 s (a fill level changes over hours; one space query per volume per minute).
 const PERIOD_US: i64 = 60_000_000;
 /// A volume larger than 2^60 bytes (1 EiB) is no drive (the plausible range of byte sizes, DEC-125).
@@ -74,16 +79,26 @@ pub fn letters_on(numbers: &[u32], volumes: &[(u8, Vec<u32>)]) -> Vec<u8> {
     letters
 }
 
-/// The used share (0 to 1) of the volumes `letters`, from `space` of each; the first volume that cannot be read
-/// or has absurd sizes leaves the whole disk out (a share of the other volumes would not be the disk's).
-pub fn fill(
+/// What one disk's volumes give at one tick: their used share and their free bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Level {
+    /// The used share of the volumes together (0 to 1), `disk.fill`.
+    pub fill: f64,
+    /// The free bytes of the volumes together, `disk.free` (item 419).
+    pub free: f64,
+}
+
+/// The used share (0 to 1) and the free bytes of the volumes `letters`, from `space` of each; the first volume that
+/// cannot be read or has absurd sizes leaves the whole disk out (a share or a free space of the other volumes would
+/// not be the disk's).
+pub fn level(
     letters: &[u8],
     space: impl Fn(u8) -> Result<Space, perfy_win::Error>,
-) -> Result<f64, NoFill> {
+) -> Result<Level, NoFill> {
     if letters.is_empty() {
         return Err(NoFill::NoVolume);
     }
-    let (mut used, mut total) = (0u128, 0u128);
+    let (mut used, mut total, mut free) = (0u128, 0u128, 0u128);
     for &letter in letters {
         let s = space(letter).map_err(|error| NoFill::Unreadable { letter, error })?;
         if s.total == 0 || s.total > MAX_VOLUME_BYTES || s.free > s.total {
@@ -97,9 +112,23 @@ pub fn fill(
         total = total
             .checked_add(u128::from(s.total))
             .ok_or(NoFill::AbsurdSize { letter })?;
+        free = free
+            .checked_add(u128::from(s.free))
+            .ok_or(NoFill::AbsurdSize { letter })?;
     }
-    // Both sums are below 2^65, exact enough in f64 for a share on a 0.1 % grid.
-    Ok(used as f64 / total as f64)
+    // The sums are below 2^65, exact enough in f64 for a share on a 0.1 % grid and for bytes on a 1 MiB grid.
+    Ok(Level {
+        fill: used as f64 / total as f64,
+        free: free as f64,
+    })
+}
+
+/// The used share (0 to 1) of the volumes `letters` ([`level`]).
+pub fn fill(
+    letters: &[u8],
+    space: impl Fn(u8) -> Result<Space, perfy_win::Error>,
+) -> Result<f64, NoFill> {
+    level(letters, space).map(|l| l.fill)
 }
 
 /// One disk found now: its entity and the letters of its fixed volumes.
@@ -133,22 +162,24 @@ fn with_volumes(found: &[Found]) -> Vec<EntityKey> {
         .collect()
 }
 
-/// The sample of each described disk from the disks found now: its fill level, or why it is left out.
+/// The sample of each described disk from the disks found now: its fill level and free space, or why it is left out.
 pub fn samples(
     described: &[EntityKey],
     found: &[Found],
     space: impl Fn(u8) -> Result<Space, perfy_win::Error>,
-) -> Vec<Result<f64, NoFill>> {
+) -> Vec<Result<Level, NoFill>> {
     described
         .iter()
         .map(|e| match found.iter().find(|f| f.entity == *e) {
-            Some(f) => fill(&f.letters, &space),
+            Some(f) => level(&f.letters, &space),
             None => Err(NoFill::Gone),
         })
         .collect()
 }
 
-/// The fill level of every physical disk with a fixed volume.
+/// The fill level and the free space of every physical disk with a fixed volume. The series are described as the
+/// fill level of each disk, then the free space of each disk, in the same disk order: the samples of disk `i` are at
+/// `i` and at `i` plus the number of disks.
 pub struct DiskFill {
     disks: Vec<EntityKey>,
     /// Why each disk's last sample was left out (`None`: it was written), for tests and diagnostics.
@@ -192,10 +223,19 @@ impl DiskFill {
     ) {
         let results = samples(&self.disks, found, space);
         self.reasons = results.iter().map(|r| r.as_ref().err().cloned()).collect();
+        // The free space of disk `i` follows the fill levels of every disk ([`DiskFill`]).
+        let n = results.len();
         for (i, r) in results.iter().enumerate() {
+            let free_at = n.saturating_add(i);
             match r {
-                Ok(v) => out.put(i, *v),
-                Err(why) => out.invalid(i, why.flags()),
+                Ok(l) => {
+                    out.put(i, l.fill);
+                    out.put(free_at, l.free);
+                }
+                Err(why) => {
+                    out.invalid(i, why.flags());
+                    out.invalid(free_at, why.flags());
+                }
             }
         }
         // A disk with a volume found but not described: rebuilt after the tick is written (BC-460); the
@@ -214,10 +254,15 @@ impl Provider for DiskFill {
         SOURCE
     }
 
+    /// The fill level of each disk, then the free space of each disk (item 419), in the same disk order.
     fn describe(&self) -> Vec<SeriesDesc> {
-        self.disks
-            .iter()
-            .filter_map(|e| metrics::desc(METRIC, e.clone(), SOURCE).ok())
+        [METRIC, METRIC_FREE]
+            .into_iter()
+            .flat_map(|metric| {
+                self.disks
+                    .iter()
+                    .filter_map(move |e| metrics::desc(metric, e.clone(), SOURCE).ok())
+            })
             .collect()
     }
 

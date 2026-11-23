@@ -126,6 +126,6 @@ None in the data window.
   - Windows game list for the misplaced games, while each had the foreground: no data
   - System log: not read in the last 30 days \(no reader, or nothing stored yet\)
   - platform facts: built in, as of 2026-10-03
-  - Drive health over the last 30 days: 0 drives with readings; Power settings \(power mode and Energy saver over the last 24 h\): no data; Wired network speed \(link speed of the network adapters other than Wi-Fi over the last 24 h\): 0 adapters
+  - Drive health over the last 30 days: 0 drives with readings; Power settings \(power mode and Energy saver over the last 24 h\): no data; Wired network speed \(link speed of the network adapters other than Wi-Fi over the last 24 h\): 0 adapters; Free space on the Windows drive \(free space of the disks over the last 24 h\): 0 drives
 - Sources: none reported
 - No agent in the session: Game Mode, foreground, BitLocker and ADLX inputs are missing

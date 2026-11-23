@@ -72,7 +72,7 @@ Values measured on this machine during planning are marked "measured"; anything 
 | GPU extras | ADL Overdrive8 PMLog shared memory | memory and VR temperatures, fan %, throttler bitmap, throttle %, memory activity, PCIe speed and lanes | user session | 1 Hz | A | M4a |
 | Disks | PDH `PhysicalDisk(*)` mapped to `disk/<model>/<serial>` | busy, read / write latency, queue, bytes/s, IOPS | none | 1 Hz | C | M2b |
 | Disk health | storage IOCTLs on zero-access handles | temperatures, wear, TB written, errors, UDMA CRC count, NVMe thermal-throttle counters | none | NVMe 30 s; HDD 10-60 min; spun-down HDD skipped | C (slow lane) | M2b |
-| Disk fill level | `GetDiskFreeSpaceExW` on the fixed volumes of each disk (§6.3) | used share of the disk's volumes | none | 60 s | C (slow lane) | SSD-FILL |
+| Disk fill level | `GetDiskFreeSpaceExW` on the fixed volumes of each disk (§6.3) | used share and free bytes of the disk's volumes | none | 60 s | C (slow lane) | SSD-FILL, 419 |
 | Network | `GetIfTable2` / `GetIfEntry2`; WLAN `rssi`, `channel_number`, `interface_state` only; TCP retransmits | rx / tx bytes, errors, PHY rate, RSSI | none | 1 Hz | C (Wi-Fi: A if needed) | M2b |
 | Power state (§18) | effective-power-mode registration (version 2, kept for the provider's life); `GetSystemPowerStatus` | effective power mode, Energy saver | none | 1 Hz | C (slow lane of its own) | LAP-03 |
 | Battery (§18) | `GetSystemPowerStatus`, `CallNtPowerInformation(SystemBatteryState)`; battery class `QUERY_TAG` and `QUERY_INFORMATION` on `GUID_DEVICE_BATTERY` | AC line, charge, remaining energy, charge or discharge rate; design and full-charge capacity, cycles | none (read access to the battery device *(not measured as the service)*) | 5 s; static information every 10 min | C (slow lane of its own) | LAP-04 |
@@ -1069,18 +1069,25 @@ definition; a threshold needs load measurements)*.
   - a factory without a disk of its protocol gives `Unavailable{NotPresent}`, one whose disks all fail the query
     gives the error's reason. Measured here (hw test, 2026-10-04): NVMe read 0.53 ms, ATA read 122 ms.
 
-### 6.3 Fill level (slow lane, DEC-147)
+### 6.3 Fill level and free space (slow lane, DEC-147, item 419)
 
 - Purpose: the SSD fill advice (advisor.md D11, SSD-FILL) compares long writes on a drive above its fill threshold
-  with those of the same drive when emptier. The inventory has no sizes or free space, and a fill level there would
-  write a change event at every hourly diff, so it is a series.
-- Implementation (`perfy_collect::providers::disk_fill`): source `volume`, every 60 s (group 4, slow lane), one gauge
-  `disk.fill` per physical disk on the entity of the PDH disk provider (`disk/<model>/<serial>`, disk numbers
-  re-resolved at every sample, BC-04): the used share (0 to 1) of the disk's volumes, sum of size minus free bytes
-  over the sum of sizes, from `GetDiskFreeSpaceExW` on each drive root (total free bytes, whatever the quotas;
+  with those of the same drive when emptier; the free space advice on the Windows drive (advisor.md D17, item 419)
+  compares the free bytes with the free space Microsoft gives for Windows updates, in GB. The inventory has no sizes
+  or free space, and a fill level or a free space there would write a change event at every hourly diff, so they are
+  series.
+- Implementation (`perfy_collect::providers::disk_fill`): source `volume`, every 60 s (group 4, slow lane), two
+  gauges per physical disk on the entity of the PDH disk provider (`disk/<model>/<serial>`, disk numbers re-resolved
+  at every sample, BC-04): `disk.fill`, the used share (0 to 1) of the disk's volumes, sum of size minus free bytes
+  over the sum of sizes, and (item 419) `disk.free`, the sum of their free bytes (B, 1 MiB resolution), both from
+  `GetDiskFreeSpaceExW` on each drive root (total free bytes, whatever the quotas;
   `perfy_win::volume::letter_space`, which checks the letter again before the query: a fixed drive whose root is a
   volume mount point, so that a letter remapped since the survey never reaches a `subst`, removable, optical or
-  network drive, FILL-HARDEN L1).
+  network drive, FILL-HARDEN L1). The fill levels of the disks are described first and their free space after, in
+  the same disk order. The free space of a disk with several drive letters is theirs together, not the Windows
+  drive's: a volume entity does not exist (§15), and D17 reads the sum as an upper bound of the Windows drive's free
+  space. A store written before item 419 has no `disk.free` series: its minutes read as not measured, never 0
+  ([../dev/storage-format.md](../dev/storage-format.md) §10).
 - The volumes of a disk are the letters of the inventory's `disk.N.volumes` (the same mapping,
   `disk_fill::letters_on`): fixed local drive letters (`fixed_drive_letters`: removable, network, `subst` and optical
   drives are left out) whose extents (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, zero access) are on the disk; a spanned
@@ -1090,11 +1097,12 @@ definition; a threshold needs load measurements)*.
   backing store is on the network, pass these filters (FILL-HARDEN I1): they are local volumes on a disk number, so
   they are counted; Perfy starts no network connection (Windows mounted them), and a space query that stalls on
   them is contained by the slow lane's watchdog (§14).
-- A disk's sample is left out with a reason (`NoFill`): no fixed volume left (invalid, no flag); a volume whose space
-  cannot be read (missing, access denied, a locked BitLocker volume), sizes no drive has (no size, more free than
-  size, above 2^60 bytes) or a disk no longer found (invalid, SOURCE_ERROR). One failing volume leaves out only its
-  disk's sample, never a share of the other volumes; the other disks are still written. No privilege; no device
-  command (the space query is answered by the file system).
+- A disk's sample is left out with a reason (`NoFill`), from both series: no fixed volume left (invalid, no flag); a
+  volume whose space cannot be read (missing, access denied, a locked BitLocker volume), sizes no drive has (no size,
+  more free than size, above 2^60 bytes) or a disk no longer found (invalid, SOURCE_ERROR). One failing volume leaves
+  out only its disk's samples, never a share or a free space of the other volumes; the other disks are still written.
+  A free space above 2^60 bytes (26 volumes at the limit) is stored flagged IMPLAUSIBLE (DEC-125). No privilege; no
+  device command (the space query is answered by the file system).
 
 ## 7. Network
 
@@ -1126,6 +1134,12 @@ definition; a threshold needs load measurements)*.
   connected WLAN interfaces (rebuilt on `DeviceChange` and reconciled with `WlanEnumInterfaces` every 5 ticks, as
   above; absent with "no connected WLAN interface" when none is described); other states are invalid without a
   flag. Rates are stored in B/s; the UI shows bit/s. TCP retransmits are not implemented yet.
+- Kind (item 419, `providers::net::kind`, written by the inventory as `net.<i>.kind`, §12): from the row's `Type` (the
+  IANA `ifType`) and `PhysicalMediumType` (Microsoft Learn, "MIB_IF_ROW2 structure (netioapi.h)", read 2026-11-23):
+  `wifi` for an IEEE 802.11 interface (71) or a wireless LAN medium (1, 9), decided first since a wireless LAN
+  driver may present its interface as Ethernet; `wired` for an Ethernet interface (6) over an Ethernet (802.3)
+  medium (14); `other` for anything else (Bluetooth, mobile broadband, an Ethernet interface over an unspecified
+  medium). Measured here (2026-11-23): the Ethernet port is `wired` (6, 14) and the Wi-Fi ports `wifi` (71, 9).
 
 ## 8. Frame timing: PresentMon (collector, M8)
 
@@ -1676,8 +1690,9 @@ reported, "after" the same register image decoded by the corrected table (golden
   address (`perfy_collect::inventory`, `inventory_platform`, `edid`; `perfy_win::net` never copies the physical
   address out). The device identifiers read at runtime are the disk serial number, the GPU PnP instance id and the
   interface GUID, each kept in its entity key (§15), and the interface GUID also in the inventory
-  (`net.N.entity`); they are never written to fixtures (`xtask scrub`, leakcheck). Reports and exports are redacted
-  by default and name devices without these identifiers.
+  (`net.N.entity`); they are never written to fixtures (`xtask scrub`, leakcheck). The network adapter's PnP instance
+  id (item 419) is read only to find its driver key and is never kept, logged or written into an error. Reports and
+  exports are redacted by default and name devices without these identifiers.
 - Implementation (M2b.11, `perfy_collect::inventory`, `perfy_collect::edid`): one thread (`perfy-inventory`, started
   by the console host with the native source) takes a snapshot at start, every hour and 2 s after the last of a burst
   of resume, device-change or console-agent fact notifications, at most 30 s after the first of the burst (SG3A-F03:
@@ -1740,6 +1755,31 @@ For the classifier
     `disk.<i>.model` already do (R21-F03, accepted). Letters only: no volume label,
     serial number, GUID or mounted-folder path. Indexed keys, so their first appearance writes no change event
     ([storage.md](storage.md) §4 new-field rule).
+  - `net.count`, `net.<i>.{entity,alias,kind,speed_max,error}` (UIR-23; item 419 for the last three): the present
+    hardware interfaces of the `net` provider, one per GUID, in entity order: `entity` is `net/{guid}` (the join key
+    of the `net` series), `alias` the user's name of the interface (escaped, at most 256 bytes), `kind` `wired`,
+    `wifi` or `other` (§7), `speed_max` the highest speed the adapter's driver lists in its standardized
+    `*SpeedDuplex` keyword, as `<n> Mbit/s` (absent when it lists none, and not read for Wi-Fi), and `error` when
+    that list could not be read (`speed list not read: <stage>: <API> failed: <code>`, never a path or an id).
+    Source of `speed_max` (Microsoft Learn, "Enumeration keywords", updated 2025-07-23, read 2026-11-23): the device
+    INF "should list only the settings that the associated device supports"; the enumerated values 1 to 10 are 10
+    Mbps half and full duplex (1, 2), 100 Mbps (3, 4), 1.0 Gbps (5, 6), 10, 20, 40 and 100 Gbps full duplex (7 to
+    10), 0 is Auto Negotiation, and other speeds are given "directly in Mbps", at least 1 000. The values are the
+    names under `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\<nnnn>\Ndi\Params\*SpeedDuplex\enum`;
+    the driver key `<nnnn>` is found from the interface's
+    `Control\Network\{4d36e972-...}\{guid}\Connection` value `PnPInstanceId` and that device's `Enum\<id>` value
+    `Driver`, each checked before it names a key (the id: 1 to 200 printable characters, no empty segment, no
+    backslash at either end; the driver key: the network class and 4 or 5 digits; otherwise `error`). Reads use
+    `perfy_win::reg::hklm_strings` (`KEY_QUERY_VALUE`; the class and `Enum` keys grant read to Users and the
+    connection key to Everyone, measured non-elevated 2026-11-23; *(not measured as the service)*, which already
+    reads `Enum` keys for the EDID). The registry module
+    reads named values only, so the values 1 to 10 and the IEEE 802.3 rates from 1 Gbit/s to 800 Gbit/s given
+    directly (1 000, 2 500, 5 000, 10 000, 25 000, 40 000, 50 000, 100 000, 200 000, 400 000, 800 000) are looked for
+    by name, at most 21 reads per adapter at each snapshot; a driver that lists another number is read without it.
+    Not chosen: the miniport's own maximum (`OID_GEN_MAX_LINK_SPEED`), which user mode reaches only through
+    `IOCTL_NDIS_QUERY_GLOBAL_STATS` on the adapter's device, documented as to be deprecated, and which would add a
+    device control code to `perfy_win::device`'s allow-list. Measured here (2026-11-23, non-elevated): the Ethernet
+    adapter's driver lists 0, 1, 2, 3, 4, 6 and 2500 (`2500 Mbit/s`), its link runs at 1 Gbit/s.
   - `pagefile.{mode,config,files}`: `PagingFiles` (`automatic` for `?:\pagefile.sys`, `system managed` for zero
     sizes, `custom`, `none`) and `ExistingPageFiles`.
   - `wsl.config`: `sha256:<hex>` of `%USERPROFILE%\.wslconfig` (at most 1 MiB), `absent`, `too large`,

@@ -83,17 +83,19 @@ D9 Memory slot population: ok (Info, free, confidence medium)
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D17 Free space on the Windows drive: ok (Info, free, confidence high)
-  The Windows drive (C:) is 93 % full at the latest readings (the median of the 15 min to 2026-10-04 11:50 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB or more for a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them. Perfy records how full the drive is, not its size, so it cannot tell whether that much is free. Confidence high: the fill level is read from Windows every minute.
+  The Windows drive (C:) is 93 % full at the latest readings (the median of the 15 min to 2026-10-04 11:50 UTC): Windows needs free space on its drive to install updates, typically 2 GB to 3 GB or more for a monthly quality update and 6 GB to 11 GB or more for a feature update, as Microsoft gives them. Perfy has no reading of the drive's free space in the last 24 hours, so it cannot tell whether that much is free. Confidence high: the fill level is read from Windows every minute.
   Evidence:
     - inventory disk.0.system: yes
     - inventory disk.0.model: WD_BLACK SN850X 2000GB
     - inventory disk.0.volumes: C:
     - telemetry disk.fill of WD_BLACK SN850X 2000GB: 93 % (the median of the 15 min to 2026-10-04 11:50 UTC)
+  Missing:
+    - telemetry disk.free of WD_BLACK SN850X 2000GB in the last 24 h (the free space of the disk that holds Windows)
   Notes:
     - Settings, System, Storage shows how much space is free; its Cleanup recommendations and Storage Sense remove temporary files and other files Windows no longer needs.
 
 D19 Wired network speed: ok (Info, free, confidence high)
-  A network adapter other than Wi-Fi is linked at 100 Mbit/s (latest reading 2026-10-04 11:59 UTC): a wired link falls back to 100 Mbit/s or 10 Mbit/s when its cable is damaged or has fewer than the four working pairs that 1 Gbit/s needs, or when a port at either end is slower. Perfy does not record the adapter's type or its highest speed, so it cannot tell whether this link runs below what it could. Confidence high: the link speed is read from Windows.
+  A network adapter other than Wi-Fi is linked at 100 Mbit/s (latest reading 2026-10-04 11:59 UTC): a wired link falls back to 100 Mbit/s or 10 Mbit/s when its cable is damaged or has fewer than the four working pairs that 1 Gbit/s needs, or when a port at either end is slower. Perfy has not recorded the adapter's type and highest speed, so it cannot tell whether this link runs below what it could. Confidence high: the link speed is read from Windows.
   Evidence:
     - telemetry net.link.rx: 100 Mbit/s at 2026-10-04 11:59 UTC; type not recorded
   Notes:

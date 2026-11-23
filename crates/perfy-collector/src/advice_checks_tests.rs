@@ -1,5 +1,7 @@
 //! Item 410: the inputs of D16 (drive health), D18 (power settings) and D19 (wired link speed) read from real stores,
 //! and the items they give through `evaluate`; absent, implausible and out-of-window readings never fire an item.
+//! Item 419: D19's kinds and highest speeds from the inventory, and D17's free space (`disk.free`), with a store from
+//! before that series.
 #![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use super::*;
@@ -255,7 +257,7 @@ fn wired_links_leave_out_wi_fi_and_old_readings() {
     let view = s.view(&dir);
     let entries = view.series().expect("catalogue");
     let now = Timestamp::from_secs(NOW);
-    let links = wired_links(&view, &entries, now).expect("read");
+    let links = wired_links(&view, &entries, None, now).expect("read");
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].bits, 100e6);
     assert_eq!((links[0].max_bits, links[0].ethernet), (None, None));
@@ -271,4 +273,328 @@ fn wired_links_leave_out_wi_fi_and_old_readings() {
         "{}",
         d19.summary
     );
+}
+
+// --- item 419: D19 with the inventory's kinds and speeds, D17 with the free space ----------------------------------
+
+/// The inventory snapshot `items` stored at `secs`.
+fn record_inventory(s: &mut Store, secs: i64, items: &[(&str, &str)]) {
+    let items: Vec<perfy_model::inventory::Item> = items
+        .iter()
+        .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+        .collect();
+    s.w.record_inventory(
+        &perfy_model::inventory::Snapshot::new(Timestamp::from_secs(secs), items)
+            .expect("snapshot"),
+    )
+    .expect("inventory");
+}
+
+/// Item 419: the kind and the highest speed of each link come from the inventory, joined by the interface's entity;
+/// an interface the inventory names Wi-Fi is left out even without a signal series; a Gigabit adapter linked at
+/// 100 Mbit/s is then advised through `evaluate`, and the inventory's values are never read for another interface.
+#[test]
+fn wired_links_take_the_kind_and_the_highest_speed_from_the_inventory() {
+    let dir = TestDir::new("advice-419-links");
+    let mut s = Store::new(&dir);
+    let wired = EntityKey::net("{00000000-0000-0000-0000-00000000000a}").expect("key");
+    let wifi = EntityKey::net("{00000000-0000-0000-0000-00000000000b}").expect("key");
+    let unlisted = EntityKey::net("{00000000-0000-0000-0000-00000000000d}").expect("key");
+    record_inventory(
+        &mut s,
+        NOW - 3600,
+        &[
+            ("net.count", "2"),
+            ("net.0.entity", wired.as_str()),
+            ("net.0.kind", "wired"),
+            ("net.0.speed_max", "2500 Mbit/s"),
+            ("net.1.entity", wifi.as_str()),
+            ("net.1.kind", "wifi"),
+        ],
+    );
+    let wired_rx = s.series("net.link.rx", wired, "iphlp", FAST);
+    let wifi_rx = s.series("net.link.rx", wifi, "iphlp", FAST);
+    let unlisted_rx = s.series("net.link.rx", unlisted, "iphlp", FAST);
+    let none = SampleFlags::NONE;
+    s.put(
+        FAST,
+        NOW - 30,
+        &[
+            (wired_rx, 12_500_000.0, none),
+            (wifi_rx, 12_500_000.0, none),
+            (unlisted_rx, 125_000_000.0, none),
+        ],
+    );
+    let view = s.view(&dir);
+    let entries = view.series().expect("catalogue");
+    let now = Timestamp::from_secs(NOW);
+    let inventory = view.latest_inventory().expect("inventory");
+    let mut links = wired_links(&view, &entries, inventory.as_ref(), now).expect("read");
+    links.sort_by(|a, b| a.bits.total_cmp(&b.bits));
+    let got: Vec<(f64, Option<f64>, Option<bool>)> = links
+        .iter()
+        .map(|l| (l.bits, l.max_bits, l.ethernet))
+        .collect();
+    assert_eq!(
+        got,
+        [(100e6, Some(2.5e9), Some(true)), (1e9, None, None)],
+        "the Wi-Fi interface is left out; the unlisted one has no kind or speed"
+    );
+    let e = evaluate(&view, now).expect("evaluate");
+    let d19 = e.day0.item(RuleId::D19, Check::DayZero).expect("D19");
+    assert_eq!(d19.state, State::Advised, "{}", d19.summary);
+    assert!(
+        d19.summary.starts_with(
+            "A wired Ethernet adapter that supports up to 2.5 Gbit/s is linked at 100 Mbit/s"
+        ),
+        "{}",
+        d19.summary
+    );
+    assert!(!format!("{d19:?}").contains("00000000-0000"));
+}
+
+/// Item 419 (AGENTS.md §15): inventory values no adapter has (an unknown kind, a speed that is no `<n> Mbit/s`, 0, or
+/// above 1 Tbit/s) are not known, and a link at 100 Mbit/s with them stays information.
+#[test]
+fn absurd_inventory_kinds_and_speeds_are_not_known() {
+    for (kind, speed) in [
+        ("cable", "1000 Mbit/s"),
+        ("wired", "0 Mbit/s"),
+        ("wired", "1000000000 Mbit/s"),
+        ("wired", "1 Gbit/s"),
+        ("wired", "-1000 Mbit/s"),
+        ("wired", "NaN Mbit/s"),
+        ("", ""),
+    ] {
+        let dir = TestDir::new("advice-419-links-absurd");
+        let mut s = Store::new(&dir);
+        let wired = EntityKey::net("{00000000-0000-0000-0000-00000000000a}").expect("key");
+        record_inventory(
+            &mut s,
+            NOW - 3600,
+            &[
+                ("net.count", "1"),
+                ("net.0.entity", wired.as_str()),
+                ("net.0.kind", kind),
+                ("net.0.speed_max", speed),
+            ],
+        );
+        let rx = s.series("net.link.rx", wired, "iphlp", FAST);
+        s.put(FAST, NOW - 30, &[(rx, 12_500_000.0, SampleFlags::NONE)]);
+        let view = s.view(&dir);
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(NOW);
+        let e = evaluate(&view, now).expect("evaluate");
+        let d19 = e.day0.item(RuleId::D19, Check::DayZero).expect("D19");
+        assert_eq!(d19.state, State::Ok, "{kind:?} {speed:?}: {}", d19.summary);
+        let inventory = view.latest_inventory().expect("inventory");
+        let links = wired_links(&view, &entries, inventory.as_ref(), now).expect("read");
+        assert_eq!(links.len(), 1);
+        assert!(
+            links[0].max_bits.is_none() || kind != "wired",
+            "{kind:?} {speed:?}: {links:?}"
+        );
+    }
+}
+
+/// The 1-minute group of the fill level and free space provider (sample group 4, `perfy_collect::groups`).
+const MINUTE: GroupId = GroupId(4);
+/// One MiB, the resolution of `disk.free`: the test values are whole MiB, so they are stored exactly.
+const MIB: f64 = 1_048_576.0;
+
+/// Item 419: the free space at the latest readings is the median of the 15 minutes up to the newest reading of the
+/// last 24 h (of two, the upper one, so that a freed drive is not judged by its reading before), passed by model; a
+/// reading older than 24 h, an implausible one and a disk without the series give nothing, never 0.
+#[test]
+fn drive_free_takes_the_median_of_the_latest_quarter_hour() {
+    let dir = TestDir::new("advice-419-free");
+    let mut s = Store::new(&dir);
+    s.w.register_group(MINUTE, "1min", 60_000_000)
+        .expect("group");
+    let ssd_free = s.series("disk.free", ssd(), "volume", MINUTE);
+    let hdd_free = s.series("disk.free", hdd(), "volume", MINUTE);
+    let none = SampleFlags::NONE;
+    let base = NOW - NOW.rem_euclid(60);
+    s.put(MINUTE, base - 3 * DAY_S, &[(hdd_free, 9_000.0 * MIB, none)]);
+    for (minutes_before, ssd, flags) in [
+        (20, 50_000.0 * MIB, none),
+        (5, 1_500.0 * MIB, none),
+        (3, 2_500.0 * MIB, none),
+        (2, 9e18, SampleFlags::IMPLAUSIBLE),
+        (1, 2_000.0 * MIB, none),
+    ] {
+        s.put(
+            MINUTE,
+            base - minutes_before * 60,
+            &[(ssd_free, ssd, flags)],
+        );
+    }
+    let view = s.view(&dir);
+    let entries = view.series().expect("catalogue");
+    let now = Timestamp::from_secs(base + 30);
+    let free = drive_free(&view, &entries, now).expect("read");
+    let [d] = free.as_slice() else {
+        panic!("one drive with a recent reading: {free:?}");
+    };
+    assert_eq!(d.model, SSD);
+    assert_eq!(
+        d.bytes,
+        2_000.0 * MIB,
+        "the median of 1 500, 2 500 and 2 000 MiB; 50 000 MiB is older than the quarter hour"
+    );
+    assert_eq!(d.at, Timestamp::from_secs(base - 60));
+    assert!(!format!("{free:?}").contains("SN-PLACEHOLDER"));
+    // Of two readings, the upper one: a drive freed a minute ago is judged by its new free space.
+    let dir = TestDir::new("advice-419-free-two");
+    let mut s = Store::new(&dir);
+    s.w.register_group(MINUTE, "1min", 60_000_000)
+        .expect("group");
+    let id = s.series("disk.free", ssd(), "volume", MINUTE);
+    s.put(MINUTE, base - 120, &[(id, 1_000.0 * MIB, none)]);
+    s.put(MINUTE, base - 60, &[(id, 20_000.0 * MIB, none)]);
+    let view = s.view(&dir);
+    let entries = view.series().expect("catalogue");
+    let free = drive_free(&view, &entries, now).expect("read");
+    assert_eq!(free.first().map(|d| d.bytes), Some(20_000.0 * MIB));
+    // A store without the series: no drive.
+    let empty = TestDir::new("advice-419-free-none");
+    let view = Store::new(&empty).view(&empty);
+    let entries = view.series().expect("catalogue");
+    assert!(drive_free(&view, &entries, now).expect("read").is_empty());
+}
+
+/// Item 419: D17 through `evaluate` on a store with the Windows disk in the inventory: below 3 GB advised (Warning),
+/// below 11 GB advised (Info), from 11 GB ok; the Inputs paragraph names the read.
+#[test]
+fn the_free_space_of_the_windows_drive_gives_the_advice_through_evaluate() {
+    for (free, state, warning) in [
+        (2.1e9, State::Advised, true),
+        (7.4e9, State::Advised, false),
+        (412e9, State::Ok, false),
+    ] {
+        let dir = TestDir::new("advice-419-free-evaluate");
+        let mut s = Store::new(&dir);
+        s.w.register_group(MINUTE, "1min", 60_000_000)
+            .expect("group");
+        record_inventory(
+            &mut s,
+            NOW - 3600,
+            &[
+                ("disk.count", "1"),
+                ("disk.0.model", SSD),
+                ("disk.0.class", "nvme"),
+                ("disk.0.volumes", "C:"),
+                ("disk.0.system", "yes"),
+            ],
+        );
+        let id = s.series("disk.free", ssd(), "volume", MINUTE);
+        s.put(MINUTE, NOW - 120, &[(id, free, SampleFlags::NONE)]);
+        let view = s.view(&dir);
+        let e = evaluate(&view, Timestamp::from_secs(NOW)).expect("evaluate");
+        let d17 = e.day0.item(RuleId::D17, Check::DayZero).expect("D17");
+        assert_eq!(d17.state, state, "{free}: {}", d17.summary);
+        assert_eq!(
+            d17.severity == perfy_analyze::advice::Severity::Warning,
+            warning,
+            "{free}: {}",
+            d17.summary
+        );
+        assert!(
+            e.inputs.contains(
+                "Free space on the Windows drive (free space of the disks over the last 24 h): 1 drive"
+            ),
+            "{}",
+            e.inputs
+        );
+    }
+}
+
+/// Item 419 (storage-format.md §10, a new catalogue metric): a store whose disk has fill levels from before the free
+/// space series existed reads those minutes as not measured, never 0, and D17 decides from the free space written
+/// after the series was added; before any such reading it states the fill level as information and names the input.
+#[test]
+fn minutes_stored_before_the_free_space_series_read_as_not_measured() {
+    let dir = TestDir::new("advice-419-free-upgrade");
+    let mut s = Store::new(&dir);
+    s.w.register_group(MINUTE, "1min", 60_000_000)
+        .expect("group");
+    record_inventory(
+        &mut s,
+        NOW - 7200,
+        &[
+            ("disk.count", "1"),
+            ("disk.0.model", SSD),
+            ("disk.0.class", "nvme"),
+            ("disk.0.volumes", "C:"),
+            ("disk.0.system", "yes"),
+        ],
+    );
+    let fill = s.series("disk.fill", ssd(), "volume", MINUTE);
+    let writes = s.series("disk.write.bytes", ssd(), "pdh", FAST);
+    let base = NOW - NOW.rem_euclid(60);
+    let upgrade = base - 30 * 60;
+    let none = SampleFlags::NONE;
+    // A collector before item 419: the fill level alone, from 40 to 31 minutes before `base`.
+    for m in (31..=40).rev() {
+        s.put(MINUTE, base - m * 60, &[(fill, 0.95, none)]);
+    }
+    s.put(FAST, base - 35 * 60, &[(writes, 1e6, none)]);
+    s.w.stage().expect("stage");
+    {
+        // D17 at the upgrade: the fill level as information, with the free space named as missing.
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let e = evaluate(&view, Timestamp::from_secs(upgrade)).expect("evaluate");
+        let d17 = e.day0.item(RuleId::D17, Check::DayZero).expect("D17");
+        assert_eq!(d17.state, State::Ok, "{}", d17.summary);
+        assert!(d17.summary.contains("95 % full"), "{}", d17.summary);
+        assert!(
+            d17.missing
+                .iter()
+                .any(|m| m.starts_with("telemetry disk.free of")),
+            "{:?}",
+            d17.missing
+        );
+    }
+    // The upgraded collector adds the series: its first sample is after the upgrade.
+    let free =
+        s.w.register_series(
+            &metrics::desc("disk.free", ssd(), "volume").expect("desc"),
+            MINUTE,
+            Timestamp::from_secs(upgrade),
+        )
+        .expect("series");
+    let stored = 2_289.0 * MIB;
+    for m in (1..=10).rev() {
+        s.put(
+            MINUTE,
+            base - m * 60,
+            &[(fill, 0.95, none), (free, stored, none)],
+        );
+    }
+    let view = s.view(&dir);
+    let read = view
+        .read_series(
+            free,
+            Timestamp::from_secs(base - 60 * 60),
+            Timestamp::from_secs(base),
+        )
+        .expect("read");
+    let (earlier, later): (
+        Vec<&perfy_store::reader::RawPoint>,
+        Vec<&perfy_store::reader::RawPoint>,
+    ) = read
+        .points
+        .iter()
+        .partition(|p| p.ts < Timestamp::from_secs(upgrade));
+    assert!(
+        earlier.iter().all(|p| p.value.is_none()),
+        "a free space before the series existed: {earlier:?}"
+    );
+    assert!(later.iter().any(|p| p.value == Some(stored)), "{later:?}");
+    assert!(!read.points.iter().any(|p| p.value == Some(0.0)));
+    let e = evaluate(&view, Timestamp::from_secs(base + 30)).expect("evaluate");
+    let d17 = e.day0.item(RuleId::D17, Check::DayZero).expect("D17");
+    assert_eq!(d17.state, State::Advised, "{}", d17.summary);
+    assert_eq!(d17.severity, perfy_analyze::advice::Severity::Warning);
+    assert!(d17.missing.is_empty(), "{:?}", d17.missing);
 }

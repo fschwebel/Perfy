@@ -517,23 +517,165 @@ pub fn gpu_name_item(facts: &mut Facts, index: usize, name: Option<&str>) {
 
 // --- Network interfaces -----------------------------------------------------------------------------------
 
+/// One network interface of the inventory ([`net_items`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetInterface {
+    /// `net/{guid}`, the join key of the `net` series.
+    pub entity: String,
+    /// The user's name of the interface.
+    pub alias: String,
+    /// Its kind (item 419, `providers::net::kind`).
+    pub kind: crate::providers::net::Kind,
+    /// Its highest link speed in Mbit/s from its driver's speed list ([`speed_max_mbps`]); `None` when the driver
+    /// lists none, for a Wi-Fi interface (not read), or when the list could not be read (`error`).
+    pub speed_max: Option<u64>,
+    /// Why the speed list could not be read.
+    pub error: Option<String>,
+}
+
 /// The network interfaces of the `net` provider (present hardware interfaces, one per GUID) with their entity
 /// key and alias (UIR-23): `net.count`, then `net.N.entity` (`net/{guid}`, the join key of the `net` series) and
 /// `net.N.alias`. The alias is the user's free text: escaped (`sanitize::text`) and cut to 256 bytes. A redacted
 /// `perfy report` replaces both values of its change events by `<interface-alias>` (`perfy/src/cli/redact.rs`,
 /// CR-R10-F01); exports carry no alias (an interface is named by its position, `net/0`). The UI shows it.
-pub fn net_items(facts: &mut Facts, interfaces: &[(String, String)]) {
+///
+/// Item 419 (D19's inputs): `net.N.kind` (`wired`, `wifi` or `other`, `providers::net::kind`), `net.N.speed_max`
+/// (`<n> Mbit/s`, the highest speed of the driver's speed list, [`speed_max_mbps`]; absent when the driver lists
+/// none or it is not read) and `net.N.error` when that list could not be read.
+pub fn net_items(facts: &mut Facts, interfaces: &[NetInterface]) {
     facts.put("net.count", &interfaces.len().to_string());
-    for (i, (entity, alias)) in interfaces.iter().enumerate() {
-        facts.put(&format!("net.{i}.entity"), entity);
-        let alias = alias.trim();
+    for (i, n) in interfaces.iter().enumerate() {
+        facts.put(&format!("net.{i}.entity"), &n.entity);
+        let alias = n.alias.trim();
         if !alias.is_empty() {
             facts.put(
                 &format!("net.{i}.alias"),
                 &perfy_model::sanitize::text(alias, 256),
             );
         }
+        facts.put(&format!("net.{i}.kind"), n.kind.text());
+        if let Some(mbps) = n.speed_max {
+            facts.put(&format!("net.{i}.speed_max"), &format!("{mbps} Mbit/s"));
+        }
+        if let Some(e) = &n.error {
+            facts.put(&format!("net.{i}.error"), e);
+        }
     }
+}
+
+/// The device setup class of network adapters (`GUID_DEVCLASS_NET`), whose driver keys hold the standardized INF
+/// keywords.
+const NET_CLASS: &str = "{4d36e972-e325-11ce-bfc1-08002be10318}";
+/// The longest device instance id (`MAX_DEVICE_ID_LEN`, cfgmgr32.h).
+const MAX_DEVICE_ID: usize = 200;
+/// The speeds of the enumerated values of the standardized `*SpeedDuplex` keyword, Mbit/s (Microsoft Learn,
+/// "Enumeration keywords", updated 2025-07-23, read 2026-11-23): 1 and 2 are 10 Mbps half and full duplex, 3 and 4
+/// 100 Mbps, 5 and 6 1.0 Gbps, 7 10 Gbps, 8 20 Gbps, 9 40 Gbps and 10 100 Gbps full duplex; 0 is Auto Negotiation.
+const SPEED_DUPLEX: [(&str, u64); 10] = [
+    ("1", 10),
+    ("2", 10),
+    ("3", 100),
+    ("4", 100),
+    ("5", 1_000),
+    ("6", 1_000),
+    ("7", 10_000),
+    ("8", 20_000),
+    ("9", 40_000),
+    ("10", 100_000),
+];
+/// The values given directly in Mbit/s that are looked for: "Speed values that are not specifically defined already
+/// with enumerated values of 0 through 10 may be set as a number that is the value directly in Mbps", at least 1 000
+/// (the same page). The registry module reads named values only, so the Ethernet rates of IEEE 802.3 from 1 Gbit/s
+/// to 800 Gbit/s are looked for by name; a driver that lists another number is read without it (its highest speed
+/// is then never above the one it lists).
+const SPEED_DIRECT: [u64; 11] = [
+    1_000, 2_500, 5_000, 10_000, 25_000, 40_000, 50_000, 100_000, 200_000, 400_000, 800_000,
+];
+
+/// A device instance id that can name its key under `Enum`: 1 to [`MAX_DEVICE_ID`] printable ASCII characters
+/// without a backslash at either end or two in a row (a registry path, never another root).
+fn instance_path(id: &str) -> Option<&str> {
+    let ok = !id.is_empty()
+        && id.len() <= MAX_DEVICE_ID
+        && id.bytes().all(|b| b.is_ascii_graphic())
+        && !id.starts_with('\\')
+        && !id.ends_with('\\')
+        && !id.contains("\\\\");
+    ok.then_some(id)
+}
+
+/// A driver key name of the network class (`{4d36e972-...}\0001`): the class GUID, a backslash and 4 or 5 digits.
+fn driver_key(name: &str) -> Option<String> {
+    let (class, number) = name.split_once('\\')?;
+    let ok = class.eq_ignore_ascii_case(NET_CLASS)
+        && (4..=5).contains(&number.len())
+        && number.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| format!("{NET_CLASS}\\{number}"))
+}
+
+/// The one string of a registry value read as `REG_SZ` (`None` when absent, empty or a list).
+fn single(value: Option<Vec<String>>) -> Option<String> {
+    match value.as_deref() {
+        Some([one]) if !one.trim().is_empty() => Some(one.trim().to_owned()),
+        _ => None,
+    }
+}
+
+/// The beginning of every `net.N.error` of the speed list ([`speed_max_mbps`]).
+pub const SPEED_NOT_READ: &str = "speed list not read";
+
+/// A read of a string value of `HKEY_LOCAL_MACHINE` (subkey, value name), as `perfy_win::reg::hklm_strings` gives it.
+pub type RegRead<'a> = &'a dyn Fn(&str, &str) -> Result<Option<Vec<String>>, perfy_win::Error>;
+
+/// Item 419 (D19): the highest link speed in Mbit/s that the driver of the network interface `guid` (lower case,
+/// without braces) lists in its standardized `*SpeedDuplex` keyword, read with `read` (`HKEY_LOCAL_MACHINE` subkey,
+/// value name; `perfy_win::reg::hklm_strings`). The device INF "should list only the settings that the associated
+/// device supports" (Microsoft Learn, "Enumeration keywords"), so the highest listed speed is the adapter's highest.
+/// The driver key is found from the interface's connection key (`PnPInstanceId`) and the device's `Driver` value,
+/// each checked before it names a key ([`instance_path`], [`driver_key`]); the instance id is used for that lookup
+/// only and never kept or written. `Ok(None)`: no connection key or `Driver` value (not a device Windows set up as an
+/// adapter), or no listed speed (no `*SpeedDuplex` keyword, or Auto Negotiation alone). An error starts with
+/// [`SPEED_NOT_READ`]: a read that failed (its text names the API and the code, never a path) or a value that cannot
+/// name a key (not repeated).
+pub fn speed_max_mbps(read: RegRead<'_>, guid: &str) -> Result<Option<u64>, String> {
+    let failed = |what: &str, e: perfy_win::Error| format!("{SPEED_NOT_READ}: {what}: {e}");
+    let connection =
+        format!(r"SYSTEM\CurrentControlSet\Control\Network\{NET_CLASS}\{{{guid}}}\Connection");
+    let Some(instance) = read(&connection, "PnPInstanceId")
+        .map_err(|e| failed("the adapter's connection key", e))
+        .map(single)?
+    else {
+        return Ok(None);
+    };
+    let instance = instance_path(&instance)
+        .ok_or_else(|| format!("{SPEED_NOT_READ}: the adapter's device id is malformed"))?;
+    let device = format!(r"SYSTEM\CurrentControlSet\Enum\{instance}");
+    let Some(driver) = read(&device, "Driver")
+        .map_err(|e| failed("the adapter's device key", e))
+        .map(single)?
+    else {
+        return Ok(None);
+    };
+    let driver = driver_key(&driver).ok_or_else(|| {
+        format!("{SPEED_NOT_READ}: the adapter's driver key is not a network adapter's")
+    })?;
+    let list =
+        format!(r"SYSTEM\CurrentControlSet\Control\Class\{driver}\Ndi\Params\*SpeedDuplex\enum");
+    let direct: Vec<(String, u64)> = SPEED_DIRECT.iter().map(|m| (m.to_string(), *m)).collect();
+    let mut highest: Option<u64> = None;
+    for (name, mbps) in SPEED_DUPLEX
+        .iter()
+        .map(|(n, m)| (*n, *m))
+        .chain(direct.iter().map(|(n, m)| (n.as_str(), *m)))
+    {
+        if read(&list, name)
+            .map_err(|e| failed("the driver's speed list", e))?
+            .is_some()
+        {
+            highest = Some(highest.map_or(mbps, |h| h.max(mbps)));
+        }
+    }
+    Ok(highest)
 }
 
 fn nets(facts: &mut Facts) {
@@ -541,18 +683,34 @@ fn nets(facts: &mut Facts) {
         Ok(named) => named,
         Err(e) => return facts.put("net.error", &e.to_string()),
     };
-    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut kept: Vec<NetInterface> = Vec::new();
     for (iface, alias) in named.iter().filter(|(i, _)| crate::providers::net::keep(i)) {
-        let Ok(entity) =
-            perfy_model::identity::EntityKey::net(&crate::providers::net::guid_text(iface.guid))
-        else {
+        let guid = crate::providers::net::guid_text(iface.guid);
+        let Ok(entity) = perfy_model::identity::EntityKey::net(&guid) else {
             continue;
         };
-        if !kept.iter().any(|(e, _)| e == entity.as_str()) {
-            kept.push((entity.as_str().to_owned(), alias.clone()));
+        if kept.iter().any(|k| k.entity == entity.as_str()) {
+            continue;
         }
+        let kind = crate::providers::net::kind(iface.if_type, iface.physical_medium);
+        // A Wi-Fi driver has no `*SpeedDuplex` keyword: its list is not read.
+        let (speed_max, error) = if kind == crate::providers::net::Kind::WiFi {
+            (None, None)
+        } else {
+            match speed_max_mbps(&|key, value| reg::hklm_strings(key, value), &guid) {
+                Ok(s) => (s, None),
+                Err(e) => (None, Some(e)),
+            }
+        };
+        kept.push(NetInterface {
+            entity: entity.as_str().to_owned(),
+            alias: alias.clone(),
+            kind,
+            speed_max,
+            error,
+        });
     }
-    kept.sort();
+    kept.sort_by(|a, b| a.entity.cmp(&b.entity).then(a.alias.cmp(&b.alias)));
     net_items(facts, &kept);
 }
 

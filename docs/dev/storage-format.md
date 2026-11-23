@@ -5,7 +5,7 @@ lossless replay trace: SQLite settings, every table, the blob envelope, every bl
 codecs, the rollups, the label series and the event payloads, with the compatibility rules and what the freeze
 fixes. [../design/storage.md](../design/storage.md) gives the design reasons; this document states the bytes.
 
-Status: v1, revised 2026-11-22. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
+Status: v1, revised 2026-11-23. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
 FZ-6 of [runs/M2c-capture.md](runs/M2c-capture.md) §7.1, approved in DEC-133). From v1 on, a change is a new blob
 version or a new schema step (§10).
 
@@ -394,7 +394,12 @@ there, and its slots of the open block before its first sample are unset, so the
 read as points without a value or a flag, not measured, never 0; `series.first_ts` is its first sample. Example:
 `session.display.refresh` (item 406, 0.01 Hz), which `perfy-collector`
 `host::fault_tests::os_seconds_stored_before_the_refresh_series_read_as_not_measured` adds to a store written without
-it and reads over both runs.
+it and reads over both runs. Likewise `disk.free` (item 419, the free bytes of each disk's fixed volumes, 1 MiB, group
+4 with `disk.fill`): `perfy-collector`
+`advice_cmd::checks_tests::minutes_stored_before_the_free_space_series_read_as_not_measured` registers it on a store
+whose disk has fill levels only, reads the minutes before it as having no value (never 0), and checks that the free
+space advice (advisor.md D17) states the fill level until the first free space reading and decides from that reading
+after.
 
 ## 11. The freeze
 

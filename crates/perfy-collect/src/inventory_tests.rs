@@ -231,13 +231,13 @@ fn gpu_names_and_network_aliases_are_escaped_items() {
     net_items(
         &mut facts,
         &[
-            (
-                "net/{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}".to_owned(),
-                "Ethernet \u{202e}2".to_owned(),
+            net_interface(
+                "net/{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}",
+                "Ethernet \u{202e}2",
             ),
-            (
-                "net/{1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}".to_owned(),
-                "x".repeat(400),
+            net_interface(
+                "net/{1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}",
+                &"x".repeat(400),
             ),
         ],
     );
@@ -270,6 +270,265 @@ fn gpu_names_and_network_aliases_are_escaped_items() {
         .expect("alias")
         .1;
     assert!(long.len() <= 256, "{}", long.len());
+}
+
+// --- network kind and highest speed (item 419, D19) -------------------------------------------------------
+
+/// A wired interface without a speed list.
+fn net_interface(entity: &str, alias: &str) -> NetInterface {
+    NetInterface {
+        entity: entity.to_owned(),
+        alias: alias.to_owned(),
+        kind: crate::providers::net::Kind::Wired,
+        speed_max: None,
+        error: None,
+    }
+}
+
+/// The scripted interface GUID and its device instance id (both placeholders).
+const NET_GUID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+const NET_DEVICE: &str = r"PCI\VEN_FFFF&DEV_0001&SUBSYS_00000000&REV_01\4&PLACEHOLDER&0&00E4";
+/// The keys of the scripted registry, as `speed_max_mbps` names them.
+const NET_CONNECTION: &str = r"SYSTEM\CurrentControlSet\Control\Network\{4d36e972-e325-11ce-bfc1-08002be10318}\{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}\Connection";
+const NET_LIST: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\0002\Ndi\Params\*SpeedDuplex\enum";
+
+/// A registry of one adapter whose driver lists `names` (`*SpeedDuplex` value names), with every other value absent.
+/// `device` is its `PnPInstanceId`, `driver` its `Driver` value; `None` leaves them out.
+struct Registry {
+    device: Option<String>,
+    driver: Option<String>,
+    names: Vec<String>,
+    /// The key and value whose read fails with access denied.
+    denied: Option<(&'static str, &'static str)>,
+}
+
+impl Registry {
+    fn listing(names: &[&str]) -> Registry {
+        Registry {
+            device: Some(NET_DEVICE.to_owned()),
+            driver: Some(r"{4D36E972-E325-11CE-BFC1-08002BE10318}\0002".to_owned()),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            denied: None,
+        }
+    }
+
+    fn read(&self, key: &str, value: &str) -> Result<Option<Vec<String>>, perfy_win::Error> {
+        if let Some((k, v)) = self.denied
+            && key.eq_ignore_ascii_case(k)
+            && (v == "*" || value == v)
+        {
+            return Err(perfy_win::Error::win32("RegGetValueW", 5));
+        }
+        let device_key = format!(
+            r"SYSTEM\CurrentControlSet\Enum\{}",
+            self.device.as_deref().unwrap_or_default()
+        );
+        let found = if key.eq_ignore_ascii_case(NET_CONNECTION) && value == "PnPInstanceId" {
+            self.device.clone()
+        } else if self.device.is_some() && key == device_key && value == "Driver" {
+            self.driver.clone()
+        } else if key.eq_ignore_ascii_case(NET_LIST) && self.names.iter().any(|n| n == value) {
+            Some(format!("speed {value}"))
+        } else {
+            None
+        };
+        Ok(found.map(|v| vec![v]))
+    }
+
+    fn speed(&self) -> Result<Option<u64>, String> {
+        speed_max_mbps(&|k, v| self.read(k, v), NET_GUID)
+    }
+}
+
+/// Item 419: the highest speed the driver lists in its standardized `*SpeedDuplex` keyword: the enumerated values 1
+/// to 10 (10 Mbit/s to 100 Gbit/s) and the values given directly in Mbit/s (2 500 for 2.5 Gbit/s, as this PC's
+/// adapter lists it); Auto Negotiation alone or no keyword is no speed.
+#[test]
+fn the_highest_speed_is_the_highest_value_the_driver_lists() {
+    let speed = |names: &[&str]| Registry::listing(names).speed();
+    assert_eq!(
+        speed(&["0", "1", "2", "3", "4", "6", "2500"]),
+        Ok(Some(2_500))
+    );
+    assert_eq!(
+        speed(&["0", "1", "2", "3", "4"]),
+        Ok(Some(100)),
+        "a 10/100 adapter"
+    );
+    assert_eq!(speed(&["0", "3", "4", "5", "6"]), Ok(Some(1_000)));
+    assert_eq!(speed(&["0", "6", "7"]), Ok(Some(10_000)));
+    assert_eq!(speed(&["10", "800000"]), Ok(Some(800_000)));
+    assert_eq!(speed(&["0", "6", "5000"]), Ok(Some(5_000)));
+    assert_eq!(speed(&["0"]), Ok(None), "Auto Negotiation alone");
+    assert_eq!(speed(&[]), Ok(None), "no *SpeedDuplex keyword");
+    // A number that is no value of the keyword is not read: never a speed the driver did not list.
+    assert_eq!(speed(&["0", "4", "11", "999", "3000"]), Ok(Some(100)));
+}
+
+/// AGENTS.md §15 (absent): an interface without a connection key or a device without a `Driver` value has no speed
+/// and no error.
+#[test]
+fn an_adapter_without_its_keys_has_no_speed_and_no_error() {
+    let mut r = Registry::listing(&["6"]);
+    r.device = None;
+    assert_eq!(r.speed(), Ok(None));
+    let mut r = Registry::listing(&["6"]);
+    r.driver = None;
+    assert_eq!(r.speed(), Ok(None));
+}
+
+/// AGENTS.md §15 (unreadable): a read that fails at any stage is an error that names the stage and the API, never the
+/// device id or a path, and no speed.
+#[test]
+fn an_unreadable_key_is_an_error_without_the_device_id() {
+    for (key, value) in [
+        (NET_CONNECTION, "PnPInstanceId"),
+        (NET_LIST, "2500"),
+        (NET_LIST, "*"),
+    ] {
+        let mut r = Registry::listing(&["0", "6", "2500"]);
+        r.denied = Some((key, value));
+        let e = r.speed().expect_err("access denied");
+        assert!(e.starts_with(SPEED_NOT_READ), "{e}");
+        assert!(e.contains("RegGetValueW"), "{e}");
+        assert!(!e.contains("PLACEHOLDER") && !e.contains("PCI"), "{e}");
+    }
+}
+
+/// AGENTS.md §15 (garbage): a device id or a `Driver` value that cannot name its key (another root, an empty
+/// segment, control characters, too long; another device class, no number) is refused before any read of it.
+#[test]
+fn a_malformed_device_id_or_driver_key_is_refused() {
+    for device in [
+        r"\Registry\Machine\SAM",
+        r"PCI\\VEN_FFFF",
+        "PCI\\VEN\u{7}FFFF",
+        "PCI\\VEN FFFF",
+        "",
+        &"A".repeat(201),
+        "PCI\\VEN_FFFF\\",
+    ] {
+        let mut r = Registry::listing(&["6"]);
+        r.device = Some(device.to_owned());
+        let got = r.speed();
+        assert!(
+            matches!(&got, Err(e) if e.starts_with(SPEED_NOT_READ)) || got == Ok(None),
+            "{device:?}: {got:?}"
+        );
+        assert_ne!(got, Ok(Some(1_000)), "{device:?}");
+    }
+    for driver in [
+        r"{4d36e968-e325-11ce-bfc1-08002be10318}\0000",
+        r"{4d36e972-e325-11ce-bfc1-08002be10318}\00a2",
+        r"{4d36e972-e325-11ce-bfc1-08002be10318}\02",
+        r"{4d36e972-e325-11ce-bfc1-08002be10318}\0002\Ndi",
+        r"{4d36e972-e325-11ce-bfc1-08002be10318}",
+        "..\\..\\SAM",
+    ] {
+        let mut r = Registry::listing(&["6"]);
+        r.driver = Some(driver.to_owned());
+        let e = r.speed().expect_err(driver);
+        assert!(e.starts_with(SPEED_NOT_READ), "{driver}: {e}");
+    }
+}
+
+/// Item 419: the kind, the highest speed and the error of each interface are items of its index; an interface whose
+/// list is not read has no `speed_max`.
+#[test]
+fn the_kind_and_the_highest_speed_are_items_of_each_interface() {
+    let mut facts = Facts::default();
+    let wired = NetInterface {
+        speed_max: Some(2_500),
+        ..net_interface("net/{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "Ethernet")
+    };
+    let wifi = NetInterface {
+        kind: crate::providers::net::Kind::WiFi,
+        ..net_interface("net/{1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "Wi-Fi")
+    };
+    let unread = NetInterface {
+        kind: crate::providers::net::Kind::Other,
+        error: Some(format!(
+            "{SPEED_NOT_READ}: the adapter's connection key: RegGetValueW failed"
+        )),
+        ..net_interface("net/{2f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "")
+    };
+    net_items(&mut facts, &[wired, wifi, unread]);
+    let items: Vec<(&str, &str)> = facts
+        .items()
+        .iter()
+        .map(|i| (i.key.as_str(), i.value.as_str()))
+        .collect();
+    for want in [
+        ("net.count", "3"),
+        ("net.0.kind", "wired"),
+        ("net.0.speed_max", "2500 Mbit/s"),
+        ("net.1.kind", "wifi"),
+        ("net.2.kind", "other"),
+    ] {
+        assert!(items.contains(&want), "{want:?} in {items:?}");
+    }
+    assert!(
+        !items
+            .iter()
+            .any(|(k, _)| *k == "net.1.speed_max" || *k == "net.2.speed_max")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(k, v)| *k == "net.2.error" && v.starts_with(SPEED_NOT_READ))
+    );
+    let snapshot = facts.into_snapshot(Timestamp::from_secs(0));
+    assert_eq!(snapshot.get("net.0.speed_max"), Some("2500 Mbit/s"));
+}
+
+/// AGENTS.md §15: any registry answers (values present or not, any failure, any device id or driver key) give a
+/// speed of the keyword's values, no speed, or an error; never a panic and never the device id in an error.
+#[test]
+fn any_registry_answers_give_a_listed_speed_or_none() {
+    let listed: Vec<u64> = SPEED_DUPLEX
+        .iter()
+        .map(|(_, m)| *m)
+        .chain(SPEED_DIRECT)
+        .collect();
+    let names: Vec<String> = SPEED_DUPLEX
+        .iter()
+        .map(|(n, _)| (*n).to_owned())
+        .chain(SPEED_DIRECT.iter().map(u64::to_string))
+        .chain(["0", "11", "-1", "abc"].map(str::to_owned))
+        .collect();
+    perfy_testkit::check("net-speed-list", 3_000, |rng, _| {
+        let pick = |rng: &mut perfy_testkit::Rng, from: &[&str]| {
+            from[rng.below(from.len() as u64) as usize].to_owned()
+        };
+        let mut r = Registry::listing(&[]);
+        r.names = names.iter().filter(|_| rng.chance(0.3)).cloned().collect();
+        if rng.chance(0.2) {
+            r.device = rng
+                .chance(0.5)
+                .then(|| pick(rng, &[r"\x", "a\\\\b", "\u{0}", NET_DEVICE, ""]));
+        }
+        if rng.chance(0.2) {
+            r.driver = rng.chance(0.5).then(|| {
+                pick(
+                    rng,
+                    &[
+                        r"{4d36e972-e325-11ce-bfc1-08002be10318}\9999",
+                        "x\\0001",
+                        "",
+                        "\\",
+                    ],
+                )
+            });
+        }
+        if rng.chance(0.1) {
+            r.denied = Some((NET_LIST, "*"));
+        }
+        match r.speed() {
+            Ok(Some(m)) if !listed.contains(&m) => Err(format!("{m} is no listed speed")),
+            Err(e) if e.contains("PLACEHOLDER") => Err(format!("the device id in {e}")),
+            _ => Ok(()),
+        }
+    });
 }
 
 #[test]
