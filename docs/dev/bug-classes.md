@@ -16344,3 +16344,101 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-22 (item 414): `start_program` (the window's agent, Explorer, Task Manager) and `perfy run`'s command:
     fixed. Broker helpers, PresentMon, rm_probe and workstation helpers, the agent's worker: inherit by decision;
     `start_elevated`: created by Windows' elevation service, inherits nothing.
+
+### BC-3164 A designed control fed by an input the collector never passes
+
+- **Class**: a rule that is specified, implemented and unit-tested on hand-built inputs reads an input that no
+  production path fills (the collector passed `system_log: None`), so the control never runs where it matters while
+  its tests stay green.
+- **Seen in**: REL-F10 of the Advice reliability report (2026-11-22): the D2 stability watch (advisor.md §5) and D4's
+  Resource-Exhaustion-Detector input; item 409.
+- **Search**: the fields of `advice::Telemetry` and `CpuTelemetry` that `perfy-collector` `advice_cmd.rs` and
+  `advice_cpu.rs` set without a store read (`rg -n "None,$" crates/perfy-collector/src/advice_cmd.rs`), and the
+  comments "not passed", "no source yet" (`rg -n "not passed|no source yet" crates`).
+- **Prevention**: each input of a rule has a test that fills it from a store and evaluates through
+  `advice_cmd::evaluate`.
+- **Regression test**: `perfy-collector` `system_log::tests::the_stored_events_reach_the_advice`.
+- **Instances**:
+  - 2026-11-22 (item 409): `system_log` (fixed). The other day-0 inputs (memory, SoC voltage, disks, drive writes,
+    network, workload use, integrated GPU use, power limits, AC power) are read from the store; none other found.
+
+### BC-3165 An event matched by its ID or its display name instead of the provider name the log holds
+
+- **Class**: a Windows event is named by its event ID alone, or by the source name Event Viewer and the documentation
+  show, while the log holds another provider name or the same ID for other providers: BugCheck 1001 is written as
+  `Microsoft-Windows-WER-SystemErrorReporting` (display name BugCheck), and IDs 18, 19 and 2004 are also logged by the
+  Windows Update client, Kernel-Boot, Wininit, TPM and the Setup provider.
+- **Seen in**: item 409 (2026-11-22), measured on the development PC: a filter on `Provider[@Name='BugCheck']` matched
+  none of the System log's 1001 events.
+- **Search**: every provider name and event ID Perfy matches (`perfy_model::syslog`; `rg -n "EventID|Provider\[@Name"
+  crates`), checked with `wevtutil gp <provider>` and a filtered `wevtutil qe`; the texts that name events (D2's step,
+  the watch, D15) keep the display names.
+- **Prevention**: a provider and an ID always go together (`SystemEvent::classify`), and every pair is checked
+  against the local manifest and a live query.
+- **Regression test**: `perfy-model` `syslog::tests::events_are_classified_by_provider_and_id_together`;
+  `perfy-collector` `system_log::tests::os_the_filter_reads_this_pcs_system_log`.
+- **Instances**:
+  - 2026-11-22 (item 409): the BugCheck provider name (fixed: both names matched); none other.
+
+### BC-3166 An older store file checked against the build's schema objects
+
+- **Class**: the migration's open of an older file compared its schema objects with the current build's, which held
+  only while every schema version had the same objects; the first step that adds an object makes a genuine older file
+  refused (`SchemaMismatch`) and lets an older version number pass on a file that already has the new objects. Test
+  fixtures built "older" files by setting `user_version` on a file the current build created, a file no older build
+  wrote.
+- **Seen in**: item 409 (2026-11-22), schema v2 (the `system_event` table), the first object-adding step after the
+  M2c freeze.
+- **Search**: `db::open_older`, `db::check_objects` and their callers; `rg -n "user_version" crates` (8 fixtures in
+  `perfy-store` `migrate_tests.rs`, `perfy-collector` `host_fault_tests.rs`, `doctor_tests.rs`, `migrate_cmd.rs`).
+- **Prevention**: `open_older` checks a file against the objects of its own version (`db::schema_texts`); fixtures
+  make an older file with `testutil::make_older` (drops the newer objects) or the same SQL.
+- **Regression test**: `perfy-store` `db::tests::open_older_checks_the_objects_of_the_files_own_version`,
+  `migrate::tests::a_v1_store_moves_to_v2_and_keeps_its_data`; `perfy-collector`
+  `host_fault_tests::os_a_host_started_on_an_older_store_migrates_it_and_serves` (from v0 and from v1).
+- **Instances**:
+  - 2026-11-22 (item 409): `open_older` (fixed) and the 8 fixtures (fixed).
+
+### BC-3167 A day-granular input compared with an instant
+
+- **Class**: an input aggregated per UTC day is compared with a time inside a day (a memory change at noon), so all of
+  the day's events count as after it, or none of them do.
+- **Seen in**: item 409 (2026-11-22): the stability watch on the per-day System log.
+- **Search**: the rules that read per-day inputs against a change time or a window edge: `watch.rs` (the watch,
+  handled), `crashes.rs` and D4 (whole windows whose days lie inside), D11's `DriveDay` and the episode days
+  (compared with days, not instants).
+- **Prevention**: per-day entries carry the first and the last time of the day; a span that cuts a day counts only
+  what those times prove (`SystemLog::in_span`, "at least").
+- **Regression test**: `perfy-analyze` `watch::tests::the_day_of_the_change_counts_only_what_is_after_the_change`.
+- **Instances**:
+  - 2026-11-22 (item 409): the watch (handled in its design); none other found.
+
+### BC-3168 A resume cursor over an external sequence that restarts
+
+- **Class**: a reader resumes after the last ID of a sequence that its source can restart: event record IDs start
+  again at 1 when a log is cleared, so "after record N" skips every new event until the IDs pass N.
+- **Seen in**: item 409 (2026-11-22), measured: a read after a record ID beyond the newest one returns nothing.
+- **Search**: Perfy's cursors over external sequences: the System-log position (handled: the record at the position is
+  read again with its time created before a read resumes after it); the broker record stream's sequence
+  (`broker_client.rs`, checked per connection from the Hello on) *(not traced further)*.
+- **Prevention**: a cursor keeps the item it stopped at with a second identity (its time) and checks it before
+  resuming.
+- **Regression test**: `perfy-collector`
+  `system_log::tests::a_restart_resumes_at_the_stored_position_and_a_cleared_log_is_read_again`; `perfy-win`
+  `systemlog::tests::os_a_read_resumes_after_a_record`.
+- **Instances**:
+  - 2026-11-22 (item 409): the System-log position (handled in its design); none other found.
+
+### BC-3169 Stored rows whose count follows an external rate without a cap
+
+- **Class**: one row per external event, kept with the history tier (forever by default), lets a source that floods
+  (corrected hardware errors can be logged many times a second on a failing part) grow the store without bound.
+- **Seen in**: item 409 (2026-11-22), design of the `system_event` table.
+- **Search**: the store tables written per external occurrence: `system_event` (capped at 100 per kind and UTC day),
+  annotations and marks (1 000 per SID per UTC day and 10 per minute, SG3a D3), fact-triggered inventory snapshots
+  (one per 10 min, SG3AR-F02), quarantine (one row per corrupt row).
+- **Prevention**: a table fed by an external rate states its cap in storage-format.md §3.
+- **Regression test**: `perfy-store` `system_event::tests::a_flood_of_one_kind_stops_at_the_cap_per_day`;
+  `perfy-collector` `system_log::tests::a_flood_is_read_in_bounded_reads_and_capped_per_day`.
+- **Instances**:
+  - 2026-11-22 (item 409): `system_event` (capped in its design); the others were already capped.
