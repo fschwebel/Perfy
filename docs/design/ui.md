@@ -1967,6 +1967,10 @@ the licence, the changelog, the connection, the diagnostics and the installation
   Bottlenecks names a gap that reaches into the current stop "Not recorded: recording stopped in Settings since
   <date time>" (the Timeline reply carries no cause; older stops keep the generic line, which now lists "recording
   stopped" among its causes); Measurements' gap lines count "recording stopped" from the gap reason of protocol 7.
+  The System log is read for the stopped time afterwards (R412-F04): Windows keeps its own records while recording is
+  stopped, so once recording is on again the `eventlog` source reads the events written meanwhile, with their times,
+  and D15 and the stability watch count them, while the Timeline shows that time as not recorded
+  ([sensors.md](sensors.md) §20); the first read likewise reads the 30 days before installation.
   Tests: `tests/ui_recording.rs` (sizes in the three themes, Cancel and the shortening with Undo, a longer choice,
   the stop and the banner on every page with RS-5, a console host starting no agent, an older service, a service
   that does not serve the settings, an unknown choice code, absurd answers, the Measurements gap line),

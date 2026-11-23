@@ -430,6 +430,13 @@ The first such step (G-01, item 409) moves schema v1 to v2: one transaction crea
 from the same text as a new database (`db::V2_OBJECTS`) and sets `user_version` to 2; every v1 row stays as it is and
 no blob changes (crash-tested at `migrate.before_commit`: a crash leaves version 1 without the table, and the next
 start adds it). A host runs it at start before the writer opens the store (`host::migrate_older_store`), as it runs the
-step from v0. A build before v2 refuses a v2 file (`UnsupportedVersion`); the MSI refuses a downgrade (MSI-T5). Tests:
+step from v0. A build before v2 refuses a v2 file (`UnsupportedVersion`); the MSI refuses a downgrade (MSI-T5). Such
+a build can still meet a v2 store without a downgrade (R412-F02): after an upgrade rolled back once the new service
+has migrated the store (a failure or a cancel after `StartServices`, whose rollback of `RemoveExistingProducts`
+reinstalls the previous version and starts its service), or after a System Restore to a restore point from before the
+upgrade (Windows Installer creates one), which brings the previous build back (whether it also leaves the store at
+v2 was not measured). That build's service then stops at each start and records nothing; the file is refused
+unchanged, so no data is lost, and its event log entry and `doctor` name the schema version ("unsupported schema
+version 2"). Installing the current package again restores the service. Tests:
 `migrate_tests.rs` `a_v1_store_moves_to_v2_and_keeps_its_data`, `host_fault_tests.rs`
 `os_a_host_started_on_an_older_store_migrates_it_and_serves` (from v0 and from v1).

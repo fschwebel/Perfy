@@ -625,7 +625,7 @@ that gives it (a new `Gpus` right before that read's `Samples`; a declared limit
 read, re-read every 60 s; after a failed re-read no power limit is sent until a good one, while the hotspot limit, which
 needs no tuning read, still is (N4-GPUCAP-02). Review: docs/security/audits/N3-review-2026-10-19-gpucap.md.
 
-Item 411 (G-12, still agent protocol 3 for the same reason as CP.1): `AgentMetric` codes 29 `NvmlPcieGenerationMax`
+Item 411 (G-12, still agent protocol 6 for the same reason as CP.1): `AgentMetric` codes 29 `NvmlPcieGenerationMax`
 (`gpu.pcie.gen.max`, 1-8) and 30 `NvmlPcieWidthMax` (`gpu.pcie.width.max`, lanes, 1-32), source `nvml`: the highest
 PCIe link generation and width that the card and the system allow, read with the read-only getters
 `nvmlDeviceGetMaxPcieLinkGeneration` and `nvmlDeviceGetMaxPcieLinkWidth` and declared like the other NVML metrics (a
@@ -752,8 +752,10 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   rate or of a refused rate ends the previous one, and a report older than 15 s (three of the agent's 5 s reads,
   `agent_hub::REFRESH_REPORT_MAX_AGE`) is stale, so a read that hangs stops the series rather than repeating a rate.
   The `agent` source writes it as `session.display.refresh` (Hz, 0.01 Hz). A tampered agent can make that series
-  show any rate in the range, or none, for its own session's seconds; it changes no inventory fact and triggers no
-  snapshot.
+  show any rate in the range, or none, for its own session's seconds, and so steer what reads it since item 408
+  (R412-F06): the classifier's CAPPED and vsync tests (`Inventory::display_of`, and the quantised override that sets
+  a resource's score to 1), hence the state, headroom and dominant resource of that session's GAME seconds, and the
+  GAME items and their steps (`advice::workload_refresh`); it changes no inventory fact and triggers no snapshot.
 - `Status` reports `NoAgentInSession` when the active console session has no agent connection.
 - Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
   D3DKMT hardware GPUs. The declaration is judged against an enumeration through the settle gate of the

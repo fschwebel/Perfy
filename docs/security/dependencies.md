@@ -187,6 +187,15 @@ Added on 2026-11-22 for item 414 (no new crate or version; `kernel32.dll`, alrea
 `perfy_win::errormode`, which every binary calls first in `main()` so that a DLL the loader cannot map returns its
 error instead of a modal dialog ([../design/architecture.md](../design/architecture.md) §2).
 
+Added on 2026-11-22 for item 409 (no new crate, version or feature: `Win32_System_EventLog` has been compiled since
+M3b.6 for `ReportEventW`): the collector's new import `wevtapi.dll`, for `EvtQuery`, `EvtNext`, `EvtRender`,
+`EvtSeek`, `EvtCreateBookmark`, `EvtCreateRenderContext` and `EvtClose` in `perfy_win::systemlog`, the read of the
+System log ([../design/sensors.md](../design/sensors.md) §20, TM-98). The collector's import allow-list names it
+(`xtask/src/hardening.rs`), and the collector resolves its static imports from System32 only
+(`/DEPENDENTLOADFLAG:0x800`). The static imports of System32's `wevtapi.dll` hold no network DLL (`dumpbin
+/dependents`, review R412, 2026-11-23: the C runtime and core API sets, `ntdll`, `RPCRT4`, `bcrypt`); it reaches the
+local event log service only. The next gate report lists it as a change of the collector's list (§1 rule 1).
+
 Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
 `Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,
 `Win32_Security_Authorization`, `Win32_Security_WinTrust`, `Win32_Security_Cryptography`,

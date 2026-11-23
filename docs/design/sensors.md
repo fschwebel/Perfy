@@ -2516,6 +2516,12 @@ go together. WHEA-Logger 17 (a corrected error, usually of a PCI Express link) i
   thread with `FrameSender::try_system_events` (never waiting for room in the queue; a batch the store does not take is
   kept and sent again at the next poll before any read), with the coverage `system_log/from` and `system_log/until`.
   The Advice reads the last 30 days per day and kind within the coverage (`StoreView::system_log`).
+- Recording stopped (DEC-184, R412-F04): while recording is stopped the runtime calls no provider, so the log is not
+  read; once recording is on again the next poll resumes after the stored position and stores the events written
+  meanwhile, with their times. D15 and the stability watch count them, while the Timeline shows that time as not
+  recorded (ui.md, "Recording stopped"). They are Windows' own records, which it kept during the stop, as the first
+  read stores the 30 days before installation; a log cleared or overwritten during the stop restarts the coverage
+  (above).
 - Failures (AGENTS.md §15): access denied makes the source `Unavailable{NeedsElevation}`, an absent channel
   `Unavailable{NotPresent}`, a filter the service refuses `Unavailable{NotSupported}`; an unreachable event log service
   (RPC errors), a time-out, a poll whose time ran out or a store that does not take the batch is `Transient`. A hung
@@ -2530,4 +2536,4 @@ go together. WHEA-Logger 17 (a corrected error, usually of a PCI Express link) i
   every service's token holds, may read (0x1) and write (0x2). The service account therefore reads the log through
   that entry. *(Not measured as the service: the console host runs as the user, an interactive user (IU, read); the
   next staged install checks the source's status in the service.)*
-- Window: the source has no display name in the window's Sources table yet (an unknown source keeps its id there).
+- Window: the Sources table names the source "Windows System log" (`perfy` `ui::source_names::EVENT_SOURCES`).
