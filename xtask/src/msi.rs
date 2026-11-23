@@ -1039,7 +1039,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     }
     // SG6D-F11 (SG6-10): no identifier of this machine or user in the package or in any file it carries; a package
     // that carries one gets no lint record, so `cargo xtask stage` refuses it.
-    let ids = crate::leak::read_identifiers()?;
+    // BC-3208: the private terms too; `check_artefacts` leaves out the document-only ones.
+    let ids = crate::leak::read_identifiers_and_terms()?;
     let (leaks, checked) = crate::leak::check_artefacts(
         &leakcheck_inputs(&package, &release, &hashes),
         &msi_dir.join("leakcheck"),

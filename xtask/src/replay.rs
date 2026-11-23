@@ -603,7 +603,12 @@ fn command(
 }
 
 pub fn run(args: &[String]) -> bool {
-    match command(&crate::repo_root(), args, crate::leak::read_identifiers) {
+    // BC-3208: the private terms too, as at commit time and in `snapshot`.
+    match command(
+        &crate::repo_root(),
+        args,
+        crate::leak::read_identifiers_and_terms,
+    ) {
         Ok(lines) => {
             for line in lines {
                 println!("snapshot: {line}");
@@ -619,6 +624,32 @@ pub fn run(args: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// BC-3208: every path that publishes or packages the work reads the private terms, as the commit-time
+    /// check does (`scrub` alone reads the identifiers only, by design: it replaces them in fixtures).
+    #[test]
+    fn publication_paths_read_the_private_terms() {
+        let alone = [
+            concat!("leak::read_identifiers", ")"),
+            concat!("leak::read_identifiers", "()"),
+        ];
+        for (name, source) in [
+            ("replay.rs", include_str!("replay.rs")),
+            ("msi.rs", include_str!("msi.rs")),
+            ("snapshot.rs", include_str!("snapshot.rs")),
+        ] {
+            assert!(
+                source.contains("read_identifiers_and_terms"),
+                "{name} reads no private term"
+            );
+            for a in alone {
+                assert!(
+                    !source.contains(a),
+                    "{name} reads the identifiers alone: {a}"
+                );
+            }
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
     use std::process::Command;
