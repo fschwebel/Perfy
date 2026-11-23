@@ -413,3 +413,215 @@ fn one_short_render_is_an_early_signal() {
     let i = item(&s.items, RuleKey::RenderCpu).expect("RENDER.cpu");
     assert_eq!(i.phase, Phase::EarlySignal);
 }
+
+/// Episodes of `kind` during `w` on each of the days ago in `on`, 120 s each, held by `top`.
+fn kind_episodes(
+    kind: ResourceKind,
+    w: Workload,
+    top: &[(&str, f64)],
+    on: &[i64],
+) -> Vec<EpisodeSummary> {
+    on.iter()
+        .map(|d| EpisodeSummary {
+            resource: ResourceRef::new(kind, ""),
+            start: Timestamp::from_secs(NOW - d * DAY),
+            end: Timestamp::from_secs(NOW - d * DAY + 120),
+            sustained: true,
+            tags: Tags::default(),
+            workload: Some(w),
+            top: top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect(),
+        })
+        .collect()
+}
+
+/// RENDER.cpu needs the processor limiting the renders and a render the classifier tagged as one on the processor.
+#[test]
+fn render_cpu_needs_both_the_all_core_limit_and_the_cpu_render_tag() {
+    let gpu_bound = renders(3, true, &["blender.exe"], &[Tag::RenderCpu]);
+    let a = run(&gpu_bound, None);
+    assert!(item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).is_none());
+    let no_tag = renders(3, false, &["blender.exe"], &[]);
+    let a = run(&no_tag, None);
+    assert!(item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).is_none());
+}
+
+/// A kind of render used for 5 % of the rendering time or more is a kind the renders used: its step is not offered.
+#[test]
+fn a_step_for_a_kind_of_render_is_offered_below_five_percent_of_the_time() {
+    let step_of = |t: &WorkloadTelemetry, starts: &str| {
+        let a = with_gpu_inventory(t, "AMD");
+        let i = item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).expect("RENDER.cpu");
+        i.actions.iter().any(|a| a.starts_with(starts))
+    };
+    let tags = |kind: Tag, seconds: u64, top: &[&str]| {
+        let mut t = renders(3, false, top, &[Tag::RenderCpu]);
+        for d in &mut t.days {
+            d.tags.push((kind, seconds));
+        }
+        t
+    };
+    // 5 % of 3,600 s is 180 s.
+    for (kind, top, starts) in [
+        (
+            Tag::RenderGpu,
+            ["blender.exe"],
+            "Render on the graphics card",
+        ),
+        (
+            Tag::RenderHwenc,
+            ["handbrake.exe"],
+            "Export with the GPU's video encoder",
+        ),
+    ] {
+        assert!(step_of(&tags(kind, 179, &top), starts), "{kind:?} below");
+        assert!(!step_of(&tags(kind, 180, &top), starts), "{kind:?} at 5 %");
+    }
+}
+
+/// The processor-only command-line encoders get the ffmpeg or HandBrake step; with another exporter among the busiest
+/// programs, the GPU's own encoder step.
+#[test]
+fn a_command_line_encoder_alone_gets_the_other_program_step() {
+    let step = |top: &[&str]| {
+        let t = renders(3, false, top, &[Tag::RenderCpu]);
+        let a = with_gpu_inventory(&t, "AMD");
+        let i = item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).expect("RENDER.cpu");
+        i.actions
+            .iter()
+            .find(|a| a.contains("video encoder") || a.starts_with("x264"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert!(step(&["x264.exe"]).starts_with("x264, x265 and SvtAv1EncApp"));
+    assert!(
+        step(&["x264.exe", "handbrake.exe"]).starts_with("Export with the GPU's video encoder")
+    );
+    assert!(step(&["handbrake.exe"]).starts_with("Export with the GPU's video encoder"));
+}
+
+/// The processor's temperature or power limit is said only when a limit tag held in the renders.
+#[test]
+fn the_cpu_limit_note_follows_the_limit_tags_of_the_renders() {
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![
+            InvItem::new("cpu.vendor", "GenuineIntel").unwrap(),
+            InvItem::new("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K").unwrap(),
+        ],
+    )
+    .unwrap();
+    let said = |tags: &[Tag]| {
+        let t = renders(3, false, &["blender.exe"], tags);
+        let a = run(&t, Some(&inv));
+        let i = item(&section(&a, Workload::Render).items, RuleKey::RenderCpu).expect("RENDER.cpu");
+        i.notes
+            .iter()
+            .any(|n| n.starts_with("The processor reached a power or temperature limit"))
+    };
+    assert!(!said(&[Tag::RenderCpu]));
+    assert!(said(&[Tag::RenderCpu, Tag::ThermalLimit]));
+    assert!(said(&[Tag::RenderCpu, Tag::ProbablePowerLimit]));
+}
+
+/// RENDER.cpu and RENDER.vram name the cause of the render's own episodes, not the other workloads'; the graphics
+/// memory note names the programs that held it when any is attributed.
+#[test]
+fn the_render_items_name_the_cause_of_the_renders_own_episodes() {
+    let cause_of = |t: &WorkloadTelemetry, rule: RuleKey| {
+        let a = with_gpu_inventory(t, "AMD");
+        item(&section(&a, Workload::Render).items, rule)
+            .expect("the item")
+            .clone()
+    };
+    let has_cause = |i: &TelemetryItem| {
+        i.evidence
+            .iter()
+            .any(|e| e.source == crate::advice::Source::Cause)
+    };
+    let held = [("blender.exe", 0.9)];
+    let mut cpu = renders(3, false, &["blender.exe"], &[Tag::RenderCpu]);
+    cpu.episodes = kind_episodes(ResourceKind::CpuAll, Workload::Game, &held, &[1]);
+    assert!(
+        !has_cause(&cause_of(&cpu, RuleKey::RenderCpu)),
+        "a game's episode"
+    );
+    cpu.episodes = kind_episodes(ResourceKind::CpuAll, Workload::Render, &held, &[1]);
+    assert!(
+        has_cause(&cause_of(&cpu, RuleKey::RenderCpu)),
+        "a render's episode"
+    );
+
+    let mut vram = vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 3);
+    let held_note = |i: &TelemetryItem| {
+        i.notes
+            .iter()
+            .any(|n| n.starts_with("Graphics memory during the renders: "))
+    };
+    vram.episodes = kind_episodes(ResourceKind::Vram, Workload::Game, &held, &[1]);
+    let i = cause_of(&vram, RuleKey::RenderVram);
+    assert!(!has_cause(&i) && !held_note(&i), "a game's episode: {i:?}");
+    vram.episodes = kind_episodes(ResourceKind::Vram, Workload::Render, &[], &[1]);
+    let i = cause_of(&vram, RuleKey::RenderVram);
+    assert!(
+        has_cause(&i) && !held_note(&i),
+        "no program recorded: {i:?}"
+    );
+    vram.episodes = kind_episodes(ResourceKind::Vram, Workload::Render, &held, &[1]);
+    let i = cause_of(&vram, RuleKey::RenderVram);
+    assert!(has_cause(&i) && held_note(&i), "a program held it: {i:?}");
+}
+
+/// RENDER.vram needs the graphics memory ON for its share and the spill for its own: either alone gives nothing.
+#[test]
+fn render_vram_needs_both_the_full_memory_and_the_spill() {
+    let found = |t: &WorkloadTelemetry| {
+        let a = with_gpu_inventory(t, "AMD");
+        item(&section(&a, Workload::Render).items, RuleKey::RenderVram).is_some()
+    };
+    assert!(found(&vram_renders(true, &[Tag::RenderGpu, Tag::Spill], 3)));
+    assert!(
+        !found(&vram_renders(true, &[Tag::RenderGpu], 3)),
+        "no spill"
+    );
+    let mut spill_only = renders(3, true, &["blender.exe"], &[Tag::RenderGpu, Tag::Spill]);
+    for d in &mut spill_only.days {
+        d.on.clear();
+    }
+    assert!(!found(&spill_only), "the memory never ON");
+}
+
+/// An episode that ends when the window starts, or starts when it ends, lies outside it: it gives no cause line.
+#[test]
+fn an_episode_on_the_window_s_edge_gives_no_cause_line() {
+    let t = renders(3, false, &["blender.exe"], &[Tag::RenderCpu]);
+    let episode = |start: i64, end: i64| EpisodeSummary {
+        resource: ResourceRef::new(ResourceKind::CpuAll, ""),
+        start: Timestamp::from_secs(start),
+        end: Timestamp::from_secs(end),
+        sustained: true,
+        tags: Tags::default(),
+        workload: Some(Workload::Render),
+        top: vec![("blender.exe".to_owned(), 0.9)],
+    };
+    let has_cause = |episodes: Vec<EpisodeSummary>| {
+        let mut t = t.clone();
+        t.episodes = episodes;
+        let a = run(&t, None);
+        item(&section(&a, Workload::Render).items, RuleKey::RenderCpu)
+            .expect("RENDER.cpu")
+            .evidence
+            .iter()
+            .any(|e| e.source == crate::advice::Source::Cause)
+    };
+    // The fixtures' window is the seven days before NOW.
+    let from = NOW - 7 * DAY;
+    assert!(
+        !has_cause(vec![episode(from - 120, from)]),
+        "ends as the window starts"
+    );
+    assert!(
+        !has_cause(vec![episode(NOW, NOW + 120)]),
+        "starts as the window ends"
+    );
+    assert!(has_cause(vec![episode(from + 60, from + 180)]));
+}

@@ -801,4 +801,17 @@ date, scope and command (report-style.md section 4).
   9 in the classifier are a `while` that trims a window, its bound mutated so that it never ends (expected); the 22
   in Advice are the whole test run outlasting the timeout under load (`rules_without_their_input_family_never_fire`
   took over 60 s), not loops. The `workload_*` files are left to a later run.
+- **Mutation run of the `workload_*` files** (2026-11-23, item 426): the first run's 254 mutants of
+  `advice/workload_{cpu,device,gpu,history,render,rules}.rs` that no test caught (226 missed, 27 timeouts and one
+  without an outcome, the run having been stopped on it), mapped by function and mutated expression onto main
+  d458bdff: 18 gone (code rewritten or moved to `workload_refresh.rs`, items 384 to 411), 15 equivalent (no output
+  changes: a comparison that a condition just before it already decides, a denominator of 0 that gives infinity
+  either way, two measured floats equal only by coincidence, a property of the compiled CPU table that a test now
+  states) and 221 gaps. Run again by name on d458bdff (339 mutants: the mapped ones, those of the code the moved ones
+  went to, and cargo-mutants' field-deletion extras; every test but the three slowest): 41 gaps were caught already,
+  by the tests of items 403 to 425, and with 83 tests added by function and rule (the files' own fixtures, no mock)
+  the other 180 are caught on the final tree, none left. The 27 timeouts are function results and comparisons, not
+  loops; none of them timed out in the second run, which leaves out the three slowest property tests. The mutant
+  without an outcome (`cross_power`, `>` replaced with `==`) is caught when run again, in a run of 3 minutes: the
+  90-minute stall was the run's process, not the mutant.
 

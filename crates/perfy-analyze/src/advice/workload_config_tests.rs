@@ -1163,3 +1163,385 @@ fn x_network_leaves_out_wan_bound_episodes_and_gives_free_steps_first() {
         item.actions
     );
 }
+
+// --- AI: thresholds and the episodes the items name (item 426) --------------------------------------------------
+
+/// Episodes of `kind` during `w`, one per day in `on`, 120 s each, with `tags` and held by `top`.
+fn workload_episodes(
+    kind: ResourceKind,
+    tags: &[Tag],
+    w: Workload,
+    top: &[(&str, f64)],
+    on: &[i64],
+) -> Vec<EpisodeSummary> {
+    on.iter()
+        .map(|d| EpisodeSummary {
+            resource: ResourceRef::new(kind, ""),
+            start: Timestamp::from_secs(NOW - d * DAY),
+            end: Timestamp::from_secs(NOW - d * DAY + 120),
+            sustained: true,
+            tags: {
+                let mut t = Tags::default();
+                for tag in tags {
+                    t.insert(*tag);
+                }
+                t
+            },
+            workload: Some(w),
+            top: top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect(),
+        })
+        .collect()
+}
+
+/// The layers that ran on the processor are those of a median under half a gigabyte in system memory while offloaded;
+/// at that figure the model's size is read from the graphics memory.
+#[test]
+fn a_median_of_half_a_gigabyte_in_system_memory_is_no_layer_on_the_processor() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let size_given = |spilled: u64| {
+        let mut t = ai_days(|a| {
+            a.tags.push((Tag::Offload, 900));
+            a.on.push((vram.clone(), 1800));
+        });
+        placed(&mut t, 27, 14, 0);
+        if let Some(p) = &mut t.ai_placement {
+            p.offload = Some((14 * GIB, spilled));
+        }
+        let advice = run_with(&t, Some(&card("16 GiB")));
+        find(&advice, RuleKey::AiVram)
+            .expect("AI.vram")
+            .purchase
+            .is_some()
+    };
+    assert!(!size_given(499_999_999), "below half a gigabyte");
+    assert!(size_given(500_000_000), "at half a gigabyte");
+}
+
+/// On a PC whose graphics adapters are all integrated the model ran on the processor, unless 1 % of the time or more
+/// was offloaded; the item names the part in system memory whenever some second was offloaded.
+#[test]
+fn a_model_on_the_processor_needs_less_than_one_percent_offloaded() {
+    let integrated = inventory(&[("gpu.0.kind", "integrated"), ("gpu.0.device", "8086:A780")]);
+    let item_with = |offload: u64| {
+        let t = ai_days(|a| {
+            a.on.push((ResourceRef::new(ResourceKind::MemBw, ""), 1800));
+            if offload > 0 {
+                a.tags.push((Tag::Offload, offload));
+            }
+        });
+        let advice = run_with(&t, Some(&integrated));
+        find(&advice, RuleKey::AiMemBw).expect("AI.membw").clone()
+    };
+    let shows_offload = |i: &TelemetryItem| {
+        i.evidence
+            .iter()
+            .any(|e| e.value.starts_with("part of the model in system memory"))
+    };
+    // 1 % of 3,600 s is 36 s.
+    let below = item_with(35);
+    assert_eq!(below.title(), MODEL_ON_PROCESSOR_TITLE);
+    assert!(shows_offload(&below));
+    let at = item_with(36);
+    assert_eq!(at.title(), RuleKey::AiMemBw.title());
+    assert!(shows_offload(&at));
+    let none = item_with(0);
+    assert_eq!(none.title(), MODEL_ON_PROCESSOR_TITLE);
+    assert!(!shows_offload(&none));
+}
+
+/// AI.vram is also given when the graphics memory limited the model for its share of the time without being ON that
+/// long.
+#[test]
+fn ai_vram_fires_on_the_graphics_memory_limiting_alone() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let t = ai_days(|a| a.dominant.push((vram.clone(), 1800)));
+    let advice = run_with(&t, Some(&card("16 GiB")));
+    assert!(find(&advice, RuleKey::AiVram).is_some());
+}
+
+/// The generation-bound item needs the processor's memory, the graphics memory pressure and the offload strictly below
+/// their thresholds, and some generation seconds.
+#[test]
+fn ai_bandwidth_needs_each_condition_strictly() {
+    // Three days of 3,600 s: 5 % is 540 s, 1 % is 108 s.
+    let fires = |f: &dyn Fn(&mut DayAggregate)| {
+        let t = ai_days(|a| {
+            a.dominant.push((gpu(), 3000));
+            a.tags = vec![(Tag::Generate, 1400), (Tag::VramBw, 1200)];
+            f(a);
+        });
+        find(&run_with(&t, None), RuleKey::AiBandwidth).is_some()
+    };
+    assert!(fires(&|_| {}));
+    fn on_more(kind: ResourceKind, name: &'static str, n: u64) -> impl Fn(&mut DayAggregate) {
+        move |a| a.on.push((ResourceRef::new(kind, name), n))
+    }
+    fn tag_more(tag: Tag, n: u64) -> impl Fn(&mut DayAggregate) {
+        move |a| a.tags.push((tag, n))
+    }
+    let membw = |n| on_more(ResourceKind::MemBw, "", n);
+    assert!(
+        fires(&membw(179)) && !fires(&membw(180)),
+        "system memory at 5 %"
+    );
+    let vram = |n| on_more(ResourceKind::Vram, "1002:7550", n);
+    assert!(
+        fires(&vram(179)) && !fires(&vram(180)),
+        "graphics memory at 5 %"
+    );
+    let offload = |n| tag_more(Tag::Offload, n);
+    assert!(
+        fires(&offload(35)) && !fires(&offload(36)),
+        "offloaded at 1 %"
+    );
+    assert!(
+        !fires(&|a: &mut DayAggregate| a.tags = vec![(Tag::VramBw, 0)]),
+        "no generation seconds"
+    );
+}
+
+/// RENDER's cause lines and the AI items' name the episodes of the AI workload only.
+#[test]
+fn the_ai_items_name_the_cause_of_the_models_own_episodes() {
+    let has_cause = |i: &TelemetryItem| {
+        i.evidence
+            .iter()
+            .any(|e| e.source == crate::advice::Source::Cause)
+    };
+    let held = [("ollama.exe", 0.9)];
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let mut t = ai_days(|a| {
+        a.on.push((ResourceRef::new(ResourceKind::MemBw, ""), 1800));
+        a.on.push((vram.clone(), 1800));
+    });
+    placed(&mut t, 10, 7, 3);
+    for (kind, rule) in [
+        (ResourceKind::MemBw, RuleKey::AiMemBw),
+        (ResourceKind::Vram, RuleKey::AiVram),
+    ] {
+        t.episodes = workload_episodes(kind, &[], Workload::Game, &held, &[1]);
+        let a = run_with(&t, Some(&card("16 GiB")));
+        assert!(
+            !has_cause(find(&a, rule).expect("the item")),
+            "{rule:?}: a game's"
+        );
+        t.episodes = workload_episodes(kind, &[], Workload::Ai, &held, &[1]);
+        let a = run_with(&t, Some(&card("16 GiB")));
+        assert!(
+            has_cause(find(&a, rule).expect("the item")),
+            "{rule:?}: the model's"
+        );
+    }
+}
+
+/// An AI tag is an item from 5 % of the time, not above it.
+#[test]
+fn an_ai_tag_item_needs_five_percent_of_the_time() {
+    let wrong_gpu = |n: u64| {
+        let t = ai_days(|a| a.tags.push((Tag::WrongGpu, n)));
+        find(&run_with(&t, None), RuleKey::AiWrongGpu).is_some()
+    };
+    // 5 % of 3,600 s is 180 s.
+    assert!(!wrong_gpu(179));
+    assert!(wrong_gpu(180));
+}
+
+/// The note under AI.vram that its model fits points only to the AI tag items that are shown: the holders of its
+/// memory when their memory covers the part in system memory, the growth of its memory whatever is known of it.
+#[test]
+fn the_fitting_model_note_points_to_the_ai_tag_items_that_are_shown() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let see = |local: u64, with_placement_offload: bool| {
+        let mut t = ai_days(|a| {
+            a.tags.push((Tag::VramTaken, 900));
+            a.tags.push((Tag::KvGrowth, 900));
+            a.on.push((vram.clone(), 1800));
+        });
+        placed(&mut t, 10, local, 3);
+        if !with_placement_offload && let Some(p) = &mut t.ai_placement {
+            p.offload = None;
+        }
+        let advice = run_with(&t, Some(&card("16 GiB")));
+        let v = find(&advice, RuleKey::AiVram).expect("AI.vram");
+        let note = v
+            .notes
+            .iter()
+            .find(|n| n.contains("which fits in the installed"))
+            .expect("the fitting note")
+            .clone();
+        note.split_once(" (see ")
+            .map(|(_, s)| s.trim_end_matches(").").to_owned())
+            .unwrap_or_default()
+    };
+    const TAKEN: &str = "Other programs hold the VRAM the model needs";
+    const GROWTH: &str = "Model memory grows out of VRAM";
+    // 16 GiB less the model's 7 GiB in it covers the 3 GiB in system memory.
+    assert_eq!(see(7, true), format!("{TAKEN}, and {GROWTH}"));
+    // Less than that part, or not compared: the holders are a note, not an item.
+    assert_eq!(see(14, true), GROWTH);
+    assert_eq!(see(7, false), GROWTH);
+}
+
+/// AI.vram's note names the programs of the VRAM-taken episodes of the AI workload only.
+#[test]
+fn the_vram_note_names_the_programs_of_the_vram_taken_episodes_of_the_model() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let mut t = ai_days(|a| {
+        a.tags.push((Tag::VramTaken, 900));
+        a.on.push((vram.clone(), 1800));
+    });
+    placed(&mut t, 27, 14, 13);
+    t.episodes = [
+        (ResourceKind::Vram, vec![], Workload::Ai, "untagged.exe"),
+        (
+            ResourceKind::Vram,
+            vec![Tag::VramTaken],
+            Workload::Ai,
+            "taken.exe",
+        ),
+        (
+            ResourceKind::Mem,
+            vec![Tag::VramTaken],
+            Workload::Ai,
+            "memory.exe",
+        ),
+        (
+            ResourceKind::Vram,
+            vec![Tag::VramTaken],
+            Workload::Game,
+            "game.exe",
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(k, tags, w, image)| workload_episodes(k, &tags, w, &[(image, 0.9)], &[1]))
+    .collect();
+    let advice = run_with(&t, Some(&card("16 GiB")));
+    let note = find(&advice, RuleKey::AiVram)
+        .expect("AI.vram")
+        .notes
+        .iter()
+        .find(|n| n.contains("closing them alone does not make the model fit"))
+        .expect("the holders' note")
+        .clone();
+    assert!(note.contains("taken.exe"), "{note}");
+    for other in ["untagged.exe", "memory.exe", "game.exe"] {
+        assert!(!note.contains(other), "{other} in {note}");
+    }
+}
+
+/// A session far above the typical one is named as a one-off only when it is above the margin over the typical peak.
+#[test]
+fn a_session_at_the_sizing_margin_is_no_one_off() {
+    let vram = ResourceRef::new(ResourceKind::Vram, "1002:7550");
+    let one_off = |highest: u64| {
+        let mut t = ai_days(|a| a.on.push((vram.clone(), 1800)));
+        t.ai_placement = Some(AiPlacement {
+            peak_bytes: highest,
+            sessions: Peaks::of(&[
+                (Timestamp::from_secs(NOW - DAY), highest),
+                (Timestamp::from_secs(NOW - 2 * DAY), 20 * GIB),
+            ]),
+            offload: None,
+        });
+        let advice = run_with(&t, Some(&card("16 GiB")));
+        find(&advice, RuleKey::AiVram)
+            .expect("AI.vram")
+            .notes
+            .iter()
+            .any(|n| n.contains("a one-off (a larger model tried once)"))
+    };
+    // 20 GiB typical, with the margin of 15 %: 23 GiB.
+    assert!(!one_off(23 * GIB));
+    assert!(one_off(23 * GIB + 1));
+}
+
+/// GAME.ecores names the games of the sessions the processor limited for a second or more, not those of the sessions
+/// that another resource limited, or the processor for no second.
+#[test]
+fn game_ecores_names_only_the_games_the_processor_limited() {
+    let inv = inventory(HYBRID);
+    let mut t = ecore_games(600);
+    let limiters = [vec![(cpu1t(), 50)], vec![(gpu(), 100)], vec![(cpu1t(), 0)]];
+    for (i, (s, l)) in t.sessions.iter_mut().zip(limiters).enumerate() {
+        s.game = Some(["cpubound.exe", "gpubound.exe", "idle.exe"][i].to_owned());
+        s.limiters = l;
+    }
+    let advice = run_with(&t, Some(&inv));
+    let item = find(&advice, RuleKey::GameEcores).expect("GAME.ecores");
+    assert!(item.summary.contains("(cpubound.exe)"), "{}", item.summary);
+}
+
+/// Hybrid is what the inventory says, else what its core groups or the processor's row say: the E-core step comes
+/// first on a hybrid processor only.
+#[test]
+fn the_e_core_step_comes_first_on_a_hybrid_processor_only() {
+    let first_step = |inv: &[(&str, &str)]| {
+        let advice = run_with(&ecore_games(600), Some(&inventory(inv)));
+        find(&advice, RuleKey::GameCpu1t)
+            .expect("GAME.cpu1t")
+            .actions
+            .first()
+            .is_some_and(|a| a.starts_with("See Game threads ran on the E-cores"))
+    };
+    let intel = [("cpu.vendor", "GenuineIntel")];
+    let with = |extra: &[(&'static str, &'static str)]| {
+        let mut v = intel.to_vec();
+        v.extend_from_slice(extra);
+        v
+    };
+    // Stated by the inventory.
+    assert!(first_step(&with(&[("cpu.hybrid", "yes")])));
+    assert!(!first_step(&with(&[
+        ("cpu.hybrid", "no"),
+        ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+    ])));
+    // Not stated: a P-core or E-core cluster among the groups, or the processor's row.
+    assert!(first_step(&with(&[("cpu.pkg.0.kind", "p_cores")])));
+    assert!(first_step(&with(&[("cpu.pkg.0.kind", "e_cluster")])));
+    assert!(first_step(&with(&[(
+        "cpu.name",
+        "13th Gen Intel(R) Core(TM) i9-13900K"
+    )])));
+    // A processor of neither kind.
+    assert!(!first_step(&with(&[("cpu.pkg.0.kind", "cores")])));
+    assert!(!first_step(&with(&[(
+        "cpu.name",
+        "AMD Ryzen 7 7700X 8-Core Processor"
+    )])));
+    assert!(!first_step(&intel));
+}
+
+/// A game on both CCDs of an AMD processor without V-Cache is a finding, and only then: never on Intel, never without
+/// seconds of it.
+#[test]
+fn the_ccd_split_finding_needs_seconds_of_it_on_an_amd_processor() {
+    let item_for = |inv: &[(&str, &str)], split: u64| {
+        let t = games(move |a, s| {
+            a.dominant.push((cpu1t(), 1200));
+            s.limiters.push((cpu1t(), 1200));
+            if split > 0 {
+                a.tags.push((Tag::CcdSplitGame, split));
+            }
+        });
+        let advice = run_with(&t, Some(&inventory(inv)));
+        find(&advice, RuleKey::GameCpu1t)
+            .expect("GAME.cpu1t")
+            .clone()
+    };
+    let named = |i: &TelemetryItem| {
+        i.evidence
+            .iter()
+            .any(|e| e.value.starts_with("the game's threads on both CCDs"))
+    };
+    let amd = [
+        ("cpu.vendor", "AuthenticAMD"),
+        ("cpu.name", "AMD Ryzen 9 7950X 16-Core Processor"),
+    ];
+    let intel = [
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K"),
+    ];
+    assert!(named(&item_for(&amd, 900)));
+    assert!(!named(&item_for(&amd, 0)));
+    assert!(!named(&item_for(&intel, 900)));
+}

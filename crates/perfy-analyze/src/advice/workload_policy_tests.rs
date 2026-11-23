@@ -911,3 +911,147 @@ fn episode_days_recur_on_three_days_or_one_sustained_episode() {
     assert_eq!(a, b);
     assert_eq!(a.longest.map(|l| l.0), Some(at(2, 0).0));
 }
+
+/// BUILD on 3 days with every core limiting `dominant` s of each 3,600 s hour, `top` as the sessions' busiest programs,
+/// `tags` on each day and `episodes`.
+fn builds_with(
+    top: &[&str],
+    inv: &[(&str, &str)],
+    (dominant, tags): (u64, &[(Tag, u64)]),
+    episodes: Vec<EpisodeSummary>,
+) -> TelemetryItem {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Build, d, 3600);
+        a.dominant
+            .push((ResourceRef::new(ResourceKind::CpuAll, ""), dominant));
+        a.tags = tags.to_vec();
+        days.push(a);
+        for k in 0..4 {
+            let mut s = session(Workload::Build, d, 900);
+            s.start = Timestamp::from_secs(NOW - d * DAY + k * 900);
+            s.end = Timestamp::from_secs(NOW - d * DAY + (k + 1) * 900);
+            s.top = top.iter().map(|i| ((*i).to_owned(), 0.3)).collect();
+            sessions.push(s);
+        }
+    }
+    let mut t = telemetry(days, sessions);
+    t.episodes = episodes;
+    let a = run_with(&t, Some(&inventory(inv)));
+    find(&a, RuleKey::BuildCpu).expect("BUILD.cpu").clone()
+}
+
+const I7_14700K: [(&str, &str); 2] = [
+    ("cpu.vendor", "GenuineIntel"),
+    ("cpu.name", "14th Gen Intel(R) Core(TM) i7-14700K"),
+];
+
+/// A processor with more hardware threads is advised from a 10 % bound: the 14700K's 28 threads against the 32 of the
+/// largest processor of its socket give 1.07 with half the time at all cores.
+#[test]
+fn a_processor_with_more_cores_is_advised_only_from_a_ten_percent_bound() {
+    let half = builds_with(&["node.exe"], &I7_14700K, (1800, &[]), Vec::new());
+    assert!(half.purchase.is_none(), "{half:?}");
+    assert!(
+        half.notes.iter().any(|n| n.starts_with(
+            "No CPU purchase: a processor with more cores would give less than 10 % more speed"
+        )),
+        "{:?}",
+        half.notes
+    );
+    let most = builds_with(&["node.exe"], &I7_14700K, (3600, &[]), Vec::new());
+    // An all-core build is information: the purchase is an option in a note.
+    assert!(
+        most.notes
+            .iter()
+            .any(|n| n.starts_with("An option, not advice: a processor with more cores")),
+        "{most:?}"
+    );
+}
+
+/// The ceiling names another generation of the socket only when a larger processor is of another one.
+#[test]
+fn the_cpu_ceiling_names_another_generation_only_when_a_larger_processor_is_of_one() {
+    let ceiling = |name: &str| {
+        let inv = [("cpu.vendor", "AuthenticAMD"), ("cpu.name", name)];
+        builds_with(&["node.exe"], &inv, (3000, &[]), Vec::new())
+            .ceiling
+            .unwrap_or_default()
+    };
+    let other = "A processor of another generation on the same socket also differs";
+    let zen4 = ceiling("AMD Ryzen 5 7600X 6-Core Processor");
+    assert!(zen4.contains(other), "{zen4}");
+    // Every larger AM4 processor is a Zen 3, as the 5600X3D is.
+    let zen3 = ceiling("AMD Ryzen 5 5600X3D 6-Core Processor");
+    assert!(!zen3.is_empty() && !zen3.contains(other), "{zen3}");
+}
+
+/// The processor's own limits during the builds reduce what more cores give, and say so, only when one held.
+#[test]
+fn the_cpu_purchase_says_when_a_processor_limit_held_during_the_builds() {
+    let inv = [
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K"),
+    ];
+    let said = |tags: &[(Tag, u64)]| {
+        builds_with(&["node.exe"], &inv, (3000, tags), Vec::new())
+            .notes
+            .iter()
+            .any(|n| n.starts_with("The processor reached a power or temperature limit"))
+    };
+    assert!(!said(&[]));
+    assert!(!said(&[(Tag::Offload, 100)]));
+    for tag in [
+        Tag::ThermalLimit,
+        Tag::Pl1Limit,
+        Tag::Pl2Limit,
+        Tag::PptLimit,
+        Tag::ProbablePowerLimit,
+    ] {
+        assert!(said(&[(tag, 100)]), "{tag:?}");
+    }
+}
+
+/// BUILD.cpu with a step names the cause of the build's own all-core episodes.
+#[test]
+fn the_build_cpu_item_names_the_cause_of_the_builds_own_episodes() {
+    let has_cause = |w: Workload| {
+        let e = EpisodeSummary {
+            resource: ResourceRef::new(ResourceKind::CpuAll, ""),
+            start: Timestamp::from_secs(NOW - DAY),
+            end: Timestamp::from_secs(NOW - DAY + 120),
+            sustained: true,
+            tags: Tags::default(),
+            workload: Some(w),
+            top: vec![("rustc.exe".to_owned(), 0.9)],
+        };
+        let i = builds_with(&["rustc.exe"], &[], (2520, &[]), vec![e]);
+        assert!(!i.actions.is_empty(), "{i:?}");
+        i.evidence
+            .iter()
+            .any(|e| e.source == crate::advice::Source::Cause)
+    };
+    assert!(has_cause(Workload::Build));
+    assert!(!has_cause(Workload::Game));
+}
+
+/// X.vrm needs a minute of PROCHOT while the processor was busy, not less.
+#[test]
+fn x_vrm_needs_a_minute_of_prochot_while_busy() {
+    let vrm = |seconds: [u64; 2]| {
+        let days = seconds
+            .iter()
+            .enumerate()
+            .map(|(d, s)| {
+                let mut a = agg(Workload::Build, d as i64, 3600);
+                a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 3600));
+                a.tags.push((Tag::Prochot, *s));
+                a
+            })
+            .collect();
+        find(&run(&telemetry(days, Vec::new())), RuleKey::CrossVrm).is_some()
+    };
+    assert!(vrm([30, 30]));
+    assert!(!vrm([30, 29]));
+}

@@ -570,3 +570,62 @@ fn the_trend_counts_hard_disks_days_with_seconds_and_halves_of_an_hour() {
     let hour: Vec<DayAggregate> = (0..4).map(|i| game(4 - i, 1_800, 900)).collect();
     assert!(trend(&hour, Workload::Game, RuleKey::GameGpu).is_some());
 }
+
+/// Four days of the headroom, two a half, the halves holding `early` and `late` seconds (split over their two days).
+fn headroom_halves(early: u64, late: u64) -> Vec<HeadroomDay> {
+    vec![
+        h_day(4, 0.2, early / 2),
+        h_day(3, 0.2, early - early / 2),
+        h_day(2, 0.6, late / 2),
+        h_day(1, 0.6, late - late / 2),
+    ]
+}
+
+/// A half of exactly one hour is enough for the headroom trend, a second less is not, on either side; a day without
+/// seconds is no day of it.
+#[test]
+fn the_headroom_trend_needs_an_hour_in_each_half_and_days_with_seconds() {
+    let t = headroom_trend(&headroom_halves(3_600, 3_600), Workload::Game);
+    assert!(t.as_ref().is_some_and(|t| t.ends_with("rising.")), "{t:?}");
+    assert_eq!(
+        headroom_trend(&headroom_halves(3_599, 3_600), Workload::Game),
+        None
+    );
+    assert_eq!(
+        headroom_trend(&headroom_halves(3_600, 3_599), Workload::Game),
+        None
+    );
+    let mut empty_day = vec![
+        h_day(4, 0.2, 7_200),
+        h_day(3, 0.4, 7_200),
+        h_day(2, 0.6, 7_200),
+    ];
+    empty_day.push(h_day(1, 0.6, 0));
+    assert_eq!(headroom_trend(&empty_day, Workload::Game), None);
+}
+
+/// A day without seconds is no day of the data period.
+#[test]
+fn the_data_period_of_a_cross_item_counts_days_with_seconds() {
+    let mut items = vec![TelemetryItem {
+        rule: RuleKey::CrossNvme,
+        workload: None,
+        phase: crate::advice::workload_rules::Phase::Advised,
+        share: 0.5,
+        score: 0.5,
+        confidence: crate::label::ConfidenceClass::Medium,
+        summary: String::new(),
+        evidence: Vec::new(),
+        missing: Vec::new(),
+        actions: Vec::new(),
+        purchase: None,
+        ceiling: None,
+        sources: Vec::new(),
+        after: Vec::new(),
+        notes: Vec::new(),
+        title: None,
+    }];
+    annotate_cross(&mut items, &[game(3, 7_200, 0), game(2, 0, 0)]);
+    let period = items[0].evidence.last().expect("the data period");
+    assert_eq!(period.value, format!("2.0 h of use on 1 day, {}", day(3)));
+}

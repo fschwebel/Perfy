@@ -286,3 +286,179 @@ fn the_gpu_vram_and_disk_rules_are_about_a_device() {
         assert_eq!(about(rule), About::Nothing, "{rule:?}");
     }
 }
+
+/// A resource with no seconds names no card or drive.
+#[test]
+fn a_resource_without_seconds_is_not_the_busiest() {
+    let list = [(res(ResourceKind::Gpu, DISCRETE), 0)];
+    assert_eq!(super::busiest(&list, ResourceKind::Gpu), None);
+    let list = [
+        (res(ResourceKind::Gpu, INTEGRATED), 0),
+        (res(ResourceKind::Gpu, DISCRETE), 1),
+    ];
+    assert_eq!(super::busiest(&list, ResourceKind::Gpu), Some(DISCRETE));
+}
+
+/// GAME.disk without a hard disk in the rollups names the hard disks of the game's sessions that limited it for a
+/// second or more and of the game's disk episodes: not a hard disk with none, not an NVMe drive, not another
+/// workload's episode.
+#[test]
+fn game_disk_names_only_the_game_s_hard_disks_that_waited() {
+    let mut t = days(Workload::Game, 3, |a, s| {
+        a.tags = vec![(Tag::StutterDisk, 120)];
+        s.limiters = vec![
+            (nvme_ref("Fixture NVMe"), 100),
+            (hdd_ref("Fixture HDD idle"), 0),
+            (hdd_ref("Fixture HDD limiting"), 50),
+        ];
+    });
+    t.episodes = [
+        (hdd_ref("Fixture HDD of a build"), Workload::Build),
+        (nvme_ref("Fixture NVMe episode"), Workload::Game),
+        (hdd_ref("Fixture HDD episode"), Workload::Game),
+    ]
+    .iter()
+    .flat_map(|(r, w)| episodes(r, None, Some(*w), &[1]))
+    .collect();
+    let item = find(&run(&t), RuleKey::GameDisk);
+    assert_eq!(
+        devices(&item),
+        ["DISK Fixture HDD episode", "DISK Fixture HDD limiting"]
+    );
+}
+
+/// The card of a GPU item is read from the GPU seconds first, the card of a VRAM item from the graphics memory's: with
+/// the integrated GPU limiting and the discrete card's memory full, each names its own.
+#[test]
+fn a_gpu_item_and_a_vram_item_read_their_own_resource_first() {
+    let t = days(Workload::Game, 4, |a, _| {
+        a.dominant = vec![(res(ResourceKind::Gpu, INTEGRATED), 2500)];
+        a.on = vec![(res(ResourceKind::Vram, DISCRETE), 900)];
+        a.tags = vec![(Tag::Spill, 300)];
+    });
+    let advice = run(&t);
+    assert_eq!(
+        devices(&find(&advice, RuleKey::GameGpu)),
+        ["GPU 1002:164E"],
+        "the GPU seconds"
+    );
+    assert_eq!(
+        devices(&find(&advice, RuleKey::GameVram)),
+        ["GPU 10DE:2684"],
+        "the memory seconds"
+    );
+}
+
+/// GAME.disk from stutter while loading needs a minute of it and a hard disk the game used: one that limited some
+/// gaming seconds, one that limited a session for a second or more, or one the game read from.
+#[test]
+fn game_disk_from_stutter_needs_a_minute_and_a_hard_disk_the_game_used() {
+    let fires = |stutter: u64, f: &dyn Fn(&mut DayAggregate, &mut SessionSummary)| {
+        let t = days(Workload::Game, 3, |a, s| {
+            a.tags = vec![(Tag::StutterDisk, stutter)];
+            f(a, s);
+        });
+        run(&t)
+            .sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .any(|i| i.rule == RuleKey::GameDisk)
+    };
+    let hdd_limiting = |_: &mut DayAggregate, s: &mut SessionSummary| {
+        s.limiters = vec![(hdd_ref("Fixture HDD"), 50)];
+    };
+    // 60 s of stutter over three days.
+    assert!(fires(20, &hdd_limiting));
+    assert!(!fires(19, &hdd_limiting), "under a minute of stutter");
+    // A disk that is not a hard disk, or a hard disk that limited no second, is not the game's hard disk.
+    assert!(!fires(20, &|_, s| {
+        s.limiters = vec![(nvme_ref("Fixture NVMe"), 100)];
+    }));
+    assert!(!fires(20, &|_, s| {
+        s.limiters = vec![(hdd_ref("Fixture HDD"), 0)];
+    }));
+    // A hard disk that limited a few gaming seconds, below the item's own share, counts.
+    assert!(fires(20, &|a, _| {
+        a.dominant = vec![(hdd_ref("Fixture HDD"), 30)];
+    }));
+}
+
+/// The step names the games of the sessions a hard disk limited, not the games of the other sessions.
+#[test]
+fn the_game_disk_step_names_the_games_a_hard_disk_limited() {
+    let mut t = days(Workload::Game, 3, |a, _| {
+        a.dominant = vec![(hdd_ref("Fixture HDD"), 600)];
+    });
+    let limiters = [
+        vec![(hdd_ref("Fixture HDD"), 50)],
+        vec![(nvme_ref("Fixture NVMe"), 100)],
+        vec![(hdd_ref("Fixture HDD"), 0)],
+    ];
+    for (i, (s, l)) in t.sessions.iter_mut().zip(limiters).enumerate() {
+        s.game = Some(["limited.exe", "nvme.exe", "idle.exe"][i].to_owned());
+        s.limiters = l;
+    }
+    let item = find(&run(&t), RuleKey::GameDisk);
+    let step = item
+        .actions
+        .iter()
+        .chain(item.purchase.iter().map(|p| &p.text))
+        .find(|x| x.contains("install folders"))
+        .expect("the move step")
+        .clone();
+    assert!(step.contains("(limited.exe)"), "{step}");
+}
+
+/// GAME.disk names the programs of the game's episodes on a hard disk, or on a disk with stutter while loading, not
+/// those of another workload or of a disk with neither.
+#[test]
+fn game_disk_names_the_programs_of_the_games_disk_episodes() {
+    let mut t = days(Workload::Game, 3, |a, _| {
+        a.dominant = vec![(hdd_ref("Fixture HDD"), 600)];
+    });
+    let with = |resource: &ResourceRef, tag: Option<Tag>, w: Workload, image: &str| {
+        let mut e = episodes(resource, tag, Some(w), &[1]);
+        for x in &mut e {
+            x.top = vec![(image.to_owned(), 0.9)];
+        }
+        e
+    };
+    t.episodes = [
+        with(
+            &hdd_ref("Fixture HDD"),
+            None,
+            Workload::Game,
+            "hddreader.exe",
+        ),
+        with(
+            &nvme_ref("Fixture NVMe"),
+            Some(Tag::StutterDisk),
+            Workload::Game,
+            "stutterer.exe",
+        ),
+        with(&nvme_ref("Fixture NVMe"), None, Workload::Game, "plain.exe"),
+        with(
+            &hdd_ref("Fixture HDD"),
+            None,
+            Workload::Build,
+            "builder.exe",
+        ),
+    ]
+    .concat();
+    let item = find(&run(&t), RuleKey::GameDisk);
+    let cause = item
+        .evidence
+        .iter()
+        .find(|e| e.source == Source::Cause)
+        .expect("a cause line")
+        .value
+        .clone();
+    assert!(
+        cause.contains("hddreader.exe") && cause.contains("stutterer.exe"),
+        "{cause}"
+    );
+    assert!(
+        !cause.contains("plain.exe") && !cause.contains("builder.exe"),
+        "{cause}"
+    );
+}

@@ -942,3 +942,305 @@ fn x_network_waits_for_network_link_only_while_it_advises_the_wired_link() {
         );
     }
 }
+
+// --- X.power: its share, its verdict without the unchecked time, its wording (item 426) -----------------------------
+
+fn cross_day(n: i64) -> CrossDay {
+    CrossDay {
+        workload: Workload::Build,
+        day: Date::of(at(n)),
+        stress_seconds: 0,
+        stress_mem_on: 0,
+        stress_commit_on: 0,
+        stress_cpu_on: 0,
+        stress_thermal: 0,
+        stress_power: [0; 4],
+        thermal_read: 0,
+        thermal_deficit: 0,
+        power_read: 0,
+        power_unread: 0,
+        thermal_power_unread: 0,
+        probable_read: 0,
+        probable_temp: 0,
+        unchecked: Unchecked::default(),
+    }
+}
+
+/// Three days of builds of 7,000 s with all cores ON `on` s and the power allowance (PPT) `ppt` s a day, whose power
+/// seconds the scan read `read` s and did not read `unread` s: the time not checked for a stress tool.
+fn power_week(on: u64, ppt: u64, rows: [(u64, u64); 3]) -> WorkloadTelemetry {
+    let mut t = builds(3, &[(Tag::PptLimit, ppt)]);
+    for d in &mut t.days {
+        d.seconds = 7000;
+        d.on = vec![(ResourceRef::new(ResourceKind::CpuAll, ""), on)];
+    }
+    t.cross_days = rows
+        .iter()
+        .enumerate()
+        .map(|(n, (read, unread))| CrossDay {
+            power_read: *read,
+            power_unread: *unread,
+            unchecked: Unchecked {
+                power_hours: if *unread > 0 { 1 << 14 } else { 0 },
+                ..Unchecked::default()
+            },
+            ..cross_day(n as i64)
+        })
+        .collect();
+    t
+}
+
+fn power_item(t: &WorkloadTelemetry, inv: Option<&Snapshot>) -> Option<TelemetryItem> {
+    find(&run(t, inv), RuleKey::CrossPower).cloned()
+}
+
+/// X.power concludes from the time a stress-tool check covered only when leaving out the time not checked keeps its
+/// verdict (its share and the days it recurs on): otherwise it is information with confidence Low.
+#[test]
+fn x_power_is_sure_only_when_the_time_not_checked_keeps_its_verdict() {
+    let state = |t: &WorkloadTelemetry| {
+        let i = power_item(t, None).expect("X.power");
+        (i.phase, i.confidence)
+    };
+    let sure = (Phase::Ok, ConfidenceClass::High);
+    let unsure = (Phase::Ok, ConfidenceClass::Low);
+    let same = |read, unread| [(read, unread); 3];
+    // A tenth of the seconds not checked changes nothing.
+    assert_eq!(state(&power_week(2600, 1500, same(1350, 150))), sure);
+    // Every second at the limit not checked.
+    assert_eq!(state(&power_week(2600, 1500, same(0, 1500))), unsure);
+    // All the all-core time not checked while seconds at a limit remain: no share to judge.
+    assert_eq!(state(&power_week(1000, 3000, same(2000, 1000))), unsure);
+    // The share of the time falls from 25 % to under 20 % once the time not checked is left out.
+    assert_eq!(state(&power_week(6000, 1500, same(700, 800))), unsure);
+    // One day falls under 10 min of it: the recurrence changes, not the share.
+    let rows = [(1500, 0), (1500, 0), (500, 1000)];
+    assert_eq!(state(&power_week(2600, 1500, rows)), unsure);
+}
+
+/// The all-core time must have been measured and some of it at a limit; the limit's share is 20 % at least.
+#[test]
+fn x_power_needs_all_core_time_and_a_share_of_it_at_a_limit() {
+    let item_at = |ppt: u64| power_item(&builds(3, &[(Tag::PptLimit, ppt)]), None);
+    // 20 % of 3,000 s is 600 s.
+    assert!(item_at(600).is_some());
+    assert!(item_at(599).is_none());
+    assert!(item_at(0).is_none());
+    let mut no_all_core = builds(3, &[(Tag::PptLimit, 1500)]);
+    for d in &mut no_all_core.days {
+        d.on.clear();
+    }
+    assert!(power_item(&no_all_core, None).is_none());
+}
+
+/// A limit the processor reported and the limit inferred from its power and clock are two causes: the same seconds
+/// in both are the reported one; the inferred one needs more seconds than the reported ones.
+#[test]
+fn x_power_names_the_reported_limit_when_the_inferred_one_covers_no_more_seconds() {
+    let summary =
+        |tags: &[(Tag, u64)]| power_item(&builds(3, tags), None).expect("X.power").summary;
+    let same = summary(&[(Tag::PptLimit, 1500), (Tag::ProbablePowerLimit, 1500)]);
+    assert!(
+        same.contains("the processor ran at its power allowance (PPT)"),
+        "{same}"
+    );
+    let more = summary(&[(Tag::PptLimit, 1500), (Tag::ProbablePowerLimit, 1501)]);
+    assert!(more.contains("probably"), "{more}");
+}
+
+/// The inferred limit is a power limit only when the temperature was read in at least 90 % of its seconds; else the
+/// text says that a power or a temperature limit probably held the clock.
+#[test]
+fn an_inferred_power_limit_is_certain_only_with_the_temperature_read_in_nine_tenths_of_it() {
+    let cause = |temp: u64| {
+        let mut t = builds(3, &[(Tag::ProbablePowerLimit, 1500)]);
+        t.cross_days = (0..3)
+            .map(|n| CrossDay {
+                power_read: 1500,
+                probable_read: 1000,
+                probable_temp: temp,
+                ..cross_day(n)
+            })
+            .collect();
+        power_item(&t, None).expect("X.power").summary
+    };
+    assert!(
+        cause(500).contains("a power or temperature limit probably held"),
+        "{}",
+        cause(500)
+    );
+    assert!(
+        cause(900).contains("the processor probably held a power limit"),
+        "{}",
+        cause(900)
+    );
+    assert!(
+        cause(899).contains("a power or temperature limit probably held"),
+        "{}",
+        cause(899)
+    );
+}
+
+/// The evidence names the limits of the processor's vendor: PL1 and PL2 on Intel or an unknown vendor, PPT on AMD or an
+/// unknown vendor.
+#[test]
+fn x_power_names_pl1_and_pl2_for_intel_and_ppt_for_amd() {
+    let amd = inventory(&[("cpu.name", "AMD Ryzen 9 7950X 16-Core Processor")]);
+    let evidence = |inv: Option<&Snapshot>, tags: &[(Tag, u64)]| {
+        let i = power_item(&builds(3, tags), inv).expect("X.power");
+        i.evidence
+            .iter()
+            .find(|e| e.value.starts_with("at a power limit "))
+            .map(|e| e.value.clone())
+            .expect("the limit seconds")
+    };
+    let on_amd = evidence(Some(&amd), &[(Tag::Pl2Limit, 500), (Tag::PptLimit, 100)]);
+    assert!(
+        on_amd.contains("(PPT ") && !on_amd.contains("PL2"),
+        "{on_amd}"
+    );
+    let on_intel = evidence(
+        Some(&intel()),
+        &[(Tag::Pl1Limit, 1000), (Tag::Pl2Limit, 500)],
+    );
+    assert!(
+        on_intel.contains("(PL1 ") && on_intel.contains(", PL2 "),
+        "{on_intel}"
+    );
+    let intel_ppt = evidence(
+        Some(&intel()),
+        &[(Tag::Pl1Limit, 1000), (Tag::PptLimit, 100)],
+    );
+    assert!(
+        intel_ppt.contains("(PL1 ") && !intel_ppt.contains("PPT"),
+        "{intel_ppt}"
+    );
+    let unknown = evidence(
+        None,
+        &[
+            (Tag::Pl1Limit, 1000),
+            (Tag::Pl2Limit, 500),
+            (Tag::PptLimit, 100),
+        ],
+    );
+    assert!(
+        unknown.contains("PL1 ") && unknown.contains("PL2 ") && unknown.contains("PPT "),
+        "{unknown}"
+    );
+}
+
+/// A higher power allowance is named only when the allowance held in more seconds than the other limits; the AMD
+/// option note only for a measured allowance.
+#[test]
+fn x_power_names_a_higher_allowance_only_when_it_held_longest() {
+    let item = |tags: &[(Tag, u64)]| power_item(&builds(3, tags), None).expect("X.power");
+    let longest = item(&[(Tag::PptLimit, 1500)]);
+    assert!(
+        longest
+            .ceiling
+            .as_deref()
+            .is_some_and(|c| c.starts_with("A higher power allowance")),
+        "{:?}",
+        longest.ceiling
+    );
+    assert!(
+        longest
+            .notes
+            .iter()
+            .any(|n| n.contains("Precision Boost Overdrive"))
+    );
+    let tied = item(&[(Tag::PptLimit, 1500), (Tag::Pl1Limit, 1500)]);
+    assert_eq!(tied.ceiling, None);
+    // No allowance, no processor: no option note; and not for an inferred limit either.
+    let none = item(&[(Tag::Pl1Limit, 1500)]);
+    assert!(
+        none.notes
+            .iter()
+            .all(|n| !n.contains("Precision Boost Overdrive"))
+    );
+    let inferred = item(&[(Tag::PptLimit, 100), (Tag::ProbablePowerLimit, 1500)]);
+    assert!(
+        inferred
+            .notes
+            .iter()
+            .all(|n| !n.contains("Precision Boost Overdrive"))
+    );
+}
+
+/// Intel's figure for the model bounds the ceiling named from the broker's reading of PL1 (PL2 when it held longer):
+/// from a finite positive reading, a reading under the figure less 1 W is below it.
+#[test]
+fn the_intel_ceiling_compares_the_reading_with_the_figure_less_one_watt() {
+    let inv = inventory(&[("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400")]);
+    let limits = |pl1: f64, pl2: f64| super::super::super::inputs::PowerLimitSummary {
+        from: at(7),
+        to: at(0),
+        throttle_seconds: 3600,
+        pl1_w: Some(pl1),
+        pl2_w: Some(pl2),
+        tau_s: Some(28.0),
+    };
+    let mut t = builds(4, &[(Tag::Pl1Limit, 1500)]);
+    t.cpu_temperature_read = Some(true);
+    let ceiling = |t: &WorkloadTelemetry, l: &super::super::super::inputs::PowerLimitSummary| {
+        let a = run_with(t, Some(&inv), None, Some(l));
+        find(&a, RuleKey::CrossPower)
+            .and_then(|i| i.ceiling.clone())
+            .unwrap_or_default()
+    };
+    // The figure for PL1 is the base power, 65 W.
+    for (pl1, below) in [(63.9, true), (64.0, false), (64.5, false), (65.0, false)] {
+        let c = ceiling(&t, &limits(pl1, 117.0));
+        assert_eq!(c.starts_with("A higher PL1"), below, "{pl1} W: {c}");
+    }
+    // A reading that is no power (zero, negative, not finite) leaves the ceiling to what Perfy cannot tell.
+    for pl1 in [0.0, -5.0, f64::INFINITY, f64::NAN] {
+        let c = ceiling(&t, &limits(pl1, 117.0));
+        assert!(
+            c.contains("if the board's limit is below it") || c.is_empty(),
+            "{pl1} W: {c}"
+        );
+    }
+    // PL1 and PL2 held equally long: the ceiling is PL1's; with PL2 longer, PL2's.
+    let both = builds(4, &[(Tag::Pl1Limit, 1500), (Tag::Pl2Limit, 1500)]);
+    let c = ceiling(&both, &limits(55.0, 100.0));
+    assert!(c.starts_with("A higher PL1"), "{c}");
+    let mut pl2 = builds(4, &[(Tag::Pl1Limit, 1000), (Tag::Pl2Limit, 1500)]);
+    pl2.cpu_temperature_read = Some(true);
+    let c = ceiling(&pl2, &limits(55.0, 100.0));
+    assert!(c.starts_with("A higher PL2"), "{c}");
+}
+
+/// The ceiling of an inferred limit on Intel names the limit that held longer (PL2 when its seconds are the most),
+/// and whether the board's reading is already at Intel's figure.
+#[test]
+fn the_inferred_intel_ceiling_names_the_limit_that_held_longer() {
+    let inv = inventory(&[("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400")]);
+    let limits = super::super::super::inputs::PowerLimitSummary {
+        from: at(7),
+        to: at(0),
+        throttle_seconds: 3600,
+        pl1_w: Some(55.0),
+        pl2_w: Some(117.0),
+        tau_s: Some(28.0),
+    };
+    let ceiling = |pl1: u64, pl2: u64| {
+        let t = builds(
+            4,
+            &[
+                (Tag::Pl1Limit, pl1),
+                (Tag::Pl2Limit, pl2),
+                (Tag::ProbablePowerLimit, 1500),
+            ],
+        );
+        let a = run_with(&t, Some(&inv), None, Some(&limits));
+        find(&a, RuleKey::CrossPower)
+            .and_then(|i| i.ceiling.clone())
+            .unwrap_or_default()
+    };
+    // PL2 at 117 W is at Intel's figure; PL1 at 55 W is below its own.
+    let pl2 = ceiling(100, 300);
+    assert!(pl2.contains("PL2 is already at or above"), "{pl2}");
+    let pl1 = ceiling(300, 100);
+    assert!(pl1.contains("a higher one, up to"), "{pl1}");
+}

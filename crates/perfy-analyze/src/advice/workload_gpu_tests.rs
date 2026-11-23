@@ -356,3 +356,13 @@ fn absurd_inputs_give_valid_texts() {
         }
     }
 }
+
+/// The share of the board power limit is a threshold met at exactly [`GPU_POWER_SHARE`], not above it.
+#[test]
+fn the_board_power_share_is_met_at_its_threshold() {
+    let inv = inventory("1002:7550");
+    let at = run(&week(Workload::Game, 4, GPU_POWER_SHARE, 0.0), Some(&inv));
+    assert_eq!(items(&at, RuleKey::GameGpuPower).len(), 1);
+    let below = run(&week(Workload::Game, 4, 0.19, 0.0), Some(&inv));
+    assert!(items(&below, RuleKey::GameGpuPower).is_empty());
+}

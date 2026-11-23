@@ -516,3 +516,24 @@ fn arbitrary_names_never_panic() {
         Ok(())
     });
 }
+
+/// BUILD.cpu's purchase text reads the larger processors of the same socket as the table has them (item 426): each has
+/// more hardware threads than the processor it is larger than, every Intel row with larger ones has hybrid ones among
+/// them, and no AMD row does, so the "E-cores also speed up" sentence follows the vendor and the larger parts alike.
+#[test]
+fn the_larger_processors_of_a_socket_have_more_threads_and_their_vendors_core_kinds() {
+    for spec in TABLE {
+        let larger: Vec<&CpuSpec> = spec.larger_on_socket().collect();
+        for l in &larger {
+            assert!(l.threads > spec.threads, "{} < {}", l.name, spec.name);
+        }
+        if larger.is_empty() {
+            continue;
+        }
+        let any_hybrid = larger.iter().any(|l| l.hybrid());
+        match spec.vendor {
+            CpuVendor::Intel => assert!(any_hybrid, "{} has no hybrid larger part", spec.name),
+            CpuVendor::Amd => assert!(!any_hybrid, "{} has a hybrid larger part", spec.name),
+        }
+    }
+}

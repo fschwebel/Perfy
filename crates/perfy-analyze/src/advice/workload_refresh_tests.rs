@@ -801,3 +801,116 @@ fn without_a_reading_the_gpu_bound_takes_the_monitors_highest_rate() {
         "{ceiling}"
     );
 }
+
+/// The frame-cap step of GAME.cpu1t needs a game 5 % above the running rate or more, and raises the refresh rate
+/// instead only when the monitor advertises a rate 5 % above it or more.
+#[test]
+fn the_frame_cap_step_needs_five_percent_over_the_rate_and_the_raise_five_percent_over_it() {
+    let cpu1t_actions = |fps: f64, inv: &Snapshot| {
+        let a = run(&main_thread(games(Some(60.0)), fps), inv);
+        find(&a, RuleKey::GameCpu1t)
+            .expect("GAME.cpu1t")
+            .actions
+            .clone()
+    };
+    let plain = monitor_of("60.00", "not advertised", &[]);
+    // 5 % over 60 Hz is 63 frames per second.
+    assert!(
+        cpu1t_actions(62.0, &plain)
+            .iter()
+            .all(|x| !x.contains("Cap the frame rate"))
+    );
+    assert!(
+        cpu1t_actions(63.0, &plain)
+            .iter()
+            .any(|x| x.starts_with("Cap the frame rate at 60 Hz"))
+    );
+    // A monitor that advertises 62 Hz is not a higher rate worth a setting; one that advertises 63 Hz is.
+    let advertising = |rates: &str| {
+        inventory(&[
+            ("display.0.mode", "2560x1440 60.00 Hz"),
+            ("display.0.refresh_rates", rates),
+            ("display.0.vrr", "not advertised"),
+        ])
+    };
+    let slightly = cpu1t_actions(100.0, &advertising("60.00, 62.00 Hz"));
+    assert!(
+        slightly
+            .iter()
+            .any(|x| x.starts_with("Cap the frame rate at 60 Hz"))
+            && slightly.iter().all(|x| !x.contains("refresh rate to")),
+        "{slightly:?}"
+    );
+    let enough = cpu1t_actions(100.0, &advertising("60.00, 63.00 Hz"));
+    assert!(
+        enough
+            .iter()
+            .any(|x| x.starts_with("Set the refresh rate to 63 Hz")),
+        "{enough:?}"
+    );
+}
+
+/// The frame-cap step names the game that ran faster than the display, the games, or none.
+#[test]
+fn the_frame_cap_step_names_the_games_that_ran_faster_than_the_display() {
+    let step = |name: &dyn Fn(usize) -> Option<&'static str>| {
+        let mut t = main_thread(games(Some(60.0)), 100.0);
+        for (i, s) in t.sessions.iter_mut().enumerate() {
+            s.game = name(i).map(str::to_owned);
+        }
+        let a = run(&t, &monitor_of("60.00", "not advertised", &[]));
+        find(&a, RuleKey::GameCpu1t)
+            .expect("GAME.cpu1t")
+            .actions
+            .iter()
+            .find(|x| x.starts_with("Cap the frame rate"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let one = step(&|_| Some("game.exe"));
+    assert!(
+        one.contains("game.exe ran at a median 100 frames per second, and"),
+        "{one}"
+    );
+    let none = step(&|_| None);
+    assert!(
+        none.contains("the game ran at a median 100 frames per second, and") || none.is_empty(),
+        "{none}"
+    );
+    let two = step(&|i| Some(if i == 0 { "other.exe" } else { "game.exe" }));
+    assert!(
+        two.contains("game.exe, other.exe ran at a median 100 frames per second or more"),
+        "{two}"
+    );
+}
+
+/// A game on a GPU whose frame rate is not a positive finite number gets no figure from it; one game's ceiling names
+/// no game, the best of several names it.
+#[test]
+fn the_gpu_ceiling_reads_only_usable_frame_rates_and_names_a_game_among_several() {
+    let item_with = |fps: &[(f64, &str)]| {
+        let mut t = games(Some(144.0));
+        for d in &mut t.days {
+            d.dominant.push((gpu(), 2700));
+        }
+        for (s, (f, name)) in t.sessions.iter_mut().zip(fps.iter().cycle()) {
+            s.game = Some((*name).to_owned());
+            s.fps_p50 = Some(*f);
+            s.limiters.push((gpu(), 2160));
+        }
+        let a = run(&t, &monitor_of("144.00", "not advertised", &[]));
+        find(&a, RuleKey::GameGpu).expect("GAME.gpu").clone()
+    };
+    let single = item_with(&[(40.0, "a.exe")]);
+    let c = single.ceiling.as_deref().unwrap_or_default();
+    assert!(
+        c.contains("an upper bound: the GPU limited")
+            && c.ends_with("the processor may limit sooner."),
+        "{c}"
+    );
+    assert!(!c.contains("with the most to gain"), "{c}");
+    for bad in [0.0, -5.0, f64::INFINITY] {
+        let i = item_with(&[(bad, "a.exe")]);
+        assert_eq!(i.ceiling, None, "{bad}");
+    }
+}
