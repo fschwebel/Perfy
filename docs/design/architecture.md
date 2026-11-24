@@ -1343,7 +1343,9 @@ written as `rmsdk: Running after a passed side-effect check (modules=<n>; privil
 when the state or reason changes, and at the end of a helper run when its text differs from the last state event
 (a crash after the helper's own `Transient` statuses, item 292 follow-up review L-1), at most 30 per hour, and 30 more
 for the statuses the helper sends during a run (follow-up review I-4); event 2 is an admitted collector connection;
-event 3 an error). Step `helper-running` fails when the pinned driver runs and no verified start was written within
+event 3 an error; event 4, since item 429 (HRS-5), is the PawnIO helper's Super I/O chip IDs, `pawnio: Super I/O chip
+IDs 0x2E=<v> 0x4E=<v>`, when a Super I/O detection reads other words than the last line written (30 an hour, silent past it), in an id of its own so that the newest event 1 of a source stays
+its state). Step `helper-running` fails when the pinned driver runs and no verified start was written within
 60 s, when the helper holds any privilege but SeChangeNotifyPrivilege (SG3b-03), or when the newest rmsdk state after
 the verified start is not Running (SG5-F10; each source's evidence reads only its own `<source>: ` events, which
 interleave, SG5-F11), except two states recorded with a note: a read failure caused outside the installation

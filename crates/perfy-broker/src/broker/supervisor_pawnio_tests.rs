@@ -54,6 +54,10 @@ impl Machine for PawnioMachine {
     fn info_event(&mut self, text: &str) {
         self.infos.lock().unwrap().push(text.to_owned());
     }
+    /// Kept apart from the state events, as the event ids are: with the id 4 in front.
+    fn chip_ids_event(&mut self, text: &str) {
+        self.infos.lock().unwrap().push(format!("#4 {text}"));
+    }
     fn source(&self) -> Source {
         self.source
     }
@@ -146,6 +150,106 @@ fn the_pawnio_source_publishes_its_statuses_and_board_samples() {
             .iter()
             .any(|t| t.starts_with("pawnio: Running after a passed side-effect check")),
         "{infos:?}"
+    );
+}
+
+/// HRS-5: the helper's chip IDs line (a `Running` status after its start's) is written once as the event
+/// `pawnio: Super I/O chip IDs ...` of its own id (4), not as a state event and not published: the newest state
+/// event and the published status stay the verified start's `Running`, which the staged checks read.
+#[test]
+fn the_chip_ids_line_is_one_event_of_its_own_and_no_state() {
+    let (s, hub, infos) = start("chip-ids");
+    let (_, rx) = hub.subscribe();
+    // The helper sends a second line of another shape (a malformed one) after the first, then board samples: a
+    // sample read means the malformed line was handled. It is a plain `Running` status, with no event.
+    let mut boards = 0;
+    let end = Instant::now() + Duration::from_secs(20);
+    while boards < 2 {
+        assert!(Instant::now() < end, "no board sample after the lines");
+        if let Ok(Item::Board(..)) = rx.recv_timeout(Duration::from_millis(100)) {
+            boards += 1;
+        }
+    }
+    let current = hub.current(Source::Pawnio).map(|st| (st.state, st.detail));
+    s.stop();
+    let infos = infos.lock().unwrap();
+    assert_eq!(
+        infos
+            .iter()
+            .filter(|t| t.contains("chip IDs"))
+            .collect::<Vec<_>>(),
+        ["#4 pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none"],
+        "{infos:?}"
+    );
+    assert_eq!(
+        current,
+        Some((State::Running, String::new())),
+        "no chip IDs text is published as the status"
+    );
+    assert!(
+        infos
+            .iter()
+            .any(|t| t.starts_with("pawnio: Running after a passed side-effect check")),
+        "the verified start's event stays: {infos:?}"
+    );
+}
+
+/// R429-F01: a re-detection that reads the same words as the last line written adds no event; words that differ
+/// give one, also when they return to an earlier line (A, A, B, B, A gives A, B, A).
+#[test]
+fn a_chip_ids_line_equal_to_the_last_one_written_is_not_written_again() {
+    let (s, hub, infos) = start("chip-ids-repeat");
+    let (_, rx) = hub.subscribe();
+    let mut boards = 0;
+    let end = Instant::now() + Duration::from_secs(40);
+    while boards < 2 {
+        assert!(Instant::now() < end, "no board sample after the lines");
+        if let Ok(Item::Board(..)) = rx.recv_timeout(Duration::from_millis(100)) {
+            boards += 1;
+        }
+    }
+    s.stop();
+    let infos = infos.lock().unwrap();
+    let written: Vec<&str> = infos
+        .iter()
+        .filter(|t| t.contains("chip IDs"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "#4 pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none",
+            "#4 pawnio: Super I/O chip IDs 0x2E=0xD592 0x4E=-",
+            "#4 pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none",
+        ]
+    );
+}
+
+/// R429-F02: the chip IDs budget is 30 events an hour and silent past it, apart from the state events' budgets:
+/// 40 different lines give 30 events, and the state event of the verified start is still written.
+#[test]
+fn the_chip_ids_budget_is_30_an_hour_and_leaves_the_state_events_alone() {
+    let (s, hub, infos) = start("chip-ids-many");
+    let (_, rx) = hub.subscribe();
+    let mut boards = 0;
+    let end = Instant::now() + Duration::from_secs(40);
+    while boards < 2 {
+        assert!(Instant::now() < end, "no board sample after the lines");
+        if let Ok(Item::Board(..)) = rx.recv_timeout(Duration::from_millis(100)) {
+            boards += 1;
+        }
+    }
+    s.stop();
+    let infos = infos.lock().unwrap();
+    assert_eq!(
+        infos.iter().filter(|t| t.starts_with("#4 ")).count(),
+        usize::try_from(crate::broker::notice::Budget::PER_HOUR).unwrap(),
+        "{infos:?}"
+    );
+    assert!(
+        infos
+            .iter()
+            .any(|t| t.starts_with("pawnio: Running after a passed side-effect check"))
     );
 }
 
@@ -356,6 +460,61 @@ fn fake_pawnio_helper() {
                         Command::Stop => return,
                     },
                     perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "chip-ids" => {
+            let chips = |detail: &str| Body::Status(Status::new(State::Running, None, 0, detail));
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Running));
+            std::thread::sleep(Duration::from_millis(400));
+            let line = "Super I/O chip IDs 0x2E=0xD802 0x4E=none";
+            send(&mut channel, &mut seq, Source::Pawnio, chips(line));
+            std::thread::sleep(Duration::from_millis(400));
+            let bad = "Super I/O chip IDs 0x2E=0xZZZZ 0x4E=-";
+            send(&mut channel, &mut seq, Source::Pawnio, chips(bad));
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                let b = BoardSample::new(BoardGroup::CpuTemperature, &[Some(48.5)]);
+                let board = Body::Board(Box::new(b));
+                send(&mut channel, &mut seq, Source::Pawnio, board);
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command | perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "chip-ids-repeat" | "chip-ids-many" => {
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Running));
+            let lines: Vec<String> = if mode == "chip-ids-many" {
+                (0..40u16)
+                    .map(|i| format!("Super I/O chip IDs 0x2E={:#06X} 0x4E=-", 0xD000 + i))
+                    .collect()
+            } else {
+                let (a, b) = (
+                    "Super I/O chip IDs 0x2E=0xD802 0x4E=none",
+                    "Super I/O chip IDs 0x2E=0xD592 0x4E=-",
+                );
+                [a, a, b, b, a].map(str::to_owned).to_vec()
+            };
+            for line in lines {
+                let status = Status::new(State::Running, None, 0, &line);
+                send(&mut channel, &mut seq, Source::Pawnio, Body::Status(status));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                let b = BoardSample::new(BoardGroup::CpuTemperature, &[Some(48.5)]);
+                let board = Body::Board(Box::new(b));
+                send(&mut channel, &mut seq, Source::Pawnio, board);
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command | perfy_win::helper::Poll::Closed => return,
                     perfy_win::helper::Poll::Empty => {}
                 }
                 std::thread::sleep(Duration::from_millis(200));

@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | [`id::STATE`] | Information | `rmsdk: Running after a passed side-effect check (<helper evidence>)`, or `rmsdk: <state> (<reason>): <detail>` when the source's state or reason changes, and at the end of a helper run when that text differs from the last state event |
 //! | [`id::CLIENT`] | Information | `broker: client admitted (protocol <n>, build <id>)` |
+//! | [`id::CHIP_IDS`] | Information | `pawnio: Super I/O chip IDs 0x2E=<v> 0x4E=<v>`, when a Super I/O detection (a helper start, a `Resume`, a detection after a refused image or an abandoned bus mutex) reads other words than the last line this broker run wrote (a repeat adds no fact), within a budget of its own of 30 an hour that is silent when used up, so that the text stays the exact line: `<v>` is `0x` and four upper-case hex digits, `none` when no chip answered (0xFFFF or 0x0000), or `-` for a slot not probed; its own id, so that the newest id 1 event of a source stays its state, which the staged checks read |
 //! | [`id::ERROR`] | Error | a side effect, a disabled state that cannot be persisted, a refused start, a helper run ended or limited by a flood |
 //!
 //! State events are limited to [`Budget::PER_HOUR`] per rolling hour, so a flapping helper cannot fill the
@@ -20,7 +21,7 @@ use perfy_win::eventlog::{EventSource, Kind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Event ids (the broker image is the message file; the text is the event's one insertion string).
+/// Event ids (the source's message file is .NET's `EventLogMessages.dll`, which formats every id as its first insertion string; the text is that one string).
 pub mod id {
     /// The Ryzen Master source's state: `Running` with the helper's evidence, or a changed state or reason.
     pub const STATE: u32 = 1;
@@ -28,6 +29,8 @@ pub mod id {
     pub const CLIENT: u32 = 2;
     /// Errors.
     pub const ERROR: u32 = 3;
+    /// The chip IDs the PawnIO helper's Super I/O detection read (a hardware fact, not a state).
+    pub const CHIP_IDS: u32 = 4;
 }
 
 type Sink = dyn Fn(Kind, u32, &str) + Send + Sync;

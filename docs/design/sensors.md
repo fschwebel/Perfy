@@ -1367,6 +1367,17 @@ Rules:
     0xD5, revision 0x92; LibreHardwareMonitor layout "NCT6687DR" for MSI B840/B850/B860/X870/Z890 boards).
     Configuration port 0x2E or 0x4E *(which one: M9)*. Monitor registers through the I/O base: page register
     base+4, index base+5, data base+6. Register map, names and factors: §10.1.
+    The detection reads the chip ID word at slot 0x2E, and at slot 0x4E when 0x2E held no NCT6687; since item 429
+    (HRS-5) the broker writes both words as one Information event of its own id (4), `pawnio: Super I/O chip IDs
+    0x2E=<v> 0x4E=<v>`, at a detection (a helper start, a `Resume`, a detection after a refused image or after an
+    abandoned bus mutex; never once per cycle) that reads other words than the last line written, whatever chip answered, so that supporting another board starts from its chip ID: `<v>` is `0x` and
+    four upper-case hex digits (`0xD592` for the NCT6687D-R above, `0xD802` for another chip), `none` when no chip
+    answered the entry key (0xFFFF or 0x0000), `-` for a slot not probed (0x4E after an NCT6687 at 0x2E). The text
+    has at most 42 characters (50 with `pawnio: `) and no other fact. It adds no hardware access: the words are those the detection
+    already read, the calls and their order are unchanged (the keys, the index writes and the reads of §7 of the
+    security architecture), and 0x4E is not probed when 0x2E held an NCT6687. The helper carries the text to the
+    broker in a `Running` status after its start's (when the supervisor's status bucket is full again, 1 s later; a `Resume`
+    that comes sooner detects up to 1 s later, with the same calls), which the supervisor writes as the event, within a budget of 30 an hour that is silent when used up, and does not publish; a `Resume` before the line was sent replaces it; the wire is unchanged.
   - **AMDFamily17** (families 17h-1Ah, `AuthenticAMD` only, so not Hygon, and not loaded on another family, N4-BRK-02;
     mutex `Global\Access_PCI` for SMN):
     `read_smn` for Tctl and per-CCD temperatures (the Ryzen Master SDK has no per-CCD temperature); `read_msr` is limited to an allow-list that includes the AMD

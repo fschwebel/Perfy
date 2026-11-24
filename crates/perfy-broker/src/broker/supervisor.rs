@@ -200,6 +200,10 @@ pub trait Machine: Send {
     fn error_event(&mut self, text: &str);
     /// Writes an Information state event ([`super::notice::id::STATE`]; and the log line).
     fn info_event(&mut self, text: &str);
+    /// Writes the Information event of the PawnIO helper's Super I/O chip IDs ([`super::notice::id::CHIP_IDS`],
+    /// HRS-5; and the log line). Another id than the state events, which the staged checks read as the newest state;
+    /// required, with no default, so that no machine can write it as a state event (R429-F06).
+    fn chip_ids_event(&mut self, text: &str);
     /// The helper's source (`rmsdk` unless the machine says otherwise).
     fn source(&self) -> Source {
         Source::Rmsdk
@@ -824,6 +828,8 @@ impl Supervisor {
                     noted_text: String::new(),
                     budget: Budget::new(),
                     relay_budget: Budget::new(),
+                    chip_budget: Budget::new(),
+                    chip_line: String::new(),
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
                     refused: None,
@@ -885,6 +891,10 @@ struct Run {
     /// The budget of the helper's statuses during a run ([`Note::Relay`], item 292 follow-up review I-4), so that a
     /// status that changes every second cannot use up the other.
     relay_budget: Budget,
+    /// The budget of the chip IDs events ([`Run::chip_ids`]), apart from the state events' budgets.
+    chip_budget: Budget,
+    /// The last chip IDs line written as an event (empty: none yet), kept across helper runs.
+    chip_line: String,
     /// The next helper start settles first, after what (DEC-103: no start was attempted by this process yet; RS-3:
     /// a resume while idle).
     settle: Option<&'static str>,
@@ -1356,6 +1366,31 @@ impl Run {
         true
     }
 
+    /// HRS-5: a `Running` status of the PawnIO helper whose detail is exactly the chip IDs line
+    /// ([`super::pawnio_helper::ChipIds::detail`]) is not a state: it is written as the event
+    /// `pawnio: Super I/O chip IDs ...` of its own id, within its own budget, and published to no client. Only a line
+    /// that differs from the last one this broker run wrote is written (R429-F01: a re-detection after a refused
+    /// image or an abandoned mutex reads the same words and adds no fact). The budget (30 an hour) is silent when
+    /// it is used up: a line that is not written leaves no count, since the text of the event is the exact line the
+    /// report reads (R429-F02). Returns whether the status was one.
+    fn chip_ids(&mut self, status: &Status) -> bool {
+        if self.source != Source::Pawnio
+            || status.reason.is_some()
+            || status.code != 0
+            || !super::pawnio_helper::ChipIds::is_detail(&status.detail)
+        {
+            return false;
+        }
+        if status.detail != self.chip_line {
+            status.detail.clone_into(&mut self.chip_line);
+            if self.chip_budget.take(Instant::now()).is_some() {
+                let text = format!("{}: {}", self.source.name(), status.detail);
+                self.machine.chip_ids_event(&text);
+            }
+        }
+        true
+    }
+
     /// Starts the record reader of the helper of `generation`; an error when its thread could not be created.
     fn read_records(&self, mut reader: RecordReader, generation: u64) -> std::io::Result<()> {
         let tx = self.sender.clone();
@@ -1803,6 +1838,12 @@ impl Run {
                             // Item 304 follow-up review L3: the helper un-learned a field (sent while it samples, so
                             // after its verified start, whether or not a resume is under way).
                             State::Running if verified && self.unlearned(&s) => {
+                                if !resuming {
+                                    deadline = Instant::now() + self.timings.heartbeat;
+                                }
+                            }
+                            // HRS-5: the PawnIO helper's chip IDs line, sent after its start's `Running`.
+                            State::Running if verified && self.chip_ids(&s) => {
                                 if !resuming {
                                     deadline = Instant::now() + self.timings.heartbeat;
                                 }

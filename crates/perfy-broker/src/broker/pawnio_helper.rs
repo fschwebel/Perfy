@@ -25,7 +25,12 @@
 //!    devices line and reports `Running` with its evidence (the detection's values are not sent; each bus's next
 //!    cycle is one period later).
 //!    With load's status, the first start sends four statuses, the supervisor's whole status burst, and a `Resume`
-//!    three (N3F-F01), the first of them [`RESUME_QUIET`] after the helper's last status (N4-BRK-03);
+//!    three (N3F-F01), the first of them [`RESUME_QUIET`] after the helper's last status (N4-BRK-03). The chip ID
+//!    words the Super I/O detection read ([`ChipIds`], HRS-5) follow as one more `Running` status, sent once
+//!    [`RESUME_QUIET`] has passed since the last status (the start's statuses use the supervisor's whole burst); the
+//!    broker writes them as an event (when they differ from the last line it wrote) and publishes nothing. The line is
+//!    a status like the others, so a `Resume` that comes less than [`RESUME_QUIET`] after it detects up to 1 s later
+//!    than it would without the line (the calls and their order are the same; R429-F04);
 //! 8. reads at most every [`SUPERIO_PERIOD`], [`CPU_PERIOD`] and [`DIMM_PERIOD`], each cycle under its bus mutex
 //!    with a bounded wait ([`LOCK_WAIT`]; after a timeout the cycle is tried once more [`CONTENDED_RETRY`] later
 //!    when that try's wait ends before the bus's next cycle ([`retry_time`]), and a timeout that is not retried
@@ -396,6 +401,8 @@ pub struct Devices {
     /// Super I/O images refused in a row ([`Cycle::Refused`]); at [`SUPERIO_REFUSAL_LIMIT`] the Super I/O is absent
     /// until the next start or `Resume`.
     pub superio_refusals: u32,
+    /// The chip IDs the last Super I/O detection read, until the loop reports them ([`ChipIds::detail`]; HRS-5).
+    pub chip_ids: Option<ChipIds>,
     /// CPU detections in a row whose Tctl register read 0; at [`TCTL_UNFILLED_LIMIT`] the CPU is absent until the
     /// next start or `Resume`.
     pub tctl_unfilled: u32,
@@ -419,6 +426,7 @@ impl Devices {
             cpu_id,
             profile,
             superio_refusals: 0,
+            chip_ids: None,
             tctl_unfilled: 0,
             board_note: None,
             #[cfg(test)]
@@ -583,9 +591,15 @@ impl Devices {
 /// select, the base address read twice, the module's BAR scan, the exit key), slot 0 then slot 1. Each slot is
 /// one budgeted sequence; once its slot is selected, the exit key is sent on every path, after a failed call too
 /// (SG5-F04), so the chip is never left in configuration mode.
-pub fn detect_superio<E: Exec>(s: &mut Session<'_, E>) -> Result<Device<SuperIo>, CallError> {
+///
+/// Besides the device, it returns the chip ID word each probed slot answered ([`ChipIds`], HRS-5): values the
+/// detection reads already, kept for the broker's event. It makes no call the detection did not make.
+pub fn detect_superio<E: Exec>(
+    s: &mut Session<'_, E>,
+) -> Result<(Device<SuperIo>, ChipIds), CallError> {
+    let mut ids = ChipIds::default();
     for slot in Slot::ALL {
-        let found = s.sequence(SLOT_CALLS, |s| {
+        let (chip, found) = s.sequence(SLOT_CALLS, |s| {
             s.call(Call::SelectSlot(slot))?;
             let probed = probe_slot(s, slot);
             let exit = s.restore(Call::ConfigKey(slot, Key::Exit));
@@ -593,24 +607,81 @@ pub fn detect_superio<E: Exec>(s: &mut Session<'_, E>) -> Result<Device<SuperIo>
             exit?;
             Ok(probed)
         })?;
+        ids.set(slot, chip);
         if let Some(device) = found {
-            return Ok(device);
+            return Ok((device, ids));
         }
     }
-    Ok(Device::Absent("no NCT6687 Super I/O".to_owned()))
+    Ok((Device::Absent("no NCT6687 Super I/O".to_owned()), ids))
 }
 
-/// The configuration-mode part of one slot's detection (the caller sends the exit key): `None` when the slot
-/// holds no NCT6687.
+/// The chip ID words the Super I/O detection read at the two configuration slots (HRS-5): `None` for a slot the
+/// detection did not probe (the second one, when an NCT6687 answered at the first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChipIds {
+    /// Slot 0x2E.
+    pub first: Option<u16>,
+    /// Slot 0x4E.
+    pub second: Option<u16>,
+}
+
+/// The start of the detail that carries [`ChipIds`] in a `Running` status of the helper, and of the broker's event
+/// text after `pawnio: `.
+pub const CHIP_IDS_PREFIX: &str = "Super I/O chip IDs ";
+
+impl ChipIds {
+    fn set(&mut self, slot: Slot, chip: u16) {
+        match slot {
+            Slot::First => self.first = Some(chip),
+            Slot::Second => self.second = Some(chip),
+        }
+    }
+
+    /// `Super I/O chip IDs 0x2E=<v> 0x4E=<v>`, with `<v>` the word as `0x` and four upper-case hex digits, `none`
+    /// for 0xFFFF and 0x0000 (no chip answered the entry key), `-` for a slot not probed: at most 42 printable
+    /// characters, within the wire's [`perfy_wire::broker::DETAIL_LEN`].
+    pub fn detail(&self) -> String {
+        let word = |read: Option<u16>| match read {
+            None => "-".to_owned(),
+            Some(0x0000 | 0xFFFF) => "none".to_owned(),
+            Some(v) => format!("{v:#06X}"),
+        };
+        format!(
+            "{CHIP_IDS_PREFIX}0x2E={} 0x4E={}",
+            word(self.first),
+            word(self.second)
+        )
+    }
+
+    /// Whether `detail` has exactly the shape [`ChipIds::detail`] writes (the supervisor writes its event only for
+    /// such a detail).
+    pub fn is_detail(detail: &str) -> bool {
+        let value = |v: &str| {
+            v == "-"
+                || v == "none"
+                || v.strip_prefix("0x").is_some_and(|h| {
+                    h.len() == 4 && h.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F'))
+                })
+        };
+        detail
+            .strip_prefix(CHIP_IDS_PREFIX)
+            .and_then(|rest| rest.strip_prefix("0x2E="))
+            .and_then(|rest| rest.split_once(" 0x4E="))
+            .is_some_and(|(first, second)| value(first) && value(second))
+    }
+}
+
+/// The configuration-mode part of one slot's detection (the caller sends the exit key): the chip ID word read, and
+/// the device (`None` when the slot holds no NCT6687).
 fn probe_slot<E: Exec>(
     s: &mut Session<'_, E>,
     slot: Slot,
-) -> Result<Option<Device<SuperIo>>, CallError> {
+) -> Result<(u16, Option<Device<SuperIo>>), CallError> {
     s.call(Call::ConfigKey(slot, Key::Enter))?;
     s.call(Call::ConfigKey(slot, Key::Enter))?;
     let chip = s.word(Call::ReadConfigWord(ConfigWord::ChipId))?;
     if !nct6687::is_nct6687(chip) {
-        return Ok(None);
+        return Ok((chip, None));
     }
     s.call(Call::SelectMonitorDevice)?;
     let first = s.word(Call::ReadConfigWord(ConfigWord::BaseAddress))?;
@@ -619,12 +690,13 @@ fn probe_slot<E: Exec>(
     if base.is_some() {
         s.call(Call::FindBars)?;
     }
-    Ok(Some(match base {
+    let device = match base {
         Some(base) => Device::Present(SuperIo { slot, base, chip }),
         None => Device::Absent(format!(
             "NCT6687 at slot {slot:?} without a stable monitor base ({first:#06x}, {second:#06x})"
         )),
-    }))
+    };
+    Ok((chip, Some(device)))
 }
 
 /// One EC register, as one budgeted sequence: wait for the page register to read free, select page 1 and the
@@ -998,7 +1070,9 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
             match bus {
                 Bus::Isa => {
                     if devices.superio == Device::Unknown {
-                        devices.superio = detect_superio(&mut s)?;
+                        let (device, ids) = detect_superio(&mut s)?;
+                        devices.superio = device;
+                        devices.chip_ids = Some(ids);
                     }
                     match devices.superio {
                         Device::Present(io) => match read_superio(&mut s, io, devices.profile)? {
@@ -1089,6 +1163,14 @@ impl<C: Channel, K: Clock> Out<'_, C, K> {
 
     fn failure(&mut self, f: &Failure) -> Result<(), String> {
         self.status(State::Unavailable, Some(f.reason), f.code, &f.detail)
+    }
+
+    /// Whether the supervisor's status bucket is full again: [`RESUME_QUIET`] has passed since the last status.
+    fn quiet(&self) -> bool {
+        let now = self.clock.now();
+        self.last_status
+            .and_then(|at| at.checked_add(RESUME_QUIET))
+            .is_none_or(|end| now >= end)
     }
 }
 
@@ -1350,6 +1432,16 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                     }
                 }
             }
+        }
+        // HRS-5: the chip IDs a detection read, as one `Running` status (the supervisor's event; no wire change).
+        // It waits until the status bucket is full again (the start's statuses use all of its burst), and while a
+        // failed cycle is not recovered (a `Running` status would announce the recovery).
+        if failed == 0
+            && hw.devices.chip_ids.is_some()
+            && out.quiet()
+            && let Some(ids) = hw.devices.chip_ids.take()
+        {
+            out.status(State::Running, None, 0, &ids.detail())?;
         }
         if !ran {
             let next = due

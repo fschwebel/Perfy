@@ -163,6 +163,9 @@ impl Machine for Machined {
     fn info_event(&mut self, text: &str) {
         self.shared.lock().infos.push(text.to_owned());
     }
+    fn chip_ids_event(&mut self, text: &str) {
+        self.shared.lock().infos.push(format!("#4 {text}"));
+    }
     fn now(&self) -> Instant {
         let mut s = self.shared.lock();
         s.clock_reads += 1;
@@ -601,6 +604,8 @@ fn test_run(machine: &FakeMachine) -> Run {
         noted_text: String::new(),
         budget: Budget::new(),
         relay_budget: Budget::new(),
+        chip_budget: Budget::new(),
+        chip_line: String::new(),
         settle: None,
         listening: Listening::new(Instant::now(), Audience::default()),
         refused: None,

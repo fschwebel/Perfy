@@ -60,14 +60,19 @@ impl<'a> FakeChannel<'a> {
             .push_back((Duration::from_secs_f64(secs), command.encode()));
         self
     }
+    /// The states of the statuses sent, but for the chip IDs lines ([`FakeChannel::chip_lines`]).
     fn states(&self) -> Vec<(State, Option<ReasonCode>)> {
         self.sent
             .iter()
             .filter_map(|(_, r)| match &r.body {
-                Body::Status(s) => Some((s.state, s.reason)),
+                Body::Status(s) if !ChipIds::is_detail(&s.detail) => Some((s.state, s.reason)),
                 _ => None,
             })
             .collect()
+    }
+    /// The chip IDs lines sent, with their time in milliseconds.
+    fn chip_lines(&self) -> Vec<(u128, String)> {
+        chip_lines(&self.sent)
     }
     fn boards(&self, group: BoardGroup) -> Vec<(Duration, BoardSample)> {
         self.sent
@@ -106,6 +111,23 @@ impl Channel for FakeChannel<'_> {
     }
 }
 
+/// The chip IDs lines in what a run sent, with their time in milliseconds; each is a `Running` status.
+fn chip_lines(sent: &[(Duration, Record)]) -> Vec<(u128, String)> {
+    sent.iter()
+        .filter_map(|(t, r)| match &r.body {
+            Body::Status(s) if s.detail.starts_with(CHIP_IDS_PREFIX) => {
+                assert_eq!(
+                    (s.state, s.reason, s.code),
+                    (State::Running, None, 0),
+                    "{s:?}"
+                );
+                Some((t.as_millis(), s.detail.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The simulated board.
 struct Board {
     /// The bus whose mutex the fake locks hold now.
@@ -121,6 +143,12 @@ struct Board {
     monitor_selected: bool,
     bars_found: bool,
     chip_slot: Slot,
+    /// The chip ID word the chip at `chip_slot` answers (an NCT6687D-R unless a test says another chip).
+    chip_word: u16,
+    /// What a slot with no chip reads (the bus floats high, or reads zero).
+    empty_word: u16,
+    /// No chip answers at either slot.
+    no_chip: bool,
     base: u16,
     page_register: u8,
     page: u8,
@@ -179,6 +207,9 @@ impl Board {
             monitor_selected: false,
             bars_found: false,
             chip_slot: Slot::First,
+            chip_word: 0xD592,
+            empty_word: 0xFFFF,
+            no_chip: false,
             base: 0x0A20,
             page_register: nct6687::PAGE_FREE,
             page: 0,
@@ -232,7 +263,7 @@ impl Exec for Board {
                 fatal: true,
             });
         }
-        let configured = |b: &Board| b.entered >= 2 && b.slot == Some(b.chip_slot);
+        let configured = |b: &Board| !b.no_chip && b.entered >= 2 && b.slot == Some(b.chip_slot);
         let out = match call {
             Call::SelectSlot(s) => {
                 self.slot = Some(s);
@@ -252,9 +283,9 @@ impl Exec for Board {
             }
             Call::ReadConfigWord(ConfigWord::ChipId) => {
                 if configured(self) {
-                    0xD592
+                    u64::from(self.chip_word)
                 } else {
-                    0xFFFF
+                    u64::from(self.empty_word)
                 }
             }
             Call::SelectMonitorDevice => {
@@ -967,14 +998,14 @@ fn a_refused_super_io_image_leaves_the_other_buses_sampling() {
     let states: Vec<State> = sent
         .iter()
         .filter_map(|(_, r)| match &r.body {
-            Body::Status(st) => Some(st.state),
+            Body::Status(st) if !ChipIds::is_detail(&st.detail) => Some(st.state),
             _ => None,
         })
         .collect();
     assert_eq!(
         states,
         [State::Starting, State::Starting, State::Running],
-        "no status after Running"
+        "no status after Running but the chip IDs lines"
     );
 }
 
@@ -1425,7 +1456,7 @@ fn a_detection_timed_out_at_start_is_retried_before_the_devices_line() {
     // The retried detection adds no status: the start stays within the supervisor's status burst (N3F-F01).
     let statuses = sent
         .iter()
-        .filter(|(_, r)| matches!(r.body, Body::Status(_)))
+        .filter(|(_, r)| matches!(&r.body, Body::Status(s) if !ChipIds::is_detail(&s.detail)))
         .count();
     assert_eq!(statuses, 3, "detecting, devices, Running");
     assert_eq!(
@@ -3216,4 +3247,308 @@ fn a_module_load_contended_through_its_retry_is_not_run() {
         (r, runs, locks.waits.len(), clock.elapsed()),
         (Err(Contention::TimedOut), 0, 2, CONTENDED_RETRY)
     );
+}
+
+// HRS-5: the chip IDs the Super I/O detection reads, as one status line per detection.
+
+/// The configuration-phase calls of a run (selecting a slot, the keys, the config reads, the monitor selection, the
+/// BAR scan), in order: what the Super I/O detection made.
+fn detection_calls(board: &Board) -> Vec<Call> {
+    board
+        .calls
+        .iter()
+        .map(|(c, _)| *c)
+        .filter(|c| {
+            matches!(
+                c,
+                Call::SelectSlot(_)
+                    | Call::ConfigKey(..)
+                    | Call::ReadConfigWord(_)
+                    | Call::SelectMonitorDevice
+                    | Call::FindBars
+            )
+        })
+        .collect()
+}
+
+/// The calls of one slot's probe: the chip ID read, and with `nct6687` the monitor device, the base address read
+/// twice and the BAR scan, then the exit key. These are the calls the detection made before this change.
+fn slot_probe(slot: Slot, nct6687: bool) -> Vec<Call> {
+    let mut calls = vec![
+        Call::SelectSlot(slot),
+        Call::ConfigKey(slot, Key::Enter),
+        Call::ConfigKey(slot, Key::Enter),
+        Call::ReadConfigWord(ConfigWord::ChipId),
+    ];
+    if nct6687 {
+        calls.extend([
+            Call::SelectMonitorDevice,
+            Call::ReadConfigWord(ConfigWord::BaseAddress),
+            Call::ReadConfigWord(ConfigWord::BaseAddress),
+            Call::FindBars,
+        ]);
+    }
+    calls.push(Call::ConfigKey(slot, Key::Exit));
+    calls
+}
+
+/// Each case of the chip IDs line: an NCT6687 at 0x2E (0x4E not probed, `-`), another chip at 0x2E with no answer
+/// at 0x4E (`none`), no answer at either slot (the bus floating high, or reading zero), and a chip at 0x4E only.
+/// Each gives exactly one line for a 60 s run (no line per sampling cycle), once the supervisor's status bucket is
+/// full again after the start, and the detection makes the same calls, in the same order, as before: probing
+/// 0x2E, then 0x4E only when 0x2E held no NCT6687.
+#[test]
+fn the_chip_ids_are_sent_once_and_the_detection_calls_are_unchanged() {
+    type Setup = fn(&mut Board);
+    let both_empty = || {
+        [
+            slot_probe(Slot::First, false),
+            slot_probe(Slot::Second, false),
+        ]
+        .concat()
+    };
+    let cases: [(&str, Setup, &str, Vec<Call>); 6] = [
+        (
+            "NCT6687 at 0x2E",
+            |_| {},
+            "Super I/O chip IDs 0x2E=0xD592 0x4E=-",
+            slot_probe(Slot::First, true),
+        ),
+        (
+            "another chip at 0x2E",
+            |b| b.chip_word = 0xD802,
+            "Super I/O chip IDs 0x2E=0xD802 0x4E=none",
+            both_empty(),
+        ),
+        (
+            "no answer, the bus floats high",
+            |b| b.no_chip = true,
+            "Super I/O chip IDs 0x2E=none 0x4E=none",
+            both_empty(),
+        ),
+        (
+            "no answer, the bus reads zero",
+            |b| {
+                b.no_chip = true;
+                b.empty_word = 0x0000;
+            },
+            "Super I/O chip IDs 0x2E=none 0x4E=none",
+            both_empty(),
+        ),
+        (
+            "NCT6687 at 0x4E",
+            |b| b.chip_slot = Slot::Second,
+            "Super I/O chip IDs 0x2E=none 0x4E=0xD592",
+            [
+                slot_probe(Slot::First, false),
+                slot_probe(Slot::Second, true),
+            ]
+            .concat(),
+        ),
+        (
+            "another chip at 0x4E",
+            |b| {
+                b.chip_slot = Slot::Second;
+                b.chip_word = 0xAB0C;
+            },
+            "Super I/O chip IDs 0x2E=none 0x4E=0xAB0C",
+            both_empty(),
+        ),
+    ];
+    for (name, setup, line, calls) in cases {
+        let mut hw = hardware();
+        setup(&mut hw.exec);
+        let (code, sent) = run_for(&mut hw, 60.0);
+        assert_eq!(code, exit::OK, "{name}");
+        assert_eq!(detection_calls(&hw.exec), calls, "{name}: the calls");
+        let lines = chip_lines(&sent);
+        assert_eq!(
+            lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(),
+            [line],
+            "{name}"
+        );
+        assert!(
+            lines.iter().all(|(t, _)| *t >= RESUME_QUIET.as_millis()),
+            "{name}: after the start's statuses, when the status bucket is full again: {lines:?}"
+        );
+        // The other buses keep sampling whatever the Super I/O says.
+        assert!(
+            !sent_boards(&sent, BoardGroup::CpuTemperature).is_empty(),
+            "{name}"
+        );
+        assert!(
+            !sent_boards(&sent, BoardGroup::DimmTemperature).is_empty(),
+            "{name}"
+        );
+    }
+}
+
+/// A `Resume` detects again, so it gives a line of its own: two lines for a start and a `Resume`, none between.
+/// Every status of the run, the chip IDs lines and load's, goes through the supervisor's `StatusBucket` at its time
+/// (load's status first): none is refused as a flood (BC-2650).
+#[test]
+fn a_resume_gives_one_more_chip_ids_line_and_every_status_fits_the_status_bucket() {
+    use crate::broker::supervisor::StatusBucket;
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(2.5, Command::Resume)
+        .at(9.0, Command::Stop);
+    let mut hw = hardware();
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 1), exit::OK);
+    let lines = channel.chip_lines();
+    let line = "Super I/O chip IDs 0x2E=0xD592 0x4E=-";
+    assert_eq!(
+        lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(),
+        [line, line]
+    );
+    assert!(
+        lines.first().is_some_and(|(t, _)| *t < 2500)
+            && lines.get(1).is_some_and(|(t, _)| *t > 2500),
+        "one before the Resume, one after: {lines:?}"
+    );
+    let t0 = Instant::now();
+    let mut bucket = StatusBucket::new(t0);
+    assert!(bucket.take(t0), "load's status");
+    let refused: Vec<Duration> = channel
+        .sent
+        .iter()
+        .filter(|(_, r)| matches!(r.body, Body::Status(_)))
+        .filter(|(t, _)| !bucket.take(t0 + *t))
+        .map(|(t, _)| *t)
+        .collect();
+    assert!(refused.is_empty(), "refused at {refused:?}");
+}
+
+/// One line per detection, whatever makes the detection: a Super I/O whose image was refused is detected again at
+/// the next cycles (until `SUPERIO_REFUSAL_LIMIT`), and each detection says its IDs; a cycle that does not detect
+/// says nothing. The statuses of that run all fit the supervisor's `StatusBucket`.
+#[test]
+fn each_detection_after_a_refused_image_gives_a_chip_ids_line_and_no_cycle_gives_more() {
+    use crate::broker::supervisor::StatusBucket;
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(12.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.reads().len()).unwrap());
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 1), exit::OK);
+    let detections = scans(&hw);
+    assert!(detections > 2, "the refusals detect again: {detections}");
+    assert_eq!(channel.chip_lines().len(), detections);
+    let t0 = Instant::now();
+    let mut bucket = StatusBucket::new(t0);
+    assert!(bucket.take(t0), "load's status");
+    assert!(
+        channel
+            .sent
+            .iter()
+            .filter(|(_, r)| matches!(r.body, Body::Status(_)))
+            .all(|(t, _)| bucket.take(t0 + *t))
+    );
+}
+
+/// A detection whose chip ID read fails ends the start (as before), says no chip IDs, and still leaves the
+/// configuration mode: the line is never made of a value that was not read.
+#[test]
+fn a_failed_chip_id_read_gives_no_chip_ids_line_and_leaves_the_configuration_mode() {
+    let mut hw = hardware();
+    hw.exec.fail_at = vec![Call::ReadConfigWord(ConfigWord::ChipId)];
+    let (code, sent) = run_for(&mut hw, 5.0);
+    assert_eq!(code, exit::FAILED);
+    assert!(chip_lines(&sent).is_empty());
+    assert_eq!(
+        detection_calls(&hw.exec).last(),
+        Some(&Call::ConfigKey(Slot::First, Key::Exit))
+    );
+}
+
+/// The line has one shape, whatever the chip answers: at most 64 printable characters (`DETAIL_LEN`, so that the
+/// status carries it whole), made of the fixed words, `0x` and four upper-case hex digits, `none` or `-`; nothing
+/// else a PC could put in it. `is_detail`, which the supervisor applies before it writes the event, accepts all
+/// of them and no other shape.
+#[test]
+fn the_chip_ids_line_has_one_bounded_shape_for_every_word() {
+    for v in 0..=u16::MAX {
+        for first in [Some(v), None] {
+            for second in [None, Some(0x0000), Some(0xFFFF), Some(v)] {
+                let line = ChipIds { first, second }.detail();
+                assert!(
+                    line.chars().count() <= perfy_wire::broker::DETAIL_LEN,
+                    "{line}"
+                );
+                assert!(line.chars().all(|c| (' '..='~').contains(&c)), "{line}");
+                assert!(ChipIds::is_detail(&line), "{line}");
+                assert_eq!(Status::new(State::Running, None, 0, &line).detail, line);
+            }
+        }
+    }
+    let longest = ChipIds {
+        first: Some(0xABCD),
+        second: Some(0xABCD),
+    }
+    .detail();
+    assert_eq!(longest, "Super I/O chip IDs 0x2E=0xABCD 0x4E=0xABCD");
+    assert_eq!(longest.len(), 42);
+    for bad in [
+        "",
+        "Super I/O chip IDs ",
+        "Super I/O chip IDs 0x2E=0xd802 0x4E=-",
+        "Super I/O chip IDs 0x2E=0xD80 0x4E=-",
+        "Super I/O chip IDs 0x2E=0xD8020 0x4E=-",
+        "Super I/O chip IDs 0x2E=0xD802 0x4E=none ",
+        "Super I/O chip IDs 0x2E=0xD802 0x4E=none extra",
+        "Super I/O chip IDs 0x4E=- 0x2E=-",
+        "Super I/O chip IDs 0x2E=None 0x4E=-",
+        "Super I/O chip IDs 0x2E=0xD802",
+        "chip IDs 0x2E=0xD802 0x4E=-",
+        "devices io=D592@0A20 ccd=2 dimm=51,53",
+    ] {
+        assert!(!ChipIds::is_detail(bad), "{bad:?}");
+    }
+}
+
+/// R429-F04, "no new hardware access" as a regression test: every call of a 20 s run, with the bus mutex held at
+/// that time, for each case of the chip IDs line, against the golden recorded on the code before item 429
+/// (7c409ed4): the count and the SHA-256 of the whole call list. A call added, removed, reordered or moved to
+/// another mutex in any of the six detections changes a hash.
+#[test]
+fn the_detection_call_lists_match_the_golden_recorded_before_the_chip_ids_event() {
+    type Setup = fn(&mut Board);
+    let cases: [(&str, Setup); 6] = [
+        ("nct-first", |_| {}),
+        ("other-first", |b| b.chip_word = 0xD802),
+        ("none-ff", |b| b.no_chip = true),
+        ("none-00", |b| {
+            b.no_chip = true;
+            b.empty_word = 0x0000;
+        }),
+        ("nct-second", |b| b.chip_slot = Slot::Second),
+        ("other-second", |b| {
+            b.chip_slot = Slot::Second;
+            b.chip_word = 0xAB0C;
+        }),
+    ];
+    let mut golden = String::new();
+    for (name, setup) in cases {
+        let mut hw = hardware();
+        setup(&mut hw.exec);
+        let (code, _) = run_for(&mut hw, 20.0);
+        let mut transcript = String::new();
+        for (call, held) in &hw.exec.calls {
+            transcript.push_str(&format!("{call:?} held {held:?}\n"));
+        }
+        golden.push_str(&format!(
+            "{name} exit {code} calls {} sha256 {}\n",
+            hw.exec.calls.len(),
+            perfy_win::sha256::hex(&perfy_win::sha256::sha256(transcript.as_bytes()))
+        ));
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("pawnio-detection-calls.txt");
+    let expected = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(golden, expected);
 }

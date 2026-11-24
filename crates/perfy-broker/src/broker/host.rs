@@ -130,6 +130,9 @@ impl Machine for RealMachine {
     fn info_event(&mut self, text: &str) {
         self.notices.info(id::STATE, text);
     }
+    fn chip_ids_event(&mut self, text: &str) {
+        self.notices.info(id::CHIP_IDS, text);
+    }
 }
 
 /// The descriptor of the bus mutexes the broker creates (security-architecture.md §6): SYSTEM and Administrators
@@ -824,6 +827,40 @@ pub fn service(unmitigated: Option<String>) -> i32 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// HRS-5: the chip IDs event is an Information event of its own id (4), never of the state events' id (1),
+    /// whose newest text per source the staged checks read as the source's state; the state event keeps its id.
+    #[test]
+    fn the_chip_ids_event_has_its_own_id_and_the_state_event_keeps_its_own() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let mut machine = RealMachine {
+            source: Source::Pawnio,
+            sdk: SdkSource::Fixed(None),
+            store: Box::new(super::super::settings::MemoryStore::default()),
+            notices: Notices::from_fn(move |kind, id, text| {
+                sink.lock().unwrap().push((kind, id, text.to_owned()));
+            }),
+        };
+        machine.chip_ids_event("pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none");
+        machine.info_event("pawnio: Running after a passed side-effect check (modules=1)");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (
+                    perfy_win::eventlog::Kind::Information,
+                    4,
+                    "pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none".to_owned()
+                ),
+                (
+                    perfy_win::eventlog::Kind::Information,
+                    1,
+                    "pawnio: Running after a passed side-effect check (modules=1)".to_owned()
+                )
+            ]
+        );
+    }
 
     /// SG5-F13: the end of standard input quits an unbounded console run, and only ends the watch of a run
     /// bounded by `--duration-s`; the commands before it are delivered either way.
