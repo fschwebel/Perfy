@@ -3,6 +3,24 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.1053 - 2026-11-24
+
+- Hardware support on Components: "Copy the report" and "Save the report" give the hardware report, never the advice
+  report, which names your programs; the whole report fits in an issue, and the project's "Hardware support" issue
+  form asks for it.
+- The advice report and `perfy report` now say that they keep program names, so read the report before you share it.
+- Advice no longer says "All good" from too little data: the Wi-Fi link, the SSD fill level, drive health, the hybrid
+  processor setup and the stability watch wait until Perfy has observed enough, and name the time they observed.
+- The hardware inventory names the network adapters by their driver's name (virtual adapters are counted, not named),
+  the chipset's PCI devices and the USB controllers of cooler and lighting makers, never a serial number; plugging a
+  device in is not recorded as a change.
+- The hardware sensors service logs which sensor chip answers on boards Perfy does not read yet, for hardware support
+  requests.
+- The BIOS check sends a Dell, HP or Lenovo PC that the facts file does not list to its maker's update tools and
+  support page.
+- Building from source: a package built from a shallow clone is refused instead of getting an earlier release's
+  version number.
+
 ## 0.2.1039 - 2026-11-23
 
 - Advice: eight new checks: crashes and restarts from the Windows System log, drive health, free space for Windows
