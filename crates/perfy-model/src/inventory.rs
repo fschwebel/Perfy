@@ -204,6 +204,20 @@ pub fn is_volatile(key: &str) -> bool {
     in_any_family(key, &VOLATILE_FAMILIES)
 }
 
+/// The key families whose changes are stored with the snapshot but never written as `InventoryChange` events
+/// (R430-F04): what is plugged in (`usb`), the platform bridges (`platform`) and, among the network facts,
+/// [`UNTIMED_KEYS`]. A device that appears or leaves, or a virtual adapter that a VPN or a virtual machine creates,
+/// would otherwise give the change list, and the advice report that prints it, the time of the user's action.
+pub const UNTIMED_FAMILIES: [&str; 2] = ["platform", "usb"];
+
+/// The single keys that are untimed as [`UNTIMED_FAMILIES`] are: the count of virtual network interfaces.
+pub const UNTIMED_KEYS: [&str; 1] = ["net.virtual_count"];
+
+/// Whether a change of the fact `key` is left out of the change events ([`UNTIMED_FAMILIES`], [`UNTIMED_KEYS`]).
+pub fn is_untimed(key: &str) -> bool {
+    UNTIMED_KEYS.contains(&key) || in_any_family(key, &UNTIMED_FAMILIES)
+}
+
 /// One difference between two snapshots: a key added (`old` empty), removed (`new` empty) or changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -451,5 +465,36 @@ mod tests {
         assert!(old.same_facts(
             &Snapshot::new(Timestamp::from_secs(9), old.items().to_vec()).expect("copy")
         ));
+    }
+
+    /// R430-F04: the families whose changes write no event, by exact family, never by prefix of another name.
+    #[test]
+    fn the_untimed_keys_are_the_device_families_and_the_virtual_count() {
+        for key in [
+            "usb.count",
+            "usb.0.id",
+            "usb.0.name",
+            "usb.error",
+            "usb.more",
+            "platform.count",
+            "platform.3.rev",
+            "platform.error",
+            "net.virtual_count",
+        ] {
+            assert!(is_untimed(key), "{key}");
+        }
+        for key in [
+            "net.count",
+            "net.0.alias",
+            "net.0.physical",
+            "net.0.description",
+            "usbx.count",
+            "platforms",
+            "pagefile.mode",
+            "gpu.0.name",
+            "",
+        ] {
+            assert!(!is_untimed(key), "{key}");
+        }
     }
 }

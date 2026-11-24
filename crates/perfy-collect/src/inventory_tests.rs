@@ -8,6 +8,7 @@ use super::*;
 use crate::edid::{RangeLimits, Timing};
 use perfy_model::time::ManualClock;
 use perfy_testkit::TestDir;
+use perfy_win::pci::{PlatformDevice, PlatformRole};
 use std::sync::Mutex;
 
 // The bounded-read tests of this file share the process-wide places of the file reads (`WSLCONFIG_READS` and the
@@ -68,6 +69,70 @@ fn machine_like() -> Snapshot {
         Some(256 * MIB),
     );
     gpu_class_items(&mut f, 0, Some("discrete"), Some(16 * GIB), Some(true));
+    net_items(
+        &mut f,
+        &[
+            NetInterface {
+                speed_max: Some(2_500),
+                description: "Example PCIe 2.5GbE Controller".to_owned(),
+                ..net_interface("net/{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "Ethernet")
+            },
+            NetInterface {
+                kind: crate::providers::net::Kind::WiFi,
+                description: "Example Wi-Fi 7 Network Adapter".to_owned(),
+                ..net_interface("net/{1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "Wi-Fi")
+            },
+        ],
+    );
+    net_virtual_item(&mut f, 12);
+    devices::platform_items(
+        &mut f,
+        &Ok([
+            (
+                PlatformRole::Host,
+                (0x1022, 0x14D8),
+                0x00,
+                "PCI standard host CPU bridge",
+                0,
+            ),
+            (
+                PlatformRole::Isa,
+                (0x1022, 0x790E),
+                0x51,
+                "PCI standard ISA bridge",
+                0x0014_0003,
+            ),
+            (
+                PlatformRole::Smbus,
+                (0x1022, 0x790B),
+                0x61,
+                "SM Bus Controller",
+                0x0014_0000,
+            ),
+        ]
+        .map(|(role, (vendor, device), revision, name, address)| {
+            Ok(PlatformDevice {
+                role,
+                vendor,
+                device,
+                revision: Some(revision),
+                name: Some(name.to_owned()),
+                bus: Some(0),
+                address: Some(address),
+            })
+        })
+        .to_vec()),
+    );
+    devices::usb_items(
+        &mut f,
+        &Ok(vec![Ok(perfy_win::usb::UsbDevice {
+            vendor: 0x1E71,
+            product: 0x2007,
+            name: Some("Example AIO Cooler".to_owned()),
+            bus_reported: true,
+            hid: true,
+        })]),
+    );
     disk_items(
         &mut f,
         &[
@@ -280,6 +345,8 @@ fn net_interface(entity: &str, alias: &str) -> NetInterface {
         entity: entity.to_owned(),
         alias: alias.to_owned(),
         kind: crate::providers::net::Kind::Wired,
+        physical: true,
+        description: String::new(),
         speed_max: None,
         error: None,
     }
@@ -429,6 +496,130 @@ fn a_malformed_device_id_or_driver_key_is_refused() {
         r.driver = Some(driver.to_owned());
         let e = r.speed().expect_err(driver);
         assert!(e.starts_with(SPEED_NOT_READ), "{driver}: {e}");
+    }
+}
+
+/// HRS-4: a physical adapter's description is written, cleaned and bounded; a virtual adapter's never is, whatever
+/// text its row holds (a VPN's name, for example); `net.N.physical` says which is which.
+#[test]
+fn only_a_physical_adapters_description_is_written() {
+    let mut facts = Facts::default();
+    let physical = NetInterface {
+        description: "Realtek PCIe 2.5GbE Family Controller".to_owned(),
+        ..net_interface("net/{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "Ethernet")
+    };
+    let vpn = NetInterface {
+        physical: false,
+        description: "ExampleVPN Tunnel Adapter".to_owned(),
+        ..net_interface("net/{1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "")
+    };
+    let garbage = NetInterface {
+        description: format!("Evil\u{7}\u{1b}[31m  Adapter\n{}", "x".repeat(600)),
+        ..net_interface("net/{2f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "")
+    };
+    let blank = NetInterface {
+        description: " \t\u{7} ".to_owned(),
+        ..net_interface("net/{3f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "")
+    };
+    net_items(&mut facts, &[physical, vpn, garbage, blank]);
+    let s = facts.into_snapshot(Timestamp::from_secs(0));
+    assert_eq!(
+        s.get("net.0.description"),
+        Some("Realtek PCIe 2.5GbE Family Controller")
+    );
+    assert_eq!(s.get("net.0.physical"), Some("yes"));
+    assert_eq!(s.get("net.1.physical"), Some("no"));
+    assert_eq!(
+        s.get("net.1.description"),
+        None,
+        "a virtual adapter is not named"
+    );
+    assert!(
+        !s.items().iter().any(|i| i.value.contains("ExampleVPN")),
+        "the virtual adapter's text is nowhere in the facts"
+    );
+    let cut = s.get("net.2.description").unwrap();
+    assert!(cut.starts_with("Evil[31m Adapter x"), "{cut}");
+    assert!(
+        cut.len() <= 96 && !cut.chars().any(char::is_control),
+        "{cut}"
+    );
+    assert_eq!(
+        s.get("net.3.description"),
+        None,
+        "nothing left of a blank text"
+    );
+}
+
+/// HRS-4: the virtual interfaces are counted once per interface GUID, without the loopback interface, filter bindings, the
+/// hardware interfaces and the ones whose device is gone.
+#[test]
+fn virtual_interfaces_are_counted_not_named() {
+    let row = |guid: u128, hardware: bool, filter: bool, oper_status: i32, if_type: u32| {
+        perfy_win::net::Described {
+            interface: perfy_win::net::Interface {
+                luid: guid as u64,
+                index: 1,
+                guid,
+                if_type,
+                hardware,
+                oper_status,
+                media_connect_state: 0,
+                physical_medium: 0,
+                transmit_link_speed: 0,
+                receive_link_speed: 0,
+                in_octets: 0,
+                out_octets: 0,
+                in_errors: 0,
+                out_errors: 0,
+                in_discards: 0,
+                out_discards: 0,
+            },
+            alias: String::new(),
+            description: "ExampleVPN Tunnel Adapter".to_owned(),
+            filter,
+        }
+    };
+    let rows = [
+        row(1, true, false, 1, 6),
+        row(2, false, false, 1, 6),
+        row(2, false, false, 2, 6),
+        row(3, false, false, 2, 131),
+        row(4, false, false, 6, 6),
+        row(5, false, false, 1, 24),
+        row(6, false, true, 1, 6),
+    ];
+    assert_eq!(virtual_interfaces(&rows, &|_| None), 2);
+    assert_eq!(virtual_interfaces(&[], &|_| None), 0);
+    // R430-F05: the software devices Windows creates (`SWD`, the WAN miniports) are not counted; a `ROOT` device is.
+    let by_bus = |guid: &str| Some(if guid.ends_with('2') { "SWD" } else { "ROOT" }.to_owned());
+    assert_eq!(virtual_interfaces(&rows, &by_bus), 1);
+    let mut facts = Facts::default();
+    net_virtual_item(&mut facts, 2);
+    assert_eq!(
+        facts
+            .into_snapshot(Timestamp::from_secs(0))
+            .get("net.virtual_count"),
+        Some("2")
+    );
+}
+
+/// HRS-4, valid on any Windows 11 PC: the real interface table gives each adapter the flag, the description of a
+/// physical one only, and the count of the virtual ones.
+#[test]
+fn os_the_real_interfaces_give_the_flag_the_description_and_the_virtual_count() {
+    let mut facts = Facts::default();
+    nets(&mut facts);
+    let s = facts.into_snapshot(Timestamp::from_secs(0));
+    assert!(s.get("net.error").is_none(), "{:?}", s.get("net.error"));
+    let count: usize = s.get("net.count").unwrap().parse().unwrap();
+    assert!(s.get("net.virtual_count").unwrap().parse::<usize>().is_ok());
+    for i in 0..count {
+        let physical = s.get(&format!("net.{i}.physical")).unwrap();
+        assert!(["yes", "no"].contains(&physical));
+        let description = s.get(&format!("net.{i}.description"));
+        assert!(description.is_none_or(|d| d.len() <= 96), "net.{i}");
+        assert!(physical == "yes" || description.is_none(), "net.{i}");
     }
 }
 
@@ -2375,4 +2566,226 @@ fn a_stop_while_the_first_snapshot_is_held_back_sinks_nothing() {
         end: Duration::from_secs(30),
     });
     assert_eq!((run.sunk.len(), run.taken), (0, vec![ms(0)]));
+}
+
+// --- review R430: adapters placed by their device (F01, F02) -------------------------------------------------
+
+/// One interface-table row: `n` is the GUID's last digit; `hardware` is the driver's `HardwareInterface` flag.
+fn described_row(n: u8, hardware: bool, description: &str) -> perfy_win::net::Described {
+    perfy_win::net::Described {
+        interface: perfy_win::net::Interface {
+            luid: u64::from(n),
+            index: u32::from(n),
+            guid: u128::from(n),
+            if_type: 6,
+            hardware,
+            oper_status: 1,
+            media_connect_state: 1,
+            physical_medium: 14,
+            transmit_link_speed: 0,
+            receive_link_speed: 0,
+            in_octets: 0,
+            out_octets: 0,
+            in_errors: 0,
+            out_errors: 0,
+            in_discards: 0,
+            out_discards: 0,
+        },
+        alias: format!("Adapter {n}"),
+        description: description.to_owned(),
+        filter: false,
+    }
+}
+
+/// The GUID text of `described_row(n, ..)`.
+fn guid_of(n: u8) -> String {
+    crate::providers::net::guid_text(u128::from(n))
+}
+
+/// A registry of network adapters: for each `(n, instance id, driver key number, NetCfgInstanceId of the driver
+/// key)` the connection key, the device's `Driver` value and the driver key's `NetCfgInstanceId`.
+struct Adapters(Vec<(u8, String, String, String)>);
+
+fn adapters(list: Vec<(u8, &str, &str, String)>) -> Adapters {
+    Adapters(
+        list.into_iter()
+            .map(|(n, i, d, c)| (n, i.to_owned(), d.to_owned(), c))
+            .collect(),
+    )
+}
+
+impl Adapters {
+    fn read(&self, key: &str, value: &str) -> Result<Option<Vec<String>>, perfy_win::Error> {
+        let class = r"{4d36e972-e325-11ce-bfc1-08002be10318}";
+        for (n, instance, driver, cfg) in &self.0 {
+            let connection = format!(
+                r"SYSTEM\CurrentControlSet\Control\Network\{class}\{{{}}}\Connection",
+                guid_of(*n)
+            );
+            let found = if key.eq_ignore_ascii_case(&connection) && value == "PnPInstanceId" {
+                Some((*instance).to_owned())
+            } else if key == format!(r"SYSTEM\CurrentControlSet\Enum\{instance}")
+                && value == "Driver"
+            {
+                Some(format!(r"{class}\{driver}"))
+            } else if key == format!(r"SYSTEM\CurrentControlSet\Control\Class\{class}\{driver}")
+                && value == "NetCfgInstanceId"
+            {
+                Some(cfg.clone())
+            } else {
+                None
+            };
+            if let Some(v) = found {
+                return Ok(Some(vec![v]));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn cfg_of(n: u8) -> String {
+    format!("{{{}}}", guid_of(n).to_ascii_uppercase())
+}
+
+/// R430-F01: the driver's own `HardwareInterface` flag is not enough to name an adapter: a virtual adapter whose
+/// driver sets it (a VPN, a hypervisor), on a `ROOT` or `SWD` device, is listed without its description; one on the
+/// PCI or USB bus is named. A device that cannot be placed is not named either.
+#[test]
+fn a_description_needs_a_hardware_bus_besides_the_drivers_flag() {
+    let rows = [
+        described_row(1, true, "Example PCIe Ethernet Controller"),
+        described_row(2, true, "Example USB Ethernet Adapter"),
+        described_row(3, true, "ExampleVPN Virtual Adapter"),
+        described_row(4, true, "Example Virtual Switch Adapter"),
+        described_row(5, true, "Example Adapter Without Key"),
+        described_row(6, false, "ExampleVPN Tunnel"),
+    ];
+    let registry = adapters(vec![
+        (1, r"PCI\VEN_FFFF&DEV_0001\4&0&0&00E4", "0001", cfg_of(1)),
+        (2, r"USB\VID_FFFF&PID_0001\SERIAL0001", "0002", cfg_of(2)),
+        (3, r"ROOT\NET\0000", "0003", cfg_of(3)),
+        (4, r"SWD\EXAMPLE\0000", "0004", cfg_of(4)),
+        (6, r"ROOT\NET\0001", "0006", cfg_of(6)),
+    ]);
+    let (kept, virtuals) = net_list(&rows, &|k, v| registry.read(k, v));
+    let by_alias = |alias: &str| kept.iter().find(|n| n.alias == alias).unwrap();
+    assert!(by_alias("Adapter 1").physical);
+    assert!(by_alias("Adapter 2").physical);
+    for alias in ["Adapter 3", "Adapter 4", "Adapter 5"] {
+        assert!(!by_alias(alias).physical, "{alias}");
+    }
+    assert_eq!(kept.len(), 5, "the row without the flag is not listed");
+    assert_eq!(virtuals, 1);
+    let mut facts = Facts::default();
+    net_items(&mut facts, &kept);
+    let s = facts.into_snapshot(Timestamp::from_secs(0));
+    let described: Vec<&str> = s
+        .items()
+        .iter()
+        .filter(|i| i.key.ends_with(".description"))
+        .map(|i| i.value.as_str())
+        .collect();
+    assert_eq!(
+        described,
+        [
+            "Example PCIe Ethernet Controller",
+            "Example USB Ethernet Adapter"
+        ]
+    );
+    assert!(
+        !s.items().iter().any(|i| i.value.contains("ExampleVPN")
+            || i.value.contains("Virtual Switch")
+            || i.value.contains("SERIAL")),
+        "no virtual adapter's text and no instance id in the facts"
+    );
+}
+
+/// R430-F02: the extra ports of one Wi-Fi card (GUIDs of their own, the card's driver key, whose `NetCfgInstanceId`
+/// is the primary port's) are not listed: one adapter per device.
+#[test]
+fn the_ports_of_one_card_are_one_adapter() {
+    let rows = [
+        described_row(1, true, "Example Wi-Fi Card"),
+        described_row(2, true, "Example Wi-Fi Card #2"),
+        described_row(3, true, "Example Wi-Fi Card #3"),
+        described_row(4, true, "Example Ethernet Controller"),
+    ];
+    let card = r"PCI\VEN_FFFF&DEV_0002\4&0&0&00E0";
+    let registry = adapters(vec![
+        (1, card, "0011", cfg_of(1)),
+        (2, card, "0011", cfg_of(1)),
+        (3, card, "0011", cfg_of(1)),
+        (4, r"PCI\VEN_FFFF&DEV_0003\4&0&0&00E4", "0002", cfg_of(4)),
+    ]);
+    let (kept, _) = net_list(&rows, &|k, v| registry.read(k, v));
+    let aliases: Vec<&str> = kept.iter().map(|n| n.alias.as_str()).collect();
+    assert_eq!(aliases, ["Adapter 1", "Adapter 4"]);
+    assert!(kept.iter().all(|n| n.physical));
+    let mut facts = Facts::default();
+    net_items(&mut facts, &kept);
+    let s = facts.into_snapshot(Timestamp::from_secs(0));
+    assert_eq!(s.get("net.count"), Some("2"));
+    assert_eq!(s.get("net.0.description"), Some("Example Wi-Fi Card"));
+}
+
+/// R430-F02 and AGENTS.md section 15: when the driver key cannot be read (no `Driver` value, no `NetCfgInstanceId`),
+/// the adapter stays listed, never dropped.
+#[test]
+fn an_adapter_whose_driver_key_cannot_be_read_stays_listed() {
+    let rows = [described_row(1, true, "Example PCIe Ethernet Controller")];
+    let device_only = |k: &str, v: &str| -> Result<Option<Vec<String>>, perfy_win::Error> {
+        if k.ends_with(r"\Connection") && v == "PnPInstanceId" {
+            Ok(Some(vec![r"PCI\VEN_FFFF&DEV_0001\4&0&0&00E4".to_owned()]))
+        } else {
+            Err(perfy_win::Error::win32("RegGetValueW", 5))
+        }
+    };
+    let (kept, _) = net_list(&rows, &device_only);
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].physical, "its bus is known, its port number is not");
+    let nothing = |_: &str, _: &str| -> Result<Option<Vec<String>>, perfy_win::Error> {
+        Err(perfy_win::Error::win32("RegGetValueW", 5))
+    };
+    let (kept, virtuals) = net_list(&rows, &nothing);
+    assert_eq!((kept.len(), kept[0].physical, virtuals), (1, false, 0));
+}
+
+/// The device of an interface: the enumerator in upper case, and whether the interface is the device's primary port.
+/// A malformed instance id gives nothing, and the instance id is never kept.
+#[test]
+fn the_device_of_an_interface_is_its_enumerator_and_its_port() {
+    let guid = guid_of(1);
+    let long_name = "P".repeat(300);
+    let device = |instance: &str, cfg: &str| {
+        let registry = adapters(vec![(1, instance, "0001", cfg.to_owned())]);
+        net_device(&|k, v| registry.read(k, v), &guid)
+    };
+    assert_eq!(
+        device(r"pci\VEN_FFFF&DEV_0001\4&0&0&00E4", &cfg_of(1)),
+        NetDevice {
+            enumerator: Some("PCI".to_owned()),
+            primary: Some(true)
+        }
+    );
+    assert_eq!(
+        device(r"USB\VID_FFFF&PID_0001\X", &cfg_of(2)).primary,
+        Some(false)
+    );
+    for bad in [
+        "",
+        r"\PCI\X",
+        r"PCI\\X",
+        "PCI\u{7}\\X",
+        r"A\..\..\SAM",
+        long_name.as_str(),
+    ] {
+        let d = device(bad, &cfg_of(1));
+        assert!(
+            d.enumerator.as_deref().is_none_or(|e| e.len() <= 16),
+            "{bad:?}: {d:?}"
+        );
+        assert_ne!(d.enumerator.as_deref(), Some(bad), "{bad:?}");
+    }
+    let long = format!("{}\\X", "E".repeat(40));
+    assert_eq!(device(&long, &cfg_of(1)).enumerator, None);
 }

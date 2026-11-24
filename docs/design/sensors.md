@@ -1701,8 +1701,10 @@ reported, "after" the same register image decoded by the corrected table (golden
   address out). The device identifiers read at runtime are the disk serial number, the GPU PnP instance id and the
   interface GUID, each kept in its entity key (§15), and the interface GUID also in the inventory
   (`net.N.entity`); they are never written to fixtures (`xtask scrub`, leakcheck). The network adapter's PnP instance
-  id (item 419) is read only to find its driver key and is never kept, logged or written into an error. Reports and
-  exports are redacted by default and name devices without these identifiers.
+  id (item 419) is read only to find its driver key and is never kept, logged or written into an error; a USB
+  or platform PCI device's instance id (item 430) is used only to find its device node, never parsed, kept or written
+  (the IDs come from the hardware IDs). Reports and exports are redacted by default and name devices without these
+  identifiers.
 - Implementation (M2b.11, `perfy_collect::inventory`, `perfy_collect::edid`): one thread (`perfy-inventory`, started
   by the console host with the native source) takes a snapshot at start, every hour and 2 s after the last of a burst
   of resume, device-change or console-agent fact notifications, at most 30 s after the first of the burst (SG3A-F03:
@@ -1766,7 +1768,8 @@ For the classifier
     serial number, GUID or mounted-folder path. Indexed keys, so their first appearance writes no change event
     ([storage.md](storage.md) §4 new-field rule).
   - `net.count`, `net.<i>.{entity,alias,kind,speed_max,error}` (UIR-23; item 419 for the last three): the present
-    hardware interfaces of the `net` provider, one per GUID, in entity order: `entity` is `net/{guid}` (the join key
+    hardware interfaces of the `net` provider, one per GUID and per device (the other ports of one card are left out,
+    R430-F02), in entity order: `entity` is `net/{guid}` (the join key
     of the `net` series), `alias` the user's name of the interface (escaped, at most 256 bytes), `kind` `wired`,
     `wifi` or `other` (§7), `speed_max` the highest speed the adapter's driver lists in its standardized
     `*SpeedDuplex` keyword, as `<n> Mbit/s` (absent when it lists none, and not read for Wi-Fi), and `error` when
@@ -1790,6 +1793,65 @@ For the classifier
     `IOCTL_NDIS_QUERY_GLOBAL_STATS` on the adapter's device, documented as to be deprecated, and which would add a
     device control code to `perfy_win::device`'s allow-list. Measured here (2026-11-23, non-elevated): the Ethernet
     adapter's driver lists 0, 1, 2, 3, 4, 6 and 2500 (`2500 Mbit/s`), its link runs at 1 Gbit/s.
+  - `net.<i>.{physical,description}` and `net.virtual_count` (item 430, HRS-4, DEC-248; R430-F01, F02, F05):
+    `physical` is `yes` for an interface whose driver sets `HardwareInterface`
+    (`MIB_IF_ROW2.InterfaceAndOperStatusFlags`) and whose device sits on a hardware bus, and `no` otherwise (the flag
+    is the driver's own declaration, so it is not enough). The device is found as the speed list's is: the
+    connection key's `PnPInstanceId` gives its instance id, of which only the enumerator is kept, and `PCI` and
+    `USB` are the hardware buses (`ROOT`, `SWD` and `BTH` are software devices); an adapter whose device cannot be
+    placed stays listed with `physical` = `no`. `description` is the driver's text (`MIB_IF_ROW2.Description`, at
+    most 256 characters), written for a physical adapter only, with control characters removed, white space
+    collapsed, escaped and cut to 96 bytes. One entry per device: a Wi-Fi card's extra NDIS ports carry the flag, have
+    interface GUIDs of their own and share the card's driver key, whose `NetCfgInstanceId` is the primary port's
+    GUID; the other ports are left out, so `net.count` counts adapters (measured here, 2026-11-24: five hardware
+    rows, four of them the one Wi-Fi card, now two entries: the Ethernet adapter and the Wi-Fi card). The virtual
+    interfaces are counted, never named, in `net.virtual_count`: the rows without the flag that are not a filter
+    driver's binding (`FilterInterface`), whose device is present, one per GUID, without the loopback interface and
+    without the software devices Windows creates (enumerator `SWD`: the WAN miniports, found by their enumerator,
+    never by their text; 5 here, against 13 with them and 54 rows without the flag). A virtual adapter's
+    description can name the software it belongs to (a VPN, for example). Measured (2026-11-24,
+    `Get-NetAdapter -IncludeHidden` and the registry): the Ethernet and Wi-Fi adapters have the flag and sit on
+    `PCI`; the Hyper-V, kernel-debug and host-only adapters sit on `ROOT`, the Bluetooth PAN on `BTH` and the WAN
+    miniports on `SWD`, and none of them has the flag. `kind` stays `wired`, `wifi` or `other` (§7).
+  - `platform.count` (at most 8), `platform.<i>.{role,id,rev,name}` (item 430, HRS-6): the present PCI devices of
+    class `0x0600` (`host`, host bridge), `0x0601` (`isa`, ISA or LPC bridge) and `0x0C05` (`smbus`, SMBus
+    controller), from the `PCI\VEN_vvvv&DEV_dddd&...&REV_rr` hardware IDs and the `CC_bbss` compatible IDs
+    (`DEVPKEY_Device_HardwareIds`, `DEVPKEY_Device_CompatibleIds`, through `CM_Get_DevNode_PropertyW`, as the PCIe
+    link properties are read; no privilege, no session, no access to the hardware itself). `id` is `VVVV:DDDD` and
+    `rev` `0xRR` (upper-case hexadecimal; `rev` is left out when no ID has one), `name` the device description
+    (`DEVPKEY_Device_DeviceDesc`, cleaned and cut to 96 bytes). Order: host, ISA, SMBus, then PCI location; a repeated
+    role, ID and revision is listed once; the places are four host bridges, two ISA bridges and two SMBus
+    controllers, so that the many host-bridge functions of a chipset do not push out the other two;
+    `platform.more` is the number of distinct devices beyond the places, written only when it is not zero (R430-F08).
+    `platform.error` when the device tree cannot be listed (no `count` then) or a device cannot be read (the others
+    are listed). Read
+    on a worker under a 5 s wait with a place of its own (`PLATFORM_READS`), as the battery reads are. Measured here
+    (2026-11-24, non-elevated): four host bridges, one ISA bridge and one SMBus controller.
+  - `usb.count` (at most 16), `usb.<i>.{id,name}` (item 430, HRS-7): the present USB devices of the makers of the
+    checked list in `perfy_collect::inventory::devices::MAKERS`, as `VVVV:PPPP` (upper-case hexadecimal), once per ID,
+    in ID order, only for devices that have a HID interface (R430-F03): `USB\Class_03` among the compatible IDs of the
+    device's node or of one of its functions (`&MI_xx` nodes of a composite device share the ID; the entry takes the
+    flag of any of them). Coolers and RGB controllers are HID devices; a phone (class 06 or vendor-specific), a flash
+    drive (08) or a wireless adapter (E0, FF) of the same maker is not listed, and `usb.ids` names such products
+    under ASUSTek (15 phones and tablets among 83 products) and Corsair (flash drives among 40). `usb.more` is the
+    number of such devices beyond the first 16, written only when it is not zero (R430-F08). The IDs are parsed
+    from the hardware IDs (`USB\VID_xxxx&PID_yyyy`), never from the instance ID
+    (whose last part can be a serial number: such an ID does not parse), and no serial number string is read. `name`
+    is `DEVPKEY_Device_BusReportedDeviceDesc` (the product string the device reports), else
+    `DEVPKEY_Device_DeviceDesc`, cleaned and cut to 96 bytes; the name of a device of another maker is not read (only
+    its hardware IDs are, to apply the list), and the name of a listed maker's device without a HID interface is
+    read and dropped (R430-F09). The
+    list holds the vendors confirmed in the public `usb.ids` file (<http://www.linux-usb.org/usb.ids>, "Version:
+    2026.06.26", dated 2026-06-26 20:34:02, fetched 2026-11-24 with a generic User-Agent): Giga-Byte Technology
+    (0414), ASUSTek Computer (0B05), Micro Star International (1462), Corsair (1B1C), NZXT (1E71), ASETEK (2433, the
+    file names an NZXT liquid cooler under it), Cooler Master (2516) and Thermaltake (264A), and the RGB
+    controllers of Integrated Technology Express (048D, products 5702 and 8297 only, the ones the file names board RGB
+    controllers; the vendor also makes card readers and keyboard controllers, and 6008, "8291 RGB keyboard backlight
+    controller", is a keyboard part). Lian Li, DeepCool, ARCTIC and EK are not
+    named in the file and are not listed until it names them. `usb.error` when the device tree cannot be listed or a
+    device cannot be read; `usb.count` is then written only for a listing that completed. Read on a worker under a 5 s
+    wait with a place of its own (`USB_READS`). Measured here (2026-11-24, non-elevated): one cooler, listed by
+    its reported product name.
   - `pagefile.{mode,config,files}`: `PagingFiles` (`automatic` for `?:\pagefile.sys`, `system managed` for zero
     sizes, `custom`, `none`) and `ExistingPageFiles`.
   - `wsl.config`: `sha256:<hex>` of `%USERPROFILE%\.wslconfig` (at most 1 MiB), `absent`, `too large`,

@@ -21,8 +21,10 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CR_NO_MORE_RES_DES, CR_NO_SUCH_VALUE, CR_SUCCESS, ResType_Mem, ResType_MemLarge,
 };
 use windows_sys::Win32::Devices::Properties::{
-    DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_PowerData,
-    DEVPROP_TYPE_BINARY, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_UINT16, DEVPROP_TYPE_UINT32,
+    DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_CompatibleIds,
+    DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_HardwareIds, DEVPKEY_Device_PowerData,
+    DEVPROP_TYPE_BINARY, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST,
+    DEVPROP_TYPE_UINT16, DEVPROP_TYPE_UINT32,
 };
 use windows_sys::Win32::Foundation::DEVPROPKEY;
 use windows_sys::Win32::NetworkManagement::WiFi::{
@@ -443,6 +445,299 @@ impl Drop for ResDes {
     }
 }
 
+// --- String properties, PCI hardware IDs and platform devices (HRS-6) -------------------------------------------
+
+/// Largest string property read, in UTF-16 code units (a device description or a list of hardware IDs).
+const MAX_STRING_UNITS: usize = 4096;
+/// Most strings of a list property considered (hardware or compatible IDs: about a dozen).
+const MAX_LIST_STRINGS: usize = 32;
+/// Longest hardware ID parsed, in bytes (`PCI\VEN_vvvv&DEV_dddd&SUBSYS_ssssssss&REV_rr` is 47).
+const MAX_ID_LEN: usize = 160;
+/// Most PCI devices read ([`platform_devices`]); a PC has about a hundred.
+const MAX_PCI_NODES: usize = 2048;
+
+/// The raw UTF-16 value of a `DEVPROP_TYPE_STRING` (`list` false) or `DEVPROP_TYPE_STRING_LIST` (`list` true)
+/// property, including its terminators; `None` when the device has no such property.
+fn property_units(node: u32, key: &DEVPROPKEY, list: bool) -> Result<Option<Vec<u16>>> {
+    let expected = if list {
+        DEVPROP_TYPE_STRING_LIST
+    } else {
+        DEVPROP_TYPE_STRING
+    };
+    let mut ty = 0u32;
+    let mut size = 0u32;
+    // SAFETY: `key` is a valid DEVPROPKEY; a null buffer with size 0 only asks for the size; the out pointers are
+    // valid for the call.
+    let cr =
+        unsafe { CM_Get_DevNode_PropertyW(node, key, &mut ty, std::ptr::null_mut(), &mut size, 0) };
+    if cr == CR_NO_SUCH_VALUE {
+        return Ok(None);
+    }
+    if cr != CR_BUFFER_SMALL && cr != CR_SUCCESS {
+        return Err(Error::cr("CM_Get_DevNode_PropertyW", cr));
+    }
+    for _ in 0..3 {
+        let bytes = size as usize;
+        if bytes > MAX_STRING_UNITS.saturating_mul(2) {
+            return Err(Error::TooLarge {
+                api: "CM_Get_DevNode_PropertyW",
+                needed: bytes,
+            });
+        }
+        let mut units = vec![0u16; bytes.div_ceil(2).max(1)];
+        let mut got = u32::try_from(units.len().saturating_mul(2)).unwrap_or(u32::MAX);
+        // SAFETY: `units` is writable for `got` bytes (its length in bytes) and outlives the call; `key` is a
+        // valid DEVPROPKEY; the out pointers are valid for the call.
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                node,
+                key,
+                &mut ty,
+                units.as_mut_ptr().cast::<u8>(),
+                &mut got,
+                0,
+            )
+        };
+        if cr == CR_NO_SUCH_VALUE {
+            return Ok(None);
+        }
+        if cr == CR_BUFFER_SMALL {
+            size = got;
+            continue;
+        }
+        if cr != CR_SUCCESS {
+            return Err(Error::cr("CM_Get_DevNode_PropertyW", cr));
+        }
+        if ty != expected || got % 2 != 0 {
+            return Err(Error::Malformed {
+                api: "CM_Get_DevNode_PropertyW",
+                what: "property is not a string of the expected type",
+            });
+        }
+        units.truncate((got / 2) as usize);
+        return Ok(Some(units));
+    }
+    Err(Error::Malformed {
+        api: "CM_Get_DevNode_PropertyW",
+        what: "the property kept growing",
+    })
+}
+
+/// A `DEVPROP_TYPE_STRING` property up to its first NUL, with invalid UTF-16 replaced and white space trimmed;
+/// `None` when the device has no such property or it is empty. The text is a driver's or a device's: external
+/// data, to be made display-safe and bounded by its user.
+pub fn property_string(node: u32, key: &DEVPROPKEY) -> Result<Option<String>> {
+    Ok(property_units(node, key, false)?
+        .map(|u| crate::bytes::wide_until_nul(&u).trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+/// A `DEVPROP_TYPE_STRING_LIST` property (at most [`MAX_LIST_STRINGS`] strings), with invalid UTF-16 replaced;
+/// `None` when the device has no such property.
+pub fn property_strings(node: u32, key: &DEVPROPKEY) -> Result<Option<Vec<String>>> {
+    Ok(property_units(node, key, true)?.map(|u| {
+        split_multi_sz(&u)
+            .iter()
+            .take(MAX_LIST_STRINGS)
+            .map(|s| String::from_utf16_lossy(s))
+            .collect()
+    }))
+}
+
+/// `s` without its first `prefix.len()` bytes when it starts with `prefix`, compared without regard to ASCII case.
+pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// The value of exactly `digits` hexadecimal digits (no sign, no prefix, no other character).
+pub fn hex_exact(s: &str, digits: usize) -> Option<u32> {
+    if s.len() != digits || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// Stores `value` in `slot` unless the field was already set (a repeated field makes the ID malformed).
+pub fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
+}
+
+/// The fields of a PCI hardware or compatible ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IdFields {
+    vendor: Option<u16>,
+    device: Option<u16>,
+    revision: Option<u8>,
+    /// Base class and subclass: `CC_bbss`, or the first four digits of `CC_bbsspp`.
+    class: Option<u16>,
+}
+
+/// The fields of one ID such as `PCI\VEN_1022&DEV_790B&SUBSYS_00001022&REV_61` or `PCI\VEN_1022&CC_0C05`; `None`
+/// when it is not a PCI ID, is longer than [`MAX_ID_LEN`], or a known field is malformed or repeated. Fields it
+/// does not know (`SUBSYS_`) are skipped.
+fn id_fields(id: &str) -> Option<IdFields> {
+    if id.len() > MAX_ID_LEN {
+        return None;
+    }
+    let rest = strip_prefix_ci(id, "PCI\\")?;
+    let mut f = IdFields::default();
+    for token in rest.split('&') {
+        if let Some(v) = strip_prefix_ci(token, "VEN_") {
+            set_once(&mut f.vendor, u16::try_from(hex_exact(v, 4)?).ok()?)?;
+        } else if let Some(v) = strip_prefix_ci(token, "DEV_") {
+            set_once(&mut f.device, u16::try_from(hex_exact(v, 4)?).ok()?)?;
+        } else if let Some(v) = strip_prefix_ci(token, "REV_") {
+            set_once(&mut f.revision, u8::try_from(hex_exact(v, 2)?).ok()?)?;
+        } else if let Some(v) = strip_prefix_ci(token, "CC_") {
+            // `bbss` or `bbsspp`; the programming interface is checked, not kept.
+            if v.len() == 6 {
+                hex_exact(v.get(4..)?, 2)?;
+            } else if v.len() != 4 {
+                return None;
+            }
+            set_once(
+                &mut f.class,
+                u16::try_from(hex_exact(v.get(..4)?, 4)?).ok()?,
+            )?;
+        }
+    }
+    Some(f)
+}
+
+/// What a PCI device's hardware and compatible IDs say of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciIds {
+    pub vendor: u16,
+    pub device: u16,
+    /// `REV_rr` of an ID that names the vendor and device.
+    pub revision: Option<u8>,
+    /// Base class (high byte) and subclass (low byte) from a `CC_` ID: `0x0600` host bridge, `0x0601` ISA bridge,
+    /// `0x0C05` SMBus controller.
+    pub class: Option<u16>,
+}
+
+/// The vendor, device, revision and class of a PCI device from its hardware IDs and compatible IDs (the lists
+/// `DEVPKEY_Device_HardwareIds` and `DEVPKEY_Device_CompatibleIds`; never its instance ID, whose last part is a
+/// location). Vendor and device come from the first ID that has both; the revision from the first ID of that
+/// vendor and device that has one; the class from the first ID that has one and, when it names a vendor, names the
+/// same one. An ID that does not parse is skipped; `None` when no ID names a vendor and a device.
+pub fn parse_pci_ids(hardware: &[String], compatible: &[String]) -> Option<PciIds> {
+    let all: Vec<IdFields> = hardware
+        .iter()
+        .chain(compatible)
+        .take(MAX_LIST_STRINGS)
+        .filter_map(|id| id_fields(id))
+        .collect();
+    let (vendor, device) = all.iter().find_map(|f| Some((f.vendor?, f.device?)))?;
+    let revision = all
+        .iter()
+        .filter(|f| f.vendor == Some(vendor) && f.device == Some(device))
+        .find_map(|f| f.revision);
+    let class = all
+        .iter()
+        .filter(|f| f.vendor.is_none_or(|v| v == vendor))
+        .find_map(|f| f.class);
+    Some(PciIds {
+        vendor,
+        device,
+        revision,
+        class,
+    })
+}
+
+/// The part a platform PCI device plays (HRS-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformRole {
+    /// A host bridge (class `0x0600`).
+    Host,
+    /// An ISA or LPC bridge (class `0x0601`).
+    Isa,
+    /// An SMBus controller (class `0x0C05`).
+    Smbus,
+}
+
+impl PlatformRole {
+    /// The role of PCI class (base and subclass) `class`; `None` for any other class.
+    pub fn from_class(class: u16) -> Option<PlatformRole> {
+        match class {
+            0x0600 => Some(PlatformRole::Host),
+            0x0601 => Some(PlatformRole::Isa),
+            0x0C05 => Some(PlatformRole::Smbus),
+            _ => None,
+        }
+    }
+
+    /// The inventory value: `host`, `isa` or `smbus`.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlatformRole::Host => "host",
+            PlatformRole::Isa => "isa",
+            PlatformRole::Smbus => "smbus",
+        }
+    }
+}
+
+/// A host bridge, ISA bridge or SMBus controller of this PC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformDevice {
+    pub role: PlatformRole,
+    pub vendor: u16,
+    pub device: u16,
+    pub revision: Option<u8>,
+    /// The device description (`DEVPKEY_Device_DeviceDesc`): the INF's or the driver's text, external data.
+    pub name: Option<String>,
+    /// Bus number, and address (device number in the high word, function in the low word), when known: they order
+    /// the devices, they are never written out.
+    pub bus: Option<u32>,
+    pub address: Option<u32>,
+}
+
+/// The platform device of one node, `None` when it is not one (another class, or IDs that do not parse).
+fn platform_device(node: u32) -> Result<Option<PlatformDevice>> {
+    let hardware = property_strings(node, &DEVPKEY_Device_HardwareIds)?.unwrap_or_default();
+    let compatible = property_strings(node, &DEVPKEY_Device_CompatibleIds)?.unwrap_or_default();
+    let Some(ids) = parse_pci_ids(&hardware, &compatible) else {
+        return Ok(None);
+    };
+    let Some(role) = ids.class.and_then(PlatformRole::from_class) else {
+        return Ok(None);
+    };
+    Ok(Some(PlatformDevice {
+        role,
+        vendor: ids.vendor,
+        device: ids.device,
+        revision: ids.revision,
+        name: property_string(node, &DEVPKEY_Device_DeviceDesc).unwrap_or(None),
+        bus: property_u32(node, &DEVPKEY_Device_BusNumber).unwrap_or(None),
+        address: property_u32(node, &DEVPKEY_Device_Address).unwrap_or(None),
+    }))
+}
+
+/// The present PCI devices that are host bridges, ISA bridges or SMBus controllers, from their hardware and
+/// compatible IDs through the configuration manager (no privilege, no access to the hardware itself). A device
+/// whose IDs cannot be read is an `Err` of its own and the others are listed. The description and the location
+/// are optional: a failed read leaves them out.
+pub fn platform_devices() -> Result<Vec<Result<PlatformDevice>>> {
+    let mut out = Vec::new();
+    for id in device_ids("PCI")?.iter().take(MAX_PCI_NODES) {
+        match locate(id).and_then(platform_device) {
+            Ok(Some(d)) => out.push(Ok(d)),
+            Ok(None) => {}
+            Err(e) => out.push(Err(e)),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -516,6 +811,175 @@ mod tests {
             let l = location(locate(&id).unwrap()).unwrap().unwrap();
             assert!(l.device < 32 && l.function < 8, "{id}: {l:?}");
         }
+    }
+
+    fn list(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// The hardware and compatible IDs of an AMD SMBus controller as Windows lists them: the revision is in the
+    /// first hardware IDs, the class in the compatible IDs.
+    #[test]
+    fn the_ids_of_an_smbus_controller_give_its_vendor_device_revision_and_class() {
+        let hardware = list(&[
+            r"PCI\VEN_1022&DEV_790B&SUBSYS_79001022&REV_61",
+            r"PCI\VEN_1022&DEV_790B&SUBSYS_79001022",
+            r"PCI\VEN_1022&DEV_790B&CC_0C0500",
+            r"PCI\VEN_1022&DEV_790B&CC_0C05",
+            r"PCI\VEN_1022&DEV_790B",
+        ]);
+        let compatible = list(&[
+            r"PCI\VEN_1022&DEV_790B&REV_61",
+            r"PCI\VEN_1022&CC_0C0500",
+            r"PCI\VEN_1022&CC_0C05",
+            r"PCI\VEN_1022",
+            r"PCI\CC_0C0500",
+            r"PCI\CC_0C05",
+        ]);
+        let ids = parse_pci_ids(&hardware, &compatible).unwrap();
+        assert_eq!(
+            ids,
+            PciIds {
+                vendor: 0x1022,
+                device: 0x790B,
+                revision: Some(0x61),
+                class: Some(0x0C05)
+            }
+        );
+        assert_eq!(
+            ids.class.and_then(PlatformRole::from_class),
+            Some(PlatformRole::Smbus)
+        );
+    }
+
+    #[test]
+    fn pci_ids_in_lower_case_or_with_missing_parts_still_read() {
+        let lower = list(&[
+            r"pci\ven_8086&dev_a2c9&cc_060100",
+            r"pci\ven_8086&dev_a2c9&rev_0a",
+        ]);
+        assert_eq!(
+            parse_pci_ids(&lower, &[]),
+            Some(PciIds {
+                vendor: 0x8086,
+                device: 0xA2C9,
+                revision: Some(0x0A),
+                class: Some(0x0601)
+            })
+        );
+        // No revision and no class: still a vendor and a device.
+        let bare = parse_pci_ids(&list(&[r"PCI\VEN_10EC&DEV_8168"]), &[]).unwrap();
+        assert_eq!((bare.revision, bare.class), (None, None));
+        // The revision of another device is not this device's.
+        let mixed = list(&[r"PCI\VEN_8086&DEV_0001", r"PCI\VEN_8086&DEV_0002&REV_09"]);
+        assert_eq!(parse_pci_ids(&mixed, &[]).unwrap().revision, None);
+        // A class of another vendor is not this device's.
+        let other = list(&[r"PCI\VEN_8086&DEV_0001", r"PCI\VEN_1022&CC_0600"]);
+        assert_eq!(parse_pci_ids(&other, &[]).unwrap().class, None);
+    }
+
+    #[test]
+    fn malformed_pci_ids_give_nothing_and_never_panic() {
+        let long = format!(r"PCI\VEN_8086&DEV_0001&SUBSYS_{}", "0".repeat(400));
+        for bad in [
+            "",
+            r"PCI\",
+            r"PCI\VEN_8086",
+            r"PCI\DEV_0001",
+            r"PCI\VEN_808&DEV_0001",
+            r"PCI\VEN_80860&DEV_0001",
+            r"PCI\VEN_+086&DEV_0001",
+            r"PCI\VEN_8086&DEV_000G",
+            r"PCI\VEN_8086&VEN_8086&DEV_0001",
+            r"PCI\VEN_8086&DEV_0001&REV_1",
+            r"PCI\VEN_8086&DEV_0001&REV_001",
+            r"PCI\VEN_8086&DEV_0001&CC_06",
+            r"PCI\VEN_8086&DEV_0001&CC_06010",
+            r"PCI\VEN_8086&DEV_0001&CC_0601ZZ",
+            r"USB\VEN_8086&DEV_0001",
+            "PCI\\VEN_\u{ff18}086&DEV_0001",
+            "\u{1F600}",
+            long.as_str(),
+        ] {
+            assert_eq!(parse_pci_ids(&list(&[bad]), &[]), None, "{bad:?}");
+        }
+        // A malformed ID is skipped, not fatal: a good one after it still reads.
+        let ids = parse_pci_ids(
+            &list(&["x", r"PCI\VEN_8086&DEV_000G", r"PCI\VEN_8086&DEV_0001"]),
+            &[],
+        );
+        assert_eq!(ids.unwrap().vendor, 0x8086);
+        // Too many IDs: only the first ones are considered.
+        let mut many = vec!["x".to_owned(); MAX_LIST_STRINGS];
+        many.push(r"PCI\VEN_8086&DEV_0001".to_owned());
+        assert_eq!(parse_pci_ids(&many, &[]), None);
+    }
+
+    #[test]
+    fn pci_id_parser_never_panics() {
+        check("pci-ids-arbitrary", 20_000, |rng, _| {
+            let alphabet = b"PCIVENDEVREC_&\\0123456789abcdefABCDEF +-xz";
+            let n = rng.below(80) as usize;
+            let s: String = (0..n)
+                .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize] as char)
+                .collect();
+            let _ = parse_pci_ids(std::slice::from_ref(&s), std::slice::from_ref(&s));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn only_three_classes_are_platform_roles() {
+        assert_eq!(PlatformRole::from_class(0x0600), Some(PlatformRole::Host));
+        assert_eq!(PlatformRole::from_class(0x0601), Some(PlatformRole::Isa));
+        assert_eq!(PlatformRole::from_class(0x0C05), Some(PlatformRole::Smbus));
+        assert_eq!(
+            PlatformRole::from_class(0x0604),
+            None,
+            "a PCI-to-PCI bridge"
+        );
+        assert_eq!(PlatformRole::from_class(0x0C03), None, "a USB controller");
+        assert_eq!(PlatformRole::from_class(0x0602), None);
+        let names: Vec<&str> = [PlatformRole::Host, PlatformRole::Isa, PlatformRole::Smbus]
+            .iter()
+            .map(|r| r.name())
+            .collect();
+        assert_eq!(names, ["host", "isa", "smbus"]);
+    }
+
+    /// Valid on any Windows 11 PC: the platform devices are read without an error that stops the list, each has
+    /// a role that matches a class and non-zero ids, and a device that is listed is also an enumerated PCI device.
+    #[test]
+    fn os_platform_devices_are_listed() {
+        let listed = platform_devices().unwrap();
+        for d in listed.iter().flatten() {
+            assert_ne!((d.vendor, d.device), (0, 0));
+            assert!(d.name.as_deref().is_none_or(|n| !n.is_empty()));
+        }
+        let ids = device_ids("PCI").unwrap();
+        assert!(listed.len() <= ids.len());
+    }
+
+    /// Valid on any Windows 11 PC: the string properties read from a PCI device are its hardware IDs, which parse.
+    #[test]
+    fn os_pci_hardware_ids_are_read_and_parse() {
+        let ids = device_ids("PCI").unwrap();
+        let mut parsed = 0;
+        for id in &ids {
+            let node = locate(id).unwrap();
+            let hardware = property_strings(node, &DEVPKEY_Device_HardwareIds)
+                .unwrap()
+                .unwrap_or_default();
+            let compatible = property_strings(node, &DEVPKEY_Device_CompatibleIds)
+                .unwrap()
+                .unwrap_or_default();
+            parsed += usize::from(parse_pci_ids(&hardware, &compatible).is_some());
+        }
+        assert!(
+            parsed * 2 > ids.len(),
+            "{parsed} of {} PCI devices parse",
+            ids.len()
+        );
     }
 
     #[test]

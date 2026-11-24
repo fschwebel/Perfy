@@ -88,6 +88,29 @@ pub fn interfaces_named() -> Result<Vec<(Interface, String)>> {
     table(|r| (from_row(r), crate::bytes::wide_until_nul(&r.Alias)))
 }
 
+/// One interface with the two texts of its row and its filter flag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Described {
+    pub interface: Interface,
+    /// `MIB_IF_ROW2::Alias`, the name shown in Settings, which the user can change: free text.
+    pub alias: String,
+    /// `MIB_IF_ROW2::Description`, the driver's text for the adapter (HRS-4): free text from a driver, which for
+    /// a virtual adapter can name the software it belongs to, so a caller names only a hardware interface's.
+    pub description: String,
+    /// `FilterInterface` (bit 1 of the row's flags): a filter driver's binding to an adapter, not an adapter.
+    pub filter: bool,
+}
+
+/// Every interface with its alias and its description.
+pub fn interfaces_described() -> Result<Vec<Described>> {
+    table(|r| Described {
+        interface: from_row(r),
+        alias: crate::bytes::wide_until_nul(&r.Alias),
+        description: crate::bytes::wide_until_nul(&r.Description),
+        filter: r.InterfaceAndOperStatusFlags._bitfield & 2 != 0,
+    })
+}
+
 /// The rows of the interface table, each mapped by `f`.
 fn table<T>(f: impl Fn(&MIB_IF_ROW2) -> T) -> Result<Vec<T>> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -231,6 +254,24 @@ mod tests {
             .expect("loopback interface");
         assert!(!lo.1.is_empty(), "the loopback interface has an alias");
         assert_eq!(named.len(), interfaces().unwrap().len());
+    }
+
+    /// Valid on any Windows 11 PC: every interface has a description, and the software loopback interface is not
+    /// a hardware interface.
+    #[test]
+    fn os_interfaces_have_their_descriptions() {
+        let described = interfaces_described().unwrap();
+        assert_eq!(described.len(), interfaces().unwrap().len());
+        let lo = described
+            .iter()
+            .find(|d| d.interface.if_type == 24)
+            .expect("loopback interface");
+        assert!(!lo.interface.hardware);
+        assert!(
+            !lo.description.is_empty(),
+            "the loopback interface has a description"
+        );
+        assert!(described.iter().all(|d| d.description.len() <= 4 * 257));
     }
 
     #[test]

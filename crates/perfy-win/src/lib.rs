@@ -73,6 +73,7 @@ pub mod systemlog;
 pub mod token;
 pub mod trust;
 pub mod tz;
+pub mod usb;
 pub mod vendor;
 pub mod volume;
 pub mod window;

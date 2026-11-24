@@ -222,7 +222,9 @@ pub fn record(conn: &mut Connection, snapshot: &Snapshot) -> rusqlite::Result<Re
 /// snapshot has its field ([`new_field`]); a key without an index that appears for the first time in any stored
 /// snapshot, device counts included ([`new_key`], LUI-08: a release that adds `system.manufacturer`; DEC-171,
 /// LV-02: 0.1.798 adding `battery.count`; `seen` holds the stored keys); a
-/// `not_available.*` placeholder ([`is_placeholder`]), which records why a fact is missing, not a fact.
+/// `not_available.*` placeholder ([`is_placeholder`]), which records why a fact is missing, not a fact; a key of the
+/// untimed families (`inventory::is_untimed`, R430-F04: `usb`, `platform` and `net.virtual_count`, whose changes
+/// would date the user's plugging a device in or starting a VPN or a virtual machine).
 pub fn record_with(
     conn: &mut Connection,
     snapshot: &Snapshot,
@@ -286,7 +288,11 @@ fn store_after(
             let known = fields(&p);
             let candidates: Vec<inventory::Change> = inventory::diff(&p, snapshot)
                 .into_iter()
-                .filter(|c| !new_field(&known, c) && !is_placeholder(&c.key))
+                .filter(|c| {
+                    !new_field(&known, c)
+                        && !is_placeholder(&c.key)
+                        && !inventory::is_untimed(&c.key)
+                })
                 .collect();
             // The stored keys are read only when a key without an index appears (R19-F01: reading them for
             // every changed snapshot decoded the whole table once per writer, at each service start).
@@ -877,6 +883,60 @@ mod tests {
             keys,
             ["net.0.alias", "net.1.alias", "net.1.entity", "net.count"]
         );
+    }
+
+    /// R430-F04: a USB device that appears or leaves, a platform device that changes and a change of the virtual
+    /// interface count are stored with the snapshot but write no event, whatever the key (count, id, name, error,
+    /// more); a change of any other key in the same snapshot still does.
+    #[test]
+    fn the_untimed_families_write_no_change_event() {
+        let dir = TestDir::new("store-inventory-untimed");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let before = [
+            ("net.count", "1"),
+            ("net.virtual_count", "13"),
+            ("pagefile.mode", "automatic"),
+            ("platform.0.id", "1022:14D8"),
+            ("platform.count", "1"),
+            ("usb.count", "0"),
+        ];
+        record(&mut conn, &snap(10, &before)).expect("record");
+        let plugged = [
+            ("net.count", "1"),
+            ("net.virtual_count", "14"),
+            ("pagefile.mode", "automatic"),
+            ("platform.0.id", "1022:14D9"),
+            ("platform.count", "1"),
+            ("usb.0.id", "0B05:19AF"),
+            ("usb.0.name", "Example Controller"),
+            ("usb.count", "1"),
+            ("usb.more", "3"),
+        ];
+        assert_eq!(
+            record(&mut conn, &snap(20, &plugged)).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 0
+            },
+            "stored, without an event"
+        );
+        let unplugged = [
+            ("net.count", "1"),
+            ("net.virtual_count", "13"),
+            ("pagefile.mode", "custom"),
+            ("platform.0.id", "1022:14D8"),
+            ("platform.count", "1"),
+            ("usb.count", "0"),
+            ("usb.error", "CM_Locate_DevNodeW failed"),
+        ];
+        assert_eq!(
+            record(&mut conn, &snap(30, &unplugged)).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 1
+            }
+        );
+        assert_eq!(change_keys(&conn), ["pagefile.mode: automatic -> custom"]);
     }
 
     /// LV-02 (DEC-171, BC-248): the 0.1.798 upgrade recorded batteries for the first time and wrote

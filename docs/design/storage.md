@@ -142,7 +142,10 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   indexed key whose field the previous snapshot lacked, a key without an index (other than a `*.count` or a
   `*.error`, R18-F04: the first query error of a family is an event) that no
   stored snapshot had (the writer reads the stored keys once and keeps them in memory, so a new key does not
-  decode the whole table again; R18-F01), and the `not_available.*` placeholders. Blob: version byte 1, item count, then each key and value
+  decode the whole table again; R18-F01), the `not_available.*` placeholders, and the untimed keys
+  (`perfy_model::inventory::is_untimed`, R430-F04: the `usb` and `platform` families and `net.virtual_count`, which
+  are stored with the snapshot but never as events, because a device plugged in, or a VPN or virtual machine
+  started, would give the change list, and the advice report that prints it, the time of the user's action). Blob: version byte 1, item count, then each key and value
   length-prefixed; decoding re-checks the grammar and the key order, and `latest` skips a row that fails to decode.
   A reading of some families only (the Advice refresh, LC-06) is sent as a `FamiliesReading` and merged onto the
   latest stored snapshot inside the writer's transaction (`record_families_with`, N3L-F05): the other facts come

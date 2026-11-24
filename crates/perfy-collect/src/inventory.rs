@@ -3,7 +3,8 @@
 //! the machine PATH directories (advice D8), the adapter names of the GPUs and network interfaces (UIR-23, user
 //! renamable network aliases escaped by `sanitize`), the drive letters of each disk's volumes and the disk that holds
 //! Windows ([`disk_volume_items`]), and the platform facts of the day-0 advice ([`platform`]: SMBIOS
-//! BIOS, board, processor and memory devices). [`snapshot`] reads every source once and never fails: a source
+//! BIOS, board, processor and memory devices), the physical network adapters' descriptions, the platform PCI
+//! devices and the USB devices of cooler and lighting makers ([`devices`], HRS-4, HRS-6, HRS-7). [`snapshot`] reads every source once and never fails: a source
 //! that cannot be read gives a `<prefix>.error` item. [`spawn`] runs it on a thread of its own at start, hourly
 //! and on request (resume, device change), and hands each snapshot to the store, which keeps it only when its
 //! facts changed and writes a change event per key.
@@ -22,6 +23,8 @@ use crate::edid::{self, Edid};
 
 #[path = "inventory_battery.rs"]
 pub mod battery;
+#[path = "inventory_devices.rs"]
+pub mod devices;
 #[path = "inventory_oemtool.rs"]
 pub mod oemtool;
 #[path = "inventory_platform.rs"]
@@ -526,6 +529,11 @@ pub struct NetInterface {
     pub alias: String,
     /// Its kind (item 419, `providers::net::kind`).
     pub kind: crate::providers::net::Kind,
+    /// Whether it is a hardware interface (`MIB_IF_ROW2` `HardwareInterface`, HRS-4): only a physical adapter's
+    /// description is written.
+    pub physical: bool,
+    /// The driver's description of the adapter (`MIB_IF_ROW2::Description`, HRS-4): free text from a driver.
+    pub description: String,
     /// Its highest link speed in Mbit/s from its driver's speed list ([`speed_max_mbps`]); `None` when the driver
     /// lists none, for a Wi-Fi interface (not read), or when the list could not be read (`error`).
     pub speed_max: Option<u64>,
@@ -542,6 +550,11 @@ pub struct NetInterface {
 /// Item 419 (D19's inputs): `net.N.kind` (`wired`, `wifi` or `other`, `providers::net::kind`), `net.N.speed_max`
 /// (`<n> Mbit/s`, the highest speed of the driver's speed list, [`speed_max_mbps`]; absent when the driver lists
 /// none or it is not read) and `net.N.error` when that list could not be read.
+///
+/// HRS-4 (the hardware report): `net.N.physical` (`yes` when the driver sets `HardwareInterface` and the adapter's
+/// device sits on the PCI or USB bus, else `no`, [`net_list`]) and, for a physical adapter only, `net.N.description`
+/// (the driver's text, control characters removed and cut to 96 bytes). Virtual interfaces are not listed: they are
+/// counted by [`net_virtual_item`], never named.
 pub fn net_items(facts: &mut Facts, interfaces: &[NetInterface]) {
     facts.put("net.count", &interfaces.len().to_string());
     for (i, n) in interfaces.iter().enumerate() {
@@ -554,6 +567,16 @@ pub fn net_items(facts: &mut Facts, interfaces: &[NetInterface]) {
             );
         }
         facts.put(&format!("net.{i}.kind"), n.kind.text());
+        facts.put(
+            &format!("net.{i}.physical"),
+            if n.physical { "yes" } else { "no" },
+        );
+        // A virtual adapter's description can name the software it belongs to (a VPN, for example): not written.
+        if n.physical
+            && let Some(description) = devices::clean_name(&n.description)
+        {
+            facts.put(&format!("net.{i}.description"), &description);
+        }
         if let Some(mbps) = n.speed_max {
             facts.put(&format!("net.{i}.speed_max"), &format!("{mbps} Mbit/s"));
         }
@@ -561,6 +584,110 @@ pub fn net_items(facts: &mut Facts, interfaces: &[NetInterface]) {
             facts.put(&format!("net.{i}.error"), e);
         }
     }
+}
+
+/// `IfOperStatusNotPresent` (`IF_OPER_STATUS`): the interface's device is gone.
+const OPER_NOT_PRESENT: i32 = 6;
+/// The IANA `ifType` of the software loopback interface.
+const IF_TYPE_LOOPBACK: u32 = 24;
+
+/// The enumerators of the buses that carry a network adapter's hardware: a device on one of them is physical.
+/// A software device (`SWD`: Windows' WAN miniports, `ROOT`: a VPN's or a hypervisor's adapter, `BTH`) is not.
+pub const PHYSICAL_BUSES: [&str; 2] = ["PCI", "USB"];
+/// The enumerator of the software devices Windows creates itself (the WAN miniports): not counted as virtual
+/// adapters of the user's software (R430-F05).
+const SOFTWARE_ENUMERATOR: &str = "SWD";
+
+/// Where a network interface's device sits, read from the registry (R430-F01, R430-F02).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetDevice {
+    /// The enumerator of the device's instance id, upper case: `PCI`, `USB`, `SWD`, `ROOT`, `BTH`. `None` when it
+    /// could not be read. The instance id itself is not kept.
+    pub enumerator: Option<String>,
+    /// Whether the interface is the primary port of its device: its GUID is the `NetCfgInstanceId` of the device's
+    /// driver key. `Some(false)`: another port of the same device (a Wi-Fi card's extra ports have GUIDs of their
+    /// own and share its driver key). `None` when it could not be read.
+    pub primary: Option<bool>,
+}
+
+/// An enumerator name as the registry writes it: 1 to 16 letters, digits and underscores.
+fn enumerator_of(instance: &str) -> Option<String> {
+    let first = instance.split('\\').next()?;
+    let ok = (1..=16).contains(&first.len())
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    ok.then(|| first.to_ascii_uppercase())
+}
+
+/// The device of the network interface `guid` (lower case, without braces) as `read` shows it (`HKEY_LOCAL_MACHINE`
+/// subkey and value name): the interface's connection key gives the device's instance id (checked by
+/// [`instance_path`]; only its enumerator is kept), the device key its `Driver`, and that driver key its
+/// `NetCfgInstanceId`. A value that is absent or cannot be read leaves its part `None`, never an error: a
+/// device that cannot be placed is not named, and the adapter stays listed.
+pub fn net_device(read: RegRead<'_>, guid: &str) -> NetDevice {
+    let connection =
+        format!(r"SYSTEM\CurrentControlSet\Control\Network\{NET_CLASS}\{{{guid}}}\Connection");
+    let Some(instance) = read(&connection, "PnPInstanceId").ok().and_then(single) else {
+        return NetDevice::default();
+    };
+    let Some(instance) = instance_path(&instance) else {
+        return NetDevice::default();
+    };
+    let enumerator = enumerator_of(instance);
+    let primary = read(
+        &format!(r"SYSTEM\CurrentControlSet\Enum\{instance}"),
+        "Driver",
+    )
+    .ok()
+    .and_then(single)
+    .and_then(|d| driver_key(&d))
+    .and_then(|d| {
+        read(
+            &format!(r"SYSTEM\CurrentControlSet\Control\Class\{d}"),
+            "NetCfgInstanceId",
+        )
+        .ok()
+        .and_then(single)
+    })
+    .map(|cfg| cfg.trim_matches(['{', '}']).eq_ignore_ascii_case(guid));
+    NetDevice {
+        enumerator,
+        primary,
+    }
+}
+
+/// How many virtual network interfaces this PC has now (HRS-4): rows without the `HardwareInterface` flag, that are
+/// not a filter driver's binding to an adapter (`FilterInterface`), whose device is present, one per interface GUID,
+/// leaving out the loopback interface and the software devices Windows creates (`SWD`: the WAN miniports, found
+/// by their enumerator, never by their text, R430-F05). `enumerator` gives an interface's, by its GUID text. They
+/// are counted, never named: a virtual adapter's description can name the software it belongs to (a VPN, for
+/// example).
+pub fn virtual_interfaces(
+    rows: &[perfy_win::net::Described],
+    enumerator: &dyn Fn(&str) -> Option<String>,
+) -> usize {
+    let mut seen: Vec<u128> = Vec::new();
+    for d in rows {
+        let r = &d.interface;
+        let counted = !r.hardware
+            && !d.filter
+            && r.oper_status != OPER_NOT_PRESENT
+            && r.if_type != IF_TYPE_LOOPBACK
+            && !seen.contains(&r.guid);
+        if counted
+            && enumerator(&crate::providers::net::guid_text(r.guid))
+                .is_none_or(|e| e != SOFTWARE_ENUMERATOR)
+        {
+            seen.push(r.guid);
+        }
+    }
+    seen.len()
+}
+
+/// `net.virtual_count`: the virtual interfaces of [`virtual_interfaces`].
+pub fn net_virtual_item(facts: &mut Facts, count: usize) {
+    facts.put("net.virtual_count", &count.to_string());
 }
 
 /// The device setup class of network adapters (`GUID_DEVCLASS_NET`), whose driver keys hold the standardized INF
@@ -678,13 +805,21 @@ pub fn speed_max_mbps(read: RegRead<'_>, guid: &str) -> Result<Option<u64>, Stri
     Ok(highest)
 }
 
-fn nets(facts: &mut Facts) {
-    let named = match perfy_win::net::interfaces_named() {
-        Ok(named) => named,
-        Err(e) => return facts.put("net.error", &e.to_string()),
-    };
+/// The network interfaces of the inventory from the rows of the interface table, `read` being the registry: the
+/// present hardware interfaces, one per device (R430-F02: the other ports of a Wi-Fi card, whose GUIDs differ from
+/// its device's `NetCfgInstanceId`, are left out), each `physical` only when the driver sets `HardwareInterface`
+/// and the device sits on a hardware bus ([`PHYSICAL_BUSES`], R430-F01: a driver's own flag is not enough to
+/// name an adapter), and the count of the virtual interfaces ([`virtual_interfaces`]).
+pub fn net_list(
+    named: &[perfy_win::net::Described],
+    read: RegRead<'_>,
+) -> (Vec<NetInterface>, usize) {
     let mut kept: Vec<NetInterface> = Vec::new();
-    for (iface, alias) in named.iter().filter(|(i, _)| crate::providers::net::keep(i)) {
+    for described in named
+        .iter()
+        .filter(|d| crate::providers::net::keep(&d.interface))
+    {
+        let (iface, alias) = (&described.interface, &described.alias);
         let guid = crate::providers::net::guid_text(iface.guid);
         let Ok(entity) = perfy_model::identity::EntityKey::net(&guid) else {
             continue;
@@ -692,12 +827,21 @@ fn nets(facts: &mut Facts) {
         if kept.iter().any(|k| k.entity == entity.as_str()) {
             continue;
         }
+        let device = net_device(read, &guid);
+        if device.primary == Some(false) {
+            continue;
+        }
+        let physical = iface.hardware
+            && device
+                .enumerator
+                .as_deref()
+                .is_some_and(|e| PHYSICAL_BUSES.contains(&e));
         let kind = crate::providers::net::kind(iface.if_type, iface.physical_medium);
         // A Wi-Fi driver has no `*SpeedDuplex` keyword: its list is not read.
         let (speed_max, error) = if kind == crate::providers::net::Kind::WiFi {
             (None, None)
         } else {
-            match speed_max_mbps(&|key, value| reg::hklm_strings(key, value), &guid) {
+            match speed_max_mbps(read, &guid) {
                 Ok(s) => (s, None),
                 Err(e) => (None, Some(e)),
             }
@@ -706,12 +850,25 @@ fn nets(facts: &mut Facts) {
             entity: entity.as_str().to_owned(),
             alias: alias.clone(),
             kind,
+            physical,
+            description: described.description.clone(),
             speed_max,
             error,
         });
     }
     kept.sort_by(|a, b| a.entity.cmp(&b.entity).then(a.alias.cmp(&b.alias)));
+    let virtuals = virtual_interfaces(named, &|guid| net_device(read, guid).enumerator);
+    (kept, virtuals)
+}
+
+fn nets(facts: &mut Facts) {
+    let named = match perfy_win::net::interfaces_described() {
+        Ok(named) => named,
+        Err(e) => return facts.put("net.error", &e.to_string()),
+    };
+    let (kept, virtuals) = net_list(&named, &|key, value| reg::hklm_strings(key, value));
     net_items(facts, &kept);
+    net_virtual_item(facts, virtuals);
 }
 
 // --- Pagefile ---------------------------------------------------------------------------------------------
@@ -1401,6 +1558,8 @@ pub fn snapshot(taken_at: Timestamp) -> Snapshot {
     gpus(&mut facts);
     displays(&mut facts);
     nets(&mut facts);
+    devices::platform(&mut facts);
+    devices::usb(&mut facts);
     disks(&mut facts);
     pagefile(&mut facts);
     facts.put(
