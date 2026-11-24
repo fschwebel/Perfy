@@ -396,7 +396,10 @@ pub fn render(input: &ReportInput<'_>) -> String {
         w.line(&format!("- Coverage: {l}"));
     }
     match input.redactor {
-        Some(_) => w.line(&format!("- Redaction: on ({})", redact::CLASSES)),
+        Some(_) => w.line(&format!(
+            "- Redaction: on ({}); program names are kept, so read the report before you share it",
+            redact::CLASSES
+        )),
         None => w.line("- Redaction: off (--no-redact): the report may contain identifiers"),
     }
     w.line(

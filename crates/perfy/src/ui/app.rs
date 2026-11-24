@@ -406,8 +406,8 @@ pub struct App {
     pub(crate) learn: pages::learn::LearnState,
     /// The Hardware support card's "Save the report" (HW-REPORT-BUTTON).
     pub(crate) report: crate::ui::report_save::ReportSave,
-    /// The rows the card's "Copy these lines" last copied (HR-2); `None` before the first copy.
-    pub(crate) support_copied: Option<usize>,
+    /// What the card's "Copy the report" last did (DEC-248, HRS-1); `None` before the first copy.
+    pub(crate) support_copied: Option<crate::ui::report_save::Copied>,
     pub(crate) timeline: pages::timeline::TimelineState,
     /// The window's Timeline answers, which Bottlenecks and Measurements read (item 297, one request per key).
     pub(crate) timelines: pages::timeline::cache::TimelineCache,
@@ -1373,7 +1373,7 @@ impl App {
         self.shortcuts(ui.ctx());
         // ADVICE-BADGE: the side bar counts the advice to act on, whatever the page.
         pages::advice::keep_fresh(self);
-        // HW-REPORT-BUTTON: a report asked for is written once the advice answered, whatever the page.
+        // HW-REPORT-BUTTON: a report asked for is written once its worker built it, whatever the page.
         crate::ui::report_save::poll(self);
         // DEC-174: the bars on the look's chrome surface, the page on its page surface, with the look's margins.
         let look = crate::ui::look::current(ui.ctx());

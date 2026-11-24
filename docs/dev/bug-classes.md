@@ -16761,3 +16761,42 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: none yet (found, not fixed: outside the track's crate).
 - **Instances**:
   - 2026-11-24 (item 432): the four lines above (open).
+
+### BC-3225 A redaction claim that does not cover what the text holds
+
+- **Class**: a report or export header, usage text or invitation says "redacted" or lists the classes removed, while
+  the text holds a class that redaction keeps (program names), so a reader takes it as safe to publish.
+- **Seen in**: item 428 (2026-11-24, review note hardware-report-2026-11-24.md F1): the Hardware support card asked
+  for the advice report in a public issue, and the advice report's "Redaction: on (...)" line did not say that it
+  keeps program names.
+- **Search**: every writer of text meant to leave the PC: the card's "Copy the report" and "Save the report",
+  `perfy report`, `perfy report --hardware`, `perfy export` (timed workload labels, no program names, no claim of
+  being safe to publish), the Sensors & coverage "Copy the command" (a fixed `reg.exe` command).
+- **Regression test**: `perfy` `ui_support` `save_the_report_writes_the_hardware_report_with_no_program_name`;
+  `tests/report.rs` (the header line).
+- **Instances**:
+  - 2026-11-24 (item 428): the card's invitation and "Save the report" (fixed: the hardware report); the advice
+    report's header, usage and README (fixed: they say program names are kept).
+
+### BC-3226 A shared text produced by a second renderer
+
+- **Class**: a text that leaves the PC is built by its own code next to the command that writes the same report, so
+  the two drift and a claim checked on one does not hold for the other.
+- **Seen in**: item 428: the card's copied lines (`cli::hwreport::copy_text`) beside the report's `render`.
+- **Search**: the card's copy and save, `perfy report --hardware`; the advice report has one renderer
+  (`cli::report::render`).
+- **Regression test**: `perfy` `ui_support` `copy_the_report_copies_what_the_command_writes_in_both_themes`.
+- **Instances**:
+  - 2026-11-24 (item 428): `copy_text` (removed: `Answers::render` calls `render`).
+
+### BC-3227 A saved file of another kind than its button and name say
+
+- **Class**: a button writes a file whose kind differs from what its card and invitation describe, under a name that
+  does not tell the kind.
+- **Seen in**: item 428: the Hardware support card's "Save the report" wrote the advice report as
+  `perfy-report-<date>.md`.
+- **Search**: the window's file writers: "Save the report" (now `perfy-hardware-report-...`, first line asserted);
+  no other button writes a report.
+- **Regression test**: `perfy` `ui_support` `save_the_report_writes_the_hardware_report_with_no_program_name`.
+- **Instances**:
+  - 2026-11-24 (item 428): "Save the report" (fixed).

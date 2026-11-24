@@ -2859,7 +2859,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
 - Redaction (`perfy::cli::redact`, on by default): user-profile paths, e-mail addresses (the git author e-mail
   class), account SIDs (`S-1-` with at least four sub-authorities; well-known SIDs such as `S-1-5-18` stay), UUIDs
   and GUIDs, MAC addresses, and the user and computer names as whole words, each replaced by a placeholder naming
-  its class; image names are kept. `--no-redact` turns it off and the header says so.
+  its class. Image names (the programs the report advises on) are kept, and the header says so: "program names are
+  kept, so read the report before you share it". `--no-redact` turns redaction off and the header says so. The window
+  never writes or copies this report (ui.md §3.8.1); the report for a public issue is `perfy report --hardware`.
 - `perfy_model::sanitize::markdown`: every string from data is defanged (`hxxp://`, `www[.]`, `[@]`) so that no
   GitHub autolink forms, escaped as by `sanitize::text`, then every Markdown special (`\` `` ` `` `*_[]()<>!#|~{}&`)
   gets a backslash; bounded, escapes never split. Property test of 10^5 cases in the default tier and a `slow_`

@@ -1422,7 +1422,7 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   reads them; the Ryzen Master SDK the CPU), where the PawnIO line holds the command and "Show in Sources" leads to
   About's row (`components::reveal`, `reveal_source`). A ui.toml whose page is the retired key `sensors` opens
   Components.
-- **Report**: the page ends with the Hardware support card: "Copy these lines", the invitation and "Save the report"
+- **Report**: the page ends with the Hardware support card: "Copy the report", the invitation and "Save the report"
   (§3.8.1).
 - The live values follow Now's rules (LC-02): a board input without a name that read exactly 0 over its 15 minutes
   is unconnected and not shown (BC-286), a series the service collects nothing for now has no row (BC-2000), and the
@@ -1750,7 +1750,7 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
 
 The assessment is drawn by Components (§3.6): a component's state is its row's chip, its first limitation line the
 reason under the row, all its lines are under What Perfy reads, and the page ends with the Hardware support card
-("Copy these lines", the invitation, "Save the report"). The assessment has one row per component (CPU, GPU, Memory,
+("Copy the report", the invitation, "Save the report"). The assessment has one row per component (CPU, GPU, Memory,
 Board sensors, Cooler, Storage, Network, Battery, Frame timing; Components shows Board sensors in its BIOS and board
 row and Cooler in its Cooling row) with its state, the device it names from the inventory, and one line per missing or
 unchecked part with the reason in words; it ends with the invitation to report. The window derives it alone
@@ -1786,7 +1786,7 @@ Source classes, from the merged status:
 | refused or failing | `VersionNotAllowListed`, `SignatureInvalid`, `HashNotAllowListed`, `UnsafeDirectoryAcl`, `ExposedToNonAdmins`, `CrashLoop`, `NotSupported`, `OsBuildNotAllowed`, `BuiltWithoutFeature`; `NotPresent` of any other source | a limitation with the reason's sentence (`source_names::reason_sentence`) |
 | passing | `NoAgentInSession`, `NoUserLoggedOn`, `NeedsElevation`, `NeedsUserSession`, `Hung`, `Panicked`, `Contended`, `Transient`, `PartRestarting` | a weak "not read now" line, no limitation |
 | not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, the AIO cooler's, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
-| off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources).", or "...: off. It is turned off in the service's configuration."), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report and "Copy these lines" print the same, and the report's Sources table says "off: ..." with the detail |
+| off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources).", or "...: off. It is turned off in the service's configuration."), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report, which "Copy the report" copies, prints the same, and the report's Sources table says "off: ..." with the detail |
 
 The agent's GPU sources (`adlx`, `adl`, `nvml`) carry the agent's one merged GPU status, whose detail has a part per
 vendor ("adlx: Hung: ...; nvml: SignatureInvalid: ...", item 309). Each source shows and is judged by its own state
@@ -1843,31 +1843,38 @@ Rules per component:
 - Chips (§3.6): Partial and Not supported in the warning tone, Supported, Off and Not checked neutral, None without a
   chip (and no row when nothing else is to show: a desktop's battery, no cooler and no fan). While disconnected
   Components says its states come from the last status received.
-- "Copy these lines" (HR-2), on its own line under the rows: copies every row for the body of an issue, as the
-  hardware report's "Hardware support" section (`cli::hwreport::copy_text`): a first line with the Perfy version and
-  the UTC time, the "Not connected" line while disconnected, the summary, then `- <Component>: <State> (<device>)`
-  and its lines. The facts are redacted (an adapter's alias becomes `<interface-alias>`) and every text is escaped as
-  Markdown, so that on GitHub the lines show as plain text and no link, image or HTML can come from a device
-  string. A weak line under the button (accessible name "Copy status") says "Copied the 8 rows to the clipboard,
-  redacted."
-- Invitation, last in the card: open an issue on Perfy's GitHub project page (named in words: no link, the window has
-  no network), paste the lines "Copy these lines" copies and attach the report "Save the report" writes; both are
-  redacted (no user or computer names, profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses or network
-  adapter names), and the invitation ends "Read them before you send them." "Save the report"
-  (HW-REPORT-BUTTON, decided 2026-10-15; `ui::report_save`) writes it: the window asks the service for its advice
-  over its session (off the UI thread, the session's time-outs; while the service prepares its first result, up to
-  `perfy report`'s 150 s), renders `cli::report::render` with the last status and redaction on, and creates a new
-  file `perfy-report-<local date>-<hhmmss>.md` in `%USERPROFILE%\Documents` (perfy-win has no known-folder lookup;
-  refused inside Program Files, ProgramData or the Windows folder), `-2`, `-3`, ... when the name is taken, never
-  overwriting (`perfy_win::outfile::write_new`). The line under the button reads "Writing the report: waiting for the
-  service's advice", then "Saved to Documents\perfy-report-....md" with "Open the folder" (Explorer with the file
-  selected), or why it was not saved, in words, with the attention dot (not connected, no advice, the file refused).
-  It replaced a command and its "Copy the command" button: `"C:\Program Files\Perfy\perfy.exe" report ...` failed
-  in PowerShell (a quoted path needs `&` there), and Perfy is not on PATH. `perfy report --hardware`
-  (compatibility.md §5, HR-1) writes the hardware report from the command line: the card's rows, each source's
-  status, reads and metrics, the AMD runtimes and the hardware inventory. "Save the report" still writes the advice
-  report until a decision on what it writes (D-HR2); the card and the report share `ui::support::Input::from_replies`
-  and `cli::hwreport::support_section`.
+- "Copy the report" (HR-2, DEC-248 HRS-1), on its own line under the rows: copies the whole hardware report for the
+  body of an issue: the text `perfy report --hardware` writes for the answers the window holds (the last status,
+  diagnostics, catalogue and inventory, and the vendor runtimes of its local checks), from the same renderer
+  (`cli::hwreport::Answers::render`), redacted and escaped as Markdown, so that on GitHub the lines show as plain text
+  and no link, image or HTML can come from a device string; an adapter's alias is `<interface-alias>`. A report over
+  60,000 characters (an issue's text holds 65,536) is not copied. A weak line under the button (accessible name
+  "Copy status") says "Copied the hardware report to the clipboard, redacted (4917 characters)." or, over the limit,
+  "Not copied: the hardware report has 71234 characters, too long for an issue's text. Save the report and attach the
+  file." It replaced "Copy these lines", which copied the card's rows only.
+- Invitation, last in the card, as one step: open an issue with the "Hardware support" form on Perfy's GitHub project
+  page (named in words: no link, the window has no network), paste the report that "Copy the report" copies (or, when
+  it is too long, attach the file that "Save the report" writes), and read it before sending it. It says what the
+  report holds (the hardware, the state of each source and the vendor runtimes' versions, with no program names and no
+  activity) and what it leaves out, each part checked against `cli::hwreport::render`: user and computer names,
+  profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses and interface aliases (`cli::redact::CLASSES`, the
+  invitation says network adapter names), the adapters' interface identifiers, and every inventory family that is not
+  hardware (`HARDWARE_ONLY`: counted by name, not listed). The form is `.github/ISSUE_TEMPLATE/hardware-support.yml`:
+  the pasted report (required), what is missing or wrong, and the required box "I read the report before sending it".
+  "Save the report" (HW-REPORT-BUTTON, decided 2026-10-15; `ui::report_save`) writes the same hardware report, never the
+  advice report: that one names the PC's programs (games and tools, with their shares of GPU time), and its redaction
+  does not cover program names. The window builds the text on a worker thread from the answers it holds (no request to
+  the service, so no wait), redacted, and creates a new file `perfy-hardware-report-<local date>-<hhmmss>.md` in
+  `%USERPROFILE%\Documents` (perfy-win has no known-folder lookup; refused inside Program Files, ProgramData or the
+  Windows folder), `-2`, `-3`, ... when the name is taken, never overwriting (`perfy_win::outfile::write_new`). It
+  refuses while the service is not connected. The line under the button reads "Writing the report", then "Saved to
+  Documents\perfy-hardware-report-....md" with "Open the folder" (Explorer with the file selected), or why it was not
+  saved, in words, with the attention dot (not connected, the file refused). The window has no other way to write the
+  advice report: `perfy report` is the command-line way. "Save the report" replaced a command and its "Copy the
+  command" button: `"C:\Program Files\Perfy\perfy.exe" report ...` failed in PowerShell (a quoted path needs `&`
+  there), and Perfy is not on PATH. `perfy report --hardware` (compatibility.md §5, HR-1) writes the hardware report
+  from the command line. The card and the report share `ui::support::Input::from_replies` and
+  `cli::hwreport::support_section`.
 - Now line, under the summary lines while connected and while any component is Partial or Not supported: "Hardware
   support: CPU partial, ... Some readings are missing or unchecked on this computer; Components says which and
   why.", "Show hardware support", which opens Components with the rows of the Partial and Not supported components
@@ -2402,7 +2409,7 @@ egui_kittest = { version = "=0.37.0", default-features = false }
 | Feature | State | Reason |
 |---|---|---|
 | `accesskit` | on | screen-reader support through UI Automation; kittest queries widgets through AccessKit |
-| `clipboard` | on | "Copy these lines" (Support) and the copied commands (Sensors & coverage) put text on the Windows clipboard, and text fields copy and paste; a separate feature since eframe 0.37 (item 352), forced on before |
+| `clipboard` | on | "Copy the report" (Support) and the copied commands (Sensors & coverage) put text on the Windows clipboard, and text fields copy and paste; a separate feature since eframe 0.37 (item 352), forced on before |
 | `default_fonts` | on | rendering does not depend on the Windows build's fonts; needs the crate-scoped licence exceptions OFL-1.1 and Ubuntu-font-1.0 for `epaint_default_fonts` (texts in THIRD-PARTY-NOTICES and About). Loading Segoe UI at runtime was rejected because rendering would vary with the Windows build. PG-09: the bundled fonts have no Chinese, Japanese or Korean glyphs, so on a display language of those (`perfy_win::locale::ui_language`) the window appends one Windows font last to the proportional and monospace families (`ui::fonts`): `msyh.ttc` (else `simsun.ttc`), `msjh.ttc` (else `mingliub.ttc`), `YuGothM.ttc` (else `msgothic.ttc`), `malgun.ttf`, read by full path under the Windows folder (`GetSystemWindowsDirectoryW`), at most 64 MiB, and installed only when egui parses it; otherwise, and for every other language, the bundled fonts alone. The kittest harness keeps the bundled fonts |
 | `monochrome_emoji_fonts` (egui) | on | egui 0.37 moved Noto Emoji and the emoji icon font out of `default_fonts` (item 352); on, the symbols and emoji Inter lacks are drawn as before, from the same `epaint_default_fonts` crate (no other crate). A character no font has is drawn as a box (`MissingGlyphPolicy::Tofu`, set by the window) |
 | `glow` | on | OpenGL backend; keeps wgpu and its dx12/vulkan/gles/metal stack out of the tree |

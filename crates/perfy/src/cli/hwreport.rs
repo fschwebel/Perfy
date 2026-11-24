@@ -205,29 +205,60 @@ pub fn support_section(support: &Support, md: &dyn Fn(&str) -> String) -> Vec<St
     out
 }
 
-/// The text "Copy these lines" puts on the clipboard (HR-2): a first line with the Perfy version and the UTC time,
-/// the "Not connected" line while disconnected (`connected`: whether connected, and whether a status was received,
-/// LV-13), then [`support_section`], redacted (unless `redactor` is `None`) and escaped as in the report.
-pub fn copy_text(
-    support: &Support,
-    version: &str,
-    generated: Timestamp,
-    (connected, has_status): (bool, bool),
-    redactor: Option<&Redactor>,
-) -> String {
-    let md = Md { redactor };
-    let mut lines = vec![format!(
-        "Perfy {}, hardware support at {}",
-        md.text(version),
-        utc_text(generated)
-    )];
-    if !connected {
-        lines.push(crate::ui::pages::support::disconnected_line(has_status).to_owned());
+/// The answers the window holds, owned, so that a worker thread can render the report that the card's "Copy the
+/// report" and "Save the report" give (DEC-248, HRS-1). [`Answers::render`] writes the text `perfy report --hardware`
+/// writes for the same answers: it calls the same [`render`], not a second renderer.
+pub struct Answers {
+    pub status: Result<StatusReply, String>,
+    pub diagnostics: Result<DiagnosticsReply, String>,
+    /// The catalogue's series.
+    pub series: Result<Vec<SeriesDesc>, String>,
+    pub inventory: Result<Option<InventorySnapshot>, String>,
+    /// The AMD runtimes and `nvml.dll` as the window's local checks read them; `None`: not checked yet.
+    pub runtimes: Option<Vec<(String, RuntimeState)>>,
+    pub nvml: Option<NvmlState>,
+    pub windows: Result<String, String>,
+    /// Whether the window is connected to the service.
+    pub connected: bool,
+}
+
+impl Answers {
+    /// The report of these answers at `generated`, with `redactor` (`None`: `--no-redact`).
+    pub fn render(
+        &self,
+        generated: Timestamp,
+        version: &str,
+        redactor: Option<&Redactor>,
+    ) -> String {
+        render(&HardwareInput {
+            status: self.status.as_ref().map_err(Clone::clone),
+            diagnostics: self.diagnostics.as_ref().map_err(Clone::clone),
+            series: self
+                .series
+                .as_ref()
+                .map(|v| v.iter().collect())
+                .map_err(Clone::clone),
+            inventory: self
+                .inventory
+                .as_ref()
+                .map(Option::as_ref)
+                .map_err(Clone::clone),
+            runtimes: self.runtimes.as_deref(),
+            nvml: self.nvml.as_ref(),
+            windows: self.windows.clone(),
+            connected: self.connected,
+            generated,
+            version,
+            redactor,
+        })
     }
-    lines.extend(support_section(support, &|t| md.text(t)));
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
+}
+
+/// `major.minor.build` of this Windows, or why it was not read.
+pub fn windows_version() -> Result<String, String> {
+    perfy_win::nt::os_version()
+        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.build))
+        .map_err(|e| e.to_string())
 }
 
 /// One row of the Sources table.
@@ -805,9 +836,7 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
     };
     let runtimes = crate::ui::local::amd_runtimes();
     let nvml = crate::ui::local::nvml_runtime();
-    let windows = perfy_win::nt::os_version()
-        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.build))
-        .map_err(|e| e.to_string());
+    let windows = windows_version();
     let redactor = args.redact.then(Redactor::from_env);
     let text = render(&HardwareInput {
         status: collected.status.as_ref().map_err(Clone::clone),

@@ -6,7 +6,8 @@ component limits the workload**, and lists **the changes that would help, free o
 
 **Support is most complete on AMD Ryzen processors and Radeon graphics cards.** Intel and NVIDIA support is partial;
 the Components page shows what Perfy can and cannot read on your PC. Report a missing or wrong value in a GitHub
-issue. Developer guide: [docs/dev/README.md](docs/dev/README.md).
+issue, with the "Hardware support" form and the report that Components copies. Developer guide:
+[docs/dev/README.md](docs/dev/README.md).
 
 ## Screenshots
 
@@ -244,10 +245,12 @@ perfy run [--workload render] --label <label> -- <command> [<argument>...]
                             and the CPU time of its process tree, which counts as Compiling, or as Rendering
                             with --workload render
 perfy report [--out <file>] [--no-redact] [--at <utc>]
-                            Markdown report: day-0 checks, advice per workload, changes and runs
+                            Markdown report: day-0 checks, advice per workload, changes and runs; it names the
+                            programs it advises on, so read it before you share it
 perfy report --hardware [--out <file>] [--no-redact]
                             Markdown report of this computer's hardware for an issue: hardware support,
-                            each source's status and readings, vendor runtimes and the hardware inventory
+                            each source's status and read counts, vendor runtimes and the hardware inventory;
+                            no program names
 perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]
                             CSV of the stored series of a window (at most one day; raw data: last 30 days)
 ```
@@ -255,8 +258,11 @@ perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <fil
 The installer does not add Perfy to `PATH`, so give the full path. PowerShell runs a quoted path only after `&`
 (`& "C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md`, or
 `& "C:\Program Files\Perfy\perfy.exe" report --hardware --out perfy-hardware.md`); Command Prompt takes the quoted
-path alone. The Hardware support card on Components also has a button that saves the redacted hardware report
-to your Documents folder.
+path alone. The Hardware support card on Components has two buttons for a report of what Perfy reads on your PC:
+"Copy the report" puts the redacted hardware report on the clipboard, and "Save the report" writes the same report to
+a new file in your Documents folder. It is the report `perfy report --hardware` writes, and it holds no program names
+and no activity. To report a missing or wrong value, open an issue with the "Hardware support" form, paste the report
+and read it before you send it.
 
 Example in PowerShell: run `& "C:\Program Files\Perfy\perfy.exe" run --label build -- cargo build --release` twice
 before a change and twice after it, then compare the two groups of runs on the Compare page ("Runs of a label").

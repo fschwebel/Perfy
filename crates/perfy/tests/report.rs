@@ -419,6 +419,12 @@ fn identifiers_are_redacted_by_default_and_kept_with_no_redact() {
         assert!(redacted.contains(&escaped), "{mark} placeholder");
     }
     assert!(redacted.contains("- Redaction: on ("));
+    // The advice report names the programs it advises on and redaction keeps them: the header says so, so that
+    // nobody reads "on" as "safe to publish" (DEC-248).
+    assert!(
+        redacted.contains("program names are kept, so read the report before you share it"),
+        "{redacted}"
+    );
     let plain = report(&with_identifiers(), None);
     assert!(plain.contains("- Redaction: off (--no-redact)"));
     assert!(plain.contains("DESKTOP-ABC123"));

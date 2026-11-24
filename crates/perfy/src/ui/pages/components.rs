@@ -8,7 +8,7 @@
 //! group), Live values (the latest value and the 15-minute minimum and maximum, LV-05, LV-09, LC-10, with the drives'
 //! health) and What Perfy reads (`reads`: the support lines, the sources, the vendor runtimes and drivers, the sources
 //! that differ). Which rows are open is kept in ui.toml (`[sections] component_<key>`). The Hardware support card's
-//! "Copy these lines", invitation and "Save the report" close the page (`pages::support::report_card`).
+//! "Copy the report", invitation and "Save the report" close the page (`pages::support::report_card`).
 //!
 //! Frame timing (PresentMon) is a row of its own, after Display: it is not an inventory group, but the support
 //! assessment judges it as a component with its own state and limitation, and Now's Hardware support line names it

@@ -1,13 +1,13 @@
 //! Hardware support (ui.md §3.8.1, DEC-151) on Components and its line on Now. Each component's state, device and
 //! lines from [`crate::ui::support::assess`] are drawn by its row of Components (DEC-212: the chip, the reason under
-//! the row, What Perfy reads); this module keeps their accessible names, the card that closes Components (the
-//! button that copies the rows for an issue, HR-2: redacted and escaped as the hardware report's "Hardware support"
-//! section, `cli::hwreport::copy_text`, then the invitation to report on Perfy's GitHub project page, named in words:
-//! the window has no network and shows no link, with the button that saves the redacted report to the Documents
-//! folder, HW-REPORT-BUTTON, [`crate::ui::report_save`]) and the line on Now.
+//! the row, What Perfy reads); this module keeps their accessible names, the card that closes Components (DEC-248,
+//! HRS-1: the button that copies the whole hardware report for the body of an issue, redacted and escaped, as
+//! `perfy report --hardware` writes it, then the invitation to open an issue with the "Hardware support" form on
+//! Perfy's GitHub project page, named in words: the window has no network and shows no link, with the button that
+//! saves the same report to the Documents folder, [`crate::ui::report_save`]) and the line on Now.
 
 use crate::ui::app::App;
-use crate::ui::support::{self, Component, State};
+use crate::ui::support::{Component, State};
 use crate::ui::tone::Tone;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
@@ -21,24 +21,39 @@ pub const SUMMARY: &str = "Hardware support summary";
 /// The accessible name of the invitation.
 pub const INVITATION_NAME: &str = "Hardware support invitation";
 
-/// The button that copies the card's rows to the clipboard (HR-2).
-pub const COPY_LINES: &str = "Copy these lines";
+/// The button that copies the hardware report to the clipboard (DEC-248, HRS-1).
+pub const COPY_REPORT: &str = "Copy the report";
 
 /// The accessible name of the line under it, which says what was copied.
 pub const COPY_STATUS: &str = "Copy status";
 
-/// The line under "Copy these lines" after a copy of `rows` rows.
-pub fn copied(rows: usize) -> String {
-    format!("Copied the {rows} rows to the clipboard, redacted.")
+/// The line under "Copy the report" after a copy of `chars` characters.
+pub fn copied(chars: usize) -> String {
+    format!("Copied the hardware report to the clipboard, redacted ({chars} characters).")
 }
 
-/// The invitation, last in the card: it names both buttons and what their redaction removes.
-pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, please open \
-                              an issue on Perfy's GitHub project page: paste the lines that \"Copy these lines\" \
-                              copies, then attach the report that \"Save the report\" writes to your Documents \
-                              folder. Both are redacted: they hold no user or computer names, profile paths, e-mail \
-                              addresses, SIDs, UUIDs, MAC addresses or network adapter names. Read them before you \
-                              send them.";
+/// The line under "Copy the report" when the report has `chars` characters, more than an issue's text takes
+/// ([`crate::ui::report_save::COPY_LIMIT`]): nothing was copied.
+pub fn too_long(chars: usize) -> String {
+    format!(
+        "Not copied: the hardware report has {chars} characters, too long for an issue's text. Save the report and \
+         attach the file."
+    )
+}
+
+/// The invitation, last in the card: one step (open an issue with the form, paste the report, read it before
+/// sending it), then what the report holds and what it leaves out. The leaves-out list names what the report
+/// removes (`cli::redact::CLASSES` and the inventory scope, `cli::hwreport::HARDWARE_ONLY`); the report holds no
+/// program names and no readings.
+pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, open an \
+                              issue with the \"Hardware support\" form on Perfy's GitHub project page, paste the \
+                              report that \"Copy the report\" copies, and read it before you send it. If the report \
+                              is too long to paste, attach the file that \"Save the report\" writes to your \
+                              Documents folder instead. The report holds the hardware, the state of each source \
+                              and the vendor runtimes' versions, with no program names and no activity. It leaves \
+                              out user and computer names, profile paths, e-mail addresses, SIDs, UUIDs, MAC \
+                              addresses, network adapter names and every part of the inventory that is not \
+                              hardware.";
 
 pub use crate::ui::report_save::{OPEN_FOLDER, SAVE_REPORT, STATUS_NAME as REPORT_STATUS};
 
@@ -104,8 +119,8 @@ fn named(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Re
     r
 }
 
-/// The card that closes Components: the button that copies the components' support rows for an issue, the
-/// invitation to report, and the button that saves the redacted report.
+/// The card that closes Components: the button that copies the hardware report for an issue, the invitation to
+/// report, and the button that saves the same redacted report.
 pub fn report_card(ui: &mut egui::Ui, app: &mut App) {
     crate::ui::pages::sensors::page_card(ui, TITLE, |ui| {
         copy_row(ui, app);
@@ -120,34 +135,25 @@ pub fn why_name(c: Component) -> String {
     format!("{} why", c.title())
 }
 
-/// The button that copies the card's rows for the body of an issue, and under it, on a line of its own (BC-305),
-/// what it copied (HR-2). The rows are assessed again with the facts redacted (`Redactor::inventory_value`: an
-/// adapter's alias is the user's free text) and written as the hardware report's "Hardware support" section
-/// (`cli::hwreport::copy_text`): redacted and escaped, so no link, image or HTML can come from a device string.
+/// The button that copies the whole hardware report for the body of an issue, and under it, on a line of its own
+/// (BC-305), what it copied (DEC-248, HRS-1): the text `perfy report --hardware` writes for the window's answers
+/// ([`crate::ui::report_save::copy`]), redacted and escaped, so no link, image or HTML can come from a device
+/// string. A report over [`crate::ui::report_save::COPY_LIMIT`] characters is not copied, and the line says so.
 fn copy_row(ui: &mut egui::Ui, app: &mut App) {
+    use crate::ui::report_save::Copied;
     ui.add_space(2.0);
     if ui
-        .button(COPY_LINES)
-        .on_hover_text("Copies the rows above, redacted, for the body of an issue")
+        .button(COPY_REPORT)
+        .on_hover_text("Copies the whole hardware report, redacted, for the body of an issue")
         .clicked()
     {
-        let redactor = crate::cli::redact::Redactor::from_env();
-        let assessed = support::assess(
-            &support::Input::from_model(&app.model)
-                .map_facts(|k, v| redactor.inventory_value(k, v)),
-        );
-        let text = crate::cli::hwreport::copy_text(
-            &assessed,
-            &perfy_model::build::version_text(),
-            app.clock.now_utc(),
-            (app.model.is_connected(), app.model.status.is_some()),
-            Some(&redactor),
-        );
-        ui.ctx().copy_text(text);
-        app.support_copied = Some(assessed.rows.len());
+        app.support_copied = Some(crate::ui::report_save::copy(app, ui.ctx()));
     }
-    if let Some(rows) = app.support_copied {
-        let text = copied(rows);
+    if let Some(copied_state) = app.support_copied {
+        let text = match copied_state {
+            Copied::Done(chars) => copied(chars),
+            Copied::TooLong(chars) => too_long(chars),
+        };
         named(ui, COPY_STATUS, RichText::new(&text).weak(), &text);
     }
 }
@@ -159,10 +165,10 @@ fn report_row(ui: &mut egui::Ui, app: &mut App) {
     let waiting = matches!(app.report, ReportSave::Waiting { .. });
     if ui
         .add_enabled(!waiting, egui::Button::new(SAVE_REPORT))
-        .on_hover_text("Writes the redacted report to a new file in your Documents folder")
+        .on_hover_text("Writes the redacted hardware report to a new file in your Documents folder")
         .clicked()
     {
-        report_save::start(app);
+        report_save::start(app, ui.ctx());
     }
     match app.report.clone() {
         ReportSave::Idle => {}

@@ -13,12 +13,12 @@ use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::pages::components::SUMMARY;
 use perfy::ui::pages::support::{
-    COPY_LINES, COPY_STATUS, DISCONNECTED, DISMISS, INVITATION, INVITATION_NAME, NOTICE,
+    COPY_REPORT, COPY_STATUS, DISCONNECTED, DISMISS, INVITATION, INVITATION_NAME, NOTICE,
     OPEN_FOLDER, REPORT_STATUS, SAVE_REPORT, SHOW, TITLE, copied, device_name, line_name,
-    state_name,
+    state_name, too_long,
 };
 use perfy::ui::source::trace::TraceSource;
-use perfy::ui::support::{Component, KRAKEN, NO_BATTERY, NO_KRAKEN, NO_STATUS};
+use perfy::ui::support::{Component, KRAKEN, NO_BATTERY, NO_KRAKEN};
 
 /// The CPU line of an Intel CPU while the IntelMSR module is not pinned (item 221).
 const INTEL_MSR_NOT_LOADED: &str = "Temperatures, throttle reasons and power limits: not read. This \
@@ -445,19 +445,22 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
             "Wi-Fi, Ethernet"
         );
         assert!(lines(&h, Component::Cpu).is_empty());
-        // The invitation names the project page in words and both buttons, whose outputs are redacted (HR-2).
+        // The invitation names the project page and its form in words, both buttons, what the report holds and what
+        // it leaves out (DEC-248, HRS-1): one step, then the lists.
         let invitation = value_of(&h, INVITATION_NAME);
         assert_eq!(invitation, INVITATION);
         assert!(invitation.contains("GitHub project page") && !invitation.contains("http"));
+        assert!(invitation.contains("\"Hardware support\" form"));
         assert!(
-            invitation.contains(&format!("\"{COPY_LINES}\""))
+            invitation.contains(&format!("\"{COPY_REPORT}\""))
                 && invitation.contains(&format!("\"{SAVE_REPORT}\""))
         );
         assert!(
-            invitation.contains("redacted")
-                && invitation.ends_with("Read them before you send them.")
+            invitation.contains("read it before you send it")
+                && invitation.contains("no program names and no activity")
+                && invitation.contains("network adapter names")
         );
-        for button in [SAVE_REPORT, COPY_LINES] {
+        for button in [SAVE_REPORT, COPY_REPORT] {
             assert!(
                 h.query_by_role_and_label(egui::accesskit::Role::Button, button)
                     .is_some(),
@@ -1004,8 +1007,12 @@ fn the_card_draws_whatever_it_gets() {
                 return Err(format!("{c:?} has a row without a chip"));
             }
         }
-        // HR-2: the copied lines of absurd facts are bounded and hold no raw control or bidirectional character.
-        let text = copy_the_lines(&mut h);
+        // HR-2: the copied report of absurd facts is bounded (a report over the limit is not copied) and holds no raw
+        // control or bidirectional character.
+        let text = copies_of_the_report(&mut h)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         if text.len() > 64 * 1024 {
             return Err(format!("{} bytes copied", text.len()));
         }
@@ -1028,10 +1035,15 @@ fn the_card_draws_whatever_it_gets() {
     });
 }
 
-/// Clicks "Copy these lines" and returns the text that frame put on the clipboard (kittest cannot read the system
+/// Clicks "Copy the report" and returns the texts that frame put on the clipboard (kittest cannot read the system
 /// clipboard: the frame's copy command is the text egui hands to it).
-fn copy_the_lines(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -> String {
-    h.get_by_role_and_label(egui::accesskit::Role::Button, COPY_LINES)
+fn copies_of_the_report(
+    h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>,
+) -> Vec<String> {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, COPY_REPORT)
+        .scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, COPY_REPORT)
         .click();
     h.step();
     let copies: Vec<String> = h
@@ -1045,65 +1057,182 @@ fn copy_the_lines(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -
         })
         .collect();
     h.run();
+    copies
+}
+
+/// [`copies_of_the_report`] when exactly one text was copied.
+fn copy_the_report(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -> String {
+    let copies = copies_of_the_report(h);
     assert_eq!(copies.len(), 1, "{copies:?}");
     copies.into_iter().next().unwrap_or_default()
 }
 
-/// HR-2: "Copy these lines" puts the card's rows on the clipboard, redacted and escaped as the hardware report's
-/// "Hardware support" section: a first line with the Perfy version and the UTC time, then the summary and the eight
-/// components, the adapters' aliases as `<interface-alias>`; the line under the button says what was copied. In
-/// both themes.
+/// What `perfy report --hardware` writes for the answers the window holds in `h`, at the window's clock, with the
+/// local checks `local` gives: built here from the model's public answers and the CLI's own renderer.
+fn cli_hardware_report(
+    h: &egui_kittest::Harness<'static, perfy::ui::app::App>,
+    local: &perfy::ui::local::LocalFacts,
+) -> String {
+    let model = &h.state().model;
+    let series: Vec<&perfy_model::identity::SeriesDesc> =
+        model.series.values().map(|i| &i.desc).collect();
+    let redactor = perfy::cli::redact::Redactor::from_env();
+    perfy::cli::hwreport::render(&perfy::cli::hwreport::HardwareInput {
+        status: model
+            .status
+            .as_ref()
+            .ok_or_else(|| perfy::ui::report_save::NO_ANSWER.to_owned()),
+        diagnostics: model
+            .diagnostics
+            .as_ref()
+            .ok_or_else(|| perfy::ui::report_save::NO_ANSWER.to_owned()),
+        series: Ok(series),
+        inventory: model
+            .inventory
+            .as_ref()
+            .map(Option::as_ref)
+            .ok_or_else(|| perfy::ui::report_save::NO_ANSWER.to_owned()),
+        runtimes: Some(&local.runtimes),
+        nvml: Some(&local.nvml),
+        windows: perfy::cli::hwreport::windows_version(),
+        connected: model.is_connected(),
+        generated: last_tick(&fixture_trace()),
+        version: &perfy_model::build::version_text(),
+        redactor: Some(&redactor),
+    })
+}
+/// DEC-248 (HRS-1): "Copy the report" puts the whole hardware report on the clipboard: the text `perfy report
+/// --hardware` writes for the same answers (the same renderer, redaction on), whose first line is the report's
+/// title, with the adapters' aliases as `<interface-alias>`; the line under the button says what was copied. In both
+/// themes.
 #[test]
-fn copy_these_lines_copies_the_redacted_rows_in_both_themes() {
+fn copy_the_report_copies_what_the_command_writes_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = on_components(this_machine(), look);
-        let text = copy_the_lines(&mut h);
-        assert!(text.starts_with("Perfy "), "{text}");
-        let supported = text
-            .lines()
-            .filter(|l| l.starts_with("- ") && l.contains(": Supported"))
-            .count();
-        assert_eq!(supported, 8, "{text}");
+        let text = copy_the_report(&mut h);
+        assert!(text.starts_with("# Perfy hardware report\n"), "{text}");
         assert!(text.contains(r"\<interface-alias\>"), "{text}");
         // The aliases "Wi-Fi" and "Ethernet" are gone; "Wi-Fi signal" is the name of what the service reads.
         assert!(
             !text.contains("Wi-Fi, Ethernet") && !text.contains("Ethernet"),
             "{text}"
         );
-        // The lines after the first are the report's section of the same redacted assessment.
-        let redactor = perfy::cli::redact::Redactor::from_env();
-        let assessed = perfy::ui::support::assess(
-            &perfy::ui::support::Input::from_model(&h.state().model)
-                .map_facts(|k, v| redactor.inventory_value(k, v)),
-        );
-        let md = perfy::cli::hwreport::Md {
-            redactor: Some(&redactor),
-        };
-        let section = perfy::cli::hwreport::support_section(&assessed, &|t| md.text(t));
+        let facts = perfy::ui::local::FixedLocal::default().facts;
+        assert_eq!(text, cli_hardware_report(&h, &facts));
         assert_eq!(
-            text.lines().skip(1).collect::<Vec<_>>(),
-            section.iter().map(String::as_str).collect::<Vec<_>>()
+            value_of(&h, COPY_STATUS),
+            copied(text.chars().count()),
+            "{text}"
         );
-        assert_eq!(value_of(&h, COPY_STATUS), copied(9));
     }
 }
 
-/// HR-2: without a service the copied lines say what the card says: the "Not connected" line, and for every
-/// component that the service's status is not known yet.
+/// DEC-248: what "Copy the report" copies for a PC whose advice, inventory and processes name programs, paths and
+/// WSL distributions holds none of those names, and is the text the command renders for the same answers. In both
+/// themes.
 #[test]
-fn the_copied_lines_say_what_the_card_says_without_a_service() {
+fn copy_the_report_copies_no_program_name() {
+    for look in [DARK, LIGHT] {
+        let mut h = on_components(naming_programs(), look);
+        let text = copy_the_report(&mut h);
+        for name in PROGRAM_NAMES {
+            assert!(
+                !text.contains(name),
+                "{name} is in the copied report: {text}"
+            );
+        }
+        let facts = perfy::ui::local::FixedLocal::default().facts;
+        assert_eq!(text, cli_hardware_report(&h, &facts));
+        // The inventory's non-hardware families are counted, by family name.
+        assert!(text.contains("Left out, not hardware: "), "{text}");
+    }
+}
+
+/// DEC-248: the hardware report rendered from a PC whose advice names programs (`perfy-test-game.exe`, `game.exe`,
+/// `model-runner.exe`), whose inventory has `path.*` and `wsl.*` facts and a profile folder, and whose service holds
+/// process rows: no program name, no path, no WSL name and no advice text; the families are counted, by name.
+#[test]
+fn the_rendered_hardware_report_holds_no_program_name_path_or_advice_text() {
+    let h = on_components(naming_programs(), DARK);
+    let text = cli_hardware_report(&h, &perfy::ui::local::FixedLocal::default().facts);
+    for name in PROGRAM_NAMES {
+        assert!(!text.contains(name), "{name} is in the report: {text}");
+    }
+    for advice in [
+        "Update the BIOS",
+        "16 h of gaming",
+        "61 % of its GPU time",
+        "Confidence",
+        "Declined",
+        "To act on",
+    ] {
+        assert!(
+            !text.contains(advice),
+            "{advice:?} is in the report: {text}"
+        );
+    }
+    assert!(!text.contains("C:\\"), "a path is in the report: {text}");
+    assert!(
+        text.contains("Left out, not hardware: path (2), wsl (1)"),
+        "{text}"
+    );
+}
+
+/// DEC-248: a report over 60,000 characters is not copied: the line says how long it is, that an issue's text is
+/// too short for it, and to attach the saved file. The clipboard is left as it was.
+#[test]
+fn a_report_too_long_for_an_issue_is_not_copied() {
+    let mut facts = THIS_MACHINE.to_vec();
+    // 40 facts of the listed family `emi`, each of 2,000 characters (a fact is cut at 2,048), that no row shows.
+    let models: Vec<(String, String)> = (0..40)
+        .map(|i| {
+            (
+                format!("emi.perfy_test_{i}"),
+                format!("{}{i}", "MMMMMMMM ".repeat(220)),
+            )
+        })
+        .collect();
+    facts.extend(models.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut h = on_components(this_machine().with_inventory(inventory(&facts)), DARK);
+    tall(&mut h);
+    let copies = copies_of_the_report(&mut h);
+    assert!(copies.is_empty(), "{} characters copied", copies[0].len());
+    let line = value_of(&h, COPY_STATUS);
+    let chars: usize = line
+        .split_whitespace()
+        .find_map(|w| w.parse().ok())
+        .expect("the length");
+    assert!(chars > 60_000, "{line}");
+    assert_eq!(line, too_long(chars));
+    assert!(line.contains("too long for an issue"), "{line}");
+    assert!(
+        line.ends_with("Save the report and attach the file."),
+        "{line}"
+    );
+}
+
+/// DEC-248: without a service the copied report says what the card says: the "Not connected" line, and that the
+/// service's answers were not read.
+#[test]
+fn the_copied_report_says_what_the_card_says_without_a_service() {
     let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
         .expect("valid name");
     let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
     open(&mut h, "Components");
     tall(&mut h);
-    let text = copy_the_lines(&mut h);
-    assert_eq!(
-        text.lines().nth(1),
-        Some(perfy::ui::pages::support::DISCONNECTED_NO_STATUS),
+    let text = copy_the_report(&mut h);
+    assert!(text.starts_with("# Perfy hardware report\n"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "- {}",
+            perfy::ui::pages::support::DISCONNECTED_NO_STATUS
+        )),
         "{text}"
     );
-    assert_eq!(text.matches(NO_STATUS).count(), 9, "{text}");
+    assert!(
+        text.contains("Not assessed: the service's status was not read"),
+        "{text}"
+    );
 }
 
 /// Without a service (a console pipe nobody serves): the card says so, every component is Not checked, and Now has
@@ -1158,28 +1287,36 @@ fn on_components_with(
     h
 }
 
-/// Clicks the "Save the report" button and lets the advice answer.
+/// Clicks the "Save the report" button and waits (at most 20 s) for the worker that builds the report to be done and
+/// the file to be written, or the refusal to be said.
 fn save_the_report(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
     h.get_by_role_and_label(egui::accesskit::Role::Button, SAVE_REPORT)
         .click();
-    for _ in 0..4 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
         h.run();
+        let done = has_value(h, REPORT_STATUS)
+            && value_of(h, REPORT_STATUS) != perfy::ui::report_save::WRITING;
+        if done || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
-/// HW-REPORT-BUTTON (decided 2026-10-15): the card saves the redacted report itself. The command it showed,
-/// `"C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md`, failed in PowerShell (a quoted path needs `&`
-/// there) and Perfy is not on PATH: the command and its "Copy the command" button are gone, "Save the report"
-/// writes the report `perfy report` writes (redacted, from the service's advice and status) as a new file named
-/// after the local time, the card names it in the Documents folder, and "Open the folder" shows it in Explorer. In
-/// both themes.
+/// HW-REPORT-BUTTON (decided 2026-10-15), DEC-248: the card saves the redacted hardware report itself. The command it
+/// showed, `"C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md`, failed in PowerShell (a quoted path
+/// needs `&` there) and Perfy is not on PATH: the command and its "Copy the command" button are gone, "Save the
+/// report" writes the report `perfy report --hardware` writes for the window's answers (redacted, built off the UI
+/// thread, no advice asked) as a new file named after the local time, the card names it in the Documents folder, and
+/// "Open the folder" shows it in Explorer. In both themes.
 #[test]
 fn save_the_report_writes_the_redacted_report_and_shows_its_folder_in_both_themes() {
     for look in [DARK, LIGHT] {
         let local = perfy::ui::local::FixedLocal::default();
         let (saves, shown) = (local.saves(), local.shown());
-        let source = this_machine().with_advice(docs::advice());
-        let mut h = on_components_with(source, local, look);
+        let facts = local.facts.clone();
+        let mut h = on_components_with(this_machine(), local, look);
         let texts: Vec<String> = h
             .query_all_by_label_contains("")
             .flat_map(|n| [n.accesskit_node().label(), n.value()])
@@ -1196,9 +1333,15 @@ fn save_the_report_writes_the_redacted_report_and_shows_its_folder_in_both_theme
         let saved = saves.lock().unwrap().clone();
         assert_eq!(saved.len(), 1);
         let (base, text) = &saved[0];
-        assert!(base.starts_with("perfy-report-20"), "{base}");
-        assert!(text.starts_with("# Perfy report\n"), "{text}");
+        // `perfy-hardware-report-<local date>-<hhmmss>`: the trace's end, 2026-10-04 in Berlin time.
+        assert!(
+            base.starts_with("perfy-hardware-report-2026-10-04-"),
+            "{base}"
+        );
+        assert_eq!(base.len(), "perfy-hardware-report-2026-10-04-120000".len());
+        assert!(text.starts_with("# Perfy hardware report\n"), "{text}");
         assert!(text.contains("- Redaction: on ("), "{text}");
+        assert_eq!(*text, cli_hardware_report(&h, &facts));
         assert_eq!(
             value_of(&h, REPORT_STATUS),
             format!("Saved to Documents\\{base}.md")
@@ -1213,31 +1356,37 @@ fn save_the_report_writes_the_redacted_report_and_shows_its_folder_in_both_theme
     }
 }
 
-/// HW-REPORT-BUTTON: a report that cannot be built or written says why in words, with the attention dot, and
-/// nothing is written: the service gives no advice, or the folder refuses the file. In both themes.
+/// HW-REPORT-BUTTON: a report that cannot be written says why in words, with the attention dot, and nothing is
+/// written: the service is not connected, or the folder refuses the file. In both themes.
 #[test]
 fn a_report_that_is_not_saved_says_why_in_both_themes() {
     for look in [DARK, LIGHT] {
         let local = perfy::ui::local::FixedLocal::default();
         let saves = local.saves();
         let mut h = on_components_with(this_machine(), local, look);
+        h.state_mut().model.connection = perfy::ui::model::Connection::Disconnected {
+            error: perfy::ui::source::SourceError::new(
+                perfy::ui::source::ErrorKind::Closed,
+                "the pipe closed",
+            ),
+            retry_at: perfy_model::time::Timestamp::from_micros(0),
+        };
+        h.run();
         save_the_report(&mut h);
-        let why = value_of(&h, REPORT_STATUS);
-        assert!(
-            why.starts_with("Not saved: the service gave no advice: "),
-            "{why}"
-        );
         assert_eq!(
-            dot_before(&h, REPORT_STATUS),
-            Some(Tone::Attention.colour_in(&visuals(&h)))
+            value_of(&h, REPORT_STATUS),
+            perfy::ui::report_save::NOT_CONNECTED
         );
         assert!(saves.lock().unwrap().is_empty());
         let mut local = perfy::ui::local::FixedLocal::default();
         local.save = Err("access is denied".to_owned());
-        let source = this_machine().with_advice(docs::advice());
-        let mut h = on_components_with(source, local, look);
+        let mut h = on_components_with(this_machine(), local, look);
         save_the_report(&mut h);
         assert_eq!(value_of(&h, REPORT_STATUS), "Not saved: access is denied");
+        assert_eq!(
+            dot_before(&h, REPORT_STATUS),
+            Some(Tone::Attention.colour_in(&visuals(&h)))
+        );
         assert!(h.query_by_label(OPEN_FOLDER).is_none());
     }
 }
@@ -1500,4 +1649,88 @@ fn every_open_row_draws_with_unknown_sources_and_absurd_values() {
         }
         Ok(())
     });
+}
+
+/// The names the privacy tests look for in what leaves the PC from the card: programs the PC runs (the advice
+/// reply's, the fixture trace's), and values of inventory families the hardware report counts and does not list.
+const PROGRAM_NAMES: [&str; 6] = [
+    "perfy-test-game.exe",
+    "game.exe",
+    "model-runner.exe",
+    "perfy-test-tools",
+    "perfy-test-distro",
+    "perfy-test-profile",
+];
+
+/// This machine with an advice reply that names programs (`perfy-test-game.exe` in an item, `game.exe` and
+/// `model-runner.exe` in the fixture's) and an inventory with `path.*` and `wsl.*` facts.
+fn naming_programs() -> TraceSource {
+    let mut advice = docs::advice();
+    if let Some(first) = advice.day0.first_mut() {
+        first.summary = perfy_wire::advice::Line(
+            "perfy-test-game.exe spent 61 % of its GPU time waiting, 16 h of gaming".to_owned(),
+        );
+    }
+    let mut facts = THIS_MACHINE.to_vec();
+    facts.extend([
+        ("path.000.dir", "C:\\perfy-test-tools\\bin"),
+        ("path.001.dir", "C:\\Users\\perfy-test-profile\\tools"),
+        ("wsl.config", "perfy-test-distro"),
+    ]);
+    this_machine()
+        .with_inventory(inventory(&facts))
+        .with_advice(advice)
+}
+
+/// DEC-248 (HRS-1): "Save the report" writes the hardware report, never the advice report. The advice report names
+/// the PC's programs (games and tools), and its redaction does not cover them. The file holds none of the
+/// fixture's names, and is named `perfy-hardware-report-<local date>-<hhmmss>`. In both themes.
+#[test]
+fn save_the_report_writes_the_hardware_report_with_no_program_name() {
+    for look in [DARK, LIGHT] {
+        let local = perfy::ui::local::FixedLocal::default();
+        let saves = local.saves();
+        let mut h = on_components_with(naming_programs(), local, look);
+        save_the_report(&mut h);
+        let saved = saves.lock().unwrap().clone();
+        assert_eq!(saved.len(), 1, "{:?}", value_of(&h, REPORT_STATUS));
+        let (base, text) = &saved[0];
+        for name in PROGRAM_NAMES {
+            assert!(
+                !text.contains(name),
+                "{name} is in the saved report: {text}"
+            );
+        }
+        assert!(text.starts_with("# Perfy hardware report\n"), "{text}");
+        assert!(text.contains("- Redaction: on ("), "{text}");
+        assert!(base.starts_with("perfy-hardware-report-20"), "{base}");
+    }
+}
+
+/// DEC-248: the issue form the card's invitation names: it is called "Hardware support", asks for the pasted report
+/// in a required textarea, and for the required confirmation "I read the report before sending it"; the buttons it
+/// tells to press are the card's.
+#[test]
+fn the_hardware_support_issue_form_asks_for_the_report_and_its_reading() {
+    let form = include_str!("../../../.github/ISSUE_TEMPLATE/hardware-support.yml");
+    assert!(form.starts_with("name: Hardware support\n"), "{form}");
+    assert!(INVITATION.contains("\"Hardware support\" form"));
+    let report = form
+        .split("- type: ")
+        .find(|b| b.starts_with("textarea") && b.contains("id: report"))
+        .expect("a textarea for the report");
+    assert!(report.contains("required: true"), "{report}");
+    let confirm = form
+        .split("- type: ")
+        .find(|b| b.starts_with("checkboxes"))
+        .expect("a checkbox");
+    assert!(
+        confirm.contains("- label: I read the report before sending it")
+            && confirm.contains("required: true"),
+        "{confirm}"
+    );
+    for button in [COPY_REPORT, SAVE_REPORT] {
+        assert!(form.contains(&format!("\"{button}\"")), "{button}");
+    }
+    assert!(form.contains("no program names and no activity"));
 }

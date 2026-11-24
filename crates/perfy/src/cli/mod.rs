@@ -39,12 +39,13 @@ Usage:
   perfy report [--out <file>] [--no-redact] [--at <utc>]
                               a Markdown report: day-0 checks, advice per workload, changes and runs,
                               redacted by default (user and computer names, profile paths, e-mail addresses,
-                              SIDs, UUIDs, MAC addresses, interface aliases); --out writes a new file, else
-                              standard output
+                              SIDs, UUIDs, MAC addresses, interface aliases), but it names the programs it
+                              advises on: read it before you share it, and use --hardware for an issue;
+                              --out writes a new file, else standard output
   perfy report --hardware [--out <file>] [--no-redact]
                               a Markdown report of this computer's hardware for an issue: the Hardware
-                              support rows, each source's status and readings, vendor runtime versions and
-                              the hardware inventory; redacted by default
+                              support rows, each source's status and read counts, vendor runtime versions and
+                              the hardware inventory; redacted by default, with no program names
   perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]
                               the stored series of a window (at most one day, raw data: kept 1 to 30
                               days or forever by the history size in Settings) as

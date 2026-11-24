@@ -182,7 +182,13 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
   `cargo xtask scrub --report --check <file>` writes nothing and names each line and class left; then the file is
   read for names typed as free text, which no pattern finds; then it is committed as a fixture (the folder is
   chosen with the first tester report). `perfy-replay` turns it into a replay trace.
-- The tester sends the file by hand; Perfy sends nothing (no network).
+- The tester sends the report by hand; Perfy sends nothing (no network). The Hardware support card of the window
+  (ui.md §3.8.1, DEC-248) gives the same report without a terminal: "Copy the report" puts it on the clipboard
+  (not above 60,000 characters, the issue text being limited to 65,536) and "Save the report" writes it to a new file in
+  Documents, `perfy-hardware-report-<local date>-<hhmmss>.md`, both built by the same renderer from the answers the
+  window holds, redaction on. The card never copies or saves the advice report (`perfy report`): it names the PC's
+  programs, and its redaction does not cover them. The issue form `.github/ISSUE_TEMPLATE/hardware-support.yml` asks
+  for the pasted report and for the tester's confirmation that the report was read before sending.
 - Before installing on a machine nobody tested (a rented server, a tester's PC): `perfy-agent --preflight <new file>`
   from the extracted package (`msiexec /a`) writes, without changing anything, the Windows build and product type,
   the token's vendor-loader rule, Perfy's admin-only verdict on each folder the service and the vendor loader walk,

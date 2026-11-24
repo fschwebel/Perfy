@@ -1,17 +1,22 @@
-//! "Save the report" on the Hardware support card (HW-REPORT-BUTTON, decided 2026-10-15): the window writes the
-//! same redacted Markdown report as `perfy report` ([`crate::cli::report::render`]) from the service's `Advice`
-//! answer (asked over the window's session, off the UI thread, with its time-outs) and the last `Status`, into the
-//! user's Documents folder as a new file `perfy-report-<local date>-<time>.md`; a taken name gets `-2`, `-3`, ...
-//! and no file is ever overwritten ([`perfy_win::outfile::write_new`]). The card then names the file and offers to
-//! show it in Explorer. The copyable command it replaces failed in PowerShell (a quoted path needs `&` there) and
-//! needed Perfy's folder, which is not on PATH.
+//! The Hardware support card's report (HW-REPORT-BUTTON, decided 2026-10-15; DEC-248, HRS-1): the hardware report,
+//! the text `perfy report --hardware` writes ([`crate::cli::hwreport`]), built from the answers the window holds
+//! (the last status, diagnostics, catalogue and inventory, and its local checks of the vendor runtimes), redacted.
+//! The card never writes or copies the advice report: that one names the PC's programs, and its redaction does not
+//! cover them.
+//!
+//! "Save the report" renders the text on a worker thread and writes it into the user's Documents folder as a new
+//! file `perfy-hardware-report-<local date>-<time>.md`; a taken name gets `-2`, `-3`, ... and no file is ever
+//! overwritten ([`perfy_win::outfile::write_new`]). The card then names the file and offers to show it in Explorer.
+//! "Copy the report" ([`copy`]) puts the same text on the clipboard. The copyable command that "Save the report"
+//! replaced failed in PowerShell (a quoted path needs `&` there) and needed Perfy's folder, which is not on PATH.
 
+use crate::cli::hwreport::{Answers, windows_version};
 use crate::cli::redact::Redactor;
-use crate::cli::report::{PREPARING_WAIT, ReportInput, render};
 use crate::ui::app::App;
 use crate::ui::tz::{TimeZone, civil};
 use perfy_model::time::Timestamp;
 use perfy_win::outfile::OutFileError;
+use std::sync::{Arc, Mutex};
 
 /// The button.
 pub const SAVE_REPORT: &str = "Save the report";
@@ -22,27 +27,56 @@ pub const OPEN_FOLDER: &str = "Open the folder";
 /// The accessible name of the state line under the button.
 pub const STATUS_NAME: &str = "Report status";
 
-/// The state line while the service's advice is on its way.
-pub const WRITING: &str = "Writing the report: waiting for the service's advice";
+/// The state line while the report is built.
+pub const WRITING: &str = "Writing the report";
 
 /// The state line without a connection.
-pub const NOT_CONNECTED: &str = "Not saved: the service is not connected, and the report is built from its advice \
-                                 and status. Try again when the top bar reads \"Service running\".";
+pub const NOT_CONNECTED: &str = "Not saved: the service is not connected, and the report is built from its answers. \
+                                 Try again when the top bar reads \"Service running\".";
 
-/// The state line when the service keeps preparing its first advice.
-pub const STILL_PREPARING: &str =
-    "Not saved: the service is still preparing its advice. Try again in a minute.";
+/// The state line when the report could not be built.
+pub const NOT_BUILT: &str = "Not saved: the report could not be built.";
 
 /// How many names are tried before the report gives up (`-2` to `-99`).
 const MAX_NAMES: u32 = 99;
+
+/// The longest report that "Copy the report" copies, in characters: a GitHub issue's text holds 65,536, and the
+/// rest of the form needs room.
+pub const COPY_LIMIT: usize = 60_000;
 
 /// A report written to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedReport {
     /// The full path, for Explorer.
     pub path: String,
-    /// What the card shows: "Documents\perfy-report-2026-10-15-220412.md" (no user folder on the screen).
+    /// What the card shows: "Documents\perfy-hardware-report-2026-10-15-220412.md" (no user folder on the screen).
     pub shown: String,
+}
+
+/// The text a worker thread builds, taken once by [`poll`]; `Err` when the worker failed.
+#[derive(Debug, Clone, Default)]
+pub struct Pending(Arc<Mutex<Option<Result<String, String>>>>);
+
+impl Pending {
+    fn set(&self, text: Result<String, String>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+    }
+
+    fn take(&self) -> Option<Result<String, String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, other: &Pending) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The state of the button.
@@ -50,21 +84,21 @@ pub struct SavedReport {
 pub enum ReportSave {
     #[default]
     Idle,
-    /// The click asked the service for its advice at `since` (UI clock); the report is written when it comes.
+    /// The click started a worker that builds the report; it is written when the worker is done.
     Waiting {
-        since: Timestamp,
+        text: Pending,
     },
     Saved(SavedReport),
     /// Why nothing was saved, in words.
     Failed(String),
 }
 
-/// The file name of a report written at `now`, without its extension: `perfy-report-2026-10-15-220412`, in local
-/// time.
+/// The file name of a report written at `now`, without its extension: `perfy-hardware-report-2026-10-15-220412`,
+/// in local time.
 pub fn file_base(zone: &TimeZone, now: Timestamp) -> String {
     let c = civil(zone.to_local_us(now.micros()));
     format!(
-        "perfy-report-{:04}-{:02}-{:02}-{:02}{:02}{:02}",
+        "perfy-hardware-report-{:04}-{:02}-{:02}-{:02}{:02}{:02}",
         c.year, c.month, c.day, c.hour, c.minute, c.second
     )
 }
@@ -132,71 +166,112 @@ pub fn documents_dir() -> Result<String, String> {
     Ok(dir)
 }
 
-/// The click on [`SAVE_REPORT`]: asks the service for its advice (unless a request is in flight) and waits for it.
-pub fn start(app: &mut App) {
+/// What an answer the window has not received yet says in the report.
+pub const NO_ANSWER: &str = "the window has no answer from the service yet";
+
+/// The answers the window holds, as the hardware report reads them: the last status, diagnostics, catalogue and
+/// inventory of the model, the AMD and NVIDIA runtimes of its local checks (`None` until they ran), the Windows
+/// version. An answer the window has not received is said as such, in words.
+pub fn answers(app: &App) -> Answers {
+    let model = &app.model;
+    Answers {
+        status: model
+            .status
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| NO_ANSWER.to_owned()),
+        diagnostics: model
+            .diagnostics
+            .clone()
+            .ok_or_else(|| NO_ANSWER.to_owned()),
+        series: Ok(model.series.values().map(|i| i.desc.clone()).collect()),
+        inventory: model
+            .inventory
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| NO_ANSWER.to_owned()),
+        runtimes: app.local_facts.as_ref().map(|f| f.runtimes.clone()),
+        nvml: app.local_facts.as_ref().map(|f| f.nvml.clone()),
+        windows: windows_version(),
+        connected: model.is_connected(),
+    }
+}
+
+/// The hardware report of the window's answers, redacted: what `perfy report --hardware` writes for them.
+fn render(answers: &Answers, generated: Timestamp) -> String {
+    let redactor = Redactor::from_env();
+    answers.render(
+        generated,
+        &perfy_model::build::version_text(),
+        Some(&redactor),
+    )
+}
+
+/// What "Copy the report" did, for the line under the button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copied {
+    /// The report of this many characters is on the clipboard.
+    Done(usize),
+    /// The report has this many characters, more than [`COPY_LIMIT`]: nothing was copied.
+    TooLong(usize),
+}
+
+/// The click on "Copy the report": the hardware report, redacted, on the clipboard unless it is longer than
+/// [`COPY_LIMIT`] characters (an issue's text is limited), in which case nothing is copied.
+pub fn copy(app: &App, ctx: &egui::Context) -> Copied {
+    let text = render(&answers(app), app.clock.now_utc());
+    let chars = text.chars().count();
+    if chars > COPY_LIMIT {
+        return Copied::TooLong(chars);
+    }
+    ctx.copy_text(text);
+    Copied::Done(chars)
+}
+
+/// The click on [`SAVE_REPORT`]: builds the report on a worker thread (the window keeps drawing) and waits for it.
+pub fn start(app: &mut App, ctx: &egui::Context) {
     if !app.model.is_connected() {
         app.report = ReportSave::Failed(NOT_CONNECTED.to_owned());
         return;
     }
-    if !app.advice.is_pending() {
-        crate::ui::pages::advice::request(app);
+    let generated = app.clock.now_utc();
+    let answers = answers(app);
+    let text = Pending::default();
+    let (worker, repaint) = (text.clone(), ctx.clone());
+    let spawned = std::thread::Builder::new()
+        .name("perfy-hardware-report".to_owned())
+        .spawn(move || {
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render(&answers, generated)
+            }))
+            .map_err(|_| NOT_BUILT.to_owned());
+            worker.set(built);
+            repaint.request_repaint();
+        });
+    if spawned.is_err() {
+        // No thread: build it here rather than not at all.
+        text.set(Ok(render(&self::answers(app), generated)));
     }
-    app.report = ReportSave::Waiting {
-        since: app.clock.now_utc(),
-    };
+    app.report = ReportSave::Waiting { text };
     poll(app);
 }
 
-/// Called once per frame by the shell: writes the report once the advice answered, or says why it cannot.
+/// Called once per frame by the shell: writes the report once the worker built it.
 pub fn poll(app: &mut App) {
-    let ReportSave::Waiting { since } = app.report else {
+    let ReportSave::Waiting { text } = app.report.clone() else {
         return;
     };
-    if !app.model.is_connected() {
-        app.report = ReportSave::Failed(NOT_CONNECTED.to_owned());
-        return;
-    }
-    if app.advice.is_pending() {
-        return;
-    }
-    if app.advice.is_preparing() {
-        // The shell asks again while the service prepares (ADVICE-BG), within `perfy report`'s own wait.
-        let waited = app.clock.now_utc().micros_since(since);
-        if waited > i64::try_from(PREPARING_WAIT.as_micros()).unwrap_or(i64::MAX) {
-            app.report = ReportSave::Failed(STILL_PREPARING.to_owned());
-        }
-        return;
-    }
-    match &app.advice.data {
-        Some(Ok(reply)) => {
-            let reply = reply.clone();
-            app.report = save(app, &reply);
-        }
-        Some(Err(e)) => {
-            app.report = ReportSave::Failed(format!(
-                "Not saved: the service gave no advice: {}",
-                e.cause_text()
-            ));
-        }
-        None => crate::ui::pages::advice::request(app),
+    match text.take() {
+        None => {}
+        Some(Ok(text)) => app.report = save(app, &text),
+        Some(Err(why)) => app.report = ReportSave::Failed(why),
     }
 }
 
-/// Renders the redacted report from `advice` and the last status and writes it ([`crate::ui::local::Local`]).
-fn save(app: &mut App, advice: &perfy_wire::advice::AdviceReply) -> ReportSave {
-    let now = app.clock.now_utc();
-    let redactor = Redactor::from_env();
-    let text = render(&ReportInput {
-        advice,
-        status: app.model.status.as_ref(),
-        inventory: app.model.inventory.as_ref().and_then(Option::as_ref),
-        generated: now,
-        version: &perfy_model::build::version_text(),
-        redactor: Some(&redactor),
-        declines: &app.view.advice_declined,
-    });
-    let base = file_base(&app.zone, now);
-    match app.local.save_report(&base, &text) {
+/// Writes the report `text` ([`crate::ui::local::Local`]).
+fn save(app: &mut App, text: &str) -> ReportSave {
+    let base = file_base(&app.zone, app.clock.now_utc());
+    match app.local.save_report(&base, text) {
         Ok(saved) => ReportSave::Saved(saved),
         Err(e) => ReportSave::Failed(format!("Not saved: {e}")),
     }
@@ -219,7 +294,10 @@ mod tests {
         let zone = TimeZone::by_windows_name("W. Europe Standard Time");
         // 2026-10-15T20:04:12Z is 22:04:12 in Berlin (summer time).
         let t = Timestamp::from_secs(1_792_094_652);
-        assert_eq!(file_base(&zone, t), "perfy-report-2026-10-15-220412");
+        assert_eq!(
+            file_base(&zone, t),
+            "perfy-hardware-report-2026-10-15-220412"
+        );
         assert_eq!(file_name("perfy-report-x", 1), "perfy-report-x.md");
         assert_eq!(file_name("perfy-report-x", 3), "perfy-report-x-3.md");
     }

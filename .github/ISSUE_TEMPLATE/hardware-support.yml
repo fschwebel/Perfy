@@ -1,0 +1,40 @@
+name: Hardware support
+description: Perfy does not support a component of this computer, or only in part
+title: "Hardware support: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping Perfy support more hardware. The hardware report below is the only thing this form needs.
+
+        1. In Perfy, open Components, scroll to the Hardware support card and press "Copy the report". If the card says
+           the report is too long to copy, press "Save the report" and attach the file it writes to your Documents
+           folder instead. `perfy report --hardware` writes the same report from a terminal.
+        2. Paste it in the first box, and read it before you send it.
+
+        The report holds the hardware of this computer, the state of each of Perfy's sources and the versions of the
+        vendor runtimes, with no program names and no activity. It leaves out user and computer names, profile paths,
+        e-mail addresses, SIDs, UUIDs, MAC addresses, network adapter names and every part of the inventory that is
+        not hardware.
+  - type: textarea
+    id: report
+    attributes:
+      label: Hardware report
+      description: Paste the whole report that "Copy the report" copied, starting with "# Perfy hardware report".
+      placeholder: "# Perfy hardware report"
+    validations:
+      required: true
+  - type: textarea
+    id: missing
+    attributes:
+      label: What is missing or wrong
+      description: The component, what Perfy shows for it now, and what you expected. For example, "the board's fans are not read" or "the GPU says Partial".
+    validations:
+      required: false
+  - type: checkboxes
+    id: read
+    attributes:
+      label: Before sending
+      options:
+        - label: I read the report before sending it
+          required: true

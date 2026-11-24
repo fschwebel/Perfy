@@ -8,7 +8,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Perfy version: 0.1.0-test; classifier version: 1
 - Inventory: taken 2026-10-04T11:00:00Z
 - Coverage: labels over the last 30 days: 75600 labelled active seconds on 6 days, 20 sessions, 9 episodes
-- Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
+- Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases); program names are kept, so read the report before you share it
 - Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed checks, checks waiting for data and declined items; checks that do not apply to this PC are left out
 
 ## To act on
