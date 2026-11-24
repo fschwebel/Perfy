@@ -6,9 +6,9 @@ it does not say which sensor chip the board has, and its network part is redacte
 "Save the report" writes the advice report, which names the PC's programs, for a public issue. Proposed: one copy of
 the whole hardware report for the issue body, and additions in three cost tiers (HRS-1 to HRS-9).
 
-Status: review note, 2026-11-24, on 0.2.1039 (ce974a9c). Two decisions are open: HW-CARD (HRS-1, which settles
-D-HR2/U23) and HW-CONTENT (which of HRS-2 to HRS-8 to build), listed in [PROGRESS.md](../../dev/PROGRESS.md)
-"Pending user actions".
+Status: review note, 2026-11-24, on 0.2.1039 (ce974a9c). Decided the same day (DEC-248): HW-CARD (b) and
+HW-CONTENT (c), built as items 428 to 431 of [PROGRESS.md](../../dev/PROGRESS.md); DEC-248 records where HRS-4,
+HRS-5, HRS-7 and HRS-8 are placed, which section 4 follows.
 
 ## 1. Purpose and method
 
@@ -71,11 +71,11 @@ Noise, in a report meant for hardware:
 | HRS-1 | The card: one "Copy the report" button that puts the whole hardware report on the clipboard for the issue body, and "Save the report" writes the hardware report too. The invitation becomes one step: open an issue, paste, read it before sending. If the report is longer than 60,000 characters, the copy says so and points to the saved file. A hardware-support issue form in the repository asks for the paste. The README and ui.md §3.8.1 follow. Settles D-HR2 (U23). | `perfy.exe` (UI), repository | none (UI only) |
 | HRS-2 | A Readings section: for each hardware series (temperatures, voltages, fans, clocks, power, battery, Wi-Fi signal), the input label, the last value with its unit, and the minimum and maximum over the last 10 minutes (or since the service started). No per-process, frame or workload series. Read over the UI pipe with `QuerySeries`, as `perfy export` does. This makes the report the tester's report that the unchecked states wait for, and gives replay traces real values. | `perfy.exe` (CLI) | none (no service change) |
 | HRS-3 | Scope fixes: add the `battery`, `os` (build, revision, edition) and `sleep` families; move the workload classifier and the collector's own series out of the Sources table into one line; explain "Reads". | `perfy.exe` (CLI) | none |
-| HRS-4 | Network adapters by their driver description, kind (Ethernet, Wi-Fi) and a physical-or-virtual flag (`MIB_IF_ROW2` `HardwareInterface`); the aliases stay redacted. | collector inventory, `perfy-win` | diff review |
-| HRS-5 | The sensor chip's ID at both configuration slots, also when it is not an NCT6687 ("0x2E: 0xD802, 0x4E: no answer"). The reads already happen; no new hardware access. Carried in the `pawnio` detail or a broker event that the report reads. | broker | diff review (privileged code) |
+| HRS-4 | Physical network adapters by their driver description and kind (Ethernet, Wi-Fi), from `MIB_IF_ROW2` `HardwareInterface`; virtual adapters counted, not named, because their description can name the software they belong to; the aliases stay redacted. | collector inventory, `perfy-win` | diff review |
+| HRS-5 | The sensor chip's ID at both configuration slots, also when it is not an NCT6687 ("0x2E: 0xD802, 0x4E: no answer"). The reads already happen; no new hardware access. Carried by a broker event in the Application log, which the report reads. | broker | diff review (privileged code) |
 | HRS-6 | Platform PCI IDs: host bridge, LPC or ISA bridge and SMBus controller, as vendor:device and revision (SetupAPI, as a user). | collector inventory, `perfy-win` | diff review |
-| HRS-7 | USB devices of cooler and lighting makers only, by a checked list of vendor IDs: vendor and product ID and product name, never a serial number. | agent, `perfy-win` | diff review |
-| HRS-8 | The versions of PawnIO and its modules, the Ryzen Master SDK and PresentMon in the service's status (HR-7). | wire, collector, broker | diff review, protocol change |
+| HRS-7 | USB devices of cooler and lighting makers only, by a checked list of vendor IDs: vendor and product ID and product name, parsed from hardware IDs, never the instance ID or a serial number. | collector inventory (SetupAPI), `perfy-win` | diff review |
+| HRS-8 | The versions of PawnIO and its modules, the Ryzen Master SDK and PresentMon (HR-7), read from their files as the signed-in user, as for the AMD runtimes. | `perfy.exe` (CLI) | none |
 | HRS-9 | `cargo xtask scrub --report` accepts the new parts: readings carry no identifiers, while USB product names and adapter descriptions are checked like the other free text. | xtask | none |
 
 None of these parts identifies a person. PCI and USB IDs, chip IDs and driver descriptions name hardware models.
