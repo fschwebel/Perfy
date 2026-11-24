@@ -16708,3 +16708,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-23 (item 425): D1's `confirm_action` (fixed: the vendor's tools whenever the vendor is identified;
     `check_action` alike).
+
+### BC-3239 A number derived from history that a partial checkout changes
+
+- **Class**: a value computed from the repository's history (a commit count, the commits since a release) is taken
+  from whatever history the checkout holds, so a shallow or partial clone gives a smaller, valid-looking value.
+- **Seen in**: item 437 (2026-11-24): a package rebuilt from a shallow clone of the published tree was numbered 0.2.1,
+  the number of an earlier release, because `msi::commits_this_month` counted the one commit the clone held.
+- **Search**: every `git rev-list`, `git log` and `git describe` of `xtask`: `commits_this_month` (the version of
+  `cargo xtask msi` and of `changelog --draft`, both through it, now refused on a shallow clone); `changelog`'s
+  commits since the previous release (reads releases.tsv's commit, which a shallow clone lacks: git fails, no wrong
+  value); `snapshot` (runs on the full development repository only). The build commit stamp (`git rev-parse HEAD`)
+  is right in any clone.
+- **Regression test**: `xtask` `msi::tests::the_commit_count_is_the_months_commits_reachable_from_head`.
+- **Instances**:
+  - 2026-11-24 (item 437): `msi::commits_this_month` (fixed: `refuse_shallow`).

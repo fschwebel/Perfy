@@ -390,6 +390,7 @@ pub fn dev_version(workspace: &str, now_secs: u64, commits: u32) -> Result<Strin
 /// The commits reachable from `HEAD` whose committer date falls in the UTC month of `now_secs` (287): `git rev-list
 /// --count --since=<the month's first second> HEAD`.
 pub fn commits_this_month(repo: &Path, now_secs: u64) -> Result<u32, String> {
+    refuse_shallow(repo)?;
     let (year, month, _) = crate::changelog::civil(now_secs);
     let since = format!("--since={year:04}-{month:02}-01T00:00:00Z");
     let out = crate::gitcmd::git(repo)
@@ -406,6 +407,29 @@ pub fn commits_this_month(repo: &Path, now_secs: u64) -> Result<u32, String> {
         .trim()
         .parse::<u32>()
         .map_err(|e| format!("git rev-list count: {e}"))
+}
+
+/// Item 437: refuses a shallow clone. Its history stops at the clone's depth, so [`commits_this_month`] counts too
+/// few commits and the version reads as an earlier release: a package rebuilt from a `git clone --depth 1` of the
+/// published tree was numbered 0.2.1, the number of the release of 2026-11-12.
+pub fn refuse_shallow(repo: &Path) -> Result<(), String> {
+    let out = crate::gitcmd::git(repo)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .output()
+        .map_err(|e| format!("git rev-parse: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-parse: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if String::from_utf8_lossy(&out.stdout).trim() == "true" {
+        return Err("this checkout is a shallow clone, so the month's commit count, and with it the version, would \
+                    be wrong (it would read as an earlier release); fetch the full history first: git fetch \
+                    --unshallow"
+            .to_owned());
+    }
+    Ok(())
 }
 
 /// [`dev_version`] of the repository's `HEAD` plus `ahead` commits not made yet: 0 for the packaged commit, 1 for the
@@ -1405,6 +1429,27 @@ mod tests {
             dev_version_in(&dir, "0.1.0", nov + 14 * 86_400, 1).unwrap(),
             "0.2.3"
         );
+        // Item 437: a shallow clone of the same history (one commit) is refused, not counted as 0.2.1.
+        let shallow =
+            std::env::temp_dir().join(format!("perfy-version-shallow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shallow);
+        let url = format!("file:///{}", dir.to_string_lossy().replace('\\', "/"));
+        let parent = std::env::temp_dir();
+        git(
+            &parent,
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &url,
+                &shallow.to_string_lossy(),
+            ],
+            None,
+        );
+        let refused = commits_this_month(&shallow, nov + 14 * 86_400).unwrap_err();
+        assert!(refused.contains("shallow clone"), "{refused}");
+        let _ = std::fs::remove_dir_all(&shallow);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
