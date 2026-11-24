@@ -46,11 +46,11 @@ pub fn too_long(chars: usize) -> String {
 /// removes (`cli::redact::CLASSES` and the inventory scope, `cli::hwreport::HARDWARE_ONLY`); the report holds no
 /// program names and no readings.
 pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, open an \
-                              issue with the \"Hardware support\" form on Perfy's GitHub project page, paste the \
-                              report that \"Copy the report\" copies, and read it before you send it. If the report \
-                              is too long to paste, attach the file that \"Save the report\" writes to your \
-                              Documents folder instead. The report holds the hardware, the state of each source \
-                              and the vendor runtimes' versions, with no program names and no activity. It leaves \
+                              issue with the \"Hardware support\" form on Perfy's GitHub project page and paste the \
+                              report that \"Copy the report\" copies. If the report is too long to paste, attach \
+                              the file that \"Save the report\" writes to your Documents folder instead. The report \
+                              holds the hardware, the state of each source and the vendor runtimes' versions, with \
+                              no program names and no activity. It leaves \
                               out user and computer names, profile paths, e-mail addresses, SIDs, UUIDs, MAC \
                               addresses, network adapter names and every part of the inventory that is not \
                               hardware.";

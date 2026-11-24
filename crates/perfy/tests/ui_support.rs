@@ -455,8 +455,10 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
             invitation.contains(&format!("\"{COPY_REPORT}\""))
                 && invitation.contains(&format!("\"{SAVE_REPORT}\""))
         );
+        // 2026-11-25: the report is redacted and too long to read through before each issue, so the invitation does
+        // not ask for it.
         assert!(
-            invitation.contains("read it before you send it")
+            !invitation.contains("read it before")
                 && invitation.contains("no program names and no activity")
                 && invitation.contains("network adapter names")
         );
@@ -1707,28 +1709,35 @@ fn save_the_report_writes_the_hardware_report_with_no_program_name() {
     }
 }
 
-/// DEC-248: the issue form the card's invitation names: it is called "Hardware support", asks for the pasted report
-/// in a required textarea, and for the required confirmation "I read the report before sending it"; the buttons it
-/// tells to press are the card's.
+/// DEC-248: the issue form the card's invitation names: it is called "Hardware support", opens by saying that a report
+/// is the only way Perfy supports more hardware because it has no telemetry, asks for the pasted report in a required
+/// textarea and for nothing else that is required (its "I read the report" box was removed on 2026-11-25: the form
+/// asks the reader to read the report in its text); the buttons it tells to press are the card's.
 #[test]
-fn the_hardware_support_issue_form_asks_for_the_report_and_its_reading() {
+fn the_hardware_support_issue_form_says_why_and_asks_only_for_the_report() {
     let form = include_str!("../../../.github/ISSUE_TEMPLATE/hardware-support.yml");
     assert!(form.starts_with("name: Hardware support\n"), "{form}");
     assert!(INVITATION.contains("\"Hardware support\" form"));
-    let report = form
-        .split("- type: ")
+    let blocks: Vec<&str> = form.split("- type: ").collect();
+    let intro = blocks
+        .iter()
+        .find(|b| b.starts_with("markdown"))
+        .expect("an opening text");
+    assert!(
+        intro.contains("the only way Perfy can support more hardware")
+            && intro.contains("Perfy has no telemetry"),
+        "{intro}"
+    );
+    let report = blocks
+        .iter()
         .find(|b| b.starts_with("textarea") && b.contains("id: report"))
         .expect("a textarea for the report");
     assert!(report.contains("required: true"), "{report}");
-    let confirm = form
-        .split("- type: ")
-        .find(|b| b.starts_with("checkboxes"))
-        .expect("a checkbox");
     assert!(
-        confirm.contains("- label: I read the report before sending it")
-            && confirm.contains("required: true"),
-        "{confirm}"
+        !blocks.iter().any(|b| b.starts_with("checkboxes")),
+        "{form}"
     );
+    assert_eq!(form.matches("required: true").count(), 1, "{form}");
     for button in [COPY_REPORT, SAVE_REPORT] {
         assert!(form.contains(&format!("\"{button}\"")), "{button}");
     }

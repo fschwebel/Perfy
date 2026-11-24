@@ -5,12 +5,15 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for helping Perfy support more hardware. The hardware report below is the only thing this form needs.
+        **A report like this one is the only way Perfy can support more hardware.** Perfy has no telemetry: it never
+        sends anything about your computer, and everything it measures stays on it. So Perfy only learns about a
+        board, a graphics card, a cooler or a laptop that it does not read yet when someone sends its report. It
+        takes a minute, and it helps everyone with the same hardware.
 
         1. In Perfy, open Components, scroll to the Hardware support card and press "Copy the report". If the card says
            the report is too long to copy, press "Save the report" and attach the file it writes to your Documents
            folder instead. `perfy report --hardware` writes the same report from a terminal.
-        2. Paste it in the first box, and read it before you send it.
+        2. Paste it in the first box.
 
         The report holds the hardware of this computer, the state of each of Perfy's sources and the versions of the
         vendor runtimes, with no program names and no activity. It leaves out user and computer names, profile paths,
@@ -31,10 +34,3 @@ body:
       description: The component, what Perfy shows for it now, and what you expected. For example, "the board's fans are not read" or "the GPU says Partial".
     validations:
       required: false
-  - type: checkboxes
-    id: read
-    attributes:
-      label: Before sending
-      options:
-        - label: I read the report before sending it
-          required: true

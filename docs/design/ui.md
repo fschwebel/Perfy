@@ -1854,13 +1854,16 @@ Rules per component:
   file." It replaced "Copy these lines", which copied the card's rows only.
 - Invitation, last in the card, as one step: open an issue with the "Hardware support" form on Perfy's GitHub project
   page (named in words: no link, the window has no network), paste the report that "Copy the report" copies (or, when
-  it is too long, attach the file that "Save the report" writes), and read it before sending it. It says what the
+  it is too long, attach the file that "Save the report" writes). It says what the
   report holds (the hardware, the state of each source and the vendor runtimes' versions, with no program names and no
   activity) and what it leaves out, each part checked against `cli::hwreport::render`: user and computer names,
   profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses and interface aliases (`cli::redact::CLASSES`, the
   invitation says network adapter names), the adapters' interface identifiers, and every inventory family that is not
   hardware (`HARDWARE_ONLY`: counted by name, not listed). The form is `.github/ISSUE_TEMPLATE/hardware-support.yml`:
-  the pasted report (required), what is missing or wrong, and the required box "I read the report before sending it".
+  it opens by saying that a report is the only way Perfy supports more hardware, as Perfy has no telemetry and sends
+  nothing about the computer; then the pasted report (required) and what is missing or wrong (2026-11-25: its
+  required box "I read the report before sending it" is removed, and neither the form nor the card asks the
+  reader to read the report through: it is redacted, and too long to read before each issue).
   "Save the report" (HW-REPORT-BUTTON, decided 2026-10-15; `ui::report_save`) writes the same hardware report, never the
   advice report: that one names the PC's programs (games and tools, with their shares of GPU time), and its redaction
   does not cover program names. The window builds the text on a worker thread from the answers it holds (no request to
