@@ -5,11 +5,11 @@ D16 Drive health: advised (Warning, free, confidence high)
   On the WDC WD60EZAZ-00SF3B0 drive (D:), the count of reallocated sectors (sectors the drive replaced with spare ones after errors) rose 2 times in the last 30 days, to 24, the last time on 2026-10-02: Backblaze, which records the health of many thousands of its hard disks, found one of five such error counts, this one among them, above zero on 77 % of its drives that failed and on 4 % of those still working. The WD_BLACK SN850X 2000GB drive (C:) reported at its latest reading, on 2026-10-04 12:00 UTC, that its spare capacity, which replaces worn-out blocks, has fallen below the threshold its maker set (8.0 % spare left): the drive raises this critical warning about its own health, as the NVMe specification defines it. Confidence high: the error counts and warnings are read from the drives themselves.
   Evidence:
     - inventory disk.1.volumes: D:
-    - telemetry disk.reallocated of WDC WD60EZAZ-00SF3B0: 8 on 2026-09-14, 24 on 2026-10-04; 2 rises in the last 30 days
-    - telemetry disk.pending of WDC WD60EZAZ-00SF3B0: 0 on 2026-09-14, 0 on 2026-10-04; 0 rises in the last 30 days
-    - telemetry disk.uncorrectable of WDC WD60EZAZ-00SF3B0: 0 on 2026-09-14, 0 on 2026-10-04; 0 rises in the last 30 days
+    - telemetry disk.reallocated of WDC WD60EZAZ-00SF3B0: 8 on 2026-09-14, 24 on 2026-10-04; 2 rises in the 20 days of readings
+    - telemetry disk.pending of WDC WD60EZAZ-00SF3B0: 0 on 2026-09-14, 0 on 2026-10-04; 0 rises in the 20 days of readings
+    - telemetry disk.uncorrectable of WDC WD60EZAZ-00SF3B0: 0 on 2026-09-14, 0 on 2026-10-04; 0 rises in the 20 days of readings
     - inventory disk.0.volumes: C:
-    - telemetry disk.media_errors of WD_BLACK SN850X 2000GB: 0 on 2026-09-14, 0 on 2026-10-04; 0 rises in the last 30 days
+    - telemetry disk.media_errors of WD_BLACK SN850X 2000GB: 0 on 2026-09-14, 0 on 2026-10-04; 0 rises in the 20 days of readings
     - telemetry disk.critical_warning of WD_BLACK SN850X 2000GB: 0x01 at 2026-10-04 12:00 UTC
     - telemetry disk.spare of WD_BLACK SN850X 2000GB: 8.0 % at 2026-10-04 12:00 UTC
     - telemetry disk.wear of WD_BLACK SN850X 2000GB: 41 % at 2026-10-04 12:00 UTC

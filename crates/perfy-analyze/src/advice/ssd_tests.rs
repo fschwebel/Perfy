@@ -214,6 +214,72 @@ fn a_one_off_fill_is_not_judged() {
     assert_eq!(run(&ssd(), &telemetry(moved)).state, State::Ok);
 }
 
+/// 432 (BC-3236): a drive read on one day, full on it, is not "a one-off": a fill that has just begun looks the same.
+/// The former code answered "is 94 % full, but only on 1 day so far" and Ok.
+#[test]
+fn a_drive_observed_on_one_day_waits_instead_of_being_called_a_one_off() {
+    let item = run(&ssd(), &telemetry(vec![d(0, 0.94, 8, 120.0)]));
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(item.confidence.is_none() && !item.concludes());
+    assert_eq!(
+        item.summary,
+        "The Fixture QLC SSD 2TB drive (D:) is 94 % full on 2026-10-01, but it was observed on 1 day only, too few \
+         to tell a one-off fill from a lasting one: the slowdown of a nearly full SSD cannot be judged yet."
+    );
+    assert_eq!(
+        item.missing,
+        ["waiting for data: 1 day of fill readings of Fixture QLC SSD 2TB (at least 7 days)"]
+    );
+    assert_plain(&item);
+}
+
+/// 432: the minimum is 7 observed days; a real one-off (many observed days, full on one) is as before.
+#[test]
+fn a_one_off_needs_seven_observed_days_and_is_unchanged_from_there() {
+    let observed = |n: i64| {
+        let mut days: Vec<DriveDay> = (0..n - 1).map(|i| d(i, 0.60, 3, 480.0)).collect();
+        days.push(d(n - 1, 0.94, 8, 120.0));
+        run(&ssd(), &telemetry(days))
+    };
+    let six = observed(6);
+    assert_eq!(six.state, State::InsufficientEvidence, "{}", six.summary);
+    assert!(
+        six.summary.contains("observed on 6 days only"),
+        "{}",
+        six.summary
+    );
+    let seven = observed(7);
+    assert_eq!(seven.state, State::Ok, "{}", seven.summary);
+    assert!(
+        seven
+            .summary
+            .contains("is 94 % full on 2026-10-07, but only on 1 day so far"),
+        "{}",
+        seven.summary
+    );
+}
+
+/// 432: a level read in the last 24 h needs no date; a newest day's highest names its day, in the summary as in the
+/// evidence.
+#[test]
+fn a_level_that_is_not_from_the_last_24_hours_names_its_day() {
+    let days: Vec<DriveDay> = (0..14).map(|n| d(n, 0.95, 4, 120.0)).collect();
+    let mut recent = telemetry(days.clone());
+    recent.drive_writes[0].latest_fill = latest(0.90);
+    assert!(
+        !run(&ssd(), &recent).summary.contains(" on 2026-10-14"),
+        "{}",
+        run(&ssd(), &recent).summary
+    );
+    assert!(
+        run(&ssd(), &telemetry(days))
+            .summary
+            .contains("is 95 % full on 2026-10-14, and"),
+        "{}",
+        run(&ssd(), &telemetry(vec![])).summary
+    );
+}
+
 #[test]
 fn the_threshold_is_lower_on_a_drive_the_inventory_names_qlc() {
     let mut days: Vec<DriveDay> = (0..10).map(|n| d(n, 0.50, 3, 480.0)).collect();
@@ -243,9 +309,9 @@ fn a_drive_full_since_its_first_recorded_day_is_advised_with_low_confidence() {
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert_eq!(item.confidence, Some(ConfidenceClass::Low));
     for part in [
-        "The Fixture QLC SSD 2TB drive (D:) is 85 % full, and its long writes (50 MB/s or more for at least 2 \
-         min) ran at a median of 120 MB/s over 56 min in total on 14 days at 85 % full; no day at most 65 % full \
-         was recorded to compare them with",
+        "The Fixture QLC SSD 2TB drive (D:) is 85 % full on 2026-10-14, and its long writes (50 MB/s or more for at \
+         least 2 min) ran at a median of 120 MB/s over 56 min in total on 14 days at 85 % full; no day at most 65 % \
+         full was recorded to compare them with",
         "most TLC and QLC SSDs write fast into a cache",
         "Confidence low: no slowdown was measured",
     ] {
@@ -567,7 +633,7 @@ fn a_drive_judged_fine_is_not_named_as_one_that_cannot_be_judged() {
     assert!(
         item.summary.ends_with(
             ": the slowdown of a nearly full SSD cannot be judged yet. The Fixture TLC SSD 1TB drive (E:) is 40 % \
-             full: no slowdown from the fill level."
+             full on 2026-10-01: no slowdown from the fill level."
         ),
         "{}",
         item.summary

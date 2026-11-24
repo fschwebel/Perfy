@@ -16723,3 +16723,41 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `xtask` `msi::tests::the_commit_count_is_the_months_commits_reachable_from_head`.
 - **Instances**:
   - 2026-11-24 (item 437): `msi::commits_this_month` (fixed: `refuse_shallow`).
+
+### BC-3236 A verdict that nothing happened, over a window that was not observed
+
+- **Class**: a summary or an evidence line says an event did not happen in a window ("never weak", "no error count
+  rose in the last 30 days", "no game ran ... in the last 30 days", "ran on battery most of the time", "over 1 day") with
+  no minimum on what was observed, and names the nominal window or a rounded-up one instead of the time covered.
+- **Seen in**: item 432 (2026-11-24): a report from a PC whose service had run about 75 s put D7 and D16 under "All
+  good".
+- **Search**: every Ok, Fine or watched summary and every evidence line that states a window in `perfy-analyze`
+  `advice` (list in the item's report); the minimums are in advisor.md section 12.7 rule (e).
+- **Regression test**: `perfy-analyze` `tests/advice.rs`
+  `a_pc_observed_for_seconds_gets_no_verdict_over_a_window_it_did_not_observe`, and the per-rule boundary tests.
+- **Instances**:
+  - 2026-11-24 (item 432): D7, D16, D13 (game and battery), the D2 SoC voltage note and the stability watch summary
+    (fixed).
+
+### BC-3237 A "one-off" or recent level stated without the days observed or its date
+
+- **Class**: a classification that needs time to be told (a fill that is "only on 1 day so far") is made on a drive
+  observed on fewer days than the classification needs; a level that is not from the last 24 h is stated without its day.
+- **Seen in**: item 432: D11 on a drive read on one day; D11's summary with the newest day's highest and no date.
+- **Search**: the classifications of `ssd.rs` (`FULL_DAYS_MIN`, `LONG_WRITE_MINUTES_MIN`), `system_volume.rs`
+  (named "at the latest readings" with the minute: fine), `wired_link.rs` and `power_settings.rs` (latest readings with
+  their minute: fine).
+- **Regression test**: `perfy-analyze` `ssd_tests` `a_one_off_needs_seven_observed_days_and_is_unchanged_from_there`.
+- **Instances**:
+  - 2026-11-24 (item 432): D11 (fixed).
+
+### BC-3238 Report lines for inputs that do not apply to the PC
+
+- **Class**: the report's appendix lists an input of a vendor or a part the PC does not have (the SoC voltage of an AMD
+  processor and the parked flags of a V-Cache CCD on an Intel PC), as "no data".
+- **Seen in**: item 432: the same report, an Intel PC.
+- **Search**: `perfy-collector` `advice_cmd::inputs_text`: the SoC voltage line (2323), the parked flags line (2445),
+  the VRAM peaks line (2436) and the game list line (2453).
+- **Regression test**: none yet (found, not fixed: outside the track's crate).
+- **Instances**:
+  - 2026-11-24 (item 432): the four lines above (open).

@@ -40,6 +40,13 @@ use perfy_model::time::Timestamp;
 /// rises of its link errors (`rules::D6_RISE_DAYS`): the advice ends this long after the last rise.
 pub const D16_RISE_DAYS: i64 = 30;
 
+/// D16 (432, BC-3236): seconds of readings of an error count before D16 says that none rose: one day. A count is read
+/// every minute, but it rises when the drive meets an error while it is used, and a day is the shortest span that
+/// holds a normal pattern of use (a session of work, a night idle); the pending and uncorrectable counts can also
+/// fall back to 0, so a count at 0 now does not say that it was 0 throughout. Below it the item still says what is
+/// known at once, the warning bits and the endurance now, and waits for the rest [P].
+pub const D16_OBSERVED_MIN_SECONDS: u64 = 86_400;
+
 /// NVMe critical warning bit 0: the available spare fell below its threshold.
 const SPARE_LOW: u32 = 0x01;
 /// Bit 1: a temperature above an over-temperature threshold or below an under-temperature one.
@@ -235,6 +242,39 @@ struct Found {
     facts: Vec<String>,
     /// Whether any reading of the drive could be used.
     read: bool,
+    /// 432: the shortest span, in seconds, over which one of its error counts was read (capped at the rise window);
+    /// `None` without an error count.
+    counted_over: Option<u64>,
+}
+
+/// 432 (BC-3236): the seconds between the first and the last reading of a count, at most the rise window.
+fn read_seconds(c: &CounterSpan) -> u64 {
+    let cap = D16_RISE_DAYS.saturating_mul(86_400);
+    let secs = c.last_at.micros_since(c.first_at).max(0) / 1_000_000;
+    u64::try_from(secs.min(cap)).unwrap_or(0)
+}
+
+/// 432: the time a count was read over, as the texts name it: "the last 30 days" once the readings cover the rise
+/// window, "the 12 min of readings" otherwise.
+fn read_window(seconds: u64) -> String {
+    if seconds >= u64::try_from(D16_RISE_DAYS.saturating_mul(86_400)).unwrap_or(u64::MAX) {
+        format!("the last {D16_RISE_DAYS} days")
+    } else {
+        format!("the {} of readings", read_span_text(seconds))
+    }
+}
+
+/// 432: "12 min", "20 h", "7 days": hours up to two days, whole days after.
+fn read_span_text(seconds: u64) -> String {
+    if seconds < 2 * 86_400 {
+        words::duration(seconds)
+    } else {
+        words::count(
+            usize::try_from(seconds / 86_400).unwrap_or(usize::MAX),
+            "day",
+            "days",
+        )
+    }
 }
 
 /// D16 on one drive named `name`.
@@ -245,10 +285,12 @@ fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>) -> Found {
             continue;
         };
         f.read = true;
+        let over = read_seconds(c);
+        f.counted_over = Some(f.counted_over.map_or(over, |o| o.min(over)));
         evidence.push(Evidence::telemetry(
             &format!("{} of {}", count.series(), d.model),
             format!(
-                "{} on {}, {} on {}; {} in the last {D16_RISE_DAYS} days",
+                "{} on {}, {} on {}; {} in {}",
                 c.first,
                 Date::of(c.first_at),
                 c.last,
@@ -257,7 +299,8 @@ fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>) -> Found {
                     usize::try_from(c.rises).unwrap_or(usize::MAX),
                     "rise",
                     "rises"
-                )
+                ),
+                read_window(over)
             ),
         ));
         let last_rise = Date::of(c.last_rise_at.unwrap_or(c.last_at));
@@ -285,9 +328,10 @@ fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>) -> Found {
                 )
             } else {
                 format!(
-                    "On {name}, {} is {} and has not risen in the last {D16_RISE_DAYS} days.",
+                    "On {name}, {} is {} and has not risen in {}.",
                     count.name(),
-                    c.last
+                    c.last,
+                    read_window(over)
                 )
             });
         }
@@ -394,6 +438,8 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut warning = false;
     let mut read = 0usize;
+    // 432: the shortest time any error count of any drive was read over.
+    let mut counted_over: Option<u64> = None;
     for d in drives {
         let mut evidence = Vec::new();
         let name = match letters(inv, &d.model, &mut evidence) {
@@ -406,6 +452,10 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             continue;
         }
         read = read.saturating_add(1);
+        counted_over = match (counted_over, f.counted_over) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         item.notes.extend(f.notes);
         if !f.advised.is_empty() {
             warning |= f.warning;
@@ -451,11 +501,39 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         ));
         item.summary = s;
     } else {
-        item.state = State::Ok;
-        item.summary = format!(
-            "No error count rose in the last {D16_RISE_DAYS} days and no drive reports a warning: {}.",
-            and_list(&fine)
-        );
+        match counted_over {
+            // 432 (BC-3236): no error count is read, so no rise is claimed: what holds is the warning state.
+            None => {
+                item.state = State::Ok;
+                item.summary = format!(
+                    "No drive reports a warning at its latest reading: {}.",
+                    and_list(&fine)
+                );
+            }
+            Some(over) if over >= D16_OBSERVED_MIN_SECONDS => {
+                item.state = State::Ok;
+                item.summary = format!(
+                    "No error count rose in {} and no drive reports a warning: {}.",
+                    read_window(over),
+                    and_list(&fine)
+                );
+            }
+            // 432: what holds at once is kept, and the rest waits for more readings.
+            Some(over) => {
+                item.confidence = None;
+                item.why = None;
+                item.missing.push(words::waiting_for_data(
+                    &format!("{} of error count readings", read_span_text(over)),
+                    &words::duration(D16_OBSERVED_MIN_SECONDS),
+                ));
+                item.summary = format!(
+                    "No drive reports a warning at its latest reading: {}. Its error counts were read over {} only, \
+                     too little to tell whether one rises.",
+                    and_list(&fine),
+                    read_span_text(over)
+                );
+            }
+        }
     }
     item
 }

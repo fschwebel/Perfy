@@ -135,12 +135,12 @@ D4 Commit pressure: ok (Info, free, confidence medium)
     1. Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an initial size of at least 29 GiB (29 696 MiB) and a maximum of at least 58 GiB (59 392 MiB): Windows used up to about 30.4 GiB of page file here, and this maximum lets the limit grow as far again. Win+R, SystemPropertiesPerformance, Advanced, Virtual memory, Change: clear Automatically manage paging file size for all drives, select C:, Custom size, enter 29696 as the initial size and 59392 as the maximum (the dialog counts in MB), then Set, OK, and restart.
 
 D7 Network link: ok (Info, free, confidence high)
-  The PC uses Wi-Fi, and the link was never weak while the network limited the PC between 2026-09-04 and 2026-10-04: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  The PC uses Wi-Fi, and the link was never weak while the network limited the PC in 240 h of labelled use on 30 days: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
-    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z, with 240 h of labelled use on 30 days in it
 
 D15 Crashes and restarts: ok (Info, free, confidence high)
   The System log records no stop error, fatal hardware error, unexpected restart or graphics driver reset from 2026-09-04 to 2026-10-04. Confidence high: read from the Windows System log.

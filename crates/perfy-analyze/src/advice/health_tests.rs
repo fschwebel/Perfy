@@ -42,6 +42,14 @@ fn span(first: u64, last: u64, rises: u32) -> CounterSpan {
     }
 }
 
+/// A count read over `seconds` before now, with `rises` rises in the window.
+fn span_over(first: u64, last: u64, rises: u32, seconds: i64) -> CounterSpan {
+    CounterSpan {
+        first_at: Timestamp::from_secs(NOW - seconds),
+        ..span(first, last, rises)
+    }
+}
+
 fn reading(value: f64) -> HealthReading {
     HealthReading { at: ts(0), value }
 }
@@ -214,13 +222,26 @@ fn old_errors_are_watched_and_a_count_back_to_zero_is_a_note() {
         item.summary
     );
     assert!(item.actions.is_empty());
-    let older = eval(vec![sata(span(4, 8, 0))]);
+    // The rise left the window, so the readings go back past it.
+    let older = eval(vec![sata(CounterSpan {
+        first_at: ts(40),
+        ..span(4, 8, 0)
+    })]);
     assert!(
         older
             .summary
             .contains("is 8 and has not risen in the last 30 days."),
         "{}",
         older.summary
+    );
+    // 432: readings that cover less than the window say how long they cover.
+    let young = eval(vec![sata(span(4, 8, 0))]);
+    assert!(
+        young
+            .summary
+            .contains("is 8 and has not risen in the 7 days of readings."),
+        "{}",
+        young.summary
     );
     let mut back = sata(span(0, 0, 0));
     back.pending = Some(span(0, 0, 1));
@@ -238,7 +259,17 @@ fn old_errors_are_watched_and_a_count_back_to_zero_is_a_note() {
 
 #[test]
 fn healthy_drives_pass_and_name_their_wear() {
-    let item = eval(vec![sata(span(0, 0, 0)), nvme(0.0, 1.0, 0.03)]);
+    let long = |count: CounterSpan| CounterSpan {
+        first_at: ts(40),
+        ..count
+    };
+    let mut hdd = sata(span(0, 0, 0));
+    hdd.reallocated = Some(long(span(0, 0, 0)));
+    hdd.pending = Some(long(span(0, 0, 0)));
+    hdd.uncorrectable = Some(long(span(0, 0, 0)));
+    let mut ssd = nvme(0.0, 1.0, 0.03);
+    ssd.media_errors = Some(long(span(0, 0, 0)));
+    let item = eval(vec![hdd, ssd]);
     assert_eq!(item.state, State::Ok);
     assert_eq!(
         item.summary,
@@ -246,6 +277,116 @@ fn healthy_drives_pass_and_name_their_wear() {
          the Fixture NVMe 2TB drive (C:) (3 % of its rated endurance used)."
     );
     plain(&item);
+    // 432: readings over a week say "the 7 days of readings", not the 30 days that were not read.
+    let item = eval(vec![sata(span(0, 0, 0)), nvme(0.0, 1.0, 0.03)]);
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "No error count rose in the 7 days of readings and no drive reports a warning: the Fixture HDD 6TB drive \
+         (D:) and the Fixture NVMe 2TB drive (C:) (3 % of its rated endurance used)."
+    );
+}
+
+/// 432 (BC-3236): error counts read over minutes give no "no error count rose" verdict: the item waits, and says what
+/// holds at once (no warning now) and what was read. The former code answered "No error count rose in the last 30
+/// days" from these readings.
+#[test]
+fn error_counts_read_over_minutes_wait_for_more_readings() {
+    let item = eval(vec![DriveHealth {
+        reallocated: Some(span_over(0, 0, 0, 720)),
+        pending: Some(span_over(0, 0, 0, 720)),
+        uncorrectable: Some(span_over(0, 0, 0, 720)),
+        ..DriveHealth::new("Fixture HDD 6TB", DiskProtocol::Ata)
+    }]);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(item.confidence.is_none() && !item.concludes());
+    assert_eq!(
+        item.summary,
+        "No drive reports a warning at its latest reading: the Fixture HDD 6TB drive (D:). Its error counts were \
+         read over 12 min only, too little to tell whether one rises."
+    );
+    assert_eq!(
+        item.missing,
+        ["waiting for data: 12 min of error count readings (at least 24 h)"]
+    );
+    assert!(!item.summary.contains("30 days"), "{}", item.summary);
+    plain(&item);
+}
+
+/// 432: the minimum is one day of readings, tested on both sides.
+#[test]
+fn a_day_of_readings_is_the_least_that_says_no_count_rose() {
+    let at = |seconds: i64| {
+        eval(vec![DriveHealth {
+            reallocated: Some(span_over(0, 0, 0, seconds)),
+            ..DriveHealth::new("Fixture HDD 6TB", DiskProtocol::Ata)
+        }])
+    };
+    let short = at(86_399);
+    assert_eq!(
+        short.state,
+        State::InsufficientEvidence,
+        "{}",
+        short.summary
+    );
+    let day = at(86_400);
+    assert_eq!(day.state, State::Ok, "{}", day.summary);
+    assert!(
+        day.summary.starts_with(
+            "No error count rose in the 24 h of readings and no drive reports a warning"
+        ),
+        "{}",
+        day.summary
+    );
+}
+
+/// 432: what is known at once is kept while the counts wait: a warning, or a drive worn out, is advised from the
+/// first reading; the shortest span over every drive decides the rest.
+#[test]
+fn a_warning_is_advised_at_once_and_the_shortest_span_decides_the_rest() {
+    let mut worn = nvme(f64::from(RELIABILITY), 0.5, 0.3);
+    worn.media_errors = Some(span_over(0, 0, 0, 60));
+    let item = eval(vec![worn]);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    // A long span on one drive does not cover a short one on another.
+    let mixed = eval(vec![
+        DriveHealth {
+            reallocated: Some(span_over(0, 0, 0, 40 * 86_400)),
+            ..DriveHealth::new("Fixture HDD 6TB", DiskProtocol::Ata)
+        },
+        DriveHealth {
+            media_errors: Some(span_over(0, 0, 0, 600)),
+            ..DriveHealth::new("Fixture NVMe 2TB", DiskProtocol::Nvme)
+        },
+    ]);
+    assert_eq!(
+        mixed.state,
+        State::InsufficientEvidence,
+        "{}",
+        mixed.summary
+    );
+    assert!(
+        mixed.summary.contains("read over 10 min only"),
+        "{}",
+        mixed.summary
+    );
+}
+
+/// 432: a drive with no error count (only the warning and the endurance) claims no rise: the verdict is the warning
+/// state alone.
+#[test]
+fn a_drive_without_error_counts_claims_no_rise() {
+    let item = eval(vec![DriveHealth {
+        critical_warning: Some(reading(0.0)),
+        wear: Some(reading(0.03)),
+        ..DriveHealth::new("Fixture NVMe 2TB", DiskProtocol::Nvme)
+    }]);
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert_eq!(
+        item.summary,
+        "No drive reports a warning at its latest reading: the Fixture NVMe 2TB drive (C:) (3 % of its rated \
+         endurance used)."
+    );
 }
 
 /// AGENTS.md §15: readings no drive reports (NaN, infinities, negative, huge, fractional bits) never fire, never

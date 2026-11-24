@@ -176,6 +176,30 @@ fn stability_watch_runs_for_fourteen_days_after_a_memory_change() {
     );
 }
 
+/// 432 (BC-3236): a System log read only after the change says from when it was read: "since the memory change" would
+/// cover days the log did not.
+#[test]
+fn the_watch_names_the_day_a_late_log_was_read_from() {
+    let late = SystemLog::of_events(
+        Timestamp::from_secs(NOW - DAY),
+        Timestamp::from_secs(NOW),
+        &[],
+    );
+    let item =
+        stability_watch(None, &expo_on(3), Some(&late), Timestamp::from_secs(NOW)).expect("watch");
+    assert_eq!(
+        item.summary,
+        "No System-log error since the log was read from 2026-10-03, after the memory change on 2026-10-01; the \
+         watch runs until 2026-10-15."
+    );
+    let whole = stability_watch(None, &expo_on(3), Some(&quiet()), Timestamp::from_secs(NOW))
+        .expect("watch");
+    assert_eq!(
+        whole.summary,
+        "No System-log error since the memory change on 2026-10-01; the watch runs until 2026-10-15."
+    );
+}
+
 #[test]
 fn stability_watch_alerts_on_whea_errors_in_the_window_only() {
     let log = log_of(&[

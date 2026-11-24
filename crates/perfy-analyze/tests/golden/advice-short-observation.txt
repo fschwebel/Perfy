@@ -1,0 +1,152 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+19 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
+
+D2 Memory profile (EXPO): ok (Info, free, confidence high)
+  Memory runs at 6000 MT/s, its rated speed (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
+  Evidence:
+    - inventory memory.0.part_number: KF560C30BBEK2-64
+    - inventory memory.0.size: 32 GiB
+    - inventory memory.0.configured_speed: 6000 MT/s
+    - derived decoded memory.0.part_number: Kingston DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - inventory memory.1.part_number: KF560C30BBEK2-64
+    - inventory memory.1.size: 32 GiB
+    - inventory memory.1.configured_speed: 6000 MT/s
+    - derived decoded memory.1.part_number: Kingston DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - fact official memory speed of this CPU: 5600 MT/s with 2 modules (AMD product page, as of 2026-10-03, a fixed specification)
+  Notes:
+    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 modules: running it is an overclock.
+
+D3 Smart Access Memory (Resizable BAR): ok (Info, free, confidence high)
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
+  Evidence:
+    - inventory gpu.0.device: 1002:7550
+    - inventory gpu.0.kind: discrete
+    - inventory gpu.0.vram: 16 GiB
+    - inventory gpu.0.resizable_bar: on
+    - inventory gpu.0.bar_max: 16 GiB
+
+D6 SMR hard disk and SATA link: ok (Info, free, confidence high)
+  No known SMR hard disk and no SATA link error. Confidence high: the disk health telemetry holds NVMe drives only, which have no SATA link and are not hard disks.
+
+D8 PATH folder permissions: ok (Info, free, confidence high)
+  Every machine PATH folder is writable by administrators only. Confidence high: the folder permissions are read from Windows.
+  Evidence:
+    - inventory path.entries: 2
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Notes:
+    - Not checked by Perfy yet: loaded hardware-utility drivers with known security flaws (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) and the Windows Installer policies.
+
+D9 Memory slot population: ok (Info, free, confidence medium)
+  The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
+  Evidence:
+    - inventory memory.0.locator: DIMMA2
+    - inventory memory.0.bank: P0 CHANNEL A
+    - inventory memory.1.locator: DIMMB2
+    - inventory memory.1.bank: P0 CHANNEL B
+    - inventory memory.slots: 4
+    - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, empty); DIMMA2 (channel A, populated); DIMMB1 (channel B, empty); DIMMB2 (channel B, populated)
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, a fixed specification; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
+  Notes:
+    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+
+D18 Power settings: ok (Info, free, confidence high)
+  The Balanced plan is active: nothing to change. Perfy has no recent reading of the power mode and Energy saver, so they are not checked. Confidence high: the plan is read from Windows' settings.
+  Evidence:
+    - inventory power.plan: 381b4222-f694-41f0-9685-ff5bb260df2e
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Missing:
+    - telemetry power.saver of the last 24 h
+    - telemetry power.effective_mode of the last 24 h with a power mode
+
+D5 X3D configuration: ok (Info, confidence medium)
+  The 9950X3D configuration that keeps games on the cores with V-Cache is in place: the Balanced power plan, the V-Cache service and driver, and Game Mode. With it, Windows parks the other core chiplet (CCD) while a game runs. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+    - inventory power.plan: 381b4222-f694-41f0-9685-ff5bb260df2e
+    - inventory x3d.service: running
+    - inventory x3d.driver: 1.0.0.12
+    - inventory game_mode: on
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Notes:
+    - Whether the Xbox Game Bar is installed is not known yet: Perfy's agent reads it while you are signed in.
+    - If the power plan leaves Balanced, the V-Cache service stops running, its driver is removed or Game Mode is turned off, this card shows the change for 7 days.
+
+D12 Integrated graphics memory: not applicable (Info, free, confidence high)
+  No integrated graphics are active: no memory is set aside for them. Confidence high: the kind of each GPU is read from the graphics driver.
+  Evidence:
+    - inventory gpu.0.kind: discrete
+
+D13 Hybrid processor setup: not applicable (Info, free, confidence high)
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
+  Evidence:
+    - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
+
+D19 Wired network speed: not applicable (Info, free, confidence high)
+  No network adapter other than Wi-Fi had a link in the last 24 h, so there is no wired link to check. Confidence high: the network links are read from Windows.
+
+D14 Power limits: not applicable (Info, confidence high)
+  The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+
+D1 BIOS update: insufficient evidence (Info, free)
+  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
+  Evidence:
+    - inventory bios.version: 1.A93
+    - inventory bios.date: 2026-09-03
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0B404032
+    - derived BIOS age: 31 days on 2026-10-04
+    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+  Actions:
+    1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
+
+D4 Commit pressure: insufficient evidence (Info, free)
+  No memory telemetry is stored.
+  Missing:
+    - telemetry mem.commit, mem.commit.limit, mem.available, mem.total
+
+D7 Network link: insufficient evidence (Info, free)
+  The PC uses Wi-Fi, but Perfy has 1 min of labelled use on 1 day so far, too little to tell whether the link is weak while the network limits the PC.
+  Evidence:
+    - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
+    - telemetry net.wifi.rssi: median -58 dBm
+    - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z, with 1 min of labelled use on 1 day in it
+  Missing:
+    - waiting for data: 69 s of labelled use (at least 3600 s)
+
+D10 OEM update tool: insufficient evidence (Info, free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, free)
+  The WD_BLACK SN850X 2000GB drive (C:) is 94 % full on 2026-10-04, but it was observed on 1 day only, too few to tell a one-off fill from a lasting one: the slowdown of a nearly full SSD cannot be judged yet.
+  Evidence:
+    - inventory disk.0.class: nvme
+    - inventory disk.0.volumes: C:
+    - telemetry disk.fill of WD_BLACK SN850X 2000GB: 94 % on 2026-10-04; at least 75 % on 1 day of 1 day
+  Missing:
+    - waiting for data: 1 day of fill readings of WD_BLACK SN850X 2000GB (at least 7 days)
+
+D15 Crashes and restarts: insufficient evidence (Info, free)
+  The System log has not been read yet, so crashes and restarts are not known.
+  Missing:
+    - System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)
+
+D16 Drive health: insufficient evidence (Info, free)
+  No drive reports a warning at its latest reading: the WD_BLACK SN850X 2000GB drive (C:). Its error counts were read over 1 min only, too little to tell whether one rises.
+  Evidence:
+    - inventory disk.0.volumes: C:
+    - telemetry disk.media_errors of WD_BLACK SN850X 2000GB: 0 on 2026-10-04, 0 on 2026-10-04; 0 rises in the 1 min of readings
+    - telemetry disk.critical_warning of WD_BLACK SN850X 2000GB: 0x00 at 2026-10-04 12:00 UTC
+  Missing:
+    - waiting for data: 1 min of error count readings (at least 24 h)
+
+D17 Free space on the Windows drive: insufficient evidence (Info, free)
+  Which disk holds Windows is not in the inventory.
+  Missing:
+    - inventory disk.<i>.system (the disk that holds Windows)

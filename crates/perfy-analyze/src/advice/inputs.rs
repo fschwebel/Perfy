@@ -743,6 +743,9 @@ pub struct WorkloadUse {
     /// 367: the UTC days of the window that hold labelled seconds, so that a text names the span the labels cover
     /// (a store one day old does not say "the last 30 days").
     pub labelled_days: u32,
+    /// 432 (BC-3236): the labelled active seconds of the window, every workload together: the time the labels observed,
+    /// which a verdict that no event happened ("the link was never weak") must name instead of the window it read.
+    pub labelled_seconds: u64,
 }
 
 /// The integrated GPU's 3D use over the telemetry window (D12, cpu-support.md §7.2): the `gpu.util.3d` samples of
@@ -842,10 +845,15 @@ pub struct AcPower {
     pub on_battery_seconds: u64,
 }
 
+/// 432 (BC-3236): recorded seconds of the power source before "most of the time" is said of the battery [P]. Under
+/// an hour, a PC on battery for a few minutes after being unplugged is not a pattern of use.
+pub const AC_RECORDED_MIN_SECONDS: u64 = 3600;
+
 impl AcPower {
-    /// Whether most of the recorded seconds were on battery.
+    /// Whether most of the recorded seconds were on battery, over at least [`AC_RECORDED_MIN_SECONDS`].
     pub fn mostly_on_battery(&self) -> bool {
         self.on_battery_seconds > self.on_ac_seconds
+            && self.on_battery_seconds.saturating_add(self.on_ac_seconds) >= AC_RECORDED_MIN_SECONDS
     }
 }
 

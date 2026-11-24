@@ -25,6 +25,10 @@ pub const IGPU_RESERVE_MIN: u64 = GIB;
 pub const IGPU_UNUSED_SHARE: f64 = 0.01;
 /// D12: seconds of active time with the integrated GPU's use recorded before "unused" is concluded [P].
 pub const IGPU_ACTIVE_MIN_SECONDS: u64 = 3600;
+/// D13 (432, BC-3236): labelled seconds before "no game ran" is said: a game session is at least that long to count
+/// for the GAME workload's evidence minimum (3 h in all), so under an hour of labelled use says nothing of whether
+/// games run on this PC [P].
+pub const GAME_LABELLED_MIN_SECONDS: u64 = 3600;
 /// D14: a limit at or above this reads as "no limit" (boards write 4095.875 W, the field's maximum).
 pub const NO_LIMIT_W: f64 = 4000.0;
 /// D14: a limit counts as above Intel's figure only by more than this (the register's resolution is 0.125 W).
@@ -524,7 +528,12 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     let found: Vec<&str> = found.iter().map(String::as_str).collect();
     let why: Vec<&str> = why.iter().map(String::as_str).collect();
     // 249 (AR-06): these settings matter for games; with labels that show no game in the window, information.
-    let games = telemetry.workload_use.map(|u| u.game_seconds);
+    // 432 (BC-3236): "no game ran" needs labels over at least GAME_LABELLED_MIN_SECONDS; with fewer, whether games
+    // run is not known, as without labels.
+    let games = telemetry.workload_use.and_then(|u| {
+        (u.game_seconds > 0 || u.labelled_seconds >= GAME_LABELLED_MIN_SECONDS)
+            .then_some(u.game_seconds)
+    });
     if !found.is_empty() && games == Some(0) {
         // 367 (BC-2301): the span the labels cover, not the window's nominal one, when they cover less. They are the
         // days with recorded use of the window, which is no age of the store: a PC used on 8 days of the 30 has
@@ -561,11 +570,16 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     }
     if !found.is_empty() {
         if games.is_none() {
-            item.notes.push(
-                "Perfy has no workload labels yet to tell whether games run on this PC; these settings matter for \
-                 games."
+            item.notes.push(match telemetry.workload_use {
+                Some(u) => format!(
+                    "Perfy has labelled {} of use so far, too little to tell whether games run on this PC; these \
+                     settings matter for games.",
+                    words::duration(u.labelled_seconds)
+                ),
+                None => "Perfy has no workload labels yet to tell whether games run on this PC; these settings \
+                         matter for games."
                     .to_owned(),
-            );
+            });
         }
         item.state = State::Advised;
         item.confidence = Some(class);

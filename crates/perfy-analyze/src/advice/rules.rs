@@ -42,6 +42,12 @@ pub const PAGEFILE_MIN: u64 = 4 * GIB;
 pub const PAGEFILE_TARGET_RATIO: f64 = 0.85;
 /// D7: `wifi_degraded` episodes before wired advice [P].
 pub const WIFI_DEGRADED_MIN_EPISODES: u32 = 3;
+/// D7 (432, BC-3236): labelled active seconds before D7 says the link was not weak, or not weak often enough. The
+/// weak-link episodes are tagged only on labelled seconds, so their absence says something only over the labelled
+/// time. One hour is the least that can hold the shortest recurrence the rule advises on (one day with
+/// [`super::inputs::EPISODE_DAY_SECONDS`] of weak link, or one episode of 10 min) and the coverage D4 and D12 ask
+/// before they conclude that nothing is wrong [P].
+pub const WIFI_LABELLED_MIN_SECONDS: u64 = 3600;
 /// D6 (248, DEC-205): separate rises of the CRC error count before the cable check is advised; one rise is a note.
 pub const D6_RISES: u32 = 2;
 /// The Balanced power scheme (`SCHEME_BALANCED`).
@@ -1468,10 +1474,14 @@ fn soc_status(soc: &SocVoltageSummary) -> SocStatus {
     }
 }
 
-/// "30 days": the window the usable samples span, at least one day.
+/// "30 days": the window the usable samples span, in whole days from one day; 432 (BC-3236): under a day, the span
+/// itself ("75 s"), not a day that was not sampled.
 fn soc_days_text(soc: &SocVoltageSummary) -> String {
     const DAY_US: i64 = 86_400_000_000;
     let span = soc.to.micros().saturating_sub(soc.from.micros());
+    if span < DAY_US {
+        return duration(u64::try_from(span / 1_000_000).unwrap_or(0).max(1));
+    }
     let days = usize::try_from(span.saturating_add(DAY_US - 1) / DAY_US).unwrap_or(usize::MAX);
     plural(days.max(1), "day", "days")
 }
@@ -3609,11 +3619,15 @@ pub fn d7(telemetry: &Telemetry) -> Item {
     ));
     // 248 (DEC-205, AR-02, AR-04): the window and the days of the weak-link episodes, and advice only when they recur.
     let days = n.wifi_degraded_days.unwrap_or_default();
+    // 432 (BC-3236): the episodes are tagged on labelled seconds only, so each text below names the labelled time they
+    // were found in, not the window that was read.
+    let used = telemetry.workload_use.unwrap_or_default();
+    let seen = labelled_text(used.labelled_seconds, used.labelled_days);
     if let Some((from, to)) = n.episodes_window {
         item.evidence.push(Evidence::telemetry(
             "NET episodes window",
             format!(
-                "{} to {}",
+                "{} to {}, with {seen} in it",
                 super::date::utc_text(from),
                 super::date::utc_text(to)
             ),
@@ -3623,19 +3637,38 @@ pub fn d7(telemetry: &Telemetry) -> Item {
         item.evidence
             .push(Evidence::telemetry("wifi_degraded episodes", days.text()));
     }
-    // Item 383 (T2-18): the episodes fall at times in the window of the stored labels, not over all of it.
-    let between = n.episodes_window.map_or(String::new(), |(from, to)| {
-        format!(" between {} and {}", Date::of(from), Date::of(to))
-    });
     let times = |n: u32| plural(usize::try_from(n).unwrap_or(usize::MAX), "time", "times");
-    if degraded >= WIFI_DEGRADED_MIN_EPISODES && days.recurs() {
+    let advised = degraded >= WIFI_DEGRADED_MIN_EPISODES && days.recurs();
+    if !advised && used.labelled_seconds < WIFI_LABELLED_MIN_SECONDS {
+        // 432 (BC-3236): "never weak" and "not often enough" are claims about the labelled time: with less than
+        // WIFI_LABELLED_MIN_SECONDS of it, the item waits.
+        item.state = State::InsufficientEvidence;
+        item.confidence = None;
+        item.missing.push(super::words::waiting_for_data(
+            &format!("{} s of labelled use", used.labelled_seconds),
+            &format!("{WIFI_LABELLED_MIN_SECONDS} s"),
+        ));
+        item.summary = format!(
+            "The PC uses Wi-Fi, but Perfy has {seen} so far, too little to tell whether the link is weak while the \
+             network limits the PC."
+        );
+        return item;
+    }
+    // Item 383 (T2-18): the episodes fall at times in the stored labels, not over the whole window that was read.
+    // A recurring weak link seen with no label at all (not a case the collector builds) names no labelled time.
+    let over = if used.labelled_seconds == 0 {
+        String::new()
+    } else {
+        format!(" in {seen}")
+    };
+    if advised {
         item.state = State::Advised;
         // Item 383 (T2-46): the threshold the episodes met is not repeated in an advised item.
         let measured = days.measured_text();
         item.summary = format!(
-            "The Wi-Fi link was weak {}{between} while the network limited the PC (a signal below -67 dBm, or a \
-             link speed under half its median of the last 7 days): transfers waited for the radio link. It \
-             recurred: {measured}.",
+            "The Wi-Fi link was weak {}{over} while the network limited the PC (a signal below -67 dBm, or a link \
+             speed under half its median of the last 7 days): transfers waited for the radio link. It recurred: \
+             {measured}.",
             times(degraded)
         );
         item.actions = vec![
@@ -3650,33 +3683,47 @@ pub fn d7(telemetry: &Telemetry) -> Item {
         // Item 383 (T2-15): with Internet-limited episodes as well, the weak-link episodes are still named.
         item.summary = if wan_bound > 0 {
             format!(
-                "The PC uses Wi-Fi. The Internet connection limited the network {}{between}, and the Wi-Fi link \
-                 was weak {}, not often enough for advice: {}.",
+                "The PC uses Wi-Fi. The Internet connection limited the network {}{over}, and the Wi-Fi link was \
+                 weak {}, not often enough for advice: {}.",
                 times(wan_bound),
                 times(degraded),
                 days.text()
             )
         } else {
             format!(
-                "The PC uses Wi-Fi, and the link was weak at times{between}, but not often enough for advice: {}.",
+                "The PC uses Wi-Fi, and the link was weak at times{over}, but not often enough for advice: {}.",
                 days.text()
             )
         };
     } else {
         item.state = State::Ok;
         item.summary = if wan_bound > 0 {
-            "The PC uses Wi-Fi; its network slowdowns came from the Internet connection, not from the Wi-Fi \
-             link: no Ethernet advice."
-                .to_owned()
+            format!(
+                "The PC uses Wi-Fi; its network slowdowns{over} came from the Internet connection, not from the \
+                 Wi-Fi link: no Ethernet advice."
+            )
         } else {
             // Item 383 (T2-17): this branch has no weak-link episode at all.
             format!(
-                "The PC uses Wi-Fi, and the link was never weak while the network limited the PC{between}: no \
-                 advice from the link type alone."
+                "The PC uses Wi-Fi, and the link was never weak while the network limited the PC{over}: no advice \
+                 from the link type alone."
             )
         };
     }
     item
+}
+
+/// 432 (BC-3236): the labelled time a verdict rests on, "36 h of labelled use on 4 days"; "no labelled use" without
+/// any.
+fn labelled_text(seconds: u64, days: u32) -> String {
+    if seconds == 0 || days == 0 {
+        return "no labelled use".to_owned();
+    }
+    format!(
+        "{} of labelled use on {}",
+        duration(seconds),
+        plural(usize::try_from(days).unwrap_or(usize::MAX), "day", "days")
+    )
 }
 
 // --- D8 machine security hygiene --------------------------------------------------------------------------

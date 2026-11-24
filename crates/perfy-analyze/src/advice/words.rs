@@ -48,6 +48,12 @@ pub fn duration(seconds: u64) -> String {
     }
 }
 
+/// 432 (BC-3236): the line a verdict gives when the time observed is shorter than the time its claim covers, with
+/// what was observed and what is needed: "waiting for data: 69 s of labelled use (at least 3600 s)".
+pub fn waiting_for_data(observed: &str, needed: &str) -> String {
+    format!("waiting for data: {observed} (at least {needed})")
+}
+
 /// What the user did during a workload's seconds: "gaming", "compiling", "local AI use".
 pub fn activity(w: Workload) -> &'static str {
     match w {

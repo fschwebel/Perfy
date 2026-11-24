@@ -50,12 +50,12 @@ D6 SMR hard disk and SATA link: advised (Warning, free, confidence high)
     2. If the count rises again after the change, try another SATA port and another cable. Perfy counts the rises of the last 30 days: once the count has not risen for 30 days, this item is no longer advised.
 
 D7 Network link: advised (Info, free, confidence high)
-  The Wi-Fi link was weak 4 times between 2026-09-04 and 2026-10-04 while the network limited the PC (a signal below -67 dBm, or a link speed under half its median of the last 7 days): transfers waited for the radio link. It recurred: 4 times on 4 days (2026-10-01 to 2026-10-04); on 4 of these days they added up to 60 s or more; longest 90 s on 2026-10-01. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  The Wi-Fi link was weak 4 times in 240 h of labelled use on 30 days while the network limited the PC (a signal below -67 dBm, or a link speed under half its median of the last 7 days): transfers waited for the radio link. It recurred: 4 times on 4 days (2026-10-01 to 2026-10-04); on 4 of these days they added up to 60 s or more; longest 90 s on 2026-10-01. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 4 wifi_degraded, 0 wan_bound
-    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z, with 240 h of labelled use on 30 days in it
     - telemetry wifi_degraded episodes: 4 times on 4 days (2026-10-01 to 2026-10-04); on 4 of these days they added up to 60 s or more; longest 90 s on 2026-10-01 (advice needs 60 s or more on each of 3 days, or one episode of 10 min)
   Actions:
     1. Use a wired Ethernet link to the router for the affected workloads.

@@ -7,7 +7,7 @@ use crate::advice::cause::EpisodeStats;
 use crate::advice::facts::{BiosRelease, CURRENT_DAYS, Fact, PlatformFacts, SmrDrive};
 use crate::advice::inputs::{
     CommitDetail, CommitHolder, CounterSpan, DiskSummary, EpisodeDays, MemorySummary,
-    NetworkSummary, StressCommit,
+    NetworkSummary, StressCommit, WorkloadUse,
 };
 use crate::workload::Workload;
 use perfy_model::inventory::{Item as InvItem, Snapshot};
@@ -750,6 +750,23 @@ fn d2_tells_the_measured_soc_voltage_peak_or_that_none_is_recorded() {
         "SoC voltage peak 1.30 V over 30 days, at the 1.30 V limit."
     );
     assert!(note(Some(&soc(1.35))).contains("above the 1.30 V limit"));
+    // 432 (BC-3236): samples over 75 s say 75 s, not a day that was not sampled; a day is a day from 24 h on.
+    let over = |seconds: i64| SocVoltageSummary {
+        from: Timestamp::from_secs(NOW - seconds),
+        ..soc(1.03)
+    };
+    assert_eq!(
+        note(Some(&over(75))),
+        "SoC voltage peak 1.03 V over 1 min, below the 1.30 V limit."
+    );
+    assert_eq!(
+        note(Some(&over(86_399))),
+        "SoC voltage peak 1.03 V over 24 h, below the 1.30 V limit."
+    );
+    assert_eq!(
+        note(Some(&over(86_400))),
+        "SoC voltage peak 1.03 V over 1 day, below the 1.30 V limit."
+    );
     assert_eq!(
         note(None),
         "SoC voltage not recorded yet (Ryzen Master SDK)."
@@ -1718,6 +1735,7 @@ fn d4_names_wsl_only_when_it_ran() {
         vm_at_cap_seconds: 0,
         game_seconds: 0,
         labelled_days: 7,
+        labelled_seconds: 3600,
     }));
     assert!(
         ran.actions
@@ -1737,6 +1755,7 @@ fn d4_names_wsl_only_when_it_ran() {
         vm_at_cap_seconds: 120,
         game_seconds: 0,
         labelled_days: 7,
+        labelled_seconds: 3600,
     }));
     assert!(
         at_cap.actions.iter().all(|a| !a.contains(".wslconfig")),
@@ -4013,7 +4032,18 @@ fn d6_cites_the_rated_workload_of_an_smr_fact() {
 // --- D7 ---
 
 fn wifi(degraded: u32, wan: u32) -> Telemetry {
+    // 432: labels over the 30 days of the window, 8 h a day.
+    wifi_labelled(degraded, wan, 30 * 8 * 3600, 30)
+}
+
+/// [`wifi`] with `seconds` of labelled use on `labelled_days` days.
+fn wifi_labelled(degraded: u32, wan: u32, seconds: u64, labelled_days: u32) -> Telemetry {
     Telemetry {
+        workload_use: Some(WorkloadUse {
+            labelled_days,
+            labelled_seconds: seconds,
+            ..WorkloadUse::default()
+        }),
         network: Some(NetworkSummary {
             from: Timestamp::from_secs(NOW - 86_400),
             to: Timestamp::from_secs(NOW),
@@ -4090,6 +4120,88 @@ fn d7_names_its_window_and_advises_only_a_recurring_weak_link() {
     assert_eq!(d7(&t).state, State::Advised);
 }
 
+/// 432 (BC-3236): "never weak" and "not often enough" are claims about the labelled time. A service that labelled 69 s
+/// gives no such verdict; the former code answered "never weak ... between <30 days ago> and <today>" from it.
+#[test]
+fn d7_with_seconds_of_labels_waits_instead_of_saying_the_link_was_never_weak() {
+    for (degraded, wan) in [(0, 0), (0, 5), (2, 0), (2, 5)] {
+        let item = d7(&wifi_labelled(degraded, wan, 69, 1));
+        assert_eq!(item.state, State::InsufficientEvidence, "{degraded} {wan}");
+        assert!(item.confidence.is_none() && !item.concludes());
+        assert_eq!(
+            item.summary,
+            "The PC uses Wi-Fi, but Perfy has 1 min of labelled use on 1 day so far, too little to tell whether the \
+             link is weak while the network limits the PC.",
+            "{degraded} {wan}"
+        );
+        assert_eq!(
+            item.missing,
+            ["waiting for data: 69 s of labelled use (at least 3600 s)"]
+        );
+        for t in item.user_texts() {
+            assert!(!t.contains("never weak") && !t.contains("between"), "{t}");
+        }
+    }
+    // Without any label the item says so, and never "0 days".
+    let none = d7(&wifi_labelled(0, 0, 0, 0));
+    assert_eq!(none.state, State::InsufficientEvidence);
+    assert!(
+        none.summary.contains("Perfy has no labelled use so far"),
+        "{}",
+        none.summary
+    );
+}
+
+/// 432: the minimum is one hour of labelled use, on both sides; the evidence names the labelled time next to the
+/// window that was read.
+#[test]
+fn d7_needs_an_hour_of_labelled_use() {
+    assert_eq!(
+        d7(&wifi_labelled(0, 0, 3599, 1)).state,
+        State::InsufficientEvidence
+    );
+    let hour = d7(&wifi_labelled(0, 0, 3600, 1));
+    assert_eq!(hour.state, State::Ok, "{}", hour.summary);
+    assert!(
+        hour.summary
+            .contains("in 1.0 h of labelled use on 1 day: no advice"),
+        "{}",
+        hour.summary
+    );
+    assert!(
+        hour.evidence
+            .iter()
+            .any(|e| e.source.text() == "telemetry NET episodes window"
+                && e.value
+                    .ends_with(", with 1.0 h of labelled use on 1 day in it")),
+        "{:?}",
+        hour.evidence
+    );
+}
+
+/// 432: a recurring weak link is advised whatever the labelled time (the episodes were seen), and the advice names that
+/// time, not the window that was read.
+#[test]
+fn d7_advises_a_recurring_weak_link_from_few_labels_and_names_them() {
+    let item = d7(&wifi_labelled(3, 0, 600, 1));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.summary
+            .starts_with("The Wi-Fi link was weak 3 times in 10 min of labelled use on 1 day while the network limited"),
+        "{}",
+        item.summary
+    );
+    // Episodes with no label at all (the collector builds none) name no labelled time rather than "no labelled use".
+    let bare = d7(&wifi_labelled(3, 0, 0, 0));
+    assert_eq!(bare.state, State::Advised, "{}", bare.summary);
+    assert!(
+        bare.summary
+            .starts_with("The Wi-Fi link was weak 3 times while the network limited"),
+        "{}",
+        bare.summary
+    );
+}
+
 #[test]
 fn d7_never_advises_ethernet_for_an_internet_limit() {
     let item = d7(&wifi(0, 5));
@@ -4104,12 +4216,10 @@ fn d7_names_weak_link_episodes_next_to_an_internet_limit() {
     let item = d7(&wifi(2, 5));
     assert_eq!(item.state, State::Ok);
     assert!(
-        item.summary.starts_with(&format!(
-            "The PC uses Wi-Fi. The Internet connection limited the network 5 times between {} and {}, and the \
-             Wi-Fi link was weak 2 times, not often enough for advice: 2 times on 2 days",
-            Date::of(Timestamp::from_secs(NOW - 30 * 86_400)),
-            Date::of(Timestamp::from_secs(NOW))
-        )),
+        item.summary.starts_with(
+            "The PC uses Wi-Fi. The Internet connection limited the network 5 times in 240 h of labelled use on 30 \
+             days, and the Wi-Fi link was weak 2 times, not often enough for advice: 2 times on 2 days"
+        ),
         "{}",
         item.summary
     );
@@ -4123,14 +4233,14 @@ fn d7_texts_say_what_was_recorded() {
     let none = d7(&wifi(0, 0));
     assert!(
         none.summary
-            .starts_with("The PC uses Wi-Fi, and the link was never weak while the network limited the PC between "),
+            .starts_with("The PC uses Wi-Fi, and the link was never weak while the network limited the PC in 240 h of labelled use on 30 days: "),
         "{}",
         none.summary
     );
     let few = d7(&wifi(2, 0));
     assert!(
         few.summary
-            .starts_with("The PC uses Wi-Fi, and the link was weak at times between "),
+            .starts_with("The PC uses Wi-Fi, and the link was weak at times in 240 h of labelled use on 30 days, "),
         "{}",
         few.summary
     );

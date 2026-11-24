@@ -204,7 +204,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   item "D2 SoC voltage" with the peak's date; when the last 24 h has samples and all stayed at or below 1.30 V, the
   item is information ("... Nothing to do.", state ok), not a standing Warning (BC-590); with no sample in the last
   24 h the Warning stays. A summary that cannot be a reading (not finite, zero or negative, above 5 V) is no data.
-  On AM5 the D2 card says what was measured ("SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.") or
+  On AM5 the D2 card says what was measured ("SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit."; over
+  less than a day the span itself, "over 1 min", not a day that was not sampled, 432, BC-3236) or
   "SoC voltage not recorded yet (Ryzen Master SDK)."; elsewhere it has no SoC voltage note, since the limit is AM5
   guidance and the SoC voltage item is AM5 only (382, BC-3080). The alert summary says why the limit matters (AMD set
   it in 2023 after processors were damaged at higher SoC voltages), the brief reading says that the 10 s are in a row,
@@ -517,8 +518,11 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   first and last). Advice needs at least 3 episodes and their recurrence: 3 days with 60 s or more of them
   (`EPISODE_DAY_SECONDS`, `EPISODE_RECURRENCE_DAYS`), or one episode of 10 min (`EPISODE_SUSTAINED_SECONDS`); weak
   links that do not recur give ok with "not often enough for advice" and the thresholds.
-- Texts (item 383, review T2): the episodes fall "between <first day> and <last day>" of the labels' window, never
-  "from ... to" (which read as weak for the whole period); the advised summary names the link speed's reference (its
+- Texts (item 383, review T2; item 432, BC-3236): the episodes fall "in <time> of labelled use on <n> days", the
+  labelled seconds and days the episodes were tagged on (`WorkloadUse::labelled_seconds`, `labelled_days`), never
+  "between <first day> and <last day>" of the window that was read (which named days the labels did not cover) and
+  never "from ... to" (which read as weak for the whole period); the evidence line "NET episodes window" gives the
+  window read and the labelled time in it. The advised summary names the link speed's reference (its
   median of the last 7 days) and repeats no threshold. The second step reduces the distance and the walls between the
   PC and the access point (or adds an access point or mesh node); it no longer names the 6 GHz band, which carries
   less far than 5 GHz and 2.4 GHz and needs an adapter and an access point Perfy does not check. With Internet-limited
@@ -527,6 +531,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   reads "The network link with the most traffic in the last 24 h is not Wi-Fi"; without stored labels, "Perfy has no
   stored record of network slowdowns yet". Without a median RSSI the certainty reason names no signal strength
   (BC-3091).
+- Coverage (432, BC-3236): the episodes are tagged on labelled seconds only, so "never weak" and "not often enough for
+  advice" are claims about the labelled time. With less than `WIFI_LABELLED_MIN_SECONDS` (3,600 s, 1 h) of labelled
+  use the item is insufficient evidence ("Perfy has 1 min of labelled use on 1 day so far, too little to tell whether
+  the link is weak while the network limits the PC", missing "waiting for data: 69 s of labelled use (at least 3600
+  s)"). One hour is the least that can hold the shortest recurrence the rule advises on (a day with 60 s of weak
+  link, or one episode of 10 min) and the coverage D4 and D12 ask before they conclude that nothing is wrong. A
+  recurring weak link is advised whatever the labelled time, since the episodes were seen.
 
 ### D7 Network
 
@@ -757,6 +768,15 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   store without it (data recorded before it existed) gives D11 insufficient evidence. No inventory source writes
   `disk.<i>.nand` yet.
 
+- Observed days and the date of the level (432, BC-3236): a fill on fewer than `FULL_DAYS_MIN` (3) days is called a
+  one-off only when the drive was read on at least `OBSERVED_DAYS_MIN` (7) days: a week is the span in which a copy
+  that is then moved or deleted ends, and in which a lasting fill would have reached 3 days with room to spare. A
+  drive read on fewer days is insufficient evidence ("is 94 % full on 2026-11-20, but it was observed on 1 day only,
+  too few to tell a one-off fill from a lasting one", missing "waiting for data: 1 day of fill readings of <model>
+  (at least 7 days)"); many observed days with a fill on one of them stay a one-off, unchanged. A level that is not
+  from the last 24 h (no raw reading, so the newest day's highest) names its day in every summary, as the evidence
+  line did.
+
 ### D12 Integrated graphics memory
 
 - [cpu-support.md](cpu-support.md) §7.2, CS-C3, module `advice::cpu_rules`. Integrated graphics take a frame buffer
@@ -813,8 +833,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   days ... nothing to change now") with the steps as a note "If you play games on this PC: ..."; item 367: while the
   labels cover fewer days (`WorkloadUse::labelled_days`), the text names them ("on the 3 days with recorded use in
   the last 30 days", BC-2301: days with use, which say nothing of how long Perfy has recorded); without labels the
-  item stays advised with a note that Perfy cannot tell yet. On a laptop (`rules::is_laptop`) that ran on battery more
-  than on AC power over the last 7 days (`CpuTelemetry::ac`, from `power.ac`), the Power saver plan and the Best power
+  item stays advised with a note that Perfy cannot tell yet. Item 432 (BC-3236): "no game ran" needs at least
+  `GAME_LABELLED_MIN_SECONDS` (3,600 s) of labelled use (`WorkloadUse::labelled_seconds`); with less the item is
+  advised as without labels, with the note "Perfy has labelled 1 min of use so far, too little to tell whether games run
+  on this PC", since a game session of under an hour does not count for the GAME workload's own minimum. On a laptop (`rules::is_laptop`) that ran on battery more
+  than on AC power over the last 7 days (`CpuTelemetry::ac`, from `power.ac`; item 432: over at least
+  `AC_RECORDED_MIN_SECONDS`, one hour, recorded), the Power saver plan and the Best power
   efficiency mode save the battery as designed: they are a note (plug in and choose another mode for a game), not
   advice; Game Mode off is still advised. The ok summary then names the setting and the battery use ("Game Mode is
   on; the Power saver plan is active, and this laptop ran on battery most of the time, where it saves the battery as
@@ -917,6 +941,17 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   the wording check); the advice property test draws random System logs with absurd entries; the collector's
   `system_log_tests.rs` takes stored events through `advice_cmd::evaluate`.
 ### D16 Drive health
+
+- Coverage (432, BC-3236): "No error count rose in <time> and no drive reports a warning" names the time the counts
+  were read over (the first to the last reading, at most the 30-day rise window: "the last 30 days", or "the 7 days of
+  readings"), and is said only when every count was read over at least `D16_OBSERVED_MIN_SECONDS` (86,400 s, one day):
+  a count rises when the drive meets an error while it is used, a day holds a normal pattern of use, and the pending
+  and uncorrectable counts can fall back to 0, so a count at 0 now does not say it was 0 throughout. With less, the item
+  is insufficient evidence and keeps what holds at once ("No drive reports a warning at its latest reading: <drives>.
+  Its error counts were read over 12 min only, too little to tell whether one rises."; missing "waiting for data: 12
+  min of error count readings (at least 24 h)"); a warning or a worn-out drive is advised from the first reading. A
+  drive with no error count claims no rise. The evidence lines and the watched counts ("has not risen in the 7 days of
+  readings") name the same time.
 
 - Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):
   the drive health series of [sensors.md](sensors.md) §6.2, read by no rule before. Module `advice::health`. Inputs
@@ -2872,6 +2907,23 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
   give their reason as `why`, so their texts are unchanged and one code path writes every sentence.
   `Advice::without_certainty` names a concluded item without a reason; the `advice` golden tests assert it is
   empty on every fixture.
+
+- (e) What was observed (432, BC-3236, "a verdict states a window it did not observe"): a summary or an evidence line
+  that says nothing happened ("never weak", "no error count rose", "no game ran", "only on 1 day so far") names the
+  time that was observed (the labelled seconds and days, the span of the readings, the days with a fill reading), not the
+  window that was read or the nominal one. When the observed time is under what the claim needs, the item is
+  insufficient evidence ("Not enough data"), says what already holds, and names the missing time as "waiting for data:
+  <observed> (at least <needed>)" (`words::waiting_for_data`), as D4 does for its memory data ("75 s of memory data (at
+  least 3600 s)"). The minimums, each with its reason in the rule's code comment:
+
+  | Rule | Claim | Minimum observed |
+  |---|---|---|
+  | D4 | no commit pressure | 3,600 s of memory data |
+  | D7 | the link was never weak, or not weak often enough | 3,600 s of labelled use |
+  | D11 | a fill is a one-off | 7 days with a fill reading |
+  | D12 | the integrated graphics are unused | 3,600 s of active time |
+  | D13 | no game ran; the laptop ran on battery most of the time | 3,600 s of labelled use; 3,600 s of power source |
+  | D16 | no error count rose | 86,400 s between the first and the last reading of each count |
 
 Never in these texts: classifier states and resource codes (`CPU_1T`, `CAPPED`, `ON`), workload codes (`GAME
 seconds`), tag names (`stutter_disk`), rule and plan ids (`D4`, `GAME.vram`, `M7b`, `DD3`), the planning marker

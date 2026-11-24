@@ -388,6 +388,7 @@ fn with_games_over(game_seconds: u64, labelled_days: u32) -> Telemetry {
         workload_use: Some(crate::advice::inputs::WorkloadUse {
             game_seconds,
             labelled_days,
+            labelled_seconds: u64::from(labelled_days) * 3600,
             ..Default::default()
         }),
         ..Telemetry::default()
@@ -424,6 +425,93 @@ fn d13_names_the_days_its_labels_cover() {
         "{}",
         month.summary
     );
+}
+
+/// Labels on one day with `labelled_seconds` of use and no game.
+fn with_labels_no_game(labelled_seconds: u64) -> Telemetry {
+    Telemetry {
+        workload_use: Some(crate::advice::inputs::WorkloadUse {
+            labelled_days: 1,
+            labelled_seconds,
+            ..Default::default()
+        }),
+        ..Telemetry::default()
+    }
+}
+
+/// 432 (BC-3236): "no game ran" is a claim about the labelled time. 69 s of labels show no game and say nothing of
+/// whether games run on this PC: the settings are advised as without labels, with a note naming the time labelled.
+/// The former code answered "no game ran on the 1 day with recorded use": Ok, nothing to change.
+#[test]
+fn d13_with_seconds_of_labels_does_not_conclude_that_no_game_ran() {
+    let saver = with(
+        HYBRID,
+        &[("power.plan", "Power saver"), ("game_mode", "off")],
+    );
+    let item = d13(Inv(Some(&saver)), &with_labels_no_game(69), None);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(!item.summary.contains("no game ran"), "{}", item.summary);
+    assert!(
+        item.notes.iter().any(|n| n
+            == "Perfy has labelled 1 min of use so far, too little to tell whether games run on this PC; these \
+                settings matter for games."),
+        "{:?}",
+        item.notes
+    );
+    no_problems(&item);
+}
+
+/// 432: the minimum is one hour of labelled use, on both sides; games seen are advised whatever the labelled time.
+#[test]
+fn d13_needs_an_hour_of_labels_to_say_no_game_ran() {
+    let saver = with(
+        HYBRID,
+        &[("power.plan", "Power saver"), ("game_mode", "off")],
+    );
+    let below = d13(Inv(Some(&saver)), &with_labels_no_game(3599), None);
+    assert_eq!(below.state, State::Advised, "{}", below.summary);
+    let at = d13(Inv(Some(&saver)), &with_labels_no_game(3600), None);
+    assert_eq!(at.state, State::Ok, "{}", at.summary);
+    assert!(
+        at.summary.contains("no game ran on the 1 day"),
+        "{}",
+        at.summary
+    );
+    let mut seen = with_labels_no_game(60);
+    if let Some(u) = seen.workload_use.as_mut() {
+        u.game_seconds = 60;
+    }
+    assert_eq!(d13(Inv(Some(&saver)), &seen, None).state, State::Advised);
+}
+
+/// 432: "ran on battery most of the time" needs an hour of recorded power source, on both sides.
+#[test]
+fn d13_says_the_laptop_ran_on_battery_only_over_an_hour_of_readings() {
+    use crate::advice::inputs::AcPower;
+    let laptop = with(
+        HYBRID,
+        &[
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", ""),
+            ("system.lid", "yes"),
+        ],
+    );
+    let on_battery = |seconds: u64| AcPower {
+        on_ac_seconds: 0,
+        on_battery_seconds: seconds,
+    };
+    let few = d13(
+        Inv(Some(&laptop)),
+        &with_games(3600),
+        Some(&on_battery(3599)),
+    );
+    assert_eq!(few.state, State::Advised, "{}", few.summary);
+    let hour = d13(
+        Inv(Some(&laptop)),
+        &with_games(3600),
+        Some(&on_battery(3600)),
+    );
+    assert_eq!(hour.state, State::Ok, "{}", hour.summary);
 }
 
 /// 249 (AR-06): the settings matter for games: with labels that show no game they are information, with a note of

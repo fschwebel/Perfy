@@ -65,12 +65,12 @@ D4 Commit pressure: ok (Info, free, confidence medium)
     - The RAM was short (available memory below 10 % for 60 s or more on at least 2 days): the Physical memory pressure item decides on more RAM.
 
 D7 Network link: ok (Info, free, confidence high)
-  The PC uses Wi-Fi; its network slowdowns came from the Internet connection, not from the Wi-Fi link: no Ethernet advice. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  The PC uses Wi-Fi; its network slowdowns in 240 h of labelled use on 30 days came from the Internet connection, not from the Wi-Fi link: no Ethernet advice. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 6 wan_bound
-    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z, with 240 h of labelled use on 30 days in it
 
 D8 PATH folder permissions: ok (Info, free, confidence high)
   No machine PATH folder is writable by a non-administrator user; 1 is writable by service accounts only. Confidence high: the folder permissions are read from Windows.

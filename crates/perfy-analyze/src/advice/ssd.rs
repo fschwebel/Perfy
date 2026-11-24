@@ -8,8 +8,9 @@
 //! Inputs: per drive with a stored write rate, per UTC day, the highest fill level and the minute rates of its long
 //! writes, and its latest fill level ([`DriveWrites`]); the inventory's `disk.<i>.{model,class,volumes,nand}` for the
 //! medium (HDDs are left out), the drive letters and the NAND type. A fill reached on fewer than [`FULL_DAYS_MIN`]
-//! days is a one-off and is not judged. 370: the level the drive is at, which decides whether it is judged and
-//! which the texts name, is its latest reading, not the highest of its newest day (a drive freed today read as
+//! days is a one-off and is not judged, once the drive was read on [`OBSERVED_DAYS_MIN`] days (432); on fewer days
+//! the item waits. 370: the level the drive is at, which decides whether it is judged and which the texts name, is
+//! its latest reading, not the highest of its newest day (a drive freed today read as
 //! still full until the next UTC day); 375: the median of its readings of the [`FILL_LEVEL_MINUTES`] up to the
 //! newest one, whose minute the evidence states.
 
@@ -34,6 +35,11 @@ pub const FILL_THRESHOLD_QLC: f64 = 0.65;
 pub const EMPTIER_MARGIN: f64 = 0.10;
 /// Days at or above the threshold before the fill counts (fewer: a one-off fill) [P].
 pub const FULL_DAYS_MIN: usize = 3;
+/// 432 (BC-3236): days with a fill reading before a fill on fewer than [`FULL_DAYS_MIN`] of them is called a one-off
+/// [P]. A week is the span in which a copy that is then moved or deleted ends, and in which a lasting fill would have
+/// reached [`FULL_DAYS_MIN`] days with room to spare; a drive read on fewer days than that may be at the start of a
+/// lasting fill, and its item waits.
+pub const OBSERVED_DAYS_MIN: usize = 7;
 /// Minutes of long writes each side needs before speeds are compared [P].
 pub const LONG_WRITE_MINUTES_MIN: usize = 10;
 /// The drop of the typical long-write speed that the rule reports: at least 30 % slower [P].
@@ -297,14 +303,35 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
             words::count(days.len(), "day", "days")
         ),
     ));
+    // 432 (BC-3236): a level that is not from the last 24 h names the day it was read.
+    let level = match latest {
+        Some(_) => format!("{} full", words::pct(now_fill)),
+        None => format!("{} full on {}", words::pct(now_fill), Date::of(last.day)),
+    };
     if now_fill < threshold {
-        return Verdict::Fine(format!("{name} is {} full", words::pct(now_fill)));
+        return Verdict::Fine(format!("{name} is {level}"));
     }
     if full.len() < FULL_DAYS_MIN {
+        // 432 (BC-3236): "a one-off" says the drive was watched long enough for a lasting fill to show. A drive
+        // observed on fewer than OBSERVED_DAYS_MIN days cannot tell a one-off from a fill that has just begun.
+        if days.len() < OBSERVED_DAYS_MIN {
+            item.missing.push(super::words::waiting_for_data(
+                &format!(
+                    "{} of fill readings of {}",
+                    words::count(days.len(), "day", "days"),
+                    w.model
+                ),
+                &words::count(OBSERVED_DAYS_MIN, "day", "days"),
+            ));
+            return Verdict::Unknown(format!(
+                "{name} is {level}, but it was observed on {} only, too few to tell a one-off fill from a lasting \
+                 one",
+                words::count(days.len(), "day", "days")
+            ));
+        }
         // A one-off fill (a large copy that was moved again) is not judged.
         return Verdict::Fine(format!(
-            "{name} is {} full, but only on {} so far",
-            words::pct(now_fill),
+            "{name} is {level}, but only on {} so far",
             words::count(full.len(), "day", "days")
         ));
     }
@@ -352,8 +379,8 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
         };
         return Verdict::Uncompared(
             format!(
-                "{name} is {} full, and its long writes ({}) ran at a median of {}; {without}",
-                words::pct(now_fill),
+                "{name} is {}, and its long writes ({}) ran at a median of {}; {without}",
+                level,
                 long_write(),
                 recent.text(r)
             ),
@@ -363,14 +390,14 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
     let (Some(r), Some(e)) = (median(&mut recent.rates), median(&mut earlier.rates)) else {
         return Verdict::Unknown(if emptier.is_empty() {
             format!(
-                "{name} is {} full, and no day at most {} full was recorded to compare its write speed with",
-                words::pct(now_fill),
+                "{name} is {}, and no day at most {} full was recorded to compare its write speed with",
+                level,
                 words::pct(threshold - EMPTIER_MARGIN)
             )
         } else {
             format!(
-                "{name} is {} full, and it had no long write ({}) on {} to compare",
-                words::pct(now_fill),
+                "{name} is {}, and it had no long write ({}) on {} to compare",
+                level,
                 long_write(),
                 if r_min == 0 {
                     "the full days"
@@ -392,9 +419,9 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
     ));
     if r_min < LONG_WRITE_MINUTES_MIN || e_min < LONG_WRITE_MINUTES_MIN {
         return Verdict::Unknown(format!(
-            "{name} is {} full, but its long writes ({}) lasted {} while full and {} while emptier, fewer than the \
+            "{name} is {}, but its long writes ({}) lasted {} while full and {} while emptier, fewer than the \
              {} each side needs",
-            words::pct(now_fill),
+            level,
             long_write(),
             words::duration(u64::try_from(r_min).unwrap_or(u64::MAX).saturating_mul(60)),
             words::duration(u64::try_from(e_min).unwrap_or(u64::MAX).saturating_mul(60)),
@@ -408,8 +435,8 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
     if r <= (1.0 - DROP_MIN) * e {
         Verdict::Slower(
             format!(
-                "{name} is {} full, and its long writes ({}) ran at a median of {}, against {} when it was emptier",
-                words::pct(now_fill),
+                "{name} is {}, and its long writes ({}) ran at a median of {}, against {} when it was emptier",
+                level,
                 long_write(),
                 recent.text(r),
                 earlier.text(e)
@@ -419,9 +446,9 @@ fn judge(name: &str, w: &DriveWrites, threshold: f64, item: &mut Item) -> Verdic
         )
     } else {
         Verdict::Fine(format!(
-            "{name} is {} full and its long writes ({}) kept their speed: a median of {}, against {} when it was \
+            "{name} is {} and its long writes ({}) kept their speed: a median of {}, against {} when it was \
              emptier",
-            words::pct(now_fill),
+            level,
             long_write(),
             recent.text(r),
             earlier.text(e)

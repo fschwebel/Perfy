@@ -665,10 +665,20 @@ pub fn stability_watch(
         ];
     } else if now < end {
         item.state = State::Watching { until: Some(until) };
-        item.summary = format!(
-            "No System-log error since the memory change on {}; the watch runs until {until}.",
-            Date::of(start)
-        );
+        // 432 (BC-3236): a log read only after the change says from when it was read, not "since the change".
+        item.summary = if log.from > start {
+            format!(
+                "No System-log error since the log was read from {}, after the memory change on {}; the watch runs \
+                 until {until}.",
+                Date::of(log.from),
+                Date::of(start)
+            )
+        } else {
+            format!(
+                "No System-log error since the memory change on {}; the watch runs until {until}.",
+                Date::of(start)
+            )
+        };
     } else {
         // 250 (DEC-207): a time-bound check expires after its window when it found nothing.
         return None;

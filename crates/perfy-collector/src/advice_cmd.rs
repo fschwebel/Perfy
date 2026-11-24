@@ -1963,6 +1963,8 @@ fn workload_use(days: &[DayAggregate]) -> Option<WorkloadUse> {
     let covered: std::collections::BTreeSet<_> = days.iter().map(|d| d.day).collect();
     u.labelled_days = u32::try_from(covered.len()).unwrap_or(u32::MAX);
     for d in days {
+        // 432: every labelled second, for the verdicts that state what the labels observed.
+        u.labelled_seconds = u.labelled_seconds.saturating_add(d.seconds);
         match d.workload {
             Workload::Ai => u.ai_seconds = u.ai_seconds.saturating_add(d.seconds),
             Workload::Vm => u.vm_seconds = u.vm_seconds.saturating_add(d.seconds),
@@ -2539,6 +2541,8 @@ mod tests {
         ])
         .expect("labels");
         assert_eq!((u.labelled_days, u.game_seconds), (2, 900));
+        // 432: every labelled second, whatever the workload.
+        assert_eq!(u.labelled_seconds, 960);
         assert_eq!(workload_use(&[]), None);
     }
 

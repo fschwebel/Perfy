@@ -24,12 +24,12 @@ D19 Wired network speed: advised (Info, free, confidence high)
   Ceiling: Transfers through this link at most 10 times as fast (1 Gbit/s against 100 Mbit/s), an upper bound: a connection to the Internet that is slower than the link gains nothing.
 
 D7 Network link: ok (Info, free, confidence high)
-  The PC uses Wi-Fi, and the link was never weak while the network limited the PC between 2026-09-04 and 2026-10-04: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  The PC uses Wi-Fi, and the link was never weak while the network limited the PC in 240 h of labelled use on 30 days: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
-    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z, with 240 h of labelled use on 30 days in it
 
 D1 BIOS update: insufficient evidence (Info, free)
   The BIOS and microcode cannot be compared with known releases.

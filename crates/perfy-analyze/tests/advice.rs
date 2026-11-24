@@ -16,7 +16,7 @@ use perfy_analyze::advice::health::{DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
     AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites,
     EpisodeDays, IgpuUse, LatestFill, LinkKind, LogDay, MemorySummary, NetworkSummary,
-    PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog,
+    PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog, WorkloadUse,
 };
 use perfy_analyze::advice::power_settings::{PowerReading, PowerState};
 use perfy_analyze::advice::system_volume::DriveFree;
@@ -232,7 +232,7 @@ fn this_machine_telemetry() -> Telemetry {
         drive_writes: Vec::new(),
         network: Some(network(LinkKind::WiFi, 0, 0)),
         system_log: None,
-        workload_use: None,
+        workload_use: Some(labelled_month()),
         ..Telemetry::default()
     }
 }
@@ -558,6 +558,7 @@ fn the_free_space_and_the_adapters_highest_speed_give_the_advised_checks() {
     let inventory = Snapshot::new(ts(0), items).expect("snapshot");
     let telemetry = Telemetry {
         network: Some(network(LinkKind::WiFi, 0, 0)),
+        workload_use: Some(labelled_month()),
         drive_free: vec![DriveFree {
             model: "Fixture NVMe 2TB".to_owned(),
             at: Timestamp::from_secs(NOW - 120),
@@ -598,7 +599,7 @@ fn edge_re_size_bar_off_with_an_unknown_part_and_a_rising_crc_count() {
         drive_writes: Vec::new(),
         network: Some(network(LinkKind::WiFi, 4, 0)),
         system_log: None,
-        workload_use: None,
+        workload_use: Some(labelled_month()),
         ..Telemetry::default()
     };
     let a = run(
@@ -647,7 +648,7 @@ fn edge_four_dimms_get_no_expo_advice_and_a_wrong_power_plan_does() {
         drive_writes: Vec::new(),
         network: Some(network(LinkKind::WiFi, 0, 6)),
         system_log: None,
-        workload_use: None,
+        workload_use: Some(labelled_month()),
         ..Telemetry::default()
     };
     let a = run(
@@ -2269,4 +2270,86 @@ fn absurd_inputs_never_panic_and_give_well_formed_advice() {
         }
         Ok(())
     });
+}
+
+/// 432: labels over the month the fixtures' network episodes were counted in (8 h a day), so that D7 may say the
+/// link was not weak over that labelled time.
+fn labelled_month() -> WorkloadUse {
+    WorkloadUse {
+        // Local AI use among the labels keeps the memory ceiling's wording of a PC whose labels were not read.
+        ai_seconds: 600,
+        labelled_days: 30,
+        labelled_seconds: 30 * 8 * 3600,
+        ..WorkloadUse::default()
+    }
+}
+
+/// 432 (BC-3236, the class "a verdict states a window it did not observe"): a PC whose service ran about 75 s, with 69
+/// labelled seconds on one day, a drive read on one day and error counts read over 75 s, gets no verdict over the
+/// 30-day windows: the Wi-Fi link, the SSD fill and the drive health wait for data, and keep what holds at once.
+#[test]
+fn a_pc_observed_for_seconds_gets_no_verdict_over_a_window_it_did_not_observe() {
+    let mut items = fixture("clean").items().to_vec();
+    for (k, v) in [
+        ("disk.count", "1"),
+        ("disk.0.model", "WD_BLACK SN850X 2000GB"),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "C:"),
+    ] {
+        items.retain(|i| i.key != k);
+        items.push(Item::new(k, v).expect("valid inventory item"));
+    }
+    let inventory = Snapshot::new(ts(0), items).expect("snapshot");
+    let span = |seconds: i64| CounterSpan {
+        first: 0,
+        first_at: Timestamp::from_secs(NOW - seconds),
+        last: 0,
+        last_at: ts(0),
+        rises: 0,
+        last_rise_at: None,
+    };
+    let mut ssd = DriveHealth::new("WD_BLACK SN850X 2000GB", DiskProtocol::Nvme);
+    ssd.media_errors = Some(span(75));
+    ssd.critical_warning = Some(HealthReading {
+        at: ts(0),
+        value: 0.0,
+    });
+    let telemetry = Telemetry {
+        disks: vec![nvme()],
+        drive_writes: vec![DriveWrites {
+            model: "WD_BLACK SN850X 2000GB".to_owned(),
+            days: vec![DriveDay {
+                day: Timestamp::from_secs(NOW - NOW % 86_400),
+                fill: Some(0.94),
+                long_write_rates: Vec::new(),
+            }],
+            latest_fill: None,
+        }],
+        network: Some(network(LinkKind::WiFi, 0, 0)),
+        workload_use: Some(WorkloadUse {
+            labelled_days: 1,
+            labelled_seconds: 69,
+            ..WorkloadUse::default()
+        }),
+        drive_health: vec![ssd],
+        ..Telemetry::default()
+    };
+    let a = run(Some(&inventory), &[], &telemetry, &PlatformFacts::builtin());
+    for rule in [RuleId::D7, RuleId::D11, RuleId::D16] {
+        assert_eq!(state(&a, rule), State::InsufficientEvidence, "{rule:?}");
+        let item = a.item(rule, Check::DayZero).expect("item");
+        assert!(
+            item.missing
+                .iter()
+                .any(|m| m.starts_with("waiting for data: ")),
+            "{rule:?}: {:?}",
+            item.missing
+        );
+        for text in item.user_texts() {
+            for window in ["last 30 days", "never weak", "only on 1 day so far"] {
+                assert!(!text.contains(window), "{rule:?}: {window} in {text}");
+            }
+        }
+    }
+    golden("short-observation", &a);
 }
