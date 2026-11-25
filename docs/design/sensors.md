@@ -643,6 +643,19 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   it is a codec node); above that, implausible. The other classes keep one engine's range. A node of two units with one
   unit busy also reads 100 %; a stream on that unit is then encoder-bound, while a second stream could use the other
   unit, which the reading cannot show.
+  Item 433 (BC-3242): the sum over processes of one engine exceeds 100 % when several processes run on it at once
+  (concurrent contexts, a WSL or VM workload beside a desktop program): a test PC read `gpu.util` 163.9 % and the
+  reading was flagged IMPLAUSIBLE, as the sum was judged against the range of one process's engine time. The provider
+  counts the process instances that contributed to each engine (`aggregate_engines`, `AdapterUtil::Value::units`:
+  the busiest engine of each class). The bound of a class's busiest engine is its contributors times one engine's
+  maximum (the range of `gpu.util`, 105 %; the video codec class keeps its 4 units plus the 5 % drift per contributor,
+  BC-3144): a sum up to it is a saturated engine, stored as 100 % with CLAMPED as Task Manager caps an engine at
+  100 %; a sum above it, a NaN, an infinity and a negative value stay implausible. One process alone above one
+  engine's maximum counts as one contributor whatever the other processes read, so a single garbage reading is not
+  excused by an idle neighbour. DEC-125 stands: the range of `gpu.util` is unchanged (it is the range of one engine's
+  reading), the provider stays the one that judges what a sum of several engine readings may be, and nothing outside
+  the bound is dropped or clamped, only flagged by the runtime. A saturated engine hides how many processes share it;
+  the classifier reads it as 100 %.
 - Per-process memory includes cross-process shared allocations, so process values are never summed. The dGPU adapter
   `Shared Usage` baseline is not zero (1.79 GB measured): spill detection uses per-process trends.
 - Instance churn: about 470-900 engine instances; one wildcard query; 0.44-0.56 ms per collection (measured).

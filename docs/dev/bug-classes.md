@@ -16842,3 +16842,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `hwreadings` `the_window_s_readings_come_from_its_ring_and_name_no_alias`.
 - **Instances**:
   - 2026-11-25 (item 431): `hwreadings` (fixed before commit).
+
+### BC-3242 A sum over contributors judged against the range of one
+
+- **Class**: a reading that is the sum of several contributors (the processes using one GPU engine) is judged against the
+  plausible range of a single contributor, so a normal sum (two processes on one engine) is flagged IMPLAUSIBLE and the
+  classifier loses the series.
+- **Seen in**: item 433, a test PC (GPU Load 163.9 %, flagged implausible; a WSL or VM workload beside desktop programs).
+- **Search**: `rg -n "plausible_range\(\"gpu\.util\"\)" crates/perfy-collect/src` and every sum over processes or instances
+  that is then checked against a per-instance range (`aggregate_engines`, `clamp_engine_ratio`).
+- **Prevention**: a bound for a sum is the number of contributors times the bound of one, and a single contributor above
+  the bound of one is never excused by the others.
+- **Regression test**: `perfy-collect` `providers::gpu::tests::processes_sharing_one_engine_saturate_it_instead_of_reading_above_100_percent`,
+  `a_sum_above_the_contributors_one_engine_maxima_or_one_process_above_one_engine_stays_implausible`,
+  `the_video_codec_rule_holds_for_one_and_for_several_contributors`, `every_class_is_judged_by_its_own_contributors`.
+- **Instances**: 2026-11-25 (item 433): `gpu.util` and the class series (fixed). `process_gpu.rs` reads one instance per
+  engine and process: none.

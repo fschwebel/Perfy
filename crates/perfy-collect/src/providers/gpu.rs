@@ -250,9 +250,29 @@ fn discover_classes() -> Option<HashMap<u64, [bool; 5]>> {
 pub enum AdapterUtil {
     /// At least one valid engine item: the busiest engine and the busiest engine per class (ratios, unclamped
     /// sums over processes).
-    Value { busiest: f64, classes: [f64; 5] },
+    ///
+    /// `units` is, per class, the number of engines' time that the class's busiest engine may legitimately add up
+    /// to (item 433, BC-3242): the processes that contributed to it, or 1 when one of them alone reads above one
+    /// engine's maximum. 0 for a class without an engine.
+    Value {
+        busiest: f64,
+        classes: [f64; 5],
+        units: [u32; 5],
+    },
     /// Items were present but none had a valid status (first collection, or instances churning).
     Invalid,
+}
+
+/// The most one process's reading of one engine of `class` may be: the metric's plausible maximum of one engine's
+/// time, and for the video codec class [`VIDEO_CODEC_UNITS_MAX`] units' time above 1 (BC-3144). `None` without a
+/// range.
+fn engine_ceiling(class: EngineClass) -> Option<f64> {
+    let r = perfy_model::metrics::plausible_range("gpu.util")?;
+    Some(if class == EngineClass::VideoCodec {
+        VIDEO_CODEC_UNITS_MAX + (r.max - 1.0)
+    } else {
+        r.max
+    })
 }
 
 /// Sums engine items over processes per (LUID, engine ordinal) on physical adapter 0, skipping items with a
@@ -262,6 +282,10 @@ pub fn aggregate_engines(items: &pdh::Samples) -> HashMap<u64, AdapterUtil> {
     struct Engine {
         class: EngineClass,
         sum: f64,
+        /// The process instances that contributed to the sum.
+        contributors: u32,
+        /// The highest single contribution.
+        largest: f64,
     }
     let mut engines: HashMap<(u64, u32), Engine> = HashMap::new();
     let mut seen: HashMap<u64, bool> = HashMap::new();
@@ -281,8 +305,13 @@ pub fn aggregate_engines(items: &pdh::Samples) -> HashMap<u64, AdapterUtil> {
         let e = engines.entry((inst.luid, inst.engine)).or_insert(Engine {
             class: EngineClass::classify(&inst.engtype),
             sum: 0.0,
+            contributors: 0,
+            largest: f64::NEG_INFINITY,
         });
-        e.sum += item.value / 100.0;
+        let v = item.value / 100.0;
+        e.sum += v;
+        e.contributors = e.contributors.saturating_add(1);
+        e.largest = e.largest.max(v);
     }
     let mut out: HashMap<u64, AdapterUtil> = seen
         .iter()
@@ -291,6 +320,7 @@ pub fn aggregate_engines(items: &pdh::Samples) -> HashMap<u64, AdapterUtil> {
                 AdapterUtil::Value {
                     busiest: 0.0,
                     classes: [0.0; 5],
+                    units: [0; 5],
                 }
             } else {
                 AdapterUtil::Invalid
@@ -299,10 +329,24 @@ pub fn aggregate_engines(items: &pdh::Samples) -> HashMap<u64, AdapterUtil> {
         })
         .collect();
     for ((luid, _), e) in &engines {
-        if let Some(AdapterUtil::Value { busiest, classes }) = out.get_mut(luid) {
+        if let Some(AdapterUtil::Value {
+            busiest,
+            classes,
+            units,
+        }) = out.get_mut(luid)
+        {
             *busiest = busiest.max(e.sum);
-            if let Some(c) = classes.get_mut(e.class.position()) {
-                *c = c.max(e.sum);
+            // Processes running on one engine at once (concurrent contexts) add up above 1: that is a saturated
+            // engine, up to one engine's time per contributor; one process alone above one engine's maximum is not.
+            let alone_too_high = engine_ceiling(e.class).is_none_or(|m| e.largest > m);
+            let engine_units = if alone_too_high { 1 } else { e.contributors };
+            let at = e.class.position();
+            if let (Some(c), Some(u)) = (classes.get_mut(at), units.get_mut(at)) {
+                // On a tie the smaller unit count keeps the stricter judgement, whatever the map's order.
+                if e.sum > *c || *u == 0 || (e.sum == *c && engine_units < *u) {
+                    *c = c.max(e.sum);
+                    *u = engine_units;
+                }
             }
         }
     }
@@ -332,16 +376,20 @@ pub fn clamp_ratio(v: f64) -> (f64, SampleFlags) {
 /// The other classes keep the range of one engine's time.
 pub const VIDEO_CODEC_UNITS_MAX: f64 = 4.0;
 
-/// [`clamp_ratio`] for a reading of engine class `class` (the adapter's busiest engine: the class of that engine):
-/// the video codec class is plausible up to [`VIDEO_CODEC_UNITS_MAX`] engines' time (BC-3144), with the tolerance of
-/// `gpu.util`'s range above it; every other class has `gpu.util`'s range.
-pub fn clamp_engine_ratio(class: EngineClass, v: f64) -> (f64, SampleFlags) {
-    let plausible = match perfy_model::metrics::plausible_range("gpu.util") {
-        Some(r) if class == EngineClass::VideoCodec => {
-            v.is_finite() && r.min <= v && v <= VIDEO_CODEC_UNITS_MAX + (r.max - 1.0)
-        }
-        Some(r) => r.contains(v),
-        None => false,
+/// [`clamp_ratio`] for a reading of engine class `class` (the adapter's busiest engine: the class of that engine),
+/// summed over `units` contributing processes (item 433, BC-3242; 0 counts as 1). A sum is plausible up to `units`
+/// times one engine's time ([`engine_ceiling`]: `gpu.util`'s range, and for the video codec class
+/// [`VIDEO_CODEC_UNITS_MAX`] engines' time, BC-3144). Processes that run on one engine at once add up above 1, and
+/// that is a saturated engine, clamped to 1 and flagged CLAMPED as Task Manager caps an engine at 100 %. A sum above
+/// the bound, a NaN, an infinity and a negative value are returned as read, for the runtime's plausibility check
+/// (DEC-125).
+pub fn clamp_engine_ratio(class: EngineClass, v: f64, units: u32) -> (f64, SampleFlags) {
+    let plausible = match (
+        perfy_model::metrics::plausible_range("gpu.util"),
+        engine_ceiling(class),
+    ) {
+        (Some(r), Some(one)) => v.is_finite() && r.min <= v && v <= one * f64::from(units.max(1)),
+        _ => false,
     };
     if !plausible {
         (v, SampleFlags::NONE)
@@ -360,6 +408,14 @@ fn busiest_class(busiest: f64, classes: &[f64; 5]) -> EngineClass {
         .zip(classes.iter())
         .find(|(_, c)| **c >= busiest)
         .map_or(EngineClass::ThreeD, |(k, _)| *k)
+}
+
+/// The adapter's busiest engine (`gpu.util`), judged as an engine of its class for the processes that contributed to
+/// it (BC-3144, BC-3242).
+pub fn judge_busiest(busiest: f64, classes: &[f64; 5], units: &[u32; 5]) -> (f64, SampleFlags) {
+    let class = busiest_class(busiest, classes);
+    let n = units.get(class.position()).copied().unwrap_or(1);
+    clamp_engine_ratio(class, busiest, n)
 }
 
 /// A `GPU Process Memory` instance name, `pid_<pid>_luid_0x<High>_0x<Low>_phys_<idx>`, as (PID, LUID, physical
@@ -1222,14 +1278,22 @@ impl GpuPdh {
                     }
                 }
                 Some(AdapterUtil::Invalid) => self.invalid_util(out, i, SampleFlags::NONE),
-                Some(AdapterUtil::Value { busiest, classes }) => {
-                    // BC-3144: each reading is judged against the range of its engine's class.
-                    let (v, f) = clamp_engine_ratio(busiest_class(*busiest, classes), *busiest);
+                Some(AdapterUtil::Value {
+                    busiest,
+                    classes,
+                    units,
+                }) => {
+                    // BC-3144, BC-3242: each reading is judged against the range of its engine's class, for the
+                    // processes that contributed to it.
+                    let (v, f) = judge_busiest(*busiest, classes, units);
                     put(out, g.at(UTIL), v, f);
-                    for (c, (&value, &class)) in
-                        classes.iter().zip(EngineClass::ALL.iter()).enumerate()
+                    for (c, ((&value, &class), &n)) in classes
+                        .iter()
+                        .zip(EngineClass::ALL.iter())
+                        .zip(units.iter())
+                        .enumerate()
                     {
-                        let (v, f) = clamp_engine_ratio(class, value);
+                        let (v, f) = clamp_engine_ratio(class, value, n);
                         put(out, g.at(CLASS0.saturating_add(c)), v, f);
                     }
                 }
@@ -1983,7 +2047,10 @@ mod tests {
             item(&engine(12, 1, 10, "Timer 0"), 1.0, VALID),
         ];
         let agg = aggregate_engines(&samples(&items));
-        let AdapterUtil::Value { busiest, classes } = agg[&1] else {
+        let AdapterUtil::Value {
+            busiest, classes, ..
+        } = agg[&1]
+        else {
             panic!("expected a value");
         };
         assert!((busiest - 0.70).abs() < 1e-12);
@@ -2047,16 +2114,25 @@ mod tests {
     fn a_video_codec_node_above_one_engines_time_is_a_saturated_engine() {
         let codec = EngineClass::VideoCodec;
         assert_eq!(
-            clamp_engine_ratio(codec, 1.966),
+            clamp_engine_ratio(codec, 1.966, 1),
             (1.0, SampleFlags::CLAMPED)
         );
-        assert_eq!(clamp_engine_ratio(codec, 0.88), (0.88, SampleFlags::NONE));
-        assert_eq!(clamp_engine_ratio(codec, 4.05), (1.0, SampleFlags::CLAMPED));
-        assert_eq!(clamp_engine_ratio(codec, 4.2), (4.2, SampleFlags::NONE));
-        assert_eq!(clamp_engine_ratio(codec, -0.5), (-0.5, SampleFlags::NONE));
-        assert!(clamp_engine_ratio(codec, f64::NAN).0.is_nan());
         assert_eq!(
-            clamp_engine_ratio(codec, f64::INFINITY),
+            clamp_engine_ratio(codec, 0.88, 1),
+            (0.88, SampleFlags::NONE)
+        );
+        assert_eq!(
+            clamp_engine_ratio(codec, 4.05, 1),
+            (1.0, SampleFlags::CLAMPED)
+        );
+        assert_eq!(clamp_engine_ratio(codec, 4.2, 1), (4.2, SampleFlags::NONE));
+        assert_eq!(
+            clamp_engine_ratio(codec, -0.5, 1),
+            (-0.5, SampleFlags::NONE)
+        );
+        assert!(clamp_engine_ratio(codec, f64::NAN, 1).0.is_nan());
+        assert_eq!(
+            clamp_engine_ratio(codec, f64::INFINITY, 1),
             (f64::INFINITY, SampleFlags::NONE)
         );
         for other in [
@@ -2065,23 +2141,32 @@ mod tests {
             EngineClass::Copy,
             EngineClass::Other,
         ] {
-            assert_eq!(clamp_engine_ratio(other, 1.966), (1.966, SampleFlags::NONE));
-            assert_eq!(clamp_engine_ratio(other, 1.04), (1.0, SampleFlags::CLAMPED));
-            assert_eq!(clamp_engine_ratio(other, 0.5), (0.5, SampleFlags::NONE));
+            assert_eq!(
+                clamp_engine_ratio(other, 1.966, 1),
+                (1.966, SampleFlags::NONE)
+            );
+            assert_eq!(
+                clamp_engine_ratio(other, 1.04, 1),
+                (1.0, SampleFlags::CLAMPED)
+            );
+            assert_eq!(clamp_engine_ratio(other, 0.5, 1), (0.5, SampleFlags::NONE));
         }
         // The adapter's busiest engine is the codec node: judged by the codec's range.
         let encode = [
             item(&engine(4, 0x10, 0, "3D"), 1.3, VALID),
             item(&engine(4, 0x10, 7, "Video Codec Engine"), 196.6, VALID),
         ];
-        let Some(AdapterUtil::Value { busiest, classes }) =
-            aggregate_engines(&samples(&encode)).get(&0x10).copied()
+        let Some(AdapterUtil::Value {
+            busiest,
+            classes,
+            units,
+        }) = aggregate_engines(&samples(&encode)).get(&0x10).copied()
         else {
             panic!("one adapter");
         };
         assert_eq!(busiest_class(busiest, &classes), EngineClass::VideoCodec);
         assert_eq!(
-            clamp_engine_ratio(busiest_class(busiest, &classes), busiest),
+            judge_busiest(busiest, &classes, &units),
             (1.0, SampleFlags::CLAMPED)
         );
         // A 3D engine at 150 % is not a codec node: still implausible as the busiest engine.
@@ -2089,17 +2174,145 @@ mod tests {
             item(&engine(4, 0x10, 0, "3D"), 150.0, VALID),
             item(&engine(4, 0x10, 7, "Video Codec Engine"), 120.0, VALID),
         ];
-        let Some(AdapterUtil::Value { busiest, classes }) =
-            aggregate_engines(&samples(&garbage)).get(&0x10).copied()
+        let Some(AdapterUtil::Value {
+            busiest,
+            classes,
+            units,
+        }) = aggregate_engines(&samples(&garbage)).get(&0x10).copied()
         else {
             panic!("one adapter");
         };
         assert_eq!(busiest_class(busiest, &classes), EngineClass::ThreeD);
         assert_eq!(
-            clamp_engine_ratio(busiest_class(busiest, &classes), busiest),
+            judge_busiest(busiest, &classes, &units),
             (1.5, SampleFlags::NONE)
         );
         assert_eq!(busiest_class(0.0, &[0.0; 5]), EngineClass::ThreeD);
+    }
+
+    /// The adapter's `gpu.util` and per-class readings for `items`, as `write_tick` judges them.
+    fn judged(items: &[pdh::Sample], luid: u64) -> ((f64, SampleFlags), Vec<(f64, SampleFlags)>) {
+        let Some(AdapterUtil::Value {
+            busiest,
+            classes,
+            units,
+        }) = aggregate_engines(&samples(items)).get(&luid).copied()
+        else {
+            panic!("one adapter");
+        };
+        let per_class = classes
+            .iter()
+            .zip(EngineClass::ALL)
+            .zip(units)
+            .map(|((&v, class), n)| clamp_engine_ratio(class, v, n))
+            .collect();
+        (judge_busiest(busiest, &classes, &units), per_class)
+    }
+
+    /// Regression (BC-3242): two processes on one 3D engine at once, 90 % and 74 %, summed to 164 %, which was left
+    /// implausible (a test PC read GPU Load 163.9 %). The engine is saturated: 100 % flagged CLAMPED, as Task Manager
+    /// caps an engine at 100 %. Before item 433 the sum was judged against one engine's range and kept as read.
+    #[test]
+    fn processes_sharing_one_engine_saturate_it_instead_of_reading_above_100_percent() {
+        let items = [
+            item(&engine(10, 0x20, 0, "3D"), 90.0, VALID),
+            item(&engine(11, 0x20, 0, "3D"), 73.9, VALID),
+        ];
+        let (util, classes) = judged(&items, 0x20);
+        assert_eq!(util, (1.0, SampleFlags::CLAMPED));
+        assert_eq!(classes[0], (1.0, SampleFlags::CLAMPED));
+        // Two processes that do not saturate the engine are read as they are.
+        let items = [
+            item(&engine(10, 0x20, 0, "3D"), 30.0, VALID),
+            item(&engine(11, 0x20, 0, "3D"), 25.0, VALID),
+        ];
+        let (util, _) = judged(&items, 0x20);
+        assert!((util.0 - 0.55).abs() < 1e-12);
+        assert_eq!(util.1, SampleFlags::NONE);
+    }
+
+    #[test]
+    fn a_sum_above_the_contributors_one_engine_maxima_or_one_process_above_one_engine_stays_implausible()
+     {
+        // One process alone at 163 %.
+        let alone = [item(&engine(10, 0x20, 0, "3D"), 163.0, VALID)];
+        assert_eq!(judged(&alone, 0x20).0, (1.63, SampleFlags::NONE));
+        // A second, idle process does not make it plausible: the one reading is above one engine's maximum.
+        let with_idle = [
+            item(&engine(10, 0x20, 0, "3D"), 163.0, VALID),
+            item(&engine(11, 0x20, 0, "3D"), 1.0, VALID),
+        ];
+        let (util, classes) = judged(&with_idle, 0x20);
+        assert_eq!(util.1, SampleFlags::NONE);
+        assert!(util.0 > 1.6, "kept as read: {util:?}");
+        assert_eq!(classes[0].1, SampleFlags::NONE);
+        // Two processes above two engines' time.
+        let over = [
+            item(&engine(10, 0x20, 0, "3D"), 104.0, VALID),
+            item(&engine(11, 0x20, 0, "3D"), 105.0, VALID),
+        ];
+        let (util, _) = judged(&over, 0x20);
+        assert_eq!(
+            util.1,
+            SampleFlags::CLAMPED,
+            "just inside two engines of time"
+        );
+        let over = [
+            item(&engine(10, 0x20, 0, "3D"), 104.0, VALID),
+            item(&engine(11, 0x20, 0, "3D"), 107.0, VALID),
+        ];
+        let (v, f) = judged(&over, 0x20).0;
+        assert!(
+            (v - 2.11).abs() < 1e-9 && f == SampleFlags::NONE,
+            "{v} {f:?}"
+        );
+        // Processes on different engines are not summed: each engine has its own contributors.
+        let apart = [
+            item(&engine(10, 0x20, 0, "3D"), 90.0, VALID),
+            item(&engine(11, 0x20, 1, "3D"), 74.0, VALID),
+        ];
+        assert_eq!(judged(&apart, 0x20).0, (0.9, SampleFlags::NONE));
+    }
+
+    /// BC-3144 inside the same rule: the codec node of one process keeps its bound of 4 units' time, and processes
+    /// sharing the node add up to that bound per contributor.
+    #[test]
+    fn the_video_codec_rule_holds_for_one_and_for_several_contributors() {
+        let one = [item(
+            &engine(4, 0x30, 7, "Video Codec Engine"),
+            196.6,
+            VALID,
+        )];
+        assert_eq!(judged(&one, 0x30).0, (1.0, SampleFlags::CLAMPED));
+        let over = [item(
+            &engine(4, 0x30, 7, "Video Codec Engine"),
+            420.0,
+            VALID,
+        )];
+        assert_eq!(judged(&over, 0x30).0.1, SampleFlags::NONE);
+        let two = [
+            item(&engine(4, 0x30, 7, "Video Codec Engine"), 300.0, VALID),
+            item(&engine(5, 0x30, 7, "Video Codec Engine"), 300.0, VALID),
+        ];
+        assert_eq!(judged(&two, 0x30).0, (1.0, SampleFlags::CLAMPED));
+    }
+
+    #[test]
+    fn every_class_is_judged_by_its_own_contributors() {
+        let items = [
+            item(&engine(10, 0x40, 0, "3D"), 60.0, VALID),
+            item(&engine(11, 0x40, 0, "3D"), 60.0, VALID),
+            item(&engine(10, 0x40, 4, "Compute 0"), 160.0, VALID),
+            item(&engine(12, 0x40, 9, "Copy 0"), 40.0, VALID),
+            item(&engine(13, 0x40, 9, "Copy 0"), 50.0, VALID),
+        ];
+        let (util, classes) = judged(&items, 0x40);
+        assert_eq!(classes[0], (1.0, SampleFlags::CLAMPED), "3D, two processes");
+        assert_eq!(classes[1], (1.6, SampleFlags::NONE), "compute, one process");
+        assert_eq!(classes[2].1, SampleFlags::NONE);
+        assert!((classes[2].0 - 0.9).abs() < 1e-12);
+        // The busiest engine is the compute one: one contributor above one engine's time.
+        assert_eq!(util, (1.6, SampleFlags::NONE));
     }
 
     #[test]
