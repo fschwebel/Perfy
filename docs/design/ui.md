@@ -1860,8 +1860,19 @@ Rules per component:
   "Copy status") says "Copied the hardware report to the clipboard, redacted (4917 characters)." or, over the limit,
   "Not copied: the hardware report has 71234 characters, too long for an issue's text. Save the report and attach the
   file." It replaced "Copy these lines", which copied the card's rows only.
-- Invitation, last in the card, as one step: open an issue with the "Hardware support" form on Perfy's GitHub project
-  page (named in words: no link, the window has no network), paste the report that "Copy the report" copies (or, when
+- "Open the issue form" (item 439), beside "Copy the report": asks Windows to open the "Hardware support" form of
+  Perfy's GitHub project page in the default browser. The window shows no link and makes no connection; the browser
+  does. The click calls `Local::open_url` with the one constant address (`perfy_win::helper::HARDWARE_SUPPORT_FORM`,
+  its hover text); `perfy_win::helper::open_url` refuses every other text before Windows is called, then calls
+  `ShellExecuteExW` with the verb `open` (the call `start_elevated` uses: shell32 was already imported, no network
+  import is added) on a worker thread that the window waits for at most 1.5 s. A line under it (accessible name
+  "Issue form status") says "Opened the issue form in your browser." or, with the attention dot, "The issue form was not
+  opened: <reason>. On Perfy's GitHub project page, choose Issues, New issue, then "Hardware support"." `perfy report
+  --hardware --out <file>` prints, after its "written to" line, one line with the same address (it opens nothing). The
+  address names the project's account, which leakcheck refuses everywhere else
+  ([publishing.md](../dev/publishing.md#1-rules), the one exception).
+- Invitation, last in the card, in three steps: press "Copy the report", press "Open the issue form" (the "Hardware
+  support" form on Perfy's GitHub project page opens in the browser) and paste the report in the form (or, when
   it is too long, attach the file that "Save the report" writes). It says what the report holds (the hardware, the
   state of each source, the sensors' readings of the last 10 minutes and the versions of the vendor files, with no
   program names and no record of what the user did) and what it leaves out, each part checked against
@@ -2456,7 +2467,9 @@ Consequences, recorded in [../security/dependencies.md](../security/dependencies
 - Strings from data or from the pipe (process names, inventory and EDID strings, annotations, advice text) are never
   passed to `ShellExecute` and never rendered as links: they are plain text. Advice and evidence refer to sources by an
   identifier that the UI maps to a table entry (proposed).
-- The `links` feature is off; opening an allow-listed URL is the only use of `ShellExecuteW` in `perfy.exe` (proposed).
+- The `links` feature is off. Item 439 is the first use: the table has one entry, the address of the "Hardware support"
+  issue form (`perfy_win::helper::HARDWARE_SUPPORT_FORM`), and the one call is `perfy_win::helper::open_url`, which
+  refuses any other text and calls `ShellExecuteExW` with the verb `open` (§3.8.1).
 
 ## 10. Verification and open items
 

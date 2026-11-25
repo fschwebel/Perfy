@@ -13,9 +13,9 @@ use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::pages::components::SUMMARY;
 use perfy::ui::pages::support::{
-    COPY_REPORT, COPY_STATUS, DISCONNECTED, DISMISS, INVITATION, INVITATION_NAME, NOTICE,
-    OPEN_FOLDER, REPORT_STATUS, SAVE_REPORT, SHOW, TITLE, copied, device_name, line_name,
-    state_name, too_long,
+    COPY_REPORT, COPY_STATUS, DISCONNECTED, DISMISS, FORM_OPENED, FORM_STATUS, FORM_URL,
+    INVITATION, INVITATION_NAME, NOTICE, OPEN_FOLDER, OPEN_FORM, REPORT_STATUS, SAVE_REPORT, SHOW,
+    TITLE, copied, device_name, form_not_opened, line_name, state_name, too_long,
 };
 use perfy::ui::source::trace::TraceSource;
 use perfy::ui::support::{Component, KRAKEN, NO_BATTERY, NO_KRAKEN};
@@ -453,7 +453,14 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
         assert!(invitation.contains("\"Hardware support\" form"));
         assert!(
             invitation.contains(&format!("\"{COPY_REPORT}\""))
+                && invitation.contains(&format!("\"{OPEN_FORM}\""))
                 && invitation.contains(&format!("\"{SAVE_REPORT}\""))
+        );
+        // Copy, open the form, paste: in that order.
+        let at = |s: &str| invitation.find(s).unwrap();
+        assert!(
+            at(COPY_REPORT) < at(OPEN_FORM) && at(OPEN_FORM) < at("paste"),
+            "{invitation}"
         );
         // 2026-11-25: the report is redacted and too long to read through before each issue, so the invitation does
         // not ask for it.
@@ -463,14 +470,14 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
                 && invitation.contains("no program names and no record of what you did")
                 && invitation.contains("network adapter names")
         );
-        for button in [SAVE_REPORT, COPY_REPORT] {
+        for button in [SAVE_REPORT, COPY_REPORT, OPEN_FORM] {
             assert!(
                 h.query_by_role_and_label(egui::accesskit::Role::Button, button)
                     .is_some(),
                 "{button}"
             );
         }
-        assert!(!has_value(&h, COPY_STATUS));
+        assert!(!has_value(&h, COPY_STATUS) && !has_value(&h, FORM_STATUS));
         // Nothing to report: Now has no line.
         let h = source_harness(this_machine(), look);
         assert!(!has_value(&h, NOTICE));
@@ -1397,6 +1404,83 @@ fn a_report_that_is_not_saved_says_why_in_both_themes() {
             Some(Tone::Attention.colour_in(&visuals(&h)))
         );
         assert!(h.query_by_label(OPEN_FOLDER).is_none());
+    }
+}
+
+/// Clicks "Open the issue form" on Components over this machine with `local` and returns the addresses it was asked
+/// to open.
+fn open_the_form(
+    local: perfy::ui::local::FixedLocal,
+    look: Look,
+) -> (
+    egui_kittest::Harness<'static, perfy::ui::app::App>,
+    Vec<String>,
+) {
+    let opened = local.opened();
+    let mut h = on_components_with(this_machine(), local, look);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, OPEN_FORM)
+        .scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, OPEN_FORM)
+        .click();
+    h.run();
+    let asked = opened.lock().unwrap().clone();
+    (h, asked)
+}
+
+/// Item 439: "Open the issue form" asks Windows (through the injected opener) to open the one address of the
+/// "Hardware support" form, once per click, and the line under it says so; nothing is opened before the click. The
+/// address is the form that `.github/ISSUE_TEMPLATE/hardware-support.yml` defines. In both themes.
+#[test]
+fn open_the_issue_form_asks_for_the_one_address_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let local = perfy::ui::local::FixedLocal::default();
+        let opened = local.opened();
+        let h = on_components_with(this_machine(), local, look);
+        assert!(opened.lock().unwrap().is_empty());
+        assert!(!has_value(&h, FORM_STATUS));
+        drop(h);
+        let (h, asked) = open_the_form(perfy::ui::local::FixedLocal::default(), look);
+        assert_eq!(asked, [FORM_URL.to_owned()]);
+        assert_eq!(value_of(&h, FORM_STATUS), FORM_OPENED);
+        assert_eq!(FORM_OPENED, "Opened the issue form in your browser.");
+        assert_eq!(dot_before(&h, FORM_STATUS), None);
+    }
+    assert!(FORM_URL.starts_with("https://github.com/"));
+    assert!(FORM_URL.ends_with("/Perfy/issues/new?template=hardware-support.yml"));
+    assert!(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.github/ISSUE_TEMPLATE/hardware-support.yml")
+            .is_file(),
+        "the form the address names"
+    );
+}
+
+/// Item 439: when Windows does not open the address, the line says why in words with the attention dot, and where
+/// the form is by hand; the other buttons of the card keep working (the report is still copied).
+#[test]
+fn an_issue_form_that_is_not_opened_says_why_and_the_rest_works_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut local = perfy::ui::local::FixedLocal::default();
+        local.open = Err("no application is associated with this address.".to_owned());
+        let (mut h, asked) = open_the_form(local, look);
+        assert_eq!(asked, [FORM_URL.to_owned()]);
+        let shown = value_of(&h, FORM_STATUS);
+        assert_eq!(
+            shown,
+            form_not_opened("no application is associated with this address.")
+        );
+        assert!(
+            shown.starts_with(
+                "The issue form was not opened: no application is associated with this address. On Perfy's"
+            ) && shown.contains("\"Hardware support\""),
+            "{shown}"
+        );
+        assert_eq!(
+            dot_before(&h, FORM_STATUS),
+            Some(Tone::Attention.colour_in(&visuals(&h)))
+        );
+        assert_eq!(copies_of_the_report(&mut h).len(), 1);
     }
 }
 

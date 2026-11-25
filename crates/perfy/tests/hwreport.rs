@@ -901,6 +901,24 @@ fn os_the_hardware_report_comes_through_the_pipe() {
     );
     let saved = std::fs::read_to_string(&file).expect("the report file");
     assert!(saved.starts_with(TITLE), "{saved}");
+    // Item 439: after the "written to" line, one line with the address of the issue form; none on standard output
+    // (the report alone), and none when nothing was written.
+    let form_line = format!(
+        "perfy report: to report a hardware problem, paste the report in the \"Hardware support\" form at {}",
+        perfy_win::helper::HARDWARE_SUPPORT_FORM
+    );
+    let err = String::from_utf8_lossy(&written.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(lines[0].starts_with("perfy report: written to "), "{err}");
+    assert_eq!(lines[1], form_line);
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!text.contains("github.com"), "{text}");
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("github.com"));
     assert_eq!(again.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&again.stderr).contains("cannot write"),

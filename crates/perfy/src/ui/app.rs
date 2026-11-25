@@ -408,6 +408,9 @@ pub struct App {
     pub(crate) report: crate::ui::report_save::ReportSave,
     /// What the card's "Copy the report" last did (DEC-248, HRS-1); `None` before the first copy.
     pub(crate) support_copied: Option<crate::ui::report_save::Copied>,
+    /// What the card's "Open the issue form" last did (item 439): `Ok` once Windows took the address, the reason
+    /// otherwise; `None` before the first click.
+    pub(crate) support_form: Option<Result<(), String>>,
     pub(crate) timeline: pages::timeline::TimelineState,
     /// The window's Timeline answers, which Bottlenecks and Measurements read (item 297, one request per key).
     pub(crate) timelines: pages::timeline::cache::TimelineCache,
@@ -524,6 +527,7 @@ impl App {
             learn: pages::learn::LearnState::default(),
             report: crate::ui::report_save::ReportSave::default(),
             support_copied: None,
+            support_form: None,
             timeline: pages::timeline::TimelineState::with_view(timeline_view),
             timelines: pages::timeline::cache::TimelineCache::default(),
             sessions: pages::sessions::SessionsState::default(),

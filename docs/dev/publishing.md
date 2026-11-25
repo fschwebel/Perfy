@@ -39,6 +39,13 @@ Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-0
   the folders of test data and goldens (`tests`, `test`, `fixtures`, `golden`, `goldens`, `expected`), text files
   below a `src` folder excepted; a README always is one (`leak::is_document`). It names the category found, never
   the value.
+  One exact exception (item 439): the git user name is the account name of the project's page, which the window's
+  "Open the issue form" button and `perfy report --hardware` name in the address of the issue form. An occurrence of
+  the git user name is accepted only when `github.com/` comes immediately before it and `/Perfy` immediately after it
+  (any letter case, ASCII or UTF-16LE text); anywhere else it still fails, and so does every other identifier
+  (`leak::GIT_NAME_BEFORE`, `leak::GIT_NAME_AFTER`; tests in `xtask/src/leak.rs`). The address appears in code,
+  README and documents only through this exception, and one constant holds it
+  (`perfy_win::helper::HARDWARE_SUPPORT_FORM`).
   Commit messages are published with the commits: `cargo xtask leakcheck --message <file>` applies the same check to
   a message before its commit; the commit-msg hook `scripts/dev/git-hooks/commit-msg` runs it on every commit.
 - **Third-party notices.** SG6-12 ([gate-checklists.md](../security/gate-checklists.md)) also asks for a complete

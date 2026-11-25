@@ -16890,3 +16890,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-11-25 (item 438): the SoC voltage, parked flags and game list lines (fixed; BC-3238's fourth line, the
   VRAM peaks, applies to any GPU).
   - 2026-11-25 (review R433-F04): stored `cpu.parked` flags, which every PC has, brought the X3D lines back on parts without V-Cache; one V-Cache rule now gates them (test `stored_parked_flags_do_not_bring_back_the_x3d_lines_of_a_part_without_vcache`).
+
+### BC-3248 An opener that takes a caller's string
+
+- **Class**: a function that asks Windows to open an address or a file (`ShellExecute*`) takes its text from the
+  caller, so a string from data (a device name, a pipe field, a file) can become what Windows opens: a scheme handler,
+  a file, a program.
+- **Seen in**: item 439 (the issue-form button).
+- **Search**: `rg -n "ShellExecute|open_url" crates xtask`: one function, `perfy_win::helper::open_url`; the
+  process-creation scans allow `ShellExecuteExW` in `helper.rs` only.
+- **Prevention**: the function compares its argument with one compiled-in constant and refuses everything else
+  before Windows is called; callers pass the constant; the leakcheck exception for the address is context-exact
+  (`github.com/<name>/Perfy`), so the name cannot hide elsewhere.
+- **Regression test**: perfy-win `helper` `open_url_refuses_every_address_but_the_issue_form`; `ui_support`
+  `open_the_issue_form_asks_for_the_one_address_in_both_themes`; xtask `leak`
+  `the_git_user_name_is_accepted_in_the_project_address_only_in_every_encoding` and
+  `the_git_user_name_is_found_everywhere_else_and_other_identifiers_always`.
+- **Instances**: 2026-11-25 (item 439).

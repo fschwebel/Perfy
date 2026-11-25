@@ -240,8 +240,10 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
   (not above 60,000 characters, the issue text being limited to 65,536) and "Save the report" writes it to a new file in
   Documents, `perfy-hardware-report-<local date>-<hhmmss>.md`, both built by the same renderer from the answers the
   window holds, redaction on. The card never copies or saves the advice report (`perfy report`): it names the PC's
-  programs, and its redaction does not cover them. The issue form `.github/ISSUE_TEMPLATE/hardware-support.yml` asks
-  for the pasted report and for the tester's confirmation that the report was read before sending.
+  programs, and its redaction does not cover them. "Open the issue form" (item 439) asks Windows to open the
+  "Hardware support" form in the default browser: the window shows no link and Perfy itself makes no connection (the
+  browser does), and `perfy report --hardware --out` prints the form's address after its "written to" line. The issue
+  form `.github/ISSUE_TEMPLATE/hardware-support.yml` asks for the pasted report and for what is missing or wrong.
 - Before installing on a machine nobody tested (a rented server, a tester's PC): `perfy-agent --preflight <new file>`
   from the extracted package (`msiexec /a`) writes, without changing anything, the Windows build and product type,
   the token's vendor-loader rule, Perfy's admin-only verdict on each folder the service and the vendor loader walk,

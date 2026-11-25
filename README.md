@@ -6,7 +6,8 @@ component limits the workload**, and lists **the changes that would help, free o
 
 **Support is most complete on AMD Ryzen processors and Radeon graphics cards.** Intel and NVIDIA support is partial;
 the Components page shows what Perfy can and cannot read on your PC. Report a missing or wrong value in a GitHub
-issue, with the "Hardware support" form and the report that Components copies. Developer guide:
+issue: Components copies the report and opens the "Hardware support" form in your browser, and you paste the report.
+Developer guide:
 [docs/dev/README.md](docs/dev/README.md).
 
 ## Screenshots
@@ -170,7 +171,9 @@ Perfy reads hardware sensors, and some of them need administrator rights. The pr
 data stays on the PC.
 
 - **Perfy has no network access. Its data, reports and exports stay on the PC.** There is no online account, and updates
-  come from a new package that you install.
+  come from a new package that you install. The one exception that you trigger is the button "Open the issue form" on
+  the Hardware support card: it asks Windows to open Perfy's issue form on GitHub in your default browser, and the
+  browser makes the connection, not Perfy. Nothing is sent: you paste the report yourself.
 - The background service runs under the virtual account `NT SERVICE\Perfy`, without administrator rights. The
   optional hardware sensors service (the broker) is the only part that runs as SYSTEM. It hosts the two sensor
   readers that need it: the Ryzen Master SDK and PawnIO.
@@ -258,11 +261,13 @@ perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <fil
 The installer does not add Perfy to `PATH`, so give the full path. PowerShell runs a quoted path only after `&`
 (`& "C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md`, or
 `& "C:\Program Files\Perfy\perfy.exe" report --hardware --out perfy-hardware.md`); Command Prompt takes the quoted
-path alone. The Hardware support card on Components has two buttons for a report of what Perfy reads on your PC:
-"Copy the report" puts the redacted hardware report on the clipboard, and "Save the report" writes the same report to
-a new file in your Documents folder. It is the report `perfy report --hardware` writes, and it holds no program names
-and no record of what you did (its readings are the sensors' temperatures, clocks, power and fans). To report a
-missing or wrong value, open an issue with the "Hardware support" form and paste the report.
+path alone. The Hardware support card on Components has three buttons for a report of what Perfy reads on your PC:
+"Copy the report" puts the redacted hardware report on the clipboard, "Open the issue form" asks Windows to open the
+"Hardware support" form of Perfy's GitHub project page in your browser (Perfy makes no connection itself), and "Save
+the report" writes the same report to a new file in your Documents folder. It is the report `perfy report --hardware`
+writes (which also prints the form's address after its "written to" line), and it holds no program names and no
+record of what you did (its readings are the sensors' temperatures, clocks, power and fans). To report a missing or
+wrong value, copy the report, open the form with the button and paste the report.
 
 Example in PowerShell: run `& "C:\Program Files\Perfy\perfy.exe" run --label build -- cargo build --release` twice
 before a change and twice after it, then compare the two groups of runs on the Compare page ("Runs of a label").

@@ -13,6 +13,9 @@
 //! with and without hyphens and braces, volume serial numbers with the usual hyphen, percent-escaped forms
 //! (entity keys) and the raw bytes of hexadecimal serial numbers.
 //!
+//! One exception (item 439, [`GIT_NAME_BEFORE`]): the git user name is accepted where `github.com/` comes right
+//! before it and `/Perfy` right after it, the address of the project's issue form; everywhere else it is found.
+//!
 //! Device codes (#183, the privacy audit of 2026-11-09): the machine-specific last part of every present device's
 //! instance ID (a generated `6&1a2b3c4&0&00000009` path, or a USB device's serial number) and each monitor's EDID
 //! code (`ABC1234` and `ABC 1234`, the form the inventory writes; every monitor Windows has seen), so that a fixture copied from this machine is
@@ -216,6 +219,20 @@ pub fn read_identifiers() -> Result<Vec<Identifier>, String> {
 /// listed outside the repository by [`private_terms_path`].
 pub const PRIVATE_TERM: &str = "private term";
 
+/// The category of the git user name (`git config user.name`, see [`QUERY`]).
+pub const GIT_USER_NAME: &str = "git user name";
+
+/// The one exception to the rule that no identifier appears in the repository (item 439): the git user name is the
+/// account name of Perfy's project page, and Perfy's "Hardware support" button and `perfy report --hardware` name the
+/// address of its issue form, `https://github.com/<account>/Perfy/issues/new?...`. An occurrence of the git user name
+/// is accepted only when [`GIT_NAME_BEFORE`] comes immediately before it and [`GIT_NAME_AFTER`] immediately after it
+/// (any letter case, ASCII or UTF-16LE text), as in that address. The same name anywhere else, and every other
+/// identifier, is still found, and nothing is ever printed about either.
+pub const GIT_NAME_BEFORE: &str = "github.com/";
+
+/// The text that must follow the git user name for the exception ([`GIT_NAME_BEFORE`]).
+pub const GIT_NAME_AFTER: &str = "/Perfy";
+
 /// The category of a document term: a private term read from a `doc:` line ([`DOC_PREFIX`]), which applies only
 /// to documents ([`is_document`]) and commit messages.
 pub const PRIVATE_DOC_TERM: &str = "private document term";
@@ -355,9 +372,24 @@ struct Pattern<'a> {
     wide: bool,
     /// Short identifier: matches only as a whole token.
     token: bool,
+    /// The text, in the pattern's own encoding, that must come right before and right after an occurrence for it
+    /// to be accepted ([`GIT_USER_NAME`], [`GIT_NAME_BEFORE`], [`GIT_NAME_AFTER`]); `None`: no occurrence is accepted.
+    accepted_between: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Pattern<'_> {
+    /// Whether the occurrence of the needle at `at` in `haystack` is the one the exception accepts: `github.com/`
+    /// right before it and `/Perfy` right after it, in any letter case (the folded haystack is lowercase). Any other
+    /// context, and any other identifier, is not accepted.
+    fn accepted_at(&self, haystack: &[u8], at: usize) -> bool {
+        let Some((before, after)) = &self.accepted_between else {
+            return false;
+        };
+        let end = at + self.needle.len();
+        haystack.get(..at).is_some_and(|h| h.ends_with(before))
+            && haystack.get(end..).is_some_and(|h| h.starts_with(after))
+    }
+
     /// Code-unit width for the token-boundary check (0: no check).
     fn token_unit(&self) -> usize {
         match (self.token, self.wide) {
@@ -434,12 +466,26 @@ fn patterns(ids: &[Identifier]) -> Vec<Pattern<'_>> {
         for text in spellings(id) {
             let lower = text.to_ascii_lowercase();
             let token = lower.len() < token_len(&id.category);
+            let accepted = |wide: bool| {
+                (id.category == GIT_USER_NAME).then(|| {
+                    let (before, after) = (
+                        GIT_NAME_BEFORE.to_ascii_lowercase(),
+                        GIT_NAME_AFTER.to_ascii_lowercase(),
+                    );
+                    if wide {
+                        (utf16le(&before), utf16le(&after))
+                    } else {
+                        (before.into_bytes(), after.into_bytes())
+                    }
+                })
+            };
             out.push(Pattern {
                 category: &id.category,
                 needle: utf16le(&lower),
                 folded: true,
                 wide: true,
                 token,
+                accepted_between: accepted(true),
             });
             out.push(Pattern {
                 category: &id.category,
@@ -447,6 +493,7 @@ fn patterns(ids: &[Identifier]) -> Vec<Pattern<'_>> {
                 folded: true,
                 wide: false,
                 token,
+                accepted_between: accepted(false),
             });
         }
         if id.category.ends_with("serial number")
@@ -461,6 +508,7 @@ fn patterns(ids: &[Identifier]) -> Vec<Pattern<'_>> {
                 folded: false,
                 wide: false,
                 token: false,
+                accepted_between: None,
             });
         }
     }
@@ -486,6 +534,7 @@ fn matches_at(haystack: &[u8], at: usize, p: &Pattern<'_>) -> bool {
         && haystack.get(at..at + n) == Some(&p.needle[..])
         && (w == 0
             || ((at < w || !alnum_unit(haystack, at - w, w)) && !alnum_unit(haystack, at + n, w)))
+        && !p.accepted_at(haystack, at)
 }
 
 /// Offsets where `p` matches in `haystack`, honouring the token boundaries.
@@ -1216,6 +1265,91 @@ mod tests {
         assert_eq!(found_in(b"C:\\Users\\alicePERFY\\x", &ids), ["user name"]);
         assert_eq!(found_in(&utf16le("path aLiCePeRfY"), &ids), ["user name"]);
         assert!(found_in(b"nothing to see", &ids).is_empty());
+    }
+
+    /// A fake git user name beside the other fake identifiers (a short one too, which matches whole tokens only).
+    fn ids_with_git_names(names: &[&str]) -> Vec<Identifier> {
+        let mut all = ids();
+        all.extend(names.iter().map(|n| Identifier {
+            category: GIT_USER_NAME.to_owned(),
+            value: (*n).to_owned(),
+        }));
+        all
+    }
+
+    /// Item 439, accepted side: the git user name inside the address of the project's issue form, in ASCII and
+    /// UTF-16LE text and in any letter case, finds nothing.
+    #[test]
+    fn the_git_user_name_is_accepted_in_the_project_address_only_in_every_encoding() {
+        let ids = ids_with_git_names(&["zoelovelace", "zl"]);
+        let url = "https://github.com/zoelovelace/Perfy/issues/new?template=hardware-support.yml";
+        assert!(found_in(url.as_bytes(), &ids).is_empty());
+        assert!(found_in(url.to_ascii_uppercase().as_bytes(), &ids).is_empty());
+        assert!(found_in(&utf16le(url), &ids).is_empty());
+        assert!(found_in(&utf16le(&url.to_ascii_uppercase()), &ids).is_empty());
+        assert!(found_in(b"see github.com/zl/Perfy.", &ids).is_empty());
+        // A scrub leaves the accepted address as it is.
+        let mut text = url.as_bytes().to_vec();
+        assert_eq!(scrub_bytes(&mut text, &ids), 0);
+        assert_eq!(text, url.as_bytes());
+    }
+
+    /// Item 439, refused side: the same name anywhere else (another host, another repository, no slash, a longer
+    /// name, a path, a second occurrence beside an accepted one) is still found, as is every other identifier inside
+    /// the accepted address; the output names the category, never a value.
+    #[test]
+    fn the_git_user_name_is_found_everywhere_else_and_other_identifiers_always() {
+        let ids = ids_with_git_names(&["zoelovelace", "zl"]);
+        for text in [
+            "zoelovelace",
+            "author: zoelovelace <x>",
+            "https://example.com/zoelovelace/Perfy/issues",
+            "https://github.com/zoelovelace/Other/issues",
+            "https://github.com/zoelovelace",
+            "https://github.com/zoelovelace-fork/Perfy",
+            "https://github.com/zoelovelace2/Perfy",
+            "https://github.com/ zoelovelace/Perfy",
+            "github.com\\zoelovelace\\Perfy",
+            "C:\\Users\\zoelovelace\\Perfy",
+            "https://gitlab.com/zoelovelace/Perfy",
+            "https://github.com/zl/Other",
+            "see zl here",
+        ] {
+            assert_eq!(found_in(text.as_bytes(), &ids), [GIT_USER_NAME], "{text}");
+            assert_eq!(found_in(&utf16le(text), &ids), [GIT_USER_NAME], "{text}");
+        }
+        let both = "https://github.com/zoelovelace/Perfy and again zoelovelace";
+        assert_eq!(found_in(both.as_bytes(), &ids), [GIT_USER_NAME]);
+        let mut scrubbed = both.as_bytes().to_vec();
+        assert_eq!(scrub_bytes(&mut scrubbed, &ids), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&scrubbed),
+            "https://github.com/zoelovelace/Perfy and again XXXXXXXXXXX"
+        );
+        // The exception is the git user name's alone.
+        for text in [
+            "https://github.com/AlicePerfy/Perfy",
+            "https://github.com/qz7k/Perfy",
+            "https://github.com/zoelovelace/Perfy?u=AlicePerfy",
+        ] {
+            let found = found_in(text.as_bytes(), &ids);
+            assert!(
+                !found.is_empty() && !found.contains(&GIT_USER_NAME.to_owned()),
+                "{text}: {found:?}"
+            );
+        }
+        let files = [crate::index::IndexFile {
+            path: "docs/a.md".to_owned(),
+            content: b"https://github.com/zoelovelace/Perfy and zoelovelace".to_vec(),
+        }];
+        let problems = files_problems(&files, &ids);
+        assert_eq!(problems, ["docs/a.md contains: git user name"]);
+        assert!(problems.iter().all(|p| !p.contains("zoelovelace")));
+        let accepted = [crate::index::IndexFile {
+            path: "docs/b.md".to_owned(),
+            content: b"https://github.com/zoelovelace/Perfy/issues/new".to_vec(),
+        }];
+        assert!(files_problems(&accepted, &ids).is_empty());
     }
 
     #[test]

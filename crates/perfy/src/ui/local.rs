@@ -228,6 +228,9 @@ pub trait Local {
     ) -> Result<crate::ui::report_save::SavedReport, String>;
     /// Opens Explorer on the folder of `path` with the file selected.
     fn show_in_folder(&mut self, path: &str) -> Result<(), String>;
+    /// Asks Windows to open `url` in the default browser (item 439: the Hardware support card's issue form; the
+    /// window never connects). Only [`perfy_win::helper::HARDWARE_SUPPORT_FORM`] is opened.
+    fn open_url(&mut self, url: &str) -> Result<(), String>;
     /// Opens Windows Task Manager as this user (NOW-TASK-MANAGER).
     fn open_task_manager(&mut self) -> Result<(), String>;
     /// Change components (211c, DEC-194): opens the installed Perfy's setup (`msiexec /i {ProductCode}`, its
@@ -255,6 +258,9 @@ pub struct SystemLocal {
     /// The answer of the elevated setup start under way (211c), from its worker thread.
     setup: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
+
+/// How long [`Local::open_url`] waits for Windows to take the address before it says so and returns.
+const OPEN_URL_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Why Change components opened nothing: Perfy is not registered by its package on this PC (a development build).
 pub const SETUP_NOT_INSTALLED: &str = "Perfy is not installed by its setup on this PC.";
@@ -439,6 +445,22 @@ impl Local for SystemLocal {
         Some(outcome)
     }
 
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        // `ShellExecuteExW` blocks until Windows has taken the address: a worker thread, and the window waits for it
+        // a short time only, so that a stuck shell never freezes the window (AGENTS.md section 15).
+        let url = url.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("perfy-open-url".to_owned())
+            .spawn(move || {
+                let _ = tx.send(perfy_win::helper::open_url(&url).map_err(|e| e.to_string()));
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv_timeout(OPEN_URL_WAIT).unwrap_or_else(|_| {
+            Err("Windows did not answer in time; the browser may still open.".to_owned())
+        })
+    }
+
     fn open_task_manager(&mut self) -> Result<(), String> {
         // Task Manager's manifest asks for `asInvoker` (it runs as this window's user, no elevation prompt), so
         // `CreateProcessW` starts it; from the System32 folder of the Windows folder the system names, never one that
@@ -554,6 +576,10 @@ pub struct FixedLocal {
     saves: Arc<Mutex<Vec<(String, String)>>>,
     /// The paths Explorer was asked to show.
     shown: Arc<Mutex<Vec<String>>>,
+    /// The addresses the browser was asked to open.
+    opened: Arc<Mutex<Vec<String>>>,
+    /// What opening an address returns.
+    pub open: Result<(), String>,
     /// What opening Task Manager returns.
     pub task_manager: Result<(), String>,
     /// What Change components returns at once, and its later answer (211c).
@@ -580,6 +606,8 @@ impl FixedLocal {
             save: Ok(()),
             saves: Arc::new(Mutex::new(Vec::new())),
             shown: Arc::new(Mutex::new(Vec::new())),
+            opened: Arc::new(Mutex::new(Vec::new())),
+            open: Ok(()),
             task_manager: Ok(()),
             change: Ok(()),
             change_outcome: Some(Ok(())),
@@ -605,6 +633,11 @@ impl FixedLocal {
     /// The paths Explorer was asked to show, shared with the clones of this value.
     pub fn shown(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.shown)
+    }
+
+    /// The addresses the browser was asked to open, shared with the clones of this value.
+    pub fn opened(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.opened)
     }
 
     /// Facts read by a worker job that waits until `gate` is free.
@@ -714,6 +747,14 @@ impl Local for FixedLocal {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(path.to_owned());
         Ok(())
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        self.opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(url.to_owned());
+        self.open.clone()
     }
 
     fn open_task_manager(&mut self) -> Result<(), String> {
@@ -1024,9 +1065,10 @@ mod tests {
                 "ui/local.rs: start_program",
                 "ui/local.rs: start_program",
                 "ui/local.rs: start_elevated",
+                "ui/local.rs: open_url",
                 "ui/local.rs: start_program"
             ],
-            "the three starts and the elevated setup (211c)"
+            "the three starts, the elevated setup (211c) and the issue form's browser (439)"
         );
         let linked = linked_crates(&crates_root(), "perfy");
         assert!(

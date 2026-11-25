@@ -532,6 +532,65 @@ pub fn start_elevated(exe: &str, parameters: &str) -> Result<Elevated> {
     }
 }
 
+/// The address of Perfy's "Hardware support" issue form: the one URL [`open_url`] opens. It is compiled in, so
+/// nothing that a device, a file or a pipe supplies can become an address that Windows opens (ui.md section 9).
+pub const HARDWARE_SUPPORT_FORM: &str =
+    "https://github.com/fschwebel/Perfy/issues/new?template=hardware-support.yml";
+
+/// Asks Windows to open `url` in the user's default browser: `ShellExecuteExW` with the verb `open` (the call of
+/// [`start_elevated`], so the import is the same). Only [`HARDWARE_SUPPORT_FORM`] is opened: any other text, a
+/// non-`https` address included, is refused here, before Windows is called. Perfy makes no connection itself: the
+/// browser does, and the program Windows starts inherits nothing of this process (BC-2610); its working folder is
+/// the Windows folder (BC-2710). It blocks until Windows has handed the address over, normally a few milliseconds
+/// but not bounded: call it on a worker thread. No error dialog is shown (`SEE_MASK_FLAG_NO_UI`).
+pub fn open_url(url: &str) -> Result<()> {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if url != HARDWARE_SUPPORT_FORM {
+        return Err(Error::Unsupported {
+            api: "ShellExecuteExW",
+            what: "an address other than Perfy's hardware support form",
+        });
+    }
+    let folder = wide_z(&crate::oscheck::system_root()?);
+    let file = wide_z(url);
+    let verb = wide_z("open");
+    // SAFETY: no pointer argument (reserved NULL); the matching CoUninitialize runs below when it succeeded.
+    let com = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    // SAFETY: a zeroed SHELLEXECUTEINFOW is a valid "no field set" value; the fields set below point into the
+    // NUL-terminated buffers above, which outlive the call.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpDirectory = folder.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // SAFETY: `info` is fully initialised and its pointers are valid for the call.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    // SAFETY: no argument.
+    let error = unsafe { GetLastError() };
+    if com >= 0 {
+        // SAFETY: balances the successful CoInitializeEx of this thread.
+        unsafe { CoUninitialize() };
+    }
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(Error::win32("ShellExecuteExW", error))
+    }
+}
+
 /// The working folder of a program that [`start_program`] creates: with `cwd` `None`, the Windows folder that
 /// `windows` returns (its error stops the start); with `Some`, the folder that holds `exe` (the text of `exe` before
 /// its last separator, a drive root with its separator), which `cwd` must name: the same text but for ASCII case and
@@ -1281,6 +1340,37 @@ mod tests {
 
     fn system32() -> String {
         format!("{}\\System32", std::env::var("SystemRoot").unwrap())
+    }
+
+    /// `open_url` opens one address only: every other text is refused before Windows is called (nothing is opened by
+    /// this test), and the one it opens is a plain `https` address.
+    #[test]
+    fn open_url_refuses_every_address_but_the_issue_form() {
+        for url in [
+            "",
+            "http://github.com/fschwebel/Perfy/issues/new?template=hardware-support.yml",
+            "https://example.com/",
+            "https://github.com/",
+            "file:///C:/Windows/System32/cmd.exe",
+            "C:\\Windows\\System32\\cmd.exe",
+            "\\\\server\\share\\x",
+            "ms-settings:",
+            "javascript:alert(1)",
+            "https://github.com/fschwebel/Perfy/issues/new?template=hardware-support.yml ",
+            "https://github.com/fschwebel/Perfy/issues/new?template=hardware-support.yml&body=x",
+            "HTTPS://GITHUB.COM/FSCHWEBEL/PERFY/ISSUES/NEW?TEMPLATE=HARDWARE-SUPPORT.YML",
+        ] {
+            assert!(
+                matches!(open_url(url), Err(Error::Unsupported { .. })),
+                "{url:?} was not refused"
+            );
+        }
+        assert!(HARDWARE_SUPPORT_FORM.starts_with("https://"));
+        assert!(
+            !HARDWARE_SUPPORT_FORM
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        );
     }
 
     #[test]

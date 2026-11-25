@@ -2,9 +2,10 @@
 //! lines from [`crate::ui::support::assess`] are drawn by its row of Components (DEC-212: the chip, the reason under
 //! the row, What Perfy reads); this module keeps their accessible names, the card that closes Components (DEC-248,
 //! HRS-1: the button that copies the whole hardware report for the body of an issue, redacted and escaped, as
-//! `perfy report --hardware` writes it, then the invitation to open an issue with the "Hardware support" form on
-//! Perfy's GitHub project page, named in words: the window has no network and shows no link, with the button that
-//! saves the same report to the Documents folder, [`crate::ui::report_save`]) and the line on Now.
+//! `perfy report --hardware` writes it, the button that asks Windows to open the "Hardware support" issue form in
+//! the browser (item 439: Perfy makes no connection and shows no link), the invitation to copy, open the form and
+//! paste, with the button that saves the same report to the Documents folder, [`crate::ui::report_save`]) and the
+//! line on Now.
 
 use crate::ui::app::App;
 use crate::ui::support::{Component, State};
@@ -41,13 +42,37 @@ pub fn too_long(chars: usize) -> String {
     )
 }
 
-/// The invitation, last in the card: one step (open an issue with the form and paste the report; it does not ask for a
-/// reading of the redacted report, too long for that), then what the report holds and what it leaves out. The leaves-out list names what the report
+/// The button that asks Windows to open the "Hardware support" issue form in the default browser (item 439); its
+/// hover text is the address.
+pub const OPEN_FORM: &str = "Open the issue form";
+
+/// The accessible name of the line under it, which says what happened.
+pub const FORM_STATUS: &str = "Issue form status";
+
+/// The address that the button opens, the only one the window ever asks Windows to open.
+pub use perfy_win::helper::HARDWARE_SUPPORT_FORM as FORM_URL;
+
+/// The line under "Open the issue form" once Windows took the address.
+pub const FORM_OPENED: &str = "Opened the issue form in your browser.";
+
+/// The line under "Open the issue form" when it was not opened: `why`, then where the form is in words.
+pub fn form_not_opened(why: &str) -> String {
+    format!(
+        "The issue form was not opened: {}. On Perfy's GitHub project page, choose Issues, New issue, then \
+         \"Hardware support\".",
+        why.trim_end_matches('.')
+    )
+}
+
+/// The invitation, last in the card: three steps (copy the report, open the form with the button, paste it; it does
+/// not ask for a reading of the redacted report, too long for that), then what the report holds and what it leaves
+/// out. The leaves-out list names what the report
 /// removes (`cli::redact::CLASSES` and the inventory scope, `cli::hwreport::HARDWARE_ONLY`); the report holds no
 /// program names and no record of what the user did; its readings are the sensors' of the last 10 minutes.
-pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, open an \
-                              issue with the \"Hardware support\" form on Perfy's GitHub project page and paste the \
-                              report that \"Copy the report\" copies. If the report is too long to paste, attach \
+pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, press \
+                              \"Copy the report\", press \"Open the issue form\" to open the \"Hardware support\" \
+                              form on Perfy's GitHub project page in your browser, and paste the report in the \
+                              form. If the report is too long to paste, attach \
                               the file that \"Save the report\" writes to your Documents folder instead. The report \
                               holds the hardware, the state of each source, the sensors' readings of the last 10 \
                               minutes and the versions of the vendor files, with no program names and no record of \
@@ -143,12 +168,30 @@ pub fn why_name(c: Component) -> String {
 fn copy_row(ui: &mut egui::Ui, app: &mut App) {
     use crate::ui::report_save::Copied;
     ui.add_space(2.0);
-    if ui
-        .button(COPY_REPORT)
-        .on_hover_text("Copies the whole hardware report, redacted, for the body of an issue")
-        .clicked()
-    {
-        app.support_copied = Some(crate::ui::report_save::copy(app, ui.ctx()));
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(COPY_REPORT)
+            .on_hover_text("Copies the whole hardware report, redacted, for the body of an issue")
+            .clicked()
+        {
+            app.support_copied = Some(crate::ui::report_save::copy(app, ui.ctx()));
+        }
+        // Windows opens the address in the browser: Perfy itself makes no connection. The address is the hover text.
+        if ui.button(OPEN_FORM).on_hover_text(FORM_URL).clicked() {
+            app.support_form = Some(app.local.open_url(FORM_URL));
+        }
+    });
+    if let Some(form) = app.support_form.clone() {
+        let (text, ok) = match form {
+            Ok(()) => (FORM_OPENED.to_owned(), true),
+            Err(why) => (form_not_opened(&why), false),
+        };
+        ui.horizontal_top(|ui| {
+            if !ok {
+                widgets::dot(ui, Tone::Attention.colour(ui));
+            }
+            named(ui, FORM_STATUS, RichText::new(&text), &text);
+        });
     }
     if let Some(copied_state) = app.support_copied {
         let text = match copied_state {

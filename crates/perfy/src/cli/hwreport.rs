@@ -1106,7 +1106,20 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
             chips: Some(&chips),
         },
     });
-    super::report::emit(&text, args.out.as_deref(), args.redact)
+    let code = super::report::emit(&text, args.out.as_deref(), args.redact);
+    if code == ExitCode::SUCCESS && args.out.is_some() {
+        eprintln!("{}", form_line());
+    }
+    code
+}
+
+/// The line `perfy report --hardware --out <file>` prints after its "written to" line (item 439): where to paste the
+/// report. The command only prints the address; it opens nothing and makes no connection.
+pub fn form_line() -> String {
+    format!(
+        "perfy report: to report a hardware problem, paste the report in the \"Hardware support\" form at {}",
+        perfy_win::helper::HARDWARE_SUPPORT_FORM
+    )
 }
 
 #[cfg(test)]
