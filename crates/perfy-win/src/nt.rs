@@ -485,6 +485,39 @@ pub fn processes() -> Result<Vec<ProcessEntry>> {
     parse_processes(snap.bytes, snap.base)
 }
 
+/// The most process ids [`image_names`] looks for in one snapshot.
+pub const IMAGE_NAMES_MAX: usize = 16;
+
+/// The image names (`ollama.exe`, no path) of the processes `wanted` (at most [`IMAGE_NAMES_MAX`] ids; the rest are
+/// ignored), from one class-5 snapshot read as the calling user (every process is listed, protected ones included, so
+/// a service's name is known although its handle is not). A process that is not in the snapshot, or whose entry has no
+/// name, is left out. Used by the window to name the programs that hold GPU memory; the names never leave it
+/// (item 434). Fails like [`ProcessReader::new`] and [`ProcessReader::snapshot`], and on a malformed entry.
+pub fn image_names(wanted: &[u64]) -> Result<Vec<(u64, String)>> {
+    let wanted = wanted.get(..IMAGE_NAMES_MAX).unwrap_or(wanted);
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut reader = ProcessReader::new()?;
+    let snap = reader.snapshot()?;
+    names_of(&snap, wanted)
+}
+
+/// The names of the processes `wanted` in `snapshot`, in snapshot order.
+fn names_of(snapshot: &ProcessSnapshot<'_>, wanted: &[u64]) -> Result<Vec<(u64, String)>> {
+    let mut found = Vec::new();
+    for process in snapshot.iter() {
+        let process = process?;
+        if wanted.contains(&process.info.pid) {
+            let name = process.image_name();
+            if !name.is_empty() {
+                found.push((process.info.pid, name));
+            }
+        }
+    }
+    Ok(found)
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Class 5 layout self-check (PG-02 item 3): a diagnostic for builds outside LAYOUT_BUILDS
 
@@ -1226,6 +1259,54 @@ mod tests {
         assert!(
             procs.iter().any(|p| p.info.pid == 4),
             "System process listed"
+        );
+    }
+
+    /// Item 434: the image names of the wanted ids only, this process by its file name, an id that is not running and
+    /// the System process (no file) left out or named as the snapshot names it; no id, no read; extra ids ignored.
+    #[test]
+    fn os_image_names_name_the_wanted_processes_and_leave_the_others_out() {
+        if !layout_allowed(os_version().unwrap().build) {
+            assert!(matches!(
+                image_names(&[4]),
+                Err(Error::OsBuildNotAllowed { .. })
+            ));
+            return;
+        }
+        let me = u64::from(std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let file = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+        let found = image_names(&[me, u64::MAX, 4]).unwrap();
+        let mine = found.iter().find(|(pid, _)| *pid == me).expect("own name");
+        assert_eq!(mine.1.to_lowercase(), file);
+        assert!(
+            found.iter().all(|(pid, _)| [me, 4].contains(pid)),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().all(|(_, name)| !name.contains('\\')),
+            "{found:?}"
+        );
+        assert_eq!(image_names(&[]).unwrap(), Vec::<(u64, String)>::new());
+        assert_eq!(
+            image_names(&[u64::MAX]).unwrap(),
+            Vec::<(u64, String)>::new()
+        );
+        // Only the first IMAGE_NAMES_MAX ids are looked for.
+        let mut many = vec![u64::MAX; IMAGE_NAMES_MAX];
+        many.push(me);
+        assert!(image_names(&many).unwrap().is_empty());
+    }
+
+    /// Item 434: a corrupt snapshot gives an error, never a panic or a read out of bounds.
+    #[test]
+    fn a_malformed_snapshot_gives_an_error_when_names_are_read() {
+        let garbage = vec![0xFFu8; 64];
+        let snapshot = ProcessSnapshot::new(&garbage, 0);
+        assert!(names_of(&snapshot, &[4]).is_err());
+        assert_eq!(
+            names_of(&ProcessSnapshot::new(&[], 0), &[4]).unwrap(),
+            Vec::new()
         );
     }
 

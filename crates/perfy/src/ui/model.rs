@@ -183,13 +183,16 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("gpu.util.memory", "Memory controller load"),
     ("gpu.vram.dedicated", "Dedicated VRAM"),
     ("gpu.vram.shared", "Shared memory"),
-    ("gpu.vram.unattributed", "Unattributed VRAM"),
+    // Item 434: the series is being withdrawn (per-process dedicated usage counts shared memory once per process,
+    // so it cannot be subtracted from the adapter's). The label stays while the catalogue holds the series
+    // (`every_catalogue_metric_has_a_label`) and goes with it.
     ("gpu.vram.used", "VRAM used"),
     ("gpu.vram.evicted", "Evicted VRAM"),
-    ("gpu.proc.first.pid", "Largest GPU memory user (PID)"),
+    // Item 434: the row shows the program's image name, or "process <id>" (`gpu_users`), not an ID alone.
+    ("gpu.proc.first.pid", "Largest GPU memory user"),
     ("gpu.proc.first.local", "Largest user's VRAM"),
     ("gpu.proc.first.non_local", "Largest user's shared memory"),
-    ("gpu.proc.second.pid", "Second GPU memory user (PID)"),
+    ("gpu.proc.second.pid", "Second GPU memory user"),
     ("gpu.proc.second.local", "Second user's VRAM"),
     ("gpu.proc.second.non_local", "Second user's shared memory"),
     ("gpu.temp", "Temperature"),
@@ -756,6 +759,8 @@ pub struct Model {
     /// `None` until the first reply; `Some(None)` when the collector has no snapshot.
     pub inventory: Tracked<Option<Option<InventorySnapshot>>>,
     pub processes: Option<Result<Option<TopProcesses>, SourceError>>,
+    /// The names of the programs that hold GPU memory, read in the window (item 434, [`crate::ui::gpu_users`]).
+    pub gpu_users: crate::ui::gpu_users::GpuUsers,
     /// The last `Health` answer (UIR-34) and when it arrived on the UI clock; cleared by a new connection.
     pub health: Option<(
         Result<perfy_wire::health::HealthReply, SourceError>,
@@ -841,6 +846,7 @@ impl Default for Model {
             cpu_since: None,
             inventory: Tracked::default(),
             processes: None,
+            gpu_users: crate::ui::gpu_users::GpuUsers::default(),
             health: None,
             advice_status: None,
             settings: None,

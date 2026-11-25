@@ -1379,6 +1379,14 @@ impl App {
         pages::advice::keep_fresh(self);
         // HW-REPORT-BUTTON: a report asked for is written once its worker built it, whatever the page.
         crate::ui::report_save::poll(self);
+        // Item 434: the names of the programs that hold GPU memory, read while Now shows them.
+        if self.page == Page::Now {
+            crate::ui::gpu_users::refresh(
+                &mut self.model,
+                self.local.as_ref(),
+                self.clock.now_utc(),
+            );
+        }
         // DEC-174: the bars on the look's chrome surface, the page on its page surface, with the look's margins.
         let look = crate::ui::look::current(ui.ctx());
         let surfaces = *look.surfaces(ui.visuals().dark_mode);

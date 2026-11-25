@@ -382,14 +382,15 @@ fn absurd_values_are_drawn_without_failing_the_other_cards() {
     }
 }
 
-/// LE-14: a process id is a name, not an amount: the GPU's largest memory user reads "4242", not "4 242" (the frame
-/// target already read without grouping). In both themes.
+/// LE-14, item 434: a process id is a name, not an amount: the GPU's largest memory user, whose name the window could
+/// not read, reads "process 4242", not "process 4 242" (the frame target already read without grouping). In both
+/// themes.
 #[test]
 fn process_ids_are_not_digit_grouped_in_both_themes() {
     for look in [DARK, LIGHT] {
         let h = harness(&Session::ai(&[], (GIB, 0)), look);
         let pid = h
-            .query_all_by_label_contains("Largest GPU memory user (PID)")
+            .query_all_by_label_contains("Largest GPU memory user")
             .find_map(|n| {
                 (egui_kittest::kittest::NodeT::accesskit_node(&n).role()
                     == egui::accesskit::Role::Unknown)
@@ -397,24 +398,29 @@ fn process_ids_are_not_digit_grouped_in_both_themes() {
                     .flatten()
             })
             .expect("the largest GPU memory user");
-        assert_eq!(pid, PID.to_string());
+        assert_eq!(pid, format!("process {PID}"));
     }
 }
 
-/// Bug class BC-2853 (LV-09): a process id has no minimum or maximum: the 15-minute cells of a PID row are dashes
-/// ("2892 | 2892 | 38128" read as a range of process ids). In both themes.
+/// Bug class BC-2853 (LV-09), item 434: a process id has no minimum or maximum ("2892 | 2892 | 38128" read as a range
+/// of process ids), and a row of names or IDs has no 15-minute cells at all (they were dashes). In both themes.
 #[test]
 fn process_ids_have_no_minimum_or_maximum_in_both_themes() {
     for look in [DARK, LIGHT] {
         let h = harness(&Session::ai(&[], (GIB, 0)), look);
         let cells: Vec<(String, String)> = h
-            .query_all_by_label_contains("Largest GPU memory user (PID): ")
+            .query_all_by_label_contains("Largest GPU memory user: ")
             .filter_map(|n| {
                 let label = egui_kittest::kittest::NodeT::accesskit_node(&n).label()?;
                 Some((label, n.value()?))
             })
             .collect();
-        assert_eq!(cells.len(), 2, "{cells:?}");
-        assert!(cells.iter().all(|(_, v)| v == "\u{2013}"), "{cells:?}");
+        assert!(cells.is_empty(), "{cells:?}");
+        // The amounts of the same user keep their range.
+        assert!(
+            h.query_all_by_label_contains("Largest user's VRAM: Min")
+                .next()
+                .is_some()
+        );
     }
 }

@@ -152,7 +152,6 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `gpu.util.other` | gpu | 1 | 0.1 % | -5 % to 105 % | gauge | `pdh` | gpu | M2b | busiest other engine (JPEG, security, timer, ...) |
 | `gpu.vram.dedicated` | gpu | B | 1 MiB | 0 B to 1 EiB | gauge | `pdh` | gpu | M2b | `GPU Adapter Memory\Dedicated Usage` |
 | `gpu.vram.shared` | gpu | B | 1 MiB | 0 B to 1 EiB | gauge | `pdh` | gpu | M2b | `GPU Adapter Memory\Shared Usage` (system memory used by the GPU) |
-| `gpu.vram.unattributed` | gpu | B | 1 MiB | 0 B to 1 EiB | gauge | `pdh` | gpu | M2b | withdrawn (item 434, never written): kept registered only while the window still names it; the processes' Dedicated Usage counts shared memory in each process, so no remainder can be computed (sensors.md section 5.2) |
 | `gpu.proc.first.pid` | gpu | count | 1 | 0 to 9.007199254740992e15 | state | `pdh` | gpu | AI.1 | process ID of the process with the most GPU memory resident (local + non-local) on the adapter |
 | `gpu.proc.first.local` | gpu | B | 1 MiB | 0 B to 1 EiB | gauge | `pdh` | gpu | AI.1 | its `GPU Process Memory\Local Usage` (resident in VRAM on a discrete GPU) |
 | `gpu.proc.first.non_local` | gpu | B | 1 MiB | 0 B to 1 EiB | gauge | `pdh` | gpu | AI.1 | its `GPU Process Memory\Non Local Usage` (system memory used through the GPU) |

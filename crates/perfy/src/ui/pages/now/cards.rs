@@ -1775,9 +1775,14 @@ fn row(
     // BC-302: a value undefined without activity (a latency without operations) is a dash, not an old value.
     let idle = idle_reason(model, info).is_some();
     let last = model.last_value(info.id).filter(|_| !idle);
+    // Item 434: a program that holds GPU memory is named by its image ("ollama.exe"), else "process 2328".
+    let user = gpu_user(info, last);
     let value = last.map_or_else(
         || "\u{2013}".to_owned(),
         |v| {
+            if let Some(pid) = user {
+                return model.gpu_users.label(pid);
+            }
             let q = profile.quantity(info.desc.unit, info.metric(), v);
             // LA-20: the counter's ceiling is a lower bound, not a measurement.
             if at_standby_ceiling(info, v) {
@@ -1838,10 +1843,16 @@ fn row(
             if is_amount(info) {
                 lines.push(AMOUNT_HOVER.to_owned());
             }
+            if let Some(pid) = user {
+                lines.extend(gpu_user_hover(model, pid));
+            }
             if let Some(r) = place.sources {
                 lines.push(sources::hover_text(model, profile, r));
             }
-            lines.push(ring);
+            // A program has no 15-minute range (item 434): nothing to tell about it.
+            if user.is_none() {
+                lines.push(ring);
+            }
             ui.label(lines.join("\n"));
         });
         if let Some(l) = &limit {
@@ -1872,8 +1883,9 @@ fn row(
     note_width(ui, info.domain, 1, value_cell.response.rect.width());
     // UIR-D5: no sparkline in detail rows; tables show the 15-minute minimum and maximum instead. A lifetime count
     // has no range (LUI-53: "Unsafe shutdowns 40 40 40"); its change is in the hover text.
+    // A row of names or IDs has no range either (item 434: "process 2328 – – –" read as a range of programs).
     if place.ranges {
-        if lifetime_count(info).is_some() {
+        if lifetime_count(info).is_some() || crate::ui::format::is_identifier(info.metric()) {
             widgets::empty_cell(ui);
         } else {
             ring_cells(ui, model, profile, (info, place.width), name);
@@ -2436,6 +2448,15 @@ fn entity_block(
                 .response
                 .rect
                 .width();
+            // Item 434: what the programs listed do not explain of the VRAM in use.
+            if let Some(note) = gpu_users_note_of(model, profile, &group.1) {
+                widgets::named_value(
+                    ui,
+                    &format!("{}: {GPU_USERS_NOTE_NAME}", group.0),
+                    &note,
+                    false,
+                );
+            }
             if !detail.1.is_empty() {
                 egui::CollapsingHeader::new(GPU_DETAILS)
                     .id_salt(("now-gpu-details", part, entity))
@@ -2613,8 +2634,9 @@ pub fn age_room(ui: &egui::Ui, model: &Model, profile: &FormatProfile, ids: &[Se
     let age = stale_age(model, ids).map_or(0.0, |age| {
         widgets::live::texts_width(ui, [age_suffix(profile, widest_age(age))])
     });
-    // Item 433: the words of an implausible reading take the cell's room too.
+    // Item 433: the words of an implausible reading take the cell's room too; item 434: so does a program's name.
     age.max(implausible_room(ui, model, ids))
+        .max(user_room(ui, model, ids))
 }
 
 /// The widest [`age_room`] of the series `infos`, one value each: the room a table's value column keeps for them.
@@ -2662,6 +2684,92 @@ pub fn implausible_hover(
         capitalised_first(crate::ui::model::IMPLAUSIBLE_READING),
         perfy_model::metrics::plausible_text(info.desc.unit, range)
     ))
+}
+
+/// The accessible name of the note under a GPU's memory users, after the GPU's label and ": ".
+pub const GPU_USERS_NOTE_NAME: &str = "GPU memory users note";
+
+/// The share of the VRAM in use below which the programs listed no longer explain it: they hold less than half.
+pub const NOTE_LISTED_SHARE: f64 = 0.5;
+
+/// The least VRAM, in bytes, that the programs listed leave unexplained for the note to show (1 GiB): a few hundred
+/// MiB that no listed program holds is ordinary (the desktop, the display driver) and needs no note.
+pub const NOTE_MIN_UNEXPLAINED: f64 = 1_073_741_824.0;
+
+/// The note under a GPU's memory users when they hold much less than the VRAM in use (item 434): `listed` is the
+/// VRAM that the programs listed hold together, `used` the adapter's VRAM in use, both in bytes. Shown when `listed`
+/// is below [`NOTE_LISTED_SHARE`] of `used` and `used` exceeds `listed` by at least [`NOTE_MIN_UNEXPLAINED`]; nothing
+/// for a value that is not a finite non-negative number. It says what the figures are, not which program holds the
+/// rest: per-process dedicated usage counts memory shared between processes once for each of them, so the rest cannot
+/// be computed, and the reader is told the usual holders.
+pub fn gpu_users_note(profile: &FormatProfile, used: f64, listed: f64) -> Option<String> {
+    let ok = |v: f64| v.is_finite() && v >= 0.0;
+    if !ok(used)
+        || !ok(listed)
+        || listed >= used * NOTE_LISTED_SHARE
+        || used - listed < NOTE_MIN_UNEXPLAINED
+    {
+        return None;
+    }
+    let q = |v: f64| profile.quantity(perfy_model::units::Unit::Byte, "gpu.vram.used", v);
+    Some(format!(
+        "The programs listed hold {} of the {} in use; the rest belongs to other or shared programs, or to WSL or a \
+         virtual machine using the GPU.",
+        q(listed),
+        q(used)
+    ))
+}
+
+/// [`gpu_users_note`] for one GPU's series `series`: the VRAM in use (`gpu.vram.used`) against the VRAM of the
+/// programs listed (`gpu.proc.first.local` and `gpu.proc.second.local`); `None` without those series or a value.
+fn gpu_users_note_of(
+    model: &Model,
+    profile: &FormatProfile,
+    series: &[&SeriesInfo],
+) -> Option<String> {
+    let value = |metric: &str| {
+        series
+            .iter()
+            .find(|s| s.metric() == metric)
+            .and_then(|s| model.last_value(s.id))
+    };
+    let used = value("gpu.vram.used")?;
+    let first = value("gpu.proc.first.local")?;
+    let listed = first + value("gpu.proc.second.local").unwrap_or(0.0);
+    gpu_users_note(profile, used, listed)
+}
+
+/// The process ID that the row of `info` shows when it is one of the programs that hold GPU memory
+/// ([`crate::ui::gpu_users::PID_METRICS`]) and its value `last` is an ID; `None` otherwise.
+fn gpu_user(info: &SeriesInfo, last: Option<f64>) -> Option<u64> {
+    crate::ui::gpu_users::PID_METRICS
+        .contains(&info.metric())
+        .then_some(last)
+        .flatten()
+        .and_then(crate::ui::gpu_users::pid_of)
+}
+
+/// The hover lines of a program that holds GPU memory: its process ID, and why its name is not shown when the name
+/// could not be read.
+fn gpu_user_hover(model: &Model, pid: u64) -> Vec<String> {
+    let mut lines = vec![format!("Process ID {pid}")];
+    if model.gpu_users.name(pid).is_none() {
+        lines.push(match model.gpu_users.failure() {
+            Some(why) => format!("The program's name could not be read: {why}"),
+            None => "The program's name is not read yet, or the program has ended".to_owned(),
+        });
+    }
+    lines
+}
+
+/// The room a program's name takes in a live-value cell when one of `ids` is a program that holds GPU memory: the
+/// cell is never narrower than the name (item 434: the cell is sized for a number, a name is wider). 0 otherwise.
+fn user_room(ui: &egui::Ui, model: &Model, ids: &[SeriesId]) -> f32 {
+    ids.iter()
+        .filter_map(|id| model.series.get(id))
+        .filter_map(|s| gpu_user(s, model.last_value(s.id)))
+        .map(|pid| widgets::live::texts_width(ui, [model.gpu_users.label(pid)]))
+        .fold(0.0, f32::max)
 }
 
 /// `text` with its first letter in capitals.

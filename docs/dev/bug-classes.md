@@ -16874,6 +16874,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   and the tests next to it.
 - **Instances**: 2026-11-25 (item 434): `gpu.vram.unattributed` added; `vram_others` of the AI sessions (open).
   - 2026-11-25 (review R433-F01): `gpu.vram.unattributed` withdrawn: a sum over processes of `GPU Process Memory` `Dedicated Usage` counts shared allocations in each process, so the remainder reads 0; a remainder needs a counter that counts shared memory once, measured against the adapter's total first.
+  - 2026-11-25 (item 434, window): the GPU panel's users come with a note when they hold under half of the VRAM in use; the remainder is not computed.
 
 ### BC-3244 A line gated by the absence of data instead of by what the PC has
 
@@ -16940,3 +16941,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `components_says_implausible_reading_for_an_implausible_value_in_both_themes`.
 - **Instances**: 2026-11-25 (item 433): the GPU, CPU and Frames tile headlines, card rows, the range cells, the
   Components live table (fixed). Open: the Memory tile headline and the Network and Storage totals.
+
+### BC-3247 A process ID where a program is expected
+
+- **Class**: a row names a program by its numeric process ID, which changes at each start and cannot be matched to
+  Task Manager's names, while the operating system can give the image name.
+- **Seen in**: item 434 (a test PC: "Largest GPU memory user (PID) 2328").
+- **Search**: `rg -n "\.pid\b|PID" crates/perfy/src/ui`: `gpu.proc.*.pid` rows (fixed), `frame.pid` (named from the
+  process rows in `cards.rs`), the AI card's `image_of` (falls back to `PID n` when the service's process table lacks
+  the program), the Advice evidence label `GPU memory user (PID)`.
+- **Prevention**: IDs are named through `Local::image_names` (`ui::gpu_users`); the fallback reads `process <id>`,
+  never a bare number.
+- **Regression test**: `ui_gpu_users` (names, the unresolved fallback, the failing read); perfy-win `nt`
+  `os_image_names_name_the_wanted_processes_and_leave_the_others_out`.
+- **Instances**: 2026-11-25 (item 434): the GPU panel (fixed). Open: the AI card's `(PID n)` fallback, the Advice
+  evidence label.

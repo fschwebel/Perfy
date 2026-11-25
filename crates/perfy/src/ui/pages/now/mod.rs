@@ -24,10 +24,11 @@ mod strip;
 mod summary;
 
 pub use cards::{
-    AGENT_SOURCES, BOARD_CHECKED, BOARD_UNCHECKED, BUS_BUSY, EXPECTED, Expected, GONE_HOVER, Gone,
-    KRAKEN_NO_REPORT, LIMITS, NEEDS_AGENT, NOT_CONNECTED, REQUESTS_OUTSTANDING, RING_HEADINGS,
-    RING_HOVERS, TOP_ROWS, UNIDENTIFIED_INPUTS, absence_reason, age_room, age_suffix, aged,
-    amount_label, count_growth, cpu_percent, gone_detail, gone_list, gone_summary_name,
+    AGENT_SOURCES, BOARD_CHECKED, BOARD_UNCHECKED, BUS_BUSY, EXPECTED, Expected, GONE_HOVER,
+    GPU_USERS_NOTE_NAME, Gone, KRAKEN_NO_REPORT, LIMITS, NEEDS_AGENT, NOT_CONNECTED,
+    NOTE_LISTED_SHARE, NOTE_MIN_UNEXPLAINED, REQUESTS_OUTSTANDING, RING_HEADINGS, RING_HOVERS,
+    TOP_ROWS, UNIDENTIFIED_INPUTS, absence_reason, age_room, age_suffix, aged, amount_label,
+    count_growth, cpu_percent, gone_detail, gone_list, gone_summary_name, gpu_users_note,
     health_tone, implausible_hover, implausible_text, is_idle, lifetime_count, logical_processors,
     machine_share, other_count, processes_unsupported, ranked, reason_phrase, ring_hover,
     ring_names, ring_span, ring_span_heading, ring_span_start, ring_span_words, ring_text,

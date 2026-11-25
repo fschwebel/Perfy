@@ -591,7 +591,6 @@ pub const METRICS: &[MetricSpec] = &[
     gpu("gpu.util.other", Unit::Ratio, RATIO, "busiest other engine (JPEG, security, timer, ...)"),
     gpu("gpu.vram.dedicated", Unit::Byte, MIB, "`GPU Adapter Memory\\Dedicated Usage`"),
     gpu("gpu.vram.shared", Unit::Byte, MIB, "`GPU Adapter Memory\\Shared Usage` (system memory used by the GPU)"),
-    gpu("gpu.vram.unattributed", Unit::Byte, MIB, "withdrawn (item 434, never written): kept registered only while the window still names it; the processes' Dedicated Usage counts shared memory in each process, so no remainder can be computed (sensors.md section 5.2)"),
     // The two processes holding the most GPU memory on the adapter (ai-inference.md §3, AI.1), joined with the
     // process rows of the second by PID, as `frame.pid` is.
     row("gpu.proc.first.pid", &[Gpu], Unit::Count, State, 1.0, "pdh", "gpu", Implemented("AI.1"), "process ID of the process with the most GPU memory resident (local + non-local) on the adapter"),
@@ -938,7 +937,6 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("gpu.util.other", P_SHARE),
     ("gpu.vram.dedicated", P_BYTES),
     ("gpu.vram.shared", P_BYTES),
-    ("gpu.vram.unattributed", P_BYTES),
     ("gpu.vram.evicted", P_BYTES),
     ("gpu.temp", P_TEMP),
     ("gpu.clock", P_CLOCK),

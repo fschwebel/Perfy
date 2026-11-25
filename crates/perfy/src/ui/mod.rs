@@ -15,6 +15,7 @@ pub mod fixture;
 pub mod fonts;
 pub mod format;
 pub mod glossary;
+pub mod gpu_users;
 pub mod guard;
 pub mod icons;
 pub mod kept;

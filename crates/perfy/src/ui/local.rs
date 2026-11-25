@@ -231,6 +231,11 @@ pub trait Local {
     /// Asks Windows to open `url` in the default browser (item 439: the Hardware support card's issue form; the
     /// window never connects). Only [`perfy_win::helper::HARDWARE_SUPPORT_FORM`] is opened.
     fn open_url(&mut self, url: &str) -> Result<(), String>;
+    /// The image names (`ollama.exe`) of the processes `pids` from a process snapshot read as this user (item 434:
+    /// the window names the programs that hold GPU memory, [`crate::ui::gpu_users`]); a process that is not running
+    /// is left out. An error says why no name could be read (an unsupported Windows build); the window then shows
+    /// "process <id>".
+    fn image_names(&self, pids: &[u64]) -> Result<Vec<(u64, String)>, String>;
     /// Opens Windows Task Manager as this user (NOW-TASK-MANAGER).
     fn open_task_manager(&mut self) -> Result<(), String>;
     /// Change components (211c, DEC-194): opens the installed Perfy's setup (`msiexec /i {ProductCode}`, its
@@ -461,6 +466,10 @@ impl Local for SystemLocal {
         })
     }
 
+    fn image_names(&self, pids: &[u64]) -> Result<Vec<(u64, String)>, String> {
+        perfy_win::nt::image_names(pids).map_err(|e| e.to_string())
+    }
+
     fn open_task_manager(&mut self) -> Result<(), String> {
         // Task Manager's manifest asks for `asInvoker` (it runs as this window's user, no elevation prompt), so
         // `CreateProcessW` starts it; from the System32 folder of the Windows folder the system names, never one that
@@ -580,6 +589,11 @@ pub struct FixedLocal {
     opened: Arc<Mutex<Vec<String>>>,
     /// What opening an address returns.
     pub open: Result<(), String>,
+    /// The programs a process snapshot lists (process ID, image name), shared with the clones of this value, and
+    /// what a read of them returns when it fails (item 434); the requests are recorded.
+    names: Arc<Mutex<Vec<(u64, String)>>>,
+    pub names_error: Option<String>,
+    name_requests: Arc<Mutex<Vec<Vec<u64>>>>,
     /// What opening Task Manager returns.
     pub task_manager: Result<(), String>,
     /// What Change components returns at once, and its later answer (211c).
@@ -608,6 +622,9 @@ impl FixedLocal {
             shown: Arc::new(Mutex::new(Vec::new())),
             opened: Arc::new(Mutex::new(Vec::new())),
             open: Ok(()),
+            names: Arc::new(Mutex::new(Vec::new())),
+            names_error: None,
+            name_requests: Arc::new(Mutex::new(Vec::new())),
             task_manager: Ok(()),
             change: Ok(()),
             change_outcome: Some(Ok(())),
@@ -633,6 +650,17 @@ impl FixedLocal {
     /// The paths Explorer was asked to show, shared with the clones of this value.
     pub fn shown(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.shown)
+    }
+
+    /// The programs a process snapshot lists, as (process ID, image name), shared with the clones of this value: a
+    /// test sets them.
+    pub fn known_names(&self) -> Arc<Mutex<Vec<(u64, String)>>> {
+        Arc::clone(&self.names)
+    }
+
+    /// The process IDs each name read asked for, shared with the clones of this value.
+    pub fn image_name_requests(&self) -> Arc<Mutex<Vec<Vec<u64>>>> {
+        Arc::clone(&self.name_requests)
     }
 
     /// The addresses the browser was asked to open, shared with the clones of this value.
@@ -755,6 +783,27 @@ impl Local for FixedLocal {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(url.to_owned());
         self.open.clone()
+    }
+
+    fn image_names(&self, pids: &[u64]) -> Result<Vec<(u64, String)>, String> {
+        self.name_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pids.to_vec());
+        self.names_error.clone().map_or_else(
+            || {
+                let known = self
+                    .names
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(known
+                    .iter()
+                    .filter(|(pid, _)| pids.contains(pid))
+                    .cloned()
+                    .collect())
+            },
+            Err,
+        )
     }
 
     fn open_task_manager(&mut self) -> Result<(), String> {
