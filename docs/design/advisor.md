@@ -80,6 +80,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   secondary sources)*. Exploitation needs local admin. The board facts (§6.4) list 1.A80 (ROM built 2026-01-08) as the
   newest non-beta BIOS of the MPG X870E CARBON WIFI on MSI's download server as of 2026-10-06; the advice still tells
   the user to confirm on MSI's support page.
+- First step, where to confirm (item 441): on a retail board, "Confirm the newest BIOS for this board on ASUS's support
+  page (Perfy has no network access; the facts file can be outdated)." names the board maker when `board.manufacturer`
+  is one of the board vendors of §6.4 (`boards::Vendor::of_manufacturer`: ASUS, MSI, Gigabyte, ASRock, Colorful, EVGA,
+  Maxsun, NZXT, Supermicro; the name is Perfy's own, never the SMBIOS text). Any other, empty or absent manufacturer
+  keeps "the board vendor's support page". The step that checks for a newer BIOS reads "Check MSI's support page for
+  a newer BIOS". A Dell, HP or Lenovo system keeps its vendor's tools and support page (item 425).
 - Facts as lower bounds (DEC-113): a BIOS fact of any age still proves an older installed BIOS outdated; it confirms
   "current" only while at most 120 days old (§6.4). The same applies to the fixed-microcode fact.
 - Order: update the BIOS before enabling EXPO (D2) and Re-Size BAR (D3), because flashing loads BIOS defaults.

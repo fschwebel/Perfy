@@ -265,3 +265,131 @@ fn the_oem_keys_are_recorded_as_evidence() {
     let keys: Vec<&str> = item.inventory_keys().collect();
     assert!(keys.contains(&"system.manufacturer") && keys.contains(&"system.sku"));
 }
+
+// --- item 441: a retail board names its maker's support page ------------------------------------------------
+
+/// The pairs of a retail desktop board of `manufacturer` that no facts file lists, on an Intel 13th generation
+/// processor whose microcode is below Intel's fix: D1 is advised, with its first step confirming the newest BIOS.
+fn retail_board_pairs(manufacturer: Option<&str>) -> Vec<(&str, &str)> {
+    let mut pairs = vec![
+        ("board.product", "X999-NOT A BOARD"),
+        ("bios.version", "1.0.0"),
+        ("bios.date", "2020-01-01"),
+        ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.model", "0xB7"),
+        ("cpu.microcode", "0x0000012B"),
+    ];
+    if let Some(m) = manufacturer {
+        pairs.push(("board.manufacturer", m));
+    }
+    pairs
+}
+
+fn first_step(pairs: &[(&str, &str)]) -> (State, Option<String>) {
+    let item = d1(Inv(Some(&snap(pairs))), &facts(), day(1));
+    (item.state, item.actions.first().cloned())
+}
+
+fn confirm_text(who: &str) -> String {
+    format!(
+        "Confirm the newest BIOS for this board on {who} (Perfy has no network access; the facts file can be \
+         outdated)."
+    )
+}
+
+#[test]
+fn a_retail_board_names_its_makers_support_page() {
+    let makers = [
+        ("ASUSTeK COMPUTER INC.", "ASUS's support page"),
+        ("ASUS", "ASUS's support page"),
+        ("Micro-Star International Co., Ltd.", "MSI's support page"),
+        ("MSI", "MSI's support page"),
+        ("Gigabyte Technology Co., Ltd.", "Gigabyte's support page"),
+        ("ASRock", "ASRock's support page"),
+        (
+            "COLORFUL TECHNOLOGY AND DEVELOPMENT CO.,LTD",
+            "Colorful's support page",
+        ),
+        ("EVGA", "EVGA's support page"),
+        ("MAXSUN", "Maxsun's support page"),
+        ("NZXT", "NZXT's support page"),
+        ("Supermicro", "Supermicro's support page"),
+    ];
+    for (manufacturer, page) in makers {
+        assert_eq!(
+            first_step(&retail_board_pairs(Some(manufacturer))),
+            (State::Advised, Some(confirm_text(page))),
+            "{manufacturer}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_empty_or_hostile_board_maker_keeps_the_generic_support_page() {
+    let hostile = "ASU<script>alert(1)</script> \u{202e}".repeat(20);
+    let generic = (
+        State::Advised,
+        Some(confirm_text("the board vendor's support page")),
+    );
+    for manufacturer in [
+        "Biostar Microtech",
+        "To be filled by O.E.M.",
+        "Default string",
+        "   ",
+        "ASU",
+        "The ASUS Store",
+        &hostile,
+    ] {
+        assert_eq!(
+            first_step(&retail_board_pairs(Some(manufacturer))),
+            generic,
+            "{manufacturer:?}"
+        );
+    }
+    assert_eq!(first_step(&retail_board_pairs(None)), generic);
+}
+
+#[test]
+fn a_retail_board_whose_bios_cannot_be_confirmed_current_names_its_makers_page() {
+    // The facts list this MSI board's newest BIOS, but that fact is older than the day the advice is given.
+    let pairs = |maker| {
+        snap(&[
+            ("board.manufacturer", maker),
+            ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+            ("bios.version", "1.A80"),
+            ("bios.date", "2026-01-08"),
+        ])
+    };
+    let item = d1(
+        Inv(Some(&pairs("Micro-Star International Co., Ltd."))),
+        &PlatformFacts::builtin(),
+        day(1000),
+    );
+    assert_eq!(
+        item.actions,
+        ["Check MSI's support page for a newer BIOS (Perfy has no network access)."]
+    );
+}
+
+#[test]
+fn a_dell_system_keeps_its_vendor_tools_whatever_the_board_maker_says() {
+    let step = first_step(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.sku", "0FFF"),
+        ("board.manufacturer", "ASUSTeK COMPUTER INC."),
+        ("bios.version", "1.0.0"),
+        ("bios.date", "2020-01-01"),
+        ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.model", "0xB7"),
+        ("cpu.microcode", "0x0000012B"),
+    ])
+    .1
+    .expect("a step");
+    assert!(
+        step.starts_with("Confirm the newest BIOS for this system with Dell SupportAssist")
+            && step.contains("or on Dell's support page"),
+        "{step}"
+    );
+}

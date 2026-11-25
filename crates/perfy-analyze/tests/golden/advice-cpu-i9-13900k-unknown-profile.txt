@@ -17,7 +17,7 @@ D1 BIOS update: advised (Warning, free, confidence medium)
     - inventory cpu.model: 0xB7
     - fact first fixed microcode for this CPU: 0x0000012F, Intel's fix of the voltage increase of 13th and 14th generation desktop processors (2024) (Intel statements of 2024, as of 2026-10-15; unverified: the revision and the list of models are to be confirmed at a facts review)
   Actions:
-    1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
+    1. Confirm the newest BIOS for this board on ASUS's support page (Perfy has no network access; the facts file can be outdated).
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
     3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
     4. Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need to be set up again.

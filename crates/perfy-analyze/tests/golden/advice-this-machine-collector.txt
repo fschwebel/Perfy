@@ -13,7 +13,7 @@ D1 BIOS update: advised (Warning, free, confidence medium)
     - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
   Actions:
-    1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
+    1. Confirm the newest BIOS for this board on MSI's support page (Perfy has no network access; the facts file can be outdated).
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
     3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
     4. Flash the BIOS. The flash may reset the firmware TPM (AMD fTPM): the Windows Hello PIN may need to be set up again.

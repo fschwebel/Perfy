@@ -168,7 +168,7 @@ D1 BIOS update: insufficient evidence (Info, free)
     - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
   Actions:
-    1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
+    1. Check MSI's support page for a newer BIOS (Perfy has no network access).
 
 D10 OEM update tool: insufficient evidence (Info, free)
   The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
