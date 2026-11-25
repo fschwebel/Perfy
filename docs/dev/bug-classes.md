@@ -16858,6 +16858,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_video_codec_rule_holds_for_one_and_for_several_contributors`, `every_class_is_judged_by_its_own_contributors`.
 - **Instances**: 2026-11-25 (item 433): `gpu.util` and the class series (fixed). `process_gpu.rs` reads one instance per
   engine and process: none.
+  - 2026-11-25 (review R433, F02, F03, F05): the dead sum bound removed, the single-process rule applied to every engine of a class, ties across classes order-independent. Open by design: a fault spread over processes is stored as a saturated engine.
 
 ### BC-3243 A total explained by a partial list
 
