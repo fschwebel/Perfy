@@ -222,6 +222,76 @@ fn an_amd_inventory_keeps_the_soc_line_and_a_vcache_one_the_x3d_lines() {
     assert!(text.contains(GAME_LIST_LINE), "{text}");
 }
 
+/// `fill_inventory` with a `cpu.parked` flag stored for one logical processor of CCD1 (the store of a PC whose
+/// provider stores the flags of every logical processor).
+fn fill_inventory_with_parked<'a>(dir: &'a TestDir, cpu: &[(&str, &str)]) -> &'a Path {
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    let mut pairs: Vec<(&str, &str)> = BASE.to_vec();
+    pairs.extend_from_slice(cpu);
+    w.record_inventory(&snapshot(NOW_S - 3_600, &pairs))
+        .expect("snapshot");
+    let g = GroupId(1);
+    w.register_group(g, "fast", 1_000_000).expect("group");
+    let d = metrics::desc("cpu.parked", EntityKey::cpu_logical(0, 1, 8, 16), "pdh-cpu")
+        .expect("series");
+    let parked = w
+        .register_series(&d, g, Timestamp::from_secs(START_S))
+        .expect("series");
+    for i in 0..60 {
+        w.accept(&GroupFrame {
+            group: g,
+            tick: Timestamp::from_secs(START_S + i),
+            samples: vec![(
+                parked,
+                Sample {
+                    value: Some(0.0),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    dir.path()
+}
+
+/// R433-F04 (BC-3244): a part whose two core groups differ in L3 without V-Cache (core types `p_cores` and
+/// `e_cluster`: an AMD part with Zen 5 and Zen 5c CCXs, or an Intel hybrid part) has no V-Cache CCD for the
+/// classifier, so it gets no X3D lines even when the provider stored `cpu.parked` flags (it stores them for every
+/// PC). A part with V-Cache keeps both lines with the same stored flags. Before the fix the stored flags brought the
+/// two lines back on the first kind of part.
+#[test]
+fn stored_parked_flags_do_not_bring_back_the_x3d_lines_of_a_part_without_vcache() {
+    for (name, vendor) in [("amd", "AuthenticAMD"), ("intel", "GenuineIntel")] {
+        let dir = TestDir::new(&format!("collector-query-advice-two-types-{name}"));
+        let text = advice_text(fill_inventory_with_parked(
+            &dir,
+            &[
+                ("cpu.vendor", vendor),
+                ("cpu.pkg0.ccd0.kind", "p_cores"),
+                ("cpu.pkg0.ccd0.l3_bytes", "16777216"),
+                ("cpu.pkg0.ccd1.kind", "e_cluster"),
+                ("cpu.pkg0.ccd1.l3_bytes", "8388608"),
+            ],
+        ));
+        for line in [PARKED_LINE, GAME_LIST_LINE] {
+            assert!(!text.contains(line), "{name}: {line}: {text}");
+        }
+    }
+    let dir = TestDir::new("collector-query-advice-vcache-parked");
+    let text = advice_text(fill_inventory_with_parked(
+        &dir,
+        &[
+            ("cpu.vendor", "AuthenticAMD"),
+            ("cpu.pkg0.ccd0.l3_bytes", "100663296"),
+            ("cpu.pkg0.ccd1.l3_bytes", "33554432"),
+        ],
+    ));
+    assert!(text.contains(PARKED_LINE), "{text}");
+    assert!(text.contains(GAME_LIST_LINE), "{text}");
+}
+
 /// SOC-ALERT (BC-591): a data directory holding `cpu.voltage.soc` samples of the `rmsdk` source and nothing
 /// else. Each sample is (seconds before the "as of" time, value, flags), oldest first.
 fn fill_soc<'a>(dir: &'a TestDir, samples: &[(i64, f64, SampleFlags)]) -> &'a Path {

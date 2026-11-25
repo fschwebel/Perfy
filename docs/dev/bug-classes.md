@@ -16889,3 +16889,4 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `an_amd_inventory_keeps_the_soc_line_and_a_vcache_one_the_x3d_lines`.
 - **Instances**: 2026-11-25 (item 438): the SoC voltage, parked flags and game list lines (fixed; BC-3238's fourth line, the
   VRAM peaks, applies to any GPU).
+  - 2026-11-25 (review R433-F04): stored `cpu.parked` flags, which every PC has, brought the X3D lines back on parts without V-Cache; one V-Cache rule now gates them (test `stored_parked_flags_do_not_bring_back_the_x3d_lines_of_a_part_without_vcache`).

@@ -925,8 +925,8 @@ pub(crate) fn optional<T>(read: Result<T, String>) -> Result<Result<T, String>, 
 struct InputsApply {
     /// An AMD processor: its SoC voltage is an input.
     amd: bool,
-    /// A CCD with V-Cache (`perfy_analyze::inventory::vcache_ccd`, as X3D-PLACEMENT finds it): the parked flags of the
-    /// other CCD and the Windows game list of the misplaced games are inputs.
+    /// A CCD with V-Cache (`vcache_of`, the rule X3D-PLACEMENT uses): the parked flags of the other CCD and the
+    /// Windows game list of the misplaced games are inputs.
     vcache: bool,
 }
 
@@ -939,24 +939,31 @@ impl InputsApply {
             };
         };
         let facts = MachineFacts::from_items(snapshot.items());
-        let mut ccds: Vec<EntityKey> = facts.ccd_l3.iter().map(|(e, _)| e.clone()).collect();
-        ccds.sort();
-        let kinds: Vec<Option<perfy_analyze::inventory::GroupKind>> = ccds
-            .iter()
-            .map(|e| facts.ccd_groups.get(e).and_then(|g| g.0))
-            .collect();
         InputsApply {
             amd: facts.cpu().vendor == Some(perfy_analyze::advice::cpus::CpuVendor::Amd),
-            // The classifier's own rule for the V-Cache CCD (a part with two core types has none).
-            vcache: perfy_analyze::inventory::vcache_group(&facts.l3_of(&ccds), &kinds).is_some(),
+            vcache: vcache_of(&facts).1.is_some(),
         }
     }
 }
 
+/// The inventory's core groups in key order and the index of the one with the V-Cache, by the classifier's rule
+/// (`perfy_analyze::inventory::vcache_group`: a part with two core types has none). The one rule for the Inputs lines
+/// and for X3D-PLACEMENT (BC-3244: two rules for the V-Cache CCD).
+fn vcache_of(facts: &MachineFacts) -> (Vec<EntityKey>, Option<usize>) {
+    let mut ccds: Vec<EntityKey> = facts.ccd_l3.iter().map(|(e, _)| e.clone()).collect();
+    ccds.sort();
+    let kinds: Vec<Option<perfy_analyze::inventory::GroupKind>> = ccds
+        .iter()
+        .map(|e| facts.ccd_groups.get(e).and_then(|g| g.0))
+        .collect();
+    let vcache = perfy_analyze::inventory::vcache_group(&facts.l3_of(&ccds), &kinds);
+    (ccds, vcache)
+}
+
 /// X3D-PLACEMENT: the share of GAME seconds with the CCD without V-Cache parked, from the stored `cpu.parked` flags
 /// of its logical processors over the most recent [`X3D_GAME_SECONDS_MAX`] GAME seconds, read one hour at a time.
-/// The V-Cache CCD is the one with the strictly largest L3 fact of the inventory
-/// (`perfy_analyze::inventory::vcache_ccd`); `None` without one, with more than one other CCD, or without parked
+/// The V-Cache CCD is the one the classifier finds (`vcache_of`: the strictly largest L3 fact of the inventory among
+/// core groups that are CCDs); `None` without one, with more than one other CCD, or without parked
 /// series. A second counts when every logical processor of that CCD has a flag; it is parked when each flag is.
 fn x3d_placement(
     view: &StoreView,
@@ -967,9 +974,7 @@ fn x3d_placement(
     let facts = inventory
         .map(|s| MachineFacts::from_items(s.items()))
         .unwrap_or_default();
-    let mut ccds: Vec<EntityKey> = facts.ccd_l3.iter().map(|(e, _)| e.clone()).collect();
-    ccds.sort();
-    let Some(v) = perfy_analyze::inventory::vcache_ccd(&facts.l3_of(&ccds)) else {
+    let (ccds, Some(v)) = vcache_of(&facts) else {
         return Ok(None);
     };
     let others: Vec<&EntityKey> = ccds
@@ -2480,7 +2485,8 @@ pub(crate) fn evaluate_bounded(
             Ok(n) => format!("{n} process{}", if n == 1 { "" } else { "es" }),
         }
     ));
-    if applies.vcache || matches!(x3d, Ok(Some(_))) {
+    // Only a PC with a V-Cache CCD in the inventory has these inputs, whatever data is stored (BC-3244).
+    if applies.vcache {
         out.push_str(&format!(
             "  parked flags of the CCD without V-Cache during gaming sessions: {}\n",
             match &x3d {

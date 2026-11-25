@@ -2563,9 +2563,9 @@ request).
   SoC voltage line for an AMD processor (`cpu.vendor`, else the vendor of `cpu.name`), and the line of the parked flags
   of the CCD without V-Cache and the Windows game list of the misplaced games for an inventory with a V-Cache CCD
   (the classifier's own rule, `perfy_analyze::inventory::vcache_group`). Other PCs, and an inventory that says
-  nothing about the processor, do not get lines for inputs they cannot have; a line whose data was read is written
-  whatever the inventory says. The VRAM peaks line applies to any GPU and stays. A line that is written for an input
-  the PC has but that gave nothing reads "no data".
+  nothing about the processor, do not get lines for inputs they cannot have; stored data does not bring a line back (a
+  provider stores `cpu.parked` for every PC), and the X3D placement uses the same V-Cache rule. The VRAM peaks line
+  applies to any GPU and stays. A line that is written for an input the PC has but that gave nothing reads "no data".
 
 ### 12.2a History on the telemetry items (ADV-H)
 
