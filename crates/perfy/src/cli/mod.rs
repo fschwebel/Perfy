@@ -14,6 +14,9 @@
 //! through `perfy_model::sanitize`.
 
 pub mod export;
+pub mod hwchip;
+pub mod hwfiles;
+pub mod hwreadings;
 pub mod hwreport;
 pub mod mark;
 pub mod redact;

@@ -490,9 +490,16 @@ pub fn render(input: &ReportInput<'_>) -> String {
         // status, as the window shows it (`source_names::own_words`).
         for e in &crate::ui::pages::sensors::merged_sources(&s.sources) {
             let id = e.source.as_str();
-            let st = match crate::ui::source_names::own_words(id, &e.status) {
-                Some(own) => own.text(&|text, _| w.md(text)),
-                None => w.md(&e.status.to_string()),
+            // DEC-248: a GPU library of a vendor that this computer has no GPU of is not used, not "ok".
+            let unused = crate::ui::support::unused_gpu_library(
+                id,
+                &crate::ui::pages::sensors::shown_status(id, &e.status),
+                input.inventory,
+            );
+            let st = match (unused, crate::ui::source_names::own_words(id, &e.status)) {
+                (Some(why), _) => format!("not used: {why}"),
+                (None, Some(own)) => own.text(&|text, _| w.md(text)),
+                (None, None) => w.md(&e.status.to_string()),
             };
             let n = w.md(id);
             w.line(&format!("  - {n}: {st}"));

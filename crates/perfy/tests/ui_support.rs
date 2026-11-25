@@ -459,7 +459,8 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
         // not ask for it.
         assert!(
             !invitation.contains("read it before")
-                && invitation.contains("no program names and no activity")
+                && invitation.contains("the sensors' readings of the last 10 minutes")
+                && invitation.contains("no program names and no record of what you did")
                 && invitation.contains("network adapter names")
         );
         for button in [SAVE_REPORT, COPY_REPORT] {
@@ -1079,6 +1080,7 @@ fn cli_hardware_report(
     let series: Vec<&perfy_model::identity::SeriesDesc> =
         model.series.values().map(|i| &i.desc).collect();
     let redactor = perfy::cli::redact::Redactor::from_env();
+    let readings = perfy::ui::report_save::window_readings(model);
     perfy::cli::hwreport::render(&perfy::cli::hwreport::HardwareInput {
         status: model
             .status
@@ -1101,6 +1103,11 @@ fn cli_hardware_report(
         generated: last_tick(&fixture_trace()),
         version: &perfy_model::build::version_text(),
         redactor: Some(&redactor),
+        extras: perfy::cli::hwreport::Extras {
+            readings: readings.as_ref().map(Vec::as_slice).map_err(Clone::clone),
+            files: local.hw.files.as_ref(),
+            chips: local.hw.chips.as_ref(),
+        },
     })
 }
 /// DEC-248 (HRS-1): "Copy the report" puts the whole hardware report on the clipboard: the text `perfy report
@@ -1741,5 +1748,5 @@ fn the_hardware_support_issue_form_says_why_and_asks_only_for_the_report() {
     for button in [COPY_REPORT, SAVE_REPORT] {
         assert!(form.contains(&format!("\"{button}\"")), "{button}");
     }
-    assert!(form.contains("no program names and no activity"));
+    assert!(form.contains("no program names and no record of what you did"));
 }

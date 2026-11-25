@@ -119,7 +119,7 @@ commands:
              and state, dark and light, four sizes, synthetic data) into target/ui-review (not committed)
   scrub      replace this machine's and its user's identifiers in the given files (fixtures):
              scrub [--report] [--check] <file>...; --report: each file is a hardware report (perfy report
-             --hardware, format 1), refused when it is not one, was written with --no-redact or holds a
+             --hardware, format 1 or 2), refused when it is not one, was written with --no-redact or holds a
              part its writer did not write (UTF-16 text, raw control characters, a second report), and the
              tester's UUIDs, MAC addresses, SIDs, e-mail addresses, profile paths, default computer names and
              serial numbers are replaced too; --check: writes nothing, fails on any identifier found (by

@@ -53,8 +53,9 @@ pub const BINARY_DLLS: &[(&str, &[&str])] = &[
         // M5.0.2 UI (eframe glow, winit, accesskit, arboard), measured on the release build: windows and
         // input (user32, imm32), GDI and OpenGL (gdi32, opengl32), DWM and visual styles (dwmapi, uxtheme),
         // UI Automation and COM for AccessKit (uiautomationcore, combase, ole32, oleaut32), drag and drop
-        // and shell paths (shell32), token and registry reads (advapi32). All resolve from System32
-        // (DependentLoadFlags 0x800); no network DLL.
+        // and shell paths (shell32), token and registry reads (advapi32). DEC-248 (item 431): the hardware report
+        // reads the broker's chip IDs event through the local event log service (wevtapi, `perfy_win::systemlog`).
+        // All resolve from System32 (DependentLoadFlags 0x800); no network DLL.
         "perfy",
         &[
             "user32.dll",
@@ -69,6 +70,7 @@ pub const BINARY_DLLS: &[(&str, &[&str])] = &[
             "oleaut32.dll",
             "shell32.dll",
             "advapi32.dll",
+            "wevtapi.dll",
         ],
     ),
     (
@@ -563,6 +565,22 @@ mod tests {
                 .all(|d| !FORBIDDEN_DLLS.contains(d)),
             "no network DLL may be allowed per binary"
         );
+    }
+
+    /// DEC-248 (item 431): the event log API is imported by the collector (the System log, G-01) and by the UI (the
+    /// broker's chip IDs event in the hardware report), and by no other executable.
+    #[test]
+    fn the_event_log_api_is_allowed_for_the_collector_and_the_ui_only() {
+        let dlls = names(&["KERNEL32.dll", "wevtapi.dll"]);
+        assert!(import_problems(&dlls, binary_dlls("perfy-collector")).is_empty());
+        assert!(import_problems(&dlls, binary_dlls("perfy")).is_empty());
+        for other in ["perfy-broker", "perfy-agent", "perfy-probe", "rm_probe"] {
+            assert_eq!(
+                import_problems(&dlls, binary_dlls(other)).len(),
+                1,
+                "{other}"
+            );
+        }
     }
 
     #[test]

@@ -15,8 +15,9 @@ body:
            folder instead. `perfy report --hardware` writes the same report from a terminal.
         2. Paste it in the first box.
 
-        The report holds the hardware of this computer, the state of each of Perfy's sources and the versions of the
-        vendor runtimes, with no program names and no activity. It leaves out user and computer names, profile paths,
+        The report holds the hardware of this computer, the state of each of Perfy's sources, the sensors' readings of
+        the last 10 minutes and the versions of the vendor files, with no program names and no record of what you did.
+        It leaves out user and computer names, profile paths,
         e-mail addresses, SIDs, UUIDs, MAC addresses, network adapter names and every part of the inventory that is
         not hardware.
   - type: textarea

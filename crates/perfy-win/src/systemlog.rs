@@ -1,7 +1,8 @@
 //! Reading the events of an event-log channel (G-01, docs/design/sensors.md section 20): `EvtQuery` with an XPath
 //! filter on the local event log service, and for each event four of its System properties only, rendered through a
 //! values context: the provider name, the event ID, the record ID and the time created. The message text, the user
-//! SID, the computer name and the event data are never rendered. Read-only.
+//! SID and the computer name are never rendered; the event data is rendered by [`newest_with_text`] only, for its first
+//! string. Read-only.
 //!
 //! A read resumes after a record ID ([`read`]'s `after`): the query's result set is moved past a bookmark built for
 //! that ID (`EvtSeek` relative to the bookmark, not strict), so the event log service evaluates the filter only on the
@@ -57,6 +58,8 @@ const TYPE_STRING: u32 = 1;
 const TYPE_UINT16: u32 = 6;
 const TYPE_UINT64: u32 = 10;
 const TYPE_FILETIME: u32 = 17;
+/// The flag of an array variant (`EVT_VARIANT_TYPE_ARRAY`): its value points to `Count` elements.
+const TYPE_ARRAY: u32 = 0x80;
 /// Events asked per `EvtNext` call.
 const BATCH: usize = 64;
 /// First render buffer, bytes (64 `u64` words).
@@ -118,7 +121,12 @@ impl Drop for Handle {
 
 /// The values context of [`PATHS`].
 fn render_context() -> Result<Handle> {
-    let wide: Vec<Vec<u16>> = PATHS.iter().map(|p| wide_z(p)).collect();
+    context_of(&PATHS)
+}
+
+/// The values context of `paths`.
+fn context_of(paths: &[&str]) -> Result<Handle> {
+    let wide: Vec<Vec<u16>> = paths.iter().map(|p| wide_z(p)).collect();
     let pointers: Vec<*const u16> = wide.iter().map(|w| w.as_ptr()).collect();
     let count = u32::try_from(pointers.len()).unwrap_or(0);
     // SAFETY: `pointers` holds `count` pointers to NUL-terminated strings owned by `wide`, which outlives the call.
@@ -323,6 +331,17 @@ fn timed_out(mut out: Read) -> Result<Read> {
 
 /// The four properties of `event`, or `None` when they do not render as [`parse`] expects.
 fn render(context: &Handle, event: &Handle, buffer: &mut Vec<u64>) -> Option<Record> {
+    render_with(context, event, buffer, parse)
+}
+
+/// The values of `event` for `context`, read by `parse` (`bytes`, the address of the buffer's first byte, the bytes
+/// used, the variant count), or `None` when the call fails or `parse` refuses them.
+fn render_with<T>(
+    context: &Handle,
+    event: &Handle,
+    buffer: &mut Vec<u64>,
+    parse: fn(&[u8], usize, u32, u32) -> Option<T>,
+) -> Option<T> {
     for _ in 0..2 {
         let size = u32::try_from(buffer.len().saturating_mul(8)).unwrap_or(0);
         let (mut used, mut count) = (0u32, 0u32);
@@ -364,6 +383,11 @@ fn variant(data: &[u8], i: usize) -> Option<(u64, u32)> {
 /// The NUL-terminated UTF-16 string at `address`, which must lie inside `data` (whose first byte is at `base`), at an
 /// even offset, with its terminator within [`MAX_PROVIDER_UNITS`] units and inside `data`.
 fn string_at(data: &[u8], base: usize, address: u64) -> Option<String> {
+    string_at_max(data, base, address, MAX_PROVIDER_UNITS)
+}
+
+/// [`string_at`] with a terminator within `max_units` units.
+fn string_at_max(data: &[u8], base: usize, address: u64, max_units: usize) -> Option<String> {
     let offset = usize::try_from(address).ok()?.checked_sub(base)?;
     if offset % 2 != 0 {
         return None;
@@ -374,7 +398,7 @@ fn string_at(data: &[u8], base: usize, address: u64) -> Option<String> {
         if unit == 0 {
             return String::from_utf16(&units).ok();
         }
-        if units.len() >= MAX_PROVIDER_UNITS {
+        if units.len() >= max_units {
             return None;
         }
         units.push(unit);
@@ -390,7 +414,12 @@ pub(crate) fn parse(bytes: &[u8], base: usize, used: u32, count: u32) -> Option<
     if usize::try_from(count).ok()? != PATHS.len() {
         return None;
     }
-    let data = bytes.get(..usize::try_from(used).ok()?)?;
+    four_properties(bytes.get(..usize::try_from(used).ok()?)?, base)
+}
+
+/// The first four variants of `data` (the bytes `EvtRender` wrote, the first at address `base`) as [`PATHS`] names
+/// them.
+fn four_properties(data: &[u8], base: usize) -> Option<Record> {
     let (name, name_type) = variant(data, 0)?;
     let (id, id_type) = variant(data, 1)?;
     let (record, record_type) = variant(data, 2)?;
@@ -407,6 +436,113 @@ pub(crate) fn parse(bytes: &[u8], base: usize, used: u32, count: u32) -> Option<
         record_id: record,
         time_created: time,
     })
+}
+
+/// The values context of [`newest_with_text`]: [`PATHS`] and the event's data string. An event with several data
+/// strings renders an array variant, which [`parse_text`] refuses.
+const TEXT_PATHS: [&str; 5] = [
+    PATHS[0],
+    PATHS[1],
+    PATHS[2],
+    PATHS[3],
+    "Event/EventData/Data",
+];
+/// Longest event text read, in UTF-16 units (a text that Perfy writes has at most 64).
+pub const MAX_TEXT_UNITS: usize = 256;
+
+/// One event's four System properties and its first data string (the insertion string a `ReportEvent` call gave).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextRecord {
+    pub record: Record,
+    pub text: String,
+}
+
+/// [`parse`] for [`TEXT_PATHS`]: the five variants, the fifth the array of the event's data strings (the log service
+/// renders the `Data` nodes as an array of strings whatever their number) with exactly one string of at most
+/// [`MAX_TEXT_UNITS`] units, the array and the string inside the written bytes. An event without data renders its
+/// fifth variant as null and one with several strings as a longer array: both `None`.
+pub(crate) fn parse_text(bytes: &[u8], base: usize, used: u32, count: u32) -> Option<TextRecord> {
+    if usize::try_from(count).ok()? != TEXT_PATHS.len() {
+        return None;
+    }
+    let data = bytes.get(..usize::try_from(used).ok()?)?;
+    let (array, array_type) = variant(data, 4)?;
+    let at = 4usize.checked_mul(VARIANT_BYTES)?.checked_add(8)?;
+    let elements = u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?);
+    if array_type != TYPE_STRING | TYPE_ARRAY || elements != 1 {
+        return None;
+    }
+    // The array holds one pointer, to the string.
+    let at = usize::try_from(array).ok()?.checked_sub(base)?;
+    let pointer = u64::from_le_bytes(data.get(at..at.checked_add(8)?)?.try_into().ok()?);
+    Some(TextRecord {
+        record: four_properties(data, base)?,
+        text: string_at_max(data, base, pointer, MAX_TEXT_UNITS)?,
+    })
+}
+
+/// The newest event of `channel` that matches `query_text` (an XPath filter; the caller writes it, with the
+/// provider, the event ID and the `Execution/@ProcessID` of the writer's process), with its data string; `None` when
+/// there is none. One event is read, in reverse order, within `budget`.
+///
+/// Errors: as [`read`]'s; [`Error::Timeout`] when `budget` passes before the event arrives; [`Error::Malformed`] when
+/// the event does not render as [`parse_text`] expects (no data string, a string of more than [`MAX_TEXT_UNITS`]
+/// units, not UTF-16).
+pub fn newest_with_text(
+    channel: &str,
+    query_text: &str,
+    budget: Duration,
+) -> Result<Option<TextRecord>> {
+    let deadline = Instant::now().checked_add(budget);
+    let context = context_of(&TEXT_PATHS)?;
+    let results = query(channel, query_text, true)?;
+    let left = deadline.map_or(Duration::ZERO, |d| {
+        d.saturating_duration_since(Instant::now())
+    });
+    // Below INFINITE (u32::MAX) so that a long budget never waits forever.
+    let wait_ms = u32::try_from(left.as_millis())
+        .unwrap_or(u32::MAX)
+        .min(u32::MAX.saturating_sub(1));
+    let mut handles: [EVT_HANDLE; 1] = [0];
+    let mut returned = 0u32;
+    // SAFETY: `handles` has room for the one handle asked for and `returned` is writable; the result set handle is
+    // open.
+    let ok = unsafe {
+        EvtNext(
+            results.0,
+            1,
+            handles.as_mut_ptr(),
+            wait_ms,
+            0,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return match last_code() {
+            ERROR_NO_MORE_ITEMS => Ok(None),
+            ERROR_TIMEOUT => Err(Error::Timeout { api: "EvtNext" }),
+            code => Err(Error::win32("EvtNext", code)),
+        };
+    }
+    // Own the handle first, so that it is closed whatever follows.
+    let event = handles.first().map(|&h| Handle(h));
+    if returned != 1 {
+        return Err(Error::Malformed {
+            api: "EvtNext",
+            what: "not one event returned for one asked",
+        });
+    }
+    let Some(event) = event else {
+        return Ok(None);
+    };
+    let mut buffer: Vec<u64> = vec![0; RENDER_START_WORDS];
+    match render_with(&context, &event, &mut buffer, parse_text) {
+        Some(found) => Ok(Some(found)),
+        None => Err(Error::Malformed {
+            api: "EvtRender",
+            what: "the newest matching event's properties and data string",
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -639,5 +775,256 @@ mod tests {
         assert!(!is_service_unreachable(&Error::win32("EvtQuery", 5)));
         assert!(Error::win32("EvtQuery", 5).is_access_denied());
         assert!(!is_channel_absent(&Error::win32("EvtQuery", 2)));
+    }
+
+    /// A values buffer of [`TEXT_PATHS`] as `EvtRender` writes it: five variants, the fifth the array of `texts`
+    /// (`kind` its type, `elements` its count when that is not `texts.len()`), then the provider name, the array of
+    /// pointers and the strings, at `base`.
+    fn text_buffer(
+        base: usize,
+        provider: &str,
+        texts: &[Vec<u16>],
+        kind: u32,
+        elements: Option<u32>,
+    ) -> Vec<u8> {
+        let provider = wide(provider);
+        let provider_at = (base + 5 * VARIANT_BYTES) as u64;
+        let array_at = provider_at + 2 * provider.len() as u64;
+        let mut text_at = array_at + 8 * texts.len() as u64;
+        let mut pointers = Vec::new();
+        for t in texts {
+            pointers.push(text_at);
+            text_at += 2 * t.len() as u64;
+        }
+        let mut out = Vec::new();
+        for (value, count, kind) in [
+            (provider_at, 1, TYPE_STRING),
+            (4, 1, TYPE_UINT16),
+            (7, 1, TYPE_UINT64),
+            (9, 1, TYPE_FILETIME),
+            (array_at, elements.unwrap_or(texts.len() as u32), kind),
+        ] {
+            out.extend(value.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+        }
+        for u in &provider {
+            out.extend(u.to_le_bytes());
+        }
+        for p in pointers {
+            out.extend(p.to_le_bytes());
+        }
+        for t in texts {
+            for u in t {
+                out.extend(u.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    const ARRAY: u32 = TYPE_STRING | TYPE_ARRAY;
+
+    fn one(text: &str) -> Vec<Vec<u16>> {
+        vec![wide(text)]
+    }
+
+    fn parsed(b: &[u8]) -> Option<TextRecord> {
+        parse_text(b, BASE, u32::try_from(b.len()).unwrap(), 5)
+    }
+
+    #[test]
+    fn a_well_formed_text_buffer_gives_the_properties_and_the_text() {
+        let b = text_buffer(BASE, "PerfyBroker", &one("pawnio: text"), ARRAY, None);
+        assert_eq!(
+            parsed(&b),
+            Some(TextRecord {
+                record: Record {
+                    provider: "PerfyBroker".into(),
+                    event_id: 4,
+                    record_id: 7,
+                    time_created: 9,
+                },
+                text: "pawnio: text".into(),
+            })
+        );
+        // The longest text accepted, and one unit more.
+        let longest = one(&"x".repeat(MAX_TEXT_UNITS));
+        let b = text_buffer(BASE, "PerfyBroker", &longest, ARRAY, None);
+        assert!(parsed(&b).is_some());
+        let long = one(&"x".repeat(MAX_TEXT_UNITS + 1));
+        let b = text_buffer(BASE, "PerfyBroker", &long, ARRAY, None);
+        assert_eq!(parsed(&b), None);
+    }
+
+    /// An event without data (its fifth variant is null), with a plain string or another type there, with several
+    /// strings or none, with a text that is not UTF-16 or has no terminator, and a wrong variant count, an array
+    /// outside the written bytes or a `used` beyond the buffer, are refused, never read past.
+    #[test]
+    fn malformed_text_buffers_are_refused() {
+        let good = text_buffer(BASE, "PerfyBroker", &one("pawnio: text"), ARRAY, None);
+        let used = u32::try_from(good.len()).unwrap();
+        assert!(parse_text(&good, BASE, used, 5).is_some());
+        for count in [0, 4, 6, u32::MAX] {
+            assert_eq!(parse_text(&good, BASE, used, count), None, "count {count}");
+        }
+        for kind in [0, 1, 2, 8, ARRAY | 0x100, TYPE_ARRAY, u32::MAX] {
+            let b = text_buffer(BASE, "PerfyBroker", &one("pawnio: text"), kind, None);
+            assert_eq!(parsed(&b), None, "type {kind}");
+        }
+        let two = vec![wide("a"), wide("b")];
+        assert_eq!(
+            parsed(&text_buffer(BASE, "PerfyBroker", &two, ARRAY, None)),
+            None
+        );
+        assert_eq!(
+            parsed(&text_buffer(BASE, "PerfyBroker", &[], ARRAY, None)),
+            None
+        );
+        for elements in [0, 2, u32::MAX] {
+            let b = text_buffer(BASE, "PerfyBroker", &one("a"), ARRAY, Some(elements));
+            assert_eq!(parsed(&b), None, "{elements} elements");
+        }
+        assert_eq!(parse_text(&good, BASE, used + 1, 5), None);
+        assert_eq!(parse_text(&good, BASE + 1, used, 5), None);
+        assert_eq!(parse_text(&good, BASE + 0x1000, used, 5), None);
+        let unterminated = vec!["pawnio".encode_utf16().collect::<Vec<u16>>()];
+        let b = text_buffer(BASE, "PerfyBroker", &unterminated, ARRAY, None);
+        assert_eq!(parsed(&b), None);
+        let b = text_buffer(BASE, "PerfyBroker", &[vec![0xD800, 0]], ARRAY, None);
+        assert_eq!(parsed(&b), None);
+    }
+
+    /// Arbitrary bytes never panic in the text parser (a seeded campaign).
+    #[test]
+    fn arbitrary_text_buffers_never_panic() {
+        perfy_testkit::check("systemlog-parse-text", 20_000, |rng, _| {
+            let len = rng.below(220) as usize;
+            let mut bytes = rng.bytes(len);
+            if len >= 96 && rng.chance(0.5) {
+                let types = [TYPE_STRING, TYPE_UINT16, TYPE_UINT64, TYPE_FILETIME, ARRAY];
+                for (i, t) in types.iter().enumerate() {
+                    bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&t.to_le_bytes());
+                }
+                bytes[72..76].copy_from_slice(&1u32.to_le_bytes());
+                for slot in [0usize, 4] {
+                    let at = (BASE + rng.below(len as u64 + 8) as usize) as u64;
+                    bytes[slot * 16..slot * 16 + 8].copy_from_slice(&at.to_le_bytes());
+                }
+                let at = BASE + rng.below(len as u64) as usize;
+                if let Some(pointer) = bytes.get_mut(80..88) {
+                    pointer.copy_from_slice(&(at as u64).to_le_bytes());
+                }
+            }
+            let used = rng.below(260) as u32;
+            match parse_text(&bytes, BASE, used, 5) {
+                Some(r) if r.text.encode_utf16().count() > MAX_TEXT_UNITS => {
+                    Err(format!("text too long: {r:?}"))
+                }
+                Some(_) if used as usize > bytes.len() => Err("read beyond the buffer".into()),
+                _ => Ok(()),
+            }
+        });
+    }
+
+    /// Writes one Application-log event as the current user: `source` (any name: the Application log takes an event
+    /// from an unregistered source), `event_id`, `text` as its only insertion string.
+    fn write_event(source: &str, event_id: u32, text: &str) {
+        use windows_sys::Win32::System::EventLog::{
+            DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, RegisterEventSourceW, ReportEventW,
+        };
+        let name = wide_z(source);
+        let message = wide_z(text);
+        // SAFETY: a null server name is the local machine; `name` is NUL-terminated and outlives the call.
+        let handle = unsafe { RegisterEventSourceW(std::ptr::null(), name.as_ptr()) };
+        assert!(!handle.is_null(), "RegisterEventSourceW");
+        let strings = [message.as_ptr()];
+        // SAFETY: the handle is open; `strings` holds one pointer to a NUL-terminated string that outlives the call;
+        // no SID and no raw data.
+        let ok = unsafe {
+            ReportEventW(
+                handle,
+                EVENTLOG_INFORMATION_TYPE,
+                0,
+                event_id,
+                std::ptr::null_mut(),
+                1,
+                0,
+                strings.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: the handle came from RegisterEventSourceW and is closed once.
+        unsafe { DeregisterEventSource(handle) };
+        assert_ne!(ok, 0, "ReportEventW");
+    }
+
+    /// The newest event matching a query, with its data string, by the log service's own XPath filter. The log
+    /// service stamps each event with the process ID of the process that wrote it (`Execution/@ProcessID`; the writer
+    /// cannot choose it, and the events carry no user SID when their writer gives none, as Perfy's do), so a filter on
+    /// the ID of the writer's process finds this process's events and not another process's: another process's event
+    /// cannot pass for this one's. The newest of two events is the one returned.
+    #[test]
+    fn os_the_newest_event_is_read_with_its_text_and_its_writer_is_filtered() {
+        let source = format!(
+            "perfy-test-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let me = std::process::id();
+        let filter = |pid: u32| {
+            format!(
+                "*[System[Provider[@Name='{source}'] and (EventID=4) and Execution[@ProcessID={pid}]]]"
+            )
+        };
+        write_event(&source, 4, "first text");
+        write_event(&source, 4, "second text");
+        write_event(&source, 5, "another id");
+        // The Application log takes a moment to show a written event.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let found = loop {
+            let found = newest_with_text("Application", &filter(me), BUDGET).expect("a read");
+            if found.is_some() || Instant::now() > deadline {
+                break found;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let found = found.expect("the event written by this user");
+        assert_eq!(found.record.provider, source);
+        assert_eq!(found.record.event_id, 4);
+        assert!(found.record.time_created > 125_911_584_000_000_000);
+        assert!(
+            found.text == "second text" || found.text == "first text",
+            "{found:?}"
+        );
+        // Both events are in the log by now (the second after the first), the newest comes first.
+        std::thread::sleep(Duration::from_secs(1));
+        let newest_text = newest_with_text("Application", &filter(me), BUDGET)
+            .expect("a read")
+            .expect("an event")
+            .text;
+        assert_eq!(newest_text, "second text");
+        // The same events for another writer's process ID: nothing.
+        assert_eq!(
+            newest_with_text("Application", &filter(me.wrapping_add(4)), BUDGET).expect("a read"),
+            None
+        );
+        // Another provider, another channel and a refused query are errors or nothing, never a panic.
+        assert_eq!(
+            newest_with_text(
+                "Application",
+                "*[System[Provider[@Name='perfy-test-none'] and (EventID=4)]]",
+                BUDGET
+            )
+            .expect("a read"),
+            None
+        );
+        let absent = newest_with_text("perfy-test-5d0c2f3e-absent", "*", BUDGET)
+            .expect_err("no such channel");
+        assert!(is_channel_absent(&absent), "{absent}");
+        let refused =
+            newest_with_text("Application", "*[System[EventID=", BUDGET).expect_err("not a query");
+        assert!(is_query_refused(&refused), "{refused}");
     }
 }

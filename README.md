@@ -249,8 +249,8 @@ perfy report [--out <file>] [--no-redact] [--at <utc>]
                             programs it advises on, so read it before you share it
 perfy report --hardware [--out <file>] [--no-redact]
                             Markdown report of this computer's hardware for an issue: hardware support,
-                            each source's status and read counts, vendor runtimes and the hardware inventory;
-                            no program names
+                            each source's status and read counts, the sensors' readings of the last 10
+                            minutes, vendor file versions and the hardware inventory; no program names
 perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]
                             CSV of the stored series of a window (at most one day; raw data: last 30 days)
 ```
@@ -261,8 +261,8 @@ The installer does not add Perfy to `PATH`, so give the full path. PowerShell ru
 path alone. The Hardware support card on Components has two buttons for a report of what Perfy reads on your PC:
 "Copy the report" puts the redacted hardware report on the clipboard, and "Save the report" writes the same report to
 a new file in your Documents folder. It is the report `perfy report --hardware` writes, and it holds no program names
-and no activity. To report a missing or wrong value, open an issue with the "Hardware support" form and paste the
-report.
+and no record of what you did (its readings are the sensors' temperatures, clocks, power and fans). To report a
+missing or wrong value, open an issue with the "Hardware support" form and paste the report.
 
 Example in PowerShell: run `& "C:\Program Files\Perfy\perfy.exe" run --label build -- cargo build --release` twice
 before a change and twice after it, then compare the two groups of runs on the Compare page ("Runs of a label").

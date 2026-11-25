@@ -285,6 +285,7 @@ fn report(redactor: Option<&Redactor>) -> String {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor,
+        extras: perfy::cli::hwreport::Extras::none(),
     })
 }
 
@@ -334,6 +335,7 @@ fn a_source_switched_off_reads_off_in_the_report() {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor: Some(&redactor),
+        extras: perfy::cli::hwreport::Extras::none(),
     });
     assert!(!text.contains("partial"), "{text}");
     golden("hwreport-pawnio-off.md", &text);
@@ -356,6 +358,7 @@ fn report_of(status: &StatusReply) -> String {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor: Some(&redactor),
+        extras: perfy::cli::hwreport::Extras::none(),
     })
 }
 
@@ -397,7 +400,7 @@ fn a_source_without_its_device_is_not_counted_as_not_ok() {
     let text = report_of(&status);
     assert!(
         summary_line(&text).ends_with(
-            "20 sources listed, all ok except 1 with no device on this computer: battery. With series but not in the status: only-in-catalogue."
+            "20 sources listed, all ok except 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue."
         ),
         "{text}"
     );
@@ -533,10 +536,10 @@ fn each_gpu_source_reads_its_own_state_and_reason_in_the_sources_table() {
          1 while its values change; its values are sent without that check until the session reopens\\) (code 2)"
     );
     assert_eq!(status_cell(&text, "adl"), "ok");
-    assert_eq!(status_cell(&text, "nvml"), "ok");
+    assert_eq!(status_cell(&text, "nvml"), "not used: no NVIDIA GPU");
     assert!(
         summary_line(&text).ends_with(
-            "20 sources listed, all ok except 1 with no device on this computer: battery. With series but not in the status: only-in-catalogue."
+            "20 sources listed, all ok except 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue."
         ),
         "{text}"
     );
@@ -579,7 +582,7 @@ fn a_failing_device_source_stays_not_ok() {
     let text = report_of(&status);
     let line = summary_line(&text);
     assert!(
-        line.ends_with("21 sources listed, 3 not ok: pawnio, battery, wlan. With series but not in the status: only-in-catalogue."),
+        line.ends_with("21 sources listed, 3 not ok: pawnio, battery, wlan; 1 with no device on this computer: nvml. With series but not in the status: only-in-catalogue."),
         "{line}"
     );
 }
@@ -647,6 +650,7 @@ fn every_part_that_is_not_read_says_so() {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor: Some(&fake_redactor()),
+        extras: perfy::cli::hwreport::Extras::none(),
     });
     for heading in [
         "## Hardware support",
@@ -683,6 +687,7 @@ fn every_part_that_is_not_read_says_so() {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor: None,
+        extras: perfy::cli::hwreport::Extras::none(),
     });
     for sentence in [
         "No inventory snapshot yet.",
@@ -712,6 +717,7 @@ fn without_any_status_the_report_does_not_claim_a_last_one() {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor: None,
+        extras: perfy::cli::hwreport::Extras::none(),
     });
     assert!(text.contains(DISCONNECTED_NO_STATUS), "{text}");
     assert!(!text.contains(DISCONNECTED), "{text}");
@@ -733,6 +739,7 @@ fn without_the_series_list_no_component_is_called_partial() {
         generated: Timestamp::from_secs(GENERATED),
         version: "0.1.0-test",
         redactor: None,
+        extras: perfy::cli::hwreport::Extras::none(),
     });
     assert!(
         text.contains(

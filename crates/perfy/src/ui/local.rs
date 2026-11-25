@@ -178,6 +178,26 @@ pub struct LocalFacts {
     pub runtimes: Vec<(String, RuntimeState)>,
     pub nvml: NvmlState,
     pub pawnio: PawnioCheck,
+    /// What the hardware report reads besides the runtimes (DEC-248).
+    pub hw: HardwareLocal,
+}
+
+/// The local reads of the hardware report that the window's check makes once (DEC-248): the versions of the vendor
+/// files (HRS-8) and the Super I/O chip IDs line in the Application log (HRS-5), each `None` until read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HardwareLocal {
+    pub files: Option<crate::cli::hwfiles::VendorFiles>,
+    pub chips: Option<crate::cli::hwchip::ChipRead>,
+}
+
+impl HardwareLocal {
+    /// Reads this computer's files and log.
+    pub fn read() -> HardwareLocal {
+        HardwareLocal {
+            files: Some(crate::cli::hwfiles::read()),
+            chips: Some(crate::cli::hwchip::read()),
+        }
+    }
 }
 
 /// A check of the local facts that runs on a worker thread.
@@ -291,6 +311,7 @@ impl Local for SystemLocal {
                 perfy_win::token::process_is_privileged().map_err(|e| e.to_string()),
                 || perfy_win::exposure::check(perfy_win::exposure::PAWNIO_DEVICE),
             ),
+            hw: HardwareLocal::read(),
         }
     }
 
@@ -623,6 +644,7 @@ impl Default for FixedLocal {
             runtimes: Vec::new(),
             nvml: NvmlState::Missing,
             pawnio: PawnioCheck::opened(Exposure::Absent),
+            hw: HardwareLocal::default(),
         })
     }
 }

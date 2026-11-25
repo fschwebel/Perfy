@@ -32,6 +32,7 @@ fn facts(agent: AgentOffer) -> LocalFacts {
         ],
         nvml: NvmlState::Read("32.0.15.6094".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::NotExposed),
+        hw: Default::default(),
     }
 }
 
@@ -264,6 +265,7 @@ fn refused_missing_and_exposed_states_are_named() {
         ],
         nvml: NvmlState::Refused("version resource \u{202e}cut\u{7}".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::Exposed),
+        hw: Default::default(),
     });
     let mut h = components(trace_source(), DARK, local);
     tall(&mut h);

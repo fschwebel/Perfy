@@ -687,3 +687,85 @@ fn os_a_replayed_week_gives_the_report_golden_through_the_pipe() {
         .collect();
     golden("report-replayed-week.md", &text);
 }
+
+/// DEC-248: the agent lists its GPU libraries as ok whether or not their vendor's GPU exists; an advice report of an
+/// Intel and NVIDIA computer said `adlx: ok` and `adl: ok`. The appendix's sources now say `not used: no AMD GPU` (or
+/// `no NVIDIA GPU`) from the inventory's GPU vendor IDs, as the Hardware support card asks a library only for a GPU of
+/// its vendor; a library that fails is not hidden, and without GPUs in the inventory nothing is claimed.
+#[test]
+fn a_gpu_library_without_a_gpu_of_its_vendor_is_not_used_in_the_report() {
+    use perfy_model::identity::SourceName;
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    use perfy_wire::ui::{
+        InventoryItem, InventoryKey, InventorySnapshot, ServiceState, SourceEntry, StatusReply,
+    };
+    let status = |adlx: SourceStatus| StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: [
+            ("adlx", adlx),
+            ("adl", SourceStatus::Ok),
+            ("nvml", SourceStatus::Ok),
+        ]
+        .into_iter()
+        .map(|(s, status)| SourceEntry {
+            source: SourceName::new(s).expect("source"),
+            status,
+        })
+        .collect(),
+    };
+    let inventory = |devices: &[&str]| InventorySnapshot {
+        taken_at: Timestamp::from_secs(docs::AT),
+        items: devices
+            .iter()
+            .enumerate()
+            .map(|(i, d)| InventoryItem {
+                key: InventoryKey::new(&format!("gpu.{i}.device")).expect("key"),
+                value: (*d).to_owned(),
+            })
+            .collect(),
+    };
+    let advice = docs::advice();
+    let sources = |status: &StatusReply, devices: Option<&[&str]>| {
+        let inventory = devices.map(inventory);
+        render(&ReportInput {
+            advice: &advice,
+            status: Some(status),
+            inventory: inventory.as_ref(),
+            generated: Timestamp::from_secs(docs::AT + 60),
+            version: "0.1.0-test",
+            redactor: None,
+            declines: &Declines::new(),
+        })
+    };
+    let ok = status(SourceStatus::Ok);
+    let intel_nvidia = sources(&ok, Some(&["8086:A780", "10DE:2684"]));
+    for line in [
+        "  - adlx: not used: no AMD GPU\n",
+        "  - adl: not used: no AMD GPU\n",
+        "  - nvml: ok\n",
+    ] {
+        assert!(intel_nvidia.contains(line), "{line}\n{intel_nvidia}");
+    }
+    let amd = sources(&ok, Some(&["1002:7550"]));
+    for line in [
+        "  - adlx: ok\n",
+        "  - adl: ok\n",
+        "  - nvml: not used: no NVIDIA GPU\n",
+    ] {
+        assert!(amd.contains(line), "{line}\n{amd}");
+    }
+    // A library that fails keeps its status, and an inventory without GPUs or none claims nothing.
+    let refused = status(SourceStatus::Unavailable {
+        reason: ReasonCode::SignatureInvalid,
+        detail: String::new(),
+    });
+    let text = sources(&refused, Some(&["8086:A780"]));
+    assert!(text.contains("  - adlx: unavailable"), "{text}");
+    for devices in [None, Some(&[][..])] {
+        let text = sources(&ok, devices);
+        assert!(!text.contains("not used"), "{text}");
+        assert!(text.contains("  - adlx: ok\n"), "{text}");
+    }
+}

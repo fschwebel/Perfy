@@ -1,11 +1,13 @@
 //! `perfy report --hardware` (compatibility.md §5, HR-1): a redacted Markdown report of this computer's hardware for
-//! testers and issues. It holds a header, the Hardware support card's rows ([`crate::ui::support`]), every source's
-//! status, reads and capability, the vendor runtimes and drivers, the inventory's hardware facts, and what it leaves
-//! out.
+//! testers and issues. It holds a header, the Hardware support card's rows ([`crate::ui::support`]) and the Super I/O
+//! chip IDs the broker logged ([`super::hwchip`]), every source's status and reads, the sensors' readings of the last
+//! 10 minutes ([`super::hwreadings`]), the vendor runtimes and drivers with the versions of their files
+//! ([`super::hwfiles`]), the inventory's hardware facts, and what it leaves out (format 2, DEC-248).
 //!
 //! The report is built in the client from the `Status`, `Diagnostics`, `Catalog` and `Inventory` answers that the
-//! window also holds (no wire change). The AMD runtimes and the Windows version are read here, as the signed-in user,
-//! without loading anything; the PawnIO device is not opened (a security check, not hardware support, BC-2401). Every
+//! window also holds (no wire change). The readings come over the same pipe (`QuerySeries`), or from the window's own
+//! ring; the AMD runtimes, the vendor files' versions, the chip IDs event and the Windows version are read here, as the
+//! signed-in user, without loading anything; the PawnIO device is not opened (a security check, not hardware support, BC-2401). Every
 //! string from the service or the system is redacted (unless `--no-redact`) and then escaped as Markdown text
 //! (`perfy_model::sanitize::markdown`), so no link, image, HTML or emphasis comes from data; the fixed text holds no
 //! Markdown special character. A part that could not be read says so in one sentence, and every heading is written.
@@ -13,6 +15,9 @@
 //! D-HR1, pending a decision: the inventory lists the hardware families of [`HARDWARE_FAMILIES`] and counts the
 //! others ([`HARDWARE_ONLY`]); listing every fact, redacted, is the change of that one constant.
 
+use super::hwchip::{self, ChipRead};
+use super::hwfiles::{self, VendorFiles};
+use super::hwreadings::{self, SeriesReading};
 use super::redact::{self, Redactor};
 use crate::ui::local::{NvmlState, RuntimeState};
 use crate::ui::source::pipe::{Endpoint, REQUEST_TIMEOUT};
@@ -36,10 +41,10 @@ pub const TITLE: &str = "# Perfy hardware report";
 /// The report's format, written in [`FORMAT_LINE`]. `cargo xtask scrub --report` and `--check` (HR-4) refuse a
 /// report whose format line is not this format's; xtask keeps its own copy of the line (it uses the standard
 /// library only), and its contract tests read this crate's golden report.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// The header line that names the report's kind and format.
-pub const FORMAT_LINE: &str = "- Report: hardware, format 1";
+pub const FORMAT_LINE: &str = "- Report: hardware, format 2";
 
 /// D-HR1 (hwreport plan §1.1), pending a decision: `true` lists the inventory's hardware families only (the
 /// recommended option (b): hardware support needs no Windows configuration, PATH folder names are free text outside
@@ -47,10 +52,8 @@ pub const FORMAT_LINE: &str = "- Report: hardware, format 1";
 /// lists every fact, redacted (option (a)).
 pub const HARDWARE_ONLY: bool = true;
 
-/// The inventory families (first key segment) and single keys the report lists while [`HARDWARE_ONLY`] holds. Of
-/// `net`, only `net.count`, `net.error` and the aliases (as `<interface-alias>`) are listed, never an adapter's
-/// interface identifier (`net.N.entity`).
-pub const HARDWARE_FAMILIES: [&str; 14] = [
+/// The inventory families (first key segment) and single keys the report lists whole while [`HARDWARE_ONLY`] holds.
+pub const HARDWARE_FAMILIES: [&str; 13] = [
     "bios",
     "board",
     "cpu",
@@ -59,12 +62,46 @@ pub const HARDWARE_FAMILIES: [&str; 14] = [
     "emi",
     "gpu",
     "memory",
-    "net",
     "system",
     "x3d",
     "smbios.error",
     "l3.error",
     "microcode.error",
+];
+
+/// The families of which only the keys named here are listed (DEC-248 HRS-3 and HRS-4): `(family, keys of the form
+/// <family>.<key>, keys of the form <family>.<index>.<key>)`. A key of these families that is not named is left out,
+/// so a key that a later version adds (a serial number, an instance ID, an owner or organisation name) never enters
+/// a report by being missing from a list of exclusions. `net.N.entity`, the adapters' interface identifier, is
+/// never listed; `net.N.alias` is listed as `<interface-alias>`; `net.N.description` is listed for an adapter
+/// whose `physical` fact is `yes` only ([`render`]).
+pub const KEYED_FAMILIES: [(&str, &[&str], &[&str]); 6] = [
+    (
+        "net",
+        &["count", "error", "virtual_count"],
+        &["alias", "kind", "speed_max", "physical", "description"],
+    ),
+    (
+        "battery",
+        &["count", "source", "error"],
+        &[
+            "name",
+            "maker",
+            "chemistry",
+            "kind",
+            "units",
+            "design",
+            "refused",
+        ],
+    ),
+    ("os", &["build", "version", "edition"], &[]),
+    ("sleep", &["modern_standby", "error"], &[]),
+    (
+        "platform",
+        &["count", "more", "error"],
+        &["role", "id", "rev", "name"],
+    ),
+    ("usb", &["count", "more", "error"], &["id", "name"]),
 ];
 
 /// Longest escaped string of a cell or a fact, bytes.
@@ -78,8 +115,31 @@ pub enum Listed {
     Yes,
     /// Outside [`HARDWARE_FAMILIES`].
     NotHardware,
-    /// A network adapter's interface identifier.
+    /// A network adapter's interface identifier (`net.N.entity`).
     Identifier,
+}
+
+/// What the report holds besides the service's answers (DEC-248 HRS-2, HRS-5 and HRS-8): the sensor readings, the
+/// versions of the vendor files and the Super I/O chip IDs the broker logged. Each is read apart from the answers
+/// (the pipe's series values, the files, the Application log), so each says that it was not read when it was not.
+pub struct Extras<'a> {
+    /// The hardware sensor series with their values, or why they were not read.
+    pub readings: Result<&'a [SeriesReading], String>,
+    /// The vendor files' versions; `None`: not checked.
+    pub files: Option<&'a VendorFiles>,
+    /// The chip IDs line of the broker; `None`: not checked.
+    pub chips: Option<&'a ChipRead>,
+}
+
+impl Extras<'static> {
+    /// Nothing read: the readings say so, the files and the chip IDs are not checked.
+    pub fn none() -> Extras<'static> {
+        Extras {
+            readings: Err("they were not collected".to_owned()),
+            files: None,
+            chips: None,
+        }
+    }
 }
 
 /// Whether the report lists the inventory fact `key` (D-HR1).
@@ -87,13 +147,22 @@ pub fn listed(key: &str) -> Listed {
     if !HARDWARE_ONLY {
         return Listed::Yes;
     }
-    let family = key.split('.').next().unwrap_or(key);
-    if family == "net" {
-        let alias = key.rsplit('.').next() == Some("alias");
-        return if alias || key == "net.count" || key == "net.error" {
-            Listed::Yes
-        } else {
-            Listed::Identifier
+    let parts: Vec<&str> = key.split('.').collect();
+    let family = parts.first().copied().unwrap_or(key);
+    if let Some((_, plain, indexed)) = KEYED_FAMILIES.iter().find(|(f, _, _)| *f == family) {
+        let named = match parts.as_slice() {
+            [_, k] => plain.contains(k),
+            [_, i, k] => {
+                !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()) && indexed.contains(k)
+            }
+            _ => false,
+        };
+        let entity = family == "net"
+            && matches!(parts.as_slice(), [_, i, "entity"] if !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()));
+        return match (named, entity) {
+            (true, _) => Listed::Yes,
+            (false, true) => Listed::Identifier,
+            (false, false) => Listed::NotHardware,
         };
     }
     if HARDWARE_FAMILIES.contains(&family) || HARDWARE_FAMILIES.contains(&key) {
@@ -123,6 +192,8 @@ pub struct HardwareInput<'a> {
     pub version: &'a str,
     /// `None`: `--no-redact`.
     pub redactor: Option<&'a Redactor>,
+    /// The readings, the vendor files' versions and the chip IDs.
+    pub extras: Extras<'a>,
 }
 
 /// Redacts (when on) and escapes data for the report.
@@ -133,7 +204,7 @@ pub struct Md<'a> {
 
 impl Md<'_> {
     /// `raw` redacted, then escaped Markdown text of at most `max` bytes.
-    fn bounded(&self, raw: &str, max: usize) -> String {
+    pub(super) fn bounded(&self, raw: &str, max: usize) -> String {
         match self.redactor {
             Some(r) => sanitize::markdown(&r.apply(raw), max),
             None => sanitize::markdown(raw, max),
@@ -156,7 +227,7 @@ impl Md<'_> {
 
 /// A name the service validated (an inventory key, a metric or source name: lower-case words, digits, `_`, `.` and
 /// `-`), escaped and not redacted: a user named like a key word must not change the keys.
-fn name(raw: &str) -> String {
+pub(super) fn name(raw: &str) -> String {
     sanitize::markdown(raw, MAX_TEXT)
 }
 
@@ -186,6 +257,16 @@ pub fn assessment_input(
 /// The lines of the "Hardware support" section, as the card shows them: the summary, then per component
 /// `- <Component>: <State> (<device>)` and an indented item per line. Every text is passed through `md`.
 pub fn support_section(support: &Support, md: &dyn Fn(&str) -> String) -> Vec<String> {
+    support_section_with(support, md, &|_| Vec::new())
+}
+
+/// [`support_section`] with `extra`'s lines (already escaped) added after the lines of a component's row: the report
+/// adds the broker's chip IDs line to the Board sensors row, which the window's card does not show.
+pub fn support_section_with(
+    support: &Support,
+    md: &dyn Fn(&str) -> String,
+    extra: &dyn Fn(support::Component) -> Vec<String>,
+) -> Vec<String> {
     let mut out = vec![format!("Summary: {}.", md(&support.summary()))];
     for row in &support.rows {
         let device = if row.device.is_empty() {
@@ -200,6 +281,9 @@ pub fn support_section(support: &Support, md: &dyn Fn(&str) -> String) -> Vec<St
         ));
         for line in &row.lines {
             out.push(format!("  - {}", md(&line.text)));
+        }
+        for line in extra(row.component) {
+            out.push(format!("  - {line}"));
         }
     }
     out
@@ -220,6 +304,12 @@ pub struct Answers {
     pub windows: Result<String, String>,
     /// Whether the window is connected to the service.
     pub connected: bool,
+    /// The hardware sensor series with their values over the last 10 minutes (the window's own ring), or why not.
+    pub readings: Result<Vec<SeriesReading>, String>,
+    /// The vendor files' versions and the broker's chip IDs line, as the window's local checks read them; `None`:
+    /// not checked yet.
+    pub files: Option<VendorFiles>,
+    pub chips: Option<ChipRead>,
 }
 
 impl Answers {
@@ -250,6 +340,15 @@ impl Answers {
             generated,
             version,
             redactor,
+            extras: Extras {
+                readings: self
+                    .readings
+                    .as_ref()
+                    .map(Vec::as_slice)
+                    .map_err(Clone::clone),
+                files: self.files.as_ref(),
+                chips: self.chips.as_ref(),
+            },
         })
     }
 }
@@ -394,7 +493,12 @@ pub fn render(input: &HardwareInput<'_>) -> String {
                     .status
                     .as_ref()
                     .map(|s| crate::ui::pages::sensors::shown_status(id, s));
+                // DEC-248: a GPU library of a vendor this computer has no GPU of is not used: no device.
+                let unused = shown
+                    .as_deref()
+                    .and_then(|s| support::unused_gpu_library(id, s, inventory));
                 match shown.as_deref() {
+                    Some(_) if unused.is_some() => absent.push(name(id)),
                     Some(s) if support::no_device(id, s) => absent.push(name(id)),
                     Some(s) if *s != SourceStatus::Ok => not_ok.push(name(id)),
                     Some(_) => {}
@@ -470,17 +574,15 @@ pub fn render(input: &HardwareInput<'_>) -> String {
         Some(_) => o.line(format!("- Redaction: on ({})", redact::CLASSES)),
         None => o.line("- Redaction: off (--no-redact): the report may contain identifiers"),
     }
-    o.line(
-        "- Not included: register snapshots of the board sensor chips (they need the broker), the versions of \
-         PawnIO, the Ryzen Master SDK and PresentMon (the broker and the service read them), and readings",
-    );
+    o.line("- Not included: register snapshots of the board sensor chips (they need the broker)");
     if !input.connected {
         let line = crate::ui::pages::support::disconnected_line(input.status.is_ok());
         o.line(format!("- {line}"));
     }
     o.blank();
     hardware_support(&mut o, input, &support, md);
-    sources_section(&mut o, input, &rows, md);
+    sources_section(&mut o, input, &rows, inventory, md);
+    readings_section(&mut o, input, md);
     vendor_section(&mut o, input, inventory, md);
     inventory_section(&mut o, input, md);
     let mut text = o.lines.join("\n");
@@ -501,7 +603,31 @@ fn hardware_support(o: &mut Out, input: &HardwareInput<'_>, support: &Support, m
         )),
         (Ok(_), Ok(_)) => {}
     }
-    for line in support_section(support, &|t| md.text(t)) {
+    // DEC-248 HRS-5: the Super I/O chip IDs the broker read, under the Board sensors row.
+    let chips = |component: support::Component| match (component, input.extras.chips) {
+        (support::Component::Board, Some(read)) => vec![md.text(&hwchip::line(read))],
+        (support::Component::Board, None) => {
+            vec!["Super I/O chip IDs the broker read: not checked".to_owned()]
+        }
+        _ => Vec::new(),
+    };
+    for line in support_section_with(support, &|t| md.text(t), &chips) {
+        o.line(line);
+    }
+    o.blank();
+}
+
+/// The Readings section (DEC-248 HRS-2): the hardware sensors' values over the last 10 minutes
+/// ([`hwreadings::render`]), or why they were not read.
+fn readings_section(o: &mut Out, input: &HardwareInput<'_>, md: Md<'_>) {
+    o.heading("Readings");
+    let readings = input
+        .extras
+        .readings
+        .as_ref()
+        .map(|r| &r[..])
+        .map_err(String::as_str);
+    for line in hwreadings::render(readings, md) {
         o.line(line);
     }
     o.blank();
@@ -565,6 +691,7 @@ fn sources_section(
     o: &mut Out,
     input: &HardwareInput<'_>,
     rows: &[(String, SourceRow)],
+    inventory: Option<&InventorySnapshot>,
     md: Md<'_>,
 ) {
     o.heading("Sources");
@@ -598,28 +725,17 @@ fn sources_section(
         o.blank();
         return;
     }
+    // DEC-248 HRS-3: the workload classifier and the collector's own series read no hardware: they are named in one
+    // line after the table, not as rows of it.
+    let (own, hardware): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .partition(|(id, _)| OTHER_SOURCES.contains(&id.as_str()));
     o.line("| Source | Name | Status | Reads | Metrics |");
     o.line("|---|---|---|---|---|");
-    for (id, row) in rows {
-        let status = match &row.status {
-            None if input.status.is_ok() => "not in the status".to_owned(),
-            None => "not read".to_owned(),
-            Some(s) => status_cell(id, s, md),
-        };
-        // A source the diagnostics do not list has no provider there: it read nothing.
-        let reads = match (&input.diagnostics, row.reads) {
-            (Err(_), _) => "not read".to_owned(),
-            (Ok(_), n) => n.unwrap_or(0).to_string(),
-        };
-        let metrics = if row.metrics.is_empty() {
-            if input.series.is_ok() {
-                "none".to_owned()
-            } else {
-                "not read".to_owned()
-            }
-        } else {
-            metrics_text(&row.metrics)
-        };
+    for (id, row) in hardware {
+        // Reads and metrics of a source are the same cells in the table and in the line of the other sources.
+        let (reads, metrics) = reads_and_metrics(input, row);
+        let status = source_status(input, id, row, inventory, md);
         // The display names are Perfy's own words, or the validated id of a source Perfy does not know.
         o.line(format!(
             "| {} | {} | {status} | {reads} | {metrics} |",
@@ -629,10 +745,80 @@ fn sources_section(
     }
     o.blank();
     o.line(
-        "Metrics: the series the service's store holds for the source, devices seen earlier included; the number \
-         counts the devices or inputs.",
+        "Reads: the number of samples the source has given since the service started. Metrics: the series the \
+         service's store holds for the source, devices seen earlier included; the number counts the devices or \
+         inputs.",
     );
     o.blank();
+    if !own.is_empty() {
+        let each: Vec<String> = own
+            .iter()
+            .map(|(id, row)| {
+                let (reads, _) = reads_and_metrics(input, row);
+                let metrics = if input.series.is_ok() {
+                    plural(row.metrics.len(), "metric", "metrics")
+                } else {
+                    "metrics not read".to_owned()
+                };
+                let status = source_status(input, id, row, inventory, md);
+                format!(
+                    "{} ({}): {status}, {reads} reads, {metrics}",
+                    name(id),
+                    name(&crate::ui::source_names::display_name(id))
+                )
+            })
+            .collect();
+        o.line(format!(
+            "Other sources, left out of the table because they read no hardware: {}.",
+            each.join("; ")
+        ));
+        o.blank();
+    }
+}
+
+/// The sources that read no hardware, named in one line after the Sources table: the workload classifier
+/// (`analytics`) and the collector's own series (`collector`).
+const OTHER_SOURCES: [&str; 2] = ["analytics", "collector"];
+
+/// The Reads and the Metrics cells of a source's row.
+fn reads_and_metrics(input: &HardwareInput<'_>, row: &SourceRow) -> (String, String) {
+    // A source the diagnostics do not list has no provider there: it read nothing.
+    let reads = match (&input.diagnostics, row.reads) {
+        (Err(_), _) => "not read".to_owned(),
+        (Ok(_), n) => n.unwrap_or(0).to_string(),
+    };
+    let metrics = if row.metrics.is_empty() {
+        if input.series.is_ok() {
+            "none".to_owned()
+        } else {
+            "not read".to_owned()
+        }
+    } else {
+        metrics_text(&row.metrics)
+    };
+    (reads, metrics)
+}
+
+/// The Status cell of a source's row: "not used: no AMD GPU" (or "no NVIDIA GPU") for a GPU library of a vendor that
+/// this computer has no GPU of (DEC-248), else the status as [`status_cell`] writes it.
+fn source_status(
+    input: &HardwareInput<'_>,
+    id: &str,
+    row: &SourceRow,
+    inventory: Option<&InventorySnapshot>,
+    md: Md<'_>,
+) -> String {
+    match &row.status {
+        None if input.status.is_ok() => "not in the status".to_owned(),
+        None => "not read".to_owned(),
+        Some(s) => {
+            let shown = crate::ui::pages::sensors::shown_status(id, s);
+            match support::unused_gpu_library(id, &shown, inventory) {
+                Some(why) => format!("not used: {why}"),
+                None => status_cell(id, s, md),
+            }
+        }
+    }
 }
 
 fn vendor_section(
@@ -643,8 +829,8 @@ fn vendor_section(
 ) {
     o.heading("Vendor runtimes and drivers");
     o.line(
-        "The AMD runtimes and nvml.dll are checked by Perfy as the signed-in user, without loading them; the other \
-         lines come from the inventory.",
+        "The AMD runtimes, nvml.dll, PawnIO, the Ryzen Master SDK and PresentMon are checked by Perfy as the \
+         signed-in user, from their files, without loading them; the other lines come from the inventory.",
     );
     o.blank();
     match input.runtimes {
@@ -668,6 +854,15 @@ fn vendor_section(
             "- {nvml}: {}",
             md.text(&crate::ui::pages::sensors::nvml_text(state))
         )),
+    }
+    // DEC-248 HRS-8: the versions of PawnIO, its modules, the Ryzen Master SDK and PresentMon.
+    match input.extras.files {
+        None => o.line("- PawnIO, its modules, the Ryzen Master SDK and PresentMon: not checked"),
+        Some(files) => {
+            for line in hwfiles::lines(files) {
+                o.line(format!("- {}", md.text(&line)));
+            }
+        }
     }
     let fact = |key: &str| {
         inventory?
@@ -720,11 +915,33 @@ fn inventory_section(o: &mut Out, input: &HardwareInput<'_>, md: Md<'_>) {
     };
     let mut not_hardware: BTreeMap<&str, usize> = BTreeMap::new();
     let mut identifiers = 0usize;
+    let mut virtual_descriptions = 0usize;
     let mut facts = Vec::new();
+    // The adapters whose bus the collector read as hardware (`net.N.physical` is `yes`): only their description is a
+    // hardware model; the description of a virtual adapter can name the software it belongs to.
+    let physical: BTreeSet<&str> = snapshot
+        .items
+        .iter()
+        .filter(|i| i.value == "yes")
+        .filter_map(|i| {
+            i.key
+                .as_str()
+                .strip_prefix("net.")?
+                .strip_suffix(".physical")
+        })
+        .collect();
     for item in &snapshot.items {
         let key = item.key.as_str();
         // LE-11: the last-known names of devices the snapshot no longer lists are not facts of it.
         if key.starts_with("gone.") {
+            continue;
+        }
+        let description_of_other = key
+            .strip_prefix("net.")
+            .and_then(|r| r.strip_suffix(".description"))
+            .is_some_and(|index| !physical.contains(index));
+        if description_of_other && listed(key) == Listed::Yes {
+            virtual_descriptions = virtual_descriptions.saturating_add(1);
             continue;
         }
         match listed(key) {
@@ -757,6 +974,11 @@ fn inventory_section(o: &mut Out, input: &HardwareInput<'_>, md: Md<'_>) {
             " Left out, the network adapters' interface identifiers: {identifiers}."
         ));
     }
+    if virtual_descriptions > 0 {
+        head.push_str(&format!(
+            " Left out, descriptions of network adapters that are not hardware: {virtual_descriptions}."
+        ));
+    }
     o.line(head);
     let mut family = "";
     for item in facts {
@@ -778,6 +1000,8 @@ pub struct Collected {
     pub diagnostics: Result<DiagnosticsReply, String>,
     pub series: Result<Vec<SeriesDesc>, String>,
     pub inventory: Result<Option<InventorySnapshot>, String>,
+    /// The hardware sensor series with their values over the last 10 minutes (HRS-2).
+    pub readings: Result<Vec<SeriesReading>, String>,
 }
 
 /// Connects as a command-line client and asks for `Status`, `Diagnostics` (without `quick_check`), the catalogue and
@@ -803,24 +1027,36 @@ pub fn collect(endpoint: &Endpoint) -> Result<Collected, String> {
         Ok(_) => Err(UNEXPECTED.to_owned()),
         Err(e) => Err(e),
     };
-    let series = match ask(Request::Catalog { epoch: 0 }) {
-        Ok(Reply::Catalog(CatalogReply::Full { series, .. })) => {
-            Ok(series.into_iter().map(|e| e.desc).collect())
-        }
-        Ok(Reply::Catalog(CatalogReply::Unchanged { .. })) => Ok(Vec::new()),
-        Ok(_) => Err(UNEXPECTED.to_owned()),
-        Err(e) => Err(e),
+    let (series, entries) = match ask(Request::Catalog { epoch: 0 }) {
+        Ok(Reply::Catalog(CatalogReply::Full { series, .. })) => (
+            Ok(series.iter().map(|e| e.desc.clone()).collect()),
+            Ok(series),
+        ),
+        Ok(Reply::Catalog(CatalogReply::Unchanged { .. })) => (Ok(Vec::new()), Ok(Vec::new())),
+        Ok(_) => (Err(UNEXPECTED.to_owned()), Err(UNEXPECTED.to_owned())),
+        Err(e) => (Err(e.clone()), Err(e)),
     };
     let inventory = match ask(Request::Inventory) {
         Ok(Reply::Inventory(s)) => Ok(s),
         Ok(_) => Err(UNEXPECTED.to_owned()),
         Err(e) => Err(e),
     };
+    // HRS-2: the values of the hardware series, over the same connection (as `perfy export` asks for them).
+    let readings = match (&entries, &inventory) {
+        (Ok(entries), Ok(snapshot)) => {
+            hwreadings::from_pipe(&mut ask, entries, snapshot.as_ref(), super::report::now())
+        }
+        (Ok(entries), Err(_)) => {
+            hwreadings::from_pipe(&mut ask, entries, None, super::report::now())
+        }
+        (Err(why), _) => Err(format!("the series list was not read: {why}")),
+    };
     Ok(Collected {
         status,
         diagnostics,
         series,
         inventory,
+        readings,
     })
 }
 
@@ -836,6 +1072,8 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
     };
     let runtimes = crate::ui::local::amd_runtimes();
     let nvml = crate::ui::local::nvml_runtime();
+    let files = hwfiles::read();
+    let chips = hwchip::read();
     let windows = windows_version();
     let redactor = args.redact.then(Redactor::from_env);
     let text = render(&HardwareInput {
@@ -858,6 +1096,15 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
         generated: args.generated.unwrap_or_else(super::report::now),
         version: &perfy_model::build::version_text(),
         redactor: redactor.as_ref(),
+        extras: Extras {
+            readings: collected
+                .readings
+                .as_ref()
+                .map(Vec::as_slice)
+                .map_err(Clone::clone),
+            files: Some(&files),
+            chips: Some(&chips),
+        },
     });
     super::report::emit(&text, args.out.as_deref(), args.redact)
 }
@@ -880,6 +1127,41 @@ mod tests {
         assert_eq!(listed("net.0.alias"), Listed::Yes);
         assert_eq!(listed("net.count"), Listed::Yes);
         assert_eq!(listed("net.0.entity"), Listed::Identifier);
+        // DEC-248: the keys of the families of format 2 are named; any other key of them is left out.
+        for key in [
+            "net.0.kind",
+            "net.0.physical",
+            "net.0.description",
+            "net.virtual_count",
+            "battery.count",
+            "battery.0.maker",
+            "os.build",
+            "sleep.modern_standby",
+            "platform.0.id",
+            "platform.more",
+            "usb.0.name",
+            "usb.error",
+        ] {
+            assert_eq!(listed(key), Listed::Yes, "{key}");
+        }
+        for key in [
+            "battery.0.serial",
+            "battery.0.unique_id",
+            "battery.serial",
+            "os.product_key",
+            "os.owner",
+            "usb.0.instance",
+            "usb.0.serial",
+            "platform.0.serial",
+            "sleep.s3",
+            "net.0.mac",
+            "net.virtual_count.0",
+            "usb.x.id",
+            "usb..id",
+            "usb",
+        ] {
+            assert_eq!(listed(key), Listed::NotHardware, "{key}");
+        }
         for key in [
             "path.000.dir",
             "wsl.config",
@@ -1072,6 +1354,7 @@ mod tests {
                 generated: Timestamp::from_secs(1_790_000_100),
                 version: "0.1.0-test",
                 redactor: rng.chance(0.5).then_some(&redactor),
+                extras: Extras::none(),
             });
             for bad in [
                 "](", "http://", "https://", "www.", "\u{202e}", "\u{2066}", "\u{1b}", "\u{0}",
@@ -1111,6 +1394,7 @@ mod tests {
             generated: Timestamp::from_secs(1_790_000_000),
             version: "0.1.0-test",
             redactor: None,
+            extras: Extras::none(),
         };
         let status = StatusReply {
             state: ServiceState::Running,
@@ -1151,6 +1435,7 @@ mod tests {
             generated: Timestamp::from_secs(1_790_000_000),
             version: "0.1.0-test",
             redactor: None,
+            extras: Extras::none(),
         };
         for text in [render(&none), render(&full)] {
             let mut facts = false;
@@ -1204,6 +1489,7 @@ mod tests {
             generated: Timestamp::from_secs(1_790_000_000),
             version: "0.1.0-test",
             redactor: None,
+            extras: Extras::none(),
         });
         assert!(text.contains("1 fact listed"), "{text}");
         for absent in ["gone", "780M", "USB Ethernet"] {

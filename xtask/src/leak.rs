@@ -989,7 +989,7 @@ pub fn leakcheck_artefacts(repo: &Path, paths: &[PathBuf]) -> Vec<String> {
 /// The options of `cargo xtask scrub [--report] [--check] <file>...`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ScrubArgs {
-    /// Each file is a hardware report (`perfy report --hardware`): one that is not of format 1 or was written with
+    /// Each file is a hardware report (`perfy report --hardware`): one that is not of format 1 or 2 or was written with
     /// `--no-redact` is refused, and the tester's identifiers are replaced too ([`crate::reportscrub`]).
     pub report: bool,
     /// Nothing is written; a file that holds an identifier is a problem.

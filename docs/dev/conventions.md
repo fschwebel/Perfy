@@ -202,19 +202,26 @@ identities ([bug-classes.md](bug-classes.md), BC-04).
     ASCII and UTF-16 text, in their usual and percent-escaped spellings, and the raw bytes of hexadecimal serial
     numbers) with `X` runs of the same length, so that SMBIOS tables, storage descriptors and other binary structures
     keep their lengths. Binary captures of other machines have no pattern rules: none is committed.
-  - `scrub --report <file>...` scrubs a tester's hardware report (`perfy report --hardware`, format 1,
+  - `scrub --report <file>...` scrubs a tester's hardware report (`perfy report --hardware`, format 1 or 2,
     [compatibility.md](../design/compatibility.md#5-hardware-report-for-testers)), whose identifiers are not this
     machine's. After the step above it replaces, by their shape: `<root>\Users\<name>` profile folders (the name is
     taken through apostrophes and up to three spaces; `Public`, `Default` and placeholders stay), e-mail addresses,
     UUIDs and GUIDs, MAC addresses, account SIDs (`S-1-5-18` and `S-1-5-32-544` stay), Windows default computer
     names (`DESKTOP-` or `LAPTOP-` and 7 or 8 letters or digits, all in upper case as Windows generates them or all
     in lower case with a digit) and serial numbers (the serial part of a `disk/<model>/<serial>` key, and the value
-    of a list item or of a two-cell table row whose name says serial number, S/N, asset tag or service tag), each
+    of a list item or of a two-cell table row whose name says serial number, S/N, asset tag, service tag, instance ID,
+    unique ID or product key), each
     with a placeholder naming its class (`<email>`, `<uuid>`, `<mac>`, `<sid>`, `<computer-name>`, `<serial>`). It
-    refuses a file that is not a hardware report of format 1, a report written with `--no-redact`, a report with a
+    refuses a file that is not a hardware report of format 1 or 2, a report written with `--no-redact`, a report with a
     part that its writer did not write (a raw control or invisible character, which the writer escapes as `\u{..}`;
     a second report's title, format or redaction line), and a UTF-16 file, with its encoding named (Windows
     PowerShell 5.1 writes the output of `>` as UTF-16; `perfy report --hardware --out <file>` writes UTF-8).
+    The parts that format 2 adds (DEC-248) go through the same rules, line by line: the Readings table holds a
+    label, a metric name, a source name and numbers with units, and no identifier; a USB product name, an
+    adapter's description, a platform device's name, a battery's name and the reason in the chip IDs line are free
+    text, checked like the other free text (an e-mail address, a MAC address, a UUID, a SID, a computer name or a
+    profile path in them is replaced); the keys that name an identifier (a serial number, an instance ID, a unique
+    ID, a product key) lose their values. Format 1, the older report, is read the same way.
   - `--check` writes nothing and fails when a file holds an identifier, named by category (this machine's) or by
     line and class (`--report`), never by value.
   - No pattern finds a name typed as free text (a renamed computer, a device or network adapter name), and these

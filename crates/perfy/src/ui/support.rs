@@ -424,6 +424,31 @@ pub fn no_device(source: &str, status: &SourceStatus) -> bool {
     ) && (DEVICE_SOURCES.contains(&source) || NO_HARDWARE_SOURCES.contains(&source))
 }
 
+/// Why the agent's GPU library `source` (`adlx` and `adl`: AMD's; `nvml`: NVIDIA's) is not used on this computer
+/// (DEC-248): "no AMD GPU" or "no NVIDIA GPU", when the inventory lists GPUs and none is of the library's vendor
+/// (PCI vendor ID of `gpu.N.device`, as the Hardware support card asks a library only for a GPU of its vendor), and
+/// the library's own state (`status`, [`crate::ui::pages::sensors::shown_status`]) is Ok or the missing device of
+/// [`no_device`]. A library that fails for another reason is not hidden by this, and nothing is said while the
+/// inventory is missing or lists no GPU. The agent lists each library as Ok whether or not its GPU exists, so
+/// the reports said "ok" for a library with nothing to read.
+pub fn unused_gpu_library(
+    source: &str,
+    status: &SourceStatus,
+    inventory: Option<&perfy_wire::ui::InventorySnapshot>,
+) -> Option<&'static str> {
+    let (vendor, why) = match source {
+        "adlx" | "adl" => (AMD, "no AMD GPU"),
+        "nvml" => (NVIDIA, "no NVIDIA GPU"),
+        _ => return None,
+    };
+    if !(status.is_ok() || no_device(source, status)) {
+        return None;
+    }
+    let input = Input::from_replies(None, std::iter::empty(), inventory);
+    let gpus = gpu_list(&input);
+    (!gpus.is_empty() && gpus.iter().all(|g| g.vendor != Some(vendor))).then_some(why)
+}
+
 /// The reasons of a passing state: nothing to report.
 const PASSING: [ReasonCode; 9] = [
     ReasonCode::NoAgentInSession,
@@ -1643,10 +1668,52 @@ fn network(b: &mut Builder<'_>) {
     );
 }
 
+/// The Network row's adapters by kind and description (DEC-248 HRS-4), when the inventory carries the facts of the
+/// adapters' bus (`net.N.physical`, `net.virtual_count`): "Wired: <description>; Wi-Fi: <description>; 13 virtual
+/// adapters". Only an adapter whose `physical` fact is `yes` is named, by its kind (`wired`, `wifi`; any other
+/// kind reads `Other`) and its description, which the collector sets on physical adapters only; the virtual ones
+/// are counted, for their descriptions can name the software they belong to. An alias is never shown: it is the
+/// user's own text. `None` when the inventory has neither fact (a service of an older version): the row then names
+/// the aliases ([`adapters_text`]).
+fn adapters_by_kind(input: &Input) -> Option<String> {
+    let virtual_count = input.fact("net.virtual_count");
+    let any_physical = (0..MAX_INDEX).any(|i| input.fact(&format!("net.{i}.physical")).is_some());
+    if virtual_count.is_none() && !any_physical {
+        return None;
+    }
+    let mut named: Vec<String> = Vec::new();
+    for i in 0..MAX_INDEX {
+        if input.fact(&format!("net.{i}.physical")) != Some("yes") {
+            continue;
+        }
+        let kind = match input.fact(&format!("net.{i}.kind")) {
+            Some("wired") => "Wired",
+            Some("wifi") => "Wi-Fi",
+            _ => "Other",
+        };
+        let text = match input.fact(&format!("net.{i}.description")).map(shown) {
+            Some(d) if !d.is_empty() => format!("{kind}: {d}"),
+            _ => kind.to_owned(),
+        };
+        if !named.contains(&text) && named.len() < MAX_DEVICES {
+            named.push(text);
+        }
+    }
+    match virtual_count.and_then(|n| n.parse::<u32>().ok()) {
+        Some(1) => named.push("1 virtual adapter".to_owned()),
+        Some(n) if n > 1 => named.push(format!("{n} virtual adapters")),
+        _ => {}
+    }
+    Some(named.join("; "))
+}
+
 /// The Network row's adapters (LC-18, LD-09): their aliases, the connected ones only when the window knows which
 /// are (`Input::connected_nets`), with the others counted ("Ethernet, Wi-Fi and 3 adapters not connected"); the
 /// inventory lists every present hardware adapter, connected or not, and cannot tell a physical one from another.
 fn adapters_text(input: &Input) -> String {
+    if let Some(text) = adapters_by_kind(input) {
+        return text;
+    }
     let adapters: Vec<(Option<&str>, String)> = (0..MAX_INDEX)
         .filter_map(|i| {
             let alias = shown(input.fact(&format!("net.{i}.alias"))?);
@@ -3243,5 +3310,145 @@ mod tests {
             assert!(problems.is_empty(), "{t:?}: {problems:?}");
             assert!(!t.contains('!'), "{t}");
         }
+    }
+
+    fn facts_input(facts: &[(&str, &str)]) -> Input {
+        Input {
+            facts: Some(
+                facts
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..Input::default()
+        }
+    }
+
+    /// DEC-248 HRS-4: with the adapters' bus facts the Network row names the physical adapters by kind and
+    /// description and counts the virtual ones; the alias, the user's own text, is never shown; a description of an
+    /// adapter that is not physical, a kind that is not known and a count that is not a number are read as they
+    /// are, never as a name.
+    #[test]
+    fn the_network_row_names_the_adapters_by_kind_and_counts_the_virtual_ones() {
+        let device = |facts: &[(&str, &str)]| adapters_text(&facts_input(facts));
+        assert_eq!(
+            device(&[
+                ("net.0.alias", "Marie Curie VPN"),
+                ("net.0.kind", "wired"),
+                ("net.0.physical", "yes"),
+                ("net.0.description", "Realtek PCIe 2.5GbE Family Controller"),
+                ("net.1.alias", "Wi-Fi"),
+                ("net.1.kind", "wifi"),
+                ("net.1.physical", "yes"),
+                ("net.1.description", "Intel(R) Wi-Fi 6E AX211 160MHz"),
+                ("net.virtual_count", "13"),
+            ]),
+            "Wired: Realtek PCIe 2.5GbE Family Controller; Wi-Fi: Intel(R) Wi-Fi 6E AX211 160MHz; 13 virtual adapters"
+        );
+        // One virtual adapter; a kind that is not wired or Wi-Fi; no description; two adapters that read the same.
+        assert_eq!(
+            device(&[
+                ("net.0.kind", "other"),
+                ("net.0.physical", "yes"),
+                ("net.0.description", "USB RNDIS"),
+                ("net.1.kind", "wired"),
+                ("net.1.physical", "yes"),
+                ("net.2.kind", "wired"),
+                ("net.2.physical", "yes"),
+                ("net.3.kind", "mystery"),
+                ("net.3.physical", "yes"),
+                ("net.3.description", "USB RNDIS"),
+                ("net.virtual_count", "1"),
+            ]),
+            "Other: USB RNDIS; Wired; 1 virtual adapter"
+        );
+        // Only virtual adapters, or none at all.
+        assert_eq!(
+            device(&[("net.virtual_count", "5"), ("net.0.physical", "no")]),
+            "5 virtual adapters"
+        );
+        assert_eq!(device(&[("net.virtual_count", "0")]), "");
+        // A virtual adapter's description is never named, whatever the facts hold; a count that is not a number is
+        // not written.
+        let text = device(&[
+            ("net.0.alias", "Marie Curie VPN"),
+            ("net.0.physical", "no"),
+            ("net.0.description", "NordLynx Tunnel"),
+            ("net.1.description", "TAP-Windows Adapter"),
+            ("net.virtual_count", "many"),
+        ]);
+        assert_eq!(text, "");
+        // A service of an older version has neither fact: the aliases, as before.
+        assert_eq!(
+            device(&[("net.0.alias", "Ethernet"), ("net.1.alias", "Wi-Fi")]),
+            "Ethernet, Wi-Fi"
+        );
+        // A count of absurd size is a number, not a name.
+        assert_eq!(
+            device(&[("net.virtual_count", "4294967295")]),
+            "4294967295 virtual adapters"
+        );
+    }
+
+    /// DEC-248: a GPU library of a vendor that the inventory has no GPU of is not used; a library that fails, a
+    /// vendor that is there, a source that is not a GPU library and an inventory without GPUs are left alone.
+    #[test]
+    fn a_gpu_library_without_a_gpu_of_its_vendor_is_not_used() {
+        use perfy_wire::ui::{InventoryItem, InventoryKey, InventorySnapshot};
+        let inventory = |facts: &[(&str, &str)]| InventorySnapshot {
+            taken_at: perfy_model::time::Timestamp::from_secs(1),
+            items: facts
+                .iter()
+                .map(|(k, v)| InventoryItem {
+                    key: InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        };
+        let intel_nvidia =
+            inventory(&[("gpu.0.device", "8086:A780"), ("gpu.1.device", "10DE:2684")]);
+        let ok = SourceStatus::Ok;
+        let absent = SourceStatus::Unavailable {
+            reason: ReasonCode::NotPresent,
+            detail: String::new(),
+        };
+        for status in [&ok, &absent] {
+            assert_eq!(
+                unused_gpu_library("adlx", status, Some(&intel_nvidia)),
+                Some("no AMD GPU")
+            );
+            assert_eq!(
+                unused_gpu_library("adl", status, Some(&intel_nvidia)),
+                Some("no AMD GPU")
+            );
+            assert_eq!(
+                unused_gpu_library("nvml", status, Some(&intel_nvidia)),
+                None
+            );
+        }
+        let amd = inventory(&[("gpu.0.device", "1002:7550")]);
+        assert_eq!(unused_gpu_library("adlx", &ok, Some(&amd)), None);
+        assert_eq!(
+            unused_gpu_library("nvml", &ok, Some(&amd)),
+            Some("no NVIDIA GPU")
+        );
+        // Not a library, a failure, and what is not known.
+        assert_eq!(unused_gpu_library("pdh", &ok, Some(&amd)), None);
+        let refused = SourceStatus::Unavailable {
+            reason: ReasonCode::SignatureInvalid,
+            detail: String::new(),
+        };
+        assert_eq!(unused_gpu_library("nvml", &refused, Some(&amd)), None);
+        assert_eq!(unused_gpu_library("nvml", &ok, None), None);
+        assert_eq!(
+            unused_gpu_library("nvml", &ok, Some(&inventory(&[("cpu.name", "x")]))),
+            None
+        );
+        // A vendor ID that is not a number leaves the GPU of no known vendor: neither library is its.
+        let odd = inventory(&[("gpu.0.device", "zzzz:0001")]);
+        assert_eq!(
+            unused_gpu_library("adlx", &ok, Some(&odd)),
+            Some("no AMD GPU")
+        );
     }
 }

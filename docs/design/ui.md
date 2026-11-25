@@ -1756,12 +1756,15 @@ row and Cooler in its Cooling row) with its state, the device it names from the 
 unchecked part with the reason in words; it ends with the invitation to report. The window derives it alone
 (`ui::support`) from what it already receives: each source's status and reason code (the merged entry of
 `merged_sources`), the catalogue's series (metric, source) and the inventory facts. No wire change. The Storage row
-names the drives' models, the Network row the adapters by the names Windows shows (`net.N.alias`, LC-18: it named
-none), at most eight each. With the window's live data the Network row names the adapters the service reads now and
-counts the others the inventory lists, "Wi-Fi, Ethernet and 3 adapters not connected" (LD-09; the service reads an
-adapter only while it is up, `providers::net::describable`); the inventory lists every present hardware adapter and
-cannot tell a physical one from a virtual one, nor a removable drive from a fixed one (it has no bus or removable
-fact), so the Storage row does not mark removable drives.
+names the drives' models, at most eight each. The Network row names the hardware adapters by kind and driver
+description and counts the virtual ones, "Wired: Realtek PCIe 2.5GbE Family Controller; Wi-Fi: Intel(R) Wi-Fi 6E AX211
+160MHz; 13 virtual adapters" (DEC-248 HRS-4: `net.N.kind` is `wired`, `wifi` or `other`; an adapter is named only when
+`net.N.physical` is `yes`, the collector's reading of its bus; `net.virtual_count` counts the others, whose
+descriptions can name the software they belong to); it never shows an alias, which is the user's own text. A service
+that predates these facts gives the older row, the adapters by the names Windows shows (`net.N.alias`, LC-18: it named
+none; with the window's live data the adapters the service reads now and the others counted, "Wi-Fi, Ethernet and 3
+adapters not connected", LD-09, `providers::net::describable`). The inventory has no bus or removable fact for
+drives, so the Storage row does not mark removable drives.
 
 States (only Partial and Not supported are limitations; they make the card's summary and the Now line; Off is named in
 the summary, "off: Board sensors", and is not one):
@@ -1815,7 +1818,12 @@ the same own states (`sensors::shown_sources`, item 338), and the hardware repor
 `perfy report`'s sources say each source's own state and its own parts only, another vendor's part being on that
 vendor's line (`source_names::own_words`): "degraded: the driver repeats the same GPU sample (<the agent's
 detail>) (code 18)" on `adlx`, "ok" on `adl` and `nvml`; "ok, with a note: the driver gives no sample time (...)"
-for an unkept timestamp; "unavailable: <reason> (<detail>) (code n)" for a refused vendor. The review gallery draws
+for an unkept timestamp; "unavailable: <reason> (<detail>) (code n)" for a refused vendor. A library whose vendor has
+no GPU in the inventory (PCI vendor IDs of `gpu.N.device`: 1002 for `adlx` and `adl`, 10DE for `nvml`) and that reads
+Ok, or `NotPresent`, reads "not used: no AMD GPU" or "not used: no NVIDIA GPU" in the hardware report's Sources table
+and in `perfy report`'s sources (DEC-248, `support::unused_gpu_library`), and the hardware report's summary counts it
+with the sources that have no device on this computer; a library that fails keeps its status, and an inventory
+without GPUs claims nothing. The review gallery draws
 the two AMD states on Now, About and Components (scenes `gpu-frozen` and `gpu-undated`) and an estimated value's
 hover text on Now (`now-value-estimated`; item 340).
 
@@ -1854,9 +1862,10 @@ Rules per component:
   file." It replaced "Copy these lines", which copied the card's rows only.
 - Invitation, last in the card, as one step: open an issue with the "Hardware support" form on Perfy's GitHub project
   page (named in words: no link, the window has no network), paste the report that "Copy the report" copies (or, when
-  it is too long, attach the file that "Save the report" writes). It says what the
-  report holds (the hardware, the state of each source and the vendor runtimes' versions, with no program names and no
-  activity) and what it leaves out, each part checked against `cli::hwreport::render`: user and computer names,
+  it is too long, attach the file that "Save the report" writes). It says what the report holds (the hardware, the
+  state of each source, the sensors' readings of the last 10 minutes and the versions of the vendor files, with no
+  program names and no record of what the user did) and what it leaves out, each part checked against
+  `cli::hwreport::render`: user and computer names,
   profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses and interface aliases (`cli::redact::CLASSES`, the
   invitation says network adapter names), the adapters' interface identifiers, and every inventory family that is not
   hardware (`HARDWARE_ONLY`: counted by name, not listed). The form is `.github/ISSUE_TEMPLATE/hardware-support.yml`:

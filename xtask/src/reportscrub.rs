@@ -1,4 +1,4 @@
-//! Scrubbing and checking of hardware reports (`perfy report --hardware`, format 1) before a tester's report becomes
+//! Scrubbing and checking of hardware reports (`perfy report --hardware`, formats 1 and 2) before a tester's report becomes
 //! a fixture (compatibility.md §5, conventions.md §4).
 //!
 //! A tester's identifiers are not this machine's, so [`crate::leak::scrub_bytes`] finds none of them. These rules
@@ -19,7 +19,7 @@
 //!
 //! Each rule scans the whole line, and matches of several rules that overlap are replaced together by one
 //! placeholder (the first rule's in this table), so that no match cuts another: every byte that a rule matches is
-//! replaced. A text that is not a hardware report of format 1, or a report written with `--no-redact`, is refused:
+//! replaced. A text that is not a hardware report of format 1 or 2, or a report written with `--no-redact`, is refused:
 //! its writer did not redact it, and no pattern finds free text such as a person's name. So is a report with a part
 //! that its writer did not write ([`refusal`]): a raw control or invisible character, which the writer escapes
 //! (text appended in UTF-16 holds U+0000), or a second report's title, format or redaction line. A placeholder can
@@ -35,8 +35,13 @@
 
 /// The first line of a hardware report.
 pub const TITLE: &str = "# Perfy hardware report";
-/// The header line naming the format this module reads.
-pub const FORMAT_LINE: &str = "- Report: hardware, format 1";
+/// The header line naming the format that `perfy report --hardware` writes now: format 2 (DEC-248), which adds the
+/// readings, the inventory families `battery`, `os`, `sleep`, `platform` and `usb`, the versions of vendor files and
+/// the broker's chip IDs.
+pub const FORMAT_LINE: &str = "- Report: hardware, format 2";
+/// The header line of format 1, which this module still reads: a tester's report from an older Perfy is scrubbed by
+/// the same rules, for every rule scans whole lines and format 2 only adds parts.
+pub const FORMAT_LINE_1: &str = "- Report: hardware, format 1";
 const FORMAT_PREFIX: &str = "- Report:";
 const REDACTION_PREFIX: &str = "- Redaction:";
 
@@ -158,7 +163,7 @@ fn is_word(c: u8) -> bool {
 }
 
 /// Why `text` is refused, in this order: its first line is not the title; it holds a raw character that the
-/// report's writer escapes ([`raw_character`]); its header is not that of a redacted report of format 1
+/// report's writer escapes ([`raw_character`]); its header is not that of a redacted report of format 1 or 2
 /// ([`header_problem`]); a second report's header line follows ([`second_report`]). `None` for a text that this
 /// module scrubs. The messages name what is expected, a line and a code point, never what the text holds.
 pub fn refusal(text: &str) -> Option<String> {
@@ -174,7 +179,7 @@ pub fn refusal(text: &str) -> Option<String> {
 }
 
 /// Why the header of a text whose first line is the title (the lines before the first section) is not that of a
-/// redacted report of format 1: its format line and its redaction line.
+/// redacted report of format 1 or 2: its format line and its redaction line.
 fn header_problem(text: &str) -> Option<String> {
     let head: Vec<&str> = text
         .split('\n')
@@ -193,10 +198,10 @@ fn header_problem(text: &str) -> Option<String> {
                 "the format line is missing: a hardware report says \"{FORMAT_LINE}\""
             ));
         }
-        [one] if *one == FORMAT_LINE => {}
+        [one] if *one == FORMAT_LINE || *one == FORMAT_LINE_1 => {}
         [_] => {
             return Some(format!(
-                "unknown report format: this check reads \"{FORMAT_LINE}\" only"
+                "unknown report format: this check reads \"{FORMAT_LINE_1}\" and \"{FORMAT_LINE}\" only"
             ));
         }
         _ => return Some("more than one format line".to_owned()),
@@ -991,7 +996,20 @@ fn says_serial(name: &[u8]) -> bool {
     let sn = lower.windows(3).enumerate().any(|(at, w)| {
         w == b"s/n" && !alnum(at.checked_sub(1)) && !alnum(Some(at.saturating_add(3)))
     });
-    (serial && !count) || sn || tag(b"asset") || tag(b"service")
+    // A device instance ID can hold a serial number, a unique ID is one, and a product key licenses one installation
+    // (`usb.0.instance_id`, `battery.0.unique_id`, `os.product_key`): a name that says so is an identifier too.
+    let words: Vec<u8> = lower
+        .iter()
+        .map(|c| if b"_-.".contains(c) { b' ' } else { *c })
+        .collect();
+    let says = |phrase: &[u8]| words.windows(phrase.len()).any(|w| w == phrase);
+    (serial && !count)
+        || sn
+        || tag(b"asset")
+        || tag(b"service")
+        || says(b"instance id")
+        || says(b"unique id")
+        || says(b"product key")
 }
 
 /// The second cell of a table row at `i` that has two cells (`| <name> | <value> |`) and whose first cell says
@@ -1054,7 +1072,7 @@ fn named_serial(line: &[u8]) -> Option<(usize, usize)> {
 pub mod tests {
     use super::*;
 
-    /// A redacted format-1 header (the layout of hwreport.md HR-1, 12 lines), then `body` from line 13.
+    /// A redacted header (the layout of hwreport.md HR-1, 12 lines), then `body` from line 13.
     pub fn report(body: &str) -> String {
         format!(
             "{TITLE}\n\
@@ -1502,7 +1520,11 @@ pub mod tests {
                 "format line is missing",
             ),
             (
-                good.replace(FORMAT_LINE, "- Report: hardware, format 2"),
+                good.replace(FORMAT_LINE, "- Report: hardware, format 3"),
+                "unknown report format",
+            ),
+            (
+                good.replace(FORMAT_LINE, "- Report: hardware, format 0"),
                 "unknown report format",
             ),
             (
@@ -1643,6 +1665,143 @@ pub mod tests {
     fn the_scrub_leaves_the_writers_golden_report_unchanged() {
         let golden = writers_golden_report();
         assert_eq!(scrub_report(&golden), Ok((golden.clone(), Replaced::new())));
+    }
+
+    /// The report of the writer's content test (format 2: readings, versions, the broker's chip IDs, the inventory
+    /// families of DEC-248, and the facts that the writer leaves out).
+    fn writers_content_report() -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        std::fs::read_to_string(root.join("crates/perfy/tests/golden/hwreport-content.md")).unwrap()
+    }
+
+    /// HRS-9: a report of format 2 as perfy writes it (Readings, versions, chip IDs line, USB devices, platform
+    /// devices, adapter descriptions, battery and Windows facts) passes the check, is left unchanged by the scrub,
+    /// and says format 2.
+    #[test]
+    fn a_format_2_report_with_readings_passes_the_check_and_is_left_unchanged() {
+        let content = writers_content_report();
+        assert!(
+            content.contains(&format!("\n{FORMAT_LINE}\n")),
+            "{FORMAT_LINE}"
+        );
+        assert!(content.contains("## Readings"));
+        assert_eq!(check_report(&content), Vec::<String>::new());
+        assert_eq!(
+            scrub_report(&content),
+            Ok((content.clone(), Replaced::new()))
+        );
+    }
+
+    /// A tester's report of an older Perfy (format 1) is still read; any other format is refused.
+    #[test]
+    fn formats_1_and_2_are_read_and_others_are_refused() {
+        let body = "## Inventory\n- cpu.name: AMD Ryzen 9 9950X3D";
+        for line in [FORMAT_LINE, FORMAT_LINE_1] {
+            let text = report(body).replace(FORMAT_LINE, line);
+            assert_eq!(check_report(&text), Vec::<String>::new(), "{line}");
+            assert_eq!(scrub_report(&text).unwrap().0, text);
+        }
+        assert_eq!(FORMAT_LINE_1, "- Report: hardware, format 1");
+        assert_eq!(FORMAT_LINE, "- Report: hardware, format 2");
+    }
+
+    /// HRS-9: the free text that format 2 adds is checked like the rest: a USB product name, an adapter's
+    /// description, a platform device's name, a battery's name and a reason in the chip IDs line; and the keys that
+    /// a hand-edited or newer report may add for an identifier (an instance ID, a unique ID, a product key, a serial
+    /// number of a battery or a USB device) lose their values.
+    #[test]
+    fn the_free_text_of_format_2_is_scrubbed_like_the_rest() {
+        let cases = [
+            (
+                r"- usb.0.name: NZXT Kraken jdoe\[@\]example.org",
+                r"- usb.0.name: NZXT Kraken \<email\>",
+                "email",
+            ),
+            (
+                "- net.0.description: Realtek 00-1A-2B-3C-4D-5E",
+                r"- net.0.description: Realtek \<mac\>",
+                "mac",
+            ),
+            (
+                r"- platform.0.name: Bridge \{12345678-9abc-def0-1234-56789abcdef0\}",
+                r"- platform.0.name: Bridge \<uuid\>",
+                "uuid",
+            ),
+            (
+                r"- battery.0.name: Pack of C:\\Users\\Jdoe\\x",
+                r"- battery.0.name: Pack of %USERPROFILE%\\x",
+                "profile",
+            ),
+            (
+                r"  - Super I/O chip IDs the broker read: not read \(on DESKTOP-K3J5L8M\)",
+                r"  - Super I/O chip IDs the broker read: not read \(on \<computer-name\>\)",
+                "computer",
+            ),
+            (
+                "- battery.0.serial: 4EXAMPLESERIAL123",
+                r"- battery.0.serial: \<serial\>",
+                "serial",
+            ),
+            (
+                r"- usb.0.instance\_id: USB\\VID\_1E71\&PID\_2007\\5\&2A3B4C5D\&0\&3",
+                r"- usb.0.instance\_id: \<serial\>",
+                "serial",
+            ),
+            (
+                r"- battery.0.unique\_id: 0A1B2C3D",
+                r"- battery.0.unique\_id: \<serial\>",
+                "serial",
+            ),
+            (
+                "- os.product\\_key: AAAAA-BBBBB-CCCCC-DDDDD-EEEEE",
+                r"- os.product\_key: \<serial\>",
+                "serial",
+            ),
+        ];
+        for (line, scrubbed, class) in cases {
+            let text = report(&format!("## Inventory\n{line}"));
+            let problems = check_report(&text);
+            assert!(
+                problems.iter().any(|p| p.ends_with(class)),
+                "{line}: {problems:?}"
+            );
+            let (out, replaced) = scrub_report(&text).unwrap();
+            assert!(out.contains(scrubbed), "{line}: {out}");
+            assert!(
+                replaced.iter().any(|(_, c)| *c == class),
+                "{line}: {replaced:?}"
+            );
+            assert_eq!(check_report(&out), Vec::<String>::new(), "{line}");
+        }
+    }
+
+    /// Readings carry no identifier by their shape (a label, a metric name, a source, numbers with units), so the
+    /// rows of the table are not touched, whatever the numbers look like; and a row that did hold an identifier
+    /// would lose it.
+    #[test]
+    fn the_readings_table_is_not_mistaken_for_identifiers_and_is_checked() {
+        let rows = "## Readings\n\
+                    | Series | Metric | Source | Last | Min | Max | Samples |\n\
+                    |---|---|---|---|---|---|---|\n\
+                    | Board temp4 \\(CPU\\): Temperature | board.temp | pawnio | 35.0 °C | 34.5 °C | 61.0 °C | 600 |\n\
+                    | Network adapter 1: Wi-Fi signal | net.wifi.rssi | wlan | \\-58 dBm | \\-71 dBm | \\-40 dBm | 3 |\n\
+                    | CPU core 0 thread 1: Clock | cpu.freq.actual | pdh-cpu | 5450 MHz | 3000 MHz | 5700 MHz | 600 |\n\
+                    | WD\\_BLACK SN850X 4000GB: Temperature | disk.temp | nvme | no sample | - | - | 0 |";
+        let text = report(rows);
+        assert_eq!(check_report(&text), Vec::<String>::new());
+        assert_eq!(scrub_report(&text).unwrap().0, text);
+        let hostile = text.replace(
+            "Network adapter 1",
+            "Network adapter 00:1A:2B:3C:4D:5E of jdoe\\[@\\]example.org",
+        );
+        let problems = check_report(&hostile);
+        assert!(problems.iter().any(|p| p.ends_with("mac")), "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.ends_with("email")),
+            "{problems:?}"
+        );
+        let out = scrub_report(&hostile).unwrap().0;
+        assert!(!out.contains("jdoe") && !out.contains("1A:2B"), "{out}");
     }
 
     /// A report in the layout of format 1 with a tester's identifiers left in it.

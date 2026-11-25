@@ -169,6 +169,21 @@ pub fn documents_dir() -> Result<String, String> {
 /// What an answer the window has not received yet says in the report.
 pub const NO_ANSWER: &str = "the window has no answer from the service yet";
 
+/// The hardware sensor series of the window's model with their values over the last 10 minutes, from the model's own
+/// 15-minute ring of every series (DEC-248, HRS-2): no request to the service. Not read while the window holds no
+/// catalogue or no sample yet.
+pub fn window_readings(
+    model: &crate::ui::model::Model,
+) -> Result<Vec<crate::cli::hwreadings::SeriesReading>, String> {
+    if model.series.is_empty() {
+        return Err(NO_ANSWER.to_owned());
+    }
+    let now = model
+        .latest_tick
+        .ok_or_else(|| "the window has no sample yet".to_owned())?;
+    Ok(crate::cli::hwreadings::from_model(model, now))
+}
+
 /// The answers the window holds, as the hardware report reads them: the last status, diagnostics, catalogue and
 /// inventory of the model, the AMD and NVIDIA runtimes of its local checks (`None` until they ran), the Windows
 /// version. An answer the window has not received is said as such, in words.
@@ -194,6 +209,9 @@ pub fn answers(app: &App) -> Answers {
         nvml: app.local_facts.as_ref().map(|f| f.nvml.clone()),
         windows: windows_version(),
         connected: model.is_connected(),
+        readings: window_readings(model),
+        files: app.local_facts.as_ref().and_then(|f| f.hw.files.clone()),
+        chips: app.local_facts.as_ref().and_then(|f| f.hw.chips.clone()),
     }
 }
 

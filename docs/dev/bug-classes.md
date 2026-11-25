@@ -16800,3 +16800,45 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy` `ui_support` `save_the_report_writes_the_hardware_report_with_no_program_name`.
 - **Instances**:
   - 2026-11-24 (item 428): "Save the report" (fixed).
+
+### BC-3233 A vendor library or source reads ok for hardware the PC does not have
+
+- **Class**: a report lists a source of a vendor as "ok" although the PC has no device of that vendor, because the
+  agent reports its libraries as Ok whether or not they find a device and the report prints the status as received.
+- **Seen in**: item 431 (2026-11-25): the hardware report's Sources table and the advice report's appendix listed
+  `adlx: ok` and `adl: ok` for an Intel and NVIDIA PC, and `nvml` ok with no metrics on an AMD PC.
+- **Search**: every text that prints a source's status without the inventory: `cli::report` appendix, `cli::hwreport`
+  Sources table and summary, Sensors & coverage (`sensors::silent`), About counts.
+- **Regression test**: `perfy` `hwreport_content` `the_gpu_libraries_of_a_vendor_without_a_gpu_here_are_not_used`,
+  `report` `a_gpu_library_without_a_gpu_of_its_vendor_is_not_used_in_the_report`, `support` unit
+  `a_gpu_library_without_a_gpu_of_its_vendor_is_not_used`.
+- **Instances**:
+  - 2026-11-25 (item 431): the hardware report and the advice report (fixed). Sensors & coverage keeps its own rule
+    (`silent`: a vendor library without series is normal while another vendor delivers).
+
+### BC-3234 A writer identity checked by an attribute the data does not carry
+
+- **Class**: a fact is trusted from a shared log "only when the writer is X", checked by a field the writer does not
+  set (a SID in an event that the writer reports with no SID), so the check passes nothing; or by a field the writer
+  chooses.
+- **Seen in**: item 431 (R429-F05): `Security/@UserID='S-1-5-18'` over the broker's events, which have an empty
+  Security element.
+- **Search**: every reader of the Application or System log for a Perfy fact: this one (`cli::hwchip`) is the only one;
+  the collector's System log reader (`system_log.rs`) reads Windows' own providers and never trusts text.
+- **Regression test**: `perfy-win` `systemlog::tests::os_the_newest_event_is_read_with_its_text_and_its_writer_is_filtered`
+  (an event of another process ID is not read; the writer's ID is stamped by the log service), `hwchip` tests.
+- **Instances**:
+  - 2026-11-25 (item 431): the requirement R429-F05 (replaced by the process ID of the running service).
+
+### BC-3235 A device label taken from the window carries the user's own text into a text that leaves the PC
+
+- **Class**: a text for an issue reuses the window's label of a device, which the window builds from the inventory with
+  the user's own free text (a network adapter's alias), so the text carries what its redaction only places on the facts.
+- **Seen in**: item 431: the first version of the Readings table printed "<alias>: Wi-Fi signal" (found by the privacy
+  fixture, before any commit).
+- **Search**: every report or export that uses `SeriesInfo::entity_label`: `cli::export` (its `entity_text` uses
+  `net/<position>`), `cli::report` (`devices.without_aliases()`), `cli::hwreadings` (`Network adapter N`).
+- **Regression test**: `perfy` `hwreport_content` `the_whole_report_holds_no_user_unit_or_program_identifier`,
+  `hwreadings` `the_window_s_readings_come_from_its_ring_and_name_no_alias`.
+- **Instances**:
+  - 2026-11-25 (item 431): `hwreadings` (fixed before commit).

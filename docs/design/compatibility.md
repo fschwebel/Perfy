@@ -158,25 +158,73 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
   (opt-in, with the broker) one snapshot of the detected chips' register maps; redacted by default (no serial numbers,
   UUIDs, MAC addresses, user or computer names; LibreHardwareMonitor's report includes board serial numbers, Perfy's
   must not).
-- Format 1 (HR-1, `crates/perfy/src/cli/hwreport.rs`): the title `# Perfy hardware report` and the header line
-  `- Report: hardware, format 1`; a header with the generation time (UTC), the Perfy version, the service's build,
-  protocol and uptime, the Windows version and the redaction state; the Hardware support card's rows (ui.md §3.8.1);
-  a Sources table (status with its reason code, each of the agent's GPU sources with its own state and its own part
-  of the agent's merged GPU status as the window shows them, ui.md §3.8.1; reads since the service started, and the
-  metrics the store holds for the source with their count of devices or inputs; entity keys are not printed); the
-  AMD runtimes checked without
-  loading them, the V-Cache driver, the BIOS and the microcode; and the inventory. Each part that is not read says
-  so, and every heading is written. `--at` is refused (the report is the current state); `--out` and `--no-redact`
-  work as in `perfy report`.
+- Format 2 (HR-1, DEC-248; `crates/perfy/src/cli/hwreport.rs`): the title `# Perfy hardware report` and the header
+  line `- Report: hardware, format 2`; a header with the generation time (UTC), the Perfy version, the service's build,
+  protocol and uptime, the Windows version and the redaction state; then these sections, each written even when it
+  could not be read, with a sentence that says so:
+  - Hardware support: the card's rows (ui.md §3.8.1). The Network row names the physical adapters by kind and
+    description and counts the virtual ones (`Wired: <description>; Wi-Fi: <description>; 13 virtual adapters`),
+    never an alias; it reads the aliases only for an inventory of a service that predates these facts. The Board
+    sensors row holds the Super I/O chip IDs the broker read (below).
+  - Sources: a table of the sources that read hardware (status with its reason code, each of the agent's GPU sources
+    with its own state and its own part of the agent's merged GPU status as the window shows them, ui.md §3.8.1; the
+    reads since the service started, explained under the table; the metrics the store holds for the source with
+    their count of devices or inputs; entity keys are not printed). A GPU library of a vendor that this computer has
+    no GPU of reads `not used: no AMD GPU` or `not used: no NVIDIA GPU` (decided from the inventory's PCI vendor IDs,
+    as the card asks a library only for a GPU of its vendor) and counts as a source with no device. The workload
+    classifier (`analytics`) and the collector's own series (`collector`) are named in one line after the table,
+    not as rows.
+  - Readings (HRS-2): for each hardware sensor series, the label as the window shows it, the metric, the source, the
+    last value with its unit as the window writes it (a decimal point, no digit grouping, ASCII spaces), the lowest
+    and highest value and the number of samples over the last 10 minutes; a value that is not a number reads
+    `invalid`, a series without a sample `no sample`. The series are chosen by an allow-list of metric names
+    (`hwreadings::allowed`): CPU temperatures, Tctl, clocks, power, voltages and PPT, TDC and EDC with their limits;
+    the graphics card's temperatures, clocks, power, voltage and fan; the board's temperatures, voltages and fans;
+    DIMM and disk temperatures; the cooler's series; the battery's charge, energy, rate and capacities and the power
+    source; the Wi-Fi signal. Nothing else is listed, and the renderer applies the list again: no per-program series
+    (`proc.*`, `gpu.proc.*`), no frame, classifier, session or collector series, no load, and no disk or network
+    traffic. A network adapter is `Network adapter N`, never its alias. The sensors of single cores and threads come
+    last and the section stops at 380 rows with a sentence naming how many series it left out. The command reads
+    the values over the UI pipe (`QuerySeries`, one column per second, as `perfy export`); the window's report reads
+    its own 15-minute ring, with no request.
+  - Vendor runtimes and drivers: the AMD runtimes and `nvml.dll`; the versions of PawnIO's library and utility (the
+    `PawnioDir` value of `HKLM\SOFTWARE\Perfy`), the first 12 digits of the SHA-256 of each PawnIO module in the
+    `pawnio` folder of Perfy's install folder, the Ryzen Master SDK's DLLs and driver (`RmsdkDir`), and PresentMon
+    (HRS-8), all read from the files' bytes as the signed-in user without loading anything (`hwfiles.rs`: at most
+    16 MiB per file); the V-Cache driver, the BIOS and the microcode.
+  - Inventory: the facts of the hardware families and of the named keys of `net`, `battery`, `os`, `sleep`,
+    `platform` and `usb` (below).
+
+  The broker's chip IDs line (HRS-5, `hwchip.rs`): the newest Application-log event of the provider `PerfyBroker`
+  with event ID 4 whose text is `pawnio: Super I/O chip IDs 0x2E=<v> 0x4E=<v>`, written by the broker service's
+  process (the log service stamps each event with its writer's process ID, which the XPath filter and the service's
+  own process ID from the service manager compare: the events carry no user SID, and any user may write to the
+  Application log), read with a 2 s budget and parsed strictly; the report prints the parsed IDs and the event's
+  UTC time (`at 0x2E 0xD802; at 0x4E no chip answered (logged 2026-11-25T10:00:00Z)`), `not logged` when the running
+  broker wrote none, and `not read (<why>)` when the service, the log or the text could not be read. An event of an
+  older broker process is not read, since the broker writes the line again at its start.
 - Inventory scope (D-HR1, pending a decision; the recommended default is implemented behind one constant,
-  `HARDWARE_ONLY`): the families `bios`, `board`, `cpu`, `disk`, `display`, `emi`, `gpu`, `memory`, `net`
-  (`net.count`, `net.error` and the aliases as `<interface-alias>`), `system` and `x3d`, and `smbios.error`,
-  `l3.error`, `microcode.error`; the others (`path.*`, `wsl.*`, `bitlocker.*`, the power plan, the page file, VBS and
-  others) and the adapters' interface identifiers are counted per family and not listed.
-- Not included in format 1: register snapshots (they need the broker), the versions of PawnIO, the Ryzen Master SDK and
-  PresentMon (held by the broker and the service, HR-7), and readings.
+  `HARDWARE_ONLY`): the families `bios`, `board`, `cpu`, `disk`, `display`, `emi`, `gpu`, `memory`, `system` and
+  `x3d`, `smbios.error`, `l3.error` and `microcode.error`, and the named keys of six families
+  (`hwreport::KEYED_FAMILIES`; a key not named there is left out and counted, so a key that a later version adds
+  never enters a report by being missing from a list of exclusions):
+  - `net`: `count`, `error`, `virtual_count`, and per adapter `alias` (as `<interface-alias>`), `kind`, `speed_max`,
+    `physical` and `description`; the description only of an adapter whose `physical` fact is `yes`, because the
+    description of a virtual adapter can name the software it belongs to; never `entity`, the interface identifier;
+  - `battery`: `count`, `source`, `error`, and per battery `name`, `maker`, `chemistry`, `kind`, `units`, `design`
+    and `refused` (never a serial number, a unique ID or a manufacture date, which the collector does not read);
+  - `os`: `build`, `version`, `edition` (never an owner, an organisation or a product key);
+  - `sleep`: `modern_standby`, `error`;
+  - `platform`: `count`, `more`, `error`, and per device `role`, `id`, `rev`, `name`;
+  - `usb`: `count`, `more`, `error`, and per device `id` and `name` (never an instance ID, which can hold a serial
+    number).
+  The other families (`path.*`, `wsl.*`, `bitlocker.*`, the power plan, the page file, VBS and others) are counted
+  per family and not listed.
+- Not included in format 2: register snapshots (they need the broker). Format 1 (the first release of the report)
+  held no readings, no versions of PawnIO, the Ryzen Master SDK or PresentMon, no chip IDs, and the `battery`, `os`,
+  `sleep`, `platform` and `usb` families were left out; `perfy` writes only the format that `FORMAT` names.
 - A received report becomes a fixture in four steps ([conventions.md](../dev/conventions.md#4-fixtures-captures-and-redaction)
-  §4): `cargo xtask scrub --report <file>` refuses a file that is not a hardware report of format 1, that was
+  §4): `cargo xtask scrub --report <file>` refuses a file that is not a hardware report of format 1 or 2, that was
   written with `--no-redact`, or that holds a part its writer did not write (UTF-16 text, raw control or invisible
   characters, a second report), and replaces this machine's identifiers and, by their shape, the tester's; then
   `cargo xtask scrub --report --check <file>` writes nothing and names each line and class left; then the file is

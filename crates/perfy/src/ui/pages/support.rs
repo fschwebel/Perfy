@@ -41,16 +41,17 @@ pub fn too_long(chars: usize) -> String {
     )
 }
 
-/// The invitation, last in the card: one step (open an issue with the form, paste the report, read it before
-/// sending it), then what the report holds and what it leaves out. The leaves-out list names what the report
+/// The invitation, last in the card: one step (open an issue with the form and paste the report; it does not ask for a
+/// reading of the redacted report, too long for that), then what the report holds and what it leaves out. The leaves-out list names what the report
 /// removes (`cli::redact::CLASSES` and the inventory scope, `cli::hwreport::HARDWARE_ONLY`); the report holds no
-/// program names and no readings.
+/// program names and no record of what the user did; its readings are the sensors' of the last 10 minutes.
 pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, open an \
                               issue with the \"Hardware support\" form on Perfy's GitHub project page and paste the \
                               report that \"Copy the report\" copies. If the report is too long to paste, attach \
                               the file that \"Save the report\" writes to your Documents folder instead. The report \
-                              holds the hardware, the state of each source and the vendor runtimes' versions, with \
-                              no program names and no activity. It leaves \
+                              holds the hardware, the state of each source, the sensors' readings of the last 10 \
+                              minutes and the versions of the vendor files, with no program names and no record of \
+                              what you did. It leaves \
                               out user and computer names, profile paths, e-mail addresses, SIDs, UUIDs, MAC \
                               addresses, network adapter names and every part of the inventory that is not \
                               hardware.";

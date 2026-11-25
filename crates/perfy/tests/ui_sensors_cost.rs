@@ -30,6 +30,7 @@ fn sensors(look: Look) -> Harness<'static, App> {
         runtimes: Vec::new(),
         nvml: perfy::ui::local::NvmlState::Missing,
         pawnio: PawnioCheck::opened(Exposure::NotExposed),
+        hw: Default::default(),
     });
     let mut h = harness(app_with_local(
         Box::new(InlineFeed::new(trace_source())),

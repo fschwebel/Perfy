@@ -196,6 +196,14 @@ System log ([../design/sensors.md](../design/sensors.md) §20, TM-98). The colle
 /dependents`, review R412, 2026-11-23: the C runtime and core API sets, `ntdll`, `RPCRT4`, `bcrypt`); it reaches the
 local event log service only. The next gate report lists it as a change of the collector's list (§1 rule 1).
 
+Added on 2026-11-25 for item 431 (DEC-248 HRS-5; no new crate, version or feature): the same import `wevtapi.dll`
+for `perfy.exe` (the window and `perfy report --hardware`), through `perfy_win::systemlog::newest_with_text`, which
+reads the newest Application-log event of the provider `PerfyBroker` with event ID 4, written by the running broker
+service's process, and its data string (the broker's Super I/O chip IDs line). The user's own process reads the local
+event log service as the signed-in user, with a 2 s budget; nothing is written. `perfy.exe`'s import allow-list
+names it (`xtask/src/hardening.rs`); it resolves its static imports from System32 only. The next gate report lists it
+as a change of the UI's list (§1 rule 1).
+
 Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
 `Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,
 `Win32_Security_Authorization`, `Win32_Security_WinTrust`, `Win32_Security_Cryptography`,

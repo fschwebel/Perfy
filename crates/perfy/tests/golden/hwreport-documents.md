@@ -7,9 +7,9 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 - Generated: 2026-10-31T12:00:00Z
 - Perfy version: 0.1.0-test; service build 0.1.0+test, protocol 6, running for 3 h 25 min
 - Windows: 10.0.26100
-- Report: hardware, format 1
+- Report: hardware, format 2
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
-- Not included: register snapshots of the board sensor chips (they need the broker), the versions of PawnIO, the Ryzen Master SDK and PresentMon (the broker and the service read them), and readings
+- Not included: register snapshots of the board sensor chips (they need the broker)
 
 ## Hardware support
 
@@ -19,6 +19,7 @@ Summary: 8 of 9 components supported; not on this computer: Battery.
 - Memory: Supported (2 modules, DDR5)
 - Board sensors: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Input names: they follow the layout of MSI's 800-series boards, checked against HWiNFO on one of them.
+  - Super I/O chip IDs the broker read: not checked
 - Cooler: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB, WDC WD80EAAZ-00BXBB0)
 - Network: Supported (\<interface-alias\>)
@@ -43,7 +44,6 @@ Summary: 8 of 9 components supported; not on this computer: Battery.
 | ata | SATA health \(SMART\) | ok | 12007 | disk.temp (1) |
 | volume | Drive space | ok | 12008 | disk.free (1) |
 | iphlp | Network adapters | ok | 12009 | net.rx (1) |
-| collector | Perfy collector | ok | 12010 | self.cpu.time (1) |
 | agent | Perfy agent | ok | 12011 | agent.cpu.time (1) |
 | kraken | AIO cooler | ok | 12012 | cooler.temp.coolant (1) |
 | adlx | AMD GPU \(ADLX\) | ok | 12013 | gpu.temp (1) |
@@ -51,19 +51,26 @@ Summary: 8 of 9 components supported; not on this computer: Battery.
 | rmsdk | Ryzen Master SDK | ok | 12015 | cpu.ppt (1), cpu.tctl (1) |
 | pawnio | Board sensors \(PawnIO\) | ok | 12016 | board.fan.speed (1), board.temp (1), cpu.tctl (1), cpu.temp.ccd (1), mem.dimm.temp (1) |
 | presentmon | Frame timing \(PresentMon\) | ok | 12017 | frame.fps (1) |
-| nvml | NVIDIA GPU \(NVML\) | unavailable: the device or data source is not present (code 1) | 0 | none |
+| nvml | NVIDIA GPU \(NVML\) | not used: no NVIDIA GPU | 0 | none |
 | battery | Battery | unavailable: the device or data source is not present (code 1) | 0 | none |
 | only-in-catalogue | only-in-catalogue | not in the status | 0 | cpu.c\_state.residency (1) |
 
-Metrics: the series the service's store holds for the source, devices seen earlier included; the number counts the devices or inputs.
+Reads: the number of samples the source has given since the service started. Metrics: the series the service's store holds for the source, devices seen earlier included; the number counts the devices or inputs.
+
+Other sources, left out of the table because they read no hardware: collector (Perfy collector): ok, 12010 reads, 1 metric.
+
+## Readings
+
+Not read: they were not collected.
 
 ## Vendor runtimes and drivers
 
-The AMD runtimes and nvml.dll are checked by Perfy as the signed-in user, without loading them; the other lines come from the inventory.
+The AMD runtimes, nvml.dll, PawnIO, the Ryzen Master SDK and PresentMon are checked by Perfy as the signed-in user, from their files, without loading them; the other lines come from the inventory.
 
 - amdadlx64.dll: 2025.1022.1532.2001, an audited build
 - atiadlxx.dll: 32.0.22029.1019, an audited build
 - nvml.dll: not installed \(no NVIDIA display driver\)
+- PawnIO, its modules, the Ryzen Master SDK and PresentMon: not checked
 - AMD 3D V-Cache driver: 1.0.0.12 (running)
 - BIOS: American Megatrends International, LLC. 1.A60 (2025-06-03)
 - CPU microcode: 0xB404027
