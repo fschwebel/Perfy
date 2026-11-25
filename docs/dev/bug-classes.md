@@ -16858,3 +16858,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_video_codec_rule_holds_for_one_and_for_several_contributors`, `every_class_is_judged_by_its_own_contributors`.
 - **Instances**: 2026-11-25 (item 433): `gpu.util` and the class series (fixed). `process_gpu.rs` reads one instance per
   engine and process: none.
+
+### BC-3243 A total explained by a partial list
+
+- **Class**: a total (the adapter's dedicated VRAM) is shown beside a short list (the two largest processes) and read as
+  explained by it, while memory that no Windows process holds (a WSL or VM GPU workload, the driver) is counted in the total
+  only.
+- **Seen in**: item 434, a test PC: dedicated VRAM 23.5 of 23.8 GiB while the two largest processes held 141 MiB and 44 MiB.
+- **Search**: every figure computed as the adapter's usage minus some processes: `vram_others` in `perfy-analyze` `ai.rs`
+  (ai-inference.md section 3), the window's VRAM card, the advice VRAM peaks.
+- **Prevention**: the remainder to all processes is its own series, with a floor and a "no value" case; a reading of the
+  remainder as "other programs" says that it may hold memory of no program.
+- **Regression test**: `perfy-collect` `providers::gpu::tests::the_unattributed_bytes_are_the_adapter_usage_minus_every_process`
+  and the tests next to it.
+- **Instances**: 2026-11-25 (item 434): `gpu.vram.unattributed` added; `vram_others` of the AI sessions (open).

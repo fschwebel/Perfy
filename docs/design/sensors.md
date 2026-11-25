@@ -682,6 +682,19 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   128 bytes or outside the grammar, PID 0, other physical adapters, invalid, negative or non-finite values are
   skipped; at most 8192 (adapter, process) pairs are read per collection. When PDH refuses the counters the six
   series are source errors and the rest of the provider works.
+- Dedicated VRAM that no process holds (item 434, BC-3243; `providers::gpu::unattributed_bytes`): `gpu.vram.unattributed`
+  (bytes, 1 MiB, plausible range of every byte count: 0 B to 1 EiB), per hardware GPU. A test PC with WSL showed
+  dedicated VRAM at 23.5 of 23.8 GiB while its two largest processes held 141 MiB and 44 MiB: Windows counts the
+  memory of a WSL or VM GPU workload in the adapter's total and in no Windows process, so the two largest processes
+  say nothing about the rest. The series is the adapter's `GPU Adapter Memory` `Dedicated Usage` minus the sum of the
+  `GPU Process Memory` `Dedicated Usage` of every process instance of that adapter (all of them, from a third counter
+  read each tick: the per-process local and non-local counters above are a different measure, so the remainder uses
+  the one counted as the adapter counts), floored at 0 because memory shared between processes is counted in each. An
+  adapter that no process instance names holds all its usage unattributed. Failure isolation: the counter is added on
+  its own, so a PC whose PDH refuses it keeps every other series; the series then has no value (a source error), as
+  it has when the counter cannot be read this tick, when the adapter's dedicated usage is missing, and when the
+  collection holds no usable process instance at all (that is no reading of the processes, not "no process holds
+  any"). The window shows it from a later item.
 
 ### 5.3 D3DKMT statistics and fallback
 

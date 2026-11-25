@@ -183,6 +183,7 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("gpu.util.memory", "Memory controller load"),
     ("gpu.vram.dedicated", "Dedicated VRAM"),
     ("gpu.vram.shared", "Shared memory"),
+    ("gpu.vram.unattributed", "Unattributed VRAM"),
     ("gpu.vram.used", "VRAM used"),
     ("gpu.vram.evicted", "Evicted VRAM"),
     ("gpu.proc.first.pid", "Largest GPU memory user (PID)"),
