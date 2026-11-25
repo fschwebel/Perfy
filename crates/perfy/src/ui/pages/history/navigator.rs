@@ -613,11 +613,16 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
                 _ if app.model.is_connected() => "Loading the whole history".to_owned(),
                 _ => "Waiting for the Perfy service".to_owned(),
             };
-            ui.painter().text(
+            // BC-3249: a cause longer than the bars is cut to them with an ellipsis, whole on hover and in the value.
+            let room = (bars.width() - 2.0 * INSET).max(0.0);
+            let shown = ui
+                .ctx()
+                .fonts_mut(|f| crate::ui::lanes::elide(f, &text, room, &font));
+            ui.painter().with_clip_rect(bars).text(
                 bars.center(),
                 egui::Align2::CENTER_CENTER,
-                &text,
-                egui::TextStyle::Body.resolve(ui.style()),
+                &shown,
+                font.clone(),
                 ui.visuals().weak_text_color(),
             );
             response.widget_info(|| {
@@ -625,6 +630,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
                 info.current_text_value = Some(text.clone());
                 info
             });
+            if shown != text {
+                response.on_hover_text(&text);
+            }
             return None;
         }
     };

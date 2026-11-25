@@ -1044,6 +1044,10 @@ fn the_overviews_state_is_kept_for_the_next_session() {
     assert!(h2.query_by_label(OVERVIEW_NAME).is_some(), "open again");
 }
 
+/// The detail of [`FailingMeans`]' error: longer than the overview at any window width (BC-3249).
+const FAILED_MEANS: &str = "column means: the service cannot answer this query for the range asked; it answers \
+    again once the recording of the range has been read back from the store, which takes a few seconds after a start";
+
 /// A feed over the trace whose `QuerySeriesMeans` fail (a service that cannot answer them), the rest answered.
 struct FailingMeans {
     inner: InlineFeed<TraceSource>,
@@ -1056,7 +1060,7 @@ impl Feed for FailingMeans {
         match command {
             Command::QueryMeans { request, .. } => self.failed.push(Event::SeriesMeans {
                 request,
-                result: Err(SourceError::new(ErrorKind::Unsupported, "column means")),
+                result: Err(SourceError::new(ErrorKind::Unsupported, FAILED_MEANS)),
             }),
             other => self.inner.send(other),
         }
@@ -1125,11 +1129,26 @@ fn the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes() {
         assert!(
             failed
                 .value()
-                .is_some_and(|v| v.starts_with("Not available: ")),
+                .is_some_and(|v| v.starts_with("Not available: ") && v.ends_with("after a start")),
             "{:?}",
             failed.value()
         );
         assert_eq!(failed.rect().height(), height);
+        // BC-3249: the cause, longer than the overview, is cut to it with an ellipsis instead of running past both
+        // ends of the page.
+        let overview = failed.rect();
+        let cut = h.output().shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("Not available: ") => {
+                Some((t.visual_bounding_rect(), t.galley.text().to_owned()))
+            }
+            _ => None,
+        });
+        let (drawn, text) = cut.expect("the cause is drawn");
+        assert!(
+            drawn.left() >= overview.left() - 0.5 && drawn.right() <= overview.right() + 0.5,
+            "{look:?}: {drawn:?} past {overview:?}"
+        );
+        assert!(text.ends_with('\u{2026}'), "{text}");
     }
 }
 

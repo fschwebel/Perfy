@@ -437,15 +437,24 @@ impl CpuChart {
                     r.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Unknown, true, name.clone())
                     });
-                    // The core's number in the corner of its chart.
+                    // The core's name in the corner of its chart, cut with an ellipsis to the chart's width (BC-3249:
+                    // the clip cut "Core 31 (P2)" mid-word in an 80-point chart), whole on hover.
                     let frame = *response.transform.frame();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let whole = self.topology.core_name(group.0, group.1, core.core);
+                    let shown = ui.ctx().fonts_mut(|f| {
+                        crate::ui::lanes::elide(f, &whole, (frame.width() - 8.0).max(0.0), &font)
+                    });
                     ui.painter().with_clip_rect(frame).text(
                         frame.left_top() + egui::vec2(4.0, 2.0),
                         egui::Align2::LEFT_TOP,
-                        self.topology.core_name(group.0, group.1, core.core),
-                        egui::TextStyle::Body.resolve(ui.style()),
+                        &shown,
+                        font,
                         ui.visuals().text_color(),
                     );
+                    if shown != whole {
+                        r.clone().on_hover_text(whole);
+                    }
                     if let Some(p) = r.hover_pos().filter(|_| !view.held) {
                         out.hover = Some(timestamp_of(response.transform.value_from_position(p).x));
                     }

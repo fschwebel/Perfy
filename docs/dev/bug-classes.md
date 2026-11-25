@@ -16982,4 +16982,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `history_label_bands_end_at_the_next_group`; `ui_cpu_families` with two more fixtures (2 P-cores with 2 threads
   each, and 2 full and 4 compact AMD cores), whose group names the narrow-window sweep now checks.
 - **Instances**: 2026-11-25 (item 442): the Now heat strip's group names and the Measurements heat strip's
-  row-group labels (fixed).
+  row-group labels (fixed); the Explain role column, sized at 75 points while "not saturated" is wider, so each row
+  ran 6 points past the 360-point panel (fixed: `scores::ROLE_WORDS` measured); the overview's "Not available:
+  <cause>", centred without a bound and running past both ends of the page (fixed: cut to the bars, whole on hover
+  and in the value); the per-core charts' core names, cut mid-word by the chart's clip (fixed: an ellipsis, whole on
+  hover). Checked, not affected: the Timeline lane names (`lanes::elide`) and axis labels (`spaced_labels`), the
+  History gutter, axis keys and cursor label, the Advice and Components rows (`Label::truncate`), the live-value
+  cells, the tiles' font steps, the Sensors names (two lines when needed), the Explain names, the `kit` chips and
+  titles (measured).
+- **Regression test** (other instances): `perfy` `ui::pages::timeline::scores::tests`
+  `each_row_with_its_role_word_fits_the_panel_width` (failed: 366.3 points in 360),
+  `the_word_column_knows_every_role_word`; `ui_history_chart`
+  `the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes` with a long cause (failed: the text from
+  -95 to 1 573 over an overview from 232 to 1 244).

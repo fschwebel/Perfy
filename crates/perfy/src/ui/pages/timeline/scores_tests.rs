@@ -664,3 +664,70 @@ fn the_lowest_state_has_one_word() {
     }
     assert!(NOT_SATURATED_HOVER.contains("always have a row"));
 }
+
+/// BC-3249: every row of the block fits the width it is given, its role word included. Before, the bars were
+/// sized for a 75-point word column while the words and the blank kept for them take their own width ("not
+/// saturated" about 85 points at the body size), so each row ran past the 360-point Explain panel.
+#[test]
+fn each_row_with_its_role_word_fits_the_panel_width() {
+    use ResourceKind as K;
+    use std::sync::{Arc, Mutex};
+    let row = |kind: K, name: &str, score: f64, role: Role| ScoreRow {
+        kind,
+        entity: entity(kind),
+        name: name.to_owned(),
+        full: name.to_owned(),
+        score,
+        role: Some(role),
+    };
+    let block = Saturation {
+        rows: vec![
+            row(K::Gpu, "GPU", 0.97, Role::Dominant),
+            row(K::Cpu1T, "CPU (single thread)", 0.6, Role::Excluded),
+            row(K::Disk, "Disk WDC WD80EAZZ-00BKLB0 (D:)", 0.45, Role::On),
+            row(K::Mem, "Memory", 0.05, Role::Off),
+        ],
+        off: Vec::new(),
+    };
+    for width in [crate::ui::pages::timeline::EXPLAIN_WIDTH, 300.0, 520.0] {
+        let used = Arc::new(Mutex::new(0.0f32));
+        let seen = Arc::clone(&used);
+        let shown = block.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(width + 100.0, 400.0))
+            .with_pixels_per_point(1.0)
+            .build_ui(move |ui| {
+                ui.ctx().set_fonts(crate::ui::fonts::embedded());
+                let r = ui.allocate_ui(egui::vec2(width, 300.0), |ui| {
+                    ui.set_width(width);
+                    show(ui, &shown, false, false, &p());
+                });
+                if let Ok(mut w) = seen.lock() {
+                    *w = r.response.rect.width();
+                }
+            });
+        h.run();
+        let used = *used.lock().expect("width");
+        assert!(
+            used <= width + 0.5,
+            "{width}: the rows take {used:.1} points"
+        );
+    }
+}
+
+/// BC-3249: the word column is measured from [`ROLE_WORDS`], so it lists the word of every role.
+#[test]
+fn the_word_column_knows_every_role_word() {
+    for role in [Role::Dominant, Role::On, Role::Excluded, Role::Off] {
+        let row = ScoreRow {
+            kind: ResourceKind::Mem,
+            entity: EntityKey::memory(),
+            name: "Memory".to_owned(),
+            full: "Memory".to_owned(),
+            score: 0.5,
+            role: Some(role),
+        };
+        let word = row.role_word().expect("a word");
+        assert!(ROLE_WORDS.contains(&word), "{role:?}: {word:?}");
+    }
+}

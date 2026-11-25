@@ -593,8 +593,9 @@ pub fn why_line(
 
 /// The widest name column of the rows, in points.
 const NAME_MAX: f32 = 135.0;
-/// The role word column, in points.
-const ROLE_WIDTH: f32 = 75.0;
+/// The role words of the rows ([`ScoreRow::role_word`]): the word column is as wide as the widest (BC-3249: a
+/// fixed 75-point column was narrower than "not saturated", and the rows ran past the panel).
+const ROLE_WORDS: [&str; 4] = ["limiter", "on", "not counted", NOT_SATURATED_WORD];
 /// The narrowest bar, in points.
 const BAR_MIN: f32 = 60.0;
 /// The opacity of the previous second's rows while the explained second's record is pending.
@@ -649,7 +650,14 @@ pub fn show(
         .fold(0.0, f32::max)
         .min(NAME_MAX);
     let spacing = ui.spacing().item_spacing.x;
-    let role_width = if minute { 0.0 } else { ROLE_WIDTH };
+    let role_width = if minute {
+        0.0
+    } else {
+        ROLE_WORDS
+            .iter()
+            .map(|w| super::text_width(ui, w))
+            .fold(0.0, f32::max)
+    };
     let bar_width = (width - name_width - role_width - 2.0 * spacing).max(BAR_MIN);
     for row in &block.rows {
         // BC-2955: the row's identity is its resource, not its place, which changes with the scores.
@@ -727,16 +735,7 @@ pub fn show(
                     } else if !minute {
                         // The word's column keeps the width of the longest word, so that the panel does not change
                         // width from one second to the next with the roles.
-                        let blank = egui::WidgetText::from(NOT_SATURATED_WORD)
-                            .into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Extend),
-                                f32::INFINITY,
-                                egui::TextStyle::Body,
-                            )
-                            .size()
-                            .x;
-                        ui.add_space(blank);
+                        ui.add_space(role_width);
                     }
                 });
             },
