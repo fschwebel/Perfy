@@ -3,6 +3,14 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.1074 - 2026-11-25
+
+- Now and Measurements: on a processor with two kinds of cores (performance and efficient cores, or full and compact
+  cores), the names of the core groups on the CPU heat strip no longer cover each other; a name too long for its
+  place is shortened and shows whole on hover.
+- Bottlenecks: each row of the Explain panel ends inside the panel. Measurements: a long "Not available" message on
+  the overview and a long core name on a per-core chart are shortened instead of running past their area.
+
 ## 0.2.1070 - 2026-11-25
 
 - The hardware report adds the sensors' readings of the last 10 minutes, the versions of PawnIO, the Ryzen Master SDK
