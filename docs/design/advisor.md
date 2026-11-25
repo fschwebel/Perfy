@@ -462,7 +462,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   not applicable and says why: "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no core preference,
   so there is nothing to set. Confidence high: its only core chiplet has 96 MiB of L3, read from Windows." An X3D
   name with neither gives insufficient evidence ("This processor is not in Perfy's CPU table, and Windows did not
-  report the L3 cache size of each core chiplet: which cores have V-Cache is not known."). Only one V-Cache CCD of two runs the configuration
+  report the L3 cache size of each core chiplet: which cores have V-Cache is not known."). When Windows did report the
+  sizes and none reaches 64 MiB, the text says what was read ("... and Windows reports 32 MiB of L3 on each core
+  chiplet (CCD): no core chiplet with 3D V-Cache, so which cores have V-Cache is not known."; item 440); the
+  "did not report" text stays for sizes that are absent or do not parse. Only one V-Cache CCD of two runs the configuration
   check, with this machine's texts unchanged.
 - No V-Cache (CS-C6, cpu-support.md §7.1, §8.3): a processor whose name has no X3D model is not applicable under the
   title "Core placement for games" ("Nothing to set: the AMD driver and power plan settings that keep games on one

@@ -327,7 +327,7 @@ fn d5_takes_the_measured_layout_of_a_model_outside_the_table() {
 
 #[test]
 fn d5_lacks_evidence_for_an_unknown_x3d_without_l3_sizes() {
-    for l3 in [None, Some("-1"), Some("lots"), Some("33554432")] {
+    for l3 in [None, Some("-1"), Some("lots")] {
         let mut pairs = vec![("cpu.name", "AMD Ryzen 5 1234X3D")];
         if let Some(v) = l3 {
             pairs.push(("cpu.pkg0.ccd0.l3_bytes", v));
@@ -340,7 +340,69 @@ fn d5_lacks_evidence_for_an_unknown_x3d_without_l3_sizes() {
                 "the CCD layout of 1234X3D (not in the CPU facts table, and no L3 size per CCD in the inventory)"
             ]
         );
+        assert!(
+            item.summary.contains("did not report the L3 cache size"),
+            "{l3:?}: {}",
+            item.summary
+        );
+        no_problems(&item);
     }
+}
+
+#[test]
+fn d5_says_the_l3_sizes_read_when_they_show_no_v_cache() {
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &["33554432", "33554432"],
+            "Windows reports 32 MiB of L3 on each core chiplet (CCD): no core chiplet with 3D V-Cache",
+        ),
+        (
+            &["33554432"],
+            "Windows reports 32 MiB of L3 on its only core chiplet (CCD): no core chiplet with 3D V-Cache",
+        ),
+        (
+            &["33554432", "16777216"],
+            "Windows reports L3 sizes of 32 MiB, 16 MiB on its core chiplets (CCDs): no core chiplet with 3D \
+             V-Cache",
+        ),
+    ];
+    for (sizes, expected) in cases {
+        let keys = ["cpu.pkg0.ccd0.l3_bytes", "cpu.pkg0.ccd1.l3_bytes"];
+        let mut pairs = vec![("cpu.name", "AMD Ryzen 5 1234X3D")];
+        pairs.extend(keys.iter().copied().zip(sizes.iter().copied()));
+        let item = d5(Inv(Some(&snap(&pairs))), &[], Timestamp::from_secs(NOW));
+        assert_eq!(item.state, State::InsufficientEvidence, "{sizes:?}");
+        assert!(
+            item.summary.contains(expected),
+            "{sizes:?}: {}",
+            item.summary
+        );
+        assert!(!item.summary.contains("did not report"), "{}", item.summary);
+        assert!(
+            item.missing
+                .iter()
+                .all(|m| m.contains("shows no V-Cache layout") && !m.contains("no L3 size")),
+            "{:?}",
+            item.missing
+        );
+        assert!(item.inventory_keys().any(|k| k == "cpu.pkg0.ccd0.l3_bytes"));
+        no_problems(&item);
+    }
+}
+
+#[test]
+fn d5_keeps_the_v_cache_card_of_a_measured_v_cache_ccd() {
+    let s = snap(&[
+        ("cpu.name", "AMD Ryzen 5 1234X3D"),
+        ("cpu.pkg0.ccd0.l3_bytes", "100663296"),
+    ]);
+    let item = d5(Inv(Some(&s)), &[], Timestamp::from_secs(NOW));
+    assert_eq!(item.state, State::NotApplicable);
+    assert!(
+        item.summary.starts_with("V-Cache is on every core"),
+        "{}",
+        item.summary
+    );
 }
 
 #[test]

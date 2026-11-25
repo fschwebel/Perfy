@@ -3656,12 +3656,12 @@ fn d5_takes_no_ccd_under_64_mib_of_l3_for_v_cache() {
             ("cpu.pkg0.ccd1.l3_bytes", ccd1),
         ];
         let item = d5(Inv(Some(&snap(&pairs))), &[], Timestamp::from_secs(NOW));
-        assert_eq!(
-            item.missing,
-            [
-                "the CCD layout of 1234X3D (not in the CPU facts table, and no L3 size per CCD in the inventory)"
-            ],
-            "{ccd0} {ccd1}"
+        assert_eq!(item.missing.len(), 1, "{ccd0} {ccd1}");
+        assert!(
+            item.missing[0].contains("Windows reports")
+                && item.missing[0].contains("shows no V-Cache layout"),
+            "{ccd0} {ccd1}: {:?}",
+            item.missing
         );
     }
 }

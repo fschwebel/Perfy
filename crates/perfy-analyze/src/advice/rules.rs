@@ -3030,9 +3030,8 @@ pub const GAME_BAR_INSTALL_STEP: &str = "Install the Xbox Game Bar from the Micr
                                           processors asks for it with Game Mode, and reports say the V-Cache driver \
                                           uses it to detect games.";
 
-/// The V-Cache layout that the inventory's L3 size per CCD of package 0 (`cpu.pkg0.ccdC.l3_bytes`) shows, with the
-/// sizes; `None` when the sizes are not written, do not parse, or show no V-Cache layout of one or two CCDs.
-fn measured_vcache(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(VCache, Vec<u64>)> {
+/// The inventory keys and sizes of the L3 per CCD of package 0; `None` when no size is written or one does not parse.
+fn l3_per_ccd<'a>(inv: Inv<'a>) -> Option<(Vec<&'a str>, Vec<u64>)> {
     let keys: Vec<&str> = inv
         .keys_with_prefix("cpu.pkg0.ccd")
         .into_iter()
@@ -3042,6 +3041,35 @@ fn measured_vcache(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(VCache, Vec<u64>
     for k in &keys {
         sizes.push(inv.get(k).and_then(value::count)?);
     }
+    (!sizes.is_empty()).then_some((keys, sizes))
+}
+
+/// The L3 sizes that Windows reported, for D5's text when they show no V-Cache layout: "32 MiB of L3 on each core
+/// chiplet (CCD)", "32 MiB of L3 on its only core chiplet (CCD)" or the sizes listed.
+fn l3_read_text(sizes: &[u64]) -> String {
+    let mib: Vec<u64> = sizes
+        .iter()
+        .map(|b| b.checked_div(MIB).unwrap_or(0))
+        .collect();
+    match mib.as_slice() {
+        [one] => format!("{one} MiB of L3 on its only core chiplet (CCD)"),
+        [first, rest @ ..] if rest.iter().all(|m| m == first) => {
+            format!("{first} MiB of L3 on each core chiplet (CCD)")
+        }
+        _ => {
+            let list: Vec<String> = mib.iter().map(|m| format!("{m} MiB")).collect();
+            format!(
+                "L3 sizes of {} on its core chiplets (CCDs)",
+                list.join(", ")
+            )
+        }
+    }
+}
+
+/// The V-Cache layout that the inventory's L3 size per CCD of package 0 (`cpu.pkg0.ccdC.l3_bytes`) shows, with the
+/// sizes; `None` when the sizes are not written, do not parse, or show no V-Cache layout of one or two CCDs.
+fn measured_vcache(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(VCache, Vec<u64>)> {
+    let (keys, sizes) = l3_per_ccd(inv)?;
     let layout = match sizes.as_slice() {
         [one] if *one >= VCACHE_L3_MIN => VCache::OnlyCcd,
         [a, b] if a == b && *a >= VCACHE_L3_MIN => VCache::EveryCcd,
@@ -3138,6 +3166,33 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         return g.finish(item);
     }
     if layout != Some(VCache::OneOfTwo) {
+        // 440: sizes that were read but show no V-Cache layout are said as read; "not reported" stays for sizes that
+        // are absent or do not parse.
+        if let Some((keys, sizes)) = l3_per_ccd(inv) {
+            let read = l3_read_text(&sizes);
+            let no_vcache = sizes.iter().all(|b| *b < VCACHE_L3_MIN);
+            g.missing.push(format!(
+                "the CCD layout of {token} (not in the CPU facts table; Windows reports {read}, which {})",
+                if no_vcache {
+                    "shows no V-Cache layout"
+                } else {
+                    "is not a layout Perfy knows"
+                }
+            ));
+            for k in keys {
+                g.note(k);
+            }
+            item.summary = format!(
+                "This processor is not in Perfy's CPU table, and Windows reports {read}: {}, so which cores have \
+                 V-Cache is not known.",
+                if no_vcache {
+                    "no core chiplet with 3D V-Cache"
+                } else {
+                    "a layout of core chiplets Perfy does not recognise"
+                }
+            );
+            return g.finish(item);
+        }
         g.missing.push(format!(
             "the CCD layout of {token} (not in the CPU facts table, and no L3 size per CCD in the inventory)"
         ));
