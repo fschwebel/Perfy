@@ -149,6 +149,57 @@ fn core_ultra_285k() -> Cpu {
     }
 }
 
+/// Core i5-1235U: 2 P-cores with 2 threads each and 2 clusters of 4 E-cores; the group "P-cores" is 30 points of
+/// cells under a name about 44 points wide (BC-3249).
+fn i5_1235u() -> Cpu {
+    Cpu {
+        name: "i5-1235U",
+        vendor: "GenuineIntel",
+        groups: vec![
+            Group {
+                kind: "p_cores",
+                l3_mib: 12,
+                cores: cores_of(0, 2, 2),
+            },
+            Group {
+                kind: "e_cluster",
+                l3_mib: 12,
+                cores: cores_of(4, 4, 1),
+            },
+            Group {
+                kind: "e_cluster",
+                l3_mib: 12,
+                cores: cores_of(8, 4, 1),
+            },
+        ],
+        labels: vec!["P-cores", "E-cores 1", "E-cores 2"],
+        hover: (5, "CPU 5 (E-core 3, cluster 1): "),
+    }
+}
+
+/// Ryzen 5 8500G: 2 full cores and 4 compact cores, 2 threads each, in two efficiency classes; "Core group 0" is
+/// about 75 points wide over 30 points of cells (BC-3249).
+fn ryzen_8500g() -> Cpu {
+    Cpu {
+        name: "Ryzen 5 8500G",
+        vendor: "AuthenticAMD",
+        groups: vec![
+            Group {
+                kind: "p_cores",
+                l3_mib: 16,
+                cores: cores_of(0, 2, 2),
+            },
+            Group {
+                kind: "e_cluster",
+                l3_mib: 16,
+                cores: cores_of(4, 4, 2),
+            },
+        ],
+        labels: vec!["Core group 0", "Core group 1"],
+        hover: (5, "CPU 5 (Core group 1 core 2, SMT 1): "),
+    }
+}
+
 fn amd(
     name: &'static str,
     kind: &'static str,
@@ -179,6 +230,8 @@ fn fixtures() -> Vec<Cpu> {
         i9_13900k(),
         i5_12400(),
         core_ultra_285k(),
+        i5_1235u(),
+        ryzen_8500g(),
         amd(
             "Ryzen 7 7700X",
             "cores",

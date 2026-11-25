@@ -3,7 +3,8 @@
 //!
 //! - Now ([`now`]): one 14 x 14-point cell per logical processor, grouped per CCD under a "CCD 0" label, one column
 //!   per core with the SMT siblings stacked. The groups wrap to the width the strip is given, and a group wider
-//!   than it wraps its cores (PG-08). Each cell is an AccessKit node (`CPU 11: load`).
+//!   than it wraps its cores (PG-08). A group is at least as wide as its name, which is a label node (BC-3249).
+//!   Each cell is an AccessKit node (`CPU 11: load`).
 //! - History ([`history`]): one row per logical processor in the order CCD > core > SMT, a 1-point separator between
 //!   CCDs, a row-group label ("CCD 0", "cores 0–7") per CCD left of the cells, and one column per query column,
 //!   placed by the caller under the chart's time axis. The cells are an image built once per answer
@@ -89,6 +90,8 @@ pub const NOW_CELL: f32 = 14.0;
 pub const NOW_GAP: f32 = 2.0;
 /// Height of the "CCD 0" label above each Now group.
 pub const NOW_LABEL: f32 = 16.0;
+/// Size of the font of the Now groups' names.
+pub const NOW_LABEL_SIZE: f32 = 12.0;
 /// Space between two Now groups.
 pub const NOW_GROUP_GAP: f32 = 14.0;
 /// Space between two rows of Now groups, and between the rows of cores of a group that wraps (PG-08).
@@ -107,8 +110,10 @@ pub struct NowLayout {
 /// The Now layout of `t` within `max_width` points (PG-08): the groups left to right, each with one column per core
 /// and one row per SMT rank, and its label above it. A group that does not fit beside the previous ones starts a new
 /// row of groups; a group wider than `max_width` wraps its cores in rows of as many columns as fit, at least one.
-/// `f32::INFINITY` lays every group in one row.
-pub fn now_layout(t: &Topology, max_width: f32) -> NowLayout {
+/// `f32::INFINITY` lays every group in one row. `names` gives the width of each group's name ([`now_names`]): a
+/// group is at least as wide as its name, at most `max_width` (BC-3249: placed by its cells' width alone, "P-cores"
+/// over two cores ran into the next group's name).
+pub fn now_layout(t: &Topology, max_width: f32, names: &[NowName]) -> NowLayout {
     let step = NOW_CELL + NOW_GAP;
     let max_width = if max_width.is_nan() {
         f32::INFINITY
@@ -129,7 +134,11 @@ pub fn now_layout(t: &Topology, max_width: f32) -> NowLayout {
         let columns = ccd.cores.len().min(fit);
         let per_row = columns.max(1);
         let core_rows = ccd.cores.len().div_ceil(per_row);
-        let width = (columns as f32 * step - NOW_GAP).max(0.0);
+        let name = names
+            .iter()
+            .find(|n| n.group == (ccd.package, ccd.ccd))
+            .map_or(0.0, |n| n.room(max_width));
+        let width = (columns as f32 * step - NOW_GAP).max(0.0).max(name);
         // One row of cores: its SMT ranks and the gap to the next row of cores.
         let block = ranks as f32 * step + NOW_ROW_GAP;
         let height = NOW_LABEL + (core_rows as f32 * block - NOW_ROW_GAP - NOW_GAP).max(0.0);
@@ -166,8 +175,69 @@ pub fn now_layout(t: &Topology, max_width: f32) -> NowLayout {
     layout
 }
 
+/// The name of a Now group and its width in the strip's font.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NowName {
+    /// The group, as (package, group).
+    pub group: (u16, u16),
+    /// Its name: "P-cores", "E-cores 2", "CCD 0 (V-Cache)".
+    pub text: String,
+    /// Its width in points.
+    pub width: f32,
+}
+
+impl NowName {
+    /// The room of the name in a strip `max_width` points wide: its width, at most `max_width`; none for a width
+    /// that is not a number.
+    pub fn room(&self, max_width: f32) -> f32 {
+        if self.width.is_finite() {
+            self.width.max(0.0).min(max_width.max(0.0))
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The names of the groups of `t` as the Now strip draws them, measured in its font; none on a CPU of one group
+/// of all cores, which is no level to name.
+pub fn now_names(ui: &Ui, t: &Topology) -> Vec<NowName> {
+    if t.is_single_group() {
+        return Vec::new();
+    }
+    let font = FontId::proportional(NOW_LABEL_SIZE);
+    ui.ctx().fonts_mut(|f| {
+        t.ccds
+            .iter()
+            .map(|c| {
+                let text = t.label(c.package, c.ccd);
+                let width = f
+                    .layout_no_wrap(text.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                NowName {
+                    group: (c.package, c.ccd),
+                    text,
+                    width,
+                }
+            })
+            .collect()
+    })
+}
+
+/// The accessible name of the node of a Now group's name: "Heat strip: P-cores", distinct from the group table's
+/// row "P-cores".
+pub fn now_name_node(name: &str) -> String {
+    format!("Heat strip: {name}")
+}
+
+/// The width of the Now strip of `t` with its groups in one row: what it needs to stand beside its scale.
+pub fn now_width(ui: &Ui, t: &Topology) -> f32 {
+    now_layout(t, f32::INFINITY, &now_names(ui, t)).size.x
+}
+
 /// Draws the Now layout. `cell_of` gives each logical processor's cell and its hover text ("CPU 11 (CCD 0 core 5,
-/// SMT 1): 87 %, effective clock 5.08 GHz, not parked"); an empty hover text shows the position only.
+/// SMT 1): 87 %, effective clock 5.08 GHz, not parked"); an empty hover text shows the position only. Each group's
+/// name is a label node; a name wider than the strip is cut with an ellipsis and whole on hover.
 pub fn now(
     ui: &mut Ui,
     t: &Topology,
@@ -175,24 +245,35 @@ pub fn now(
     cell_of: impl Fn(&Logical) -> (Cell, String),
 ) -> Response {
     // PG-08: the groups wrap to the width left in the card (24 cores in five groups take 430 points in one row).
-    let layout = now_layout(t, ui.available_width());
+    let max_width = ui.available_width();
+    let names = now_names(ui, t);
+    let layout = now_layout(t, max_width, &names);
     let (rect, response) = ui.allocate_exact_size(layout.size, Sense::hover());
     let painter = ui.painter_at(rect.expand(1.0));
     let ink = ui.visuals().text_color();
-    // One group of all cores is no level to name: the label space stays, the label is not drawn.
-    let labelled = if t.is_single_group() {
-        &[][..]
-    } else {
-        &layout.labels[..]
-    };
-    for ((package, ccd), offset) in labelled {
-        painter.text(
-            rect.min + *offset,
-            egui::Align2::LEFT_TOP,
-            t.label(*package, *ccd),
-            FontId::proportional(12.0),
-            ink,
-        );
+    let font = FontId::proportional(NOW_LABEL_SIZE);
+    // One group of all cores is no level to name: the label space stays, no name is drawn (`now_names`).
+    for ((package, ccd), offset) in &layout.labels {
+        let Some(name) = names.iter().find(|n| n.group == (*package, *ccd)) else {
+            continue;
+        };
+        let room = name.room(max_width);
+        let shown = if name.width > room {
+            ui.ctx()
+                .fonts_mut(|f| crate::ui::lanes::elide(f, &name.text, room, &font))
+        } else {
+            name.text.clone()
+        };
+        let galley = painter.layout_no_wrap(shown.clone(), font.clone(), ink);
+        let at = rect.min + *offset;
+        let area = Rect::from_min_size(at, vec2(galley.size().x, galley.size().y.min(NOW_LABEL)));
+        painter.galley(at, galley, ink);
+        let id = ui.scope_id().with(("heat-strip-now-name", *package, *ccd));
+        let r = ui.interact(area, id, Sense::hover());
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, true, now_name_node(&name.text)));
+        if shown != name.text {
+            r.on_hover_text(&name.text);
+        }
     }
     for (logical, offset) in &layout.cells {
         let cell_rect = Rect::from_min_size(rect.min + *offset, Vec2::splat(NOW_CELL));
@@ -288,6 +369,38 @@ pub fn history_label_lines(t: &Topology) -> Vec<String> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// The band of each group's label in the History strip, in strip order: the group, the top of its first row and the
+/// height down to the next group's first row (to the strip's bottom for the last group).
+pub fn history_label_bands(t: &Topology) -> Vec<((u16, u16), f32, f32)> {
+    let (rows, height) = history_rows(t);
+    let tops: Vec<((u16, u16), f32)> = t
+        .ccds
+        .iter()
+        .filter_map(|c| {
+            let group = (c.package, c.ccd);
+            rows.iter()
+                .find(|(l, _)| (l.package, l.ccd) == group)
+                .map(|(_, y)| (group, *y))
+        })
+        .collect();
+    tops.iter()
+        .enumerate()
+        .map(|(i, (group, y))| {
+            let end = tops.get(i + 1).map_or(height, |(_, next)| *next);
+            (*group, *y, (end - y).max(0.0))
+        })
+        .collect()
+}
+
+/// The number of lines `line` points high that fit in a band `band` points high (half a point of slack for the
+/// rounding of positions); none for a line height that is not a positive number.
+pub fn lines_that_fit(band: f32, line: f32) -> usize {
+    if line.is_nan() || line <= 0.0 || !band.is_finite() {
+        return 0;
+    }
+    ((band + 0.5) / line).floor().max(0.0) as usize
 }
 
 /// The room between a row-group label and the cells, in points (the lanes' gap before their plot).
@@ -386,30 +499,39 @@ pub fn history(
     let text_colour = ui.visuals().text_color();
     let label_painter = ui.painter_at(Rect::from_x_y_ranges(
         rect.left()..=cells_x.min.max(rect.left()),
-        rect.y_range().expand(16.0),
+        rect.y_range().expand(1.0),
     ));
     let font = FontId::proportional(12.0);
     let room = cells_x.min - rect.left() - LABEL_GAP;
-    // The labels cut to their room, with the place and the whole text of each one that was cut.
+    let line = ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap("0".to_owned(), font.clone(), text_colour)
+            .size()
+            .y
+    });
+    // The labels cut to their room, with the place and the whole text of each one that was cut. BC-3249: a label
+    // keeps the lines that fit its group's height, so that it never runs into the next group's label (an E-core
+    // cluster of 4 rows is 17 points high, its two lines about 30).
     let mut cut: Vec<(Rect, String)> = Vec::new();
-    for ccd in &t.ccds {
-        if let Some((_, y)) = rows
-            .iter()
-            .find(|(l, _)| (l.package, l.ccd) == (ccd.package, ccd.ccd))
-        {
-            let whole = group_label_in(t, ccd);
-            let shown: Vec<String> = ui.ctx().fonts_mut(|f| {
-                whole
-                    .lines()
-                    .map(|line| crate::ui::lanes::elide(f, line, room, &font))
-                    .collect()
-            });
-            let shown = shown.join("\n");
-            let galley = label_painter.layout_no_wrap(shown.clone(), font.clone(), text_colour);
-            let at = rect.min + vec2(0.0, *y);
-            if shown != whole {
-                cut.push((Rect::from_min_size(at, galley.size()), whole));
-            }
+    for (group, y, band) in history_label_bands(t) {
+        let Some(ccd) = t.ccds.iter().find(|c| (c.package, c.ccd) == group) else {
+            continue;
+        };
+        let whole = group_label_in(t, ccd);
+        let fit = lines_that_fit(band, line);
+        let shown: Vec<String> = ui.ctx().fonts_mut(|f| {
+            whole
+                .lines()
+                .take(fit)
+                .map(|l| crate::ui::lanes::elide(f, l, room, &font))
+                .collect()
+        });
+        let shown = shown.join("\n");
+        let at = rect.min + vec2(0.0, y);
+        if shown != whole {
+            cut.push((Rect::from_min_size(at, vec2(room.max(0.0), band)), whole));
+        }
+        if !shown.is_empty() {
+            let galley = label_painter.layout_no_wrap(shown, font.clone(), text_colour);
             label_painter.galley(at, galley, text_colour);
         }
     }
@@ -576,7 +698,7 @@ mod tests {
 
     #[test]
     fn now_cells_stack_smt_siblings_in_one_column_per_core() {
-        let layout = now_layout(&topology(), f32::INFINITY);
+        let layout = now_layout(&topology(), f32::INFINITY, &[]);
         assert_eq!(layout.cells.len(), 32);
         assert_eq!(layout.labels.len(), 2);
         let at = |lp: u16| {
@@ -646,8 +768,9 @@ mod tests {
                 .flat_map(|k| k.lps.iter().copied())
                 .collect();
             want.sort_unstable();
+            let (_, names) = label_widths(&t);
             for width in (200..=2000).step_by(50).map(|w| w as f32) {
-                let layout = now_layout(&t, width);
+                let layout = now_layout(&t, width, &names);
                 let at = format!("{name} at {width}");
                 let mut drawn: Vec<u16> = layout.cells.iter().map(|(l, _)| l.lp).collect();
                 drawn.sort_unstable();
@@ -675,12 +798,16 @@ mod tests {
                         );
                     }
                 }
-                // Each group from its label's corner to its last cell.
+                // Each group from its label's corner to its last cell, its whole name included (BC-3249).
                 let groups: Vec<(u16, Rect)> = layout
                     .labels
                     .iter()
-                    .map(|((_, ccd), p)| {
-                        let label = Rect::from_min_size(pos2(p.x, p.y), vec2(1.0, NOW_LABEL));
+                    .map(|((package, ccd), p)| {
+                        let named = names
+                            .iter()
+                            .find(|n| n.group == (*package, *ccd))
+                            .map_or(1.0, |n| n.width);
+                        let label = Rect::from_min_size(pos2(p.x, p.y), vec2(named, NOW_LABEL));
                         let extent = layout
                             .cells
                             .iter()
@@ -701,6 +828,235 @@ mod tests {
         }
     }
 
+    /// A topology of `groups`, each `(kind, L3 MiB, cores, logical processors per core)`, numbered in order, with
+    /// the inventory facts of `vendor` (cpu-support.md §5.2), so that its groups carry their real names.
+    fn topology_with(vendor: &str, groups: &[(&str, u64, u16, u16)]) -> Topology {
+        let shape: Vec<(u16, u16)> = groups.iter().map(|g| (g.2, g.3)).collect();
+        let mut items = vec![("cpu.vendor".to_owned(), vendor.to_owned())];
+        for (n, (kind, l3, ..)) in groups.iter().enumerate() {
+            items.push((format!("cpu.pkg0.ccd{n}.kind"), (*kind).to_owned()));
+            items.push((format!("cpu.pkg0.ccd{n}.l3_bytes"), (l3 << 20).to_string()));
+        }
+        let facts = crate::ui::cpu_view::CpuFacts::from_items(
+            items.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        let vcache = groups
+            .iter()
+            .position(|g| g.1 == 96)
+            .and_then(|g| u16::try_from(g).ok());
+        topology_of(&shape).with_facts(facts, vcache)
+    }
+
+    /// Parts whose group names are wider than their groups' cells: two P-cores with two threads each ("P-cores"
+    /// over 30 points), a cluster of two low-power E-cores last, AMD groups of compact cores ("Core group 0" over
+    /// two or four cores), V-Cache CCDs of six cores, and the i9-13900K and the Core Ultra 9 285K of the fixtures.
+    fn named_topologies() -> Vec<(&'static str, Topology)> {
+        let (intel, amd) = ("GenuineIntel", "AuthenticAMD");
+        vec![
+            (
+                "two P-cores and two E-core clusters",
+                topology_with(
+                    intel,
+                    &[
+                        ("p_cores", 12, 2, 2),
+                        ("e_cluster", 12, 4, 1),
+                        ("e_cluster", 12, 4, 1),
+                    ],
+                ),
+            ),
+            (
+                "six P-cores, two E-core clusters and two low-power E-cores",
+                topology_with(
+                    intel,
+                    &[
+                        ("p_cores", 24, 6, 2),
+                        ("e_cluster", 24, 4, 1),
+                        ("e_cluster", 24, 4, 1),
+                        ("e_cluster", 24, 2, 1),
+                    ],
+                ),
+            ),
+            (
+                "i9-13900K",
+                topology_with(
+                    intel,
+                    &[
+                        ("p_cores", 36, 8, 2),
+                        ("e_cluster", 36, 4, 1),
+                        ("e_cluster", 36, 4, 1),
+                        ("e_cluster", 36, 4, 1),
+                        ("e_cluster", 36, 4, 1),
+                    ],
+                ),
+            ),
+            (
+                "Core Ultra 9 285K",
+                topology_with(
+                    intel,
+                    &[
+                        ("p_cores", 36, 8, 1),
+                        ("e_cluster", 36, 4, 1),
+                        ("e_cluster", 36, 4, 1),
+                        ("e_cluster", 36, 4, 1),
+                        ("e_cluster", 36, 4, 1),
+                    ],
+                ),
+            ),
+            (
+                "two full cores and four compact cores",
+                topology_with(amd, &[("p_cores", 16, 2, 2), ("e_cluster", 16, 4, 2)]),
+            ),
+            (
+                "four full cores and eight compact cores",
+                topology_with(amd, &[("p_cores", 16, 4, 2), ("e_cluster", 8, 8, 2)]),
+            ),
+            (
+                "two V-Cache CCDs of six cores",
+                topology_with(amd, &[("ccd", 96, 6, 2), ("ccd", 96, 6, 2)]),
+            ),
+            (
+                "one V-Cache CCD of six cores",
+                topology_with(amd, &[("ccd", 96, 6, 2), ("ccd", 32, 6, 2)]),
+            ),
+        ]
+    }
+
+    /// A group, its name and the name's width.
+    type Measured = ((u16, u16), String, f32);
+
+    /// The width of each group label of `t` in the Now strip's font, measured here with the window's embedded fonts,
+    /// and the names [`now_names`] gives the layout.
+    fn label_widths(t: &Topology) -> (Vec<Measured>, Vec<NowName>) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::ui::fonts::embedded());
+        let mut out = (Vec::new(), Vec::new());
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            out.0 = t
+                .ccds
+                .iter()
+                .map(|c| {
+                    let text = t.label(c.package, c.ccd);
+                    let width = ctx.fonts_mut(|f| {
+                        f.layout_no_wrap(text.clone(), FontId::proportional(12.0), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    ((c.package, c.ccd), text, width)
+                })
+                .collect();
+            out.1 = now_names(ui, t);
+        });
+        output.textures_delta.clear();
+        out
+    }
+
+    /// BC-3249: at every width from 200 to 2 000 points, each group's name is drawn whole inside the strip (none cut
+    /// at its edge) and clear of the other groups' names and cells. Before, a name was placed at its group's left
+    /// edge without its width: "P-cores" over two cores ran into "E-cores 1", "Core group 0" over two cores into
+    /// "Core group 1", and the last cluster's "E-cores 3" over two cores was cut at the strip's edge.
+    #[test]
+    fn each_group_name_is_whole_and_clear_of_the_other_groups_at_any_width() {
+        let cell = |o: Vec2| Rect::from_min_size(pos2(o.x, o.y), Vec2::splat(NOW_CELL));
+        for (name, t) in named_topologies() {
+            let (widths, names) = label_widths(&t);
+            for width in (200..=2000).step_by(50).map(|w| w as f32) {
+                let layout = now_layout(&t, width, &names);
+                let at = format!("{name} at {width}");
+                let labels: Vec<((u16, u16), &str, Rect)> = layout
+                    .labels
+                    .iter()
+                    .filter_map(|(g, p)| {
+                        let (_, text, w) = widths.iter().find(|(c, ..)| c == g)?;
+                        Some((
+                            *g,
+                            text.as_str(),
+                            Rect::from_min_size(pos2(p.x, p.y), vec2(*w, NOW_LABEL)),
+                        ))
+                    })
+                    .collect();
+                assert_eq!(labels.len(), t.ccds.len(), "{at}: one name per group");
+                for (g, text, r) in &labels {
+                    assert!(
+                        r.max.x <= layout.size.x + 0.5 && r.max.x <= width + 0.5,
+                        "{at}: {text:?} {r:?} is cut at the strip's edge ({} wide)",
+                        layout.size.x
+                    );
+                    for (h, other, o) in &labels {
+                        assert!(
+                            h == g
+                                || r.intersect(*o).width() <= 0.0
+                                || r.intersect(*o).height() <= 0.0,
+                            "{at}: {text:?} {r:?} over {other:?} {o:?}"
+                        );
+                    }
+                    for (l, o) in layout
+                        .cells
+                        .iter()
+                        .filter(|(l, _)| (l.package, l.ccd) != *g)
+                    {
+                        let c = cell(*o);
+                        assert!(
+                            r.intersect(c).width() <= 0.0 || r.intersect(c).height() <= 0.0,
+                            "{at}: {text:?} {r:?} over CPU {} {c:?}",
+                            l.lp
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rectangles of the nodes named `name` in a Now strip of `t` drawn `width` points wide.
+    fn drawn_names(t: &Topology, width: f32) -> Vec<(String, Rect)> {
+        let p = profile();
+        let shown = t.clone();
+        let mut h = Harness::builder()
+            .with_size(vec2(width, 400.0))
+            .with_pixels_per_point(1.0)
+            .build_ui(move |ui| {
+                ui.ctx().set_fonts(crate::ui::fonts::embedded());
+                now(ui, &shown, &p, |_| (Cell::Load(50.0), String::new()));
+            });
+        h.run();
+        t.ccds
+            .iter()
+            .flat_map(|c| {
+                let text = t.label(c.package, c.ccd);
+                h.query_all_by_label(&now_name_node(&text))
+                    .map(|n| (text.clone(), n.rect()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// BC-3249: each group's name is a label node, clear of the next one, inside the strip; in a strip narrower than
+    /// a name, the name is cut with an ellipsis to the strip's width and keeps its whole text in its accessible name.
+    #[test]
+    fn each_drawn_group_name_is_a_label_node_and_a_long_one_is_cut_to_the_strip() {
+        let t = topology_with(
+            "AuthenticAMD",
+            &[("p_cores", 16, 2, 2), ("e_cluster", 16, 4, 2)],
+        );
+        let wide = drawn_names(&t, 600.0);
+        let names: Vec<&str> = wide.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Core group 0", "Core group 1"]);
+        assert!(
+            wide[0].1.right() < wide[1].1.left(),
+            "{wide:?}: the names touch"
+        );
+        // A strip of about 50 points: each name is cut to it.
+        let narrow = drawn_names(&t, 66.0);
+        assert_eq!(narrow.len(), 2, "{narrow:?}");
+        for (name, r) in &narrow {
+            assert!(r.right() <= 66.0, "{name} {r:?} past the strip");
+        }
+        assert!(
+            narrow[0].1.bottom() <= narrow[1].1.top(),
+            "{narrow:?}: the second group is not under the first"
+        );
+    }
+
     /// PG-08: a group that does not fit beside the previous one starts a row under it; a group wider than the width
     /// wraps its cores, each core keeping its SMT siblings in one column; the i9-13900K's groups fit in one row of
     /// exactly 430 points.
@@ -715,14 +1071,14 @@ mod tests {
                 .map(|(_, o)| *o)
         };
         // Two CCDs of 8 cores at 200 points: CCD 1 under CCD 0.
-        let two = now_layout(&topology(), 200.0);
+        let two = now_layout(&topology(), 200.0, &[]);
         let below = NOW_LABEL + 2.0 * step - NOW_GAP + NOW_ROW_GAP;
         assert_eq!(
             (two.labels[1].1, at(&two, 16)),
             (vec2(0.0, below), Some(vec2(0.0, below + NOW_LABEL)))
         );
         // One group of 32 cores at 200 points: 12 columns; core 12 (CPU 24 and 25) starts the second row of cores.
-        let wide = now_layout(&topology_of(&[(32, 2)]), 200.0);
+        let wide = now_layout(&topology_of(&[(32, 2)]), 200.0, &[]);
         let second = NOW_LABEL + 2.0 * step + NOW_ROW_GAP;
         assert_eq!(
             (at(&wide, 24), at(&wide, 25), wide.size),
@@ -737,8 +1093,8 @@ mod tests {
         );
         // 24 cores in five groups: one row of 430 points, the fourth E-core cluster under the first group at 429.
         let intel = topology_of(&[(8, 2), (4, 1), (4, 1), (4, 1), (4, 1)]);
-        assert_eq!(now_layout(&intel, 430.0).size.x, 430.0);
-        assert_eq!(now_layout(&intel, 429.0).labels[4].1, vec2(0.0, below));
+        assert_eq!(now_layout(&intel, 430.0, &[]).size.x, 430.0);
+        assert_eq!(now_layout(&intel, 429.0, &[]).labels[4].1, vec2(0.0, below));
     }
 
     #[test]
@@ -863,6 +1219,89 @@ mod tests {
             caption_labels("column maximum, raw samples"),
             ["0\u{a0}%", "100\u{a0}% Load", "column maximum, raw samples"]
         );
+    }
+
+    /// BC-3249: the History strip's group labels keep the lines that fit their group's rows: no label covers
+    /// another and none runs out of the strip. Before, each label drew its two lines (about 30 points) whatever the
+    /// group's height: an E-core cluster of 4 rows is 17 points high, and its label ran into the next one.
+    #[test]
+    fn the_history_strip_labels_never_cover_each_other_and_stay_in_the_strip() {
+        for (name, t) in named_topologies() {
+            let shown = t.clone();
+            let mut h = Harness::builder()
+                .with_size(vec2(600.0, 400.0))
+                .with_pixels_per_point(1.0)
+                .build_ui(move |ui| {
+                    ui.ctx().set_fonts(crate::ui::fonts::embedded());
+                    let left = ui.max_rect().left() + 120.0;
+                    let image =
+                        HistoryImage::new(ui.ctx(), "strip", &shown, 8, |_, _| Cell::Load(50.0));
+                    history(
+                        ui,
+                        &shown,
+                        Rangef::new(left, left + 128.0),
+                        Rangef::new(left, left + 128.0),
+                        &image,
+                        "CPU heat strip",
+                        "",
+                    );
+                });
+            h.run();
+            let strip = h.get_by_label("CPU heat strip").rect();
+            let texts: Vec<(String, Rect)> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(s) => {
+                        Some((s.galley.text().to_owned(), s.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!texts.is_empty(), "{name}: no label drawn");
+            for (i, (a, ra)) in texts.iter().enumerate() {
+                assert!(
+                    ra.top() >= strip.top() - 1.0 && ra.bottom() <= strip.bottom() + 1.0,
+                    "{name}: {a:?} {ra:?} outside the strip {strip:?}"
+                );
+                for (b, rb) in texts.iter().skip(i + 1) {
+                    let common = ra.intersect(*rb);
+                    assert!(
+                        common.width() <= 0.0 || common.height() <= 0.0,
+                        "{name}: {a:?} {ra:?} over {b:?} {rb:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bands of the History labels run from each group's first row to the next group's, the last to the strip's
+    /// bottom; a band holds as many whole lines as fit.
+    #[test]
+    fn history_label_bands_end_at_the_next_group() {
+        let t = topology_of(&[(8, 2), (4, 1), (2, 1)]);
+        let (_, height) = history_rows(&t);
+        let bands = history_label_bands(&t);
+        let e = 4.0 * HISTORY_ROW + HISTORY_SEPARATOR;
+        assert_eq!(
+            bands,
+            vec![
+                ((0, 0), 0.0, 16.0 * HISTORY_ROW + HISTORY_SEPARATOR),
+                ((0, 1), 16.0 * HISTORY_ROW + HISTORY_SEPARATOR, e),
+                (
+                    (0, 2),
+                    16.0 * HISTORY_ROW + HISTORY_SEPARATOR + e,
+                    2.0 * HISTORY_ROW
+                ),
+            ]
+        );
+        assert_eq!(bands[2].1 + bands[2].2, height);
+        assert_eq!(lines_that_fit(17.0, 15.0), 1);
+        assert_eq!(lines_that_fit(29.6, 15.0), 2);
+        assert_eq!(lines_that_fit(8.0, 15.0), 0);
+        assert_eq!(lines_that_fit(f32::NAN, 15.0), 0);
+        assert_eq!(lines_that_fit(40.0, 0.0), 0);
     }
 
     #[test]

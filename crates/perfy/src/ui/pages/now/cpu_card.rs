@@ -1600,7 +1600,7 @@ fn strip(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
         });
     };
     // The scale stands beside the strip only when the strip fits in one row of groups beside it (PG-08).
-    let width = heat_strip::now_layout(&cpu.topology, f32::INFINITY).size.x;
+    let width = heat_strip::now_width(ui, &cpu.topology);
     if ui.available_width() >= width + 8.0 + CAPTION_WIDTH {
         ui.horizontal_top(|ui| {
             heat_strip::now(ui, &cpu.topology, profile, cell_of);

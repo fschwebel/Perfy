@@ -16956,3 +16956,30 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `os_image_names_name_the_wanted_processes_and_leave_the_others_out`.
 - **Instances**: 2026-11-25 (item 434): the GPU panel (fixed). Open: the AI card's `(PID n)` fallback, the Advice
   evidence label.
+
+### BC-3249 A painted text placed by its neighbour's size, not its own
+
+- **Class**: a painter writes a text (a group's name, a status, a word after a bar) at a place whose room comes from
+  something else: the cells under it, the rows beside it, a fixed column. A text longer or taller than that room
+  runs into the next text or is cut mid-word at a clip, and no check sees it: painted text is not an AccessKit node,
+  so the layout sweeps of BC-305 do not find it.
+- **Seen in**: item 442 (CPUs with two core types): the Now heat strip placed each group's name at the group's left
+  edge, the group's width set by its cells alone ("P-cores" over two cores, about 44 points over 30, ran into
+  "E-cores 1"); the Measurements strip drew each group's two lines (about 30 points) whatever the group's height (an
+  E-core cluster of 4 rows is 17 points), so on a part with 8 P-cores and 3 clusters of 4 E-cores each cluster's
+  second line covered the next cluster's name.
+- **Search**: `rg -n "painter\(\)\.text\(|painter\.text\(|\.galley\(|layout_no_wrap\(" crates/perfy/src/ui`; for
+  each text: is its room the measured size of this text, in both directions, or the size of something else? Is a
+  text wider than its room cut with an ellipsis and whole on hover?
+- **Prevention**: a slot is at least as wide as its measured text (`heat_strip::now_layout` takes the `NowName`
+  widths); a text keeps the lines that fit its band (`heat_strip::history_label_bands`, `lines_that_fit`); a text
+  that cannot fit is cut with `lanes::elide` and whole on hover. A painted name that stands for a group is also a
+  label node, so that `common::layout::faults` sees it.
+- **Regression test**: `perfy` `ui::widgets::heat_strip::tests`
+  `each_group_name_is_whole_and_clear_of_the_other_groups_at_any_width` (failed: "P-cores" [0-44.3] over
+  "E-cores 1" [44.0-99.6]), `each_drawn_group_name_is_a_label_node_and_a_long_one_is_cut_to_the_strip`,
+  `the_history_strip_labels_never_cover_each_other_and_stay_in_the_strip` (failed with every line drawn),
+  `history_label_bands_end_at_the_next_group`; `ui_cpu_families` with two more fixtures (2 P-cores with 2 threads
+  each, and 2 full and 4 compact AMD cores), whose group names the narrow-window sweep now checks.
+- **Instances**: 2026-11-25 (item 442): the Now heat strip's group names and the Measurements heat strip's
+  row-group labels (fixed).
