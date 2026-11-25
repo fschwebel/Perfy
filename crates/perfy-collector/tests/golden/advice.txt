@@ -2,15 +2,12 @@ Inputs (read-only):
   inventory snapshot of 2026-10-04T11:00:00Z (12 items)
   1 inventory change event since 2025-08-30T12:00:00Z
   memory over the last 7 days: 3600 s
-  SoC voltage over the last 30 days: no data
   disks with health series: 1
   drives with a stored write rate: 0; fill level on 0 drive-days of the last 90 days, long writes read on 0 of them (at most 180)
   primary network interface over the last 24 h: Wi-Fi; network episodes from the stored labels
   labels over the last 30 days: 0 labelled active seconds on 0 days, 0 sessions, 0 episodes
   cool-start clock of the CPU: no all-core run since 2026-09-04
   peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): no data
-  parked flags of the CCD without V-Cache during gaming sessions: no V-Cache CCD in the inventory, or no data
-  Windows game list for the misplaced games, while each had the foreground: no data
   System log: not read in the last 30 days (no reader, or nothing stored yet)
   platform facts: built in, as of 2026-10-03
   Drive health over the last 30 days: 0 drives with readings; Power settings (power mode and Energy saver over the last 24 h): no data; Wired network speed (link speed of the network adapters other than Wi-Fi over the last 24 h): 0 adapters; Free space on the Windows drive (free space of the disks over the last 24 h): 0 drives

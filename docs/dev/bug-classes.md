@@ -16758,9 +16758,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: item 432: the same report, an Intel PC.
 - **Search**: `perfy-collector` `advice_cmd::inputs_text`: the SoC voltage line (2323), the parked flags line (2445),
   the VRAM peaks line (2436) and the game list line (2453).
-- **Regression test**: none yet (found, not fixed: outside the track's crate).
+- **Regression test**: `perfy-collector` `tests/query_advice.rs` `an_intel_inventory_has_no_line_for_amd_only_inputs` (item 438).
 - **Instances**:
-  - 2026-11-24 (item 432): the four lines above (open).
+  - 2026-11-24 (item 432): the four lines above (fixed by item 438 for the three AMD-only lines; the VRAM peaks line applies to any GPU).
 
 ### BC-3225 A redaction claim that does not cover what the text holds
 
@@ -16872,3 +16872,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-collect` `providers::gpu::tests::the_unattributed_bytes_are_the_adapter_usage_minus_every_process`
   and the tests next to it.
 - **Instances**: 2026-11-25 (item 434): `gpu.vram.unattributed` added; `vram_others` of the AI sessions (open).
+
+### BC-3244 A line gated by the absence of data instead of by what the PC has
+
+- **Class**: a report line for an input is written whenever the inventory has no value, so a PC that cannot have the
+  input (an Intel PC and the SoC voltage of an AMD processor) reads "no data" for it, as if data were missing.
+- **Seen in**: item 432 (the hardware report on an Intel PC); fixed in item 438.
+- **Search**: `rg -n "no data" crates/perfy-collector/src/advice_cmd.rs crates/perfy-collector/src/workload_cmd.rs`:
+  each line of the Inputs paragraph is for an input every PC has, or is conditional on the store or the inventory.
+- **Prevention**: a line is gated by a fact the inventory states (vendor, V-Cache CCD), or by data having been read,
+  never by the absence of a value.
+- **Regression test**: `perfy-collector` `tests/query_advice.rs` `an_intel_inventory_has_no_line_for_amd_only_inputs`,
+  `an_inventory_without_a_processor_has_no_line_for_amd_only_inputs`,
+  `an_amd_inventory_keeps_the_soc_line_and_a_vcache_one_the_x3d_lines`.
+- **Instances**: 2026-11-25 (item 438): the SoC voltage, parked flags and game list lines (fixed; BC-3238's fourth line, the
+  VRAM peaks, applies to any GPU).

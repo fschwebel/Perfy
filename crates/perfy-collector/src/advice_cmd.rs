@@ -919,6 +919,40 @@ pub(crate) fn optional<T>(read: Result<T, String>) -> Result<Result<T, String>, 
     }
 }
 
+/// What the inventory says about the PC, for the Inputs lines that exist only for some PCs (BC-3238). Without an
+/// inventory the PC is unknown and nothing applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputsApply {
+    /// An AMD processor: its SoC voltage is an input.
+    amd: bool,
+    /// A CCD with V-Cache (`perfy_analyze::inventory::vcache_ccd`, as X3D-PLACEMENT finds it): the parked flags of the
+    /// other CCD and the Windows game list of the misplaced games are inputs.
+    vcache: bool,
+}
+
+impl InputsApply {
+    fn of(inventory: Option<&perfy_model::inventory::Snapshot>) -> InputsApply {
+        let Some(snapshot) = inventory else {
+            return InputsApply {
+                amd: false,
+                vcache: false,
+            };
+        };
+        let facts = MachineFacts::from_items(snapshot.items());
+        let mut ccds: Vec<EntityKey> = facts.ccd_l3.iter().map(|(e, _)| e.clone()).collect();
+        ccds.sort();
+        let kinds: Vec<Option<perfy_analyze::inventory::GroupKind>> = ccds
+            .iter()
+            .map(|e| facts.ccd_groups.get(e).and_then(|g| g.0))
+            .collect();
+        InputsApply {
+            amd: facts.cpu().vendor == Some(perfy_analyze::advice::cpus::CpuVendor::Amd),
+            // The classifier's own rule for the V-Cache CCD (a part with two core types has none).
+            vcache: perfy_analyze::inventory::vcache_group(&facts.l3_of(&ccds), &kinds).is_some(),
+        }
+    }
+}
+
 /// X3D-PLACEMENT: the share of GAME seconds with the CCD without V-Cache parked, from the stored `cpu.parked` flags
 /// of its logical processors over the most recent [`X3D_GAME_SECONDS_MAX`] GAME seconds, read one hour at a time.
 /// The V-Cache CCD is the one with the strictly largest L3 fact of the inventory
@@ -2319,12 +2353,17 @@ pub(crate) fn evaluate_bounded(
         ));
     }
     out.push_str(&stress_bound_line(stress_hours));
-    out.push_str(&format!(
-        "  SoC voltage over the last {SOC_DAYS} days: {}\n",
-        telemetry
-            .soc_voltage
-            .map_or("no data".to_owned(), |s| format!("{} s", s.seconds))
-    ));
+    // BC-3238: a line for an input the PC does not have (an AMD processor's SoC voltage, a V-Cache CCD's parked flags)
+    // is not written; data that was read is written whatever the inventory says.
+    let applies = InputsApply::of(inventory.as_ref());
+    if applies.amd || telemetry.soc_voltage.is_some() {
+        out.push_str(&format!(
+            "  SoC voltage over the last {SOC_DAYS} days: {}\n",
+            telemetry
+                .soc_voltage
+                .map_or("no data".to_owned(), |s| format!("{} s", s.seconds))
+        ));
+    }
     out.push_str(&format!(
         "  disks with health series: {}\n",
         telemetry.disks.len()
@@ -2441,32 +2480,34 @@ pub(crate) fn evaluate_bounded(
             Ok(n) => format!("{n} process{}", if n == 1 { "" } else { "es" }),
         }
     ));
-    out.push_str(&format!(
-        "  parked flags of the CCD without V-Cache during gaming sessions: {}\n",
-        match &x3d {
-            Err(e) => format!("read error ({e})"),
-            Ok(Some(x)) => format!("{}, {} s", x.other_ccd, x.seconds),
-            Ok(None) => "no V-Cache CCD in the inventory, or no data".to_owned(),
-        }
-    ));
-    out.push_str(&format!(
-        "  Windows game list for the misplaced games, while each had the foreground: {}\n",
-        match &listed {
-            Err(e) => format!("read error ({e})"),
-            Ok(Some(games)) if !games.is_empty() => games
-                .iter()
-                .take(workload_rules::GAMES_LISTED_SHOWN)
-                .map(|g| {
-                    format!(
-                        "{} listed {} s, not listed {} s",
-                        g.image, g.listed, g.not_listed
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-            Ok(_) => "no data".to_owned(),
-        }
-    ));
+    if applies.vcache || matches!(x3d, Ok(Some(_))) {
+        out.push_str(&format!(
+            "  parked flags of the CCD without V-Cache during gaming sessions: {}\n",
+            match &x3d {
+                Err(e) => format!("read error ({e})"),
+                Ok(Some(x)) => format!("{}, {} s", x.other_ccd, x.seconds),
+                Ok(None) => "no data".to_owned(),
+            }
+        ));
+        out.push_str(&format!(
+            "  Windows game list for the misplaced games, while each had the foreground: {}\n",
+            match &listed {
+                Err(e) => format!("read error ({e})"),
+                Ok(Some(games)) if !games.is_empty() => games
+                    .iter()
+                    .take(workload_rules::GAMES_LISTED_SHOWN)
+                    .map(|g| {
+                        format!(
+                            "{} listed {} s, not listed {} s",
+                            g.image, g.listed, g.not_listed
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                Ok(_) => "no data".to_owned(),
+            }
+        ));
+    }
     // G-01: what the System-log reader covered of the last 30 days.
     out.push_str(&match &log_read {
         Err(e) => format!("  System log: read error ({e})\n"),

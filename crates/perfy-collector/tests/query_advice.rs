@@ -144,6 +144,84 @@ fn advice_on_an_empty_data_directory_is_an_error() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// A data directory holding one inventory snapshot: `BASE` and `cpu` (the facts of the processor).
+fn fill_inventory<'a>(dir: &'a TestDir, cpu: &[(&str, &str)]) -> &'a Path {
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    let mut pairs: Vec<(&str, &str)> = BASE.to_vec();
+    pairs.extend_from_slice(cpu);
+    w.record_inventory(&snapshot(NOW_S - 3_600, &pairs))
+        .expect("snapshot");
+    w.stage().expect("stage");
+    dir.path()
+}
+
+const SOC_LINE: &str = "SoC voltage over the last";
+const PARKED_LINE: &str = "parked flags of the CCD without V-Cache";
+const GAME_LIST_LINE: &str = "Windows game list for the misplaced games";
+
+/// BC-3238: an Intel PC is asked for neither an AMD processor's SoC voltage nor a V-Cache CCD's parked flags and
+/// game list, which the report listed as "no data". The line that applies to any GPU stays.
+#[test]
+fn an_intel_inventory_has_no_line_for_amd_only_inputs() {
+    let dir = TestDir::new("collector-query-advice-intel");
+    let text = advice_text(fill_inventory(
+        &dir,
+        &[
+            ("cpu.vendor", "GenuineIntel"),
+            ("cpu.pkg0.ccd0.kind", "p_cores"),
+            ("cpu.pkg0.ccd0.l3_bytes", "33554432"),
+            ("cpu.pkg0.ccd1.kind", "e_cluster"),
+            ("cpu.pkg0.ccd1.l3_bytes", "4194304"),
+        ],
+    ));
+    for line in [SOC_LINE, PARKED_LINE, GAME_LIST_LINE] {
+        assert!(!text.contains(line), "{line}: {text}");
+    }
+    assert!(text.contains("peak VRAM per main process"), "{text}");
+}
+
+/// BC-3238: an inventory without any processor fact is an unknown PC: the lines of AMD-only inputs are not written.
+#[test]
+fn an_inventory_without_a_processor_has_no_line_for_amd_only_inputs() {
+    let dir = TestDir::new("collector-query-advice-unknown-cpu");
+    let text = advice_text(fill_inventory(&dir, &[]));
+    for line in [SOC_LINE, PARKED_LINE, GAME_LIST_LINE] {
+        assert!(!text.contains(line), "{line}: {text}");
+    }
+}
+
+/// BC-3238: an AMD processor keeps the SoC voltage line, with or without V-Cache; a V-Cache CCD keeps the parked
+/// flags and the game list.
+#[test]
+fn an_amd_inventory_keeps_the_soc_line_and_a_vcache_one_the_x3d_lines() {
+    let dir = TestDir::new("collector-query-advice-amd");
+    let text = advice_text(fill_inventory(
+        &dir,
+        &[
+            ("cpu.vendor", "AuthenticAMD"),
+            ("cpu.pkg0.ccd0.l3_bytes", "33554432"),
+            ("cpu.pkg0.ccd1.l3_bytes", "33554432"),
+        ],
+    ));
+    assert!(text.contains(SOC_LINE), "{text}");
+    assert!(!text.contains(PARKED_LINE), "no V-Cache CCD: {text}");
+    assert!(!text.contains(GAME_LIST_LINE), "no V-Cache CCD: {text}");
+
+    let dir = TestDir::new("collector-query-advice-amd-vcache");
+    let text = advice_text(fill_inventory(
+        &dir,
+        &[
+            ("cpu.vendor", "AuthenticAMD"),
+            ("cpu.pkg0.ccd0.l3_bytes", "100663296"),
+            ("cpu.pkg0.ccd1.l3_bytes", "33554432"),
+        ],
+    ));
+    assert!(text.contains(SOC_LINE), "{text}");
+    assert!(text.contains(PARKED_LINE), "{text}");
+    assert!(text.contains(GAME_LIST_LINE), "{text}");
+}
+
 /// SOC-ALERT (BC-591): a data directory holding `cpu.voltage.soc` samples of the `rmsdk` source and nothing
 /// else. Each sample is (seconds before the "as of" time, value, flags), oldest first.
 fn fill_soc<'a>(dir: &'a TestDir, samples: &[(i64, f64, SampleFlags)]) -> &'a Path {
