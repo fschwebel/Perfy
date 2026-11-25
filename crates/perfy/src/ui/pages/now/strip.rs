@@ -104,13 +104,29 @@ pub fn used_of_total(used: &str, total: &str) -> String {
 
 const DASH: &str = "\u{2013}";
 
+/// The value of `info` as a tile shows it: the latest usable value, "implausible reading" for a value flagged
+/// IMPLAUSIBLE (item 433: a dash with no reason before; the value as read is in the tile's hover text,
+/// [`implausible_line`]), a dash otherwise.
 fn value_text(model: &Model, profile: &FormatProfile, info: Option<&SeriesInfo>) -> String {
+    if let Some(text) = info.and_then(|s| super::cards::implausible_text(model, s)) {
+        return text;
+    }
     info.and_then(|s| {
         model
             .last_value(s.id)
             .map(|v| profile.quantity(s.desc.unit, s.metric(), v))
     })
     .unwrap_or_else(|| DASH.to_owned())
+}
+
+/// The hover line that gives the value as read of a tile's headline series when it is flagged IMPLAUSIBLE
+/// ([`super::cards::implausible_hover`]); `None` otherwise.
+fn implausible_line(
+    model: &Model,
+    profile: &FormatProfile,
+    info: Option<&SeriesInfo>,
+) -> Option<String> {
+    super::cards::implausible_hover(model, profile, info?)
 }
 
 /// `text`, a value computed from the series `ids`, as a tile shows it (UIR-07, [`super::cards::aged`]): with the age
@@ -333,6 +349,7 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
         value,
         value_weak,
         secondary,
+        hover: implausible_line(model, profile, package),
         ..Tile::default()
     };
     with_sparkline(t, (model, profile), Unit::Ratio, "cpu.busy", points, None)
@@ -587,6 +604,7 @@ fn gpu(model: &Model, profile: &FormatProfile) -> Tile {
         value_weak,
         secondary,
         bar,
+        hover: implausible_line(model, profile, load),
         ..Tile::default()
     };
     let points = load.map(|s| ring(model, s.id)).unwrap_or_default();
@@ -811,6 +829,7 @@ fn frames(model: &Model, profile: &FormatProfile) -> Tile {
         value,
         value_weak,
         secondary,
+        hover: implausible_line(model, profile, fps),
         ..Tile::default()
     };
     let points = fps.map(|s| ring(model, s.id)).unwrap_or_default();

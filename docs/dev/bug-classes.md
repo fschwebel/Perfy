@@ -16907,3 +16907,36 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_git_user_name_is_accepted_in_the_project_address_only_in_every_encoding` and
   `the_git_user_name_is_found_everywhere_else_and_other_identifiers_always`.
 - **Instances**: 2026-11-25 (item 439).
+
+### BC-3245 A live-value cell sized for a number holds words
+
+- **Class**: a table's value cells are sized from the widest number of their unit, plus the age of a stale value; a
+  text that replaces the number (an implausible reading, a program's name) is wider, and the cell cuts it with an
+  ellipsis, which removes the data it was there to show.
+- **Seen in**: item 433 (a test PC: "Load 163.9 ..." cut off, marked implausible); item 434 (a program name in a cell
+  for a process ID).
+- **Search**: `rg -n "widgets::live::cell\(" crates/perfy/src` and, for each cell, every text a row may put in it;
+  `age_room`, `table_age_room` and `implausible_room` in `pages/now/cards.rs` are where room is added.
+- **Prevention**: a text that can replace a row's number adds its width to `age_room`; a test compares the node's
+  rectangle with the width of the text's layout.
+- **Regression test**: `ui_now` `the_value_cell_of_an_implausible_reading_is_wide_enough_for_its_words` (fails with the
+  room removed: 66 against 129 points); `ui_gpu_users` `the_memory_users_are_named_by_their_image_in_both_themes`.
+- **Instances**: 2026-11-25 (items 433, 434): the GPU panel's rows. Open: the Components live values table sizes its
+  column from the texts it draws (`value_column_width`), which now include the words; other tables with a text in a
+  number's column were not searched beyond `cards.rs` and `components.rs`.
+
+### BC-3246 One state, several wordings
+
+- **Class**: a reading flagged unusable is shown by each place in its own way: a dash with no reason on a tile,
+  "<value>, implausible" in a row, the valid samples before it as the range it lies in; the same state reads
+  differently or contradicts itself.
+- **Seen in**: item 433 (the screenshot of a test PC: "GPU -", "Load 163.9 ...", "0.0 % - 100.0 %").
+- **Search**: `rg -n "last_value\(" crates/perfy/src/ui/pages` where a `None` becomes a dash without asking
+  `implausible_reading`; `value_text`, `demote`, `ring_cells`, `components::live_table`.
+- **Prevention**: one function gives the words (`cards::implausible_text`) and one the hover line
+  (`cards::implausible_hover`); a place that formats a series' latest value asks them before it writes a dash.
+- **Regression test**: `ui_now` `an_implausible_gpu_load_says_the_same_in_the_tile_the_panel_and_the_range_in_both_themes`,
+  `an_implausible_value_is_tagged_and_kept_out_of_the_statistics`; `ui_components`
+  `components_says_implausible_reading_for_an_implausible_value_in_both_themes`.
+- **Instances**: 2026-11-25 (item 433): the GPU, CPU and Frames tile headlines, card rows, the range cells, the
+  Components live table (fixed). Open: the Memory tile headline and the Network and Storage totals.

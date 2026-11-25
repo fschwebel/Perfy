@@ -912,12 +912,23 @@ fn live_table(
                 )
             };
             // As on Now: a state code and a process id have no minimum or maximum (LV-09, BC-2853).
-            let ranged =
-                |v: Option<f64>| v.filter(|v| crate::ui::format::has_range(s.metric(), *v));
+            // Item 433, as on Now: a value flagged IMPLAUSIBLE reads "implausible reading" (a dash with no reason
+            // before) and its range of the valid readings before it is not shown beside it.
+            let implausible = now::implausible_text(model, s);
+            let ranged = |v: Option<f64>| {
+                v.filter(|v| crate::ui::format::has_range(s.metric(), *v))
+                    .filter(|_| implausible.is_none())
+            };
             let stats = model.ring_stats(s.id);
             // UIR-07, as on Now: a value that is not current has its age and is drawn weak.
-            let (value, not_current) =
-                now::aged(model, profile, &[s.id], text(model.last_value(s.id)));
+            let (value, not_current) = now::aged(
+                model,
+                profile,
+                &[s.id],
+                implausible
+                    .clone()
+                    .unwrap_or_else(|| text(model.last_value(s.id))),
+            );
             weak.push(not_current);
             [
                 value,

@@ -914,7 +914,7 @@ fn value_only(
     });
     response.on_hover_ui(|ui| {
         let mut lines = vec![source_text(model, info)];
-        lines.extend(implausible_hover(model, info));
+        lines.extend(implausible_hover(model, profile, info));
         if empty_fan {
             lines.push(NO_FAN_HOVER.to_owned());
         }
@@ -1817,7 +1817,7 @@ fn row(
         response.on_hover_ui(|ui| {
             let ring = ring_text(model, profile, info).unwrap_or_else(|| no_ring(model, profile));
             let mut lines = vec![source_text(model, info)];
-            lines.extend(implausible_hover(model, info));
+            lines.extend(implausible_hover(model, profile, info));
             if let Some(line) = board_input_line(info) {
                 lines.push(line);
             }
@@ -2042,11 +2042,23 @@ fn ring_cells(
                 |v| profile.quantity(info.desc.unit, info.metric(), v),
             )
     };
-    let (min, max) = (text(stats.map(|s| s.min)), text(stats.map(|s| s.max)));
+    // Item 433: while the latest reading is implausible, the range of the valid readings before it would read as
+    // the range the value lies in (0.0 % - 100.0 % beside "163.9 %"): dashes, and the hover text says why, in the
+    // words of the value's cell.
+    let implausible = implausible_hover(model, profile, info).map(|line| {
+        format!(
+            "{line}\nThe range counts valid readings only: it is not shown while the latest reading is implausible"
+        )
+    });
+    let (min, max) = if implausible.is_some() {
+        ("\u{2013}".to_owned(), "\u{2013}".to_owned())
+    } else {
+        (text(stats.map(|s| s.min)), text(stats.map(|s| s.max)))
+    };
     let weak = ui.visuals().weak_text_color();
     // Each value in a cell of its own width, right-aligned, so that neither moves when the other's text changes
     // (BC-766).
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = RANGE_GAP;
         widgets::live::cell(ui, width, |ui| {
             widgets::named_value_coloured(ui, &min_name, &min, weak)
@@ -2058,6 +2070,9 @@ fn ring_cells(
             widgets::named_value_coloured(ui, &max_name, &max, weak)
         });
     });
+    if let Some(hover) = implausible {
+        row.response.on_hover_text(hover);
+    }
 }
 
 /// The width of the dash's cell between the minimum and the maximum, in points.
@@ -2469,10 +2484,7 @@ pub(super) fn demote(
     value: String,
 ) -> (String, bool) {
     if model.freshness(info.id) == Some(Freshness::Implausible) {
-        return (
-            implausible_text(model, profile, info).unwrap_or(value),
-            true,
-        );
+        return (implausible_text(model, info).unwrap_or(value), true);
     }
     let (text, weak) = aged(model, profile, &[info.id], value);
     (text, weak || !model.is_connected())
@@ -2507,7 +2519,10 @@ pub fn aged(
         Some(_) if text == DASH => (text, true),
         Some(age_us) => (format!("{text}{}", age_suffix(profile, age_us)), true),
         None => {
-            let estimated = ids.iter().any(|id| is_estimated(model, *id));
+            // An implausible reading is drawn weak too (item 433), as a row's is.
+            let estimated = ids
+                .iter()
+                .any(|id| is_estimated(model, *id) || model.implausible_reading(*id).is_some());
             (text, estimated)
         }
     }
@@ -2595,9 +2610,11 @@ fn widest_age(age_us: i64) -> i64 {
 /// value goes stale and when its age passes a minute or an hour, never with each second (BC-600); 0 while every
 /// input is current.
 pub fn age_room(ui: &egui::Ui, model: &Model, profile: &FormatProfile, ids: &[SeriesId]) -> f32 {
-    stale_age(model, ids).map_or(0.0, |age| {
+    let age = stale_age(model, ids).map_or(0.0, |age| {
         widgets::live::texts_width(ui, [age_suffix(profile, widest_age(age))])
-    })
+    });
+    // Item 433: the words of an implausible reading take the cell's room too.
+    age.max(implausible_room(ui, model, ids))
 }
 
 /// The widest [`age_room`] of the series `infos`, one value each: the room a table's value column keeps for them.
@@ -2613,29 +2630,62 @@ pub fn table_age_room<'a>(
         .fold(0.0, f32::max)
 }
 
-/// The text of a value flagged IMPLAUSIBLE (DEC-125): the value as read (or a dash when it has none) and the tag,
-/// "180 °C, implausible"; `None` when the latest sample of `info` is not flagged.
-pub fn implausible_text(
+/// The text of a value flagged IMPLAUSIBLE (DEC-125, item 433): [`crate::ui::model::IMPLAUSIBLE_READING`], the same
+/// words in a row, a tile and a range cell, with the value as read in [`implausible_hover`]; `None` when the latest
+/// sample of `info` is not flagged. It was the value as read and a tag ("180 °C, implausible"), which a value cell
+/// too narrow for it cut off, and a dash with no reason on a tile.
+pub fn implausible_text(model: &Model, info: &SeriesInfo) -> Option<String> {
+    model.implausible_reading(info.id)?;
+    Some(crate::ui::model::IMPLAUSIBLE_READING.to_owned())
+}
+
+/// The hover line of a value flagged IMPLAUSIBLE: the value as read and the plausible range, "Implausible reading:
+/// 163.9 % as read, outside the plausible range 0 to 100 %"; "no value as read" for a flagged sample without one.
+pub fn implausible_hover(
     model: &Model,
     profile: &FormatProfile,
     info: &SeriesInfo,
 ) -> Option<String> {
     let reading = model.implausible_reading(info.id)?;
-    let value = reading.map_or_else(
-        || DASH.to_owned(),
-        |v| profile.quantity(info.desc.unit, info.metric(), v),
+    let read = reading.map_or_else(
+        || "no value as read".to_owned(),
+        |v| {
+            format!(
+                "{} as read",
+                profile.quantity(info.desc.unit, info.metric(), v)
+            )
+        },
     );
-    Some(format!("{value}, {}", crate::ui::model::IMPLAUSIBLE_TAG))
-}
-
-/// The hover line of a value flagged IMPLAUSIBLE: "outside the plausible range -40 to 200 °C".
-pub fn implausible_hover(model: &Model, info: &SeriesInfo) -> Option<String> {
-    model.implausible_reading(info.id)?;
     let range = perfy_model::metrics::plausible_range(info.metric());
     Some(format!(
-        "outside the plausible range {}",
+        "{}: {read}, outside the plausible range {}",
+        capitalised_first(crate::ui::model::IMPLAUSIBLE_READING),
         perfy_model::metrics::plausible_text(info.desc.unit, range)
     ))
+}
+
+/// `text` with its first letter in capitals.
+fn capitalised_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The room the words of a value flagged IMPLAUSIBLE take in a live-value cell, when one of `ids` is: the value cell
+/// is never narrower than them (item 433: "163.9 %, implausible" was cut off in a cell sized for "163.9 %"); 0
+/// while no input is flagged. Like [`age_room`], it is added to the cell's width, so a cell is a little wider than
+/// the words need, and only while a reading is flagged.
+fn implausible_room(ui: &egui::Ui, model: &Model, ids: &[SeriesId]) -> f32 {
+    if ids
+        .iter()
+        .any(|id| model.implausible_reading(*id).is_some())
+    {
+        widgets::live::texts_width(ui, [crate::ui::model::IMPLAUSIBLE_READING])
+    } else {
+        0.0
+    }
 }
 
 /// The lifetime counters of the drives (LUI-26, LUI-53), and whether their growth means a fault (a cable, a

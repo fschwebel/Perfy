@@ -126,6 +126,69 @@ fn components_draws_an_old_live_value_whole() {
     }
 }
 
+/// The fixture trace with the latest sample of `metric` from `source` flagged IMPLAUSIBLE at `value`.
+fn with_implausible(mut trace: Trace, (metric, source): (&str, &str), value: f64) -> Trace {
+    let id = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == metric && s.desc.key.source.as_str() == source)
+        .expect("the series")
+        .id;
+    let frame = trace
+        .frames
+        .iter_mut()
+        .rev()
+        .find(|f| f.samples.iter().any(|(sid, _)| *sid == id))
+        .expect("a frame with the series");
+    for (sid, sample) in &mut frame.samples {
+        if *sid == id {
+            sample.value = Some(value);
+            sample.flags = SampleFlags::IMPLAUSIBLE;
+        }
+    }
+    trace
+}
+
+/// Item 433, as on Now: an implausible GPU load reads "implausible reading" in the GPU's live values table (it was a
+/// dash with no reason), its Min and Max are dashes (the valid readings before it are not a range it lies in), and
+/// the other rows keep their values. In both themes.
+#[test]
+fn components_says_implausible_reading_for_an_implausible_value_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let trace = with_implausible(fixture_trace(), ("gpu.util", "adlx"), 1.639);
+        let h = components(trace, look);
+        let model = &h.state().model;
+        let load = model
+            .series_of("gpu.util")
+            .find(|s| s.desc.key.source.as_str() == "adlx")
+            .expect("ADLX load");
+        let name = load.caption();
+        assert_eq!(
+            value_of(&h, &name),
+            perfy::ui::model::IMPLAUSIBLE_READING,
+            "{name}"
+        );
+        let weak = perfy::ui::tone::Tone::Weak.colour_in(&visuals(&h));
+        assert_eq!(text_colour(&h, &name), weak, "{name}");
+        for column in ["Min (15 min)", "Max (15 min)"] {
+            assert_eq!(
+                value_of(&h, &format!("{name}: {column}")),
+                "\u{2013}",
+                "{column}"
+            );
+        }
+        let power = model
+            .series_of("gpu.power.board")
+            .find(|s| s.desc.key.source.as_str() == "adlx")
+            .expect("ADLX board power");
+        assert_ne!(
+            value_of(&h, &power.caption()),
+            perfy::ui::model::IMPLAUSIBLE_READING
+        );
+    }
+}
+
 /// The inventory moved to Components (D15): About, which replaced Sensors & coverage, has no Inventory card.
 #[test]
 fn sensors_no_longer_lists_the_inventory() {

@@ -620,6 +620,12 @@ impl Freshness {
 /// The tag shown with a value flagged IMPLAUSIBLE (DEC-125).
 pub const IMPLAUSIBLE_TAG: &str = "implausible";
 
+/// What a value cell, a tile's headline and a range cell of Now say for a value flagged IMPLAUSIBLE (item 433): one
+/// wording in all three places, the value as read in the hover text ([`crate::ui::pages::now::cards::implausible_hover`]).
+/// A tile once showed a dash with no reason, a row the cut-off "163.9 %, implausible" and a range cell the valid
+/// samples as if the value were among them.
+pub const IMPLAUSIBLE_READING: &str = "implausible reading";
+
 /// The freshness text of a value of the CPU provider flagged ESTIMATED ([`Freshness::Estimated`]).
 pub const ESTIMATED_TEXT: &str = "estimated: from the logical processors that had a reading";
 

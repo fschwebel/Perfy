@@ -4345,16 +4345,17 @@ fn idle_drives_wait_behind_a_header() {
     }
 }
 
-/// Bug class BC-560 (R27-F01, DEC-125): a value flagged IMPLAUSIBLE is shown tagged "implausible" and weak with the
-/// plausible range in its state, never as a normal reading, and a flagged sample without a value is a dash with the
-/// same tag; its figure stays out of the 15-minute statistics. In both themes.
+/// Bug class BC-560 (R27-F01, DEC-125, item 433): a value flagged IMPLAUSIBLE is shown as "implausible reading" and
+/// weak with the plausible range in its state, never as a normal reading, with the value as read (or "no value as
+/// read" for a flagged sample without one) in its hover text; its figure stays out of the 15-minute statistics. In
+/// both themes.
 #[test]
 fn an_implausible_value_is_tagged_and_kept_out_of_the_statistics() {
     use perfy::ui::tone::Tone;
     use perfy_model::frame::SampleFlags;
     use perfy_replay::scenario::Signal;
     for look in [DARK, LIGHT] {
-        for (value, shown) in [(Some(250.0), "250"), (None, "\u{2013}")] {
+        for (value, shown) in [(Some(250.0), "250"), (None, "no value as read")] {
             let source = dimm_source(Signal::constant(41.0), SourceStatus::Ok, |trace| {
                 let last = trace.frames.last_mut().expect("a frame");
                 for (_, sample) in &mut last.samples {
@@ -4368,8 +4369,7 @@ fn an_implausible_value_is_tagged_and_kept_out_of_the_statistics() {
             let state = dimm_state(&h);
             let row = state.trim_end_matches(" status");
             let text = value_of(&h, row);
-            assert!(text.contains(shown), "{text}");
-            assert!(text.contains("implausible"), "{text}");
+            assert_eq!(text, perfy::ui::model::IMPLAUSIBLE_READING);
             assert!(value_of(&h, &state).contains("implausible"), "{state}");
             assert_eq!(
                 text_colour(&h, &state),
@@ -4386,7 +4386,116 @@ fn an_implausible_value_is_tagged_and_kept_out_of_the_statistics() {
                 .id;
             let stats = app.model.ring_stats(id).expect("earlier samples");
             assert_eq!(stats.max, 41.0, "the flagged value is not in the maximum");
+            let info = app.model.series.get(&id).expect("info");
+            let hover = perfy::ui::pages::now::implausible_hover(&app.model, &profile(look), info)
+                .expect("a hover line");
+            assert!(hover.starts_with("Implausible reading: "), "{hover}");
+            assert!(hover.contains(shown), "{hover}");
+            assert!(hover.contains("outside the plausible range"), "{hover}");
         }
+    }
+}
+
+/// An NVIDIA GPU whose latest load sample is `load` flagged IMPLAUSIBLE (synthetic: the service clamps overlapping
+/// process sums, so a value above 100 % comes from a driver or a counter that misreads), after earlier valid
+/// samples at 0.42 and a VRAM reading.
+fn gpu_with_an_implausible_load(load: Option<f64>) -> TraceSource {
+    use perfy_model::frame::SampleFlags;
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    let key = EntityKey::gpu(r"PCI\VEN_10DE&DEV_2684&SUBSYS_00000000&REV_A1\0&0&0&00000003")
+        .expect("gpu key");
+    let series = vec![
+        ("gpu.util", key.clone(), "nvml", Signal::constant(0.42)),
+        ("gpu.vram.used", key, "nvml", Signal::constant(8.0e9)),
+    ];
+    let mut trace = scenario_trace(1, series);
+    let last = trace.frames.last_mut().expect("a frame");
+    for (_, sample) in &mut last.samples {
+        if sample.value == Some(0.42) {
+            sample.value = load;
+            sample.flags = SampleFlags::IMPLAUSIBLE;
+        }
+    }
+    TraceSource::new(trace).with_status(StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: vec![entry("nvml", SourceStatus::Ok)],
+    })
+}
+
+/// Item 433: an implausible GPU load reads the same in the Now tile, the GPU panel and its 15-minute range: the tile
+/// "implausible reading" (it was "GPU -" with no reason), the panel's value cell the same words and wide enough for
+/// them (it was "163.9 %, implausible", cut off), the range as dashes instead of the valid samples before it (it read
+/// "0.0 % - 100.0 %" beside the value), the value as read in the hover text of each. A sample without a value says
+/// the same. In both themes.
+#[test]
+fn an_implausible_gpu_load_says_the_same_in_the_tile_the_panel_and_the_range() {
+    use perfy::ui::model::IMPLAUSIBLE_READING;
+    let id = "GPU 10DE:2684";
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        for load in [Some(1.639), None] {
+            let h = source_harness(gpu_with_an_implausible_load(load), look);
+            assert_eq!(value_of(&h, "Summary: GPU"), IMPLAUSIBLE_READING);
+            assert_eq!(value_of(&h, &format!("{id}: Load")), IMPLAUSIBLE_READING);
+            // The range does not hold the valid samples as if the value were among them.
+            for column in ["Min (15 min)", "Max (15 min)"] {
+                assert_eq!(
+                    value_of(&h, &format!("{id}: Load: {column}")),
+                    "\u{2013}",
+                    "{column}"
+                );
+            }
+            let app = h.state();
+            let info = app
+                .model
+                .series
+                .values()
+                .find(|s| s.metric() == "gpu.util")
+                .expect("series");
+            // Earlier valid samples exist: the range would not have been empty.
+            assert_eq!(
+                app.model.ring_stats(info.id).expect("valid samples").max,
+                0.42
+            );
+            let hover = perfy::ui::pages::now::implausible_hover(&app.model, &p, info)
+                .expect("a hover line");
+            let read = load.map_or("no value as read".to_owned(), |v| {
+                format!(
+                    "{} as read",
+                    p.quantity(perfy_model::units::Unit::Ratio, "gpu.util", v)
+                )
+            });
+            assert_eq!(
+                hover,
+                format!("Implausible reading: {read}, outside the plausible range -5 % to 105 %")
+            );
+        }
+    }
+}
+
+/// Item 433: the value cell of an implausible reading is never cut off: the cell is as wide as its words, whatever
+/// the layout; the same cell holds a normal value of the GPU table without a change of width for it.
+#[test]
+fn the_value_cell_of_an_implausible_reading_is_wide_enough_for_its_words() {
+    let id = "GPU 10DE:2684";
+    for look in [DARK, LIGHT] {
+        let h = source_harness(gpu_with_an_implausible_load(Some(1.639)), look);
+        let cell = h.get_by_label(&format!("{id}: Load")).rect();
+        let words = perfy::ui::model::IMPLAUSIBLE_READING;
+        let font = egui::TextStyle::Body.resolve(&h.ctx.global_style());
+        let needed = h.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(words.to_owned(), font, egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        assert!(
+            cell.width() + 0.5 >= needed,
+            "the cell is {} points, its words {needed}",
+            cell.width()
+        );
     }
 }
 

@@ -653,7 +653,7 @@ fn current(
     ids: &[SeriesId],
     text: String,
 ) -> (String, bool) {
-    demoted(model, profile, ids, cards::aged(model, profile, ids, text))
+    demoted(model, ids, cards::aged(model, profile, ids, text))
 }
 
 /// [`current`] for the maximum of the series `ids` read from `own` ([`cards::max_reading`]): weak for an estimated
@@ -665,26 +665,16 @@ fn current_max(
     own: SeriesId,
     text: String,
 ) -> (String, bool) {
-    demoted(
-        model,
-        profile,
-        ids,
-        cards::aged_max(model, profile, ids, own, text),
-    )
+    demoted(model, ids, cards::aged_max(model, profile, ids, own, text))
 }
 
-/// `aged`, a value of the series `ids` with its age, as the card shows it: the tagged reading of an input flagged
-/// IMPLAUSIBLE instead (DEC-125: shown as read, tagged, and weak), and weak while the collector is not connected.
-fn demoted(
-    model: &Model,
-    profile: &FormatProfile,
-    ids: &[SeriesId],
-    aged: (String, bool),
-) -> (String, bool) {
+/// `aged`, a value of the series `ids` with its age, as the card shows it: the words of an input flagged
+/// IMPLAUSIBLE instead (DEC-125, item 433: "implausible reading", weak), and weak while the collector is not connected.
+fn demoted(model: &Model, ids: &[SeriesId], aged: (String, bool)) -> (String, bool) {
     if let Some(tagged) = ids
         .iter()
         .filter_map(|id| model.series.get(id))
-        .find_map(|info| cards::implausible_text(model, profile, info))
+        .find_map(|info| cards::implausible_text(model, info))
     {
         return (tagged, true);
     }
@@ -744,7 +734,7 @@ fn range_cell(ui: &mut egui::Ui, name: &str, text: &str, width: f32) {
 /// rmsdk Ok" (UIR-21), then its 15-minute statistics on a second line (UIR-26).
 fn source_hover(model: &Model, profile: &FormatProfile, info: &SeriesInfo) -> String {
     let mut state = cards::source_text(model, info);
-    if let Some(line) = cards::implausible_hover(model, info) {
+    if let Some(line) = cards::implausible_hover(model, profile, info) {
         state = format!(
             "{state}
 {line}"
