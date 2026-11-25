@@ -3,6 +3,22 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.1070 - 2026-11-25
+
+- The hardware report adds the sensors' readings of the last 10 minutes, the versions of PawnIO, the Ryzen Master SDK
+  and PresentMon, the network adapters by name, the chipset, the USB controllers of cooler makers and the board's
+  sensor chip, never a program name or a time of your activity.
+- Components: "Open the issue form" opens the Hardware support issue form in your browser (Perfy itself still makes no
+  connection); the form says why reports matter and asks only for the report.
+- GPU load: programs sharing one GPU engine no longer read above 100 %, and a reading Perfy cannot trust says
+  "implausible reading" in every place instead of a dash or a cut-off value.
+- GPU memory users are named by program instead of process ID, with a note when the programs listed hold less than
+  half of the VRAM in use, for example during a WSL or virtual machine workload.
+- Advice: the X3D check says which level 3 cache sizes Windows reported when they show no V-Cache, and the BIOS step
+  names the board maker's support page (ASUS, MSI, Gigabyte, ASRock).
+- The advice report lists only the inputs that apply to your PC, and the reports say "not used" for the vendor
+  libraries of a GPU maker your PC does not have.
+
 ## 0.2.1053 - 2026-11-24
 
 - Hardware support on Components: "Copy the report" and "Save the report" give the hardware report, never the advice
