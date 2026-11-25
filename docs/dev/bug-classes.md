@@ -16872,6 +16872,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-collect` `providers::gpu::tests::the_unattributed_bytes_are_the_adapter_usage_minus_every_process`
   and the tests next to it.
 - **Instances**: 2026-11-25 (item 434): `gpu.vram.unattributed` added; `vram_others` of the AI sessions (open).
+  - 2026-11-25 (review R433-F01): `gpu.vram.unattributed` withdrawn: a sum over processes of `GPU Process Memory` `Dedicated Usage` counts shared allocations in each process, so the remainder reads 0; a remainder needs a counter that counts shared memory once, measured against the adapter's total first.
 
 ### BC-3244 A line gated by the absence of data instead of by what the PC has
 

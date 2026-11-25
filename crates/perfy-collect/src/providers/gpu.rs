@@ -68,8 +68,6 @@ const SHARED_PATH: &str = "\\GPU Adapter Memory(*)\\Shared Usage";
 const ENGINE_LIST_PATH: &str = "\\GPU Engine(*)\\Running Time";
 const PROCESS_LOCAL_PATH: &str = "\\GPU Process Memory(*)\\Local Usage";
 const PROCESS_NON_LOCAL_PATH: &str = "\\GPU Process Memory(*)\\Non Local Usage";
-/// The dedicated memory of every process, the figure comparable to the adapter's `Dedicated Usage` (item 434).
-const PROCESS_DEDICATED_PATH: &str = "\\GPU Process Memory(*)\\Dedicated Usage";
 /// Longest `GPU Process Memory` instance name accepted, in UTF-8 bytes (`pid_<pid>_luid_0x<8>_0x<8>_phys_<n>` is
 /// at most about 60).
 pub const MAX_PROCESS_MEMORY_NAME_BYTES: usize = 128;
@@ -495,45 +493,6 @@ pub fn top_process_memory(
     out
 }
 
-/// Item 434 (BC-3243): per adapter LUID, the dedicated memory that no Windows process holds: the adapter's dedicated
-/// usage (`adapter`, see [`adapter_bytes`]) minus the sum of the `GPU Process Memory` `Dedicated Usage` of every
-/// process instance of that adapter (`process_dedicated`, all of them, not only the largest two), at least 0. The
-/// adapter counts memory that a WSL or VM workload or the driver holds and that no Windows process lists, and a
-/// memory shared between processes is counted in each of them, which the floor absorbs. An adapter without a process
-/// instance holds none: its whole usage is unattributed. Items with a non-valid status, a negative or non-finite
-/// value, a name that is too long or outside the grammar and other physical adapters are skipped. The result is empty
-/// when no process instance was read at all: the counters gave nothing, which is not "no process holds any".
-pub fn unattributed_bytes(
-    adapter: &HashMap<u64, f64>,
-    process_dedicated: &pdh::Samples,
-) -> HashMap<u64, f64> {
-    let mut held: HashMap<u64, f64> = HashMap::new();
-    let mut any = false;
-    for item in process_dedicated {
-        if !(item.is_valid() && item.value.is_finite() && item.value >= 0.0)
-            || item.instance.len() > MAX_PROCESS_MEMORY_NAME_BYTES
-        {
-            continue;
-        }
-        let Some((_, luid, 0)) = parse_process_memory_instance(item.instance) else {
-            continue;
-        };
-        any = true;
-        let sum = held.entry(luid).or_insert(0.0);
-        *sum = (*sum + item.value).min(f64::MAX);
-    }
-    if !any {
-        return HashMap::new();
-    }
-    adapter
-        .iter()
-        .map(|(&luid, &used)| {
-            let held = held.get(&luid).copied().unwrap_or(0.0);
-            (luid, (used - held).max(0.0))
-        })
-        .collect()
-}
-
 /// Bytes per adapter LUID (physical adapter 0) from a `GPU Adapter Memory` array; invalid items are skipped.
 pub fn adapter_bytes(items: &pdh::Samples) -> HashMap<u64, f64> {
     items
@@ -882,9 +841,8 @@ fn unavailable(reason: ReasonCode, detail: String) -> ProviderError {
 // --- PDH provider ------------------------------------------------------------------------------------------
 
 /// Series per GPU, in this order: `gpu.util`, the five classes, `gpu.vram.dedicated`, `gpu.vram.shared`, then
-/// PID, local and non-local bytes of the first and of the second process by GPU memory ([`PROCESS_SERIES`]), then
-/// `gpu.vram.unattributed` (item 434).
-const PER_GPU: usize = 15;
+/// PID, local and non-local bytes of the first and of the second process by GPU memory ([`PROCESS_SERIES`]).
+const PER_GPU: usize = 14;
 const UTIL: usize = 0;
 const CLASS0: usize = 1;
 const DEDICATED: usize = 6;
@@ -892,8 +850,6 @@ const SHARED: usize = 7;
 const PROCESS0: usize = 8;
 /// Processes stored per GPU.
 const PROCESSES_KEPT: usize = 2;
-/// The position after the per-process series: `gpu.vram.unattributed`.
-const UNATTRIBUTED: usize = PROCESS0 + PROCESSES_KEPT * PROCESS_SERIES.len();
 /// The per-process series of one rank: metric suffix, unit, kind, resolution.
 const PROCESS_SERIES: [(&str, Unit, SeriesKind, f64); 3] = [
     ("pid", Unit::Count, SeriesKind::State, 1.0),
@@ -968,15 +924,6 @@ fn process_memory_counters(query: &mut pdh::Query) -> Option<(pdh::CounterId, pd
     Some((local, query.add_english(PROCESS_NON_LOCAL_PATH).ok()?))
 }
 
-/// Adds the `GPU Process Memory` `Dedicated Usage` counter to `query`, or nothing (item 434): on its own, so that a
-/// PC whose PDH refuses it keeps the per-process series, and tried first on a throwaway query like the pair above.
-fn process_dedicated_counter(query: &mut pdh::Query) -> Option<pdh::CounterId> {
-    if !pdh::Query::open().is_ok_and(|mut q| q.add_english(PROCESS_DEDICATED_PATH).is_ok()) {
-        return None;
-    }
-    query.add_english(PROCESS_DEDICATED_PATH).ok()
-}
-
 /// GPU utilisation and memory from PDH.
 pub struct GpuPdh {
     gpus: Vec<Slot>,
@@ -990,12 +937,9 @@ pub struct GpuPdh {
     /// `GPU Process Memory` local and non-local usage (`None`: PDH refused the counters; the per-process series
     /// are then source errors).
     process_memory: Option<(pdh::CounterId, pdh::CounterId)>,
-    /// `GPU Process Memory` dedicated usage, for `gpu.vram.unattributed` (`None`: PDH refused the counter; the series
-    /// is then a source error).
-    process_dedicated: Option<pdh::CounterId>,
     /// The arrays read each tick, kept so that a read allocates nothing per instance (P-F16): adapter memory,
-    /// then process memory local and non-local, then process dedicated memory.
-    arrays: [pdh::Samples; 4],
+    /// then process memory local and non-local.
+    arrays: [pdh::Samples; 3],
     /// False until the first collection after construction or resume: rate counters need two (BC-02).
     primed: bool,
     since_inventory: u32,
@@ -1038,13 +982,10 @@ impl GpuPdh {
         let engines = engines().map_err(pdh_error)?;
         let dedicated = query.add_english(DEDICATED_PATH).map_err(pdh_error)?;
         let shared = query.add_english(SHARED_PATH).map_err(pdh_error)?;
-        let (process_dedicated, process_memory) = if process_memory {
-            (
-                process_dedicated_counter(&mut query),
-                process_memory_counters(&mut query),
-            )
+        let process_memory = if process_memory {
+            process_memory_counters(&mut query)
         } else {
-            (None, None)
+            None
         };
         let mut provider = GpuPdh {
             gpus: Vec::new(),
@@ -1054,7 +995,6 @@ impl GpuPdh {
             dedicated,
             shared,
             process_memory,
-            process_dedicated,
             arrays: Default::default(),
             primed: false,
             since_inventory: 0,
@@ -1151,14 +1091,7 @@ impl GpuPdh {
         self.ignored.contains(&luid) || self.gpus.iter().any(|g| g.luid == Some(luid))
     }
 
-    /// Writes the adapter memory series `k` read from `counter`; returns the bytes per adapter LUID, `None` when the
-    /// counter could not be read.
-    fn write_memory(
-        &mut self,
-        out: &mut FrameWriter,
-        k: usize,
-        counter: pdh::CounterId,
-    ) -> Option<HashMap<u64, f64>> {
+    fn write_memory(&mut self, out: &mut FrameWriter, k: usize, counter: pdh::CounterId) {
         let [items, ..] = &mut self.arrays;
         match self.query.read_array_into(counter, items) {
             Ok(()) => {
@@ -1169,53 +1102,25 @@ impl GpuPdh {
                         None => invalid(out, g.at(k), SampleFlags::SOURCE_ERROR),
                     }
                 }
-                Some(bytes)
             }
             Err(_) => {
                 for g in &self.gpus {
                     invalid(out, g.at(k), SampleFlags::SOURCE_ERROR);
                 }
-                None
-            }
-        }
-    }
-
-    /// `gpu.vram.unattributed` (item 434): the adapter's dedicated usage minus that of every process. A counter that
-    /// is absent or could not be read, an adapter without a dedicated usage this tick and a collection without any
-    /// process instance give no value for the series, never the whole usage; the dedicated series itself is
-    /// written whatever happens here.
-    fn write_unattributed(&mut self, out: &mut FrameWriter, adapter: Option<&HashMap<u64, f64>>) {
-        let [_, _, _, process] = &mut self.arrays;
-        let unattributed = match (adapter, self.process_dedicated) {
-            (Some(adapter), Some(counter))
-                if self.query.read_array_into(counter, process).is_ok() =>
-            {
-                Some(unattributed_bytes(adapter, process))
-            }
-            _ => None,
-        };
-        for g in &self.gpus {
-            match unattributed
-                .as_ref()
-                .zip(g.luid)
-                .and_then(|(u, luid)| u.get(&luid))
-            {
-                Some(&v) => put(out, g.at(UNATTRIBUTED), v, SampleFlags::NONE),
-                None => invalid(out, g.at(UNATTRIBUTED), SampleFlags::SOURCE_ERROR),
             }
         }
     }
 
     /// The first and second process by GPU memory on each GPU; a rank without a process has no value.
     fn write_processes(&mut self, out: &mut FrameWriter) {
-        let [_, local, non_local, _] = &mut self.arrays;
+        let [_, local, non_local] = &mut self.arrays;
         let read = self.process_memory.is_some_and(|(d, s)| {
             self.query.read_array_into(d, local).is_ok()
                 && self.query.read_array_into(s, non_local).is_ok()
         });
         if !read {
             for g in &self.gpus {
-                for k in PROCESS0..UNATTRIBUTED {
+                for k in PROCESS0..PER_GPU {
                     invalid(out, g.at(k), SampleFlags::SOURCE_ERROR);
                 }
             }
@@ -1224,7 +1129,7 @@ impl GpuPdh {
         let top = top_process_memory(local, non_local, PROCESSES_KEPT);
         for g in &self.gpus {
             let Some(luid) = g.luid else {
-                for k in PROCESS0..UNATTRIBUTED {
+                for k in PROCESS0..PER_GPU {
                     invalid(out, g.at(k), SampleFlags::SOURCE_ERROR);
                 }
                 continue;
@@ -1272,7 +1177,6 @@ impl Provider for GpuPdh {
                     UTIL => desc("gpu.util", e, SOURCE_PDH, Unit::Ratio, RATIO_LSB),
                     DEDICATED => desc("gpu.vram.dedicated", e, SOURCE_PDH, Unit::Byte, MIB),
                     SHARED => desc("gpu.vram.shared", e, SOURCE_PDH, Unit::Byte, MIB),
-                    UNATTRIBUTED => desc("gpu.vram.unattributed", e, SOURCE_PDH, Unit::Byte, MIB),
                     _ if k >= PROCESS0 => {
                         let i = k.saturating_sub(PROCESS0);
                         let n = PROCESS_SERIES.len();
@@ -1331,10 +1235,9 @@ impl GpuPdh {
         self.query
             .collect()
             .map_err(|e| ProviderError::Transient(format!("PDH GPU collection: {e}")))?;
-        let dedicated = self.write_memory(out, DEDICATED, self.dedicated);
+        self.write_memory(out, DEDICATED, self.dedicated);
         self.write_memory(out, SHARED, self.shared);
         self.write_processes(out);
-        self.write_unattributed(out, dedicated.as_ref());
         // The engine instances of this tick: the collection the process provider made a moment ago, or a new
         // one. A rate has no value in the first collection after construction or resume (of this provider: it
         // drops one collection then, as it did with a query of its own).
@@ -2485,14 +2388,12 @@ mod tests {
                 Some(8),
                 Some(9),
                 Some(10),
-                Some(11),
-                Some(12)
+                Some(11)
             ]
         );
-        assert_eq!(l[1][UTIL], Some(13));
-        assert_eq!(l[1][SHARED], Some(20));
-        assert_eq!(l[1][PER_GPU - 1], Some(27));
-        assert_eq!(l[1][UNATTRIBUTED], l[1][PER_GPU - 1]);
+        assert_eq!(l[1][UTIL], Some(12));
+        assert_eq!(l[1][SHARED], Some(19));
+        assert_eq!(l[1][PER_GPU - 1], Some(25));
     }
 
     fn process_memory(pid: u32, luid_low: u32) -> String {
@@ -2569,85 +2470,6 @@ mod tests {
         assert_eq!(pids, [8, 9]);
     }
 
-    fn adapters(pairs: &[(u64, f64)]) -> HashMap<u64, f64> {
-        pairs.iter().copied().collect()
-    }
-
-    /// Item 434 (BC-3243): the remainder is the adapter's dedicated usage minus the dedicated usage of every process,
-    /// not of the two largest, and each adapter has its own.
-    #[test]
-    fn the_unattributed_bytes_are_the_adapter_usage_minus_every_process() {
-        let procs = [
-            item(&process_memory(40, 1), 4.0e9, VALID),
-            item(&process_memory(41, 1), 3.0e9, VALID),
-            item(&process_memory(42, 1), 2.0e9, VALID),
-            item(&process_memory(43, 1), 1.0e9, VALID),
-            item(&process_memory(44, 2), 0.5e9, VALID),
-        ];
-        let rest = unattributed_bytes(&adapters(&[(1, 23.5e9), (2, 1.0e9)]), &samples(&procs));
-        assert_eq!(
-            rest[&1], 13.5e9,
-            "10 GB held by four processes, not 7 GB by the top two"
-        );
-        assert_eq!(rest[&2], 0.5e9);
-        assert_eq!(rest.len(), 2);
-    }
-
-    #[test]
-    fn the_unattributed_bytes_are_floored_at_zero() {
-        // Memory shared between processes is counted in each of them: the processes can hold more than the adapter.
-        let procs = [
-            item(&process_memory(40, 1), 3.0e9, VALID),
-            item(&process_memory(41, 1), 3.0e9, VALID),
-        ];
-        let rest = unattributed_bytes(&adapters(&[(1, 4.0e9)]), &samples(&procs));
-        assert_eq!(rest[&1], 0.0);
-        let rest = unattributed_bytes(&adapters(&[(1, 0.0)]), &samples(&procs));
-        assert_eq!(rest[&1], 0.0);
-    }
-
-    /// Failure isolation: a collection without any process instance is no reading of the processes, so no value is
-    /// written (the series gets a source error), not the whole usage of the adapter.
-    #[test]
-    fn no_process_instance_gives_no_unattributed_value() {
-        let none = pdh::Samples::new();
-        assert!(unattributed_bytes(&adapters(&[(1, 23.5e9)]), &none).is_empty());
-        // Instances that are all unusable are no reading either.
-        let invalid = pdh::PDH_CSTATUS_INVALID_DATA;
-        let unusable = [
-            item(&process_memory(40, 1), 1.0e9, invalid),
-            item(&process_memory(41, 1), f64::NAN, VALID),
-            item(&process_memory(42, 1), -1.0, VALID),
-            item("_Total", 1.0e9, VALID),
-            item("pid_43_luid_0x00000000_0x00000001_phys_1", 1.0e9, VALID),
-        ];
-        assert!(unattributed_bytes(&adapters(&[(1, 23.5e9)]), &samples(&unusable)).is_empty());
-    }
-
-    /// An adapter that no process instance names holds all of its usage unattributed while other adapters have
-    /// instances; an adapter missing from the adapter memory counter has no value.
-    #[test]
-    fn an_adapter_absent_from_the_process_counters_has_all_its_usage_unattributed() {
-        let procs = [item(&process_memory(44, 2), 0.5e9, VALID)];
-        let rest = unattributed_bytes(&adapters(&[(1, 2.0e9), (2, 1.0e9)]), &samples(&procs));
-        assert_eq!(rest[&1], 2.0e9);
-        assert_eq!(rest[&2], 0.5e9);
-        assert!(
-            !unattributed_bytes(&adapters(&[(2, 1.0e9)]), &samples(&procs)).contains_key(&1),
-            "an adapter without a dedicated usage has no value"
-        );
-    }
-
-    #[test]
-    fn the_unattributed_sum_never_overflows_or_panics() {
-        let procs = [
-            item(&process_memory(40, 1), f64::MAX, VALID),
-            item(&process_memory(41, 1), f64::MAX, VALID),
-        ];
-        let rest = unattributed_bytes(&adapters(&[(1, 1.0e9)]), &samples(&procs));
-        assert_eq!(rest[&1], 0.0);
-    }
-
     // --- os and hw tests -------------------------------------------------------------------------------
 
     fn ctx(start: Instant) -> TickCtx {
@@ -2682,82 +2504,6 @@ mod tests {
         assert!(process_memory_accepted());
         let mut q = pdh::Query::open().unwrap();
         assert!(process_memory_counters(&mut q).is_some());
-    }
-
-    /// The entries of `metric` (one per GPU) in a frame of `p`.
-    fn entries_of(p: &GpuPdh, out: &FrameWriter, metric: &str) -> Vec<(Option<f64>, SampleFlags)> {
-        p.describe()
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.key.metric.as_str() == metric)
-            .filter_map(|(n, _)| out.entries().iter().find(|e| e.0 == n))
-            .map(|&(_, v, f)| (v, f))
-            .collect()
-    }
-
-    /// Item 434, failure isolation: with the dedicated counter of the processes (or all the process counters) absent,
-    /// `gpu.vram.unattributed` has no value (a source error) and the adapter's dedicated usage, the shared usage and
-    /// the per-process series are still written; with them, the remainder never exceeds the adapter's usage.
-    #[test]
-    fn os_the_unattributed_series_has_no_value_without_its_counter_and_the_rest_is_written() {
-        let Ok(mut full) = GpuPdh::build(true, EngineReader::private) else {
-            return; // No hardware GPU.
-        };
-        let Ok(mut without_dedicated) = GpuPdh::build(true, EngineReader::private) else {
-            return;
-        };
-        if full.process_dedicated.is_none() {
-            return; // PDH of this Windows has no such counter: the series is a source error everywhere.
-        }
-        without_dedicated.process_dedicated = None;
-        let Ok(mut without_any) = GpuPdh::build(false, EngineReader::private) else {
-            return;
-        };
-        let start = Instant::now();
-        let mut frames = Vec::new();
-        for p in [&mut full, &mut without_dedicated, &mut without_any] {
-            let mut out = FrameWriter::new();
-            p.sample(&ctx(start), &mut out).unwrap();
-            std::thread::sleep(Duration::from_millis(250));
-            out.clear();
-            p.sample(&ctx(start), &mut out).unwrap();
-            check_entries(p, &out);
-            frames.push(out);
-        }
-        let [a, b, c] = &frames[..] else { return };
-        for (p, out, has_counter) in [
-            (&full, a, true),
-            (&without_dedicated, b, false),
-            (&without_any, c, false),
-        ] {
-            let dedicated = entries_of(p, out, "gpu.vram.dedicated");
-            let rest = entries_of(p, out, "gpu.vram.unattributed");
-            assert_eq!(rest.len(), dedicated.len(), "one remainder per GPU");
-            assert!(
-                dedicated.iter().all(|(v, _)| v.is_some()),
-                "the usage is written"
-            );
-            assert!(
-                entries_of(p, out, "gpu.vram.shared")
-                    .iter()
-                    .all(|(v, _)| v.is_some())
-            );
-            for ((d, _), (r, flags)) in dedicated.iter().zip(&rest) {
-                if has_counter {
-                    // The counter is accepted on this PC and processes exist: a value, at most the adapter usage.
-                    let (Some(d), Some(r)) = (d, r) else {
-                        panic!("no remainder: {d:?} {r:?} {flags:?}");
-                    };
-                    assert!(*r >= 0.0 && r <= d, "{r} of {d}");
-                } else {
-                    assert!(r.is_none() && *flags == SampleFlags::SOURCE_ERROR);
-                }
-            }
-        }
-        assert!(
-            without_any.process_memory.is_none() && without_dedicated.process_memory.is_some(),
-            "the per-process counters are independent of the dedicated one"
-        );
     }
 
     /// Item 261: a device change that comes during a settle time of the D3DKMT calls makes no enumeration, in
