@@ -62,6 +62,9 @@ const TYPE_FILETIME: u32 = 17;
 const TYPE_ARRAY: u32 = 0x80;
 /// Events asked per `EvtNext` call.
 const BATCH: usize = 64;
+/// The shortest wait passed to `EvtNext`: a wait of 0 ms does not return at once (the call evaluates the query to its
+/// end), so a remaining budget under 1 ms is a spent one.
+const MIN_WAIT: Duration = Duration::from_millis(1);
 /// First render buffer, bytes (64 `u64` words).
 const RENDER_START_WORDS: usize = 64;
 /// The event log service cannot be reached (winerror.h): `RPC_S_SERVER_UNAVAILABLE`, `RPC_S_CALL_FAILED`,
@@ -265,7 +268,8 @@ fn next_events(
         let left = deadline.map_or(Duration::ZERO, |d| {
             d.saturating_duration_since(Instant::now())
         });
-        if left.is_zero() {
+        // Under 1 ms is spent: a wait of 0 ms does not return at once, `EvtNext` then scans the log to its end (R431-F02).
+        if left < MIN_WAIT {
             return timed_out(out);
         }
         // Below INFINITE (u32::MAX) so that a long budget never waits forever.
@@ -494,11 +498,19 @@ pub fn newest_with_text(
     budget: Duration,
 ) -> Result<Option<TextRecord>> {
     let deadline = Instant::now().checked_add(budget);
+    // A budget under 1 ms reads nothing: no query is made (R431-F02).
+    if budget < MIN_WAIT {
+        return Err(Error::Timeout { api: "EvtQuery" });
+    }
     let context = context_of(&TEXT_PATHS)?;
     let results = query(channel, query_text, true)?;
     let left = deadline.map_or(Duration::ZERO, |d| {
         d.saturating_duration_since(Instant::now())
     });
+    // The query used the budget: no scan of the log follows it.
+    if left < MIN_WAIT {
+        return Err(Error::Timeout { api: "EvtNext" });
+    }
     // Below INFINITE (u32::MAX) so that a long budget never waits forever.
     let wait_ms = u32::try_from(left.as_millis())
         .unwrap_or(u32::MAX)
@@ -1026,5 +1038,63 @@ mod tests {
         let refused =
             newest_with_text("Application", "*[System[EventID=", BUDGET).expect_err("not a query");
         assert!(is_query_refused(&refused), "{refused}");
+    }
+
+    /// R431-F02: a budget that is spent, or under 1 ms, reads nothing: `EvtNext` with a wait of 0 does not return at
+    /// once, it scans the log to its end (measured: 126-130 ms on a log that holds nothing of the query), so the
+    /// reads end with a timeout instead. A 2 s budget still reads.
+    #[test]
+    fn os_a_spent_budget_reads_nothing() {
+        let any = "*[System[Provider[@Name='perfy-test-none'] and (EventID=4)]]";
+        for budget in [Duration::ZERO, Duration::from_micros(500)] {
+            let started = Instant::now();
+            let e = newest_with_text("Application", any, budget).expect_err("timed out");
+            assert!(matches!(e, Error::Timeout { .. }), "{e}");
+            let e = read("Application", any, 0, 1, budget).expect_err("timed out");
+            assert!(matches!(e, Error::Timeout { .. }), "{e}");
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(
+            newest_with_text("Application", any, Duration::from_secs(5)).expect("a read"),
+            None
+        );
+    }
+
+    /// R431-F01 and F02: the XPath filter on `TimeCreated/@SystemTime` bounds a read to the events after a time (the
+    /// broker process's creation): an event written now is found from a time before it, and not from a time after it.
+    #[test]
+    fn os_a_time_filter_leaves_out_the_events_before_it() {
+        let source = format!(
+            "perfy-test-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        write_event(&source, 4, "written now");
+        let from = |time: &str| {
+            format!(
+                "*[System[Provider[@Name='{source}'] and (EventID=4) and TimeCreated[@SystemTime>='{time}']]]"
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let found = loop {
+            let found = newest_with_text("Application", &from("2000-01-01T00:00:00.000Z"), BUDGET)
+                .expect("a read");
+            if found.is_some() || Instant::now() > deadline {
+                break found;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        assert_eq!(found.map(|f| f.text), Some("written now".to_owned()));
+        assert_eq!(
+            newest_with_text("Application", &from("2999-01-01T00:00:00.000Z"), BUDGET)
+                .expect("a read"),
+            None
+        );
     }
 }

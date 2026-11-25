@@ -357,7 +357,13 @@ pub fn render(readings: Result<&[SeriesReading], &str>, md: Md<'_>) -> Vec<Strin
     ];
     let cell = |text: &str| sanitize::markdown(text, MAX_CELL);
     for s in rows.iter().take(MAX_ROWS) {
-        let label = md.bounded(&format!("{}: {}", s.entity_label, s.metric_label), MAX_CELL);
+        // Each part is redacted on its own: joined first, a part that ends in an identifier would be followed by the
+        // ": " that joins it (R431-F04).
+        let label = format!(
+            "{}: {}",
+            md.bounded(&s.entity_label, MAX_CELL),
+            md.bounded(&s.metric_label, MAX_CELL)
+        );
         let values = match &s.stats {
             Some(st) => [st.last, st.min, st.max]
                 .map(|v| cell(&value_text(s.unit, &s.metric, v)))
@@ -598,5 +604,74 @@ mod tests {
         assert!(tctl.min.is_finite() && tctl.max.is_finite());
         // A model without a catalogue has no readings.
         assert!(from_model(&Model::default(), now).is_empty());
+    }
+
+    /// R431-F03: the metrics of the catalogue that the allow-list admits, pinned. A metric added later under one of
+    /// the prefixes enters a public report without a change of the list; this test fails until the new metric is
+    /// reviewed (a hardware sensor, no per-program, per-session or per-frame value) and added here.
+    #[test]
+    fn the_admitted_catalogue_metrics_are_pinned() {
+        const REVIEWED: &[&str] = &[
+            "battery.capacity.design",
+            "battery.capacity.full",
+            "battery.charge",
+            "battery.energy",
+            "battery.rate",
+            "board.fan.duty",
+            "board.fan.speed",
+            "board.temp",
+            "board.temp.zone",
+            "board.voltage",
+            "cooler.fan.duty",
+            "cooler.fan.speed",
+            "cooler.pump.duty",
+            "cooler.pump.speed",
+            "cooler.temp.coolant",
+            "cpu.edc",
+            "cpu.edc.limit",
+            "cpu.freq.actual",
+            "cpu.freq.effective",
+            "cpu.htc.limit",
+            "cpu.power.core",
+            "cpu.power.cores",
+            "cpu.power.dram",
+            "cpu.power.graphics",
+            "cpu.power.noncore",
+            "cpu.power.package",
+            "cpu.ppt",
+            "cpu.ppt.limit",
+            "cpu.tctl",
+            "cpu.tdc",
+            "cpu.tdc.limit",
+            "cpu.temp.ccd",
+            "cpu.temp.core",
+            "cpu.temp.limit",
+            "cpu.temp.package",
+            "cpu.voltage.core",
+            "cpu.voltage.soc",
+            "disk.temp",
+            "gpu.clock",
+            "gpu.clock.memory",
+            "gpu.fan.duty",
+            "gpu.fan.speed",
+            "gpu.power.board",
+            "gpu.power.limit",
+            "gpu.temp",
+            "gpu.temp.hotspot",
+            "gpu.temp.hotspot.limit",
+            "gpu.temp.memory",
+            "gpu.voltage",
+            "mem.dimm.temp",
+            "net.wifi.rssi",
+            "power.ac",
+        ];
+        let got: Vec<&str> = perfy_model::metrics::METRICS
+            .iter()
+            .map(|m| m.metric)
+            .filter(|m| allowed(m))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(got, REVIEWED, "review the new metric, then pin it");
     }
 }

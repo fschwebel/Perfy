@@ -425,7 +425,7 @@ pub fn no_device(source: &str, status: &SourceStatus) -> bool {
 }
 
 /// Why the agent's GPU library `source` (`adlx` and `adl`: AMD's; `nvml`: NVIDIA's) is not used on this computer
-/// (DEC-248): "no AMD GPU" or "no NVIDIA GPU", when the inventory lists GPUs and none is of the library's vendor
+/// (DEC-248): "no AMD GPU" or "no NVIDIA GPU", when the inventory lists GPUs and each has a known vendor, none the library's
 /// (PCI vendor ID of `gpu.N.device`, as the Hardware support card asks a library only for a GPU of its vendor), and
 /// the library's own state (`status`, [`crate::ui::pages::sensors::shown_status`]) is Ok or the missing device of
 /// [`no_device`]. A library that fails for another reason is not hidden by this, and nothing is said while the
@@ -446,7 +446,9 @@ pub fn unused_gpu_library(
     }
     let input = Input::from_replies(None, std::iter::empty(), inventory);
     let gpus = gpu_list(&input);
-    (!gpus.is_empty() && gpus.iter().all(|g| g.vendor != Some(vendor))).then_some(why)
+    // A GPU whose vendor is not known may be of either vendor: then nothing is claimed (R431-F05).
+    let known = gpus.iter().all(|g| g.vendor.is_some());
+    (!gpus.is_empty() && known && gpus.iter().all(|g| g.vendor != Some(vendor))).then_some(why)
 }
 
 /// The reasons of a passing state: nothing to report.
@@ -3444,11 +3446,21 @@ mod tests {
             unused_gpu_library("nvml", &ok, Some(&inventory(&[("cpu.name", "x")]))),
             None
         );
-        // A vendor ID that is not a number leaves the GPU of no known vendor: neither library is its.
-        let odd = inventory(&[("gpu.0.device", "zzzz:0001")]);
-        assert_eq!(
-            unused_gpu_library("adlx", &ok, Some(&odd)),
-            Some("no AMD GPU")
-        );
+        // R431-F05: a GPU of no known vendor (a vendor ID that is not a number, or no device ID) may be of either
+        // vendor: neither library is called unused, alone or beside a GPU of a known other vendor.
+        for facts in [
+            &[("gpu.0.device", "zzzz:0001")][..],
+            &[("gpu.0.name", "Some GPU")][..],
+            &[("gpu.0.device", "8086:A780"), ("gpu.1.device", "zzzz:0001")][..],
+        ] {
+            let odd = inventory(facts);
+            for library in ["adlx", "adl", "nvml"] {
+                assert_eq!(
+                    unused_gpu_library(library, &ok, Some(&odd)),
+                    None,
+                    "{library} {facts:?}"
+                );
+            }
+        }
     }
 }

@@ -199,10 +199,15 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
   with event ID 4 whose text is `pawnio: Super I/O chip IDs 0x2E=<v> 0x4E=<v>`, written by the broker service's
   process (the log service stamps each event with its writer's process ID, which the XPath filter and the service's
   own process ID from the service manager compare: the events carry no user SID, and any user may write to the
-  Application log), read with a 2 s budget and parsed strictly; the report prints the parsed IDs and the event's
-  UTC time (`at 0x2E 0xD802; at 0x4E no chip answered (logged 2026-11-25T10:00:00Z)`), `not logged` when the running
-  broker wrote none, and `not read (<why>)` when the service, the log or the text could not be read. An event of an
-  older broker process is not read, since the broker writes the line again at its start.
+  Application log), and created since that process was created (the creation time comes from the process snapshot,
+  which a user reads without opening the process; the filter bounds the log service's scan and the reader checks the
+  event's time again), because Windows reuses process IDs and the log keeps the events of ended processes. The read
+  has a 2 s budget (a spent budget reads nothing) and the whole read ends after 3 s even when the event log service
+  stalls, as `not read`. The text is parsed strictly. The report prints the parsed IDs only, no time (the event's
+  time is that of the broker's start or of a wake of the computer): `at 0x2E 0xD802; at 0x4E no chip answered (from
+  the Application log)`, `not logged` when the running broker wrote none, and `not read (<why>)` when the service,
+  the log or the text could not be read. An event of an earlier broker process is not read. Residual (TM-67, AR8):
+  a writer that calls the event log service's RPC directly may choose the time of its event and pass the time check.
 - Inventory scope (D-HR1, pending a decision; the recommended default is implemented behind one constant,
   `HARDWARE_ONLY`): the families `bios`, `board`, `cpu`, `disk`, `display`, `emi`, `gpu`, `memory`, `system` and
   `x3d`, `smbios.error`, `l3.error` and `microcode.error`, and the named keys of six families

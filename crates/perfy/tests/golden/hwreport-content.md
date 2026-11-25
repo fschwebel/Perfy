@@ -22,7 +22,7 @@ Summary: 5 of 9 components supported; partial: CPU, GPU, Memory, Battery.
   - Memory use, commit and cache: not read. Memory counters delivers no reading.
 - Board sensors: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Input names: they follow the layout of MSI's 800-series boards, checked against HWiNFO on one of them.
-  - Super I/O chip IDs the broker read: at 0x2E 0xD802; at 0x4E no chip answered \(logged 2026-10-31T10:36:40Z\)
+  - Super I/O chip IDs the broker read: at 0x2E 0xD802; at 0x4E no chip answered \(from the Application log\)
 - Cooler: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB)
   - SATA health \(temperature and errors\): not known. This version of the service does not report SATA health \(SMART\).

@@ -275,7 +275,11 @@ fn mac_len(b: &[u8], at: usize) -> usize {
             i += 1;
         }
     }
-    if b.get(i).is_some_and(|c| c.is_ascii_hexdigit() || *c == sep) {
+    // More hexadecimal digits, or the separator and a seventh pair (an EUI-64 or a longer run), make it no MAC. The
+    // separator alone after the sixth pair is the text's own punctuation (`00:1A:2B:3C:4D:5E: Temperature`, R431-F04).
+    let more = b.get(i).is_some_and(|c| c.is_ascii_hexdigit())
+        || (b.get(i) == Some(&sep) && b.get(i + 1).is_some_and(|c| c.is_ascii_hexdigit()));
+    if more {
         return 0;
     }
     i - at
@@ -291,6 +295,44 @@ mod tests {
             Some("DESKTOP-ABC123"),
             &[Path::new(r"C:\Users\Jdoe")],
         )
+    }
+
+    /// A MAC address is replaced wherever it stands in a text: alone, first, in the middle, last, and before the
+    /// colon that joins a label to another part (`<entity>: <metric>`), with `:` and with `-`.
+    #[test]
+    fn a_mac_address_is_replaced_at_every_position() {
+        for sep in [':', '-'] {
+            let mac = ["00", "1A", "2b", "3C", "4d", "5E"].join(&sep.to_string());
+            let cases = [
+                (mac.clone(), "<mac>".to_owned()),
+                (format!("{mac} tail"), "<mac> tail".to_owned()),
+                (format!("head {mac}"), "head <mac>".to_owned()),
+                (format!("head {mac} tail"), "head <mac> tail".to_owned()),
+                (
+                    format!("{mac}: Temperature"),
+                    "<mac>: Temperature".to_owned(),
+                ),
+                (
+                    format!("Disk {mac}: Temperature"),
+                    "Disk <mac>: Temperature".to_owned(),
+                ),
+                (format!("Disk {mac}:"), "Disk <mac>:".to_owned()),
+                (format!("x:{mac}:y"), "x:<mac>:y".to_owned()),
+                (format!("({mac})"), "(<mac>)".to_owned()),
+                (format!("{mac}, {mac}"), "<mac>, <mac>".to_owned()),
+            ];
+            for (text, want) in cases {
+                assert_eq!(r().apply(&text), want, "{text}");
+                assert_eq!(
+                    r().inventory_value("net.0.description", &text),
+                    want,
+                    "{text}"
+                );
+            }
+            // More hexadecimal digits after the sixth pair: not a MAC address.
+            let longer = format!("{mac}7");
+            assert_eq!(r().apply(&longer), longer);
+        }
     }
 
     #[test]

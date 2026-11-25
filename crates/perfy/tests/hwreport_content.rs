@@ -451,7 +451,6 @@ fn chips() -> ChipRead {
             at_2e: Slot::Id(0xD802),
             at_4e: Slot::None,
         },
-        at: Timestamp::from_secs(GENERATED - 5000),
     }
 }
 
@@ -980,8 +979,14 @@ fn the_chip_ids_line_is_under_the_board_sensors_row() {
         .collect();
     assert!(
         lines.iter().any(|l| **l
-            == "  - Super I/O chip IDs the broker read: at 0x2E 0xD802; at 0x4E no chip answered \\(logged 2026-10-31T10:36:40Z\\)"),
+            == "  - Super I/O chip IDs the broker read: at 0x2E 0xD802; at 0x4E no chip answered \\(from the Application log\\)"),
         "{lines:?}"
+    );
+    // R431-F06: no time of the broker's start or wake in the line.
+    let chip_line = lines.iter().find(|l| l.contains("chip IDs")).expect("line");
+    assert!(
+        !chip_line.contains("logged") && !chip_line.contains("2026"),
+        "{chip_line}"
     );
     let state = |chips: Option<&ChipRead>| {
         report_of(&status(), &FACTS, Err("x".to_owned()), None, chips)
@@ -1216,4 +1221,30 @@ fn a_description_without_a_physical_adapter_is_never_listed() {
         !text.contains("NordLynx") && !text.contains("no bus fact"),
         "{text}"
     );
+}
+
+/// R431-F04: a MAC address at the end of an entity label (a disk model) was not redacted in the Readings: the label
+/// was redacted after it was joined to the metric label by ": ", and a MAC address followed by a colon was no MAC.
+/// With `:` and with `-`, in the Readings and in the whole report.
+#[test]
+fn a_mac_address_ending_an_entity_label_is_redacted_in_the_readings() {
+    for mac in ["00:1A:2B:3C:4D:5E", "00-1A-2B-3C-4D-5E"] {
+        let disk = EntityKey::disk(&format!("Vendor SSD {mac}"), "0001").expect("disk");
+        let catalogue = vec![entry(1, "disk.temp", &disk, "nvme", Unit::Celsius)];
+        let mut service = Service {
+            catalogue,
+            values: BTreeMap::from([(SeriesId(1), one(599, 42.0))]),
+            requests: Vec::new(),
+        };
+        let readings = service.readings(None).expect("readings");
+        assert!(readings[0].entity_label.contains(mac), "{:?}", readings[0]);
+        let text = report_of(&status(), &FACTS, Ok(&readings), None, None);
+        let rows = section(&text, "Readings");
+        let row = rows.iter().find(|l| l.contains("disk.temp")).expect("row");
+        assert!(
+            row.starts_with(r"| Vendor SSD \<mac\>: Temperature |"),
+            "{row}"
+        );
+        assert!(!text.contains("1A:2B") && !text.contains("1A-2B"), "{text}");
+    }
 }
