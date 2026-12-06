@@ -238,9 +238,11 @@ switch ($Action) {
         $addr = Get-AwsText @('ec2', 'describe-instances', '--region', $cfg.Region, '--instance-ids', $id, '--query',
             'Reservations[0].Instances[0].PublicIpAddress', '--output', 'text')
         $rdp = @('full address:s:' + $addr, 'username:s:Administrator', 'redirectclipboard:i:1', 'prompt for credentials:i:1',
-            'authentication level:i:0', 'screen mode id:i:1', 'desktopwidth:i:1600', 'desktopheight:i:900')
+            'authentication level:i:2', 'screen mode id:i:1', 'desktopwidth:i:1600', 'desktopheight:i:900')
         [System.IO.File]::WriteAllLines((Join-Path $home2 'session.rdp'), [string[]]$rdp, (New-Object System.Text.UTF8Encoding($false)))
         Write-Output ('running at ' + $addr + '; Remote Desktop file: ' + (Join-Path $home2 'session.rdp'))
+        # Decision 490: authentication level 2, so Remote Desktop warns when the identity cannot be verified.
+        Write-Output 'Remote Desktop asks once to accept this instance''s own certificate (a new one per instance)'
         Write-Output 'the Administrator password is ready about 4 to 8 min after the start: -Action Password'
     }
     'Password' {
