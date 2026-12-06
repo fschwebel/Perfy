@@ -238,6 +238,17 @@ fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// R477-F14: the paths the gate checked that a commit of `staged` leaves out. Such a commit is accepted (item 235),
+/// but it was never built alone, so the hook names them.
+pub fn left_out(record: &Stamp, staged: &[(String, Option<String>)]) -> Vec<String> {
+    record
+        .entries
+        .keys()
+        .filter(|path| !staged.iter().any(|(s, _)| s == *path))
+        .cloned()
+        .collect()
+}
+
 /// `cargo xtask gate-stamp --check` (the pre-commit hook): exits non-zero when the staged commit was not checked by
 /// a passing gate.
 pub fn run(args: &[String]) -> bool {
@@ -259,7 +270,22 @@ pub fn run(args: &[String]) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
         };
-        Ok(uncovered(record.as_ref(), &head, &staged(&repo)?))
+        let staged = staged(&repo)?;
+        let problems = uncovered(record.as_ref(), &head, &staged);
+        if let Some(record) = record.as_ref().filter(|_| problems.is_empty()) {
+            let left = left_out(record, &staged);
+            if !left.is_empty() {
+                eprintln!(
+                    "gate-stamp: note: {} checked path(s) are not in this commit, which was not built without \
+                     them:",
+                    left.len()
+                );
+                for path in left.iter().take(12) {
+                    eprintln!("  {path}");
+                }
+            }
+        }
+        Ok(problems)
     })();
     match problems {
         Ok(p) if p.is_empty() => true,
@@ -343,6 +369,21 @@ mod tests {
             1
         );
         assert_eq!(uncovered(None, "h1", &[]).len(), 1);
+        assert_eq!(
+            left_out(&record, &staged(&[("a.rs", Some("aa"))])),
+            ["b.rs", "gone.md"]
+        );
+        assert!(
+            left_out(
+                &record,
+                &staged(&[
+                    ("a.rs", Some("aa")),
+                    ("b.rs", Some("bb")),
+                    ("gone.md", None)
+                ])
+            )
+            .is_empty()
+        );
     }
 
     fn git_ok(dir: &Path, args: &[&str]) {

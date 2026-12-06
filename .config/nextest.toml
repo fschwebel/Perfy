@@ -43,7 +43,7 @@ threads-required = "num-test-threads"
 [test-groups]
 amd-smu = { max-threads = 1 }
 superio-smbus = { max-threads = 1 }
-hid-kraken = { max-threads = 1 }
+aio-hid = { max-threads = 1 }
 etw = { max-threads = 1 }
 
 # PresentMon ETW sessions (M8): one capture at a time.

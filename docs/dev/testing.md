@@ -78,7 +78,8 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   `scripts/dev/git-hooks/pre-commit` (copied to `.git/hooks/` by the user) runs `cargo xtask gate-stamp --check` and
   refuses a commit unless `HEAD` is the record's and every staged change has the recorded content, so an edit made
   during or after the gate needs a new gate (BC-20 made mechanical); a commit of part of the checked changes is
-  accepted. `cargo xtask check --tree [--full]` copies the changes into the sibling worktree `<checkout>-gate`
+  accepted, and the hook names the checked paths it leaves out, since that part was never built alone (R477-F14).
+  `cargo xtask check --tree [--full]` copies the changes into the sibling worktree `<checkout>-gate`
   (created when missing, with its own `target`), checks that it holds exactly them, runs the gate there and
   records the result for the checkout, which can be edited meanwhile. It holds `xtask-tree.lock` in the checkout's
   git folder from before the copy until the record is written, so a second `--tree` of the same checkout is refused
@@ -189,7 +190,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   `elevated`: those binaries are never run elevated through cargo or nextest. Overrides in the default profile also
   apply to the custom profiles.
 - Test groups with `max-threads = 1` for exclusive resources. `etw` is assigned (the PresentMon ETW tests and the 3D
-  window test, which must not run beside each other). `amd-smu`, `superio-smbus` and the AIO cooler's HID group are declared, and no
+  window test, which must not run beside each other). `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared, and no
   override assigns a test to them yet; assign one when a test touches that resource.
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).

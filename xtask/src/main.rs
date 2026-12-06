@@ -125,7 +125,7 @@ commands:
              part its writer did not write (UTF-16 text, raw control characters, a second report), and the
              tester's UUIDs, MAC addresses, SIDs, e-mail addresses, profile paths, default computer names and
              serial numbers are replaced too; --check: writes nothing, fails on any identifier found (by
-             line and class, never the value)
+             line and class, never the value); the private terms are not read (the leak check finds them)
   snapshot   publish a release on the github-snapshot branch as one commit on top of the previous
              snapshot, with the tree of HEAD or of --commit (docs/dev/publishing.md, DEC-156):
              snapshot [--commit <rev>] [--version x.y.z] [--dry-run]; needs a clean working tree, scans

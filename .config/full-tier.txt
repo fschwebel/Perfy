@@ -61,3 +61,4 @@ perfy::ui_widths nothing_overlaps_around_the_layout_breakpoints_at_150_percent
 perfy::ui_widths now_keeps_its_columns_while_a_card_is_wider_for_a_moment
 perfy::ui_widths now_tables_take_their_wide_form_back_when_they_fit_again
 perfy::ui_widths the_opened_licence_fits_the_narrowest_window
+xtask::bin/xtask reportscrub::tests::a_long_hostile_line_is_scanned_in_linear_time
