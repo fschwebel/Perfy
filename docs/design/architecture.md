@@ -667,7 +667,14 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   the action runs as SYSTEM.
 - LaunchConditions: Privileged, `NOT RollbackDisabled OR (Installed AND REMOVE~="ALL")`, `Installed OR` the minimum OS build (item
   211, D-06: a policy or an OS change never makes an installed Perfy impossible to remove); no VC runtime
-  prerequisite (DEC-186).
+  prerequisite (DEC-186). 486 (R475-F2 a, decided 2026-12-06): Windows Installer runs no commit custom action while
+  rollback is disabled (Microsoft Learn, Commit Custom Actions), so `PerfyPurge` would be skipped; the error action
+  `PerfyRefusePurgeWithoutRollback` (between CostFinalize and InstallValidate, condition `REMOVE~="ALL" AND NOT
+  UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled`) refuses such a removal and says to remove Perfy
+  without deleting its data and delete `C:\ProgramData\Perfy` by hand, or to clear the policy. A removal without the
+  purge stays allowed; residual: `PerfyCommit` does not run either, so it leaves `HKLM\SOFTWARE\Perfy` with
+  `RmsdkDir`, `PawnioDir` and the `Setup` journal (whose `unconfigure:reader-removed:` entry names the reader SID,
+  readable by Users), as R475-F2 (a) found.
 - No ARPNOMODIFY or ARPNOREPAIR since item 211 (D-05, DEC-194): Settings > Apps offers Modify (the maintenance
   dialog) and Control Panel Repair. They were never a security control: `msiexec /f` repairs either way.
 - User interface (DEC-79, DEC-114, DEC-194): a small dialog set authored in the core schema (no WixUI, no

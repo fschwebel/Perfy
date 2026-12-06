@@ -85,6 +85,10 @@ pub const FORBIDDEN_TABLES: [&str; 22] = [
 /// 211: the maintenance dialog's Change sets it).
 pub const UNRECONFIGURED_CHANGE_MESSAGE: &str = "Perfy's components change only through Modify for Perfy in Settings > Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair.";
 
+/// The message of the error action that refuses a removal with the data's deletion while rollback is disabled
+/// (486, R475-F2 a).
+pub const PURGE_WITHOUT_ROLLBACK_MESSAGE: &str = "Perfy's recorded data cannot be deleted while Windows Installer rollback is turned off by the DisableRollback policy. Remove Perfy without deleting its data, then delete C:\\ProgramData\\Perfy as an administrator, or have the policy cleared first.";
+
 /// The message of the error action that refuses a standard user's component change, removal or data deletion
 /// (211c; the removal named since R475-F9).
 pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval.";
@@ -124,7 +128,7 @@ const fn dll(name: &'static str, kind: i32) -> Action {
 }
 
 /// Every row of the CustomAction table sequenced in InstallExecuteSequence; [`UI_ACTIONS`] are the others.
-pub const ACTIONS: [Action; 26] = [
+pub const ACTIONS: [Action; 27] = [
     dll("PerfyConfigure", DEFERRED),
     dll("PerfyConfigureRollback", ROLLBACK),
     dll("PerfyFrameTimingOn", DEFERRED),
@@ -216,6 +220,13 @@ pub const ACTIONS: [Action; 26] = [
         kind: ERROR_ACTION,
         source: "",
         target: STANDARD_USER_CHANGE_MESSAGE,
+    },
+    // 486 (R475-F2 a): no commit action runs while rollback is disabled, so the purge would be skipped.
+    Action {
+        name: "PerfyRefusePurgeWithoutRollback",
+        kind: ERROR_ACTION,
+        source: "",
+        target: PURGE_WITHOUT_ROLLBACK_MESSAGE,
     },
 ];
 
@@ -335,6 +346,11 @@ pub fn condition_of(action: &str) -> String {
             uninstall.into()
         }
         "PerfyPurge" | "SetPerfyPurge" => format!(r#"{uninstall} AND PERFY_PURGE="1""#),
+        // 486 (R475-F2 a): the purge's own condition while rollback is disabled (no commit action runs then,
+        // Microsoft Learn, Commit Custom Actions; RollbackDisabled).
+        "PerfyRefusePurgeWithoutRollback" => {
+            format!(r#"{uninstall} AND PERFY_PURGE="1" AND RollbackDisabled"#)
+        }
         "PerfyCommit" => format!("NOT Installed OR ({uninstall}) OR ({reconfigure})"),
         "SetPerfyCommitKeep" => format!("NOT Installed OR ({reconfigure})"),
         // C1-F03: a maintenance run that would remove Core but is not a real uninstall.
@@ -884,6 +900,12 @@ pub fn sequences(p: &Package) -> Vec<String> {
         "PerfyRefuseStandardUserUpgradeChange",
         "CostFinalize",
         "PerfyRefuseUnreconfiguredChange",
+    );
+    // 486: before anything is validated or changed, so a refused removal changes nothing.
+    between(
+        "PerfyRefusePurgeWithoutRollback",
+        "CostFinalize",
+        "InstallValidate",
     );
     for (setter, action) in [
         ("SetPerfyReaderFromUi", "SetPerfyConfigure"),
@@ -4917,6 +4939,75 @@ mod tests {
                         .retain(|r| !(r[0] == s(MAINTENANCE_DIALOG) && r[1] == s("Remove")));
                 },
             ),
+        ];
+        for (what, edit) in variants {
+            let mut p = reviewed();
+            edit(&mut p);
+            let found = check(&p, EMPTY, EMPTY);
+            assert!(
+                found.iter().any(|f| f.contains(what)),
+                "variant {what}: {found:#?}"
+            );
+        }
+    }
+
+    /// 486 (R475-F2 a): while rollback is disabled no commit action runs, so a removal that asks for the data's
+    /// deletion would keep the data; it is refused. A removal without the purge (D-06), an upgrade's removal and a
+    /// purge with rollback on are not.
+    #[test]
+    fn a_purge_is_refused_while_rollback_is_disabled() {
+        // ICE03: the CustomAction Target column holds 255 characters (a first wording of 277 failed validation).
+        for a in ACTIONS.iter().filter(|a| a.kind == ERROR_ACTION) {
+            assert!(a.target.len() <= 255, "{}: {}", a.name, a.target.len());
+        }
+        let c = condition_of("PerfyRefusePurgeWithoutRollback");
+        let run = |props: &[(&str, &str)]| {
+            let mut s = cond::State::default();
+            s.set("Installed", "00/00/0000");
+            for (k, v) in props {
+                s.set(k, v);
+            }
+            cond::eval(&c, &s).unwrap()
+        };
+        let purge = [("REMOVE", "ALL"), ("PERFY_PURGE", "1")];
+        assert!(run(&[purge[0], purge[1], ("RollbackDisabled", "1")]));
+        assert!(!run(&purge), "rollback on");
+        assert!(
+            !run(&[("REMOVE", "ALL"), ("RollbackDisabled", "1")]),
+            "no purge"
+        );
+        assert!(
+            !run(&[
+                purge[0],
+                purge[1],
+                ("RollbackDisabled", "1"),
+                (
+                    "UPGRADINGPRODUCTCODE",
+                    "{11111111-2222-4333-8444-555555555555}"
+                )
+            ]),
+            "an upgrade's removal never purges"
+        );
+        type Edit = fn(&mut Package);
+        let variants: Vec<(&str, Edit)> = vec![
+            (
+                "PerfyRefusePurgeWithoutRollback is not in InstallExecuteSequence",
+                |p| {
+                    let t = p.tables.get_mut("InstallExecuteSequence").unwrap();
+                    t.rows
+                        .retain(|r| r[0] != s("PerfyRefusePurgeWithoutRollback"));
+                },
+            ),
+            ("PerfyRefusePurgeWithoutRollback runs on", |p| {
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "PerfyRefusePurgeWithoutRollback",
+                    "Condition",
+                    s(r#"REMOVE~="ALL" AND PERFY_PURGE="1""#),
+                );
+            }),
         ];
         for (what, edit) in variants {
             let mut p = reviewed();

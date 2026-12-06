@@ -480,10 +480,21 @@ if (@($selected | Where-Object { $_[0] -ceq $dialogCase }).Count -gt 0) {
         $entry.policyInstallExitCode = Invoke-Msiexec ('/i C:\PerfyIn\' + [System.IO.Path]::GetFileName($Package) + ' READER_SID=' + $readerSid) (Join-Path $Results ($dialogCase + '-quiet-install.log'))
         $null = New-ItemProperty -Path $policy -Name 'DisableRollback' -PropertyType DWord -Value 1 -Force
         $installer = New-Object -ComObject WindowsInstaller.Installer
+        # 486 (R475-F2 a): no commit action runs while rollback is disabled, so a removal that asks for the
+        # data's deletion is refused (PerfyRefusePurgeWithoutRollback, 1603) and the product stays.
         foreach ($code in @($installer.RelatedProducts('{C369DA8C-23C8-403C-84DD-C049264E65D2}'))) {
+            $entry.purgeUnderPolicyExitCode = Invoke-Msiexec ('/x ' + [string]$code + ' PERFY_PURGE=1') (Join-Path $Results ($dialogCase + '-purge-under-policy.log'))
+        }
+        $entry.productsAfterPurgeUnderPolicy = @((New-Object -ComObject WindowsInstaller.Installer).RelatedProducts('{C369DA8C-23C8-403C-84DD-C049264E65D2}')).Count
+        foreach ($code in @((New-Object -ComObject WindowsInstaller.Installer).RelatedProducts('{C369DA8C-23C8-403C-84DD-C049264E65D2}'))) {
             $entry.uninstallUnderPolicyExitCode = Invoke-Msiexec ('/x ' + [string]$code) (Join-Path $Results ($dialogCase + '-uninstall-under-policy.log'))
         }
         $entry.productsAfterUninstall = @((New-Object -ComObject WindowsInstaller.Installer).RelatedProducts('{C369DA8C-23C8-403C-84DD-C049264E65D2}')).Count
+        # What a removal under the policy leaves (no commit action ran): the data root and HKLM\SOFTWARE\Perfy.
+        $entry.afterUninstallUnderPolicy = Get-State
+        $left = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('SOFTWARE\Perfy')
+        $entry.perfyKeyAfterUninstall = if ($null -eq $left) { $null } else { [ordered]@{ values = [string[]]@($left.GetValueNames() | Sort-Object); subkeys = [string[]]@($left.GetSubKeyNames() | Sort-Object) } }
+        if ($null -ne $left) { $left.Dispose() }
     }
     catch { $entry.error = $_.Exception.Message }
     finally {

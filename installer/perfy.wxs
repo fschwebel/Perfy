@@ -312,6 +312,13 @@
     <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
     <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
     <CustomAction Id="PerfyRefuseUnreconfiguredChange" Error="Perfy's components change only through Modify for Perfy in Settings &gt; Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair." />
+    <!--
+      486 (R475-F2 a, decided 2026-12-06): Windows Installer runs no commit custom action while rollback is
+      disabled (Microsoft Learn, Commit Custom Actions), so PerfyPurge would not run and the data would stay
+      after a removal that asked for its deletion. A removal with PERFY_PURGE=1 is refused then; a removal
+      without it stays allowed (D-06).
+    -->
+    <CustomAction Id="PerfyRefusePurgeWithoutRollback" Error="Perfy's recorded data cannot be deleted while Windows Installer rollback is turned off by the DisableRollback policy. Remove Perfy without deleting its data, then delete C:\ProgramData\Perfy as an administrator, or have the policy cleared first." />
 
     <?ifdef PerfyTestVariant ?>
     <!--
@@ -742,6 +749,8 @@
               Condition="Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&amp;Core&gt;0 AND &amp;Core&lt;&gt;2) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;2) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;2))" />
       <Custom Action="PerfyRefuseUnreconfiguredChange" After="PerfyRefuseCoreRemoval"
               Condition="Installed AND NOT REMOVE~=&quot;ALL&quot; AND (NOT PERFY_RECONFIGURE=&quot;1&quot; OR REINSTALL) AND (((&amp;FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&amp;FrameTiming=2) AND (!FrameTiming=3)) OR ((&amp;Broker=3) AND NOT (!Broker=3)) OR ((&amp;Broker=2) AND (!Broker=3)))" />
+      <Custom Action="PerfyRefusePurgeWithoutRollback" After="PerfyRefuseUnreconfiguredChange"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE=&quot;1&quot; AND RollbackDisabled" />
       <!-- Configure, features: after MsiConfigureServices, before StartServices. -->
       <Custom Action="PerfyConfigureRollback" After="MsiConfigureServices" Condition="NOT Installed" />
       <Custom Action="PerfyConfigure" After="PerfyConfigureRollback" Condition="NOT Installed" />

@@ -261,7 +261,12 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
   or no agent in the session.
 - The next staged run removes staging folders older than 7 days.
 - A Windows Installer rollback policy (`DisableRollback`) refuses an install, an upgrade or a change ("Perfy is not
-  installed or changed while it is off"); uninstalling still works.
+  installed or changed while it is off"); uninstalling still works, but not with the deletion of the recorded data
+  (486): Windows Installer runs no commit action while rollback is off, so setup refuses that removal ("Perfy's
+  recorded data cannot be deleted while Windows Installer rollback is turned off ..."). Remove Perfy without deleting
+  its data, then delete `C:\ProgramData\Perfy` from an administrator window, or clear the policy first. A removal
+  under the policy also leaves `HKLM\SOFTWARE\Perfy` (its settings and the `Setup` journal, which names the reader
+  account), which an administrator can delete.
 - A removal with the data box checked (or `PERFY_PURGE=1`) ends with "Perfy setup stopped" (exit code 1603) and Perfy
   stays installed: `C:\ProgramData\Perfy` is not Perfy's as installed (another owner, other permissions or a link),
   so Perfy did not delete it, and Windows Installer rolled the removal back (R475-F2; the rollback starts the
