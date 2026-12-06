@@ -519,6 +519,52 @@ fn rows_of_a_new_target_are_not_handed_over_on_the_previous_targets_check() {
     assert_eq!(r.rows[0].pid, b.pid);
 }
 
+/// Item 461 (review 447, D2-02): the rows of a capture's last second that reach the hand-over after its child
+/// stopped are dropped and counted, and the provider writes the count in that second (before: the provider had no
+/// target to write them with and dropped them without a count); the rows a capture leaves when the next starts
+/// are counted too.
+#[test]
+fn rows_of_a_capture_that_stopped_are_dropped_and_counted() {
+    let a = Target {
+        pid: 4242,
+        create_time: 1,
+        session: 1,
+    };
+    let timing = capture(a, Box::new(Pass));
+    let mut provider = FrameProvider::new(Arc::clone(&timing));
+    let (head, rows) = stream(60, a.pid);
+    let mut reads = std::iter::once(&head).chain(&rows[..5]);
+    read_rows(&timing.shared, a.pid, Duration::ZERO, |buf| {
+        reads.next().map_or(0, |r| give(buf, r))
+    });
+    // The child stopped (a game switch): no capture runs.
+    lock(&timing.shared).running = None;
+    let ctx = TickCtx {
+        tick: Timestamp::from_secs(1),
+        qpc: QpcInstant(0),
+        qpc_frequency: perfy_win::clock::qpc_frequency(),
+    };
+    let mut out = FrameWriter::new();
+    provider
+        .sample(&ctx, &mut out)
+        .expect("the provider samples");
+    let written: Vec<(&str, Option<f64>)> = out
+        .entries()
+        .iter()
+        .map(|(i, v, _)| (SERIES.get(*i).copied().unwrap_or("?"), *v))
+        .collect();
+    assert_eq!(written, [("frame.capture.rejected", Some(5.0))]);
+    assert_eq!(timing.totals().after_stop, 5);
+    // Rows still waiting when the next capture starts are counted as well.
+    let mut reads = std::iter::once(&head).chain(&rows[5..8]);
+    lock(&timing.shared).running = Some(a);
+    read_rows(&timing.shared, a.pid, Duration::ZERO, |buf| {
+        reads.next().map_or(0, |r| give(buf, r))
+    });
+    lock(&timing.shared).discard_pending();
+    assert_eq!(timing.totals().after_stop, 8);
+}
+
 /// One fast-lane tick of [`ticks`]: the stream rows read before it, and whether a new child started before
 /// those reads (the supervisor's `adopt`: the start count goes up and the pending rows are discarded).
 #[derive(Clone, Copy)]

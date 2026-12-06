@@ -114,6 +114,10 @@ pub struct Totals {
     pub targets_gone: u64,
     /// Rows dropped because the check could not confirm their target (gone, or no snapshot).
     pub unconfirmed: u64,
+    /// Item 461 (review 447, D2-02): rows of a capture that reached the hand-over after their capture stopped (a
+    /// game switch, a PresentMon exit), or that were still waiting when the next capture started: dropped and
+    /// counted (they were dropped without a count).
+    pub after_stop: u64,
     /// Session stops after a child that failed (SG4-F07); each one is also a [`Note::Problem`].
     pub session_stop_failures: u64,
 }
@@ -174,6 +178,16 @@ pub const GONE_NOTE_EVERY: u64 = 10;
 impl Inner {
     /// Records that `target` failed the check: it is never started again, and it stops being the desired one.
     /// The first gone target, then every [`GONE_NOTE_EVERY`]th, is a [`Note::Info`] (PID and session only).
+    /// Item 461: drops the rows a previous capture left (never handed over) and counts them, with that capture's rows
+    /// over the per-second limit (both were dropped without a count when the next capture started).
+    fn discard_pending(&mut self) {
+        let left = self.second.take();
+        let n = u64::try_from(left.len()).unwrap_or(u64::MAX);
+        self.totals.after_stop = self.totals.after_stop.saturating_add(n);
+        let overflow = std::mem::take(&mut self.second.overflow);
+        self.totals.overflow = self.totals.overflow.saturating_add(overflow);
+    }
+
     fn mark_gone(&mut self, target: Target) {
         self.totals.targets_gone = self.totals.targets_gone.saturating_add(1);
         let n = self.totals.targets_gone;
@@ -386,6 +400,15 @@ impl FrameTiming {
                 g.totals.unconfirmed = g.totals.unconfirmed.saturating_add(n);
                 Vec::new()
             }
+        };
+        // Item 461: rows confirmed for a capture that no longer runs have no target to be written with (the provider
+        // dropped them without a count): they are dropped and counted here.
+        let rows = if !rows.is_empty() && g.running != g.rows_of {
+            let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            g.totals.after_stop = g.totals.after_stop.saturating_add(n);
+            Vec::new()
+        } else {
+            rows
         };
         let overflow = std::mem::take(&mut g.second.overflow);
         g.totals.overflow = g.totals.overflow.saturating_add(overflow);
@@ -700,8 +723,7 @@ impl Supervisor {
             g.rows_of = Some(target);
             g.child_pid = Some(child.process.pid);
             g.totals.starts = g.totals.starts.saturating_add(1);
-            g.second.take();
-            g.second.overflow = 0;
+            g.discard_pending();
             g.live_cycles = 0;
             g.confirm_since = perfy_win::clock::qpc_now();
         }

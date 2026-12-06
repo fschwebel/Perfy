@@ -17287,3 +17287,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 460): the BitLocker read (fixed). Checked, not affected: the PDH providers'
   counter setup (cpu, disk, memory: fixed system counters, all needed; the page-file counter is row 465);
   `power_mode`'s series descriptions (static); the store's row reads (one query each).
+
+### BC-3265 Data dropped at a hand-over without a count
+
+- **Class**: data waiting to be handed over (rows of a second, a queue) is thrown away when its owner changes or stops
+  (a new capture, a stopped child), or reaches a consumer that has nowhere to write it, and no counter records it, so
+  the loss shows nowhere.
+- **Seen in**: item 461 (decision of review 447, D2-02, 2026-12-06): the frame-timing provider returned early when no
+  capture ran, so the last second's rows of a capture that stopped (a game switch, a PresentMon exit) were dropped
+  without a count; the supervisor's start of the next capture discarded the rows still waiting and their overflow
+  count the same way.
+- **Search**: `rg -n "\.take\(\);|= 0;\s*$" crates/perfy-collect/src/frametiming crates/perfy-collector/src` and
+  each early return of a consumer that holds data it was handed: is what it throws away counted?
+- **Prevention**: the supervisor counts these rows (`Totals::after_stop`, `Inner::discard_pending`), and the
+  provider writes `frame.capture.rejected` in the second they were dropped, a running capture or not.
+- **Regression test**: `perfy-collect` `frametiming::supervisor::ingest_tests`
+  `rows_of_a_capture_that_stopped_are_dropped_and_counted`.
+- **Instances**: 2026-12-06 (item 461): the provider's early return and the supervisor's start of a capture (fixed).
+  Checked, not affected: the agent's and the analyzer's `out.clear()` (a writer reset before it is filled, nothing
+  pending); the confirmation check's unconfirmed rows (already counted, `Totals::unconfirmed`).

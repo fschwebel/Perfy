@@ -216,6 +216,7 @@ fn rejected(r: &Report) -> u64 {
         .saturating_add(r.totals.foreign)
         .saturating_add(r.totals.overflow)
         .saturating_add(r.totals.unconfirmed)
+        .saturating_add(r.totals.after_stop)
 }
 
 impl Provider for FrameProvider {
@@ -238,7 +239,6 @@ impl Provider for FrameProvider {
         let r = self.timing.take();
         let rejected_now = rejected(&r);
         let rejected_delta = rejected_now.saturating_sub(self.last_rejected);
-        self.last_rejected = rejected_now;
         // TSC and QPC are read together, now: the tick's scheduled QPC may be earlier than this call.
         let stamp = Stamp::now();
         let now = CpuReading {
@@ -248,6 +248,7 @@ impl Provider for FrameProvider {
         };
         let cpu_use = self.cpu.update(now, ctx.qpc_frequency);
         let Some(target) = r.target else {
+            // The rows rejected meanwhile are written with the next second that is written.
             if self.timing.target().is_some()
                 && let Some((reason, detail)) = r.problem
             {
@@ -256,8 +257,14 @@ impl Provider for FrameProvider {
                     detail: perfy_model::sanitize::text(&detail, perfy_model::sanitize::MAX_DETAIL),
                 });
             }
+            // Item 461: the rows of a capture that stopped are counted in the second they were dropped.
+            if rejected_delta > 0 {
+                out.put(at("frame.capture.rejected"), rejected_delta as f64);
+            }
+            self.last_rejected = rejected_now;
             return Ok(());
         };
+        self.last_rejected = rejected_now;
         let ms = |v: f64| v / 1000.0;
         out.put(at("frame.pid"), f64::from(target.pid));
         if let Some(c) = cpu_use {

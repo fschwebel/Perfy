@@ -726,7 +726,7 @@ pub const METRICS: &[MetricSpec] = &[
     frame("frame.sync_interval", Unit::Count, State, 1.0, "most frequent sync interval of the application (-1 unknown, 0 no vsync)"),
     frame("frame.pid", Unit::Count, State, 1.0, "process ID of the target (joined with the process rows of the second)"),
     frame("frame.capture.cpu", Unit::Ratio, Gauge, RATIO, "CPU use of the PresentMon child, in logical processors (budget 0.015)"),
-    frame("frame.capture.rejected", Unit::Count, Gauge, 1.0, "PresentMon rows rejected in the second (malformed, another process, over the rate limit)"),
+    frame("frame.capture.rejected", Unit::Count, Gauge, 1.0, "PresentMon rows rejected in the second (malformed, another process, over the rate limit, not confirmed, or of a capture that stopped before they were handed over, item 461), written also in a second without a running capture"),
     // Disk fill level (`providers::disk_fill`, sensors.md §6.3, DEC-147), every 60 s.
     row("disk.fill", &[Disk], Unit::Ratio, Gauge, RATIO, "volume", "disk_fill", Implemented("SSD-FILL"), "used share of the disk's fixed volumes (size minus free bytes over size, `GetDiskFreeSpaceExW`)"),
     // Power state and system batteries (laptop support, LAP-02): Windows' power state every second (`power`,
