@@ -50,8 +50,6 @@ fn safe(text: &str) -> String {
     sanitize::text(text, MAX_SHOWN)
 }
 
-/// A whole percentage of a finite share, joined to its sign by a no-break space; a share that is not finite reads
-/// as 0 %.
 /// The pressure score of a resource's peak in words (H2-10): "at its limit" from 0.9, "high" from 0.6; nothing
 /// below that, nor for a score that is not a number.
 pub fn peak_word(score: f32) -> Option<&'static str> {
@@ -66,6 +64,7 @@ pub fn peak_word(score: f32) -> Option<&'static str> {
     }
 }
 
+/// A whole percentage of a share (0-1) in the profile's number style; a share that is not finite reads as 0 %.
 fn percent(p: &FormatProfile, share: f64) -> String {
     let v = if share.is_finite() {
         (share * 100.0).clamp(-1e9, 1e9)
@@ -905,8 +904,12 @@ fn sessions_part(ui: &mut egui::Ui, app: &mut App, reply: &SessionsReply) {
             ui,
             "Sessions left out",
             &format!(
-                "{} shorter sessions are not listed; choose a shorter range or one workload",
-                reply.sessions_left_out
+                "{} not listed; choose a shorter range or one workload",
+                glossary::counted(
+                    reply.sessions_left_out,
+                    "shorter session is",
+                    "shorter sessions are"
+                )
             ),
             false,
         );
@@ -1008,7 +1011,14 @@ fn session_body(
                 widgets::named_value(
                     ui,
                     &format!("Session {n} episodes left out"),
-                    &format!("{} more episodes are not listed", t.episodes_left_out),
+                    &format!(
+                        "{} not listed",
+                        glossary::counted(
+                            t.episodes_left_out,
+                            "more episode is",
+                            "more episodes are"
+                        )
+                    ),
                     false,
                 );
             }
@@ -1043,9 +1053,12 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
                     ui,
                     "Events left out",
                     &format!(
-                        "{} less important events are not listed (minor changes and sleep first); choose a \
-                         shorter range",
-                        reply.events_left_out
+                        "{} not listed (minor changes and sleep first); choose a shorter range",
+                        glossary::counted(
+                            reply.events_left_out,
+                            "less important event is",
+                            "less important events are"
+                        )
                     ),
                     false,
                 );

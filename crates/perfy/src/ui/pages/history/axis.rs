@@ -143,7 +143,8 @@ fn offset_s(zone: &TimeZone, utc_s: i64) -> i64 {
 }
 
 /// The UTC instant of a local wall-clock time (seconds since 1970 in local time). In the hour that repeats at the
-/// end of daylight time this is the first one; in the hour skipped at its start, the instant one offset later.
+/// end of daylight time this is the second one, in standard time (02:30 on 2026-10-25 in Berlin is 01:30 UTC);
+/// in the hour skipped at its start, the instant one offset later.
 pub(super) fn utc_of_local(zone: &TimeZone, local_s: i64) -> i64 {
     let guess = local_s - offset_s(zone, local_s);
     local_s - offset_s(zone, guess)

@@ -1992,7 +1992,7 @@ the licence, the changelog, the connection, the diagnostics and the installation
     everything: raw samples, 1-minute rollups, hourly rollups, events, sessions and inventory snapshots are all
     kept"), else the fixed retention.
 - Recording stopped (DEC-184): while the service says recording is stopped, every page, Settings included, shows a
-  line above the page with the attention dot: "Recording is stopped since <date time>: Perfy samples and stores
+  line above the page with the attention dot: "Recording has been stopped since <date time>: Perfy samples and stores
   nothing until it is turned on again in Settings, History and recording." and, except on Settings, "Open Settings"
   (one node `Recording stopped banner`). It is not drawn while disconnected (the disconnected banner says why).
   Bottlenecks names a gap that reaches into the current stop "Not recorded: recording stopped in Settings since

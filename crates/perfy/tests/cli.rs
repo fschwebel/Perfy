@@ -25,6 +25,12 @@ fn version_prints_name_and_version() {
 fn unknown_command_exits_with_usage_error() {
     let out = run(&["no-such-command"]);
     assert_eq!(out.status.code(), Some(2));
+    // Item 447: it said the command was "not implemented yet".
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("unknown command \"no-such-command\"") && err.contains("perfy --help"),
+        "{err}"
+    );
 }
 
 /// HR-1: the hardware report is the current state, so a time is a usage error, refused before any connection.

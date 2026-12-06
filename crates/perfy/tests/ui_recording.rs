@@ -373,7 +373,7 @@ fn the_stop_is_confirmed_and_every_page_shows_the_banner_until_recording_is_on()
             let banner = value_of(&h, BANNER_NAME);
             assert!(
                 banner.starts_with(&format!(
-                    "Recording is stopped since {}",
+                    "Recording has been stopped since {}",
                     profile(look).date_time(since)
                 )),
                 "{}: {banner}",

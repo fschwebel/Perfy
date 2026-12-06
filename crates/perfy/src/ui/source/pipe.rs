@@ -5,12 +5,12 @@
 //! Endpoints: the installed service (`Perfy.Ui.v1`, [`ServerCheck::collector_service`]) or, in debug builds only, a
 //! console host (`perfy-dev-*` / `perfy-test-*`, owned by the current user, [`ServerCheck::console_host`]).
 //!
-//! Protocol (ipc.md §2.3): the source sends this build's `Hello` (protocol 7). A server that refuses it and states
-//! protocol 2 to 6 with this build's id is the older service between an upgrade of the files and its restart: the
-//! source connects again with a `Hello` of that protocol and keeps working with its requests; the newer requests (v3:
-//! process rows, Timeline, Explain, Health, column means; v4: Sessions; v5: the Advice evaluation times; v7: the
-//! history and recording settings) then answer `Unsupported` with [`super::older_service`]'s sentence, and nothing is
-//! sent. The column means come with their sample counts over protocol 6 and later (`QuerySeriesCoverage`) and
+//! Protocol (ipc.md §2.3): the source sends this build's `Hello` (`PROTO_VERSION`). A server that refuses it and
+//! states an older protocol from `OLDEST_PROTO_VERSION` on with this build's id is the older service between an
+//! upgrade of the files and its restart: the source connects again with a `Hello` of that protocol and keeps working
+//! with its requests; the newer requests (v3: process rows, Timeline, Explain, Health, column means; v4: Sessions;
+//! v5: the Advice evaluation times; v7: the history and recording settings) then answer `Unsupported` with
+//! [`super::older_service`]'s sentence, and nothing is sent. The column means come with their sample counts over protocol 6 and later (`QuerySeriesCoverage`) and
 //! without them over protocol 3 to 5 (`QuerySeriesMeans`).
 
 use super::{DataSource, ErrorKind, SourceError, TopProcesses};
@@ -148,8 +148,8 @@ impl PipeSource {
 }
 
 /// The `Hello` to send again after `refusal`: the server's protocol with this build's id when the server states an
-/// older protocol this build still speaks (2 or 3) and this build's id (an older service of the same release), else
-/// `None`.
+/// older protocol this build still speaks (`OLDEST_PROTO_VERSION` to `PROTO_VERSION` - 1) and this build's id (an
+/// older service of the same release), else `None`.
 pub fn fallback_hello(refusal: &SourceError) -> Option<Hello> {
     if refusal.kind != ErrorKind::ProtocolMismatch {
         return None;

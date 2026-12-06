@@ -308,9 +308,21 @@ impl Fact {
     }
 }
 
-/// The plural of a device noun for a count: "modules", "disks", "GPUs".
+/// The plural of a device noun for a count: "modules", "disks", "GPUs", "entries", "batteries" (item 447: it
+/// wrote "entrys"); a "y" after a vowel stays ("displays").
 pub fn plural(noun: &str) -> String {
-    format!("{noun}s")
+    match noun.strip_suffix('y') {
+        Some(stem) if !stem.ends_with(['a', 'e', 'i', 'o', 'u']) && !stem.is_empty() => {
+            format!("{stem}ies")
+        }
+        _ => format!("{noun}s"),
+    }
+}
+
+/// `n` and the singular or plural phrase: "1 run", "3 runs" (item 447: "1 runs", "1 days", "1 more events").
+pub fn counted(n: impl Into<u64>, one: &str, many: &str) -> String {
+    let n: u64 = n.into();
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// One field of a change row: its name, rank in the row, and old and new values as shown (`None`: not recorded).
@@ -955,11 +967,12 @@ pub fn compare_metric(name: &str) -> Option<Metric> {
     Metric::ALL.into_iter().find(|m| m.name() == name)
 }
 
-/// The display name of a Compare metric ("Frame rate p50").
+/// The display name of a Compare metric ("Frame rate, median").
 pub fn metric(m: Metric) -> &'static str {
     match m {
-        Metric::FpsP50 => "Frame rate p50",
-        Metric::FpsP1 => "Frame rate p1",
+        // Item 447: the words of Sessions, Bottlenecks and Advice, not "p50" and "p1".
+        Metric::FpsP50 => "Frame rate, median",
+        Metric::FpsP1 => "Frame rate, 1 % low",
         Metric::WallTime => "Wall time",
         Metric::CpuTime => "CPU time (process tree)",
         Metric::CpuTemp => "CPU temperature (Tctl)",
@@ -1264,7 +1277,12 @@ pub fn label_hover_with(label: &LiveLabel, devices: &DeviceNames) -> String {
         lines.push(format!("Workload: {} ({})", workload(w), w.name()));
     }
     if let Some(c) = label.confidence {
-        lines.push(format!("Confidence: {} ({c:.2})", confidence(c)));
+        // Item 447: a percentage, as every other confidence reads (it wrote "High (0.76)").
+        lines.push(format!(
+            "Confidence: {} ({:.0}\u{a0}%)",
+            confidence(c),
+            c * 100.0
+        ));
     }
     lines.join("\n")
 }
@@ -1277,6 +1295,29 @@ mod tests {
     /// A display name in sentence case: a capital first letter, and no code in capitals with underscores.
     fn sentence_case(name: &str) -> bool {
         name.chars().next().is_some_and(char::is_uppercase) && !name.contains('_')
+    }
+
+    /// Item 447: the plural of a family noun and a count of one ("2 entrys", "1 runs" before).
+    #[test]
+    fn plurals_and_counts_of_one_read_right() {
+        let plurals: Vec<String> = ["entry", "battery", "display", "disk", "GPU", "PATH entry"]
+            .into_iter()
+            .map(plural)
+            .collect();
+        assert_eq!(
+            plurals,
+            [
+                "entries",
+                "batteries",
+                "displays",
+                "disks",
+                "GPUs",
+                "PATH entries"
+            ]
+        );
+        assert_eq!(counted(1u32, "run", "runs"), "1 run");
+        assert_eq!(counted(0u32, "run", "runs"), "0 runs");
+        assert_eq!(counted(3u64, "day", "days"), "3 days");
     }
 
     #[test]

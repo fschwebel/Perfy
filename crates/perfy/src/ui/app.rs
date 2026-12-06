@@ -1954,8 +1954,7 @@ impl App {
             self.agent_note = Some(match self.pending_agent_exit.take() {
                 Some(code) => agent_exit_note(pid, code),
                 None => format!(
-                    "The agent started as process {pid} is not listed by the service after {}; see Sensors & \
-                     coverage",
+                    "The agent started as process {pid} is not listed by the service after {}; see About",
                     crate::ui::format::with_unit(
                         &(AGENT_START_WAIT_US / 1_000_000).to_string(),
                         "s"

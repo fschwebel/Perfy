@@ -71,13 +71,27 @@ pub const SERVICE_DATA_DIR: &str = r"C:\ProgramData\Perfy\data";
 pub const RETENTION: &str = "Raw samples 30 days, 1-minute rollups 365 days; hourly rollups, label rollups, events, \
      sessions and inventory snapshots are kept";
 
-/// The Retention row: the service's history choice (#87), else [`RETENTION`].
+/// The Retention row: the service's history choice (#87); [`RETENTION`] for a service (or a trace) that does not
+/// serve the history settings; else that it is not known. Item 447: the default choice was shown while
+/// disconnected, before the settings arrived and after a failed request, untrue on a PC whose history size is 1 day.
 fn retention(model: &crate::ui::model::Model) -> String {
     match &model.settings {
-        Some(Ok(s)) if model.is_connected() => super::recording::tiers_text(s.choice),
-        _ => RETENTION.to_owned(),
+        _ if !model.is_connected() => NOT_KNOWN_DISCONNECTED.to_owned(),
+        Some(Ok(s)) => super::recording::tiers_text(s.choice),
+        Some(Err(e)) if e.kind == crate::ui::source::ErrorKind::Unsupported => RETENTION.to_owned(),
+        Some(Err(_)) => NOT_KNOWN_FAILED.to_owned(),
+        None => NOT_KNOWN_YET.to_owned(),
     }
 }
+
+/// The Retention row while the window has no connection.
+pub const NOT_KNOWN_DISCONNECTED: &str = "Not known while the service is not connected";
+
+/// The Retention row before the service's settings arrive.
+pub const NOT_KNOWN_YET: &str = "Not known yet: the service's history settings have not arrived";
+
+/// The Retention row when the service could not give its settings (Settings, History and recording says why).
+pub const NOT_KNOWN_FAILED: &str = "Not known: the service did not give its history settings (Settings, History and recording says why)";
 
 /// The data folder line: the service's fixed folder, or why the window does not know it.
 fn data_folder(endpoint: Option<&Endpoint>) -> String {
@@ -275,7 +289,10 @@ pub fn changelog_entries(ui: &mut egui::Ui, entries: &[crate::ui::changelog::Ent
 fn dropped_frames(count: u64) -> String {
     match count {
         0 => "No live frame dropped on this connection".to_owned(),
-        n => format!("{n} live frames dropped on this connection (the window fell behind)"),
+        n => format!(
+            "{} dropped on this connection (the window fell behind)",
+            crate::ui::glossary::counted(n, "live frame", "live frames")
+        ),
     }
 }
 
@@ -334,6 +351,32 @@ fn connection(ui: &mut egui::Ui, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 447 (BC-3260): the default history size only for a source that does not serve the settings; otherwise
+    /// "not known" while disconnected, before the answer and after a failed request.
+    #[test]
+    fn the_retention_row_is_not_the_default_while_the_settings_are_unknown() {
+        use crate::ui::model::Model;
+        use crate::ui::source::{ErrorKind, Event, SourceError};
+        let mut m = Model::default();
+        assert_eq!(retention(&m), NOT_KNOWN_DISCONNECTED);
+        m.apply(Event::Connected {
+            ack: perfy_wire::ui::HelloAck {
+                proto_version: perfy_wire::ui::PROTO_VERSION,
+                build_id: perfy_wire::ui::BuildId::new(perfy_wire::BUILD_ID).expect("valid"),
+            },
+            description: "test".to_owned(),
+        });
+        assert_eq!(retention(&m), NOT_KNOWN_YET);
+        m.settings = Some(Err(SourceError::new(ErrorKind::Server, "busy")));
+        assert_eq!(retention(&m), NOT_KNOWN_FAILED);
+        m.settings = Some(Err(SourceError::new(ErrorKind::Unsupported, "older")));
+        assert_eq!(
+            retention(&m),
+            RETENTION,
+            "an older service keeps its fixed default"
+        );
+    }
 
     /// The fixed facts About states are those of the collector and the storage design.
     #[test]

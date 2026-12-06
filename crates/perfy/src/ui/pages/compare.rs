@@ -525,7 +525,10 @@ impl CompareState {
         let (a, b) = match self.mode(cx) {
             Mode::Change => {
                 let t = self.anchor(cx).ok_or_else(|| {
-                    "No change event in the last 30 days: choose an anchor or Two periods"
+                    // Item 447: the list may hold changes that cannot affect performance, so "No change event" read
+                    // as a contradiction, and "anchor" is no word the page shows.
+                    "No change in the last 30 days that can affect performance: choose an event in the list, or \
+                     Two periods"
                         .to_owned()
                 })?;
                 ((at(t, -len), t), (t, at(t, len).min(end)))
@@ -955,8 +958,10 @@ fn runs_row(ui: &mut egui::Ui, app: &mut App, labels: &[(String, usize)], events
     let hint = run_hint();
     let capped = glossary::events_left_out_text(&app.profile, events_left_out).map(|_| {
         format!(
-            "{} more events of the last 30 days are not listed, so a run may be missing here: type its label.",
-            app.profile.number(events_left_out as f64, 0)
+            "{} more {} of the last 30 days {} not listed, so a run may be missing here: type its label.",
+            app.profile.number(events_left_out as f64, 0),
+            if events_left_out == 1 { "event" } else { "events" },
+            if events_left_out == 1 { "is" } else { "are" }
         )
     });
     let text = match (labels.is_empty(), capped) {

@@ -1055,8 +1055,13 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
             ui,
             &node("left out"),
             &format!(
-                "The service left out {} runs of the range: they are not drawn or counted.",
-                reply.runs_left_out
+                "The service left out {} of the range: {} not drawn or counted.",
+                crate::ui::glossary::counted(reply.runs_left_out, "run", "runs"),
+                if reply.runs_left_out == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                }
             ),
             false,
         );

@@ -17072,4 +17072,40 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   returns `words::workload_name`).
 - **Regression test**: `perfy-analyze` `explain` `display_names_follow_the_ui_glossary` ("Compiling" for BUILD),
   `the_trace_uses_display_names_not_codes`; goldens `explain-f3.txt`, `explain-compile.txt`.
-- **Instances**: 2026-12-06 (item 447): the Explain trace's workloads (fixed).
+- **Instances**: 2026-12-06 (item 447): the Explain trace's workloads (fixed). 2026-12-06 (item 447, the window):
+  Compare's metrics "Frame rate p50" and "Frame rate p1" where Sessions, Bottlenecks and Advice say median and 1 %
+  low; the scheduler's `cpu.queue.ready` "Ready queue" in Measurements and "Ready threads" on Now; the live line's
+  hover "Confidence: High (0.76)" where every other confidence is a percentage; a note that pointed to "Sensors &
+  coverage", the page About replaced (DEC-212); Settings' notes that named ui.toml keys (`text_size`,
+  `number_style`) (all fixed; `ui_compare` metric names, `plurals_and_counts_of_one_read_right` for the glossary).
+  Open, for a decision: the hardware sensors service named four ways, "none" and "No workload" for one second.
+
+### BC-3259 A count of one written in the plural
+
+- **Class**: a line that states a count builds its noun and verb for many, so a count of one reads "1 days",
+  "1 more events are", "2 entrys".
+- **Seen in**: item 447 (code review 2026-12-06): About's Retention row "raw samples 1 days" for the 1-day history
+  size; "1 shorter sessions are not listed", "1 more episodes", "1 less important events", "1 more events of the
+  last 30 days are", "1 runs", "1 live frames", "1 more series are not listed"; `glossary::plural` gave "entrys"
+  and "batterys".
+- **Search**: `rg -n '"\{\} [a-z ]*s (are|were)|\{\w+\} [a-z]+s\b' crates/perfy/src crates/perfy-collector/src`
+  and every `format!` whose first field is a count followed by a noun.
+- **Prevention**: `glossary::counted(n, one, many)` (and the verb with it); `glossary::plural` knows "y" to
+  "ies".
+- **Regression test**: `perfy` `ui::glossary::tests` `plurals_and_counts_of_one_read_right`.
+- **Instances**: 2026-12-06 (item 447): the lines above (fixed).
+
+### BC-3260 A default stated as the current value while the value is unknown
+
+- **Class**: a page shows a default (the setting most PCs have) where it has no answer yet, no connection or a
+  failed request, so a PC set otherwise reads a value that is not its own.
+- **Seen in**: item 447 (code review 2026-12-06): About's Retention row showed "Raw samples 30 days, 1-minute
+  rollups 365 days..." while disconnected, before the settings arrived and after a failed request, whatever the
+  history size set.
+- **Search**: `rg -n "_ => [A-Z_]+\.to_owned\(\)" crates/perfy/src/ui` and each fallback of a value the service
+  answers: is the fallback the answer of an older service, or a guess shown as a fact?
+- **Prevention**: the default only for a source that does not serve the value (`Unsupported`); otherwise "not
+  known" with why.
+- **Regression test**: `perfy` `ui_pages_other` (a recorded trace, which serves no settings, keeps the default),
+  `ui_recording` (an older service keeps the default).
+- **Instances**: 2026-12-06 (item 447): About's Retention row (fixed).

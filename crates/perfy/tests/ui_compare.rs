@@ -879,8 +879,8 @@ fn table_cells(
         "Limiter shares B".to_owned(),
     ];
     for metric in [
-        "Frame rate p50",
-        "Frame rate p1",
+        "Frame rate, median",
+        "Frame rate, 1 % low",
         "CPU temperature (Tctl)",
         "GPU temperature",
         "CPU package power",

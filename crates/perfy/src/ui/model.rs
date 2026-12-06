@@ -153,7 +153,7 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("cpu.energy.dram", "Memory energy"),
     ("cpu.performance.limit", "Performance limit"),
     ("cpu.performance.limit.flags", "Performance limit flags"),
-    ("cpu.queue.ready", "Ready queue"),
+    ("cpu.queue.ready", "Ready threads"),
     ("cpu.context_switches", "Context switches"),
     ("cpu.system_calls", "System calls"),
     ("cpu.thread.max_busy", "Busiest thread"),

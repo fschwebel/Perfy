@@ -381,8 +381,9 @@ pub fn render(readings: Result<&[SeriesReading], &str>, md: Md<'_>) -> Vec<Strin
     if cut > 0 {
         out.push(String::new());
         out.push(format!(
-            "{cut} more series are not listed: the section stops at {MAX_ROWS} rows, the sensors of single cores \
-             and threads last."
+            "{cut} more series {} not listed: the section stops at {MAX_ROWS} rows, the sensors of single \
+             cores and threads last.",
+            if cut == 1 { "is" } else { "are" }
         ));
     }
     out

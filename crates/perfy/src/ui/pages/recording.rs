@@ -536,7 +536,7 @@ pub fn recording_text(p: &FormatProfile, recording: Recording) -> String {
 /// The banner of every page while recording is stopped.
 pub fn banner_text(p: &FormatProfile, since: Timestamp) -> String {
     format!(
-        "Recording is stopped since {}: Perfy samples and stores nothing until it is turned on again in \
+        "Recording has been stopped since {}: Perfy samples and stores nothing until it is turned on again in \
          Settings, {CARD}.",
         p.date_time(since)
     )
@@ -552,7 +552,12 @@ pub fn tiers_text(choice: Choice) -> String {
             choice_label(choice)
         );
     }
-    let days = |d: Option<i64>| d.map_or_else(|| "kept".to_owned(), |d| format!("{d} days"));
+    let days = |d: Option<i64>| {
+        d.map_or_else(
+            || "kept".to_owned(),
+            |d| format!("{d} {}", if d == 1 { "day" } else { "days" }),
+        )
+    };
     format!(
         "{}: raw samples {}, 1-minute rollups {}, hourly rollups, events and sessions {}; inventory snapshots are \
          kept",

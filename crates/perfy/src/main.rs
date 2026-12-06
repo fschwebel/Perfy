@@ -1,5 +1,5 @@
-//! `perfy`: the user interface (egui) and the command-line clients (`doctor`, `report`, `export`, `mark`,
-//! `run`, `status`). It talks to the collector over the UI pipe only. Without arguments it opens the window,
+//! `perfy`: the user interface (egui) and the command-line clients (`report`, `export`, `mark`, `run`; `doctor`
+//! is `perfy-collector doctor`). It talks to the collector over the UI pipe only. Without arguments it opens the window,
 //! as the Start-menu shortcut does (it carries no arguments, SG2-30; B2-F04).
 
 #![forbid(unsafe_code)]
@@ -45,12 +45,21 @@ fn main() -> ExitCode {
     if let Some(code) = perfy::cli::dispatch(&args) {
         return code;
     }
-    perfy_model::cli::stub_main(
-        "perfy",
-        &perfy_model::build::version_text(),
-        "user interface (`perfy` or `perfy ui`) and command-line clients",
-        args,
-    )
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("perfy {}", perfy_model::build::version_text());
+            ExitCode::SUCCESS
+        }
+        // Item 447: an unknown command is a usage error that names the help (it said "is not implemented
+        // yet"). Debug formatting escapes control characters from the argument.
+        other => {
+            eprintln!(
+                "perfy: unknown command {:?}\n(run perfy --help for the commands)",
+                other.unwrap_or("")
+            );
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// Whether the first argument selects the window: none at all (the Start-menu shortcut) or `ui`.

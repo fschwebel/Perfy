@@ -477,9 +477,9 @@ impl ViewState {
             None => {}
             Some(Value::Scalar(Scalar::Integer(p))) => match TextSize::from_percent(*p) {
                 Some(t) => view.text_size = t,
-                None => *note = Some("preferences: unknown text size".to_owned()),
+                None => *note = Some(INVALID_TEXT_SIZE.to_owned()),
             },
-            Some(_) => *note = Some("preferences: text_size is not a number".to_owned()),
+            Some(_) => *note = Some(INVALID_TEXT_SIZE.to_owned()),
         }
         match get_str(v, "accent") {
             None => {}
@@ -793,7 +793,10 @@ impl Prefs {
         let mut prefs = Prefs::default();
         for entry in &doc.root {
             let Value::Scalar(Scalar::String(v)) = &entry.value else {
-                *note = Some(format!("preferences: {} is not a string", entry.key));
+                *note = Some(format!(
+                    "preferences: {} in ui.toml is not valid; the default is used",
+                    setting_name(&entry.key)
+                ));
                 continue;
             };
             match entry.key.as_str() {
@@ -890,6 +893,20 @@ impl PrefsStore {
         let tmp = self.path.with_extension("toml.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &self.path)
+    }
+}
+
+/// The note of a text size in ui.toml that is not one of the sizes (item 447: it named the key `text_size`).
+const INVALID_TEXT_SIZE: &str =
+    "preferences: the text size in ui.toml is not valid; the default is used";
+
+/// A root key of ui.toml in words, for a note: the settings by their names in Settings, any other key as "a
+/// setting" (item 447: the notes named keys such as `number_style`).
+fn setting_name(key: &str) -> &'static str {
+    match key {
+        "theme" => "the theme",
+        "number_style" => "the number style",
+        _ => "a setting",
     }
 }
 
