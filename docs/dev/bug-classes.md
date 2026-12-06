@@ -17319,6 +17319,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   Checked, not affected: the agent's and the analyzer's `out.clear()` (a writer reset before it is filled, nothing
   pending); the confirmation check's unconfirmed rows (already counted, `Totals::unconfirmed`).
 
+### BC-3267 An approximation mark set on one data path only
+
+- **Class**: a value is marked as approximate ("≈", "about") on the path where the approximation was
+  first noticed (raw samples), while another path that computes it the same lossy way (rollup buckets)
+  shows it as exact.
+- **Seen in**: item 468 (review 447, A-12, 2026-12-06): Measurements' legend Mean was marked "≈" only
+  on raw samples (a column of several samples draws their last); on a rollup tier a column of several
+  buckets draws its last bucket's mean too, without the mark.
+- **Search**: `rg -n "\\u\{2248\}|approximate" crates/perfy/src/ui`; for each condition that sets the mark,
+  list the tiers or sources the value can come from and check each.
+- **Prevention**: the mark follows what was lost (several samples or buckets in one column), not the tier
+  name.
+- **Regression test**: `perfy` `pages::history` tests of `row_values` on the minute tier (one bucket per
+  column: exact; several: marked).
+- **Instances**: 2026-12-06 (item 468): the legend's Mean (fixed). Checked, not affected: the legend's
+  minimum and maximum (the buckets' own extremes, which `m4` folds into each column on every tier).
+
 ### BC-3266 The length of a period given as the duration of an event inside it
 
 - **Class**: a text or a rule takes the length of the episodes, sessions or periods in which an event was seen as the

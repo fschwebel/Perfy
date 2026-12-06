@@ -1350,9 +1350,28 @@ mod tests {
                 max: "74,0\u{a0}%".to_owned(),
             }
         );
+        // Item 468: on a rollup tier a column of one bucket (first = last) gives an exact mean of the buckets, a
+        // column of several (first != last) only its last bucket's: marked approximate.
         data.tier = Tier::Minute;
+        let one_bucket = |data: &mut HistoryData| {
+            if let Some(env) = data.envelopes.get_mut(&info.id) {
+                for c in &mut env.columns {
+                    c.first = c.last;
+                }
+            }
+        };
+        one_bucket(&mut data);
         let v = row_values(&info, data.envelopes.get(&info.id), &data, None, &p);
         assert_eq!(v.mean, "61,0\u{a0}%");
+        if let Some(c) = data
+            .envelopes
+            .get_mut(&info.id)
+            .and_then(|e| e.columns.first_mut())
+        {
+            c.first = c.last + 1.0;
+        }
+        let v = row_values(&info, data.envelopes.get(&info.id), &data, None, &p);
+        assert_eq!(v.mean, "\u{2248} 61,0\u{a0}%");
         let none = row_values(&info, None, &data, Some(data.from), &p);
         assert_eq!(none.at_cursor, "no data");
         assert_eq!(none.min, "\u{2013}");

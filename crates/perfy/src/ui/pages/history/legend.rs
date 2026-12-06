@@ -213,7 +213,9 @@ pub fn at_cursor(
 }
 
 /// The values of a legend row. The mean is the mean of the columns' line values: on rollup tiers those are bucket
-/// means; on raw samples it is marked "\u{2248}" when a column holds several samples (the line is their last).
+/// means; it is marked "\u{2248}" when a column holds several samples (raw: the line is their last) or several
+/// buckets (a rollup tier: its first and last differ, and the line is the last bucket's mean; item 468: a 7-day
+/// range is drawn from 1-minute buckets, about ten in each column of a 1 000-pixel chart, and lacked the mark).
 pub fn row_values(
     info: &SeriesInfo,
     env: Option<&SeriesEnvelope>,
@@ -243,7 +245,11 @@ pub fn row_values(
         .fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = env.columns.iter().map(|c| f64::from(c.last)).sum();
     let mean = sum / env.columns.len() as f64;
-    let approximate = data.tier == Tier::Raw && env.columns.iter().any(|c| c.min < c.max);
+    let approximate = if data.tier == Tier::Raw {
+        env.columns.iter().any(|c| c.min < c.max)
+    } else {
+        env.columns.iter().any(|c| c.first != c.last)
+    };
     let mean = if state_text(metric, mean.round()).is_some() {
         NONE.to_owned()
     } else if approximate {
