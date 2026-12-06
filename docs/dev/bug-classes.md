@@ -58,6 +58,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   decimal separator explicitly.
 - **Regression test**: formatting tests for three profiles (custom, day-first, en-US); CSV export invariant test;
   parser tests with comma decimals (default tier).
+- 2026-12-06 (item 474, R474-F3): 29 date stamps of the admin module, the entry scripts and the bootstrap formatted
+  in the session's culture (another calendar under ar-SA or th-TH) (fixed: the invariant culture, and a scan of
+  `scripts\` in PerfyAdmin.Tests.ps1).
 
 ### BC-02 PDH first collect returns invalid data
 
@@ -378,6 +381,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - SG1-F04 2026-10-04: vendor DLL imports resolved from the SDK folder; now System32 only, plus module audit.
   - SG1-F10 2026-10-04: raw-dylib static imports resolved before main(); all binaries use `/DEPENDENTLOADFLAG:0x800`,
     checked by `cargo xtask hardening`.
+- 2026-12-06 (item 477, R477-F10): xtask started git, pwsh and rustc by bare name, found in its own folder first
+  (cargo puts the target folders first on PATH) (fixed: `xtask/src/progpath.rs`; `stage.rs` through
+  `powershell::shell_command`).
 
 ### BC-14 Pre-created folders, junctions and hard links
 
@@ -438,6 +444,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   folders, child processes or windows; `READER_SID` passed explicitly, never derived from the elevated session.
 - **Regression test**: staged-flow tests (payload swapped after audit, planted DLL, results junction); MSI lint and
   MSI-T6, T7 and T15.
+- 2026-12-06 (item 474, R474-F2, F4): a staging-named folder a standard user created failed every later uninstall's
+  machine-state check (fixed: judged by the cleanup's owner rule); rmsdk-diag redacted only the elevated account's
+  profile path, another account's under Administrator protection (fixed: every profile path).
 
 ### BC-16 Output injection
 
@@ -495,6 +504,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - SG4-F24 2026-10-05: PresentMon `frame.fps` unbounded for near-0 intervals and stored `frame.time.p99` unfiltered;
     clamped to `perfy_model::metrics::MAX_FRAME_FPS` (10 000).
   - R3-F02 2026-10-06: the mapper's fallback rate `1 / frame.time.p50` had no bound; bounded by `MAX_FRAME_FPS`.
+- 2026-12-06 (item 474, R474-F6): the collector's log files read whole by the elevated steps (fixed: 16 MiB per
+  file).
 
 ### BC-18 Panics crossing an FFI boundary
 
@@ -622,6 +633,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     dates each copy now. Regression test: `xtask` `a_change_copied_into_the_gate_worktree_is_dated_now` (fails
     with the source's time kept). Searched: the other `fs::copy` calls of xtask copy built outputs or results
     into new folders (`msi.rs`, `benchformat.rs`), not build inputs; no other instance.
+- 2026-12-06 (item 477, R477-F1, F11): `check --tree` refilled `<checkout>-gate` without a lock and wrote the record
+  without comparing the worktree again; the plain gate took its record before the PC lock wait (fixed: the tree
+  lock, `gatestamp::still`, the record taken after both locks).
 
 ### BC-21 Checks that pass without checking
 
@@ -732,6 +746,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     besides their owner, each a real reader). Not covered: a test that reads another package's folder at run time
     without naming a file (`lessons_tests.rs` lists `perfy-analyze/tests/golden`), and `env!("CARGO_MANIFEST_DIR")`
     joins that build a name.
+- 2026-12-06 (item 477): the PowerShell step skipped for a file its tests read (R477-F2), folder-walking tests not
+  selected (F4), hex-dump goldens not decoded by leakcheck (F6), "every page" sweeps without an assertion (F8),
+  `os_` tests that passed when their provider did not start (F12) (fixed).
 
 ### BC-22 Counter semantics assumed across device classes
 
@@ -1319,6 +1336,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the overflow. They saturate now. Searched: `rg -nE "micros\(\) [-+]|div_euclid\(1_000_000\) \*"
     crates/perfy-collector/src`. Test: `timeline::tests::explain_of_a_second_at_the_ends_of_the_time_scale_is_an_error`
     (failed before).
+- 2026-12-06 (R476-B1): a stop `Mark`'s `wall_us` (any u64) set a Compare unit's start, so one request read every
+  raw label sample (fixed: runs over 31 days refused, the start bounded to a day before the window;
+  `a_stop_mark_of_a_run_longer_than_31_days_is_refused`).
 
 ### BC-67 Shutdown path waiting on peer-paced work
 
@@ -1620,6 +1640,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     match; `Test-PerfyCollectorStartRecord` matches the text after the 24-character time with the staged version.
   - R25-F02 search 2026-10-10: `Get-PerfyAgentProblem` and `Get-PerfyFrameTimingProblem` matched anywhere in a line;
     `Get-PerfyLogRecordBody` matches from ` INFO  agent: ` or ` INFO  presentmon: `.
+- 2026-12-06 (item 474, R474-F1): one forged "Running after a passed side-effect check" event passed a re-enable
+  step and its `readings.proven` (fixed: the verdict needs the listed helper process).
 
 ### BC-76 Static import that loads Win32k client DLLs into a process that disables Win32k system calls
 
@@ -1736,6 +1758,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     burst, kept forever (about 41 000 a day); at most one per 10 minutes now.
   - N3L-F02 2026-10-15: the LC-06 Advice refresh stored a snapshot per evaluation with changed facts, so a flapping
     power plan stored 200 rows in 200 requests; same `FACTS_INTERVAL` pacing.
+- 2026-12-06 (R476-B2): a fact that flips all day stored up to 288 inventory snapshots a day, kept forever
+  (fixed by decision 491: a flapping fact is stored at most once every few hours).
 
 ### BC-86 Debounce without a maximum wait, fed by untrusted events
 
@@ -2537,6 +2561,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     steps only; the install step points at msi-upgrade).
   - N4-W2P-05 2026-11-01: `Invoke-PerfyElevatedTestStep` lacked the batch-stop trap (fixed: same trap; the four
     other batch parts had it).
+- 2026-12-06 (item 474, R474-F1): the re-enable steps judged the helper from Application-log events alone, while
+  msi-upgrade also required a listed helper process (fixed: both list and judge the helpers of the running broker).
 
 ### BC-147 Full system listing written to a result file
 
@@ -2662,6 +2688,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - V5.1 2026-10-05: open-block columns and ticks.
   - V5.2 2026-10-05: open-block process ticks.
+- 2026-12-06 (R476-B6, B7): a pipe's write buffer kept its largest reply, and the write-ahead log its peak
+  (`journal_size_limit` documented, never set) (fixed).
 
 ### BC-152 A decode error read as empty data on a path that re-encodes and deletes the source
 
@@ -2988,6 +3016,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - BC-191 2026-10-06: `perfy-agent` `main` (fixed: `logging::after_check`). The collector, its console host, the
     broker and `perfy.exe` were checked and are not instances.
+- 2026-12-06 (R476-B9): `handlers::mark` opened a run's process tree before the mark was queued (fixed).
 
 ### BC-192 Process identified by fields its owner can rewrite
 
@@ -3143,6 +3172,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `supervisor::tests::os_a_pci_mutex_held_for_5_s_is_contended_not_hung` (real helper process; default tier).
 - **Instances**:
   - CR-R11-F01 2026-10-06: the rmsdk helper's contended branch (fixed).
+- 2026-12-06 (R476-A1): the PawnIO helper's start with every device absent sent Running then nothing, and the DIMMs
+  alone (5 s period) or a value that kept reading 0 outlived the heartbeat (fixed: the start and the loop end
+  Unavailable (NotSupported); `LIVENESS` re-sends the state in force; tests
+  `pawnio_helper::tests::the_dimms_alone_send_a_record_within_the_heartbeat`,
+  `supervisor::pawnio_tests::a_helper_whose_only_reading_is_the_dimms_is_not_judged_hung`).
 
 ### BC-246 Diagnostics written to the standard streams of a detached helper
 
@@ -5954,6 +5988,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-collector` `ipc::tests::a_reconnect_does_not_refill_the_callers_request_budget`.
 - **Instances**:
   - 2026-10-13: R2-F01, the UI pipe's request budget (fixed).
+- 2026-12-06 (R476-B4, B5): a `Subscribe` replay ran above normal priority for one budget token; pipe slots were
+  taken before the per-caller cap (fixed: pushed frames charged; connections counted per session from their
+  start).
 
 ### BC-791 A tolerance applied on one receive path of a connection but not on the others
 
@@ -6795,6 +6832,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-01: three `StressHours` readers each had a 48 h bound (fixed by BOUND-FOLLOW: shared `STRESS_BLOCKS_MAX`
     48).
   - 2026-11-01 N4-COL-01: the shared bound starved D4 and H1-01 (fixed: D4, H1-01, then the scan; BC-2686).
+- 2026-12-06 (R476-B1, B2): `compare_cmd::complete` read a unit in one read with no interrupt in `stored_in`'s
+  conversion (fixed: 4 h pieces); inventory history reads carried every blob through scan and sort (fixed).
 
 ### BC-976 A per-second fact counted over a workload's seconds without checking which process it describes
 
@@ -6879,6 +6918,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-14: `Diagnostics` stored-sample totals (fixed by N3-CPU-DIAG: `STORED_TOTALS_MAX_AGE` 10 min).
   - 2026-11-03 N4-F01-04: a scan cut short at 3 s stored nothing and reran every request (fixed: own thread,
     `TOTALS_SCAN_MAX` 30 s, `TOTALS_RETRY` backoff).
+- 2026-12-06 (R479-F1, R476-B3): kind filters walked every older event (`last_changes`; the disk-full branch of
+  `RANGE_CAPPED_SQL`, `last_recording_change`, `stats::tier_span`) (fixed: bounded reads through `event_ts`);
+  R476-B2: the Inventory request counted every snapshot row every 5 s (fixed: one row). Search:
+  `rg -n "kind (=|<>|IN)" crates/perfy-store/src`.
 
 ### BC-990 Stress-test seconds counted as normal use by a purchase rule
 
@@ -9762,6 +9805,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-01: SmbusPIIX4 and the PCI and SMBus waits on Intel and Hygon CPUs (fixed, N3B-F03).
   - 2026-11-01: AMDFamily17 under `Global\Access_PCI` on AMD families outside 17h-1Ah (fixed, N4-BRK-02).
+- 2026-12-06 (R476-A2): an absent Super I/O, CPU or hub-less DIMM bus waited for its mutex every period and sent
+  contended samples (fixed: no mutex wait and no sample for an absent device;
+  `an_absent_device_waits_for_no_mutex_and_sends_nothing`).
 
 ### BC-2660 An adapter-type bit left unchecked: a device that is not a GPU passes the GPU filter
 
@@ -10104,7 +10150,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   New-Service" scripts/admin/PerfyAdmin.psm1` without `-ErrorAction`, and `rg -n "SilentlyContinue"
   scripts/admin/PerfyAdmin.psm1` where an empty answer counts as "nothing there" (it hides "access denied"). Standing:
   `SilentlyContinue` is fine for a single object whose `$null` is checked, or housekeeping; `Test-Path` writes no
-  error; `Get-PerfyMachineState` listings are kept until a staged run shows what the elevated session lists.
+  error.
 - **Prevention**: every CIM and file-system read of the module names its error action, `Stop` unless a missing object
   is a valid answer ([conventions.md](conventions.md#6-powershell)); every `Copy-Item`, `Remove-Item`, `New-Item` and
   `New-Service` names `Stop`; the parser checks of `ProbeBatch.Tests.ps1` refuse the others.
@@ -10118,6 +10164,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - W2PR-F01 2026-11-02: eight writes and three case-folder root listings (fixed).
   - W2S-F04 2026-11-03: `Get-PerfyStandardFolderCandidate` read an unreadable root as missing in PowerShell 7 (fixed:
     `Get-Item -ErrorAction Stop`, only `ItemNotFoundException` is missing).
+- 2026-12-06 (item 474, R474-F8): `Remove-PerfyOldStaging`, `Get-PerfyMachineState` and `Get-PerfyStandardResultFile`
+  listed with `SilentlyContinue`, so a failed listing read as empty (fixed: the listings stop on an error, and the
+  machine state's `readErrors` fails both state checks).
 
 ### BC-2700 A count of running workers decremented after the worker's call
 
@@ -12106,6 +12155,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `cargo xtask leakcheck` with an untracked file holding the monitor code reported `leak-probe.txt (working tree)`.
 - **Instances**:
   - 2026-11-12 (223, 228): `leak::leakcheck`, `licence::problems` (fixed).
+- 2026-12-06 (item 477, R477-F3): the PowerShell step and its pass key listed the index's scripts only (fixed:
+  `pscache::working_files`; `powershell::tests::an_unstaged_new_script_is_checked`).
 
 ### BC-2942 A staged check encodes a layout the product changed
 
@@ -17499,3 +17550,250 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-win` `the_place_and_the_rate_of_one_read_are_those_of_one_display`; `perfy-agent`
   `the_rate_and_the_index_come_from_one_read`.
 - **Instances**: 2026-12-06 (item 483): the game display's rate and index (fixed).
+
+### BC-3274 A filtered listing that reads an unlistable folder as empty in PowerShell 7
+
+- **Class**: `Get-ChildItem -Filter` in PowerShell 7 returns nothing, with no error even under `-ErrorAction Stop`,
+  for a folder whose list right is denied, so a check that passes on an empty answer reads "nothing there".
+- **Seen in**: the R474 fixes (2026-12-06): the first versions of `Get-PerfyStateListing` and
+  `Get-PerfyStagingFolderState`.
+- **Search**: `rg -n "Get-ChildItem[^|]*-Filter" scripts`; does an empty result pass a check?
+- **Prevention**: list without `-Filter` and filter the names afterwards (conventions.md, "Error actions").
+- **Regression test**: `MsiStep.Tests.ps1`, a denied folder, both shells.
+- **Instances**: the R474 fixes (fixed before commit). Kept because they fail closed: `Get-PerfyStagedPackage`,
+  `restore-path-acl.ps1`, `Get-PerfyCollectorLogLine`.
+
+### BC-3275 A publication command that takes HEAD for the branch it publishes
+
+- **Class**: a command that publishes one branch's history (the replay of main) reads `HEAD`, so run from another
+  worktree or branch it publishes commits that are not integrated and moves state every worktree shares.
+- **Seen in**: review 477, R477-F5 (2026-12-06): `snapshot --replay` resolved `HEAD^{commit}`.
+- **Search**: `rg -n '"HEAD' xtask/src`; for each command that writes refs or publishes, is `HEAD` the branch it
+  means?
+- **Prevention**: require the symbolic ref (`git symbolic-ref -q HEAD` is `refs/heads/main`) before reading anything.
+- **Regression test**: `xtask` `replay::tests::the_replay_runs_only_on_main`.
+- **Instances**: 2026-12-06 (item 477): `replay::run_in` (fixed); `snapshot` publishes `HEAD` or `--commit`, named
+  on purpose.
+
+### BC-3276 A test-control variable inherited by the gate
+
+- **Class**: a variable that changes what tests check (bless, one property case, a seed, a child-process role), set
+  in the shell that runs the gate, turns failing tests into passes or rewritten goldens, while the gate's
+  environment check reads only build variables.
+- **Seen in**: review 477, R477-F7 (2026-12-06): `PERFY_BLESS`, `PERFY_TEST_CASE`, `PERFY_TEST_SEED`, the child-role
+  variables; `pawnio_helper_tests.rs` blessed on any value.
+- **Search**: `rg -o '"PERFY_[A-Z0-9_]+"' crates xtask` and `rg -n 'var_os\("PERFY_BLESS"\)'`.
+- **Prevention**: the env-pins step refuses every `PERFY_` variable but `PERFY_RMSDK_DIR` and
+  `PERFY_MACHINE_PROFILE` (`envpins::test_control_problems`); a bless needs the value `1`.
+- **Regression test**: `xtask` `envpins::tests::test_control_and_child_role_variables_are_refused_in_a_gate`.
+- **Instances**: 2026-12-06 (item 477): the gate and `pawnio_helper_tests.rs` (fixed).
+
+### BC-3277 A shared lock taken by polling, with no order among the waiters
+
+- **Class**: several processes wait for one lock by trying it at intervals; the first try after a release wins, so
+  a waiter can be passed by later ones without end, and a time limit ends it unserved.
+- **Seen in**: item 489 (2026-12-06): the PC-wide gate lock (`checklock::acquire_machine`); an integration gate
+  waited an hour while later gates ran.
+- **Search**: `rg -n "sleep\(poll\)|try_acquire|share_mode\(0\)" xtask crates`; for each lock several processes
+  wait for, is the order of arrival kept?
+- **Prevention**: a ticket per waiter named by arrival, held while it waits or holds the lock (`checklock::Ticket`).
+- **Regression test**: `xtask` `checklock::tests::the_machine_lock_is_given_in_the_order_of_arrival`.
+- **Instances**: 2026-12-06 (item 489): the PC-wide gate lock (fixed). Checked, not affected: the per-checkout
+  lock and the `--tree` lock (they refuse at once, nobody waits).
+
+### BC-3278 A build record read after the build it describes, or over part of its inputs
+
+- **Class**: a record that binds an artefact to its inputs (commit, tree state) reads them after the build, or
+  watches only some of the files the build compiles in, so a commit made during the build or a changed unlisted
+  input gives a record of inputs the artefact was not built from.
+- **Seen in**: review R475 (F1), 2026-12-06: `cargo xtask msi` read HEAD and `tree_state` at step 7 only;
+  `msirecord::BUILD_INPUTS` left out `assets\`, `CHANGELOG.md` and `LICENSE`.
+- **Search**: every record or stamp naming a commit or tree state (`rg -n "rev-parse|tree_state|head\(" xtask/src`):
+  read before the work and compared after? Every `include_str!`/`include_bytes!`, build-script path and bind path
+  against the watched paths.
+- **Prevention**: `msirecord::Provenance` read before the build and at the record, `provenance_problems` refuses a
+  change; the scan test `every_file_the_package_is_built_from_is_a_build_input`.
+- **Regression test**: xtask `msirecord::tests` (`the_record_needs_the_starts_commit_and_tree_state`,
+  `every_file_the_package_is_built_from_is_a_build_input`, `a_change_to_an_asset_or_the_changelog_makes_the_tree_dirty`).
+- **Instances**:
+  - 7fbfc980 2026-12-06: `xtask/src/msi.rs` step 7 and `msirecord::BUILD_INPUTS` (R475-F1).
+
+### BC-3279 A version taken from the build clock instead of the built commit
+
+- **Class**: a product version derived from the time of the build, so a later build of an older commit gets a
+  higher version than newer packages and installs over them as an upgrade.
+- **Seen in**: review R475 (F7), 2026-12-06: `msi::dev_version` took the month from `SystemTime::now()`.
+- **Search**: every clock read that feeds a version, a stamp or a record (`rg -n "SystemTime::now" xtask/src`).
+- **Prevention**: the month of HEAD's committer date (`msi::dev_version_in`); only a heading for a commit still to
+  come uses the clock (`prepare_version_in`).
+- **Regression test**: xtask `msi::tests::a_package_of_an_older_commit_keeps_that_commits_month`.
+- **Instances**:
+  - a7a13c36 2026-12-06: `xtask/src/msi.rs` `dev_version_in` (R475-F7).
+
+### BC-3280 A requested deletion refused while the action reports success
+
+- **Class**: an action asked to delete or change something refuses on a safety check, logs it and returns success,
+  so the caller and every page conditioned on the request say it was done.
+- **Seen in**: review R475 (F2 b), 2026-12-06: `jobs::purge` logged "purge kept" and returned Ok; the exit page
+  said the data was deleted.
+- **Search**: refusal branches that return Ok in jobs that act on a request (`rg -n "Err\(.*\) =>" crates/perfy-broker/src/setup`);
+  rollback twins excepted (they never fail by design).
+- **Prevention**: a refused requested deletion fails the action (a failed commit action rolls the removal back).
+- **Regression test**: perfy-broker `jobs::tests::purge_refuses_a_tampered_root`.
+- **Instances**:
+  - 8ea432cc 2026-12-06: `jobs::purge` (R475-F2 b); 6f6afd3b 2026-12-06: the engine skipping the purge under DisableRollback (R475-F2 a, 486).
+
+### BC-3281 A removal that leaves what the product created under another name
+
+- **Class**: an uninstall or purge removes the product's files and folders by their main names and misses copies
+  the product itself made under other names (a quarantine folder, a helper image copy, a temporary file).
+- **Seen in**: review R475 (F2 c, F8), 2026-12-06: `Perfy.quarantine-*` folders never purged; the broker's
+  `helpers\perfy-broker-*.exe` left when its own removal failed.
+- **Search**: every place the product creates a file or folder outside the package's tables (`rg -n "create_dir|rename|quarantine_name|write_new|TEMP_SUFFIX" crates`),
+  and whether an uninstall step removes each name.
+- **Prevention**: the purge applies its trust checks to each quarantine folder (`tree::quarantine_folders`); the
+  uninstall's actions remove the helper leftovers (`setup::helpers::remove_leftovers`) and log what stays.
+- **Regression test**: perfy-broker `jobs::tests::purge_deletes_perfys_quarantine_folders_and_keeps_the_others`,
+  `the_uninstall_removes_the_helper_image_leftovers`, `helpers::tests`.
+- **Instances**:
+  - 8ea432cc 2026-12-06: quarantine folders (R475-F2 c).
+  - 1d2ccca7 2026-12-06: helper image copies (R475-F8).
+
+### BC-3282 Two readers of one stored value with different acceptance rules
+
+- **Class**: two components read the same stored value with different checks, so one refuses what the other
+  accepts and a state the runtime tolerates stops another path (an upgrade).
+- **Seen in**: review R475 (F5), 2026-12-06: PerfyConfigure required a resolvable reader with a profile on an
+  upgrade; the collector accepts a SID that does not resolve.
+- **Search**: values of `HKLM\SOFTWARE\Perfy` and `config.toml` read by the custom actions and by a service; compare
+  the checks (`rg -n "ReaderSid|READER_VALUE|RmsdkDir|PawnioDir" crates`).
+- **Prevention**: a kept value is checked as its runtime reader checks it (`jobs::check_stored_reader`); a new value
+  keeps the full validation.
+- **Regression test**: perfy-broker `jobs::tests::an_upgrade_keeps_a_stored_reader_that_does_not_resolve`.
+- **Instances**:
+  - 5401ece9 2026-12-06: `jobs::configure` (R475-F5).
+
+### BC-3283 A choice offered to a user whose next step always refuses it
+
+- **Class**: a page offers a button or a choice to a kind of user for whom the next step always refuses it, so the
+  user meets a refusal instead of the way that works (BC-1039 is the filter form).
+- **Seen in**: review R475 (F9), 2026-12-06: Remove on the maintenance page for a user who is not an administrator.
+- **Search**: every enabled control against the refusals that follow it (the `PerfyRefuse*` actions, launch
+  conditions; in the window, the service's refusals of a request).
+- **Prevention**: the control is disabled under the refusal's condition and the page names the way that works; the
+  lint's control-condition list holds it.
+- **Regression test**: perfy-msi-lint `rules::tests::a_standard_users_maintenance_may_repair_but_never_change`.
+- **Instances**:
+  - eb9f2c9a 2026-12-06: `PerfyMaintenanceDlg` Remove (R475-F9).
+
+### BC-3284 A cleanup that removes a record kept for an administrator
+
+- **Class**: an uninstall or cleanup deletes a whole key or folder that also holds a state kept "until an
+  administrator clears it", so a reinstall silently clears it.
+- **Seen in**: review R475 (F4), 2026-12-06: the commit of a real uninstall deleted `HKLM\SOFTWARE\Perfy` with the
+  broker's `RmsdkDisabled` and `PawnioDisabled`.
+- **Search**: every `delete_tree`, `remove_dir_all` and `Remove-Item -Recurse` over a store that holds such marks;
+  the list of marks (`plan::SAFETY_MARKS`, `broker::settings`).
+- **Prevention**: delete value by value and keep the marks (`jobs::remove_key_keeping_marks`); the staged checks
+  accept the kept marks (`$script:PerfySafetyMarks`).
+- **Regression test**: perfy-broker `jobs::tests::a_real_uninstall_keeps_the_safety_marks_and_nothing_else`.
+- **Instances**:
+  - 598cf382 2026-12-06: `jobs::commit` (R475-F4, 484).
+
+### BC-3285 A state change reported only in a log the user does not read
+
+- **Class**: an installer or service changes what the user sees (data moved aside, history reset) and says so only
+  in a verbose log, while the page shown says the opposite.
+- **Seen in**: review R475 (F3), 2026-12-06: an upgrade's quarantine of the data tree, named only in the MSI log
+  while the last page said the data was kept.
+- **Search**: the custom actions' changes of the data tree, the reader and the settings, against the exit pages and
+  the window's status.
+- **Prevention**: a page does not assert what the server decides; the service logs and the window names the result
+  (`programdata::set_aside_warning`, `health::set_aside_text`).
+- **Regression test**: perfy `tests/ui_sensors.rs` `a_data_tree_set_aside_by_setup_is_named_in_both_themes`;
+  perfy-collector `programdata::tests::the_start_warning_names_the_trees_setup_set_aside`.
+- **Instances**:
+  - 3636ec65 2026-12-06: the upgrade's quarantine (R475-F3, 487).
+
+### BC-3286 A value kept from a store whose protection is reset after the read
+
+- **Class**: a privileged step reads a value from a key or folder, then sets that store's descriptor again and keeps
+  the value; a value written while the old descriptor let another trustee write it is then protected and trusted
+  as if an administrator had written it.
+- **Seen in**: review R475b (finding 1), 2026-12-06: `jobs::configure` kept `ReaderSid` read before
+  `regsetup::create_key` reset the key's DACL.
+- **Search**: every `create_key`, `RegSetKeySecurity` or folder re-ACL after a read of the same store
+  (`rg -n "create_key|RegSetKeySecurity|set_security" crates/perfy-broker/src/setup crates/perfy-win/src`), and
+  whether the kept value's writer was checked first.
+- **Prevention**: read the value and the store's owner and DACL through one handle
+  (`regsetup::read_value_and_descriptor`) and apply the runtime reader's writer check before keeping it; otherwise
+  require the value again.
+- **Regression test**: perfy-broker `jobs::tests::a_stored_reader_is_not_kept_from_a_key_others_could_write`.
+- **Instances**:
+  - a31abacb 2026-12-06: `jobs::configure` (R475b-1).
+
+### BC-3287 An installer search that LocalSystem runs on a path a user can create
+
+- **Class**: an AppSearch search (or another read by the execute sequence) names a path in a folder where users can
+  create entries; AppSearch runs in InstallExecuteSequence as LocalSystem and a directory search follows links, so
+  a planted link sends LocalSystem to a place the user chose (a remote share: an authentication of the machine
+  account). BC-14 is the custom-action form.
+- **Seen in**: review R475b (finding 3), 2026-12-06: the 485 search of `C:\ProgramData\Perfy`.
+- **Search**: `DirectorySearch`, `FileSearch`, `ComponentSearch` in `installer/*.wxs`; the DrLocator and Signature
+  rows of `installer/expected/tables.txt`.
+- **Prevention**: no search under `C:\ProgramData`, `C:\Users` or a user folder property (lint
+  `USER_CREATABLE_ROOTS`); the page states the case instead of detecting it.
+- **Regression test**: perfy-msi-lint `rules::tests::no_search_reads_a_folder_a_user_can_create`.
+- **Instances**:
+  - 9452f224 2026-12-06: `PerfyEarlierDataDir` (R475b-3).
+
+### BC-3288 A recursive deletion in place that a failure partway leaves half done
+
+- **Class**: `remove_dir_all` (or any recursive delete) runs on a tree at the path the product and its rollback use;
+  a failure partway leaves a partial tree there, which a rollback or the next start then treats as the whole one.
+- **Seen in**: review R475b (finding 4), 2026-12-06: `tree::purge` deleted `C:\ProgramData\Perfy` in place, the
+  failed commit rolled back, and Perfy came back over a partly deleted tree that the collector refuses.
+- **Search**: `rg -n "remove_dir_all" crates --glob '!**/tests/**'` in shipped code; for each, whether the path is one
+  a restore or a later start reads as a whole.
+- **Prevention**: rename the tree aside first with `fsobj::rename_no_follow` (fails with nothing deleted), then
+  delete the renamed tree; a leftover keeps a name the next cleanup examines (`tree::purge`, `Purged::Leftover`).
+- **Regression test**: perfy-broker `jobs::tests::a_purge_that_cannot_rename_the_tree_aside_deletes_nothing`,
+  `a_purge_that_fails_partway_keeps_the_rest_under_a_quarantine_name`.
+- **Instances**:
+  - d9b632ea 2026-12-06: `tree::purge` (the purge and the rollback of a created root) (R475b-4). Checked and left: the
+    rollback of a created `data` or `logs` subfolder (`tree::undo`, `ENTRY_CREATED`), created empty in the same
+    transaction; quarantine folders are deleted in place, their leftover keeps its quarantine name.
+
+### BC-3289 A rollback of a repeated move that puts back a later object instead of the original
+
+- **Class**: a step that can repeat (a quarantine retried while something keeps taking the name) is journaled each
+  time, and the rollback undoes each in reverse while the place is free, so the object of a later repetition (what
+  an attacker planted in between) takes the original's place and the original stays aside.
+- **Seen in**: review R475b (finding 5), 2026-12-06: `tree::undo` renamed every journaled quarantine back.
+- **Search**: journal steps written in a loop (`rg -n "journal\(" crates/perfy-broker/src/setup`), and their undo.
+- **Prevention**: undo only the first repetition (the original), after moving the current occupant aside, untouched;
+  never follow a journaled name that is not a quarantine name.
+- **Regression test**: perfy-broker `jobs::tests::the_rollback_puts_back_only_the_first_tree_set_aside`.
+- **Instances**:
+  - 92938cb0 2026-12-06: `tree::undo` `ROOT_QUARANTINED` (R475b-5).
+
+### BC-3290 A guard sequenced before the standard action that sets the property it tests
+
+- **Class**: an error action or condition tests a property that a later standard action sets or changes
+  (`RollbackDisabled` by InstallValidate, the costing properties by CostFinalize), so the case it guards passes when
+  the property is set after it.
+- **Seen in**: review R475b (finding 6), 2026-12-06: `PerfyRefusePurgeWithoutRollback` ran before InstallValidate.
+- **Search**: the conditions of `InstallExecuteSequence` and `LaunchCondition` naming an engine-set property, against
+  the sequence of the action that sets it.
+- **Prevention**: the lint's `between` rule pins the guard after the setting action (InstallValidate) and before
+  InstallInitialize.
+- **Regression test**: perfy-msi-lint `rules::tests::a_purge_is_refused_while_rollback_is_disabled` (the 1005
+  variant).
+- **Instances**:
+  - 0f65cb84 2026-12-06: `PerfyRefusePurgeWithoutRollback` (R475b-6). Open: the launch condition `NOT RollbackDisabled`
+    (LaunchConditions, before InstallValidate) does not see rollback disabled by InstallValidate on an install
+    (`PROMPTROLLBACKCOST=D` on an administrator's command line; the package has no OutOfRbDiskDlg).
+
+Existing classes with new instances: BC-new-5 (R475b-1, a31abacb: the stored list's other entries were not read
+as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the 64 lowest quarantine names, About named
+8 without a count; fixed with a bounded set of the newest names and a purge that classifies every name).
