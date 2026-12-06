@@ -288,7 +288,10 @@ The encoding, both-shells, SID, locale and staged-flow rules are in [AGENTS.md](
   aliases (`SY`, `BA`, `BU`, `AU`, `IU`, `SU`) or literal SIDs.
 - **Locale-proof text**: never parse localized command output (counter values print as `35 136,00` on the
   development machine); format numbers, dates and CSV with the invariant culture; write files with an explicit
-  encoding.
+  encoding. A custom date format without a culture follows the session's calendar (th-TH wrote 2569, ar-SA 1448 for
+  2026; R474-F3): stamps go through `Get-PerfyUtcStamp` and `ConvertFrom-PerfyUtcStamp`, or pass
+  `[System.Globalization.CultureInfo]::InvariantCulture`; a scan in `PerfyAdmin.Tests.ps1` refuses the others in
+  `scripts\`.
 - **Error actions**: every CIM and file-system read in `PerfyAdmin.psm1` names its error action, `-ErrorAction Stop`
   unless a missing object is a valid answer there and the code checks for it. The bootstrap runs a step with the call
   operator, so the module's functions get the session's preference (`Continue`), not the step's, and a read error

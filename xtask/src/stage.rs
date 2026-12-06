@@ -104,7 +104,9 @@ pub fn bootstrap(bundle: &Path, sha256: &str, reader_sid: &str) -> Result<String
         r#"if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'not elevated: start pwsh -NoProfile with Run as administrator: nothing was run' }"#.to_owned(),
         format!(r#"foreach ($m in 'Management', 'Security', 'Utility', 'Host') {{ Import-Module "$PSHOME\Modules\Microsoft.PowerShell.$m" }}; $bundle = '{bundle}'; $sha = '{sha256}'; $sid = '{reader_sid}'"#),
         r#"if ($sha -cnotmatch '\A[0-9A-F]{64}\z' -or $sid -cnotmatch '\AS-1-(5-21|12-1)-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z') { throw 'malformed hash or SID: nothing was run' }"#.to_owned(),
-        "$dir = Join-Path $env:ProgramData ('PerfyAdmin-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), [guid]::NewGuid().ToString('N').Substring(0, 8)); $tmp = Join-Path $env:ProgramData ('PerfyAdmin-new-' + [guid]::NewGuid().ToString('N'))".to_owned(),
+        // R474-F3: the stamp in the invariant culture, so that the window's culture (th-TH, ar-SA) cannot write
+        // another calendar's year into a name that still matches the staging pattern.
+        "$dir = Join-Path $env:ProgramData ('PerfyAdmin-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture), [guid]::NewGuid().ToString('N').Substring(0, 8)); $tmp = Join-Path $env:ProgramData ('PerfyAdmin-new-' + [guid]::NewGuid().ToString('N'))".to_owned(),
         "$sd = [System.Security.AccessControl.DirectorySecurity]::new(); $sd.SetSecurityDescriptorSddlForm(\"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;RC;;;$sid)\")".to_owned(),
         "$null = [System.IO.FileSystemAclExtensions]::CreateDirectory($sd, $tmp); try { [System.IO.Directory]::Move($tmp, $dir) } catch { Remove-Item -LiteralPath $tmp; throw 'staging folder already exists: nothing was run' }; $acl = Get-Acl -LiteralPath $dir".to_owned(),
         "if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or $acl.GetSecurityDescriptorSddlForm('Access') -ne \"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;RC;;;$sid)\") { throw 'staging folder protection mismatch: nothing was run' }".to_owned(),
@@ -453,6 +455,62 @@ mod tests {
         assert!(text.contains("[System.IO.Directory]::Move($tmp, $dir)"));
         assert!(!text.contains("CreateDirectory($sd, $dir)"));
         assert!(text.contains("staging folder already exists"));
+    }
+
+    /// Regression (R474-F3): the staging folder's stamp is written in the invariant culture. Under th-TH and ar-SA
+    /// (Buddhist and Umm al-Qura calendars) the culture's own format writes another year, which the test checks so
+    /// that the culture is known to have taken effect; the bootstrap's own expression, run under the same culture,
+    /// writes the Gregorian UTC time that `utc_stamp` writes. Before, it wrote 2569 (th-TH) or 1448 (ar-SA).
+    #[test]
+    fn bootstrap_stamps_the_staging_folder_in_the_invariant_culture() {
+        let text = bootstrap(Path::new(r"X:\b.tar"), SHA, "S-1-5-21-1-2-3-1001").expect("valid");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("$dir = "))
+            .expect("the staging folder line");
+        let start = line.find("' -f ").expect("the format operator") + "' -f ".len();
+        let end = line
+            .find(", [guid]::NewGuid()")
+            .expect("the random part of the name");
+        let stamp = &line[start..end];
+        let now = || {
+            utc_stamp(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("after 1970")
+                    .as_secs(),
+            )
+        };
+        for culture in ["th-TH", "ar-SA"] {
+            let script = format!(
+                "[System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('{culture}'); [DateTime]::UtcNow.ToString('yyyy'); {stamp}"
+            );
+            let before = now();
+            let out = Command::new("pwsh.exe")
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                .arg(encoded_command(&script))
+                .output()
+                .expect("pwsh runs");
+            let after = now();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{culture}: {stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+            assert_eq!(lines.len(), 2, "{culture}: {stdout}");
+            assert_ne!(
+                lines[0],
+                &before[..4],
+                "{culture}: the culture's own calendar was expected to write another year"
+            );
+            assert!(
+                before.as_str() <= lines[1] && lines[1] <= after.as_str(),
+                "{culture}: the stamp {} is not between {before} and {after}",
+                lines[1]
+            );
+        }
     }
 
     /// The bootstrap parses as exactly one statement in PowerShell 7, so a `throw` on any line stops every

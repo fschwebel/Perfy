@@ -34,7 +34,7 @@ catch {
 # The results folder, transcript and result JSON are written even with -WhatIf: they are the step's report.
 $results = Initialize-PerfyResultFolder -Staging $Staging -ReaderSid $ReaderSid -WhatIf:$false
 $name = 'std-account-create'
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $transcript = Join-Path $results ($name + '-' + $stamp + '.transcript.txt')
 $null = Start-Transcript -LiteralPath $transcript -WhatIf:$false
 $result = Initialize-PerfyResult -Name $name

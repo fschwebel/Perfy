@@ -31,7 +31,7 @@ catch {
 
 # The results folder, transcript and result JSON are written even with -WhatIf: they are the step's report.
 $results = Initialize-PerfyResultFolder -Staging $Staging -ReaderSid $ReaderSid -WhatIf:$false
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $null = Start-Transcript -LiteralPath (Join-Path $results ('msi-uninstall-purge-' + $stamp + '.transcript.txt')) -WhatIf:$false
 $result = Initialize-PerfyResult -Name 'msi-uninstall-purge'
 $exitCode = 0

@@ -36,7 +36,7 @@ catch {
 # The results folder, transcript and result JSON are written even with -WhatIf: they are the step's report.
 $results = Initialize-PerfyResultFolder -Staging $Staging -ReaderSid $ReaderSid -WhatIf:$false
 $name = if ($Revert) { 'dd2-user-log-users-revert' } else { 'dd2-user-log-users' }
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $null = Start-Transcript -LiteralPath (Join-Path $results ($name + '-' + $stamp + '.transcript.txt')) -WhatIf:$false
 $result = Initialize-PerfyResult -Name $name
 $exitCode = 0

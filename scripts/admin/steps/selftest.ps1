@@ -25,7 +25,7 @@ catch {
 }
 
 $results = Initialize-PerfyResultFolder -Staging $Staging -ReaderSid $ReaderSid
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $null = Start-Transcript -LiteralPath (Join-Path $results ('selftest-' + $stamp + '.transcript.txt'))
 $result = Initialize-PerfyResult -Name 'selftest'
 $exitCode = 0

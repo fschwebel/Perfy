@@ -61,7 +61,7 @@ catch {
 
 # The results folder, transcript and result JSON are written even with -WhatIf: they are the batch's report.
 $results = Initialize-PerfyResultFolder -Staging $Staging -ReaderSid $ReaderSid -WhatIf:$false
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $null = Start-Transcript -LiteralPath (Join-Path $results ('m0b5b-batch-' + $stamp + '.transcript.txt')) -WhatIf:$false
 $result = Initialize-PerfyResult -Name 'm0b5b-batch'
 $exitCode = 0

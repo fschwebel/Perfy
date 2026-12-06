@@ -104,6 +104,66 @@ try {
     $path = Save-PerfyResult -Result $result -Directory $root -ExitCode 0 -WhatIf
     Assert-That (-not (Test-Path -LiteralPath $path)) 'Save-PerfyResult -WhatIf writes nothing'
 
+    # R474-F3 (BC-01): the date stamps are written and read in the invariant culture. Under th-TH (Buddhist calendar)
+    # and ar-SA (Umm al-Qura) the culture's own format writes another year, which is checked so that the culture is
+    # known to be in effect; the module's stamps stay Gregorian: the result file and quarantine names, the stamp
+    # parser and the age of a staging folder judged by its name. Before, Save-PerfyResult named the file
+    # <name>-2569...Z.result.json under th-TH, and a staging folder named under ar-SA read as centuries old.
+    $fixed = [DateTime]::new(2026, 12, 6, 13, 4, 5, [DateTimeKind]::Utc)
+    foreach ($culture in 'th-TH', 'ar-SA') {
+        $thread = [System.Threading.Thread]::CurrentThread
+        $saved = $thread.CurrentCulture
+        try {
+            $thread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($culture)
+            $own = $fixed.ToString('yyyy')
+            $stamp = Get-PerfyUtcStamp -At $fixed
+            $parsed = ConvertFrom-PerfyUtcStamp -Stamp '20261206T130405Z'
+            $resultName = Split-Path -Leaf (Save-PerfyResult -Result (Initialize-PerfyResult -Name 'culture') -Directory $root -ExitCode 0 -WhatIf)
+            $quarantineName = Split-Path -Leaf (Move-PerfyQuarantine -Path (Join-Path $root 'held') -WhatIf)
+            $judged = @(Get-PerfyRemovedStateProblem -Now $fixed -State ([ordered]@{
+                        services = [string[]]@(); memberships = [ordered]@{}; perfyKey = $null; runValue = $null; eventSource = $null
+                        installFolderExists = $false; products = [string[]]@(); dataEntries = [string[]]@('Perfy')
+                        stagingFolders = [string[]]@(('PerfyAdmin-' + (Get-PerfyUtcStamp -At $fixed.AddHours(-1)) + '-0123abcd'), 'PerfyAdmin-20261120T000000Z-89abcdef')
+                    }))
+        }
+        finally { $thread.CurrentCulture = $saved }
+        Assert-That ($own -cne '2026') ('the culture ' + $culture + ' is in effect (its own year: ' + $own + ')')
+        Assert-That ($stamp -ceq '20261206T130405Z') ('a stamp under ' + $culture + ' is Gregorian: ' + $stamp)
+        Assert-That (($null -ne $parsed) -and ($parsed -eq $fixed)) ('a stamp read under ' + $culture + ' is the same time: ' + [string]$parsed)
+        Assert-That ($resultName -cmatch '\Aculture-20[0-9]{6}T[0-9]{6}Z\.result\.json\z') ('the result name under ' + $culture + ': ' + $resultName)
+        Assert-That ($quarantineName -cmatch '\Aheld\.quarantine-20[0-9]{6}T[0-9]{6}Z-[0-9a-f]{16}\z') ('the quarantine name under ' + $culture + ': ' + $quarantineName)
+        Assert-That (($judged.Count -eq 1) -and ($judged[0] -ceq 'staging folders older than 7 days remain: PerfyAdmin-20261120T000000Z-89abcdef')) ('staging names judged under ' + $culture + ': ' + ($judged -join '; '))
+    }
+    Assert-That ($null -eq (ConvertFrom-PerfyUtcStamp -Stamp '2026-12-06')) 'a text that is not a stamp reads as none'
+
+    # R474-F3 (BC-01), the class: no custom date format or date parse of the admin and developer scripts depends on
+    # the session's culture. A ToString or ParseExact with a format holding yy, MM, dd, HH, mm or ss names a culture;
+    # [DateTime]::Parse and TryParse name one; the -f operator formats no date pattern.
+    $scripts = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $sources = @(Get-ChildItem -LiteralPath $scripts -Recurse -File -Include '*.ps1', '*.psm1' | Where-Object { $_.FullName -notmatch '\\tests\\' })
+    $datePattern = 'yy|MM|dd|HH|mm|ss'
+    $unbound = New-Object System.Collections.ArrayList
+    foreach ($file in $sources) {
+        $parseTokens = $null
+        $parseErrors = $null
+        $fileAst = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$parseTokens, [ref]$parseErrors)
+        foreach ($call in @($fileAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))) {
+            $member = [string]$call.Member.Extent.Text
+            $arguments = @($call.Arguments)
+            $first = if ($arguments.Count -gt 0) { $arguments[0] } else { $null }
+            $format = if ($arguments.Count -gt 1) { $arguments[1] } else { $null }
+            $bad = (($member -ceq 'ToString') -and ($arguments.Count -eq 1) -and ($first -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and ($first.Value -cmatch $datePattern)) -or
+                ((@('Parse', 'TryParse') -ccontains $member) -and $call.Static -and ($call.Expression.Extent.Text -match '\[(System\.)?DateTime\]') -and ($arguments.Count -le 2)) -or
+                ((@('ParseExact', 'TryParseExact') -ccontains $member) -and ($format -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and ($arguments.Count -lt 3))
+            if ($bad) { $null = $unbound.Add($file.Name + ':' + $call.Extent.StartLineNumber + ': ' + $call.Extent.Text) }
+        }
+        foreach ($op in @($fileAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) -and ($n.Operator -eq [System.Management.Automation.Language.TokenKind]::Format) }, $true))) {
+            if (($op.Left -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and ($op.Left.Value -cmatch ('\{[0-9]+:[^}]*(' + $datePattern + ')'))) { $null = $unbound.Add($file.Name + ':' + $op.Extent.StartLineNumber + ': ' + $op.Extent.Text) }
+        }
+    }
+    Assert-That ($sources.Count -ge 40) ('the scan reads the admin and developer scripts: ' + $sources.Count)
+    Assert-That ($unbound.Count -eq 0) ('date formats or parses without a culture: ' + ($unbound -join ' | '))
+
     # Initialize-PerfyResultFolder rejects a malformed reader SID, and a pre-created results folder or
     # junction, before doing anything.
     Assert-That (Test-ErrorMessage { Initialize-PerfyResultFolder -Staging $root -ReaderSid 'S-1-1-0' -WhatIf } 'not a local or domain account SID') 'Everyone SID rejected as reader'

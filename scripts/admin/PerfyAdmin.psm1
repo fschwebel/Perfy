@@ -276,13 +276,42 @@ function Save-PerfyResult {
     )
     $Result.endUtc = [DateTime]::UtcNow.ToString('o')
     $Result.exitCode = $ExitCode
-    $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+    $stamp = Get-PerfyUtcStamp
     $path = Join-Path $Directory ($Result.script + '-' + $stamp + '.result.json')
     if ($PSCmdlet.ShouldProcess($path, 'write result')) {
         $json = $Result | ConvertTo-Json -Depth 6
         [System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
     }
     return $path
+}
+
+function Get-PerfyUtcStamp {
+    <#
+    .SYNOPSIS
+    R474-F3 (BC-01): the UTC time -At (now by default) as yyyyMMddTHHmmssZ in the invariant culture, for the names of
+    results, backups and quarantined folders (the entry scripts and the bootstrap write theirs alike). A custom date
+    format without a culture follows the session's calendar: under th-TH or ar-SA it wrote 2569 or 1448 for 2026, in
+    names that still match the staging pattern. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([DateTime]$At = [DateTime]::UtcNow)
+    return $At.ToUniversalTime().ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertFrom-PerfyUtcStamp {
+    <#
+    .SYNOPSIS
+    R474-F3 (BC-01): the UTC time of a yyyyMMddTHHmmssZ stamp (Get-PerfyUtcStamp), read in the invariant culture, so in
+    the Gregorian calendar whatever the session's culture; $null when the text is not one. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.DateTime])]
+    param([AllowEmptyString()][AllowNull()][string]$Stamp)
+    $at = [DateTime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    if ([string]::IsNullOrEmpty($Stamp) -or -not [DateTime]::TryParseExact($Stamp, 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$at)) { return $null }
+    return $at
 }
 
 # R474-F2: the owners whose staging-named folders the cleanup removes, and the days a staged run keeps them; the
@@ -1007,7 +1036,7 @@ function Save-PerfyPathAclBackup {
         createdUtc = [DateTime]::UtcNow.ToString('o')
         items      = $entries
     }
-    $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+    $stamp = Get-PerfyUtcStamp
     $path = Join-Path $Directory ('fix-path-acl-' + $stamp + '.backup.json')
     if ($PSCmdlet.ShouldProcess($path, 'write ACL backup')) {
         $json = ConvertTo-Json -InputObject $backup -Depth 5
@@ -1462,7 +1491,7 @@ function Move-PerfyQuarantine {
     $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
     $parent = [System.IO.Path]::GetDirectoryName($full)
     $random = [guid]::NewGuid().ToString('N').Substring(0, 16)
-    $target = Join-Path $parent ([System.IO.Path]::GetFileName($full) + '.quarantine-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $random)
+    $target = Join-Path $parent ([System.IO.Path]::GetFileName($full) + '.quarantine-' + (Get-PerfyUtcStamp) + '-' + $random)
     if ($PSCmdlet.ShouldProcess($full, 'move aside to ' + $target)) {
         if ([System.IO.File]::Exists($full)) { [System.IO.File]::Move($full, $target) }
         else { [System.IO.Directory]::Move($full, $target) }
@@ -4795,14 +4824,16 @@ function Get-PerfyRemovedStateProblem {
         # R474-F2: the cleanup's age rule (Remove-PerfyOldStaging removes a folder created 7 days ago or earlier).
         $created = if ($State.Contains('stagingCreated') -and ($State.stagingCreated -is [System.Collections.IDictionary])) { $State.stagingCreated } else { $null }
         $limit = $Now.ToUniversalTime().AddDays(-$script:StagingKeepDays)
-        $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
         $old = @(@($State.stagingFolders) | Where-Object {
                 $at = [DateTime]::MinValue
                 $ok = if (($null -ne $created) -and $created.Contains([string]$_)) {
                     [DateTime]::TryParse([string]$created[[string]$_], [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$at)
                 }
                 else {
-                    ($_ -cmatch $script:StagingPattern) -and [DateTime]::TryParseExact($_.Substring(11, 16), 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$at)
+                    # R474-F3: the name's stamp, read in the invariant culture.
+                    $stamp = if ($_ -cmatch $script:StagingPattern) { ConvertFrom-PerfyUtcStamp -Stamp $_.Substring(11, 16) } else { $null }
+                    if ($null -ne $stamp) { $at = $stamp }
+                    $null -ne $stamp
                 }
                 (-not $ok) -or ($at.ToUniversalTime() -le $limit)
             })
@@ -8755,7 +8786,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
 #endregion MSI install and uninstall
 
 Export-ModuleMember -Function Test-PerfyElevated, Test-PerfySid, Get-PerfyStagingSddl, Get-PerfyKnownFolder, Assert-PerfyStaging,
-    Assert-PerfyBundle, Initialize-PerfyResultFolder, Initialize-PerfyResult, Add-PerfyStep, Save-PerfyResult,
+    Assert-PerfyBundle, Initialize-PerfyResultFolder, Initialize-PerfyResult, Add-PerfyStep, Save-PerfyResult, Get-PerfyUtcStamp, ConvertFrom-PerfyUtcStamp,
     Remove-PerfyOldStaging, Get-PerfyStagingFolderVerdict, Get-PerfyStagingFolderState, Get-PerfyDaclAce, Get-PerfyDaclWriter, ConvertTo-PerfyNoUserWriteSddl, Compare-PerfyDacl,
     Get-PerfyProfileRoot, Assert-PerfyPathAclCandidate, Get-PerfyPathAclChain, Get-PerfyPathAclPlan,
     Get-PerfyPathAclTrustedOwner, Get-PerfyPathAclRefusal, Save-PerfyPathAclBackup, Set-PerfyItemDacl, Invoke-PerfyPathAclFix, Invoke-PerfyPathAclFixStep,
