@@ -15,7 +15,8 @@
 //!    the other request errors keep it open.
 //! 4. Subscriptions read the live ring from its oldest frame on (the store holds everything older), then
 //!    follow it; a subscriber that fell behind the ring receives `Lagged` with the count of lost frames. The frames
-//!    read for the pushes take from the caller's request budget, one token per [`FRAMES_PER_TOKEN`] (R476-B4).
+//!    read for the pushes take from the caller's request budget, one token per [`FRAMES_PER_TOKEN`] (R476-B4), and
+//!    leave [`super::budget::PUSH_RESERVE`] tokens to the caller's requests (R476b2).
 //! 5. A reply or push the client does not read within the write timeout, or 10 minutes without a request and
 //!    without a subscription, closes the connection.
 //! 6. Stop (BC-67): the session checks the server's stop flag before every write; once it is set, a write
@@ -158,6 +159,14 @@ pub fn serve(mut c: Connection, ctx: &Arc<Context>, role: PipeRole) {
     // `Hello` wait; held until the connection ends.
     let session = c.conn.pipe().client_session_id().ok();
     let Some(_session_slot) = ctx.acquire_session(role, session) else {
+        // A warning, as the per-caller refusal below (R476b2); the logger limits each key's rate.
+        ctx.log.warn(
+            "ipc",
+            &format!(
+                "a connection was refused: its Windows session holds {} already",
+                limits.per_session
+            ),
+        );
         let _ = Out {
             c: &mut c,
             timeout: super::STOP_WRITE,
@@ -366,10 +375,11 @@ fn run(
         for sub in &mut subs {
             behind |= push(out, ctx, sub, &mut uncharged)?;
         }
-        // The pushes are the caller's work too: beyond its budget the next ones run at normal priority.
+        // The pushes are the caller's work too: beyond its budget the next ones run at normal priority, and they
+        // leave the budget's reserve to the caller's requests (R476b2), which a request takes back above normal.
         while uncharged >= FRAMES_PER_TOKEN {
             uncharged -= FRAMES_PER_TOKEN;
-            serve_at(slot.take(Instant::now()), &mut level, &ctx.log);
+            serve_at(slot.take_for_pushes(Instant::now()), &mut level, &ctx.log);
         }
     }
 }

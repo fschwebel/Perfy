@@ -361,6 +361,15 @@ impl CallerSlot {
             .get_mut(&self.sid)
             .map_or(budget::Priority::Normal, |c| c.budget.take(now))
     }
+
+    /// Takes a token for a subscription's pushes, leaving the caller's requests [`budget::PUSH_RESERVE`] tokens
+    /// (R476b2).
+    pub fn take_for_pushes(&self, now: Instant) -> budget::Priority {
+        let mut callers = lock(&self.ctx.callers);
+        callers
+            .get_mut(&self.sid)
+            .map_or(budget::Priority::Normal, |c| c.budget.take_for_pushes(now))
+    }
 }
 
 impl Drop for CallerSlot {

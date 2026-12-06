@@ -594,7 +594,11 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   4096 samples are pushed in parts with the same group and tick. The frames read for the pushes take one token of
   the caller's request budget per 64 (`session::FRAMES_PER_TOKEN`, R476-B4), also with an empty id list: a replay
   of the whole ring is up to 256 tokens, so a caller that subscribes again and again has its replays served at
-  normal priority once its budget is spent; live frames, about ten a second, cost a token every few seconds.
+  normal priority once its budget is spent; live frames, about ten a second, cost a token every few seconds. The
+  pushes leave 20 tokens (`budget::PUSH_RESERVE`, one second of the rate) to the caller's requests (R476b2): the
+  window subscribes, then refreshes on the same connection, and a full replay (about 9 000 frames, 140 tokens) took
+  the whole burst, so its start refresh ran at normal priority. A connection a Windows session holds beyond its 8 is
+  logged as a warning, as a caller's fifth.
 - Measured: `GetNamedPipeServerProcessId` and the descriptor read through a client handle describe the pipe, that is
   its creator, not the instance that answers: a client connected to an instance that another process added still
   sees the creator's PID and owner. The client checks therefore authenticate the name's creator, and they hold only

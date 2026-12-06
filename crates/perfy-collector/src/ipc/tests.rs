@@ -1407,13 +1407,10 @@ fn a_reconnect_does_not_refill_the_callers_request_budget() {
     server.stop();
 }
 
-/// R476-B4: the frames a subscription's pushes read take from the caller's request budget, one token per 64, so a
-/// replay of the ring well beyond the budget leaves the caller's next requests at normal priority. Only the
-/// `Subscribe` was charged before, and the caller still had its burst.
-#[test]
-fn os_a_subscriptions_replay_takes_from_the_callers_budget() {
+/// The requests of the caller that the budget serves above normal right after its subscription replayed a ring of
+/// 12 800 frames (200 tokens of frames, more than the burst and the refill of the replay's few seconds).
+fn requests_above_normal_after_a_full_replay() -> usize {
     use super::budget::{BURST, Priority};
-    // 200 tokens of frames, more than the burst and the refill of the replay's few seconds.
     let frames = 64 * 200;
     let ring = LiveRing::new(20_000_000_000, 16_384, ring::MAX_SAMPLES);
     for s in 0..frames {
@@ -1437,13 +1434,34 @@ fn os_a_subscriptions_replay_takes_from_the_callers_budget() {
     let above = (0..BURST)
         .filter(|_| other.take(now) == Priority::AboveNormal)
         .count();
-    assert!(
-        above < BURST as usize / 2,
-        "{above} requests above normal after the replay"
-    );
     drop(other);
     drop(c);
     server.stop();
+    above
+}
+
+/// R476-B4: the frames a subscription's pushes read take from the caller's request budget, one token per 64, so a
+/// replay of the ring well beyond the budget spends its burst down to the requests' reserve. Only the `Subscribe` was
+/// charged before, and the caller still had its burst.
+#[test]
+fn os_a_subscriptions_replay_takes_from_the_callers_budget() {
+    let above = requests_above_normal_after_a_full_replay();
+    assert!(
+        above < super::budget::BURST as usize / 2,
+        "{above} requests above normal after the replay"
+    );
+}
+
+/// R476b2 (review of R476-B4): the window subscribes, then refreshes on the same connection; after a full replay
+/// the budget still serves its requests above normal (`PUSH_RESERVE`). The replay took every token before, and the
+/// window's start refresh ran at normal priority.
+#[test]
+fn os_the_windows_start_refresh_keeps_its_priority_after_a_full_replay() {
+    let above = requests_above_normal_after_a_full_replay();
+    assert!(
+        above >= super::budget::PUSH_RESERVE as usize,
+        "{above} requests above normal after the replay"
+    );
 }
 
 /// R476-B5: connections count against their client's Windows session from their start: silent ones (no `Hello`)

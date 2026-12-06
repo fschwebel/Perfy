@@ -58,9 +58,21 @@ impl Budget {
 
     /// Takes one request's token at `now`; [`Priority::Normal`] when the bucket is empty.
     pub fn take(&mut self, now: Instant) -> Priority {
+        self.take_above(now, 0)
+    }
+
+    /// Takes one token for a subscription's pushes at `now` while the bucket holds more than [`PUSH_RESERVE`];
+    /// [`Priority::Normal`] otherwise, without taking one, so that the caller's requests keep the reserve.
+    pub fn take_for_pushes(&mut self, now: Instant) -> Priority {
+        self.take_above(now, PUSH_RESERVE)
+    }
+
+    /// Takes one token at `now` when more than `reserve` tokens remain.
+    fn take_above(&mut self, now: Instant, reserve: u32) -> Priority {
         self.tokens = self.tokens_at(now);
         self.at = self.at.max(now);
-        if self.tokens >= ONE {
+        let wanted = u64::from(reserve).saturating_add(1).saturating_mul(ONE);
+        if self.tokens >= wanted {
             self.tokens -= ONE;
             Priority::AboveNormal
         } else {
@@ -68,6 +80,12 @@ impl Budget {
         }
     }
 }
+
+/// Tokens a subscription's pushes leave in the bucket for the caller's requests (R476b2, review of R476-B4): the
+/// window subscribes, then refreshes on the same connection, and a replay of the full ring (about 9 000 frames, 140
+/// tokens) took the whole burst, so the window's start refresh ran at normal priority, the LOAD-TIMEOUT case under
+/// load. One second of [`RATE`] covers the window's requests at a page opening with the refill.
+pub const PUSH_RESERVE: u32 = RATE;
 
 /// The time an empty bucket needs for one request.
 #[cfg(test)]
@@ -92,6 +110,24 @@ mod tests {
                 levels.last().copied()
             ),
             (BURST as usize, Some(Priority::Normal))
+        );
+    }
+
+    /// R476b2: pushes beyond the bucket run at normal priority and leave `PUSH_RESERVE` tokens, so the requests that
+    /// follow a full replay are served above normal.
+    #[test]
+    fn pushes_leave_the_reserve_to_requests() {
+        let t = Instant::now();
+        let mut b = Budget::new(t);
+        let pushes = (0..200)
+            .filter(|_| b.take_for_pushes(t) == Priority::AboveNormal)
+            .count();
+        let requests = (0..BURST)
+            .filter(|_| b.take(t) == Priority::AboveNormal)
+            .count();
+        assert_eq!(
+            (pushes, requests),
+            ((BURST - PUSH_RESERVE) as usize, PUSH_RESERVE as usize)
         );
     }
 
