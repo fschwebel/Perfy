@@ -1,9 +1,10 @@
 //! The pass record of the gate's PowerShell step (#213 GATE-SPEED): the step is skipped when nothing it reads
 //! changed since a run that passed.
 //!
-//! The key is the SHA-256 of every input of the step: each tracked `.ps1`, `.psm1` and `.psd1` file and every other
-//! tracked file under `scripts/` (paths and working-tree contents, as the step reads them), the repository files a
-//! script names by a path (the behaviour tests read Rust sources and installer files: [`named_paths`]),
+//! The key is the SHA-256 of every input of the step: each `.ps1`, `.psm1` and `.psd1` file and every other file
+//! under `scripts/`, tracked or new and not ignored (R477-F3; paths and working-tree contents, as the step reads
+//! them), the repository files a script names by a path (the behaviour tests read Rust sources and installer
+//! files: [`named_paths`]),
 //! the versions of both shells, every installed PSScriptAnalyzer (version and folder), the Windows version, and
 //! the source of the step and of this module. A passing run writes the key to `xtask-check-powershell.pass` in the
 //! target directory; a failing run removes it. Any doubt (a tool that does not answer, a file that cannot be read)
@@ -80,7 +81,7 @@ fn path_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '\\' | '/')
 }
 
-/// Adds to `out` the tracked file `candidate` names, or, when `folder` is set, every tracked file under the folder it
+/// Adds to `out` the listed file `candidate` names, or, when `folder` is set, every listed file under the folder it
 /// names.
 fn add_matches(
     candidate: &str,
@@ -104,11 +105,12 @@ fn add_matches(
     }
 }
 
-/// The tracked files a script at `script` names by a path. Every run of path characters is tried as a file:
-/// resolved against the script's folder, and from the repository root at each of its separators (the tests reach
-/// the root as `$PSScriptRoot\..\..\..` or `$repo`, so `"$repo\crates\x.rs"` names `crates/x.rs`). A quoted string
-/// that is a path with a separator is also tried as a folder, bringing every tracked file under it. Over-inclusion
-/// only costs cache hits; a missed file would let a stale pass stand.
+/// The listed files (`tracked`: the files of the working tree) a script at `script` names by a path. Every run of
+/// path characters is tried as a file: resolved against the script's folder, and from the repository root at each
+/// of its separators (the tests reach the root as `$PSScriptRoot\..\..\..` or `$repo`, so `"$repo\crates\x.rs"`
+/// names `crates/x.rs`). A quoted string that is a path with a separator is also tried as a folder, bringing every
+/// listed file under it. Over-inclusion only costs cache hits and runs of the step; a missed file would let a stale
+/// pass stand, or a change skip the step (R477-F2).
 pub fn named_paths(script: &str, text: &str, tracked: &BTreeSet<String>) -> BTreeSet<String> {
     let folder = script.rsplit_once('/').map_or("", |(f, _)| f);
     let mut out = BTreeSet::new();
@@ -144,10 +146,23 @@ pub fn named_paths(script: &str, text: &str, tracked: &BTreeSet<String>) -> BTre
     out
 }
 
-// Every tracked file (git index paths, `/`-separated).
-fn tracked_files(repo: &Path) -> Result<BTreeSet<String>, String> {
+/// The files of the working tree that git lists, `/`-separated, among `patterns` (every file when empty): the
+/// tracked ones and the new ones that are not ignored (R477-F3, as leakcheck since BC-2941: the gate runs before
+/// `git add`), a tracked file deleted from the working tree left out.
+pub fn working_files(repo: &Path, patterns: &[&str]) -> Result<BTreeSet<String>, String> {
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    if !patterns.is_empty() {
+        args.push("--");
+        args.extend(patterns);
+    }
     let out = crate::gaterun::output_within(
-        crate::gitcmd::git(repo).args(["ls-files", "-z"]),
+        crate::gitcmd::git(repo).args(&args),
         crate::gaterun::SHORT_LIMIT,
     )
     .map_err(|e| format!("cannot run git: {e}"))?;
@@ -159,44 +174,50 @@ fn tracked_files(repo: &Path) -> Result<BTreeSet<String>, String> {
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
+        .filter(|p| repo.join(p).is_file())
         .collect())
 }
 
+/// The patterns of the files the step checks.
+pub const SCRIPT_PATTERNS: [&str; 3] = ["*.ps1", "*.psm1", "*.psd1"];
+
 /// Whether `path` is a PowerShell file the step checks.
-fn is_script(path: &str) -> bool {
+pub fn is_script(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [".ps1", ".psm1", ".psd1"]
         .iter()
         .any(|e| lower.ends_with(e))
 }
 
-/// The input files of the step with their working-tree contents. A tracked file that cannot be read is an error.
-pub fn input_files(repo: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let tracked = tracked_files(repo)?;
-    let mut inputs: BTreeSet<String> = tracked
+/// The paths the step reads among `files` (repository paths, `/`-separated): every script, every other file under
+/// `scripts/`, the analyzer settings, and the files of `files` a script names by a path ([`named_paths`]). A
+/// script that cannot be read is an error. The gate's scope uses it too (R477-F2): a change to any of these paths
+/// runs the step.
+pub fn input_paths(repo: &Path, files: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+    let mut inputs: BTreeSet<String> = files
         .iter()
         .filter(|p| is_script(p) || p.starts_with("scripts/"))
         .cloned()
         .collect();
     inputs.insert("PSScriptAnalyzerSettings.psd1".to_owned());
-    let mut files = Vec::new();
     let mut named = BTreeSet::new();
-    for path in &inputs {
+    for path in inputs.iter().filter(|p| is_script(p)) {
         let content = std::fs::read(repo.join(path)).map_err(|e| format!("{path}: {e}"))?;
-        if is_script(path) {
-            named.extend(named_paths(
-                path,
-                &String::from_utf8_lossy(&content),
-                &tracked,
-            ));
-        }
-        files.push((path.clone(), content));
+        named.extend(named_paths(path, &String::from_utf8_lossy(&content), files));
     }
-    for path in named.difference(&inputs) {
-        let content = std::fs::read(repo.join(path)).map_err(|e| format!("{path}: {e}"))?;
-        files.push((path.clone(), content));
+    inputs.extend(named);
+    Ok(inputs)
+}
+
+/// The input files of the step with their working-tree contents. A listed file that cannot be read is an error.
+pub fn input_files(repo: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let files = working_files(repo, &[])?;
+    let mut out = Vec::new();
+    for path in input_paths(repo, &files)? {
+        let content = std::fs::read(repo.join(&path)).map_err(|e| format!("{path}: {e}"))?;
+        out.push((path, content));
     }
-    Ok(files)
+    Ok(out)
 }
 
 /// The standard output of `script` in `shell`, which must exit 0.

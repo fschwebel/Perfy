@@ -5,12 +5,12 @@
 //!
 //! - the packages whose tests run: each package a changed path belongs to, and each package whose Rust sources
 //!   name a changed file outside the packages (a compiled-in document such as `CHANGELOG.md`, a fixture under
-//!   `tests/`, a document a test reads), with [`EXTRA_READERS`] for the readers that walk a folder; the tests are
-//!   those of these packages and of every package that depends on them (nextest `rdeps`);
+//!   `tests/`, a document a test reads); the tests are those of these packages and of every package that depends
+//!   on them (nextest `rdeps`), and the tests of [`EXTRA_READERS`] that walk a folder of a changed path (R477-F4);
 //! - the steps: the quick steps always; clippy, doctests, the graph, the manifests and the elevated-test names
 //!   when a package is affected; the dependency checks (cargo deny, cargo vet, the dependency count) when a
-//!   manifest changes; the PowerShell checks when a script changes. A change to the gate itself (`xtask`) runs
-//!   every step.
+//!   manifest changes; the PowerShell checks when a script or a file a script names changes (R477-F2). A change
+//!   to the gate itself (`xtask`) runs every step.
 //!
 //! - the packages whose sources compile in a file of another package (`include_str!`, `include_bytes!`,
 //!   `include!` and `#[path]` with a literal relative path, resolved from the including file, item 341), or name
@@ -38,11 +38,68 @@ pub const WHOLE_WORKSPACE: [&str; 9] = [
     "supply-chain/",
 ];
 
-/// Readers that a file-name match cannot find: a test that walks a whole folder (path prefix, package).
-pub const EXTRA_READERS: [(&str, &str); 1] = [
-    // `advice::rules_tests` reads every script under scripts/ for the commands that advice names.
-    ("scripts/", "perfy-analyze"),
+/// A test that walks a folder of the repository at run time, which a file-name match cannot find (R477-F4): a
+/// changed path that matches one of `patterns` ([`path_matches`]) runs the tests of the nextest filterset
+/// `filter`: the walking test or test binary alone, not its package's dependents, since the walker reads the files
+/// and does not link them. `every_folder_walking_test_is_listed` keeps the list in step with the test code.
+#[derive(Debug)]
+pub struct Walker {
+    pub patterns: &'static [&'static str],
+    pub filter: &'static str,
+}
+
+/// The folder walkers of the test code.
+pub const EXTRA_READERS: [Walker; 5] = [
+    // Every script under scripts/, for the commands that advice names.
+    Walker {
+        patterns: &["scripts/**"],
+        filter: "package(=perfy-analyze) & test(/(^|::)every_script_a_shipped_text_names_exists$/)",
+    },
+    // The sources of eight crates, for the script names their texts give (perfy-analyze links only perfy-model).
+    Walker {
+        patterns: &[
+            "crates/perfy/src/**",
+            "crates/perfy-agent/src/**",
+            "crates/perfy-broker/src/**",
+            "crates/perfy-collect/src/**",
+            "crates/perfy-collector/src/**",
+            "crates/perfy-store/src/**",
+        ],
+        filter: "package(=perfy-analyze) & test(/(^|::)every_script_a_shipped_text_names_exists$/)",
+    },
+    // Every crate's sources: the privileged-account rule has one copy.
+    Walker {
+        patterns: &["crates/*/src/**"],
+        filter: "package(=perfy-collector) & test(/(^|::)the_privileged_account_rule_has_one_copy$/)",
+    },
+    // Every crate's manifest and root files: the lints of the workspace and of each crate.
+    Walker {
+        patterns: &["crates/*/Cargo.toml", "crates/*/src/**"],
+        filter: "binary_id(=perfy-model::lint_guard)",
+    },
+    // The committed replay traces: size, origin and README row.
+    Walker {
+        patterns: &["tests/fixtures/traces/**"],
+        filter: "binary_id(=perfy-replay::committed_traces)",
+    },
 ];
+
+/// Whether the repository path `path` matches `pattern`, both `/`-separated: `*` stands for one segment, a final
+/// `**` for any number of them (at least one), any other segment for itself.
+pub fn path_matches(pattern: &str, path: &str) -> bool {
+    let mut parts = path.split('/');
+    let mut segments = pattern.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "**" && segments.peek().is_none() {
+            return parts.next().is_some();
+        }
+        match parts.next() {
+            Some(part) if segment == "*" || segment == part => {}
+            _ => return false,
+        }
+    }
+    parts.next().is_none()
+}
 
 /// The list of the full-tier tests (item 233): run by `cargo xtask check --full` only.
 pub const FULL_TIER_FILE: &str = ".config/full-tier.txt";
@@ -66,6 +123,8 @@ pub struct Scope {
     pub whole: bool,
     /// The packages whose tests (with their dependents') run.
     pub packages: BTreeSet<String>,
+    /// The filtersets of the folder walkers whose folders changed ([`EXTRA_READERS`]): those tests run too.
+    pub walkers: BTreeSet<String>,
     /// A manifest changed: the dependency checks run.
     pub manifests: bool,
     /// A PowerShell script or module changed.
@@ -84,7 +143,8 @@ impl Scope {
         }
         let code = !self.packages.is_empty();
         match name {
-            "clippy" | "tests" | "doctests" | "graph" | "manifests" | "elevated test names" => code,
+            "tests" => code || !self.walkers.is_empty(),
+            "clippy" | "doctests" | "graph" | "manifests" | "elevated test names" => code,
             "cargo deny" | "cargo vet" | "dependency count" => self.manifests,
             "powershell" => self.powershell,
             _ => true,
@@ -104,6 +164,7 @@ impl Scope {
                 self.packages
                     .iter()
                     .map(|p| format!("rdeps(={p})"))
+                    .chain(self.walkers.iter().map(|w| format!("({w})")))
                     .collect::<Vec<_>>()
                     .join(" | "),
             )
@@ -180,13 +241,15 @@ fn file_name(path: &str) -> &str {
 }
 
 /// The scope of the changed paths `changed`, given the workspace packages, each package's Rust sources
-/// (`sources`: package name, source text) and the files they compile in (`includes`: package name, repository
-/// path, see [`includes_of`]).
+/// (`sources`: package name, source text), the files they compile in (`includes`: package name, repository
+/// path, see [`includes_of`]) and the files the PowerShell step reads (`powershell_inputs`, R477-F2: its scripts
+/// and the files they name, [`crate::pscache::input_paths`]).
 pub fn scope_of(
     changed: &[String],
     packages: &[Package],
     sources: &[(String, String)],
     includes: &[(String, String)],
+    powershell_inputs: &BTreeSet<String>,
 ) -> Scope {
     let mut s = Scope {
         changed: changed.to_vec(),
@@ -209,8 +272,15 @@ pub fn scope_of(
                 s.packages.insert(package.clone());
             }
         }
-        if path.ends_with(".ps1") || path.ends_with(".psm1") || path.ends_with(".psd1") {
+        // R477-F2: a file a behaviour test reads (a Rust source, an installer golden) runs the step as a script does.
+        if crate::pscache::is_script(path) || powershell_inputs.contains(path) {
             s.powershell = true;
+        }
+        // R477-F4: a test that walks the folder, inside a package or not.
+        for walker in &EXTRA_READERS {
+            if walker.patterns.iter().any(|p| path_matches(p, path)) {
+                s.walkers.insert(walker.filter.to_owned());
+            }
         }
         let owner = packages
             .iter()
@@ -230,11 +300,6 @@ pub fn scope_of(
         for (package, text) in sources {
             if text.contains(name) {
                 s.packages.insert(package.clone());
-            }
-        }
-        for (prefix, package) in EXTRA_READERS {
-            if path.starts_with(prefix) {
-                s.packages.insert(package.to_owned());
             }
         }
     }
@@ -426,12 +491,92 @@ pub fn current_of(repo: &Path, full: bool, changed: Vec<String>) -> Result<Scope
     }
     let packages = packages(repo)?;
     let (sources, includes) = sources(repo, &packages);
-    Ok(scope_of(&changed, &packages, &sources, &includes))
+    let inputs = powershell_inputs(repo, &changed);
+    Ok(scope_of(&changed, &packages, &sources, &includes, &inputs))
+}
+
+/// R477-F2: the paths the PowerShell step reads ([`crate::pscache::input_paths`]) among the files of the working
+/// tree and the changed paths (a deleted file that a script names is one of them); every changed path when they
+/// cannot be read, so that the step runs.
+pub fn powershell_inputs(repo: &Path, changed: &[String]) -> BTreeSet<String> {
+    let inputs = crate::pscache::working_files(repo, &[]).and_then(|mut files| {
+        files.extend(changed.iter().cloned());
+        crate::pscache::input_paths(repo, &files)
+    });
+    inputs.unwrap_or_else(|_| changed.iter().cloned().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test files that call `read_dir` on something other than a folder of the repository that another package owns
+    /// (`every_folder_walking_test_is_listed`), with the reason.
+    const NOT_WALKERS: [(&str, &str); 12] = [
+        (
+            "crates/perfy-broker/src/broker/helper_image_tests.rs",
+            "a test folder",
+        ),
+        ("crates/perfy-broker/tests/wksta_diag.rs", "a test folder"),
+        (
+            "crates/perfy-collector/src/capture_tests.rs",
+            "a data folder",
+        ),
+        (
+            "crates/perfy-collector/src/service_tests.rs",
+            "a test folder",
+        ),
+        (
+            "crates/perfy-collector/tests/broker_e2e.rs",
+            "the age of the broker and wire sources, to refuse a stale build",
+        ),
+        ("crates/perfy-collector/tests/overhead.rs", "a data folder"),
+        (
+            "crates/perfy-collector/tests/support/process_scan.rs",
+            "the sources of the crates the including package links (its dependencies)",
+        ),
+        (
+            "crates/perfy-gpu-amd/src/vendor_calls_tests.rs",
+            "its own package's sources",
+        ),
+        ("crates/perfy-model/src/log_tests.rs", "a test folder"),
+        (
+            "crates/perfy/src/ui/learn/lessons_tests.rs",
+            "perfy-analyze's goldens, a dependency of perfy",
+        ),
+        (
+            "crates/perfy/tests/ui_shell.rs",
+            "its own package's sources",
+        ),
+        (
+            "crates/perfy/tests/ui_wording.rs",
+            "its own package's sources",
+        ),
+    ];
+
+    /// The file and test function of each walker filter ("" for a whole test binary).
+    const WALKER_FILES: [(&str, &str, &str); 4] = [
+        (
+            "package(=perfy-analyze) & test(/(^|::)every_script_a_shipped_text_names_exists$/)",
+            "crates/perfy-analyze/src/advice/rules_tests.rs",
+            "every_script_a_shipped_text_names_exists",
+        ),
+        (
+            "package(=perfy-collector) & test(/(^|::)the_privileged_account_rule_has_one_copy$/)",
+            "crates/perfy-collector/src/doctor_tests.rs",
+            "the_privileged_account_rule_has_one_copy",
+        ),
+        (
+            "binary_id(=perfy-model::lint_guard)",
+            "crates/perfy-model/tests/lint_guard.rs",
+            "",
+        ),
+        (
+            "binary_id(=perfy-replay::committed_traces)",
+            "crates/perfy-replay/tests/committed_traces.rs",
+            "",
+        ),
+    ];
 
     fn pkgs() -> Vec<Package> {
         [
@@ -478,7 +623,7 @@ mod tests {
     /// folder, `perfy-analyze` includes a file of `perfy-broker` through `#[path]`.
     fn incs() -> Vec<(String, String)> {
         [
-            ("perfy-broker", "crates/perfy-model/src/wire.rs"),
+            ("perfy-broker", "crates/perfy-model/tests/support/wire.rs"),
             ("perfy-broker", "crates/perfy-broker/src/own.rs"),
             ("perfy-analyze", "crates/perfy-broker/tests/support/scan.rs"),
         ]
@@ -489,7 +634,7 @@ mod tests {
 
     fn scope(paths: &[&str]) -> Scope {
         let changed: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
-        scope_of(&changed, &pkgs(), &srcs(), &incs())
+        scope_of(&changed, &pkgs(), &srcs(), &incs(), &BTreeSet::new())
     }
 
     fn names(s: &Scope) -> Vec<&str> {
@@ -499,7 +644,7 @@ mod tests {
     /// Item 231: a change inside a package tests that package (and its dependents, through the filter).
     #[test]
     fn a_package_change_tests_that_package() {
-        let s = scope(&["crates/perfy-model/src/power.rs"]);
+        let s = scope(&["crates/perfy-model/tests/power.rs"]);
         assert_eq!(names(&s), ["perfy-model"]);
         assert!(
             s.runs("clippy") && s.runs("tests") && !s.runs("cargo vet") && !s.runs("powershell")
@@ -535,8 +680,140 @@ mod tests {
         assert_eq!(names(&scope(&["installer/perfy.wxs"])), ["perfy-broker"]);
         assert_eq!(names(&scope(&["docs/design/metrics.md"])), ["perfy-model"]);
         let s = scope(&["scripts/dev/notify.ps1"]);
-        assert_eq!(names(&s), ["perfy-analyze"]);
-        assert!(s.powershell && s.runs("powershell"));
+        assert!(names(&s).is_empty());
+        assert!(s.powershell && s.runs("powershell") && s.runs("tests") && !s.runs("clippy"));
+        assert_eq!(
+            s.test_filter(&[]).as_deref(),
+            Some(
+                "(package(=perfy-analyze) & test(/(^|::)every_script_a_shipped_text_names_exists$/))"
+            )
+        );
+    }
+
+    /// R477-F4: a test that walks a folder runs when a file of that folder changes, inside a package (another
+    /// crate's source or manifest) or outside (a new replay trace), and only that test, not its dependents.
+    #[test]
+    fn folder_walkers_run_when_their_folder_changes() {
+        let filter_of = |file: &str, test: &str| {
+            WALKER_FILES
+                .iter()
+                .find(|(_, f, t)| *f == file && *t == test)
+                .expect("a walker")
+                .0
+                .to_owned()
+        };
+        let doctor = filter_of(
+            "crates/perfy-collector/src/doctor_tests.rs",
+            "the_privileged_account_rule_has_one_copy",
+        );
+        let lints = filter_of("crates/perfy-model/tests/lint_guard.rs", "");
+        let traces = filter_of("crates/perfy-replay/tests/committed_traces.rs", "");
+        let scripts = filter_of(
+            "crates/perfy-analyze/src/advice/rules_tests.rs",
+            "every_script_a_shipped_text_names_exists",
+        );
+        let s = scope(&["crates/perfy-broker/src/broker/server.rs"]);
+        assert_eq!(names(&s), ["perfy-broker"]);
+        assert_eq!(
+            s.walkers,
+            BTreeSet::from([doctor.clone(), lints.clone(), scripts])
+        );
+        let s = scope(&["crates/perfy-gpu-nvidia/Cargo.toml"]);
+        assert_eq!(s.walkers, BTreeSet::from([lints]));
+        let s = scope(&["tests/fixtures/traces/new.ptrace"]);
+        assert!(names(&s).is_empty() && s.runs("tests") && !s.runs("clippy"));
+        assert_eq!(s.test_filter(&[]), Some(format!("({traces})")));
+        let s = scope(&["crates/perfy-model/tests/new.rs", "docs/dev/PROGRESS.md"]);
+        assert!(s.walkers.is_empty(), "{:?}", s.walkers);
+        assert!(!doctor.is_empty());
+    }
+
+    #[test]
+    fn path_patterns_match_one_segment_or_a_trailing_tail() {
+        for (pattern, path, expected) in [
+            ("crates/*/src/**", "crates/perfy/src/ui/app.rs", true),
+            ("crates/*/src/**", "crates/perfy/src", false),
+            ("crates/*/src/**", "crates/perfy/tests/a.rs", false),
+            ("crates/*/Cargo.toml", "crates/perfy/Cargo.toml", true),
+            ("crates/*/Cargo.toml", "crates/a/b/Cargo.toml", false),
+            ("crates/*/Cargo.toml", "Cargo.toml", false),
+            ("scripts/**", "scripts/dev/x.ps1", true),
+            ("scripts/**", "scripts", false),
+            (
+                "tests/fixtures/traces/**",
+                "tests/fixtures/traces/a.ptrace",
+                true,
+            ),
+            (
+                "tests/fixtures/traces/**",
+                "tests/fixtures/other/a.ptrace",
+                false,
+            ),
+        ] {
+            assert_eq!(path_matches(pattern, path), expected, "{pattern} {path}");
+        }
+    }
+
+    /// R477-F4: every test file of the workspace that lists a folder (`read_dir`) is a listed walker or is listed
+    /// with the reason it walks no other package's folder, and each listed walker's file and test exist. Test files
+    /// are those under a crate's `tests/` and the `*tests.rs` files; a `#[cfg(test)]` module inside a production file
+    /// is not seen.
+    #[test]
+    fn every_folder_walking_test_is_listed() {
+        fn walk(repo: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("a source folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if entry.file_name() != "target" {
+                        walk(repo, &path, out);
+                    }
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(repo)
+                    .expect("inside")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let test_file = rel.contains("/tests/") || rel.ends_with("tests.rs");
+                if test_file
+                    && rel.ends_with(".rs")
+                    && std::fs::read_to_string(&path).is_ok_and(|t| t.contains("read_dir("))
+                {
+                    out.push(rel);
+                }
+            }
+        }
+        let repo = crate::repo_root();
+        let mut found = Vec::new();
+        walk(&repo, &repo.join("crates"), &mut found);
+        let filters: BTreeSet<&str> = EXTRA_READERS.iter().map(|w| w.filter).collect();
+        let mapped: BTreeSet<&str> = WALKER_FILES.iter().map(|(f, _, _)| *f).collect();
+        assert_eq!(filters, mapped, "each walker filter has its file");
+        let listed: BTreeSet<&str> = WALKER_FILES
+            .iter()
+            .map(|(_, file, _)| *file)
+            .chain(NOT_WALKERS.iter().map(|(f, _)| *f))
+            .collect();
+        let unlisted: Vec<&String> = found
+            .iter()
+            .filter(|f| !listed.contains(f.as_str()))
+            .collect();
+        assert!(
+            unlisted.is_empty(),
+            "list these folder walkers in gatescope::EXTRA_READERS or NOT_WALKERS: {unlisted:?}"
+        );
+        let stale: Vec<&&str> = listed
+            .iter()
+            .filter(|f| !found.iter().any(|x| x == *f))
+            .collect();
+        assert!(stale.is_empty(), "listed but no read_dir: {stale:?}");
+        for (_, file, test) in WALKER_FILES {
+            let text = std::fs::read_to_string(repo.join(file)).expect("the walker's file");
+            assert!(
+                test.is_empty() || text.contains(&format!("fn {test}(")),
+                "{file} {test}"
+            );
+        }
     }
 
     /// A manifest change runs the dependency checks; the workspace configuration checks everything; a change to
@@ -570,7 +847,7 @@ mod tests {
             "# heavy\n\nperfy::ui_faults every_page_draws_hostile_data\nperfy-store jobs::tests::a_crash\n",
         )
         .unwrap();
-        let s = scope(&["crates/perfy/src/main.rs"]);
+        let s = scope(&["crates/perfy/tests/main.rs"]);
         assert_eq!(
             s.test_filter(&tier).as_deref(),
             Some(
@@ -594,7 +871,7 @@ mod tests {
     /// including package's neighbour does not (the mapping is per file).
     #[test]
     fn a_file_another_package_includes_tests_that_package_too() {
-        let s = scope(&["crates/perfy-model/src/wire.rs"]);
+        let s = scope(&["crates/perfy-model/tests/support/wire.rs"]);
         assert_eq!(names(&s), ["perfy-broker", "perfy-model"]);
         assert_eq!(
             s.test_filter(&[]).as_deref(),
@@ -621,7 +898,8 @@ mod tests {
                 "const A: &str = \"crates/perfy-model/src/power.rs\";".to_owned(),
             ),
         ];
-        let scope = |path: &str| scope_of(&[path.to_owned()], &pkgs(), &sources, &[]);
+        let scope =
+            |path: &str| scope_of(&[path.to_owned()], &pkgs(), &sources, &[], &BTreeSet::new());
         assert_eq!(
             names(&scope("crates/perfy-analyze/src/advice/rules.rs")),
             ["perfy", "perfy-analyze"]
@@ -667,12 +945,78 @@ mod tests {
         let repo = crate::repo_root();
         let packages = packages(&repo).expect("packages");
         let (sources, includes) = sources(&repo, &packages);
-        let scope = |path: &str| scope_of(&[path.to_owned()], &packages, &sources, &includes);
+        let scope = |path: &str| {
+            scope_of(
+                &[path.to_owned()],
+                &packages,
+                &sources,
+                &includes,
+                &BTreeSet::new(),
+            )
+        };
         let s = scope("crates/perfy-collector/src/agent_gpu.rs");
         assert!(s.packages.contains("perfy") && s.packages.contains("perfy-collector"));
         let s = scope("crates/perfy-win/src/hid.rs");
         assert!(s.packages.contains("perfy-agent") && s.packages.contains("perfy-win"));
         assert!(!s.packages.contains("perfy"), "{:?}", s.packages);
+    }
+
+    /// R477-F2, on the workspace itself: the files the PowerShell behaviour tests read (the broker's texts, the wire
+    /// crate's pipe name, the installer's golden tables) run the PowerShell step as a script does; a source no
+    /// script names does not.
+    #[test]
+    fn the_files_the_powershell_tests_read_run_the_powershell_step() {
+        let repo = crate::repo_root();
+        let packages = packages(&repo).expect("packages");
+        for path in [
+            "crates/perfy-broker/src/broker/server.rs",
+            "crates/perfy-wire/src/broker.rs",
+            "installer/expected/tables.txt",
+            "scripts/admin/PerfyAdmin.psm1",
+        ] {
+            let changed = [path.to_owned()];
+            let inputs = powershell_inputs(&repo, &changed);
+            let s = scope_of(&changed, &packages, &[], &[], &inputs);
+            assert!(s.powershell && s.runs("powershell"), "{path}");
+        }
+        let changed = ["crates/perfy-analyze/src/label.rs".to_owned()];
+        let inputs = powershell_inputs(&repo, &changed);
+        let s = scope_of(&changed, &packages, &[], &[], &inputs);
+        assert!(!s.runs("powershell"));
+    }
+
+    /// R477-F2: a file a script names is an input of the step when it is deleted too, and a script that cannot be
+    /// read makes every changed path one (the step runs).
+    #[test]
+    fn a_deleted_file_a_script_names_is_an_input_of_the_powershell_step() {
+        let dir = crate::scratch::Scratch::at("gatescope", "ps-inputs");
+        std::fs::create_dir_all(dir.join("scripts")).expect("create");
+        std::fs::create_dir_all(dir.join("installer")).expect("create");
+        let git = |args: &[&str]| {
+            let ok = crate::gitcmd::git(&dir)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            dir.join("scripts").join("t.Tests.ps1"),
+            "$x = Join-Path $repo 'installer\\golden.txt'\r\n",
+        )
+        .expect("write");
+        std::fs::write(dir.join("installer").join("golden.txt"), "g\n").expect("write");
+        std::fs::write(dir.join("other.txt"), "o\n").expect("write");
+        std::fs::write(dir.join("PSScriptAnalyzerSettings.psd1"), "@{}\r\n").expect("write");
+        git(&["add", "."]);
+        std::fs::remove_file(dir.join("installer").join("golden.txt")).expect("delete");
+        let deleted = ["installer/golden.txt".to_owned(), "other.txt".to_owned()];
+        let inputs = powershell_inputs(&dir, &deleted);
+        assert!(inputs.contains("installer/golden.txt"), "{inputs:?}");
+        assert!(!inputs.contains("other.txt"), "{inputs:?}");
+        std::fs::remove_file(dir.join("scripts").join("t.Tests.ps1")).expect("delete");
+        let unreadable = ["scripts/t.Tests.ps1".to_owned(), "other.txt".to_owned()];
+        assert!(powershell_inputs(&dir, &unreadable).contains("other.txt"));
     }
 
     /// A file named only in a comment line does not make a package its reader.

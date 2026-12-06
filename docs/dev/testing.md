@@ -45,16 +45,23 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 - **Scope** (231, 232): the gate checks what the next commit changes (the paths that differ from `HEAD` and the new
   files that are not ignored). The tests are those of each changed package and of every package depending on it
   (nextest `rdeps`); a changed file outside the packages selects the packages whose Rust sources name it (a
-  compiled-in document such as `CHANGELOG.md` or `docs/design/storage.md`, a fixture, a document a test reads) and
-  `EXTRA_READERS` (folder walkers). Item 341: a changed file inside a package also selects every other package
-  whose sources compile it in (`include_str!`, `include_bytes!`, `include!` or `#[path]` with a literal relative
-  path, resolved from the including file) or name its path in a string literal (a test reading a sibling
-  package's source at run time); the mapping is per file, so a neighbouring file selects nothing more. Clippy, doctests, graph, manifests and the elevated-test names run when a package
-  is affected; cargo deny, cargo vet and the dependency count when a manifest changes; the PowerShell checks when a
-  script changes. A docs-only change therefore runs the quick steps and the tests of its readers only. A change to
-  the workspace configuration (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`, `rust-toolchain.toml`,
-  `deny.toml`, `supply-chain/`) runs every step and every test; a change to `xtask` runs every step. The summary
-  marks the steps left out "skipped (out of scope)".
+  compiled-in document such as `CHANGELOG.md` or `docs/design/storage.md`, a fixture, a document a test reads).
+  R477-F4: a test that walks a folder of the repository (`gatescope::EXTRA_READERS`: the lint guard over every
+  crate's manifest and sources, the one-copy rule of the privileged account over every crate's sources, the
+  script-name check over eight crates' sources and `scripts/`, the committed replay traces) runs, alone (not its
+  package's dependents), when a file of that folder changes, inside a package or not; an xtask test requires every
+  test file that calls `read_dir` to be such a walker or listed with its reason (`NOT_WALKERS`). Item 341: a
+  changed file inside a package also selects every other package whose sources compile it in (`include_str!`,
+  `include_bytes!`, `include!` or `#[path]` with a literal relative path, resolved from the including file) or name
+  its path in a string literal (a test reading a sibling package's source at run time); the mapping is per file, so
+  a neighbouring file selects nothing more. Clippy, doctests, graph, manifests and the elevated-test names run when
+  a package is affected; cargo deny, cargo vet and the dependency count when a manifest changes; the PowerShell
+  checks when a script changes or a file that a script names by a path (R477-F2: the behaviour tests read broker
+  and wire sources, `installer/perfy.wxs` and `installer/expected/tables.txt`; the same named paths as the pass
+  record below, `pscache::input_paths`). A docs-only change therefore runs the quick steps and the tests of its
+  readers only. A change to the workspace configuration (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`,
+  `rust-toolchain.toml`, `deny.toml`, `supply-chain/`) runs every step and every test; a change to `xtask` runs
+  every step. The summary marks the steps left out "skipped (out of scope)".
 - **Full tier** (233): the tests listed in `.config/full-tier.txt` (each took more than 20 s in the gate, 58 on
   2026-11-12) are left out of the per-commit run. `cargo xtask check --full` runs every step and every test, the
   full tier included, with the nextest profile `full` (a 180 s hang limit), after checking that every listed test
@@ -90,7 +97,7 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 | 6 | graph | each binary links only its crate allow-list; no proc-macro, UI-only or exempted crate in the collector, broker or agent; no shipped tree enables a test feature (`fault-battery`, `failpoints`) |
 | 7 | manifests | each binary embeds its manifest; no `requireAdministrator`, `highestAvailable` or `uiAccess="true"`; each binary imports only the DLLs of its allow-list (`xtask/src/hardening.rs`, checked on the debug build); the icon resource of `perfy` and `perfy-agent` |
 | 8 | elevated test names | the name check of `xtask/src/elevnames.rs` on the working tree of `crates/perfy-elevated-tests` (section 9, DEC-169), and the crate's debug test binary `--list` equal to the names it found |
-| 9 | powershell | every tracked `.ps1`/`.psm1`/`.psd1` is ASCII-only, parses with zero errors under `powershell.exe` and `pwsh`, and is clean under PSScriptAnalyzer (`PSScriptAnalyzerSettings.psd1`); every `*.Tests.ps1` behaviour test passes in both shells |
+| 9 | powershell | every `.ps1`/`.psm1`/`.psd1` of the working tree (tracked, or new and not ignored: R477-F3, as leakcheck, BC-2941) is ASCII-only, parses with zero errors under `powershell.exe` and `pwsh`, and is clean under PSScriptAnalyzer (`PSScriptAnalyzerSettings.psd1`); every `*.Tests.ps1` behaviour test passes in both shells |
 | 10 | cargo deny | `cargo deny --frozen check` |
 | 11 | cargo vet | `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (only the Windows graph is built; cargo-vet 0.10.2 and 0.10.3 ignore `[build] target`) |
 | 12 | dependency count | the count of vetted third-party crates for the Windows target equals `vetted-crates: N` in [../security/dependencies.md](../security/dependencies.md) |
@@ -137,12 +144,12 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   (`a_hung_analyzer_is_killed_at_its_limit_and_fails_the_step`, `a_hung_retry_after_a_crash_is_killed_at_its_limit_and_fails_the_step`).
 - PowerShell pass record: step 9 is skipped when its inputs equal those of a run that passed, and prints
   `powershell: unchanged since a passing run (<first 12 hex digits of the key>)`. The key (`xtask/src/pscache.rs`)
-  is the SHA-256 of: every tracked `.ps1`/`.psm1`/`.psd1` file and every other tracked file under `scripts/` (paths
-  and working-tree contents), the tracked files a script names by a path (the behaviour tests read Rust sources and
-  `installer/` files), `pwsh` and `powershell.exe` versions, every installed PSScriptAnalyzer (version and folder),
-  the Windows version, and the source of the step (`powershell.rs`, `pscache.rs`). A passing run writes the key to
-  `xtask-check-powershell.pass` in the target directory (only if the key is the same after the run); a failing run
-  removes it; a tool that does not answer or an unreadable input means no key, and the step runs.
+  is the SHA-256 of: every `.ps1`/`.psm1`/`.psd1` file and every other file under `scripts/`, tracked or new and
+  not ignored (paths and working-tree contents), the files a script names by a path (the behaviour tests read Rust
+  sources and `installer/` files), `pwsh` and `powershell.exe` versions, every installed PSScriptAnalyzer (version
+  and folder), the Windows version, and the source of the step (`powershell.rs`, `pscache.rs`). A passing run writes
+  the key to `xtask-check-powershell.pass` in the target directory (only if the key is the same after the run); a
+  failing run removes it; a tool that does not answer or an unreadable input means no key, and the step runs.
   `cargo xtask check --no-cache` always runs the step (and records a pass). State outside the repository that a
   behaviour test reads (installed programs, services) is not in the key: run `--no-cache` after changing it.
 - Inside step 9 the two parse checks, four PSScriptAnalyzer processes (each a share of the files, balanced by size)

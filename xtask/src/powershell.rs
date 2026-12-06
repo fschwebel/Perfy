@@ -1,5 +1,5 @@
-//! PowerShell checks for every tracked script: ASCII only, parses in Windows PowerShell 5.1 and in
-//! PowerShell 7, and passes PSScriptAnalyzer with the repository settings.
+//! PowerShell checks for every script of the working tree (tracked, or new and not ignored): ASCII only, parses
+//! in Windows PowerShell 5.1 and in PowerShell 7, and passes PSScriptAnalyzer with the repository settings.
 //!
 //! File lists reach PowerShell through an environment variable and the scripts through
 //! `-EncodedCommand`, so no path or code is ever spliced into a command line.
@@ -267,21 +267,15 @@ pub fn non_ascii_lines(text: &[u8]) -> Vec<usize> {
     lines
 }
 
-fn tracked_scripts(repo: &Path) -> Result<Vec<PathBuf>, String> {
-    let out = crate::gaterun::output_within(
-        crate::gitcmd::git(repo).args(["ls-files", "-z", "--", "*.ps1", "*.psm1", "*.psd1"]),
-        crate::gaterun::SHORT_LIMIT,
+/// The scripts the step checks: every `.ps1`, `.psm1` and `.psd1` file of the working tree, tracked or new and not
+/// ignored (R477-F3: the gate runs before `git add`, BC-2941), a deleted one left out.
+fn scripts(repo: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(
+        crate::pscache::working_files(repo, &crate::pscache::SCRIPT_PATTERNS)?
+            .into_iter()
+            .map(|p| repo.join(p))
+            .collect(),
     )
-    .map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
-        return Err("git ls-files failed".to_owned());
-    }
-    Ok(out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| repo.join(String::from_utf8_lossy(s).as_ref()))
-        .collect())
 }
 
 /// Runs a script in a shell; returns its standard output on success.
@@ -388,12 +382,12 @@ fn joined(files: &[PathBuf]) -> String {
 /// Runs all PowerShell checks; returns the problems found. The parse checks, the analyzer processes and the
 /// behaviour tests run at the same time; the problems come back in the same order whatever ends first.
 pub fn problems(repo: &Path) -> Vec<String> {
-    let files = match tracked_scripts(repo) {
+    let files = match scripts(repo) {
         Ok(f) => f,
         Err(e) => return vec![e],
     };
     if files.is_empty() {
-        return vec!["no tracked PowerShell script found (scripts/admin must exist)".to_owned()];
+        return vec!["no PowerShell script found (scripts/admin must exist)".to_owned()];
     }
     let mut out = Vec::new();
     let mut sized = Vec::new();
@@ -483,7 +477,7 @@ fn behaviour_test(test: &Path, shell: &str) -> Option<String> {
     }
 }
 
-/// Runs every tracked `*.Tests.ps1` behaviour test in both Windows PowerShell 5.1 and PowerShell 7, up to
+/// Runs every `*.Tests.ps1` behaviour test of the working tree in both Windows PowerShell 5.1 and PowerShell 7, up to
 /// [`TEST_PROCESSES`] at a time (each test uses its own temporary folders and `perfy-test-<id>` names); the
 /// problems are in test order, the 5.1 run of each test first.
 fn behaviour_tests(files: &[PathBuf]) -> Vec<String> {
@@ -578,6 +572,51 @@ mod tests {
     #[test]
     fn powershell_7_keeps_the_module_path() {
         assert!(!drops_module_path(&shell_command("pwsh.exe")));
+    }
+
+    /// R477-F3 (BC-2941): a new script that is not staged yet is checked (here its parse error is found); an
+    /// ignored one and a tracked one deleted from the working tree are not listed.
+    #[test]
+    fn an_unstaged_new_script_is_checked() {
+        let dir = crate::scratch::Scratch::at("xtask-ps", "untracked");
+        std::fs::create_dir_all(dir.join("scripts")).expect("create");
+        let git = |args: &[&str]| {
+            let ok = crate::gitcmd::git(&dir)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join(".gitignore"), "ignored.ps1\n").expect("write");
+        std::fs::write(dir.join("scripts").join("a.ps1"), "Write-Output 'a'\r\n").expect("write");
+        std::fs::write(dir.join("gone.psm1"), "function G {}\r\n").expect("write");
+        git(&["add", ".gitignore", "scripts/a.ps1", "gone.psm1"]);
+        std::fs::remove_file(dir.join("gone.psm1")).expect("delete");
+        std::fs::write(dir.join("scripts").join("new.ps1"), "if ($x {\r\n").expect("write");
+        std::fs::write(dir.join("ignored.ps1"), "if (\r\n").expect("write");
+        let files = scripts(&dir).expect("listed");
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| {
+                f.strip_prefix(&*dir)
+                    .expect("inside")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(names, ["scripts/a.ps1", "scripts/new.ps1"]);
+        let parsed = run_shell(
+            "pwsh.exe",
+            PARSE_SCRIPT,
+            &joined(&files),
+            &dir.join("s.psd1"),
+        );
+        assert!(
+            parsed.as_ref().is_err_and(|e| e.contains("new.ps1:1:")),
+            "{parsed:?}"
+        );
     }
 
     #[test]
