@@ -301,6 +301,31 @@ foreach ($script in @(Get-ChildItem -LiteralPath $steps -Filter '*.ps1' -File)) 
 }
 Assert-That ($cleanups -ge 20) ('the steps that remove old staging folders: ' + $cleanups)
 
+# R474 follow-up: a step that judges the staging folders left (a module function that calls
+# Get-PerfyRemovedStateProblem: the uninstall steps' machine-state) runs its own cleanup before that function, so an
+# Administrators-owned staging folder that turned 7 days old since the last staged run is removed, not reported.
+# Before, the uninstall steps cleaned up after the check, and such a folder failed machine-state once.
+$moduleTokens = $null
+$moduleErrors = $null
+$moduleAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $PSScriptRoot) 'PerfyAdmin.psm1'), [ref]$moduleTokens, [ref]$moduleErrors)
+$judges = @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | Where-Object {
+        @($_.Body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -ceq 'Get-PerfyRemovedStateProblem') }, $true)).Count -gt 0
+    } | ForEach-Object { $_.Name })
+Assert-That ($judges -ccontains 'Invoke-PerfyMsiUninstallStep') ('the module functions that judge the staging folders left: ' + ($judges -join ','))
+$judged = 0
+foreach ($script in @(Get-ChildItem -LiteralPath $steps -Filter '*.ps1' -File)) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$parseTokens, [ref]$parseErrors)
+    $judgeCalls = @($scriptAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($judges -ccontains $n.GetCommandName()) }, $true))
+    if ($judgeCalls.Count -eq 0) { continue }
+    $judged += 1
+    $firstJudge = ($judgeCalls | ForEach-Object { $_.Extent.StartOffset } | Measure-Object -Minimum).Minimum
+    $cleanupsBefore = @($scriptAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -ceq 'Remove-PerfyOldStaging') }, $true) | Where-Object { $_.Extent.StartOffset -lt $firstJudge })
+    Assert-That ($cleanupsBefore.Count -ge 1) ($script.Name + ': the old staging cleanup runs before the step that judges the staging folders left')
+}
+Assert-That ($judged -ge 2) ('the steps that judge the staging folders left: ' + $judged)
+
 if ($failures.Count -gt 0) {
     foreach ($f in $failures) { Write-Output ('FAILED: ' + $f) }
     exit 1

@@ -507,6 +507,33 @@ try {
     $after = Get-PerfyStagingFolderState -Root $stagingRoot -OwnerSid @($me)
     $s.stagingFolders = $after.folders; $s.stagingCreated = $after.created; $s.foreignStagingFolders = $after.foreign
     Assert-That ((-not (Test-Path -LiteralPath $planted)) -and (Test-Path -LiteralPath $young) -and (@(Get-PerfyRemovedStateProblem -State $s).Count -eq 0)) ('the cleanup removes what the check reports: ' + ($after | ConvertTo-Json -Compress))
+    # R474 follow-up: the uninstall entry scripts run their own cleanup before the step judges the staging folders, so
+    # an administrator's staging folder 8 days old (from a staged run 8 days ago) is removed, not reported. The two
+    # calls run here in the order msi-uninstall.ps1 makes them, the cleanup and the state read on a scratch root
+    # (seams; this account stands for Administrators). Before the change the step came first and machine-state
+    # failed on that folder.
+    $orderRoot = Join-Path $work 'order-root'
+    $eightDays = Join-Path $orderRoot 'PerfyAdmin-20200101T000000Z-0badc0de'
+    $thisRun = Join-Path $orderRoot 'PerfyAdmin-20200102T000000Z-c0ffee00'
+    $null = New-Item -ItemType Directory -Path $eightDays, $thisRun
+    (Get-Item -LiteralPath $eightDays).CreationTimeUtc = [DateTime]::UtcNow.AddDays(-8)
+    $entryTokens = $null
+    $entryErrors = $null
+    $entryAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $PSScriptRoot) 'steps\msi-uninstall.ps1'), [ref]$entryTokens, [ref]$entryErrors)
+    $order = @($entryAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and (@('Remove-PerfyOldStaging', 'Invoke-PerfyMsiUninstallStep') -ccontains $n.GetCommandName()) }, $true) | Sort-Object { $_.Extent.StartOffset } | ForEach-Object { $_.GetCommandName() })
+    $r = Initialize-PerfyResult -Name 'msi-uninstall'
+    foreach ($call in $order) {
+        if ($call -ceq 'Remove-PerfyOldStaging') { Remove-PerfyOldStaging -Root $orderRoot -OwnerSid @($me) -Keep $thisRun -Result $r }
+        else {
+            $read = Get-PerfyStagingFolderState -Root $orderRoot -OwnerSid @($me)
+            $s.stagingFolders = $read.folders; $s.stagingCreated = $read.created; $s.foreignStagingFolders = $read.foreign
+            $judgedState = @(Get-PerfyRemovedStateProblem -State $s)
+            Add-PerfyStep -Result $r -Name 'machine-state' -Ok ($judgedState.Count -eq 0) -Detail ($judgedState -join '; ')
+        }
+    }
+    Assert-That (($order -join ',') -ceq 'Remove-PerfyOldStaging,Invoke-PerfyMsiUninstallStep') ('msi-uninstall.ps1 cleans up before the step: ' + ($order -join ','))
+    Assert-That (((@($r.steps) | ForEach-Object { [string]$_.name + ':' + [string]$_.ok }) -join ',') -ceq 'machine-state:True') ('an 8-day-old administrator staging folder is removed before machine-state: ' + ($r.steps | ConvertTo-Json -Compress))
+    Assert-That ((-not (Test-Path -LiteralPath $eightDays)) -and (Test-Path -LiteralPath $thisRun)) 'the old folder is gone and this run''s is kept'
     # R474-F8 (BC-2711): a listing of the machine state that failed is a problem, not an empty folder; a missing folder
     # is an empty one.
     $s.readErrors = [string[]]@('C:\ProgramData: Access is denied.')

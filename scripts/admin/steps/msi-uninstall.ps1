@@ -36,8 +36,11 @@ $null = Start-Transcript -LiteralPath (Join-Path $results ('msi-uninstall-' + $s
 $result = Initialize-PerfyResult -Name 'msi-uninstall'
 $exitCode = 0
 try {
-    Invoke-PerfyMsiUninstallStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -Purge:$Purge -WhatIf:$WhatIfPreference
+    # The step judges the staging folders left (machine-state), so the cleanup runs first: a folder that turned 7 days
+    # old since the last staged run is removed, not reported (R474 follow-up). A folder it cannot remove is recorded
+    # (staging-cleanup) and then judged as left.
     Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
+    Invoke-PerfyMsiUninstallStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -Purge:$Purge -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
         # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
         if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
