@@ -940,27 +940,37 @@ pub fn purge(ctx: &Ctx, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The second part of [`purge`]: the trusted quarantine folders next to the root are deleted, the others kept and
-/// named in the log. Never fails.
+/// Most kept quarantine folders the purge names in the log; the others are counted.
+const MAX_KEPT_NAMED: usize = 16;
+
+/// The second part of [`purge`]: every quarantine folder next to the root is classified (R475b-2), the trusted ones
+/// are deleted, the others kept; the log names each one deleted and the first [`MAX_KEPT_NAMED`] kept, and counts the
+/// rest. Never fails.
 fn purge_quarantines(ctx: &Ctx) {
-    let (folders, more) = match tree::quarantine_folders(&ctx.root) {
+    let folders = match tree::quarantine_folders(&ctx.root) {
         Ok(found) => found,
         Err(e) => {
             ctx.log(&format!("the quarantine folders were not listed: {e}"));
             return;
         }
     };
+    let mut kept = 0usize;
     for folder in folders {
         match tree::purge(&folder, &ctx.trust) {
             Ok(true) => ctx.log(&format!("purged {}", folder.display())),
             Ok(false) => {}
-            Err(why) => ctx.log(&format!("kept {}: {why}", folder.display())),
+            Err(why) => {
+                kept = kept.saturating_add(1);
+                if kept <= MAX_KEPT_NAMED {
+                    ctx.log(&format!("kept {}: {why}", folder.display()));
+                }
+            }
         }
     }
-    if more > 0 {
+    if kept > MAX_KEPT_NAMED {
         ctx.log(&format!(
-            "kept {more} more quarantine folder(s): a purge examines at most {}",
-            tree::MAX_QUARANTINE_FOLDERS
+            "kept {} more quarantine folder(s) that are not Perfy's or could not be deleted",
+            kept.saturating_sub(MAX_KEPT_NAMED)
         ));
     }
 }
@@ -2658,6 +2668,57 @@ mod tests {
         );
     }
 
+    /// Regression (R475b-2): 70 folders anyone could create, named as quarantines stamped in 1970 (lower than any real
+    /// one), do not keep Perfy's own set-aside tree from the purge: every quarantine name is classified, Perfy's is
+    /// deleted, the others are kept, and the log names 16 of them and counts the rest. Before, the purge examined
+    /// the 64 lowest names only.
+    #[test]
+    fn decoy_quarantine_names_do_not_hide_perfys_own_from_the_purge() {
+        let s = Scratch::new("purge-decoys");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let lines = RefCell::new(Vec::<String>::new());
+        let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+        let c = ctx(&s, &sys, &names, &log);
+        let ours = perfy_quarantine(&c, "Perfy.quarantine-20261204T120000Z-00000000000000aa");
+        for i in 0..70 {
+            std::fs::create_dir(
+                s.dir
+                    .join(format!("Perfy.quarantine-19700101T000000Z-{i:016x}")),
+            )
+            .unwrap();
+        }
+        purge(&c, &format!("v=1;root={}", s.root().display())).unwrap();
+        assert!(!ours.exists(), "Perfy's quarantine folder was kept");
+        assert_eq!(
+            std::fs::read_dir(&s.dir)
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("19700101"))
+                .count(),
+            70
+        );
+        let lines = lines.borrow();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("kept ") && l.contains("19700101"))
+                .count(),
+            16,
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("kept 54 more quarantine folder(s)")),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn quarantine_names_are_exactly_the_ones_the_install_gives() {
         assert!(perfy_model::datatree::is_quarantine_name(
@@ -2731,7 +2792,7 @@ mod tests {
             tree::classify(&c.root, &c.trust),
             tree::State::Trusted { missing: vec![] }
         );
-        let aside = tree::quarantine_folders(&c.root).unwrap().0;
+        let aside: Vec<PathBuf> = tree::quarantine_folders(&c.root).unwrap().collect();
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert_eq!(
             std::fs::read(aside[0].join("data").join("perfy.db")).unwrap(),
@@ -2739,7 +2800,7 @@ mod tests {
         );
         configure_rollback(&c, "").unwrap();
         assert_eq!(std::fs::read(db(&c)).unwrap(), b"history", "renamed back");
-        assert!(tree::quarantine_folders(&c.root).unwrap().0.is_empty());
+        assert!(tree::quarantine_folders(&c.root).unwrap().next().is_none());
 
         let s = earlier("fresh-bad");
         let sys = Fake::installed();

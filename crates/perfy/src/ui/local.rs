@@ -180,9 +180,16 @@ pub struct LocalFacts {
     pub pawnio: PawnioCheck,
     /// What the hardware report reads besides the runtimes (DEC-248).
     pub hw: HardwareLocal,
-    /// The data trees setup set aside next to the data folder ([`set_aside_in`], 487): full paths, at most
-    /// [`SET_ASIDE_LISTED`].
-    pub set_aside: Vec<String>,
+    /// The data trees setup set aside next to the data folder ([`set_aside_in`], 487).
+    pub set_aside: SetAside,
+}
+
+/// The data trees setup set aside ([`set_aside_in`]): the newest as full paths, at most [`SET_ASIDE_LISTED`], and how
+/// many more there are (R475b-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetAside {
+    pub paths: Vec<String>,
+    pub more: usize,
 }
 
 /// The local reads of the hardware report that the window's check makes once (DEC-248): the versions of the vendor
@@ -210,21 +217,25 @@ pub const PROGRAMDATA: &str = r"C:\ProgramData";
 pub const SET_ASIDE_LISTED: usize = 8;
 
 /// 487 (R475-F3): the data trees setup set aside in `parent` (`Perfy.quarantine-<UTC>-<hex>`, the shared name
-/// rule `perfy_model::datatree`), as full paths in name order, at most [`SET_ASIDE_LISTED`]; none when `parent`
-/// cannot be listed. Only the names of `parent` are read: a set-aside tree is admin-only, and the window
-/// opens nothing in it.
-pub fn set_aside_in(parent: &std::path::Path) -> Vec<String> {
+/// rule `perfy_model::datatree`): the newest as full paths in name order, at most [`SET_ASIDE_LISTED`], and how many
+/// more there are (R475b-2: before, the lowest names were listed and the others not counted); none when `parent`
+/// cannot be listed. Only the names of `parent` are read: a set-aside tree is admin-only, and the window opens
+/// nothing in it.
+pub fn set_aside_in(parent: &std::path::Path) -> SetAside {
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
+        return SetAside::default();
     };
     let names = entries
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(str::to_owned));
-    perfy_model::datatree::quarantine_names(names, SET_ASIDE_LISTED)
-        .0
-        .into_iter()
-        .map(|n| parent.join(n).display().to_string())
-        .collect()
+    let (found, more) = perfy_model::datatree::quarantine_names(names, SET_ASIDE_LISTED);
+    SetAside {
+        paths: found
+            .into_iter()
+            .map(|n| parent.join(n).display().to_string())
+            .collect(),
+        more,
+    }
 }
 
 /// A check of the local facts that runs on a worker thread.
@@ -734,7 +745,7 @@ impl Default for FixedLocal {
             nvml: NvmlState::Missing,
             pawnio: PawnioCheck::opened(Exposure::Absent),
             hw: HardwareLocal::default(),
-            set_aside: Vec::new(),
+            set_aside: SetAside::default(),
         })
     }
 }

@@ -33,7 +33,7 @@ fn facts(agent: AgentOffer) -> LocalFacts {
         nvml: NvmlState::Read("32.0.15.6094".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::NotExposed),
         hw: Default::default(),
-        set_aside: Vec::new(),
+        set_aside: Default::default(),
     }
 }
 
@@ -267,7 +267,7 @@ fn refused_missing_and_exposed_states_are_named() {
         nvml: NvmlState::Refused("version resource \u{202e}cut\u{7}".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::Exposed),
         hw: Default::default(),
-        set_aside: Vec::new(),
+        set_aside: Default::default(),
     });
     let mut h = components(trace_source(), DARK, local);
     tall(&mut h);
@@ -1501,14 +1501,17 @@ fn a_data_tree_set_aside_by_setup_is_named_in_both_themes() {
     let aside = r"C:\ProgramData\Perfy.quarantine-20261206T120000Z-0123456789abcdef".to_owned();
     for look in [DARK, LIGHT] {
         let with = FixedLocal::new(LocalFacts {
-            set_aside: vec![aside.clone()],
+            set_aside: perfy::ui::local::SetAside {
+                paths: vec![aside.clone()],
+                more: 2,
+            },
             ..facts(AgentOffer::Available)
         });
         let mut h = sensors(trace_source(), look, with);
         h.run();
         let line = value_of(&h, "Health data set aside");
-        assert!(line.contains(&aside), "{line}");
-        assert!(line.contains("An administrator can delete it"), "{line}");
+        assert!(line.contains(&format!("{aside} and 2 more.")), "{line}");
+        assert!(line.contains("An administrator can delete them"), "{line}");
         let mut h = sensors(
             trace_source(),
             look,

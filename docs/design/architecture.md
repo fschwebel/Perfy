@@ -363,8 +363,10 @@ Creation rules (installer custom action, §7.4):
   its log line says the data was not deleted; Windows Installer documents that a failed commit action starts the
   rollback, so the removal ends with 1603 and Perfy stays installed, instead of a success whose exit page says that
   the data was deleted (measured in the Sandbox, MSI-T13). The purge then deletes the `Perfy.quarantine-<UTC>-<hex>` folders next to the root that pass
-  the same checks, each classified as a root of its own (at most 64 examined); any other is kept and named in the log,
-  and does not fail the action. A quarantine made because of a descriptor difference (R475-F3) fails these checks and
+  the same checks, each classified as a root of its own (R475b-2: every one, read while the folder is listed; the
+  64 lowest names before, which 64 folders stamped 1970, creatable by anyone, filled); any other is kept and named in
+  the log (the first 16, the rest counted), and does not fail the action. The collector's start warning and About
+  name the newest set-aside trees, at most 8, and count the others ("and 3 more"). A quarantine made because of a descriptor difference (R475-F3) fails these checks and
   stays.
 
 Configuration and logs:

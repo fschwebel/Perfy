@@ -15,7 +15,8 @@
 //!
 //! [`purge`] deletes a trusted tree only (Rust `remove_dir_all`, which removes junctions and links without
 //! following them); an untrusted or unreadable root is kept and reported. The purge job applies it to the root and
-//! then to each quarantine folder next to it ([`quarantine_folders`], R475-F2), each classified as a root of its own.
+//! then to every quarantine folder next to it ([`quarantine_folders`], R475-F2, R475b-2), each classified as a root
+//! of its own.
 //!
 //! The ownership step of the plan ("takes ownership of that folder") is not needed: the rename runs through a
 //! handle opened with `DELETE`, which the parent's delete-child right grants SYSTEM whatever the folder's own
@@ -251,25 +252,25 @@ pub fn quarantine_name(stamp: &str, random: &str) -> String {
     format!("{}{stamp}-{random}", datatree::QUARANTINE_PREFIX)
 }
 
-/// Most quarantine folders a purge examines: anyone may create folders in `C:\ProgramData`, so the count is
-/// bounded; the others are kept and counted in the log.
-pub const MAX_QUARANTINE_FOLDERS: usize = 64;
-
-/// The quarantine folders next to `root` (the names `datatree::is_quarantine_name` accepts, at most
-/// [`MAX_QUARANTINE_FOLDERS`], in name order) and how many more were left out. Nothing is opened but the parent
-/// folder's listing: each one is classified as a root of its own before anything is deleted ([`purge`]).
-pub fn quarantine_folders(root: &Path) -> Result<(Vec<PathBuf>, usize), String> {
+/// The quarantine folders next to `root` (the names `datatree::is_quarantine_name` accepts), every one of them, in
+/// the order the parent folder lists them, read while it is listed: nothing is collected, so a folder full of names
+/// costs no memory. Nothing is opened but the parent folder's listing: each one is classified as a root of its own
+/// before anything is deleted ([`purge`]).
+///
+/// R475b-2: before, the 64 lowest names were examined and the others counted, so 64 folders named
+/// `Perfy.quarantine-19700101T000000Z-<hex>`, which anyone may create in `C:\ProgramData`, kept Perfy's own
+/// set-aside tree out of every purge.
+pub fn quarantine_folders(root: &Path) -> Result<impl Iterator<Item = PathBuf>, String> {
     let parent = root
         .parent()
-        .ok_or_else(|| format!("{} has no parent", root.display()))?;
-    let entries = std::fs::read_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let (names, more) = datatree::quarantine_names(
-        entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().map(str::to_owned)),
-        MAX_QUARANTINE_FOLDERS,
-    );
-    Ok((names.into_iter().map(|n| parent.join(n)).collect(), more))
+        .ok_or_else(|| format!("{} has no parent", root.display()))?
+        .to_path_buf();
+    let entries = std::fs::read_dir(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    Ok(entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| datatree::is_quarantine_name(n))
+        .map(move |n| parent.join(n)))
 }
 
 /// Inputs of [`ensure`] that tests replace: the UTC stamp and the random suffix of quarantine names.

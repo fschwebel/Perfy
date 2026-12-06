@@ -352,8 +352,9 @@ mod tests {
         assert!(e.contains("reparse point"), "{e}");
     }
 
-    /// 487 (R475-F3): the start warning names the trees setup set aside next to the root, in name order, and
-    /// counts those past the limit; other names are not read as such, and without one there is no warning.
+    /// 487 (R475-F3): the start warning names the trees setup set aside next to the root, the newest in name order
+    /// (R475b-2), and counts those past the limit; other names are not read as such, and without one there is no
+    /// warning.
     #[test]
     fn the_start_warning_names_the_trees_setup_set_aside() {
         let dir = TestDir::new("pd-set-aside");
@@ -368,8 +369,16 @@ mod tests {
             std::fs::create_dir(dir.join(&name)).expect("set aside");
         }
         let warning = set_aside_warning(&paths).expect("a warning");
-        let first = dir.join("Perfy.quarantine-20261204T120000Z-00000000000000aa");
-        assert!(warning.contains(&first.display().to_string()), "{warning}");
+        let newest = dir.join(&format!(
+            "Perfy.quarantine-20261204T1200{:02}Z-00000000000000aa",
+            MAX_SET_ASIDE_NAMED + 1
+        ));
+        assert!(warning.contains(&newest.display().to_string()), "{warning}");
+        let lowest = dir.join("Perfy.quarantine-20261204T120000Z-00000000000000aa");
+        assert!(
+            !warning.contains(&lowest.display().to_string()),
+            "{warning}"
+        );
         assert!(warning.contains(" and 2 more;"), "{warning}");
         assert!(!warning.contains("quarantine-old"), "{warning}");
     }

@@ -63,19 +63,24 @@ pub fn is_quarantine_name(name: &str) -> bool {
         })
 }
 
-/// The quarantine names among `names`, sorted, at most `max`, and how many more there were.
+/// The newest quarantine names among `names` (the highest in name order, which is the order of their UTC stamps), at
+/// most `max`, in name order, and how many more there were. At most `max + 1` names are held while `names` is read
+/// (R475b-2): anyone may create folders next to the data folder, so the listing is not collected whole; and names
+/// stamped in 1970 no longer push the newest set-aside tree out of the list.
 pub fn quarantine_names(
     names: impl IntoIterator<Item = String>,
     max: usize,
 ) -> (Vec<String>, usize) {
-    let mut found: Vec<String> = names
-        .into_iter()
-        .filter(|n| is_quarantine_name(n))
-        .collect();
-    found.sort();
-    let more = found.len().saturating_sub(max);
-    found.truncate(max);
-    (found, more)
+    let mut kept = std::collections::BTreeSet::new();
+    let mut more = 0usize;
+    for name in names.into_iter().filter(|n| is_quarantine_name(n)) {
+        kept.insert(name);
+        if kept.len() > max {
+            kept.pop_first();
+            more = more.saturating_add(1);
+        }
+    }
+    (kept.into_iter().collect(), more)
 }
 
 #[cfg(test)]
@@ -110,9 +115,30 @@ mod tests {
         assert_eq!(
             (found, more),
             (
-                vec!["Perfy.quarantine-20261204T120000Z-00000000000000aa".to_owned()],
+                vec!["Perfy.quarantine-20261205T120000Z-00000000000000bb".to_owned()],
                 1
             )
+        );
+    }
+
+    /// Regression (R475b-2): with more quarantine names than the limit, the newest are kept and the others counted,
+    /// whatever the order of the listing, so names stamped in 1970 do not hide the newest one. Before, the lowest names were kept, after collecting the whole listing.
+    #[test]
+    fn the_newest_quarantine_names_are_kept_and_the_others_counted() {
+        let decoy = |i: usize| format!("Perfy.quarantine-19700101T000000Z-{i:016x}");
+        let newest = "Perfy.quarantine-20261206T120000Z-0123456789abcdef".to_owned();
+        let mut names: Vec<String> = (0..70).map(decoy).collect();
+        names.insert(35, newest.clone());
+        let (found, more) = quarantine_names(names.clone(), 8);
+        assert_eq!(found.len(), 8);
+        assert_eq!(found.last(), Some(&newest));
+        assert_eq!(found.first(), Some(&decoy(63)));
+        assert_eq!(more, 63);
+        names.reverse();
+        assert_eq!(quarantine_names(names, 8), (found, more));
+        assert_eq!(
+            quarantine_names([newest.clone()], 0),
+            (Vec::<String>::new(), 1)
         );
     }
 

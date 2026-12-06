@@ -2015,7 +2015,7 @@ fn local() -> perfy::ui::local::FixedLocal {
         nvml: NvmlState::Missing,
         pawnio: perfy::ui::local::PawnioCheck::opened(perfy_win::exposure::Exposure::NotExposed),
         hw: Default::default(),
-        set_aside: Vec::new(),
+        set_aside: Default::default(),
     })
 }
 

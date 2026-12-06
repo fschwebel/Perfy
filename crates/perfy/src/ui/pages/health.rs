@@ -206,24 +206,29 @@ pub fn counter_lines(
     out
 }
 
-/// 487 (R475-F3): the line that names the data trees setup set aside (`LocalFacts::set_aside`, full paths), `None`
-/// when there is none. Setup moves the data folder aside, untouched, when its permissions are not exactly Perfy's
-/// at an install or upgrade, and the service starts with an empty store, so the history in it would otherwise be
-/// lost from view without a word.
-pub fn set_aside_text(paths: &[String]) -> Option<String> {
-    if paths.is_empty() {
+/// 487 (R475-F3): the line that names the data trees setup set aside (`LocalFacts::set_aside`, full paths, and how
+/// many more there are, R475b-2), `None` when there is none. Setup moves the data folder aside, untouched, when its
+/// permissions are not exactly Perfy's at an install or upgrade, and the service starts with an empty store, so the
+/// history in it would otherwise be lost from view without a word.
+pub fn set_aside_text(found: &crate::ui::local::SetAside) -> Option<String> {
+    if found.paths.is_empty() {
         return None;
     }
-    let (subject, it) = if paths.len() == 1 {
+    let (subject, it) = if found.paths.len() == 1 && found.more == 0 {
         ("It holds", "it")
     } else {
         ("They hold", "them")
     };
+    let more = if found.more > 0 {
+        format!(" and {} more", found.more)
+    } else {
+        String::new()
+    };
     Some(format!(
-        "Recorded data set aside by setup: {}. {subject} history that Perfy does not show: setup moved the data \
-         folder aside because its permissions had been changed. An administrator can delete {it} when that history \
-         is no longer needed.",
-        paths.join(", ")
+        "Recorded data set aside by setup: {}{more}. {subject} history that Perfy does not show: setup moved the \
+         data folder aside because its permissions had been changed. An administrator can delete {it} when that \
+         history is no longer needed.",
+        found.paths.join(", ")
     ))
 }
 
@@ -351,11 +356,18 @@ mod tests {
         );
     }
 
+    fn set_aside(paths: &[&str], more: usize) -> crate::ui::local::SetAside {
+        crate::ui::local::SetAside {
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            more,
+        }
+    }
+
     /// 487: one set-aside tree is "it", several "them", none gives no line.
     #[test]
     fn the_set_aside_line_names_each_tree() {
-        assert_eq!(set_aside_text(&[]), None);
-        let one = set_aside_text(&[r"C:\ProgramData\Perfy.quarantine-a".to_owned()]).unwrap();
+        assert_eq!(set_aside_text(&set_aside(&[], 0)), None);
+        let one = set_aside_text(&set_aside(&[r"C:\ProgramData\Perfy.quarantine-a"], 0)).unwrap();
         assert!(
             one.starts_with(
                 r"Recorded data set aside by setup: C:\ProgramData\Perfy.quarantine-a. It holds"
@@ -366,9 +378,18 @@ mod tests {
             one.ends_with("delete it when that history is no longer needed."),
             "{one}"
         );
-        let two = set_aside_text(&["a".to_owned(), "b".to_owned()]).unwrap();
+        let two = set_aside_text(&set_aside(&["a", "b"], 0)).unwrap();
         assert!(two.contains(": a, b. They hold"), "{two}");
         assert!(two.contains("delete them"), "{two}");
+    }
+
+    /// Regression (R475b-2): trees past the listed ones are counted ("and 3 more"), and one listed with more is
+    /// "them". Before, the line named the listed ones only, as if they were all.
+    #[test]
+    fn the_set_aside_line_counts_the_trees_it_does_not_name() {
+        let line = set_aside_text(&set_aside(&["a"], 3)).unwrap();
+        assert!(line.contains(": a and 3 more. They hold"), "{line}");
+        assert!(line.contains("delete them"), "{line}");
     }
 
     /// 487: the window lists only the names setup gives, next to the data folder.
@@ -378,14 +399,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Perfy")).unwrap();
         std::fs::create_dir(dir.join("Perfy.quarantine-old")).unwrap();
-        assert!(crate::ui::local::set_aside_in(&dir).is_empty());
+        assert_eq!(crate::ui::local::set_aside_in(&dir), set_aside(&[], 0));
         let name = "Perfy.quarantine-20261206T120000Z-0123456789abcdef";
         std::fs::create_dir(dir.join(name)).unwrap();
+        let path = dir.join(name).display().to_string();
         assert_eq!(
             crate::ui::local::set_aside_in(&dir),
-            [dir.join(name).display().to_string()]
+            set_aside(&[path.as_str()], 0)
         );
-        assert!(crate::ui::local::set_aside_in(&dir.join("absent")).is_empty());
+        for i in 0..crate::ui::local::SET_ASIDE_LISTED {
+            std::fs::create_dir(dir.join(format!("Perfy.quarantine-19700101T000000Z-{i:016x}")))
+                .unwrap();
+        }
+        let found = crate::ui::local::set_aside_in(&dir);
+        assert_eq!(found.paths.len(), crate::ui::local::SET_ASIDE_LISTED);
+        assert_eq!(found.paths.last(), Some(&path));
+        assert_eq!(found.more, 1);
+        assert_eq!(
+            crate::ui::local::set_aside_in(&dir.join("absent")),
+            set_aside(&[], 0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
