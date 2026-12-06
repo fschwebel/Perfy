@@ -1067,10 +1067,16 @@ fn x_hdd_and_x_nvme_read_their_own_devices_episodes() {
     t.episodes
         .extend(episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 120));
     t.nvme_temp_peaks = vec![("WD_BLACK SN850X 2000GB".to_owned(), 81.0)];
+    t.nvme_throttle = throttled(&t.episodes, 40);
     let advice = run_with(&t, None);
     assert!(find(&advice, RuleKey::CrossHdd).is_some());
     let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
-    assert!(nvme.summary.contains("for 6 min"), "{}", nvme.summary);
+    // Item 454: the drive's own thermal-management time (3 x 40 s), not the episodes' length (3 x 120 s).
+    assert!(
+        nvme.summary.contains("3 times for 2 min in all"),
+        "{}",
+        nvme.summary
+    );
     assert!(nvme.summary.contains("up to 81 °C"), "{}", nvme.summary);
     // T4-47: no undefined acronym.
     assert!(
@@ -1090,6 +1096,7 @@ fn x_nvme_names_one_drive_or_several_and_checks_for_a_heatsink() {
     t.episodes = episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 120);
     t.episodes
         .extend(episodes_of(&other, &[Tag::NvmeThermal], 3, 120));
+    t.nvme_throttle = throttled(&t.episodes, 30);
     let advice = run_with(&t, None);
     let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
     assert!(
@@ -1105,6 +1112,77 @@ fn x_nvme_names_one_drive_or_several_and_checks_for_a_heatsink() {
         nvme.actions
     );
     assert_eq!(advice.wording_problems(), Vec::<String>::new());
+}
+
+/// Item 454: the counted seconds of each episode's drive, as the collector reads them.
+fn throttled(episodes: &[EpisodeSummary], seconds: u64) -> Vec<(Timestamp, String, u64)> {
+    episodes
+        .iter()
+        .filter(|e| e.tags.contains(Tag::NvmeThermal))
+        .map(|e| (e.start, e.resource.name.clone(), seconds))
+        .collect()
+}
+
+/// Item 454 (review 447, B2-01): X.nvme gave the disk episodes' length as the throttling time: 12-min installs with 4 s
+/// of throttling each read "slowed itself 3 times for 36 min in all" and met the recurrence (3 days of 60 s or more).
+/// It now states the drive's own thermal-management seconds, and the recurrence counts them: 12 s is no advice.
+#[test]
+fn x_nvme_states_the_drives_own_throttling_time() {
+    let mut t = other_days();
+    t.episodes = episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 720);
+    t.nvme_throttle = throttled(&t.episodes, 4);
+    let advice = run_with(&t, None);
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert!(
+        nvme.summary
+            .contains("slowed itself to lower its temperature 3 times for 12 s in all"),
+        "{}",
+        nvme.summary
+    );
+    assert_ne!(nvme.phase, Phase::Advised, "12 s of throttling");
+    assert!(
+        nvme.evidence
+            .iter()
+            .any(|e| e.value == "thermal-management time 12 s in 3 disk episodes on 3 days"),
+        "{:?}",
+        nvme.evidence
+    );
+    // 90 s a day for 3 days recurs.
+    t.nvme_throttle = throttled(&t.episodes, 90);
+    let advice = run_with(&t, None);
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert_eq!(nvme.phase, Phase::Advised, "{}", nvme.summary);
+}
+
+/// Item 454: a drive tagged for its temperature alone (counters read, never risen) did not slow itself: the item says
+/// so and is no advice; without the counters read, the item names the episodes' disk activity, not a throttling time.
+#[test]
+fn x_nvme_from_the_temperature_alone_is_no_slowdown() {
+    let mut t = other_days();
+    t.episodes = episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 720);
+    t.nvme_throttle = throttled(&t.episodes, 0);
+    let advice = run_with(&t, None);
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert!(
+        nvme.summary.starts_with(
+            "The NVMe drive WD_BLACK SN850X 2000GB ran within 3 °C of its warning temperature in 3 disk episodes"
+        ) && nvme.summary.contains("without slowing itself"),
+        "{}",
+        nvme.summary
+    );
+    assert_ne!(nvme.phase, Phase::Advised);
+    t.nvme_throttle = Vec::new();
+    let advice = run_with(&t, None);
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert!(
+        nvme.summary
+            .contains("in 3 disk episodes of 36 min of disk activity in all")
+            && !nvme
+                .summary
+                .contains("slowed itself to lower its temperature"),
+        "{}",
+        nvme.summary
+    );
 }
 
 /// AR-08: without the SMR fact, the slowdown's cause is not known: information, no purchase.

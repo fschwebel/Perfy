@@ -2734,6 +2734,9 @@ pub(crate) fn telemetry_read(
     // 249 (AR-08): the composite temperature peaks of the NVMe drives' thermal episodes; a read error passes none.
     let nvme_temp_peaks = crate::advice_cmd::optional(nvme_temp_peaks(view, &entries, &episodes))?
         .unwrap_or_default();
+    // Item 454: the drives' thermal-management seconds in those episodes; a read error passes none.
+    let nvme_throttle =
+        crate::advice_cmd::optional(nvme_throttle(view, &entries, &episodes))?.unwrap_or_default();
     let telemetry = WorkloadTelemetry {
         from,
         to: now,
@@ -2754,6 +2757,7 @@ pub(crate) fn telemetry_read(
         cooling,
         gpu_power_limit_read: Some(gpu_power_limit_read(&entries, from)),
         nvme_temp_peaks,
+        nvme_throttle,
         game_seconds,
         cpu_temperature_read: Some(cpu_temperature_read(&entries, from)),
     };
@@ -2799,6 +2803,72 @@ fn newest_nvme_thermal(episodes: &[EpisodeSummary]) -> Vec<&EpisodeSummary> {
     thermal.sort_by_key(|e| std::cmp::Reverse(e.start));
     thermal.truncate(NVME_TEMP_EPISODES);
     thermal
+}
+
+/// Item 454: how long after an episode's end its drive's thermal-management time is still counted: the SMART
+/// health log that holds the counters is read every 30 s, so the read that covers the episode's last seconds may
+/// land up to 30 s after it.
+const NVME_THROTTLE_TAIL_US: i64 = 30_000_000;
+
+/// Item 454: the seconds of thermal management that `values` (the `disk.throttle.time` deltas read over an episode,
+/// usable ones) add up to; a value that is not a finite non-negative number counts as 0 (external input).
+fn throttle_seconds(values: impl IntoIterator<Item = f64>) -> u64 {
+    let sum = values
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0f64, |s, v| s + v);
+    if sum.is_finite() && sum >= 0.0 {
+        // Saturating cast: a sum past u64 reads as the largest count.
+        sum.round() as u64
+    } else {
+        0
+    }
+}
+
+/// Item 454 (review 447, B2-01): per NVMe `nvme_thermal` episode read ([`newest_nvme_thermal`]: the newest
+/// [`NVME_TEMP_EPISODES`], each read for [`NVME_TEMP_SECONDS`] at most), its start, its drive's model and the seconds
+/// of its drive's thermal-management counters (`disk.throttle.time`) from its start to [`NVME_THROTTLE_TAIL_US`]
+/// after its end; an episode whose drive has no such series is not listed. The evaluation's interrupt is checked
+/// before each read.
+pub(crate) fn nvme_throttle(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    episodes: &[EpisodeSummary],
+) -> Result<Vec<(Timestamp, String, u64)>, String> {
+    let counters: Vec<(&SeriesEntry, String)> = entries
+        .iter()
+        .filter(|e| e.metric == "disk.throttle.time")
+        .filter_map(|e| {
+            let key = EntityKey::parse(&e.entity).ok()?;
+            Some((e, sanitize::text(&disk_model(&key)?, 64)))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for ep in newest_nvme_thermal(episodes) {
+        let end = ep.end.micros().saturating_add(NVME_THROTTLE_TAIL_US).min(
+            ep.start
+                .micros()
+                .saturating_add(NVME_TEMP_SECONDS.saturating_mul(1_000_000)),
+        );
+        let mut read_any = false;
+        let mut values = Vec::new();
+        for (series, _) in counters.iter().filter(|(_, m)| *m == ep.resource.name) {
+            crate::advice_cmd::checkpoint()?;
+            let read = view
+                .read_series(
+                    series.id,
+                    ep.start,
+                    Timestamp::from_micros(end.saturating_add(1)),
+                )
+                .map_err(|e| format!("disk.throttle.time: {e}"))?;
+            read_any = true;
+            values.extend(read.points.iter().filter_map(|p| p.usable()));
+        }
+        if read_any {
+            out.push((ep.start, ep.resource.name.clone(), throttle_seconds(values)));
+        }
+    }
+    Ok(out)
 }
 
 /// 249 (AR-08): per NVMe drive (its model, as the episodes name it), the highest usable `disk.temp` in its

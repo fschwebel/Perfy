@@ -165,10 +165,20 @@ pub struct EpisodeDays {
 impl EpisodeDays {
     /// The days of episodes given as (start, end); an end before its start counts as 0 s (external input).
     pub fn of(spans: impl IntoIterator<Item = (Timestamp, Timestamp)>) -> EpisodeDays {
+        EpisodeDays::of_seconds(spans.into_iter().map(|(start, end)| {
+            (
+                start,
+                u64::try_from(end.micros_since(start).max(0) / 1_000_000).unwrap_or(0),
+            )
+        }))
+    }
+
+    /// The days of episodes given as (start, seconds that count): their length, or what was measured in them (item
+    /// 454: an NVMe drive's thermal-management seconds in each of its episodes).
+    pub fn of_seconds(items: impl IntoIterator<Item = (Timestamp, u64)>) -> EpisodeDays {
         let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
         let mut out = EpisodeDays::default();
-        for (start, end) in spans {
-            let seconds = u64::try_from(end.micros_since(start).max(0) / 1_000_000).unwrap_or(0);
+        for (start, seconds) in items {
             out.episodes = out.episodes.saturating_add(1);
             let e = per_day.entry(Date::of(start)).or_default();
             *e = e.saturating_add(seconds);

@@ -17314,3 +17314,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 461): the provider's early return and the supervisor's start of a capture (fixed).
   Checked, not affected: the agent's and the analyzer's `out.clear()` (a writer reset before it is filled, nothing
   pending); the confirmation check's unconfirmed rows (already counted, `Totals::unconfirmed`).
+
+### BC-3266 The length of a period given as the duration of an event inside it
+
+- **Class**: a text or a rule takes the length of the episodes, sessions or periods in which an event was seen as the
+  duration of that event, so a short event inside a long period reads, and counts, as the whole period.
+- **Seen in**: item 454 (decision of review 447, B2-01, 2026-12-06): X.nvme summed the length of the disk episodes
+  that carried the `nvme_thermal` tag as the drive's throttling time: a 12-min install with 4 s of throttling read
+  "slowed itself once for 12 min", and that episode alone met the recurrence (one episode of 10 min).
+- **Search**: `rg -n "end.micros_since\(e.start\)|e.end.micros_since" crates/perfy-analyze/src/advice`; for each sum
+  of episode lengths: is the text about the episodes, or about something measured inside them?
+- **Prevention**: the measured duration comes with the item (`WorkloadTelemetry::nvme_throttle`, the drive's own
+  counters); the episodes' length is named as disk activity when no measure exists.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests`
+  `x_nvme_states_the_drives_own_throttling_time`, `x_nvme_from_the_temperature_alone_is_no_slowdown`.
+- **Instances**: 2026-12-06 (item 454): X.nvme (fixed). Checked, not affected: X.hdd's `smr_cliff` episodes (the
+  text names the slowed writes over the episodes, which is what the tag covers); the episode items' recurrence texts
+  (they speak of episodes).

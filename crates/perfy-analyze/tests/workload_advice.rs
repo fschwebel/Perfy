@@ -309,6 +309,7 @@ fn this_machine_week() -> WorkloadTelemetry {
         cooling: None,
         gpu_power_limit_read: None,
         nvme_temp_peaks: Vec::new(),
+        nvme_throttle: Vec::new(),
         game_seconds: GameSeconds::default(),
         cpu_temperature_read: Some(true),
     }
@@ -965,6 +966,7 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         }),
         gpu_power_limit_read: rng.chance(0.5).then(|| rng.chance(0.5)),
         nvme_temp_peaks: Vec::new(),
+        nvme_throttle: Vec::new(),
         game_seconds: random_game_seconds(rng, &game_starts),
         // Item 411 (G-04): read, not read or not checked.
         cpu_temperature_read: [Some(true), Some(false), None][rng.below(3) as usize],

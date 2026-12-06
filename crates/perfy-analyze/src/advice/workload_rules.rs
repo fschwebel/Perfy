@@ -522,6 +522,9 @@ pub struct WorkloadTelemetry {
     /// 249 (AR-08): per NVMe drive (its model), the highest composite temperature (`disk.temp`, °C) in its
     /// `nvme_thermal` episodes; empty when not read.
     pub nvme_temp_peaks: Vec<(String, f64)>,
+    /// Item 454: per NVMe `nvme_thermal` episode read (its start and its drive's model), the seconds its drive's
+    /// thermal-management counters counted in it (`disk.throttle.time`); an episode not read is not listed.
+    pub nvme_throttle: Vec<(Timestamp, String, u64)>,
     /// Item 408: what the collector read of the GAME seconds besides the labels and summaries: the refresh rate Windows
     /// ran the display at per session (RD-08), the power source of the CAPPED, `ecore_misplaced` and GPU power-limit
     /// seconds (G-08) and the headroom of each game (BC-3155). Default: not read.
@@ -629,6 +632,7 @@ impl WorkloadTelemetry {
             cooling: None,
             gpu_power_limit_read: None,
             nvme_temp_peaks: Vec::new(),
+            nvme_throttle: Vec::new(),
             game_seconds: GameSeconds::default(),
             cpu_temperature_read: None,
         }
@@ -6667,12 +6671,34 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     if nvme.len() >= NVME_THERMAL_EPISODES {
         let names: BTreeSet<&str> = nvme.iter().map(|e| e.resource.name.as_str()).collect();
         let days = episode_days(&nvme);
-        // 248 (DEC-205, AR-04): 3 days with 60 s or more of these episodes, or one of 10 min.
-        let recurrence = super::inputs::EpisodeDays::of(nvme.iter().map(|e| (e.start, e.end)));
-        let met = recurrence.recurs();
-        let throttled: i64 = nvme.iter().fold(0i64, |s, e| {
-            s.saturating_add(e.end.micros_since(e.start).max(0) / 1_000_000)
+        // Item 454 (review 447, B2-01): the drives' own thermal-management seconds in each episode (the counters the tag
+        // reads), not the episode's length: a 12-min install with 4 s of throttling read "slowed itself once for 12
+        // min" and met the recurrence on its own. 248 (DEC-205, AR-04): 3 days with 60 s or more, or one of 10 min.
+        let counted: Vec<(Timestamp, u64)> = nvme
+            .iter()
+            .filter_map(|e| {
+                t.nvme_throttle
+                    .iter()
+                    .find(|(s, m, _)| *s == e.start && *m == e.resource.name)
+                    .map(|(_, _, n)| (e.start, *n))
+            })
+            .collect();
+        let counted_s = counted.iter().fold(0u64, |s, (_, n)| s.saturating_add(*n));
+        let span_s = nvme.iter().fold(0u64, |s, e| {
+            s.saturating_add(
+                u64::try_from(e.end.micros_since(e.start).max(0) / 1_000_000).unwrap_or(0),
+            )
         });
+        let throttling: Vec<(Timestamp, u64)> =
+            counted.iter().copied().filter(|(_, n)| *n > 0).collect();
+        // The counters were read and never rose: the tag came from the temperature alone, which is no slowdown.
+        let temperature_only = counted_s == 0 && !counted.is_empty();
+        let recurrence = if counted_s > 0 {
+            super::inputs::EpisodeDays::of_seconds(throttling.iter().copied())
+        } else {
+            super::inputs::EpisodeDays::of(nvme.iter().map(|e| (e.start, e.end)))
+        };
+        let met = !temperature_only && recurrence.recurs();
         let peak = t
             .nvme_temp_peaks
             .iter()
@@ -6683,31 +6709,68 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         let peak_text = peak.map_or(String::new(), |c| format!(", up to {c:.0} °C"));
         // T4-47: one drive or several, and what the counters show in plain words.
         let several = names.len() > 1;
+        let (drive, itself, its) = if several {
+            ("drives", "themselves", "their")
+        } else {
+            ("drive", "itself", "its")
+        };
+        let named = names.into_iter().collect::<Vec<_>>().join(", ");
+        let summary = if counted_s > 0 {
+            format!(
+                "The NVMe {drive} {named} slowed {itself} to lower {its} temperature {} for {} in all{peak_text}, as \
+                 {its} thermal-management counters show: while a drive does this, its reads and writes may be \
+                 slower.",
+                words::count(throttling.len(), "time", "times"),
+                words::duration(counted_s)
+            )
+        } else if temperature_only {
+            format!(
+                "The NVMe {drive} {named} ran within {:.0} °C of {its} warning temperature in {}{peak_text}, without \
+                 slowing {itself}: {its} thermal-management counters did not rise.",
+                crate::tags::NVME_THERMAL_MARGIN_C,
+                words::count(nvme.len(), "disk episode", "disk episodes")
+            )
+        } else {
+            format!(
+                "The NVMe {drive} {named} neared {its} warning temperature or slowed {itself} to lower it in {} of \
+                 {} of disk activity in all{peak_text}: while a drive slows itself, its reads and writes may be \
+                 slower.",
+                words::count(nvme.len(), "disk episode", "disk episodes"),
+                words::duration(span_s)
+            )
+        };
         let mut item = TelemetryItem::new(
             RuleKey::CrossNvme,
             None,
             episode_share(&nvme, aggs),
-            format!(
-                "The NVMe {} {} slowed {} to lower {} temperature {} for {} in all{peak_text}, as {} \
-                 thermal-management counters show: while a drive does this, its reads and writes may be slower.",
-                if several { "drives" } else { "drive" },
-                names.into_iter().collect::<Vec<_>>().join(", "),
-                if several { "themselves" } else { "itself" },
-                if several { "their" } else { "its" },
-                words::count(nvme.len(), "time", "times"),
-                words::duration(u64::try_from(throttled).unwrap_or(0)),
-                if several { "their" } else { "its" }
-            ),
+            summary,
         );
-        item.evidence.push(ev(
-            "episode.tags",
-            format!(
-                "thermal throttling in {} on {}, {} in all",
-                words::count(nvme.len(), "disk episode", "disk episodes"),
-                words::count(days, "day", "days"),
-                words::duration(u64::try_from(throttled).unwrap_or(0))
-            ),
-        ));
+        item.evidence.push(if counted_s > 0 {
+            ev(
+                "disk.throttle.time",
+                format!(
+                    "thermal-management time {} in {} on {}",
+                    words::duration(counted_s),
+                    words::count(nvme.len(), "disk episode", "disk episodes"),
+                    words::count(days, "day", "days")
+                ),
+            )
+        } else {
+            ev(
+                "episode.tags",
+                format!(
+                    "near the warning temperature or slowing itself in {} on {}, {} of disk activity in all{}",
+                    words::count(nvme.len(), "disk episode", "disk episodes"),
+                    words::count(days, "day", "days"),
+                    words::duration(span_s),
+                    if temperature_only {
+                        "; the thermal-management counters did not rise"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        });
         match peak {
             Some(c) => item.evidence.push(ev(
                 "disk.temp",

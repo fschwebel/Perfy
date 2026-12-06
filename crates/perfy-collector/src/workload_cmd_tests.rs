@@ -3447,3 +3447,12 @@ fn the_nvme_peak_reads_the_newest_thermal_episodes() {
     assert_eq!(chosen.first(), Some(&(T0 + 39 * 3600)), "the newest first");
     assert_eq!(chosen.last(), Some(&(T0 + 8 * 3600)), "the 32nd newest");
 }
+
+/// Item 454: the thermal-management seconds of an episode add up the counter's deltas; a value that is not a finite
+/// non-negative number counts as 0 (external input).
+#[test]
+fn the_throttle_seconds_of_an_episode_add_up_its_deltas() {
+    assert_eq!(throttle_seconds([1.0, 0.0, 2.6, 0.4]), 4);
+    assert_eq!(throttle_seconds([f64::NAN, -3.0, f64::INFINITY, 2.0]), 2);
+    assert_eq!(throttle_seconds(std::iter::empty()), 0);
+}

@@ -167,12 +167,12 @@ Cross-workload:
       3. Update the Wi-Fi adapter's driver from the PC's or the adapter's maker.
       4. Then, if the link stays weak, use a wired Ethernet link to the router for the affected workloads.
   X.nvme NVMe thermal throttling: advised (cost free, score 0.006, confidence High)
-    The NVMe drive WD_BLACK SN850X 2000GB slowed itself to lower its temperature 3 times for 15 min in all, as its thermal-management counters show: while a drive does this, its reads and writes may be slower. Confidence high: 3 episodes on 3 days.
+    The NVMe drive WD_BLACK SN850X 2000GB neared its warning temperature or slowed itself to lower it in 3 disk episodes of 15 min of disk activity in all: while a drive slows itself, its reads and writes may be slower. Confidence high: 3 episodes on 3 days.
     Evidence:
       - cause: steam.exe 55 % of disk I/O, game.exe 30 %, other 15 %; Gaming 100 %
       - when: 3 times on 3 days, 15 min in all; longest 5 min on 2026-10-02 10:00 UTC, 5 min on 2026-10-03 10:00, 5 min on 2026-10-04 10:00
       - telemetry device: DISK WD_BLACK SN850X 2000GB
-      - telemetry episode.tags: thermal throttling in 3 disk episodes on 3 days, 15 min in all
+      - telemetry episode.tags: near the warning temperature or slowing itself in 3 disk episodes on 3 days, 15 min of disk activity in all
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     Missing:
       - telemetry disk.temp of the drive during those episodes

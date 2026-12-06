@@ -1855,7 +1855,15 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   X.nvme reads only the episodes of an NVMe drive (`Media::Nvme`, the inventory's class or the NVMe health series)
   and X.hdd only those of a hard disk; X.nvme states the throttled time and the composite temperature peak of
   those episodes (`WorkloadTelemetry::nvme_temp_peaks`, `disk.temp` read by the collector over at most 32 episodes
-  of one hour) and that the drive's warning and critical temperatures (WCTEMP, CCTEMP) are not read (the
+  of one hour). Item 454 (2026-12-06): the throttled time is the drive's own thermal-management time
+  (`WorkloadTelemetry::nvme_throttle`: the `disk.throttle.time` deltas the collector sums over each of those
+  episodes, to 30 s after its end, the SMART log's read period), and the recurrence counts those seconds (3 days
+  of 60 s or more, or 10 min in one episode); before, the episodes' length stood for it, so a 12-min install with
+  4 s of throttling read "slowed itself once for 12 min" and met the recurrence. Counters read that never rose
+  (the tag from the temperature within 3 °C of its warning level alone) give "ran within 3 °C of its warning
+  temperature ... without slowing itself", never advice; without the counters read the item names the episodes'
+  disk activity ("neared its warning temperature or slowed itself to lower it in 3 disk episodes of 15 min of disk
+  activity in all") and that the drive's warning and critical temperatures (WCTEMP, CCTEMP) are not read (the
   classifier's tag rests on the thermal-management counters; its explanation names WCTEMP only when it is read).
   T4-47: the summary says that the drive (or drives) slowed itself to lower its temperature, as its
   thermal-management counters show, in the singular or plural.
