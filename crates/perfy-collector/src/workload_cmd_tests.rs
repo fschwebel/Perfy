@@ -3520,7 +3520,7 @@ fn the_throttle_seconds_of_an_episode_add_up_its_deltas() {
     assert_eq!(throttle_seconds([f64::MAX, f64::MAX]), u64::MAX);
 }
 
-/// Item 454 (R454 review, finding 3): an episode's window ends before the next episode of its drive starts, so the
+/// Item 454 (review R472, finding 3): an episode's window ends before the next episode of its drive starts, so the
 /// deltas between two close episodes count once, and its count is capped by the time that passed.
 #[test]
 fn an_episodes_throttle_window_stops_at_the_next_one_and_bounds_its_count() {

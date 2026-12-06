@@ -2832,7 +2832,7 @@ fn throttle_seconds(values: impl IntoIterator<Item = f64>) -> u64 {
     sum.round() as u64
 }
 
-/// Item 454 (R454 review, finding 3): the window `(from, to)` in microseconds over which `ep`'s thermal-management
+/// Item 454 (review R472, finding 3): the window `(from, to)` in microseconds over which `ep`'s thermal-management
 /// time is read: from its start to [`NVME_THROTTLE_TAIL_US`] after its end, at most [`NVME_TEMP_SECONDS`] long,
 /// and ending before the next episode of the same drive model in `thermal` starts, so that two episodes less
 /// than the tail apart do not both count the deltas between them.
@@ -2854,7 +2854,7 @@ fn throttle_window(ep: &EpisodeSummary, thermal: &[&EpisodeSummary]) -> (i64, i6
     (from, to.max(from))
 }
 
-/// Item 454 (R454 review, finding 3): the most thermal-management seconds a drive can have counted over the
+/// Item 454 (review R472, finding 3): the most thermal-management seconds a drive can have counted over the
 /// window `(from, to)`: its length, plus the 30 s that the first health-log read after `from` may cover before
 /// it ([`NVME_THROTTLE_TAIL_US`]). A drive cannot throttle for longer than the time that passed, so larger
 /// counts (a counter that jumped, a wrap read as a delta) are capped here.

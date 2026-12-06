@@ -1171,7 +1171,7 @@ fn x_nvme_from_the_temperature_alone_is_no_slowdown() {
         nvme.summary
     );
     assert_ne!(nvme.phase, Phase::Advised);
-    // R454 review, finding 4: an episode whose counters were not read (the collector reads the newest 32) may have
+    // Review R472, finding 4: an episode whose counters were not read (the collector reads the newest 32) may have
     // throttled, so the others' counters do not make the item temperature-only: the episodes' length decides.
     let read = t.episodes.get(..2).unwrap_or_default();
     for nvme_throttle in [throttled(read, 0), Vec::new()] {
@@ -1188,6 +1188,26 @@ fn x_nvme_from_the_temperature_alone_is_no_slowdown() {
             nvme.summary
         );
     }
+}
+
+/// Review R472, finding 2: episodes read at 0 s of thermal management are no recurrence; only the episodes not
+/// read count by their length. Three 12-min episodes read at 0 s and a 2-min one not read: no advice (before, the
+/// length of all four met the recurrence and the item advised a heatsink).
+#[test]
+fn x_nvme_counts_by_length_only_the_episodes_not_read() {
+    let mut t = other_days();
+    let mut episodes = episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 3, 720);
+    t.nvme_throttle = throttled(&episodes, 0);
+    let mut short = episodes_of(&nvme_drive(), &[Tag::NvmeThermal], 1, 120);
+    for e in &mut short {
+        e.start = Timestamp::from_secs(NOW - 3000);
+        e.end = Timestamp::from_secs(NOW - 2880);
+    }
+    episodes.extend(short);
+    t.episodes = episodes;
+    let advice = run_with(&t, None);
+    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+    assert_ne!(nvme.phase, Phase::Advised, "{}", nvme.summary);
 }
 
 /// AR-08: without the SMR fact, the slowdown's cause is not known: information, no purchase.

@@ -17386,5 +17386,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   of 40").
 - **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests`
   `x_nvme_from_the_temperature_alone_is_no_slowdown`.
-- **Instances**: 2026-12-06 (R472-F4): X.nvme's "did not rise" (fixed). Left: X.nvme's temperature peak, a
-  maximum over the episodes read, is worded "in those episodes"; it can only understate the peak.
+- **Instances**: 2026-12-06 (R472-F4): X.nvme's "did not rise" (fixed); and its recurrence, which then took the
+  length of every episode when the read ones were at 0 s (fixed: only the episodes not read count by their
+  length; `x_nvme_counts_by_length_only_the_episodes_not_read`). Left: X.nvme's temperature peak, a maximum over
+  the episodes read, is worded "in those episodes"; it can only understate the peak.

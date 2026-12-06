@@ -6681,13 +6681,32 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         // Item 454 (review 447, B2-01): the drives' own thermal-management seconds in each episode (the counters the tag
         // reads), not the episode's length: a 12-min install with 4 s of throttling read "slowed itself once for 12
         // min" and met the recurrence on its own. 248 (DEC-205, AR-04): 3 days with 60 s or more, or one of 10 min.
-        let counted: Vec<(Timestamp, u64)> = nvme
+        let read: Vec<Option<u64>> = nvme
             .iter()
-            .filter_map(|e| {
+            .map(|e| {
                 t.nvme_throttle
                     .iter()
                     .find(|(s, m, _)| *s == e.start && *m == e.resource.name)
-                    .map(|(_, _, n)| (e.start, *n))
+                    .map(|(_, _, n)| *n)
+            })
+            .collect();
+        let counted: Vec<(Timestamp, u64)> = nvme
+            .iter()
+            .zip(&read)
+            .filter_map(|(e, n)| n.map(|n| (e.start, n)))
+            .collect();
+        // Review R472, finding 2: an episode whose counters were not read (the collector reads the newest 32; a
+        // drive without the series) counts by its length, as without the counters; the episodes read count by
+        // their own thermal-management time, so 32 episodes read at 0 s are no recurrence.
+        let unread: Vec<(Timestamp, u64)> = nvme
+            .iter()
+            .zip(&read)
+            .filter(|(_, n)| n.is_none())
+            .map(|(e, _)| {
+                (
+                    e.start,
+                    u64::try_from(e.end.micros_since(e.start).max(0) / 1_000_000).unwrap_or(0),
+                )
             })
             .collect();
         let counted_s = counted.iter().fold(0u64, |s, (_, n)| s.saturating_add(*n));
@@ -6699,14 +6718,12 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         let throttling: Vec<(Timestamp, u64)> =
             counted.iter().copied().filter(|(_, n)| *n > 0).collect();
         // The counters were read and never rose: the tag came from the temperature alone, which is no slowdown. Only
-        // when every episode was read (R454 review, finding 4: the collector reads the newest 32, and the others
-        // may have throttled); otherwise the episodes' length decides, as without the counters.
-        let temperature_only = counted_s == 0 && !counted.is_empty() && counted.len() == nvme.len();
-        let recurrence = if counted_s > 0 {
-            super::inputs::EpisodeDays::of_seconds(throttling.iter().copied())
-        } else {
-            super::inputs::EpisodeDays::of(nvme.iter().map(|e| (e.start, e.end)))
-        };
+        // when every episode was read (review R472, finding 4: the collector reads the newest 32, and the others
+        // may have throttled).
+        let temperature_only = counted_s == 0 && !counted.is_empty() && unread.is_empty();
+        let recurrence = super::inputs::EpisodeDays::of_seconds(
+            throttling.iter().copied().chain(unread.iter().copied()),
+        );
         let met = !temperature_only && recurrence.recurs();
         let peak = t
             .nvme_temp_peaks
@@ -6761,7 +6778,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     "thermal-management time {} in {}{} on {}",
                     words::duration(counted_s),
                     words::count(counted.len(), "disk episode", "disk episodes"),
-                    // R454 review, finding 4: the time is of the episodes read, not of all of them.
+                    // Review R472, finding 4: the time is of the episodes read, not of all of them.
                     if counted.len() < nvme.len() {
                         format!(" read of {}", nvme.len())
                     } else {

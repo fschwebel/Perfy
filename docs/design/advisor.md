@@ -1868,7 +1868,8 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   4 s of throttling read "slowed itself once for 12 min" and met the recurrence. Counters read that never rose
   (the tag from the temperature within 3 °C of its warning level alone) give "ran within 3 °C of its warning
   temperature ... without slowing itself", never advice, when every episode was read (the collector reads the
-  newest 32; an episode not read may have throttled); without the counters read the item names the episodes'
+  newest 32; an episode not read may have throttled, and counts for the recurrence by its length, the episodes
+  read by their own thermal-management time); without the counters read the item names the episodes'
   disk activity ("neared its warning temperature or slowed itself to lower it in 3 disk episodes of 15 min of disk
   activity in all") and that the drive's warning and critical temperatures (WCTEMP, CCTEMP) are not read (the
   classifier's tag rests on the thermal-management counters; its explanation names WCTEMP only when it is read).
