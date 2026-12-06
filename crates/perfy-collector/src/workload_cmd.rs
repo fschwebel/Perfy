@@ -2788,6 +2788,19 @@ const NVME_TEMP_EPISODES: usize = 32;
 /// 249: seconds read from the start of each such episode, at most (one hour of a 1 s series).
 const NVME_TEMP_SECONDS: i64 = 3600;
 
+/// The NVMe `nvme_thermal` episodes whose temperature is read: the newest [`NVME_TEMP_EPISODES`], newest first
+/// (item 447: the list comes by start, and the bound kept the oldest, so a recent hotter peak was never read; every
+/// other bound of this file keeps the most recent).
+fn newest_nvme_thermal(episodes: &[EpisodeSummary]) -> Vec<&EpisodeSummary> {
+    let mut thermal: Vec<&EpisodeSummary> = episodes
+        .iter()
+        .filter(|e| e.resource.media == Some(Media::Nvme) && e.tags.contains(Tag::NvmeThermal))
+        .collect();
+    thermal.sort_by_key(|e| std::cmp::Reverse(e.start));
+    thermal.truncate(NVME_TEMP_EPISODES);
+    thermal
+}
+
 /// 249 (AR-08): per NVMe drive (its model, as the episodes name it), the highest usable `disk.temp` in its
 /// `nvme_thermal` episodes; bounded to [`NVME_TEMP_EPISODES`] episodes of [`NVME_TEMP_SECONDS`] each (BC-975), with
 /// the evaluation's interrupt checked before each read.
@@ -2805,11 +2818,7 @@ pub(crate) fn nvme_temp_peaks(
             Some((e, sanitize::text(&disk_model(&key)?, 64)))
         })
         .collect();
-    for ep in episodes
-        .iter()
-        .filter(|e| e.resource.media == Some(Media::Nvme) && e.tags.contains(Tag::NvmeThermal))
-        .take(NVME_TEMP_EPISODES)
-    {
+    for ep in newest_nvme_thermal(episodes) {
         let end = ep.end.micros().min(
             ep.start
                 .micros()

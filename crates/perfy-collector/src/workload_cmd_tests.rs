@@ -3411,3 +3411,39 @@ fn without_the_agent_or_a_battery_the_game_seconds_read_no_rate_and_no_power() {
     );
     assert_eq!(g.game_headroom.len(), 3, "{:?}", g.game_headroom);
 }
+
+/// Item 447: the NVMe throttling item's peak temperature reads the newest `nvme_thermal` episodes; the bound kept the
+/// 32 oldest of the window, so a recent hotter peak was never read.
+#[test]
+fn the_nvme_peak_reads_the_newest_thermal_episodes() {
+    use perfy_analyze::advice::workload_rules::ResourceRef;
+    use perfy_analyze::score::ResourceKind;
+    let episode = |start: i64, tag: Tag| EpisodeSummary {
+        resource: ResourceRef {
+            kind: ResourceKind::Disk,
+            name: "Drive (NVMe)".to_owned(),
+            media: Some(Media::Nvme),
+        },
+        start: Timestamp::from_secs(start),
+        end: Timestamp::from_secs(start + 60),
+        sustained: true,
+        tags: {
+            let mut t = Tags::default();
+            t.insert(tag);
+            t
+        },
+        workload: None,
+        top: Vec::new(),
+    };
+    let mut episodes: Vec<EpisodeSummary> = (0..40)
+        .map(|i| episode(T0 + i * 3600, Tag::NvmeThermal))
+        .collect();
+    episodes.push(episode(T0 + 50 * 3600, Tag::Thermal));
+    let chosen: Vec<i64> = newest_nvme_thermal(&episodes)
+        .iter()
+        .map(|e| e.start.micros() / 1_000_000)
+        .collect();
+    assert_eq!(chosen.len(), NVME_TEMP_EPISODES);
+    assert_eq!(chosen.first(), Some(&(T0 + 39 * 3600)), "the newest first");
+    assert_eq!(chosen.last(), Some(&(T0 + 8 * 3600)), "the 32nd newest");
+}
