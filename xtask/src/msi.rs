@@ -51,7 +51,6 @@ use crate::sha256::{hex, sha256};
 use crate::tools;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The payload executables (file name stems) and the custom-action DLL.
 pub const PAYLOAD: [&str; 4] = ["perfy-collector", "perfy-agent", "perfy", "perfy-broker"];
@@ -364,19 +363,20 @@ pub const TEST_VARIANT_REFUSAL: &str = "test-only package variant";
 const BUILD_EPOCH: u64 = 1_790_812_800;
 
 /// The release and development version (item 226, decided 2026-11-12; item 287, 2026-11-15):
-/// `0.<months since 2026-09>.<n>`, UTC month: November 2026 is 0.2, December 0.3, and so on; `<n>` is `commits`, the
-/// number of commits of that month reachable from the packaged commit ([`commits_this_month`]), so the version says
-/// how far into the month's work a package is, restarts with each month and never shows a build time. Before 287,
+/// `0.<months since 2026-09>.<n>`, the UTC month of `month_secs` (the packaged commit's committer date, R475-F7):
+/// November 2026 is 0.2, December 0.3, and so on; `<n>` is `commits`, the number of commits of that month reachable
+/// from the packaged commit ([`commits_this_month`]), so the version says how far into the month's work a package
+/// is, restarts with each month and never shows a build time. Before 287,
 /// `<n>` was the month's release number (0.2.1 to 0.2.5). `workspace` must be a `0.<minor>.<patch>` version (its
 /// numbers are not used). At most 0.255.65535: in 2047, or 65 535 commits in a month.
-pub fn dev_version(workspace: &str, now_secs: u64, commits: u32) -> Result<String, String> {
+pub fn dev_version(workspace: &str, month_secs: u64, commits: u32) -> Result<String, String> {
     let mut parts = workspace.split('.');
     let (Some("0"), Some(_), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(format!(
             "workspace version {workspace} is not 0.<minor>.<patch>"
         ));
     };
-    let (year, month, _) = crate::changelog::civil(now_secs);
+    let (year, month, _) = crate::changelog::civil(month_secs);
     let minor = (year - 2026) * 12 + month - 9;
     if !(1..=255).contains(&minor) {
         return Err("the version is out of the Windows Installer range".into());
@@ -387,11 +387,11 @@ pub fn dev_version(workspace: &str, now_secs: u64, commits: u32) -> Result<Strin
     Ok(format!("0.{minor}.{commits}"))
 }
 
-/// The commits reachable from `HEAD` whose committer date falls in the UTC month of `now_secs` (287): `git rev-list
+/// The commits reachable from `HEAD` whose committer date falls in the UTC month of `month_secs` (287): `git rev-list
 /// --count --since=<the month's first second> HEAD`.
-pub fn commits_this_month(repo: &Path, now_secs: u64) -> Result<u32, String> {
+pub fn commits_this_month(repo: &Path, month_secs: u64) -> Result<u32, String> {
     refuse_shallow(repo)?;
-    let (year, month, _) = crate::changelog::civil(now_secs);
+    let (year, month, _) = crate::changelog::civil(month_secs);
     let since = format!("--since={year:04}-{month:02}-01T00:00:00Z");
     let out = crate::gitcmd::git(repo)
         .args(["rev-list", "--count", &since, "HEAD"])
@@ -432,16 +432,40 @@ pub fn refuse_shallow(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// [`dev_version`] of the repository's `HEAD` plus `ahead` commits not made yet: 0 for the packaged commit, 1 for the
-/// heading of a release whose "Prepare" commit (the one that adds the heading) is still to come.
-pub fn dev_version_in(
-    repo: &Path,
-    workspace: &str,
-    now_secs: u64,
-    ahead: u32,
-) -> Result<String, String> {
+/// The committer date of `HEAD`, in seconds since the Unix epoch (`git log -1 --format=%ct HEAD`).
+pub fn head_commit_secs(repo: &Path) -> Result<u64, String> {
+    let out = crate::gitcmd::git(repo)
+        .args(["log", "-1", "--format=%ct", "HEAD"])
+        .output()
+        .map_err(|e| format!("git log: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git log: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .parse::<u64>()
+        .map_err(|e| format!("git log committer date {:?}: {e}", text.trim()))
+}
+
+/// [`dev_version`] of the packaged commit, the repository's `HEAD`: the month of HEAD's committer date and the number
+/// of that month's commits reachable from HEAD. R475-F7: the month was the build clock's, so a package of a November
+/// commit built in December was numbered 0.3.0 and installed over every November package as an upgrade; with the
+/// commit's own month a rebuild of an older commit gets the number that commit had, and the Upgrade table's
+/// downgrade check refuses it over a newer package.
+pub fn dev_version_in(repo: &Path, workspace: &str) -> Result<String, String> {
+    let month = head_commit_secs(repo)?;
+    dev_version(workspace, month, commits_this_month(repo, month)?)
+}
+
+/// The heading of a release whose "Prepare" commit (the one that adds the heading) is still to come (287): that
+/// commit is dated when it is made, so the month is `now_secs`'s and the count is HEAD's commits of that month plus
+/// one; `cargo xtask msi` at the "Prepare" commit then gives the same number ([`dev_version_in`]).
+pub fn prepare_version_in(repo: &Path, workspace: &str, now_secs: u64) -> Result<String, String> {
     let commits = commits_this_month(repo, now_secs)?
-        .checked_add(ahead)
+        .checked_add(1)
         .ok_or("the commit count overflows")?;
     dev_version(workspace, now_secs, commits)
 }
@@ -868,14 +892,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 
     let version = match options.version {
         Some(v) => v,
-        None => dev_version_in(
-            &repo,
-            env!("CARGO_PKG_VERSION"),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            0,
-        )?,
+        None => dev_version_in(&repo, env!("CARGO_PKG_VERSION"))?,
     };
     let stamp = Stamp::new(&version, &crate::msirecord::head(&repo)?)?;
     step(&format!(
@@ -1155,6 +1172,7 @@ pub fn run(args: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn env_of(cmd: &Command, name: &str) -> Option<String> {
         cmd.get_envs()
@@ -1377,56 +1395,62 @@ mod tests {
         assert!(!valid_version("0.1.x"));
     }
 
-    /// Item 287: the count is the commits of the version's UTC month reachable from HEAD, by committer date: two of
-    /// three in November, none in December; the "Prepare" heading counts one more.
-    #[test]
-    fn the_commit_count_is_the_months_commits_reachable_from_head() {
-        let dir = std::env::temp_dir().join(format!("perfy-version-{}", std::process::id()));
+    /// Runs git in `dir` with a fixed test identity, no signing and no hooks; `date` sets the author and committer
+    /// dates.
+    fn git_at(dir: &Path, args: &[&str], date: Option<&str>) {
+        let mut cmd = crate::gitcmd::git(dir);
+        cmd.args([
+            "-c",
+            "user.name=Version Test",
+            "-c",
+            "user.email=version-test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=",
+        ])
+        .args(args);
+        if let Some(d) = date {
+            cmd.env("GIT_COMMITTER_DATE", d).env("GIT_AUTHOR_DATE", d);
+        }
+        assert!(cmd.output().expect("git").status.success(), "{args:?}");
+    }
+
+    /// A new scratch repository `perfy-<label>-<pid>` with one empty commit per date, oldest first.
+    fn repo_with_commits(label: &str, dates: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("perfy-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create");
-        let git = |dir: &Path, args: &[&str], date: Option<&str>| {
-            let mut cmd = crate::gitcmd::git(dir);
-            cmd.args([
-                "-c",
-                "user.name=Version Test",
-                "-c",
-                "user.email=version-test@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=",
-            ])
-            .args(args);
-            if let Some(d) = date {
-                cmd.env("GIT_COMMITTER_DATE", d).env("GIT_AUTHOR_DATE", d);
-            }
-            assert!(cmd.output().expect("git").status.success(), "{args:?}");
-        };
-        git(&dir, &["init", "-q"], None);
-        for (i, date) in [
-            "2026-10-31T23:59:59Z",
-            "2026-11-01T00:00:00Z",
-            "2026-11-15T12:00:00Z",
-        ]
-        .iter()
-        .enumerate()
-        {
-            git(
+        git_at(&dir, &["init", "-q"], None);
+        for (i, date) in dates.iter().enumerate() {
+            git_at(
                 &dir,
                 &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")],
                 Some(date),
             );
         }
+        dir
+    }
+
+    /// Item 287: the count is the commits of the version's UTC month reachable from HEAD, by committer date: two of
+    /// three in November, none in December; the "Prepare" heading counts one more.
+    #[test]
+    fn the_commit_count_is_the_months_commits_reachable_from_head() {
+        let dir = repo_with_commits(
+            "version",
+            &[
+                "2026-10-31T23:59:59Z",
+                "2026-11-01T00:00:00Z",
+                "2026-11-15T12:00:00Z",
+            ],
+        );
         // 2026-11-01T00:00Z is 31 days after 2026-10-01.
         let nov = BUILD_EPOCH + 31 * 86_400;
         assert_eq!(commits_this_month(&dir, nov + 14 * 86_400).unwrap(), 2);
         assert_eq!(commits_this_month(&dir, nov + 30 * 86_400).unwrap(), 0);
+        assert_eq!(dev_version_in(&dir, "0.1.0").unwrap(), "0.2.2");
         assert_eq!(
-            dev_version_in(&dir, "0.1.0", nov + 14 * 86_400, 0).unwrap(),
-            "0.2.2"
-        );
-        assert_eq!(
-            dev_version_in(&dir, "0.1.0", nov + 14 * 86_400, 1).unwrap(),
+            prepare_version_in(&dir, "0.1.0", nov + 14 * 86_400).unwrap(),
             "0.2.3"
         );
         // Item 437: a shallow clone of the same history (one commit) is refused, not counted as 0.2.1.
@@ -1435,7 +1459,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&shallow);
         let url = format!("file:///{}", dir.to_string_lossy().replace('\\', "/"));
         let parent = std::env::temp_dir();
-        git(
+        git_at(
             &parent,
             &[
                 "clone",
@@ -1450,6 +1474,29 @@ mod tests {
         let refused = commits_this_month(&shallow, nov + 14 * 86_400).unwrap_err();
         assert!(refused.contains("shallow clone"), "{refused}");
         let _ = std::fs::remove_dir_all(&shallow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (R475-F7): the version of a development package is the packaged commit's, whatever month it is
+    /// built in. A November commit rebuilt in December stays 0.2.2 (the build clock's month made it 0.3.0, which
+    /// installed over every November package as an upgrade); the December commit after it is 0.3.1, so the older
+    /// rebuild is lower and the Upgrade table's downgrade check refuses it over the newer package.
+    #[test]
+    fn a_package_of_an_older_commit_keeps_that_commits_month() {
+        let dir = repo_with_commits(
+            "version-month",
+            &[
+                "2026-10-31T12:00:00Z",
+                "2026-11-02T12:00:00Z",
+                "2026-11-30T12:00:00Z",
+                "2026-12-01T12:00:00Z",
+            ],
+        );
+        assert_eq!(dev_version_in(&dir, "0.1.0").unwrap(), "0.3.1");
+        git_at(&dir, &["checkout", "-q", "--detach", "HEAD~1"], None);
+        assert_eq!(dev_version_in(&dir, "0.1.0").unwrap(), "0.2.2");
+        git_at(&dir, &["checkout", "-q", "--detach", "HEAD~2"], None);
+        assert_eq!(dev_version_in(&dir, "0.1.0").unwrap(), "0.1.1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

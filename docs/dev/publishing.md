@@ -154,8 +154,10 @@ A release is two commits around a staged upgrade (PROGRESS row 92):
    item 226: November 2026 is 0.2) and `<n>` the number of commits of that UTC month reachable from the packaged
    commit, the "Prepare" commit itself included (item 287, from 2026-11-15; `msi::commits_this_month`, `git
    rev-list --count --since=<month start> HEAD`). `cargo xtask changelog` prints the heading (HEAD's count plus the
-   "Prepare" commit to come) and `cargo xtask msi` computes the same number at the "Prepare" commit; nothing may be
-   committed between them. Before item 287, `<n>` was the month's release number (0.2.1 to 0.2.5, item 227); before
+   "Prepare" commit to come, in the current month) and `cargo xtask msi` computes the same number at the "Prepare"
+   commit; nothing may be committed between them. The month is the packaged commit's committer date, not the build
+   time (R475-F7, `msi::dev_version_in`): a package rebuilt later from an older commit gets that commit's number, so
+   it never installs over a newer package. Before item 287, `<n>` was the month's release number (0.2.1 to 0.2.5, item 227); before
    item 226, 0.1.<hours since 2026-10-01T00:00Z>, up to 0.1.1007. Row 92; gate, commit.
 2. With `AMDRMSDKPATH` unset: `PERFY_RMSDK_DIR='C:\Program Files\AMD\RyzenMasterMonitoringSDK' cargo xtask msi
    --version 0.<m>.<n>`, which prints the package SHA-256. A change to the broker, collector, wire or installer needs a

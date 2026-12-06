@@ -529,7 +529,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         Some(v) => (v, true),
         None => (
             // 287: the heading goes in the "Prepare" commit, one more than HEAD's count.
-            msi::dev_version_in(&repo, env!("CARGO_PKG_VERSION"), now, 1)?,
+            msi::prepare_version_in(&repo, env!("CARGO_PKG_VERSION"), now)?,
             false,
         ),
     };
