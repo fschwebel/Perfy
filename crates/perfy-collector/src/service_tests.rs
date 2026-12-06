@@ -755,3 +755,64 @@ fn the_service_runs_the_online_classifier() {
     );
     assert_eq!(states.last(), Some(&Some(2.0)), "{states:?}");
 }
+
+/// An inventory snapshot whose one fact is its time: each differs from the one before, so the store keeps every
+/// snapshot the inventory thread takes.
+fn stamped(at: perfy_model::time::Timestamp) -> perfy_model::inventory::Snapshot {
+    let mut facts = perfy_collect::inventory::Facts::default();
+    facts.put("os.build", &at.micros().to_string());
+    facts.into_snapshot(at)
+}
+
+/// The inventory snapshots stored so far.
+fn stored_snapshots(paths: &ServicePaths) -> u64 {
+    let db = paths.data().join(crate::datadir::DB_FILE);
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadOnly).expect("open");
+    perfy_store::inventory::summary(&conn).expect("summary").0
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Item 462: the service takes an inventory snapshot after a resume (sensors.md §12), as the console host does. It
+/// learns of the resume from the SCM's power event, which reaches the host as its `Resume` command, not from a
+/// notification of its own (`Layout::os_power` is false): only the console host's notification requested the
+/// snapshot, so the service's next one came from a device notice or the hourly snapshot.
+#[test]
+fn the_service_takes_an_inventory_snapshot_after_a_resume() {
+    let (_dir, paths) = tree("service-resume-inventory", None);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (handler, commands, ack) = ScmCommands::new(SUSPEND_HOLD);
+    let layout = Layout {
+        inventory_read: stamped,
+        ..Layout::service(&paths, ack)
+    };
+    assert!(!layout.os_power);
+    let args = service_args(&paths, Source::Native);
+    let provider = Probe(Arc::clone(&seen));
+    let log = logging::service(&paths.data());
+    let scm = FakeScm::start(handler, move |core| {
+        core.running();
+        serve(&layout, &args, vec![Box::new(provider)], &commands, &log)
+    });
+    wait_for("first tick", &seen, |s| s.contains(&Seen::Tick));
+    wait_until("the snapshot at start", || stored_snapshots(&paths) >= 1);
+    let at_start = stored_snapshots(&paths);
+    for event in [PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC] {
+        assert_eq!(scm.control(Control::Power { event }), NO_ERROR);
+    }
+    wait_for("resume", &seen, |s| {
+        s.contains(&Seen::Event(RuntimeEvent::Resume))
+    });
+    wait_until("a snapshot after the resume", || {
+        stored_snapshots(&paths) > at_start
+    });
+    assert_eq!(scm.control(Control::Stop), NO_ERROR);
+    let (code, _) = scm.join();
+    assert_eq!(code, 0);
+}

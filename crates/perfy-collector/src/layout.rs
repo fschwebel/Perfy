@@ -83,6 +83,9 @@ pub struct Layout {
     /// G-01: the link of the System-log source ([`crate::system_log`]): the host gives it the writer's sender and the
     /// reader's stored position once the writer thread runs. `None`: no such source (a replay, the synthetic source).
     pub system_log: Option<crate::system_log::Link>,
+    /// The inventory thread's read of the machine with the native source ([`perfy_collect::inventory::snapshot`]; a
+    /// test gives its own, so that it counts the snapshots without the machine's slow reads).
+    pub inventory_read: crate::runtime::InventoryRead,
 }
 
 /// The default [`Layout::stop_wait`]: with the runtime stop and the flush it stays well within the service's
@@ -110,6 +113,7 @@ impl Layout {
             recording: crate::settings_control::RecordingSwitch::until_known(),
             stop_poll: Some(crate::host::STOP_POLL),
             system_log: None,
+            inventory_read: perfy_collect::inventory::snapshot,
         }
     }
 
@@ -133,6 +137,7 @@ impl Layout {
             recording: crate::settings_control::RecordingSwitch::until_known(),
             stop_poll: None,
             system_log: None,
+            inventory_read: perfy_collect::inventory::snapshot,
         }
     }
 

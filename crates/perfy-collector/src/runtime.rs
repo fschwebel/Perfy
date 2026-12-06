@@ -10,7 +10,7 @@ use crate::cli::Source;
 use crate::ipc::ring::LiveRing;
 use crate::replay::record::Recorder;
 use perfy_collect::groups::GroupSpec;
-use perfy_collect::inventory::InventoryTask;
+use perfy_collect::inventory::{InventoryTask, InventoryTrigger};
 use perfy_collect::provider::{Factory, Provider, RuntimeEvent, Unstarted};
 use perfy_collect::providers::{
     battery, cpu, disk, disk_fill, disk_health, gpu, memory, net, power, power_mode, process,
@@ -352,8 +352,8 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct StartOptions {
     /// The pipe server's live ring, when the host serves a pipe.
     pub ring: Option<LiveRing>,
-    /// Run the inventory thread (native sources).
-    pub inventory: bool,
+    /// Run the inventory thread (native sources) with this read of the machine ([`crate::layout::Layout::inventory_read`]).
+    pub inventory: Option<InventoryRead>,
     /// Register this process's own suspend and resume notifications (the console host; the service gets them
     /// from the SCM).
     pub os_power: bool,
@@ -401,6 +401,9 @@ pub(crate) fn gated_read(
 /// Sees each inventory snapshot ([`StartOptions::on_inventory`]).
 pub type InventoryListener = Box<dyn Fn(&perfy_model::inventory::Snapshot) + Send>;
 
+/// The inventory thread's read of the machine at a time ([`perfy_collect::inventory::snapshot`] in production).
+pub type InventoryRead = fn(Timestamp) -> perfy_model::inventory::Snapshot;
+
 /// The clock and ticker of the lanes.
 pub enum Timebase {
     /// The QPC clock and the system ticker, with this machine's suspend, resume and device notifications.
@@ -412,6 +415,14 @@ pub enum Timebase {
     },
 }
 
+/// What [`start`] started.
+pub struct Started {
+    pub runtime: RuntimeHandle<Sink>,
+    /// Requests an inventory snapshot; `None` without the inventory thread. The host requests one at its `Resume`
+    /// command, the way the service learns of a resume (item 462: the service took no snapshot at a resume).
+    pub inventory: Option<InventoryTrigger>,
+}
+
 /// Starts the runtime with the default limits. With [`Timebase::Live`], on the QPC clock, fed with the
 /// arrivals and removals of GPU, disk and network interfaces (`CM_Register_Notification`, as `DeviceChange`)
 /// and, with `os_power` (the console host), the suspend and resume notifications
@@ -420,7 +431,8 @@ pub enum Timebase {
 /// without it. With [`Timebase::Replay`], no notification of this machine reaches the runtime. With `ring`,
 /// frames also feed the pipe server's live ring. With `inventory` (native sources), the inventory thread
 /// snapshots the machine at start, hourly, after a resume and after device changes, and sends the snapshots
-/// to the store (sensors.md section 12).
+/// to the store (sensors.md section 12): the device notifications and, with `os_power`, the resume notification
+/// request a snapshot here; the host requests the one after a resume command through [`Started::inventory`].
 /// With `recorder`, frames and process rows are also written to a trace file (`--record`). With `analytics`,
 /// the online classifier runs in the sink; during a replay it never drops a second (the replay waits for it).
 pub fn start(
@@ -428,7 +440,7 @@ pub fn start(
     sink: StoreSink,
     log: &Arc<Logger>,
     options: StartOptions,
-) -> std::io::Result<RuntimeHandle<Sink>> {
+) -> std::io::Result<Started> {
     let StartOptions {
         ring,
         inventory,
@@ -456,7 +468,7 @@ pub fn start(
         }
         Timebase::Replay { clock, ticker } => (clock, ticker, false),
     };
-    let inventory_task = if inventory {
+    let inventory_task = if let Some(machine) = inventory {
         let store = sink.clone();
         let inventory_log = Arc::clone(log);
         let facts = agents.clone();
@@ -466,11 +478,7 @@ pub fn start(
             .unwrap_or_default();
         // #88 (S6-INFO I5): nothing is read or stored while recording is stopped from Settings.
         let skipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let read = gated_read(
-            recording.clone(),
-            Arc::clone(&skipped),
-            perfy_collect::inventory::snapshot,
-        );
+        let read = gated_read(recording.clone(), Arc::clone(&skipped), machine);
         let gate = recording.clone();
         match perfy_collect::inventory::spawn_with(
             Arc::clone(&clock),
@@ -530,7 +538,10 @@ pub fn start(
         if let Some(task) = inventory_task {
             handle.keep_alive(Box::new(task));
         }
-        return Ok(handle);
+        return Ok(Started {
+            runtime: handle,
+            inventory: trigger,
+        });
     }
     let events = handle.events();
     let power_log = Arc::clone(log);
@@ -559,9 +570,10 @@ pub fn start(
         ),
     }
     let events = handle.events();
+    let on_device = trigger.clone();
     let devices = DeviceInterfaceNotification::register(&DeviceClass::ALL, move |_, _| {
         events.send(RuntimeEvent::DeviceChange);
-        if let Some(t) = &trigger {
+        if let Some(t) = &on_device {
             t.request();
         }
     });
@@ -575,7 +587,10 @@ pub fn start(
     if let Some(task) = inventory_task {
         handle.keep_alive(Box::new(task));
     }
-    Ok(handle)
+    Ok(Started {
+        runtime: handle,
+        inventory: trigger,
+    })
 }
 
 #[cfg(test)]

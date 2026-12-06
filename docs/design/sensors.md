@@ -1750,9 +1750,12 @@ reported, "after" the same register image decoded by the corrected table (golden
   (the IDs come from the hardware IDs). Reports and exports are redacted by default and name devices without these
   identifiers.
 - Implementation (M2b.11, `perfy_collect::inventory`, `perfy_collect::edid`): one thread (`perfy-inventory`, started
-  by the console host with the native source) takes a snapshot at start, every hour and 2 s after the last of a burst
-  of resume, device-change or console-agent fact notifications, at most 30 s after the first of the burst (SG3A-F03:
-  triggers that keep coming cannot postpone it). A burst with agent facts in it gives a snapshot at most once per
+  by the console host and the service with the native source) takes a snapshot at start, every hour and 2 s after the
+  last of a burst of resume, device-change or console-agent fact notifications, at most 30 s after the first of the
+  burst (SG3A-F03: triggers that keep coming cannot postpone it). The console host learns of a resume from its own
+  suspend and resume notification, the service from the SCM power event `PBT_APMRESUMEAUTOMATIC`, which reaches the
+  host as its `resume` command; both request the snapshot (item 462: before 2026-12-06 the service's command did
+  not, so its next snapshot came from a device notice or the hourly one). A burst with agent facts in it gives a snapshot at most once per
   10 minutes (SG3AR-F02: an agent that toggles Game Mode stores at most 144 snapshots a day); facts that change
   within the 10 minutes are taken by the next snapshot, at the end of the interval or earlier at a resume, device
   change or hourly snapshot. The thread sends each snapshot to the writer, which stores it only when its facts changed,

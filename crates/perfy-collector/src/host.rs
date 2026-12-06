@@ -640,13 +640,16 @@ pub fn run_with(
         .map_or(runtime::Timebase::Live, crate::replay::ReplayHost::timebase);
     // SG4-F07: the classifier's refusal counters for the status line.
     let analytics_counters = analytics.as_ref().map(crate::analytics::Prepared::counters);
-    let rt = match runtime::start(
+    let runtime::Started {
+        runtime: rt,
+        inventory: inventory_trigger,
+    } = match runtime::start(
         registration,
         store.sender(),
         log,
         runtime::StartOptions {
             ring,
-            inventory,
+            inventory: inventory.then_some(layout.inventory_read),
             os_power: layout.os_power,
             timebase,
             recorder,
@@ -662,11 +665,11 @@ pub fn run_with(
             }),
         },
     )
-    .and_then(|rt| match &mut replay {
-        Some(r) => r.start(lanes).map(|()| rt),
-        None => Ok(rt),
+    .and_then(|started| match &mut replay {
+        Some(r) => r.start(lanes).map(|()| started),
+        None => Ok(started),
     }) {
-        Ok(rt) => rt,
+        Ok(started) => started,
         Err(e) => {
             if let Some(ipc) = ipc {
                 ipc.stop();
@@ -888,6 +891,11 @@ pub fn run_with(
                 }
                 HostCommand::Resume => {
                     events.send(RuntimeEvent::Resume);
+                    // Item 462: the service learns of a resume only through this command (sensors.md §12: an
+                    // inventory snapshot at resume); the console host's own notification requests one as well.
+                    if let Some(trigger) = &inventory_trigger {
+                        trigger.request();
+                    }
                     say(out, "resume: providers re-baseline, sampling restarts");
                 }
                 HostCommand::SessionChange => say(
