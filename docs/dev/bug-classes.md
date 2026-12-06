@@ -17017,3 +17017,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 447): the store writer's group time steps (fixed). Checked, not affected: the
   runtime's wall-clock step detector (`perfy-collect` `runtime.rs`, compares the wall clock with QPC, not with the
   store) and the gap causes (`event.rs` counts only forward steps as a gap's clock change).
+
+### BC-3251 A "new fact" test read against the previous state only
+
+- **Class**: code that tells a fact the program has just learned (a release that starts collecting it) from a
+  change of the machine decides it by the previous state alone, so a device of a kind that went away entirely and
+  comes back looks like a fact learned for the first time, and its return is dropped.
+- **Seen in**: item 447 (code review 2026-12-06, live Sessions & events and `perfy report`): the inventory store
+  wrote no event for an indexed key whose field the previous snapshot lacked (CR-R10-F01's upgrade rule); the only
+  display, gone during a monitor standby, was recorded "removed" seven times in one week and never "added", so
+  Sessions & events, Compare's change list and the report's changes showed only removals.
+- **Search**: `rg -n "new_field|new_key|known.contains|previous snapshot" crates --type rust`; for each "is this
+  new?" test: is the reference the whole stored history, or only the last state?
+- **Prevention**: the "learned fact" rules check the stored keys (`KeysSeen`): a key, or an indexed key's field,
+  that any stored snapshot had is a change.
+- **Regression test**: `perfy-store` `inventory::tests` `the_only_device_of_a_kind_coming_back_writes_its_return`
+  (failed with the old rule: 0 changes for the return).
+- **Instances**: 2026-12-06 (item 447): the inventory store's indexed-key rule (fixed). Checked, not affected: the
+  key-without-index rule (`new_key`, already read against every stored snapshot), the process provider's baselines.

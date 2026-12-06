@@ -219,7 +219,7 @@ pub fn record(conn: &mut Connection, snapshot: &Snapshot) -> rusqlite::Result<Re
 
 /// Stores `snapshot` if its facts differ from the last stored snapshot, with one `InventoryChange` event per
 /// differing key, in one transaction. No event for: an indexed key that appears while no key of the previous
-/// snapshot has its field ([`new_field`]); a key without an index that appears for the first time in any stored
+/// snapshot, nor of any stored snapshot, has its field ([`new_field`]); a key without an index that appears for the first time in any stored
 /// snapshot, device counts included ([`new_key`], LUI-08: a release that adds `system.manufacturer`; DEC-171,
 /// LV-02: 0.1.798 adding `battery.count`; `seen` holds the stored keys); a
 /// `not_available.*` placeholder ([`is_placeholder`]), which records why a fact is missing, not a fact; a key of the
@@ -288,19 +288,28 @@ fn store_after(
             let known = fields(&p);
             let candidates: Vec<inventory::Change> = inventory::diff(&p, snapshot)
                 .into_iter()
-                .filter(|c| {
-                    !new_field(&known, c)
-                        && !is_placeholder(&c.key)
-                        && !inventory::is_untimed(&c.key)
-                })
+                .filter(|c| !is_placeholder(&c.key) && !inventory::is_untimed(&c.key))
                 .collect();
-            // The stored keys are read only when a key without an index appears (R19-F01: reading them for
-            // every changed snapshot decoded the whole table once per writer, at each service start).
-            if candidates.iter().any(new_key) {
+            // The stored keys are read only when a key without an index appears, or an indexed key whose field
+            // the previous snapshot lacks (R19-F01: reading them for every changed snapshot decoded the whole
+            // table once per writer, at each service start).
+            if candidates
+                .iter()
+                .any(|c| new_key(c) || new_field(&known, c))
+            {
                 let stored = seen.get(&tx)?;
+                // Item 447 (BC-3251): a field that an earlier snapshot had is a device coming back, not a fact
+                // the collector learned: the only display, back from a standby that removed it, was never
+                // recorded as added.
+                let stored_fields: std::collections::BTreeSet<String> =
+                    stored.iter().filter_map(|k| field(k)).collect();
                 candidates
                     .into_iter()
                     .filter(|c| !(new_key(c) && !stored.contains(&c.key)))
+                    .filter(|c| {
+                        !(new_field(&known, c)
+                            && field(&c.key).is_none_or(|f| !stored_fields.contains(&f)))
+                    })
                     .collect()
             } else {
                 candidates
@@ -359,8 +368,9 @@ fn fields(snapshot: &Snapshot) -> std::collections::BTreeSet<String> {
 
 /// An indexed key added while no key of the previous snapshot had its field: the collector learned a new fact
 /// (a release that adds `gpu.N.name` or `net.N.alias`), not a hardware change, so no event is written (CR-R10-F01:
-/// the first snapshot after the upgrade wrote one `(absent) -> <alias>` event per interface). A key without an
-/// index follows [`new_key`]; the collector writes each device count whenever its listing succeeds, 0 included, so
+/// the first snapshot after the upgrade wrote one `(absent) -> <alias>` event per interface), unless an earlier
+/// stored snapshot had the field: then the device of a kind that had gone is back (BC-3251, checked by the caller
+/// with the stored keys). A key without an index follows [`new_key`]; the collector writes each device count whenever its listing succeeds, 0 included, so
 /// a first device of a kind changes a count already recorded, which keeps its event.
 fn new_field(known: &std::collections::BTreeSet<String>, c: &inventory::Change) -> bool {
     c.old.is_none() && field(&c.key).is_some_and(|f| !known.contains(&f))
@@ -882,6 +892,37 @@ mod tests {
         assert_eq!(
             keys,
             ["net.0.alias", "net.1.alias", "net.1.entity", "net.count"]
+        );
+    }
+
+    /// Item 447 (BC-3251): the only display, removed by a standby and back after it, writes its removal and its
+    /// return: the field of the returning keys is not in the previous snapshot but was in an earlier one. Before,
+    /// only the removals were stored (seven in one week, no return).
+    #[test]
+    fn the_only_device_of_a_kind_coming_back_writes_its_return() {
+        let dir = TestDir::new("store-inventory-device-back");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let on = [
+            ("display.0.monitor", "ABC 1234"),
+            ("display.0.name", "Panel 27"),
+            ("gpu.count", "1"),
+        ];
+        let off = [("gpu.count", "1")];
+        record(&mut conn, &snap(10, &on)).expect("first");
+        assert_eq!(record(&mut conn, &snap(20, &off)).expect("off").changes, 2);
+        assert_eq!(
+            record(&mut conn, &snap(30, &on)).expect("back").changes,
+            2,
+            "the return"
+        );
+        assert_eq!(
+            change_keys(&conn),
+            [
+                "display.0.monitor: ABC 1234 -> (absent)",
+                "display.0.name: Panel 27 -> (absent)",
+                "display.0.monitor: (absent) -> ABC 1234",
+                "display.0.name: (absent) -> Panel 27"
+            ]
         );
     }
 
