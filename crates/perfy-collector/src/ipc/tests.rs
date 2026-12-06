@@ -1407,6 +1407,83 @@ fn a_reconnect_does_not_refill_the_callers_request_budget() {
     server.stop();
 }
 
+/// R476-B4: the frames a subscription's pushes read take from the caller's request budget, one token per 64, so a
+/// replay of the ring well beyond the budget leaves the caller's next requests at normal priority. Only the
+/// `Subscribe` was charged before, and the caller still had its burst.
+#[test]
+fn os_a_subscriptions_replay_takes_from_the_callers_budget() {
+    use super::budget::{BURST, Priority};
+    // 200 tokens of frames, more than the burst and the refill of the replay's few seconds.
+    let frames = 64 * 200;
+    let ring = LiveRing::new(20_000_000_000, 16_384, ring::MAX_SAMPLES);
+    for s in 0..frames {
+        ring.push(frame(s, 1));
+    }
+    let (server, name) = start(Limits::default(), ring, PathBuf::from("absent.db"));
+    let mut c = client(&name);
+    subscribe(&mut c, SeriesSelection::All);
+    let mut last = -1;
+    while last < frames - 1 {
+        if let (_, Push::Frame(f)) = c.next_push(WAIT).expect("push").expect("a push in time") {
+            last = secs(&f);
+        }
+    }
+    let sid = perfy_win::token::process_user_sid().expect("own SID");
+    let other = server
+        .ctx
+        .acquire(&sid)
+        .expect("another connection of the caller");
+    let now = Instant::now();
+    let above = (0..BURST)
+        .filter(|_| other.take(now) == Priority::AboveNormal)
+        .count();
+    assert!(
+        above < BURST as usize / 2,
+        "{above} requests above normal after the replay"
+    );
+    drop(other);
+    drop(c);
+    server.stop();
+}
+
+/// R476-B5: connections count against their client's Windows session from their start: silent ones (no `Hello`)
+/// at the session's limit make the next one answered `QuotaExceeded` at once, without waiting for their `Hello`
+/// time-out, and one that closes frees its place. They were counted per caller SID only, after the `Hello`.
+#[test]
+fn os_connections_count_against_their_session_from_their_start() {
+    let limits = Limits {
+        per_session: 2,
+        ..Limits::default()
+    };
+    let (server, name) = start(limits, LiveRing::default(), PathBuf::from("absent.db"));
+    let counted = || lock(&server.ctx.sessions).values().sum::<usize>();
+    let wait_for = |n: usize| {
+        let start = Instant::now();
+        while counted() != n {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{} counted",
+                counted()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut silent: Vec<perfy_win::pipe::Pipe> = (0..2)
+        .map(|_| perfy_win::pipe::Pipe::open_client(&name, WAIT).expect("open"))
+        .collect();
+    wait_for(2);
+    let refused = connect(&name).map(|_| ()).map_err(code);
+    silent.pop();
+    wait_for(1);
+    let admitted = connect(&name).map(|_| ());
+    assert_eq!(
+        (refused, admitted.is_ok()),
+        (Err(ErrorCode::QuotaExceeded), true)
+    );
+    drop(silent);
+    server.stop();
+}
+
 /// CR-R10-F02 (BC-249): costly pool jobs of one caller are capped across request kinds, per SID, and a slot
 /// is free again when its job ends.
 #[test]

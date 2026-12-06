@@ -113,7 +113,8 @@ Rules for every Perfy pipe server:
 6. **Threads**: one accept thread per pipe and one thread per connection, with bounded connection counts and
    overlapped I/O with timeouts; these threads run above normal priority (LOAD-TIMEOUT), a UI connection only
    within its caller SID's request budget of 20 requests a second, 60 at once, shared by the SID's connections and
-   kept across reconnects, and at normal priority beyond it (T3-F02, R2-F01). Query
+   kept across reconnects, and at normal priority beyond it (T3-F02, R2-F01; a subscription's pushes take one token
+   per 64 ring frames they read, R476-B4). Query
    work runs on the query pool (4 threads, above-normal priority) with an SQLite interrupt on timeout (T3-F01,
    [sensors.md](sensors.md) §14).
    Waits (item 255): `perfy_win::pipe` offers a stop request as a manual-reset event (`StopEvent`) and the waits
@@ -226,6 +227,8 @@ O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;
   staged MSI run.
 - Exports and reports are streamed over the pipe and written by the client in its own security context. The collector
   never opens a client-supplied path. Output is redacted by default and sanitized ([storage.md](storage.md) §12).
+- Quotas per Windows session of the client: ≤ 8 connections per pipe, counted from each connection's start, before
+  the `Hello` that identifies the caller (R476-B5, §6.5).
 - Quotas per caller SID: ≤ 4 connections; `Hello` within 2 s; disconnect after 10 min idle; ≤ 1 concurrent `Export` or
   `Explain`; ≤ 2 costly store reads running on the query pool (§6.5, CR-R10-F02). Query workers run at above-normal priority, and SQLite is interrupted when a query times out.
 
@@ -529,8 +532,12 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   `perfy-collector::ipc`. The console host serves the pipe with `--pipe <name>` or `PERFY_PIPE`; the pipe is created
   before the runtime starts, so a taken name stops the host before anything runs. `--source synthetic` gives two
   deterministic 1 Hz series for the end-to-end tests.
-- Limits: 16 connections in all (an extra connection is closed at once), 4 per caller SID (counted after the first
-  frame, which identification needs), `Hello` within 2 s, 10 min idle (a live subscription counts as activity), 5 s
+- Limits: 16 connections in all (an extra connection is closed at once), 8 per pipe and Windows session of the
+  client (`Limits::per_session`, R476-B5: counted from the connection's start, `GetNamedPipeClientSessionId` needing
+  no byte; beyond, `QuotaExceeded` and the connection closed at once, before the `Hello` wait; one account kept
+  every connection of a pipe with silent connections before, each held until its `Hello` time-out; 8 lets a user
+  and an administrator's elevated CLI of one session have their 4 each; residual: two sessions of one account fill
+  a pipe), 4 per caller SID (counted after the first frame, which identification needs), `Hello` within 2 s, 10 min idle (a live subscription counts as activity), 5 s
   write timeout per message plus 1 s per MiB, 8 subscriptions per connection, 64 KiB pipe buffers.
 - Requests are answered one at a time per connection, so `Cancel` always finds its request answered and returns
   `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
@@ -575,7 +582,10 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   queue. `Subscribe` starts at the ring's oldest frame (the backlog) and follows it; a client takes the store's data
   before the first pushed tick of a group and the pushes from there (no hole or duplicate, tested with the real
   writer). A subscriber behind the ring receives `Lagged{dropped}` and continues at the oldest frame; frames above
-  4096 samples are pushed in parts with the same group and tick.
+  4096 samples are pushed in parts with the same group and tick. The frames read for the pushes take one token of
+  the caller's request budget per 64 (`session::FRAMES_PER_TOKEN`, R476-B4), also with an empty id list: a replay
+  of the whole ring is up to 256 tokens, so a caller that subscribes again and again has its replays served at
+  normal priority once its budget is spent; live frames, about ten a second, cost a token every few seconds.
 - Measured: `GetNamedPipeServerProcessId` and the descriptor read through a client handle describe the pipe, that is
   its creator, not the instance that answers: a client connected to an instance that another process added still
   sees the creator's PID and owner. The client checks therefore authenticate the name's creator, and they hold only

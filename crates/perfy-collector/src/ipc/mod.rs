@@ -181,6 +181,10 @@ pub struct Limits {
     pub idle_timeout: Duration,
     /// Connections per caller SID.
     pub per_caller: usize,
+    /// Connections of one Windows session per pipe, counted from their start, before the `Hello` that identifies the
+    /// caller (R476-B5): the [`Limits::connections`] of a pipe are shared by every caller, and one account kept them
+    /// all with silent connections, each held until its `Hello` time-out.
+    pub per_session: usize,
     /// A reply or push not read by the client within this time (plus 1 s per MiB) closes the connection.
     pub write_timeout: Duration,
     /// A store request not answered within this time gets `Error{Timeout}`.
@@ -205,6 +209,9 @@ impl Default for Limits {
             hello_timeout: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(600),
             per_caller: 4,
+            // Two accounts of one session (the user and an administrator's elevated CLI under Administrator
+            // protection) with their 4 each; a pipe's 16 serve two sessions in full.
+            per_session: 8,
             write_timeout: Duration::from_secs(5),
             query_timeout: Duration::from_secs(5),
             jobs_per_caller: 2,
@@ -236,7 +243,7 @@ pub struct HostView {
 }
 
 /// Which message sets a listener serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PipeRole {
     /// The service's UI pipe: UI and CLI clients.
     Ui,
@@ -287,6 +294,9 @@ pub struct Context {
     /// Per caller SID: its connections and its request budget (R2-F01: the budget outlives a connection, so a
     /// reconnect does not refill it).
     callers: Mutex<HashMap<String, Caller>>,
+    /// Per pipe and Windows session of the client (`None`: not read): its connections, counted from their start,
+    /// before the caller is known ([`Limits::per_session`], R476-B5).
+    sessions: Mutex<HashMap<(PipeRole, Option<u32>), usize>>,
     /// Set once the writer thread runs (the pipe starts before it).
     store: Mutex<Option<StoreLink>>,
     notes: Mutex<Notes>,
@@ -362,6 +372,24 @@ impl Drop for CallerSlot {
     }
 }
 
+/// One connection of a Windows session on one pipe, taken when the connection starts; released on drop.
+pub struct SessionSlot {
+    ctx: Arc<Context>,
+    key: (PipeRole, Option<u32>),
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        let mut sessions = lock(&self.ctx.sessions);
+        if let Some(n) = sessions.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                sessions.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// The `Explain` in flight of one caller SID; released on drop (when the query pool's job ends, also after the
 /// request timed out).
 pub struct ExplainSlot {
@@ -418,6 +446,25 @@ impl Context {
         Some(JobSlot {
             ctx: Arc::clone(self),
             sid: sid.to_owned(),
+        })
+    }
+
+    /// Takes a connection slot of the Windows session `session` on the pipe of `role` when a connection starts, or
+    /// `None` when that session holds [`Limits::per_session`] connections of the pipe already (R476-B5).
+    pub fn acquire_session(
+        self: &Arc<Self>,
+        role: PipeRole,
+        session: Option<u32>,
+    ) -> Option<SessionSlot> {
+        let mut sessions = lock(&self.sessions);
+        let n = sessions.entry((role, session)).or_insert(0);
+        if *n >= self.limits.per_session {
+            return None;
+        }
+        *n += 1;
+        Some(SessionSlot {
+            ctx: Arc::clone(self),
+            key: (role, session),
         })
     }
 
@@ -697,6 +744,7 @@ impl IpcServer {
             }),
             pool,
             callers: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             store: Mutex::new(None),
             notes: Mutex::new(Notes::default()),
             changes: Mutex::new(Notes::changes()),

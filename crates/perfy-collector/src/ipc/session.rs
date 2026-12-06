@@ -1,5 +1,7 @@
 //! One UI-pipe connection (ipc.md §2.3, §6.2-§6.4), on its own thread.
 //!
+//! 0. A connection counts against its client's Windows session from its start ([`super::Limits::per_session`] per
+//!    pipe, R476-B5); beyond, it is answered `QuotaExceeded` and closed at once, before the `Hello` wait.
 //! 1. The first frame must arrive within [`super::Limits::hello_timeout`]. The caller's SID comes from its
 //!    token (checked impersonation at identification level); a connection whose token cannot be read is
 //!    dropped without an answer.
@@ -12,7 +14,8 @@
 //!    a second `Hello` closes the connection after an `Error`; `BadRequest`, `UnknownSeries`, `Timeout` and
 //!    the other request errors keep it open.
 //! 4. Subscriptions read the live ring from its oldest frame on (the store holds everything older), then
-//!    follow it; a subscriber that fell behind the ring receives `Lagged` with the count of lost frames.
+//!    follow it; a subscriber that fell behind the ring receives `Lagged` with the count of lost frames. The frames
+//!    read for the pushes take from the caller's request budget, one token per [`FRAMES_PER_TOKEN`] (R476-B4).
 //! 5. A reply or push the client does not read within the write timeout, or 10 minutes without a request and
 //!    without a subscription, closes the connection.
 //! 6. Stop (BC-67): the session checks the server's stop flag before every write; once it is set, a write
@@ -56,6 +59,12 @@ const POLL: Duration = Duration::from_millis(50);
 const BATCH: usize = 64;
 /// Batches per subscription and round.
 const ROUND: usize = 4;
+/// Ring frames read for the pushes per token of the caller's request budget (R476-B4): a `Subscribe` replays the
+/// whole ring (up to 16 384 frames) above normal priority, and the budget counted only the request, so a caller that
+/// subscribed again and again had the replays served above normal. Charged by frames read, also those an empty
+/// selection pushes nothing of. Live frames come about ten a second, so the window's subscription costs a token every
+/// few seconds.
+const FRAMES_PER_TOKEN: usize = 64;
 
 struct Subscription {
     id: u64,
@@ -145,6 +154,26 @@ fn prefix_error(e: &DecodeError) -> (ErrorCode, String) {
 /// Serves one connection of a listener of `role` until it ends.
 pub fn serve(mut c: Connection, ctx: &Arc<Context>, role: PipeRole) {
     let limits = ctx.limits;
+    // R476-B5: counted from its start, by the client's Windows session (from the pipe, no byte needed), before the
+    // `Hello` wait; held until the connection ends.
+    let session = c.conn.pipe().client_session_id().ok();
+    let Some(_session_slot) = ctx.acquire_session(role, session) else {
+        let _ = Out {
+            c: &mut c,
+            timeout: super::STOP_WRITE,
+            redaction: &ctx.redaction,
+            log: &ctx.log,
+        }
+        .error(
+            None,
+            ErrorCode::QuotaExceeded,
+            &format!(
+                "at most {} connections of one Windows session",
+                limits.per_session
+            ),
+        );
+        return;
+    };
     let first = match c.conn.read_frame(Instant::now() + limits.hello_timeout) {
         Ok(Incoming::Frame(p)) => p,
         Ok(Incoming::TimedOut) => {
@@ -285,6 +314,8 @@ fn run(
     let mut watch = None;
     // A subscription has more than one round to catch up.
     let mut behind = false;
+    // Ring frames read for the pushes and not charged to the budget yet (R476-B4).
+    let mut uncharged = 0usize;
     loop {
         ctx.session_turns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -333,7 +364,12 @@ fn run(
         }
         behind = false;
         for sub in &mut subs {
-            behind |= push(out, ctx, sub)?;
+            behind |= push(out, ctx, sub, &mut uncharged)?;
+        }
+        // The pushes are the caller's work too: beyond its budget the next ones run at normal priority.
+        while uncharged >= FRAMES_PER_TOKEN {
+            uncharged -= FRAMES_PER_TOKEN;
+            serve_at(slot.take(Instant::now()), &mut level, &ctx.log);
         }
     }
 }
@@ -652,15 +688,21 @@ fn select(frame: &GroupFrame, ids: Option<&[SeriesId]>) -> Vec<GroupFrame> {
         .collect()
 }
 
-/// Sends what the ring holds beyond the subscription's cursor, at most [`ROUND`] batches; stops early once the
-/// server is stopping (an `Err` then ends the session). `Ok(true)`: the round ended with full batches, so the ring
-/// may hold more for this subscription.
-fn push(out: &mut Out<'_>, ctx: &Context, sub: &mut Subscription) -> Result<bool, ()> {
+/// Sends what the ring holds beyond the subscription's cursor, at most [`ROUND`] batches, and adds the frames read
+/// to `read_frames`; stops early once the server is stopping (an `Err` then ends the session). `Ok(true)`: the
+/// round ended with full batches, so the ring may hold more for this subscription.
+fn push(
+    out: &mut Out<'_>,
+    ctx: &Context,
+    sub: &mut Subscription,
+    read_frames: &mut usize,
+) -> Result<bool, ()> {
     for _ in 0..ROUND {
         if out.c.stopping() {
             return Err(());
         }
         let read = ctx.ring.read_from(sub.cursor, BATCH);
+        *read_frames = read_frames.saturating_add(read.frames.len());
         if read.dropped > 0 {
             out.send(&ServerMessage::Push {
                 sub_id: sub.id,
