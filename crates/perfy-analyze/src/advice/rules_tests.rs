@@ -1027,6 +1027,57 @@ fn kit(cpu: &str, part: &str, size: &str, configured: &str) -> Snapshot {
     snap(&refs)
 }
 
+/// Item 450 (review 447, B-01): an EXPO-only kit on an Intel PC, whose board most likely offers XMP only, gets the
+/// hand-set speed step with a note that the kit's profile is AMD's (D2 said "Enable the EXPO profile" under the title
+/// "Memory profile (XMP)"); an AMD PC keeps the EXPO step.
+#[test]
+fn d2_sets_an_expo_only_kits_speed_by_hand_on_intel() {
+    let run = |cpu: &str| {
+        let s = kit(cpu, "F5-6000J3040G32GX2-FX5", "32 GiB", "4800 MT/s");
+        let item = d2(
+            Inv(Some(&s)),
+            &PlatformFacts::builtin(),
+            today(),
+            &Telemetry::default(),
+        );
+        let step = d2_step(Inv(Some(&s)), &item);
+        (item, step)
+    };
+    let (intel, step) = run("13th Gen Intel(R) Core(TM) i9-13900K");
+    assert_eq!(intel.state, State::Advised, "{}", intel.summary);
+    let first = intel
+        .actions
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(
+        first.starts_with(
+            "Set the memory speed by hand to 6000 MT/s in the BIOS (the kit's rated speed), with the timings and \
+             voltage on Auto, rather than enabling a profile."
+        ),
+        "{first}"
+    );
+    assert_eq!(step, Some(D2Step::Speed));
+    assert!(
+        intel
+            .notes
+            .iter()
+            .any(|n| n.starts_with("The kit's rated profile is EXPO, AMD's format")),
+        "{:?}",
+        intel.notes
+    );
+    let (amd, step) = run("AMD Ryzen 7 7700X 8-Core Processor");
+    assert!(
+        amd.actions
+            .first()
+            .is_some_and(|a| a.starts_with("Enable the EXPO profile")),
+        "{:?}",
+        amd.actions
+    );
+    assert_eq!(step, Some(D2Step::Profile));
+    assert!(amd.notes.iter().all(|n| !n.contains("AMD's format")));
+}
+
 /// 382/T1-07: the step to check that the memory controller runs at the memory clock (1:1) was given at any speed;
 /// on AM5 above 6000 MT/s the BIOS runs it at half the memory clock on purpose.
 #[test]

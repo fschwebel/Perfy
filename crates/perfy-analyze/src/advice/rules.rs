@@ -1266,6 +1266,17 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         .map(|p| p.trim().to_ascii_uppercase())
         .collect();
     let mixed = kits.len() > 1;
+    // Item 450 (review 447, B-01): a kit whose only profile is EXPO, AMD's format, on an Intel board, most of
+    // which offer XMP only: the step sets the kit's rated speed by hand, as for two kits.
+    let expo_on_intel = intel && profile == Profile::Expo;
+    if expo_on_intel {
+        notes.push(
+            "The kit's rated profile is EXPO, AMD's format, which most Intel boards do not offer (they offer \
+             XMP), so the step sets its rated speed by hand. A board that lists the EXPO profile can enable it \
+             instead."
+                .to_owned(),
+        );
+    }
     if mixed {
         notes.push(format!(
             "The modules come from {} different kits (part numbers {}): their profiles differ, so enabling one \
@@ -1279,13 +1290,23 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
             "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {modules}. The first \
              boot may train memory for several minutes: do not power off."
         )
-    } else if mixed {
+    } else if mixed || expo_on_intel {
         // 382/T1-24: the way back when the hand-set speed does not train or does not pass the stress test.
         format!(
-            "Set the memory speed by hand to {target} MT/s in the BIOS (the slower kit's rated speed), with the \
-             timings and voltage on Auto, rather than enabling one kit's profile. The first boot may train memory \
-             for several minutes: do not power off. If the PC does not finish memory training or the stress test \
-             fails, set the memory speed back to Auto (JEDEC).{}",
+            "Set the memory speed by hand to {target} MT/s in the BIOS ({}), with the timings and voltage on Auto, \
+             rather than enabling {}. The first boot may train memory for several minutes: do not power off. If \
+             the PC does not finish memory training or the stress test fails, set the memory speed back to Auto \
+             (JEDEC).{}",
+            if mixed {
+                "the slower kit's rated speed"
+            } else {
+                "the kit's rated speed"
+            },
+            if mixed {
+                "one kit's profile"
+            } else {
+                "a profile"
+            },
             match official_mts {
                 Some(o) if target > o => d2_warranty(inv, "this speed does"),
                 Some(_) => String::new(),
@@ -2212,8 +2233,8 @@ const UNLOAD_STEP: &str = "unload the models you are not using";
 pub enum D2Step {
     /// It enables a memory profile.
     Profile,
-    /// It sets a memory speed by hand (the processor's official speed with two modules on a channel, or the slower
-    /// kit's rated speed with two kits).
+    /// It sets a memory speed by hand (the processor's official speed with two modules on a channel, the slower
+    /// kit's rated speed with two kits, or the kit's rated speed for an EXPO-only kit on Intel, item 450).
     Speed,
     /// The stability watch logged errors: it sets a speed below the one that logged them, or keeps JEDEC.
     AfterWatch,

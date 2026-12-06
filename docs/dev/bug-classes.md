@@ -10632,6 +10632,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-03 (#113 D2-DOCP): `family_title` (D2), `rules::d1` flash step, D2's unknown-kit step,
     `watch::profile_name`, `workload_cpu::profile_name`, D9 slot note (fixed).
+  - 2026-12-06 (item 450, review 447 B-01): D2's step for a kit whose only profile is EXPO, on an Intel processor,
+    said "Enable the EXPO profile" under the title "Memory profile (XMP)", a term most Intel boards do not offer;
+    it now sets the kit's rated speed by hand (fixed; test `d2_sets_an_expo_only_kits_speed_by_hand_on_intel`).
+    Checked, not affected: AM4 (EXPO kits are DDR5, which AM4 does not take); the AI memory step and the stability
+    watch (they name the platform's profile or follow `d2_step`).
 
 ### BC-2882 A shown text that names a workload by its classifier code, once per workload
 

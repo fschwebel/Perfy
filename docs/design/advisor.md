@@ -251,6 +251,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   maker's statement in general words. The hand-set speed of two kits gets it when its speed is above the CPU's
   official one ("which this speed does") or that speed is not known; the step to the CPU's official speed has none.
   The text names no vendor page, so an AM4 card never names EXPO (#113).
+- EXPO-only kit on Intel (item 450, 2026-12-06): a kit whose part number gives EXPO as its only profile, on an Intel
+  processor, gets the hand-set speed step of two kits with "the kit's rated speed" ("Set the memory speed by hand
+  to 6000 MT/s in the BIOS (the kit's rated speed), with the timings and voltage on Auto, rather than enabling a
+  profile."), and the note "The kit's rated profile is EXPO, AMD's format, which most Intel boards do not offer
+  (they offer XMP), so the step sets its rated speed by hand. A board that lists the EXPO profile can enable it
+  instead." It said "Enable the EXPO profile" under the title "Memory profile (XMP)".
 
 ### D3 Smart Access Memory
 
@@ -1575,7 +1581,8 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   with EXPO.
   Item 411 (BC-3135): the memory step names the step Memory profile shows (`rules::d2_step`): "Then enable the memory
   profile (EXPO, see Memory profile)." for its profile step; "Then set the memory speed that Memory profile gives (see
-  Memory profile)." for a speed it sets by hand (two modules on a channel, or two kits), the gain then "With the memory
+  Memory profile)." for a speed it sets by hand (two modules on a channel, two kits, or an EXPO-only kit on Intel),
+  the gain then "With the memory
   speed of Memory profile"; and "Then follow the step of Memory profile (see Memory profile)." after the stability
   watch's alert, with no gain (its speed lies below the one that logged the errors). "After the BIOS update" is named
   when Memory profile waits for it (its `after`), no longer by BIOS update's state alone.
