@@ -138,13 +138,14 @@ pub fn save_new(
 /// The user's Documents folder as Windows knows it (`perfy_win::helper::documents_folder`; item 447: it was
 /// `%USERPROFILE%\Documents`, which does not exist once OneDrive's folder backup has moved Documents), else
 /// `%USERPROFILE%\Documents`; refused when it lies in Program Files, ProgramData or the Windows folder (a window
-/// started as a service account) or does not exist. The Windows folder is the one the system names (`GetSystemWindowsDirectoryW`), not the `SystemRoot`
-/// variable (BC-74, N4-PRIV-03). The error names no user folder.
+/// started as a service account) or does not exist. The Windows folder is the one the system names
+/// (`GetSystemWindowsDirectoryW`), not the `SystemRoot` variable (BC-74, N4-PRIV-03). The error names no user folder.
 pub fn documents_dir() -> Result<String, String> {
     let dir = local_documents(
         perfy_win::helper::documents_folder().ok(),
         std::env::var("USERPROFILE").ok(),
         &|d| perfy_win::netpath::check(d).is_ok(),
+        &|d| std::path::Path::new(d).is_dir(),
     )?;
     let lower = dir.to_ascii_lowercase();
     let folders = [
@@ -171,14 +172,16 @@ pub fn documents_dir() -> Result<String, String> {
 
 /// The Documents folder to write to, before it is touched: the one Windows knows when it is a local drive path,
 /// else `<profile>\Documents` when that is local; never a network path (security review of item 447, F1: a
-/// Documents folder redirected to a share was probed before any network-path check, BC-74). `local` is
-/// `netpath::check`. Pure.
+/// Documents folder redirected to a share was probed before any network-path check, BC-74). A known folder that
+/// is local but missing also falls back. `local` is `netpath::check`, `exists` a folder test made on local paths
+/// only. Pure.
 fn local_documents(
     known: Option<String>,
     profile: Option<String>,
     local: &dyn Fn(&str) -> bool,
+    exists: &dyn Fn(&str) -> bool,
 ) -> Result<String, String> {
-    if let Some(k) = known.filter(|k| local(k)) {
+    if let Some(k) = known.filter(|k| local(k) && exists(k)) {
         return Ok(k);
     }
     let profile = profile
@@ -187,7 +190,7 @@ fn local_documents(
     if local(&fallback) {
         Ok(fallback)
     } else {
-        Err("the Documents folder is on the network; Perfy writes the report to a local folder only".to_owned())
+        Err("the Documents folder is not on a local drive; Perfy writes the report to a local folder only".to_owned())
     }
 }
 
@@ -337,9 +340,20 @@ mod tests {
     #[test]
     fn the_documents_folder_is_never_a_network_path() {
         let local = |d: &str| !d.starts_with(r"\\") && !d.starts_with("Z:");
+        let exists = |d: &str| !d.contains("Missing");
         let docs = |known: Option<&str>, profile: Option<&str>| {
-            local_documents(known.map(str::to_owned), profile.map(str::to_owned), &local)
+            local_documents(
+                known.map(str::to_owned),
+                profile.map(str::to_owned),
+                &local,
+                &exists,
+            )
         };
+        // Follow-up of review R447: a known folder that is local but missing falls back to the profile's.
+        assert_eq!(
+            docs(Some(r"C:\Users\u\Missing\Documents"), Some(r"C:\Users\u")),
+            Ok(r"C:\Users\u\Documents".to_owned())
+        );
         assert_eq!(
             docs(Some(r"C:\Users\u\OneDrive\Documents"), Some(r"C:\Users\u")),
             Ok(r"C:\Users\u\OneDrive\Documents".to_owned())

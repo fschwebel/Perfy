@@ -99,8 +99,9 @@ pub fn classify(path: &str) -> Result<char, NotLocal> {
             // Item 447 (BC-3257): Windows removes `.` and `..` from a `\\.\` path before opening it, so
             // `\\.\C:\..\UNC\host\share` is the UNC path `\\.\UNC\host\share`; a verbatim `\\?\` path
             // with them is no plain drive path either.
-            // Security review of item 447 (F3): a component that ends in a dot or a blank is trimmed by Windows,
-            // so `.. ` or `...` may count as `..`: refused too, as the broker's plain_syntax does.
+            // Security review of item 447 (F3): a component that ends in a dot or a blank is refused too, as the
+            // broker's plain_syntax does; a defence in depth (measured: Windows keeps `.. ` and `...` as names,
+            // except as the last component, which it drops, staying on the drive).
             if inner
                 .split(sep)
                 .any(|c| c == "." || c == ".." || c.ends_with(['.', ' ']))
@@ -189,12 +190,16 @@ mod tests {
             r"\\.\C:",
             r"\??\C:\x",
             r"\??\UNC\server\share",
-            // Item 447 (BC-3257): normalised to UNC paths and pipes before they are opened.
+            // Item 447 (BC-3257): normalised to UNC paths and pipes before they are opened (the forms that end a
+            // component in a blank or dots below are refused as a defence in depth).
             r"\\.\C:\..\UNC\server\share\bin",
             "//./C:/../pipe/x",
             r"\\?\C:\.\x",
             r"\\.\C:\.. \UNC\server\share",
             r"\\.\C:\...\UNC\server\share",
+            // Mixed separators of the prefix, normalised as the others.
+            r"\\?/C:\..\UNC\server\share",
+            r"\/.\C:\..\UNC\server\share",
         ] {
             assert_eq!(classify(p), Err(NotLocal::DevicePath), "{p}");
         }

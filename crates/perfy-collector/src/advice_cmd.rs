@@ -2565,6 +2565,16 @@ pub(crate) fn evaluate_bounded(
 mod tests {
     use super::*;
 
+    /// Follow-up of review R447 (F2-a): D8 matches the inventory's placeholder of an account Perfy does not name by
+    /// its text, so the collector's and the analyzer's constants are the same words.
+    #[test]
+    fn the_inventory_and_d8_name_an_unnamed_account_alike() {
+        assert_eq!(
+            perfy_collect::inventory::OTHER_ACCOUNT,
+            perfy_analyze::advice::rules::OTHER_ACCOUNT
+        );
+    }
+
     /// 367: the labelled days are the distinct UTC days of the window's label rows (several workloads on one day
     /// count once); no row gives no use at all.
     #[test]

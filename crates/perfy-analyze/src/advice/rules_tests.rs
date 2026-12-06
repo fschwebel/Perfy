@@ -4879,17 +4879,20 @@ fn d8_removes_each_writer_by_its_sid() {
             item.actions
         );
     }
-    let item = d8(Inv(Some(&path(&[
-        "writable by non-admins: a local or domain account (0x001301BF)",
-    ]))));
-    assert!(
-        item.actions.iter().any(|a| a.starts_with(
-            "Remove the account that may write from the folder's Properties, Security tab"
-        )),
-        "{:?}",
-        item.actions
-    );
-    assert!(item.actions.iter().all(|a| !a.contains("/remove:g")));
+    // Follow-up of review R447 (F2-a): the placeholder of an account Perfy does not name gets the Security-tab
+    // step too; it got no removal step, so the folder stayed writable after every step.
+    for placeholder in ["a local or domain account", OTHER_ACCOUNT] {
+        let acl = format!("writable by non-admins: {placeholder} (0x001301BF)");
+        let item = d8(Inv(Some(&path(&[acl.as_str()]))));
+        assert!(
+            item.actions.iter().any(|a| a.starts_with(
+                "Remove the account that may write from the folder's Properties, Security tab"
+            )),
+            "{placeholder}: {:?}",
+            item.actions
+        );
+        assert!(item.actions.iter().all(|a| !a.contains("/remove:g")));
+    }
 }
 
 /// D8's texts for the entries it cannot check, the trustees of a parent folder, and the missing folders it could not

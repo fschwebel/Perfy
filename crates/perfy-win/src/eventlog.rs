@@ -102,7 +102,13 @@ pub fn check_registration(
 ) -> std::result::Result<(), Unavailable> {
     match message_file {
         None => Err(Unavailable::NotRegistered),
-        Some([one]) if one.eq_ignore_ascii_case(expected_message_file) => Ok(()),
+        // Follow-up of review R447: an unknown expected file (empty) never matches, not even an empty value.
+        Some([one])
+            if !expected_message_file.is_empty()
+                && one.eq_ignore_ascii_case(expected_message_file) =>
+        {
+            Ok(())
+        }
         Some(other) => Err(Unavailable::MessageFileMismatch {
             found: other.join(";"),
             expected: expected_message_file.to_owned(),
@@ -220,6 +226,10 @@ mod tests {
                 .is_err_and(|e| e
                     .ends_with("the expected one is not known (the Windows folder was not read)")),
             "no message ending in 'not '"
+        );
+        assert!(
+            check_registration(Some(&[String::new()]), "").is_err(),
+            "an empty value does not match an unknown expected file"
         );
         for found in [
             vec![r"C:\Users\Public\evil.dll".to_owned()],

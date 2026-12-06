@@ -3922,6 +3922,11 @@ fn everyone_group(name: &str) -> bool {
 
 /// Item 383 (T2-02): who can place files in a folder with the finding `who`, for the summary: the trustee is often
 /// one account, not any user. `whose` names the folder whose owner it is ("the folder's").
+/// The inventory's trustee text of a SID that may identify someone (`perfy-collect` `inventory::OTHER_ACCOUNT`,
+/// follow-up of review R447: a virtual machine's or a logon session's SID): no SID to remove by, so D8 gives the
+/// folder's Security tab, as for a local or domain account.
+pub const OTHER_ACCOUNT: &str = "an account Perfy does not name";
+
 fn who_can(who: &str, whose: &str) -> String {
     let t = trustee_of(who);
     if everyone_group(t) || t == "NULL DACL" {
@@ -3931,6 +3936,7 @@ fn who_can(who: &str, whose: &str) -> String {
         "Guests" => "guest accounts".to_owned(),
         "All Application Packages" => "Store apps".to_owned(),
         "a local or domain account" => "one local or domain account".to_owned(),
+        OTHER_ACCOUNT => "one account Perfy does not name".to_owned(),
         _ => match t.strip_prefix("owner ") {
             Some(o) if everyone_group(o) => "any signed-in user".to_owned(),
             Some(_) => format!("{whose} owner, an account other than an administrator"),
@@ -4064,7 +4070,7 @@ fn path_acl_steps(dir: &str, who: &str, taken: Option<Date>) -> Option<Vec<Strin
             "Remove the entry that let {trustee} write, if it was set on the folder itself: icacls {quoted} \
              /remove:g \"*{sid}\"."
         ));
-    } else if trustee == "a local or domain account" {
+    } else if trustee == "a local or domain account" || trustee == OTHER_ACCOUNT {
         steps.push(format!(
             "Remove the account that may write from the folder's Properties, Security tab: Perfy does not name \
              accounts ({folder})."
