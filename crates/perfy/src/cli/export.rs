@@ -478,16 +478,9 @@ pub fn main(args: &[String]) -> ExitCode {
             export(&mut ask, &args, redactor.as_ref(), &mut w)
         }
         Some(path) => match perfy_win::outfile::create_new(path) {
-            Ok(file) => {
-                let mut w = std::io::BufWriter::new(file);
-                let r = export(&mut ask, &args, redactor.as_ref(), &mut w);
-                r.and_then(|s| {
-                    w.into_inner()
-                        .map_err(|e| e.to_string())
-                        .and_then(|f| f.sync_all().map_err(|e| e.to_string()))
-                        .map(|()| s)
-                })
-            }
+            Ok(file) => write_or_remove(path, file, |w| {
+                export(&mut ask, &args, redactor.as_ref(), w)
+            }),
             Err(e) => Err(format!("cannot create {}: {e}", sanitize::text(path, 260))),
         },
     };
@@ -514,9 +507,57 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
+/// Writes the export into `file`, new at `path`, and syncs it; on any error the partial file is deleted and the
+/// error says so (item 447: a failure in a later chunk left the header and some rows, and a rerun with the same
+/// `--out` was refused because the file existed).
+fn write_or_remove<S>(
+    path: &str,
+    file: std::fs::File,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<S, String>,
+) -> Result<S, String> {
+    let mut w = std::io::BufWriter::new(file);
+    let result = write(&mut w).and_then(|s| {
+        w.into_inner()
+            .map_err(|e| e.to_string())
+            .and_then(|f| f.sync_all().map_err(|e| e.to_string()))
+            .map(|()| s)
+    });
+    result.map_err(|e| match std::fs::remove_file(path) {
+        Ok(()) => format!("{e}; the partial file was deleted"),
+        Err(r) => format!(
+            "{e}; the partial file {} could not be deleted: {r}",
+            sanitize::text(path, 260)
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 447: a failed export leaves no partial file, and says so; a finished one keeps its file.
+    #[test]
+    fn a_failed_export_deletes_its_partial_file() {
+        let dir = perfy_testkit::TestDir::new("export-partial");
+        let path = dir.join("out.csv");
+        let path = path.to_str().expect("UTF-8");
+        let file = std::fs::File::create(path).expect("create");
+        let err = write_or_remove(path, file, |w| -> Result<(), String> {
+            use std::io::Write as _;
+            writeln!(w, "utc,metric").map_err(|e| e.to_string())?;
+            Err("the service stopped".to_owned())
+        })
+        .expect_err("fails");
+        assert_eq!(err, "the service stopped; the partial file was deleted");
+        assert!(!std::path::Path::new(path).exists());
+        let file = std::fs::File::create(path).expect("create");
+        write_or_remove(path, file, |w| {
+            use std::io::Write as _;
+            writeln!(w, "utc,metric").map_err(|e| e.to_string())
+        })
+        .expect("written");
+        assert_eq!(std::fs::read_to_string(path).expect("read"), "utc,metric\n");
+    }
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
