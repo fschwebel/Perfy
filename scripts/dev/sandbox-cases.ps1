@@ -6,6 +6,10 @@
 # and for each case: plants, installs the package (READER_SID = that account), records msiexec's exit code, its
 # verbose log, the C:\ProgramData\Perfy* entries and whether each canary outside the product is intact, then
 # uninstalls and removes the plants. MSI-T13 installs, plants as an administrator, and uninstalls with PERFY_PURGE=1.
+# R475-F2: a purge that keeps a tree that is not Perfy's fails, and Windows Installer rolls the removal back; a case
+# whose removal leaves the product installed records it and uninstalls it again without the purge, so the next case
+# starts clean. T13-purge-quarantine renames Perfy's own tree to a quarantine name (as an install's quarantine leaves
+# it) next to a quarantine-named folder of the standard user: the purge deletes the first and keeps the second.
 # T16-error-dialog sets the DisableRollback policy, starts a full-UI install and reads the Error dialog (BC-2919).
 # T17-upgrade-closes-agent (item 207, R13-F01; needs -UpgradeFrom, an older package) installs the older package,
 # starts its agent as the standard account, upgrades to -Package through the full user interface (as a double-click),
@@ -60,7 +64,8 @@ $all = @(
     @('T11-planted-config', 'user', 'C:\ProgramData\Perfy\config.toml written by a standard user', $false),
     @('T11-recreation-loop', 'user', 'a standard user re-creating C:\ProgramData\Perfy every 50 ms during the install', $false),
     @('T13-purge-junction-in-data', 'admin', 'after the install, data\link a junction to C:\PerfyCanary; uninstall with PERFY_PURGE=1', $true),
-    @('T13-purge-tampered-root', 'admin', 'after the install, the root re-owned by the standard user; uninstall with PERFY_PURGE=1', $true),
+    @('T13-purge-tampered-root', 'admin', 'after the install, the root re-owned by the standard user; uninstall with PERFY_PURGE=1 (fails and rolls back, R475-F2)', $true),
+    @('T13-purge-quarantine', 'admin', 'after the install, the service stopped and the tree renamed Perfy.quarantine-<UTC>-<hex>, and a quarantine-named folder of the standard user; uninstall with PERFY_PURGE=1', $true),
     @('T16-error-dialog', 'admin', 'the DisableRollback machine policy set; a full-UI install; the dialog read through UI Automation', $false),
     @('T17-upgrade-closes-agent', 'none', 'the older package installed and its agent started as the account that upgrades (non-administrator token); a full-UI upgrade to the package, Close and continue in the Restart Manager dialog', $false),
     @('T17b-upgrade-other-account-agent', 'user', 'as T17 with the agent started as the standard account: forced close or a clear refusal, never the same dialog again', $false),
@@ -246,8 +251,20 @@ foreach ($c in @($selected | Where-Object { @($dialogCase, $upgradeCase, $upgrad
         if ($codes.Count -eq 1) {
             if ($name -ceq 'T13-purge-junction-in-data') { $null = New-Item -ItemType Junction -Path ($root + '\data\link') -Target $canary }
             if ($name -ceq 'T13-purge-tampered-root') { & (Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe') $root /setowner $planter | Out-Null }
+            if ($name -ceq 'T13-purge-quarantine') {
+                Stop-Service -Name 'Perfy'
+                Rename-Item -LiteralPath $root -NewName 'Perfy.quarantine-20261206T120000Z-0123456789abcdef'
+                $foreign = 'C:\ProgramData\Perfy.quarantine-20261206T120000Z-fedcba9876543210'
+                $null = (Invoke-AsPlanter $credential ("New-Item -ItemType Directory -Path '" + $foreign + "' | Out-Null; Set-Content -LiteralPath '" + $foreign + "\keep.txt' -Value 'k'")).WaitForExit(60000)
+                $entry.beforeUninstall = Get-State
+            }
             $purge = if ($c[3]) { ' PERFY_PURGE=1' } else { '' }
             $entry.uninstallExitCode = Invoke-Msiexec ('/x ' + $productCode + $purge) (Join-Path $Results ($name + '-uninstall.log'))
+            # R475-F2: a removal that failed (a purge refused) leaves the product installed; it is recorded and
+            # removed again without the purge, so that the next case starts from a clean machine.
+            $left = @((New-Object -ComObject WindowsInstaller.Installer).RelatedProducts('{C369DA8C-23C8-403C-84DD-C049264E65D2}'))
+            $entry.productsAfterUninstall = $left.Count
+            if ($left.Count -eq 1) { $entry.cleanupUninstallExitCode = Invoke-Msiexec ('/x ' + [string]$left[0]) (Join-Path $Results ($name + '-cleanup-uninstall.log')) }
         }
         $entry.afterUninstall = Get-State
         $entry.canaryIntact = (Test-Path -LiteralPath (Join-Path $canary 'canary.txt')) -and ([System.IO.File]::ReadAllText((Join-Path $canary 'canary.txt')) -ceq 'canary')

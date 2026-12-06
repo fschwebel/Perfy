@@ -805,16 +805,58 @@ pub fn unconfigure_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Commit of a real uninstall with `PERFY_PURGE=1`: deletes a trusted data tree, keeps anything else.
+/// Commit of a real uninstall with `PERFY_PURGE=1`: deletes a trusted data tree, then the quarantine folders next to
+/// it that pass the same checks (an earlier install's quarantine of Perfy's own tree); any other is kept and named
+/// in the log.
+///
+/// R475-F2: a data tree that is not deleted (not Perfy's, so never entered, or a deletion that failed) fails the
+/// action, and the log says the data was not deleted. Before, the action logged it and succeeded, so the removal
+/// ended with success and the exit page said that the data was deleted. Windows Installer documents that a failed
+/// commit action starts the rollback of the transaction, so Perfy stays installed; the quarantine folders are left
+/// untouched in that case. A kept quarantine folder does not fail the action: it is not Perfy's by the checks, or
+/// could not be deleted, and is named in the log.
 pub fn purge(ctx: &Ctx, text: &str) -> Result<(), String> {
     let d = data::parse(text, &["root"])?;
     check_paths(ctx, &d, &["root"])?;
     match tree::purge(&ctx.root, &ctx.trust) {
         Ok(true) => ctx.log(&format!("purged {}", ctx.root.display())),
         Ok(false) => ctx.log(&format!("{} does not exist", ctx.root.display())),
-        Err(why) => ctx.log(&format!("purge kept {}: {why}", ctx.root.display())),
+        Err(why) => {
+            return Err(format!(
+                "Perfy's recorded data in {} was not deleted ({why}); the removal fails so that it does not end as \
+                 if the data were deleted. Remove Perfy without deleting its data, then have an administrator check \
+                 that folder",
+                ctx.root.display()
+            ));
+        }
     }
+    purge_quarantines(ctx);
     Ok(())
+}
+
+/// The second part of [`purge`]: the trusted quarantine folders next to the root are deleted, the others kept and
+/// named in the log. Never fails.
+fn purge_quarantines(ctx: &Ctx) {
+    let (folders, more) = match tree::quarantine_folders(&ctx.root) {
+        Ok(found) => found,
+        Err(e) => {
+            ctx.log(&format!("the quarantine folders were not listed: {e}"));
+            return;
+        }
+    };
+    for folder in folders {
+        match tree::purge(&folder, &ctx.trust) {
+            Ok(true) => ctx.log(&format!("purged {}", folder.display())),
+            Ok(false) => {}
+            Err(why) => ctx.log(&format!("kept {}: {why}", folder.display())),
+        }
+    }
+    if more > 0 {
+        ctx.log(&format!(
+            "kept {more} more quarantine folder(s): a purge examines at most {}",
+            tree::MAX_QUARANTINE_FOLDERS
+        ));
+    }
 }
 
 /// Commit: clears the journal; after a real uninstall (`remove=1`) deletes `HKLM\SOFTWARE\Perfy`.
@@ -2328,23 +2370,97 @@ mod tests {
         assert!(regsetup::open_key(c.hive, &c.perfy_key).unwrap().is_none());
     }
 
-    /// A tampered root makes purge keep everything (and still succeed: it is a commit action).
+    /// A complete tree of Perfy's descriptors, made at the root and then renamed `name` next to it, as an install's
+    /// quarantine of Perfy's own tree leaves it; it holds `data\perfy.db`.
+    fn perfy_quarantine(c: &Ctx, name: &str) -> PathBuf {
+        let mut step = |_: &str| Ok(());
+        tree::ensure(&c.root, &c.trust, c.names, &mut step, &|_: &str| {}).unwrap();
+        std::fs::write(c.root.join("data").join("perfy.db"), b"db").unwrap();
+        let held = c.root.parent().unwrap().join(name);
+        std::fs::rename(&c.root, &held).unwrap();
+        held
+    }
+
+    /// Regression (R475-F2 b): a tampered root is kept and the purge fails with "not deleted" in its error, so the
+    /// removal does not end as a success with an exit page that says the data was deleted (it logged "purge kept"
+    /// and succeeded); a quarantine folder of Perfy's next to it is left as it is.
     #[test]
     fn purge_refuses_a_tampered_root() {
         let s = Scratch::new("purge-tampered");
         let sys = Fake::installed();
         let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        let held = perfy_quarantine(&c, "Perfy.quarantine-20261204T120000Z-00000000000000aa");
+        std::fs::create_dir(c.root.as_path()).unwrap();
+        std::fs::write(c.root.join("keep.txt"), b"k").unwrap();
+        let e = purge(&c, &format!("v=1;root={}", s.root().display())).unwrap_err();
+        assert!(e.contains("was not deleted"), "{e}");
+        assert_eq!(std::fs::read(c.root.join("keep.txt")).unwrap(), b"k");
+        assert_eq!(
+            std::fs::read(held.join("data").join("perfy.db")).unwrap(),
+            b"db"
+        );
+    }
+
+    /// Regression (R475-F2 c): the purge also deletes a quarantine folder that passes the tree's checks (Perfy's own
+    /// tree, quarantined by an earlier install); a quarantine folder that does not (a folder anyone could have made,
+    /// with its contents) is kept and named in the log, and a folder whose name is not a quarantine name is never
+    /// examined. Before, every quarantine folder outlived a purge.
+    #[test]
+    fn purge_deletes_perfys_quarantine_folders_and_keeps_the_others() {
+        let s = Scratch::new("purge-quarantine");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
         let lines = RefCell::new(Vec::<String>::new());
         let log = |t: &str| lines.borrow_mut().push(t.to_owned());
         let c = ctx(&s, &sys, &names, &log);
-        std::fs::create_dir(c.root.as_path()).unwrap();
-        std::fs::write(c.root.join("keep.txt"), b"k").unwrap();
+        let ours = perfy_quarantine(&c, "Perfy.quarantine-20261204T120000Z-00000000000000aa");
+        let foreign = s
+            .dir
+            .join("Perfy.quarantine-20261205T120000Z-00000000000000bb");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("keep.txt"), b"k").unwrap();
+        let other = s.dir.join("Perfy.quarantine-old");
+        std::fs::create_dir(&other).unwrap();
+        configure(&c, &configure_data(&s, READER)).unwrap();
         purge(&c, &format!("v=1;root={}", s.root().display())).unwrap();
-        assert_eq!(std::fs::read(c.root.join("keep.txt")).unwrap(), b"k");
+        assert_eq!(tree::classify(&c.root, &c.trust), tree::State::Absent);
+        assert!(!ours.exists(), "Perfy's quarantine folder was kept");
+        assert_eq!(std::fs::read(foreign.join("keep.txt")).unwrap(), b"k");
+        assert!(other.exists());
+        let lines = lines.borrow();
         assert!(
-            lines.borrow().iter().any(|l| l.contains("purge kept")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("kept ") && l.contains("00000000000000bb")),
             "{lines:?}"
         );
+        assert!(
+            !lines.iter().any(|l| l.contains("quarantine-old")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn quarantine_names_are_exactly_the_ones_the_install_gives() {
+        assert!(tree::is_quarantine_name(&tree::quarantine_name(
+            "20261204T120000Z",
+            "0123456789abcdef"
+        )));
+        for bad in [
+            "Perfy",
+            "Perfy.quarantine-",
+            "Perfy.quarantine-20261204T120000Z-0123456789ABCDEF",
+            "Perfy.quarantine-20261204T120000Z-0123456789abcde",
+            "Perfy.quarantine-20261204T120000Z-0123456789abcdef0",
+            "Perfy.quarantine-20261204X120000Z-0123456789abcdef",
+            "Perfy.quarantine-2026120AT120000Z-0123456789abcdef",
+            "perfy.quarantine-20261204T120000Z-0123456789abcdef",
+            "Perfy.quarantine-20261204T120000Z_0123456789abcdef",
+        ] {
+            assert!(!tree::is_quarantine_name(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! | `PerfyBrokerOn` / `...Rollback` | deferred / rollback | `RMSDK_DIR` validated (the pinned SDK folder only) and written as `RmsdkDir`; `PAWNIO_DIR`, optional, validated (the pinned PawnIO folder only) and written as `PawnioDir` (M9.12); broker failure actions and read-back, restart of a running collector |
 //! | `PerfyBrokerOff` / `...Rollback` | deferred / rollback | `RmsdkDir` and `PawnioDir` removed (admin feature change) |
 //! | `PerfyUnconfigure` / `...Rollback` | deferred / rollback | memberships and reader removed |
-//! | `PerfyPurge` | commit | trusted data tree deleted (`PERFY_PURGE=1`) |
+//! | `PerfyPurge` | commit | trusted data tree and trusted quarantine folders deleted (`PERFY_PURGE=1`); a tree kept fails it (R475-F2) |
 //! | `PerfyCommit` | commit | journal cleared; key deleted after a real uninstall |
 //!
 //! Code rules (SG2-33, SG2-34): the only input is `CustomActionData` (bounded and parsed strictly, `data`)

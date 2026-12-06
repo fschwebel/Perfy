@@ -220,7 +220,7 @@ Modify opens "Change, repair or remove Perfy"; each choice asks Windows for admi
 |---|---|---|
 | **Change components** | adds or removes Frame timing and the hardware sensors service as checked (the hardware sensors box shows when its prerequisite is found or the service is installed) | everything else |
 | **Repair** | restores Perfy's files, registry values, shortcut and services; no Perfy setup action runs (architecture.md §7.5), so group memberships, the data folder's permissions and the reader are not re-checked | the components, the reader, the settings and the data |
-| **Remove Perfy** | removes Perfy as `msi-uninstall` below; with **Also delete Perfy's recorded data and settings** checked, also `C:\ProgramData\Perfy` (as `msi-uninstall-purge`) | the per-user files below |
+| **Remove Perfy** | removes Perfy as `msi-uninstall` below; with **Also delete Perfy's recorded data and settings** checked, also `C:\ProgramData\Perfy` and the `C:\ProgramData\Perfy.quarantine-*` folders that hold Perfy's own data (as `msi-uninstall-purge`) | the per-user files below |
 
 For an account that is not an administrator, Windows runs this page without asking for approval; Change
 components and the data box are then disabled, and the page says to use **Change components** in Perfy's window
@@ -261,6 +261,13 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
 - The next staged run removes staging folders older than 7 days.
 - A Windows Installer rollback policy (`DisableRollback`) refuses an install, an upgrade or a change ("Perfy is not
   installed or changed while it is off"); uninstalling still works.
+- A removal with the data box checked (or `PERFY_PURGE=1`) ends with "Perfy setup stopped" (exit code 1603) and Perfy
+  stays installed: `C:\ProgramData\Perfy` is not Perfy's as installed (another owner, other permissions or a link),
+  so Perfy did not delete it, and Windows Installer rolled the removal back (R475-F2; the rollback starts the
+  service again, which refuses that folder, and took about 4 minutes in the Sandbox run of MSI-T13). The verbose log's
+  `Perfy PerfyPurge: failed:` line names the reason. Remove Perfy without the data box, then have an administrator
+  check that folder. A `C:\ProgramData\Perfy.quarantine-*` folder that is not Perfy's is kept by a removal that
+  succeeds, and named in the log (`kept ...`).
 - The install ends with error 1920 ("Service 'Perfy' failed to start") and is rolled back: the collector service
   refused to start, and the rollback removes `C:\ProgramData\Perfy`, its log included. The reason stays in the
   Windows event logs. The System log's event 7024 gives the service's own exit code, but Windows prints it with the

@@ -340,8 +340,14 @@ Creation rules (installer custom action, §7.4):
   and not a reparse point, and its drive's medium is not checked (storage.md §1, HDD-DOCS).
 - Purge (uninstall with the purge property only): re-verifies the root's owner, DACL and absence of reparse points,
   then deletes without following reparse points or hard links (Rust `std::fs::remove_dir_all`, never PowerShell
-  recursion). On any mismatch it keeps the data and logs a warning. A junction planted inside `data\` leaves its target
-  intact.
+  recursion). On any mismatch it keeps the data. A junction planted inside `data\` leaves its target intact.
+  R475-F2 (2026-12-06): a tree kept (not Perfy's, or a deletion that failed) fails the commit action `PerfyPurge`, and
+  its log line says the data was not deleted; Windows Installer documents that a failed commit action starts the
+  rollback, so the removal ends with 1603 and Perfy stays installed, instead of a success whose exit page says that
+  the data was deleted (measured in the Sandbox, MSI-T13). The purge then deletes the `Perfy.quarantine-<UTC>-<hex>` folders next to the root that pass
+  the same checks, each classified as a root of its own (at most 64 examined); any other is kept and named in the log,
+  and does not fail the action. A quarantine made because of a descriptor difference (R475-F3) fails these checks and
+  stays.
 
 Configuration and logs:
 
