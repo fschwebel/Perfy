@@ -9,6 +9,7 @@
 //! cannot undo safely is left in place and logged.
 
 use super::data::{self, Data};
+use super::helpers;
 use super::plan::{
     self, ADMINISTRATORS, Expected, GROUP_LOG, GROUP_MONITOR, JOURNAL_VALUE, READER_VALUE, SERVICE,
     SERVICE_SID, SETUP_SUBKEY,
@@ -34,6 +35,9 @@ pub struct Ctx<'a> {
     /// The values the setters must have passed (`root`, `install`).
     pub expected_root: String,
     pub expected_install: String,
+    /// The folder of the broker's helper image and its check (R475-F8, [`helpers`]).
+    pub helpers: PathBuf,
+    pub helpers_check: helpers::FolderCheck,
 }
 
 impl<'a> Ctx<'a> {
@@ -49,6 +53,8 @@ impl<'a> Ctx<'a> {
             trust: Trust::production(),
             expected_root: plan::PROGRAMDATA_ROOT.to_owned(),
             expected_install: plan::INSTALL_DIR.to_owned(),
+            helpers: helpers::production_folder(),
+            helpers_check: helpers::admin_only_folder,
         }
     }
 
@@ -717,9 +723,12 @@ pub fn broker_on_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
 
 /// Broker removed (admin feature change), or a new product without Broker (first install, or a major upgrade that
 /// drops it, SG5-F14): `RmsdkDir` and `PawnioDir` deleted when present (journaled). The engine stops and deletes the
-/// service; `RmsdkDisabled` and `PawnioDisabled`, an administrator's record of a side effect, are kept.
+/// service; `RmsdkDisabled` and `PawnioDisabled`, an administrator's record of a side effect, are kept. The broker's
+/// helper-image leftovers are removed first (R475-F8; the service stopped before this action, and a broker started
+/// again by a rollback makes its copy again).
 pub fn broker_off(ctx: &Ctx, text: &str) -> Result<(), String> {
     data::expect_empty(text)?;
+    helpers::remove_leftovers(&ctx.helpers, ctx.helpers_check, ctx.log);
     let Some(key) = regsetup::open_key(ctx.hive, &ctx.perfy_key).map_err(err)? else {
         return Ok(());
     };
@@ -756,7 +765,9 @@ const UNCONFIGURE: &str = "unconfigure";
 
 /// Real uninstall: memberships removed by SID (and none may remain), the reader value removed. The data tree
 /// stays unless purge runs at commit. The reader value is journaled whole (type and data), so the rollback
-/// restores a list of readers as it was (BC-193); it is checked before any change.
+/// restores a list of readers as it was (BC-193); it is checked before any change. Last, the broker's helper-image
+/// leftovers are removed (R475-F8: this action runs after StopServices and before RemoveFiles, so the install folder
+/// is left empty for RemoveFolders; nothing is journaled, a broker started again by a rollback makes its copy again).
 pub fn unconfigure(ctx: &Ctx, text: &str) -> Result<(), String> {
     data::expect_empty(text)?;
     let stored = stored_reader_value(ctx)?;
@@ -783,6 +794,7 @@ pub fn unconfigure(ctx: &Ctx, text: &str) -> Result<(), String> {
         )?;
         regsetup::delete_value(&key, READER_VALUE).map_err(err)?;
     }
+    helpers::remove_leftovers(&ctx.helpers, ctx.helpers_check, ctx.log);
     Ok(())
 }
 
@@ -1095,6 +1107,9 @@ mod tests {
             trust: Trust::for_tests().expect("not elevated"),
             expected_root: s.root().to_str().unwrap().to_owned(),
             expected_install: r"C:\Program Files\Perfy\".to_owned(),
+            // A scratch folder: the production check needs an admin-only folder, which %TEMP% is not.
+            helpers: s.dir.join("helpers"),
+            helpers_check: |_| Ok(None),
         }
     }
 
@@ -2472,5 +2487,37 @@ mod tests {
         let log = |_: &str| {};
         let c = ctx(&s, &sys, &names, &log);
         assert!(unconfigure(&c, "").unwrap_err().contains(ADMINISTRATORS));
+    }
+
+    /// Regression (R475-F8): the uninstall's custom actions remove the broker's helper copy and a temporary file of
+    /// an interrupted copy, then the empty `helpers` folder; before, a copy the broker could not remove at its stop
+    /// outlived the uninstall with the install folder. The broker's feature removal (`PerfyBrokerOff`) does the same.
+    #[test]
+    fn the_uninstall_removes_the_helper_image_leftovers() {
+        for (i, job) in [
+            unconfigure as fn(&Ctx, &str) -> Result<(), String>,
+            broker_off,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let s = Scratch::new(&format!("helpers-{i}"));
+            let sys = Fake::installed();
+            let names = FixedNames(RefCell::new(0));
+            let lines = RefCell::new(Vec::<String>::new());
+            let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+            let c = ctx(&s, &sys, &names, &log);
+            std::fs::create_dir(&c.helpers).unwrap();
+            for name in ["perfy-broker-0123456789abcdef.exe", "perfy-broker-4242.tmp"] {
+                std::fs::write(c.helpers.join(name), b"MZ").unwrap();
+            }
+            job(&c, "").unwrap();
+            assert!(!c.helpers.exists(), "case {i}: {:?}", lines.borrow());
+            assert!(
+                lines.borrow().iter().any(|l| l.starts_with("removed ")),
+                "case {i}: {:?}",
+                lines.borrow()
+            );
+        }
     }
 }

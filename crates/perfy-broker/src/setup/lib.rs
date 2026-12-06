@@ -10,8 +10,8 @@
 //! | `PerfyFrameTimingOn` / `...Rollback` | deferred / rollback | 559 membership, restart of a running collector |
 //! | `PerfyFrameTimingOff` / `...Rollback` | deferred / rollback | 559 removed, restart |
 //! | `PerfyBrokerOn` / `...Rollback` | deferred / rollback | `RMSDK_DIR` validated (the pinned SDK folder only) and written as `RmsdkDir`; `PAWNIO_DIR`, optional, validated (the pinned PawnIO folder only) and written as `PawnioDir` (M9.12); broker failure actions and read-back, restart of a running collector |
-//! | `PerfyBrokerOff` / `...Rollback` | deferred / rollback | `RmsdkDir` and `PawnioDir` removed (admin feature change) |
-//! | `PerfyUnconfigure` / `...Rollback` | deferred / rollback | memberships and reader removed |
+//! | `PerfyBrokerOff` / `...Rollback` | deferred / rollback | `RmsdkDir` and `PawnioDir` removed (admin feature change); the helper-image leftovers removed (R475-F8) |
+//! | `PerfyUnconfigure` / `...Rollback` | deferred / rollback | memberships and reader removed; the helper-image leftovers removed (R475-F8) |
 //! | `PerfyPurge` | commit | trusted data tree and trusted quarantine folders deleted (`PERFY_PURGE=1`); a tree kept fails it (R475-F2) |
 //! | `PerfyCommit` | commit | journal cleared; key deleted after a real uninstall |
 //!
@@ -28,6 +28,7 @@
 // The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 
 mod data;
+mod helpers;
 mod jobs;
 mod plan;
 mod system;
@@ -286,6 +287,7 @@ mod tests {
         for (file, source) in [
             ("lib.rs", include_str!("lib.rs")),
             ("data.rs", include_str!("data.rs")),
+            ("helpers.rs", include_str!("helpers.rs")),
             ("jobs.rs", include_str!("jobs.rs")),
             ("plan.rs", include_str!("plan.rs")),
             ("system.rs", include_str!("system.rs")),
