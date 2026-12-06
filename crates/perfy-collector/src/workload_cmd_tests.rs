@@ -3259,13 +3259,15 @@ type GameSecond = (f64, State, Option<f64>, u64, Option<f64>);
 /// Item 408: a store of one day with the label series, `session.display.refresh` (1 s) and `power.ac` (5 s, source
 /// `battery`) as the providers write them: `second(t)` gives each second of `[0, 6000)` since `T0`, `power(t)` each
 /// 5 s sample of `[900, 4000)`. `with_agent` and `with_battery` leave the series out. Item 466: with the agent, also
-/// `session.display.index` (1 s), [`game_seconds_display`].
+/// `session.display.index` (1 s), [`game_seconds_display`]. Item 483: the inventory snapshots `snapshots`, each its
+/// time in seconds since `T0` and its items.
 fn game_seconds_store(
     dir: &TestDir,
     second: impl Fn(i64) -> GameSecond,
     power: impl Fn(i64) -> f64,
     with_agent: bool,
     with_battery: bool,
+    snapshots: &[(i64, Vec<(String, String)>)],
 ) -> StoreView {
     use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
     use perfy_model::metrics;
@@ -3337,10 +3339,38 @@ fn game_seconds_store(
             .expect("accept");
         }
     }
+    for (at, items) in snapshots {
+        let items: Vec<perfy_model::inventory::Item> = items
+            .iter()
+            .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+            .collect();
+        let at = *at;
+        w.record_inventory(
+            &perfy_model::inventory::Snapshot::new(Timestamp::from_secs(T0 + at), items)
+                .expect("snapshot"),
+        )
+        .expect("inventory");
+    }
     w.stage().expect("stage");
     drop(w);
     StoreView::open(&db).expect("view")
 }
+
+/// Item 483: an inventory snapshot's displays: `display.count` and each display's monitor (`None`: no EDID).
+fn displays_of(monitors: &[Option<&str>]) -> Vec<(String, String)> {
+    let mut items = vec![("display.count".to_owned(), monitors.len().to_string())];
+    for (n, m) in monitors.iter().enumerate() {
+        items.push(match m {
+            Some(m) => (format!("display.{n}.monitor"), (*m).to_owned()),
+            None => (format!("display.{n}.edid"), "absent".to_owned()),
+        });
+    }
+    items
+}
+
+/// Item 483's monitors: the primary display's at first, and the other one.
+const MONITOR_A: &str = "AAA 0001";
+const MONITOR_B: &str = "BBB 0002";
 
 /// Item 408's fixture: a.exe on battery at 60 Hz over [1000, 1600) (CAPPED, H 0.2, the GPU at its power limit); b.exe
 /// on mains power at 144 Hz over [3000, 3600) (CAPPED with H 0.5 for its first 300 s, LIMITED after, its threads on the
@@ -3390,8 +3420,8 @@ fn game_seconds_display(t: i64) -> Option<f64> {
     }
 }
 
-/// Item 466: the stored display index is a whole index of the list, 0 to 15; the most frequent one of a session wins,
-/// the lower one on a tie.
+/// Item 466: the stored display index is a whole index of the list, 0 to 15; item 483: the monitor of most of a
+/// session's seconds wins, an identified one on a tie with unidentified seconds, the one met first on a tie of two.
 #[test]
 fn a_sessions_display_is_the_valid_index_of_most_of_its_seconds() {
     for (v, index) in [
@@ -3408,8 +3438,165 @@ fn a_sessions_display_is_the_valid_index_of_most_of_its_seconds() {
         assert_eq!(display_index(v), index, "{v}");
     }
     assert_eq!(most_seconds(&BTreeMap::new()), None);
-    assert_eq!(most_seconds(&BTreeMap::from([(0, 200), (1, 400)])), Some(1));
-    assert_eq!(most_seconds(&BTreeMap::from([(2, 300), (1, 300)])), Some(1));
+    assert_eq!(
+        most_seconds(&BTreeMap::from([(Some(0), 200), (Some(1), 400)])),
+        Some(Some(1))
+    );
+    assert_eq!(
+        most_seconds(&BTreeMap::from([(Some(2), 300), (Some(1), 300)])),
+        Some(Some(1))
+    );
+    assert_eq!(
+        most_seconds(&BTreeMap::from([(None, 300), (Some(1), 300)])),
+        Some(Some(1))
+    );
+    assert_eq!(
+        most_seconds(&BTreeMap::from([(None, 301), (Some(1), 300)])),
+        Some(None),
+        "mostly unidentified"
+    );
+}
+
+/// Item 483: a snapshot's monitors are its listed displays' `display.<n>.monitor`, below `display.count` and at most
+/// 16; a display without one (no EDID) has none, and without a valid count nothing is listed.
+#[test]
+fn a_snapshots_monitors_are_those_of_its_listed_displays() {
+    let snapshot = |items: Vec<(String, String)>| {
+        perfy_model::inventory::Snapshot::new(
+            Timestamp::from_secs(T0),
+            items
+                .iter()
+                .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+                .collect(),
+        )
+        .expect("snapshot")
+    };
+    assert_eq!(
+        snapshot_monitors(&snapshot(displays_of(&[
+            Some(MONITOR_A),
+            None,
+            Some(MONITOR_B)
+        ]))),
+        [Some(MONITOR_A.to_owned()), None, Some(MONITOR_B.to_owned())]
+    );
+    let mut beyond = displays_of(&[Some(MONITOR_A)]);
+    beyond.push(("display.1.monitor".to_owned(), MONITOR_B.to_owned()));
+    assert_eq!(
+        snapshot_monitors(&snapshot(beyond)),
+        [Some(MONITOR_A.to_owned())],
+        "a display beyond the count"
+    );
+    for count in ["", "-1", "two", "99999999999999999999999"] {
+        let s = snapshot(vec![
+            ("display.count".to_owned(), count.to_owned()),
+            ("display.0.monitor".to_owned(), MONITOR_A.to_owned()),
+        ]);
+        assert!(snapshot_monitors(&s).is_empty(), "{count:?}");
+    }
+    let many = snapshot(vec![("display.count".to_owned(), "40".to_owned())]);
+    assert_eq!(snapshot_monitors(&many).len(), 16);
+}
+
+/// Item 483: a second's display index is resolved in the snapshot in effect at that second (the last one taken at or
+/// before it): none before the first snapshot, none at an index beyond its list or without a monitor, none after the
+/// last snapshot of a read that stopped at its row limit, and none at all when a row did not decode.
+#[test]
+fn a_seconds_index_names_the_monitor_of_the_snapshot_in_effect() {
+    let monitors = |m: &[Option<&str>]| -> Vec<Option<String>> {
+        m.iter().map(|m| m.map(str::to_owned)).collect()
+    };
+    let read = |truncated, skipped| perfy_store::inventory::HistoryRead {
+        before: Some((100, monitors(&[Some(MONITOR_A), Some(MONITOR_B)]))),
+        within: vec![(200, monitors(&[Some(MONITOR_B), None]))],
+        truncated,
+        skipped,
+    };
+    let l = ListedMonitors::new(read(false, 0));
+    let name = |id: Option<usize>| id.and_then(|i| l.names.get(i)).map(String::as_str);
+    let mut c = 0;
+    assert_eq!(name(l.at(&mut c, 50, 0)), None, "before any snapshot");
+    assert_eq!(name(l.at(&mut c, 100, 0)), Some(MONITOR_A));
+    assert_eq!(name(l.at(&mut c, 150, 1)), Some(MONITOR_B));
+    assert_eq!(name(l.at(&mut c, 150, 2)), None, "beyond the list");
+    assert_eq!(
+        name(l.at(&mut c, 200, 0)),
+        Some(MONITOR_B),
+        "after the change"
+    );
+    assert_eq!(name(l.at(&mut c, 250, 1)), None, "no EDID");
+    assert_eq!(l.names.len(), 2, "each monitor named once");
+    let t = ListedMonitors::new(read(true, 0));
+    let mut c = 0;
+    assert!(t.at(&mut c, 150, 0).is_some());
+    assert_eq!(t.at(&mut c, 250, 0), None, "after the rows read");
+    let s = ListedMonitors::new(read(false, 1));
+    let mut c = 0;
+    assert_eq!(s.at(&mut c, 150, 0), None, "a row that did not decode");
+}
+
+/// Item 483 (R466-F1): the display list changes between and during the sessions: at first `[A, B]`, from 2000 s
+/// `[B, A]` (another primary display), from 3200 s `[B]` (A disconnected). a.exe, mostly at index 1 under the first
+/// list, ran on B; b.exe ran at index 1 under `[B, A]` (A, 196 s), at index 1 beyond `[B]` (not identified, 50 s) and at
+/// index 0 under `[B]` (B, 350 s): B. Read in today's list `[B]` (the pre-483 reading), a.exe's index 1 named no
+/// monitor.
+#[test]
+fn a_sessions_display_is_the_monitor_at_its_index_when_it_ran() {
+    let dir = TestDir::new("workload-game-seconds-monitors");
+    let snapshots = [
+        (-100, displays_of(&[Some(MONITOR_A), Some(MONITOR_B)])),
+        (2000, displays_of(&[Some(MONITOR_B), Some(MONITOR_A)])),
+        (3200, displays_of(&[Some(MONITOR_B)])),
+    ];
+    let view = game_seconds_store(
+        &dir,
+        game_seconds_fixture,
+        game_seconds_power,
+        true,
+        false,
+        &snapshots,
+    );
+    let entries = view.series().expect("catalogue");
+    let sessions = [
+        game_session("a.exe", 1000, 1600),
+        game_session("b.exe", 3000, 3600),
+    ];
+    let days = BTreeSet::from([Date::of(Timestamp::from_secs(T0))]);
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + DAY));
+    let g = game_seconds(&view, &entries, &sessions, &days, from, to).expect("scan");
+    let shown: Vec<Option<ShownOn>> = g.sessions.iter().map(|s| s.display.clone()).collect();
+    let b = Some(ShownOn::Monitor(MONITOR_B.to_owned()));
+    assert_eq!(shown, [b.clone(), b]);
+}
+
+/// Item 483: without a snapshot in effect at its seconds, a session's display is not identified; a later snapshot
+/// names the monitor of the seconds after it (b.exe: 246 s not identified, 350 s on B).
+#[test]
+fn a_display_no_snapshot_names_is_unidentified() {
+    let dir = TestDir::new("workload-game-seconds-unidentified");
+    let view = game_seconds_store(
+        &dir,
+        game_seconds_fixture,
+        game_seconds_power,
+        true,
+        false,
+        &[(3200, displays_of(&[Some(MONITOR_B)]))],
+    );
+    let entries = view.series().expect("catalogue");
+    let sessions = [
+        game_session("a.exe", 1000, 1600),
+        game_session("b.exe", 3000, 3600),
+    ];
+    let days = BTreeSet::from([Date::of(Timestamp::from_secs(T0))]);
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + DAY));
+    let g = game_seconds(&view, &entries, &sessions, &days, from, to).expect("scan");
+    let shown: Vec<Option<ShownOn>> = g.sessions.iter().map(|s| s.display.clone()).collect();
+    assert_eq!(
+        shown,
+        [
+            Some(ShownOn::Unidentified),
+            Some(ShownOn::Monitor(MONITOR_B.to_owned()))
+        ]
+    );
 }
 
 fn game_seconds_power(t: i64) -> f64 {
@@ -3428,7 +3615,14 @@ fn game_seconds_power(t: i64) -> f64 {
 #[test]
 fn the_game_seconds_give_each_sessions_rate_and_power_source() {
     let dir = TestDir::new("workload-game-seconds");
-    let view = game_seconds_store(&dir, game_seconds_fixture, game_seconds_power, true, true);
+    let view = game_seconds_store(
+        &dir,
+        game_seconds_fixture,
+        game_seconds_power,
+        true,
+        true,
+        &[(-100, displays_of(&[Some(MONITOR_A), Some(MONITOR_B)]))],
+    );
     let entries = view.series().expect("catalogue");
     let sessions = [
         game_session("a.exe", 1000, 1600),
@@ -3447,7 +3641,7 @@ fn the_game_seconds_give_each_sessions_rate_and_power_source() {
                     mains: 0,
                     battery: 600
                 }),
-                display: Some(1),
+                display: Some(ShownOn::Monitor(MONITOR_B.to_owned())),
             },
             SessionReadings {
                 start: Timestamp::from_secs(T0 + 3000),
@@ -3456,7 +3650,7 @@ fn the_game_seconds_give_each_sessions_rate_and_power_source() {
                     mains: 500,
                     battery: 0
                 }),
-                display: Some(0),
+                display: Some(ShownOn::Monitor(MONITOR_A.to_owned())),
             },
         ]
     );
@@ -3505,7 +3699,14 @@ fn the_game_seconds_give_each_sessions_rate_and_power_source() {
 #[test]
 fn without_the_agent_or_a_battery_the_game_seconds_read_no_rate_and_no_power() {
     let dir = TestDir::new("workload-game-seconds-desktop");
-    let view = game_seconds_store(&dir, game_seconds_fixture, game_seconds_power, false, false);
+    let view = game_seconds_store(
+        &dir,
+        game_seconds_fixture,
+        game_seconds_power,
+        false,
+        false,
+        &[],
+    );
     let entries = view.series().expect("catalogue");
     let sessions = [
         game_session("a.exe", 1000, 1600),

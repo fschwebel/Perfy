@@ -33,8 +33,8 @@ use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
     AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameHeadroom,
     GameSeconds, GameVram, HeadroomDay, LearnedClock, MAX_STRESS_TOOLS, Media, Overlaps,
-    POWER_TAGS, Peaks, PowerSplit, ResourceRef, SessionReadings, SessionSummary, Unchecked,
-    VramHolder, WorkloadTelemetry, power_union_bound,
+    POWER_TAGS, Peaks, PowerSplit, ResourceRef, SessionReadings, SessionSummary, ShownOn,
+    Unchecked, VramHolder, WorkloadTelemetry, power_union_bound,
 };
 use perfy_analyze::inventory::DiskClass;
 use perfy_analyze::label::{State, Tag, Tags};
@@ -1708,13 +1708,102 @@ fn add_power(split: &mut Option<PowerSplit>, ac: Option<f64>) {
     }
 }
 
-/// Item 466: the display a session's GAME seconds were shown on most, from its seconds per display; a tie goes to the
-/// lower index. `None` without a second.
-fn most_seconds(seconds: &BTreeMap<u8, u64>) -> Option<u8> {
+/// Items 466 and 483: the monitor a session's GAME seconds were shown on most, from its seconds per monitor (an index
+/// of [`ListedMonitors::names`], `None` for the seconds whose display was not identified); a tie goes to an identified
+/// monitor, then to the one met first. `None` without a second.
+fn most_seconds(seconds: &BTreeMap<Option<usize>, u64>) -> Option<Option<usize>> {
     seconds
         .iter()
-        .max_by(|(da, na), (db, nb)| na.cmp(nb).then(db.cmp(da)))
+        .max_by(|(da, na), (db, nb)| {
+            na.cmp(nb)
+                .then(da.is_some().cmp(&db.is_some()))
+                .then(db.cmp(da))
+        })
         .map(|(d, _)| *d)
+}
+
+/// Item 483: the monitors of an inventory snapshot's display list, by index: `display.<n>.monitor` (the EDID's
+/// manufacturer and product code, `perfy_collect::inventory::display_items`) of each listed display, below
+/// `display.count` and at most 16 (`perfy_analyze::mapper::MAX_DISPLAYS`, the indices an agent reports); `None` for a
+/// display without one (no EDID, one that does not parse or could not be read). Empty without a valid count.
+fn snapshot_monitors(s: &perfy_model::inventory::Snapshot) -> Vec<Option<String>> {
+    let count = s
+        .get("display.count")
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(perfy_analyze::mapper::MAX_DISPLAYS);
+    (0..count)
+        .map(|n| s.get(&format!("display.{n}.monitor")).map(str::to_owned))
+        .collect()
+}
+
+/// Item 483 (R466-F1): the monitor at each display index of the inventory snapshots in effect over the scanned window.
+/// A GAME second's `session.display.index` is a position in the display list of that second, which a dock, a change of
+/// primary display or a display added ahead of another changes: it is resolved to the monitor at that position in the
+/// snapshot in effect then, never in today's. The agent's index and the stored list can disagree for the time the
+/// inventory takes to record a change of the displays (an agent's facts are recorded at most every 10 minutes,
+/// SG3AR-F02); a session takes the monitor of most of its seconds.
+#[derive(Debug, Default)]
+struct ListedMonitors {
+    /// By time: when each snapshot was taken (µs) and the index in `names` of the monitor at each listed display
+    /// ([`snapshot_monitors`]).
+    snapshots: Vec<(i64, Vec<Option<usize>>)>,
+    /// The distinct monitors.
+    names: Vec<String>,
+    /// The read stopped at `perfy_store::inventory::MAX_HISTORY` rows: from the last snapshot read on, another one may
+    /// be in effect, so those seconds are not resolved.
+    truncated: bool,
+}
+
+impl ListedMonitors {
+    /// From a read of the snapshots in effect over the window (each mapped by [`snapshot_monitors`]); a read with a
+    /// row that does not decode resolves nothing (a snapshot in effect is missing, and where is not known).
+    fn new(
+        read: perfy_store::inventory::HistoryRead<(i64, Vec<Option<String>>)>,
+    ) -> ListedMonitors {
+        let mut out = ListedMonitors {
+            truncated: read.truncated,
+            ..ListedMonitors::default()
+        };
+        if read.skipped > 0 {
+            return out;
+        }
+        for (at, monitors) in read.before.into_iter().chain(read.within) {
+            let ids = monitors
+                .into_iter()
+                .map(|m| {
+                    m.map(|m| match out.names.iter().position(|n| *n == m) {
+                        Some(i) => i,
+                        None => {
+                            out.names.push(m);
+                            out.names.len().saturating_sub(1)
+                        }
+                    })
+                })
+                .collect();
+            out.snapshots.push((at, ids));
+        }
+        out
+    }
+
+    /// The monitor (its index in `names`) at display `index` of the snapshot in effect at `t` µs, the last one taken at
+    /// or before it; `cursor` is that snapshot's place in `snapshots`, moved forward as `t` grows (the seconds are
+    /// scanned in time order). `None` when no snapshot is known to be in effect or it names no monitor at `index`.
+    fn at(&self, cursor: &mut usize, t: i64, index: u8) -> Option<usize> {
+        while self
+            .snapshots
+            .get(cursor.saturating_add(1))
+            .is_some_and(|(at, _)| *at <= t)
+        {
+            *cursor = cursor.saturating_add(1);
+        }
+        let (at, monitors) = self.snapshots.get(*cursor)?;
+        let last = cursor.saturating_add(1) >= self.snapshots.len();
+        if *at > t || (self.truncated && last) {
+            return None;
+        }
+        monitors.get(usize::from(index)).copied().flatten()
+    }
 }
 
 /// Item 408 (RD-08, G-08, BC-3155): what the GAME seconds of the window read besides the labels and summaries, one UTC
@@ -1726,7 +1815,9 @@ fn most_seconds(seconds: &BTreeMap<u8, u64>) -> Option<u8> {
 /// [`SessionSummary::game_image`]; a second outside every stored session, or in one without a game, in the group
 /// without a name), the upper median of `label.headroom` over its CAPPED seconds, as the window's. Item 466: per stored
 /// GAME session, also the display that showed the game in most of its GAME seconds with a valid
-/// `session.display.index` ([`display_index`], [`most_seconds`]). Without the label series nothing is read; a missing
+/// `session.display.index` ([`display_index`], [`most_seconds`]); item 483: as the monitor at that index in the
+/// inventory snapshot in effect at each second ([`ListedMonitors`]), [`ShownOn::Unidentified`] when that snapshot names
+/// none (an inventory that cannot be read names none). Without the label series nothing is read; a missing
 /// `session.display.refresh`, `session.display.index` or `power.ac` series reads as no value.
 pub(crate) fn game_seconds(
     view: &StoreView,
@@ -1759,10 +1850,27 @@ pub(crate) fn game_seconds(
         .filter(|s| s.workload == Workload::Game)
         .collect();
     games.sort_by_key(|s| s.start);
-    // Per session (in `games` order): its refresh readings, its power split and its seconds per display (item 466).
+    // Per session (in `games` order): its refresh readings, its power split and its seconds per monitor (items 466,
+    // 483).
     let mut rates: Vec<Vec<f64>> = vec![Vec::new(); games.len()];
     let mut powers: Vec<Option<PowerSplit>> = vec![None; games.len()];
-    let mut shown: Vec<BTreeMap<u8, u64>> = vec![BTreeMap::new(); games.len()];
+    let mut shown: Vec<BTreeMap<Option<usize>, u64>> = vec![BTreeMap::new(); games.len()];
+    // Item 483: the monitors of the snapshots in effect, read only with display readings to resolve. An inventory
+    // that cannot be read leaves every display unidentified (an interrupted read ends the scan, BC-975).
+    let monitors = if index_e.is_some() && !games.is_empty() {
+        match view
+            .inventory_history_with(from, to, |s| (s.taken_at.micros(), snapshot_monitors(&s)))
+        {
+            Ok(read) => ListedMonitors::new(read),
+            Err(e) if perfy_store::interrupt::interrupted() => {
+                return Err(format!("inventory: {e}"));
+            }
+            Err(_) => ListedMonitors::default(),
+        }
+    } else {
+        ListedMonitors::default()
+    };
+    let mut mi = 0usize;
     let mut iv = Vec::new();
     let mut out = GameSeconds::default();
     let mut heads: BTreeMap<Option<String>, Vec<f64>> = BTreeMap::new();
@@ -1810,7 +1918,10 @@ pub(crate) fn game_seconds(
             let h = value_at(&hv, &mut hi, t).filter(|h| h.is_finite());
             let hz = value_at(&rv, &mut ri, t)
                 .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz));
-            let display = value_at(&iv, &mut ii, t).and_then(display_index);
+            // Item 483: the monitor at that index then (`None` inside: not identified).
+            let display = value_at(&iv, &mut ii, t)
+                .and_then(display_index)
+                .map(|d| monitors.at(&mut mi, t, d));
             let ac = latest_at(&pv, &mut pi, t, POWER_HOLD_US);
             let at = games.partition_point(|s| s.start.micros() <= t);
             let session = at
@@ -1854,7 +1965,10 @@ pub(crate) fn game_seconds(
         .zip(shown)
         .filter_map(|(((s, r), power), shown)| {
             let refresh_hz = median(r);
-            let display = most_seconds(&shown);
+            let display = most_seconds(&shown).map(|m| {
+                m.and_then(|i| monitors.names.get(i))
+                    .map_or(ShownOn::Unidentified, |n| ShownOn::Monitor(n.clone()))
+            });
             (refresh_hz.is_some() || power.is_some() || display.is_some()).then_some(
                 SessionReadings {
                     start: s.start,

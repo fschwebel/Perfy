@@ -14,8 +14,8 @@ use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
     AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameHeadroom,
     GameSeconds, GameVram, Media, Overlaps, Peaks, Phase, PowerSplit, ResourceRef, SessionReadings,
-    SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs, WorkloadTelemetry,
-    evaluate,
+    SessionSummary, ShownOn, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs,
+    WorkloadTelemetry, evaluate,
 };
 use perfy_analyze::advice::{Advice, Inputs, NO_STEP_NOTE, PlatformFacts, Source, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
@@ -1007,12 +1007,17 @@ fn random_game_seconds(rng: &mut Rng, game_starts: &[Timestamp]) -> GameSeconds 
                 start: *start,
                 refresh_hz: random_rate(rng),
                 power: random_split(rng),
-                // Item 466: the display that showed the game, also beyond any inventory's display list.
-                display: match rng.below(5) {
+                // Items 466 and 483: the monitor that showed the game, also one no inventory lists, an empty or
+                // control-character identity, and an unidentified display.
+                display: match rng.below(6) {
                     0 => None,
-                    1 => Some(u8::MAX),
-                    2 => Some(15),
-                    n => Some(u8::try_from(n % 2).unwrap_or(0)),
+                    1 => Some(ShownOn::Unidentified),
+                    2 => Some(ShownOn::Monitor(String::new())),
+                    3 => Some(ShownOn::Monitor("\u{0}ABC 1234\n".to_owned())),
+                    // The fixture's monitor, and one it does not list.
+                    n => Some(ShownOn::Monitor(
+                        if n % 2 == 0 { "ABC 1234" } else { "XYZ 0001" }.to_owned(),
+                    )),
                 },
             });
         }

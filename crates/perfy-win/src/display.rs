@@ -5,9 +5,11 @@
 //! in the inventory, so the inventory changes when a monitor is connected, disconnected or switched off for longer
 //! than the agent's two reads (sensors.md section 12).
 //! Item 406: the refresh rate Windows runs the display that shows the foreground window at ([`foreground`],
-//! [`refresh_of`], read by the agent): the active mode, where the EDID gives only the monitor's preferred timing.
-//! Item 466: which display of the [`connected`] list shows the foreground window ([`connected_showing`]), so that the
-//! inventory facts of that display, not those of the primary one, describe the display a game ran on.
+//! [`showing`], read by the agent): the active mode, where the EDID gives only the monitor's preferred timing.
+//! Item 466: which display of the [`connected`] list shows the foreground window, so that the inventory facts of that
+//! display, not those of the primary one, describe the display a game ran on. Item 483 (R466-F2): [`showing`] gives
+//! both from one read of the display configuration, so a change of the displays between two reads cannot pair one
+//! display's rate with another's place in the list.
 //!
 //! The EDID bytes include the monitor's serial number (bytes 12-15 and the 0xFF descriptor): callers parse
 //! only the timing and range fields and never store, log or print the raw bytes.
@@ -234,10 +236,12 @@ fn active_paths() -> Result<(
 /// The displays Windows shows the desktop on now (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), primary first.
 /// Needs the caller's interactive session (a service in session 0 gets `ERROR_ACCESS_DENIED`).
 pub fn connected() -> Result<Vec<Connected>> {
-    Ok(in_list_order(listed_paths()?)
-        .into_iter()
-        .map(|l| l.display)
-        .collect())
+    Ok(
+        in_list_order(read_paths()?.into_iter().map(|(l, _)| l).collect())
+            .into_iter()
+            .map(|l| l.display)
+            .collect(),
+    )
 }
 
 /// One entry of the [`connected`] list with the GDI device names (`\\.\DISPLAY1`) of the sources of its display
@@ -283,32 +287,62 @@ fn position_of(device: &[u16], list: &[Listed]) -> Option<usize> {
     found
 }
 
-/// The displays connected now ([`connected`]'s list and order, from one read) and the position in that list of the
-/// display that shows `shown`'s window (item 466): the window's monitor (`MonitorFromWindow` again, as the window may
-/// have moved since `shown` was taken), that monitor's GDI device name (`GetMonitorInfoW`) and the listed display
-/// whose active path has a source of that name ([`position_of`]). The position is `None` when no display shows the
-/// window now, when the name cannot be read, when no listed display has that source, or when a source cloned to
-/// several displays shows it. Needs the caller's interactive session; reads no window title.
-pub fn connected_showing(shown: Shown) -> Result<(Vec<Connected>, Option<usize>)> {
-    let list = in_list_order(listed_paths()?);
-    let window: windows_sys::Win32::Foundation::HWND =
-        core::ptr::without_provenance_mut(shown.window);
-    let position = monitor_of(window)
-        .and_then(monitor_device)
-        .and_then(|device| position_of(&device, &list));
-    Ok((list.into_iter().map(|l| l.display).collect(), position))
+/// What one read of the display configuration says of the display that shows a window ([`showing`], items 406, 466
+/// and 483).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Showing {
+    /// The displays connected now: [`connected`]'s list and order.
+    pub connected: Vec<Connected>,
+    /// The position in `connected` of the display that shows the window ([`position_of`]); `None` when no display
+    /// shows it, when its monitor's name cannot be read, when no listed display has its source, or when a source
+    /// cloned to several displays shows it.
+    pub position: Option<usize>,
+    /// The refresh rate Windows runs the window's source at ([`rate_of_source`]): the active mode, not the monitor's
+    /// EDID timing; `None` as `position`, and when the rate is invalid or clones run at different rates.
+    pub rate: Option<RefreshRate>,
 }
 
-/// The active display paths as entries of the [`connected`] list, in Windows' path order, each with its source's GDI
-/// device name.
-fn listed_paths() -> Result<Vec<Listed>> {
+/// The display that shows `shown`'s window now, from one read of the display configuration (items 406, 466; item 483,
+/// R466-F2: the rate and the place came from two reads, so during a change of the displays one report could pair one
+/// display's rate with another display's place): the window's monitor (`MonitorFromWindow` again, as the window may
+/// have moved since `shown` was taken), that monitor's GDI device name (`GetMonitorInfoW`), and among the active
+/// display paths (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, each path's source name read once with
+/// `DisplayConfigGetDeviceInfo`) the listed display whose path has that source ([`position_of`]) and the paths'
+/// `targetInfo.refreshRate`, "the refresh rate of the target" (Microsoft Learn, `DISPLAYCONFIG_PATH_TARGET_INFO`),
+/// as [`rate_of_source`] judges it. `Err` only when the configuration cannot be read; a window no display shows gives
+/// the list without a position or a rate. Needs the caller's interactive session; reads no window title.
+pub fn showing(shown: Shown) -> Result<Showing> {
+    let paths = read_paths()?;
+    let window: windows_sys::Win32::Foundation::HWND =
+        core::ptr::without_provenance_mut(shown.window);
+    let device = monitor_of(window).and_then(monitor_device);
+    Ok(showing_from(paths, device.as_deref()))
+}
+
+/// The pure part of [`showing`]: from the active paths of one read (each as its entry of the list and its rate) and
+/// the GDI device name of the window's monitor (`None`: no display shows it), the list in [`connected`]'s order, the
+/// position of the display that shows the window and the rate of its source, so that the position and the rate
+/// always describe the same display.
+fn showing_from(paths: Vec<(Listed, PathRate)>, device: Option<&[u16]>) -> Showing {
+    let (listed, rates): (Vec<Listed>, Vec<PathRate>) = paths.into_iter().unzip();
+    let list = in_list_order(listed);
+    Showing {
+        position: device.and_then(|d| position_of(d, &list)),
+        rate: device.and_then(|d| rate_of_source(d, &rates)),
+        connected: list.into_iter().map(|l| l.display).collect(),
+    }
+}
+
+/// The active display paths of one read, in Windows' path order: each as an entry of the [`connected`] list with its
+/// source's GDI device name, and as [`rate_of_source`] judges it (the same source name, read once per path).
+fn read_paths() -> Result<Vec<(Listed, PathRate)>> {
     use windows_sys::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DisplayConfigGetDeviceInfo,
     };
     let (paths, modes) = active_paths()?;
-    let mut out: Vec<Listed> = Vec::with_capacity(paths.len());
+    let mut out: Vec<(Listed, PathRate)> = Vec::with_capacity(paths.len());
     for path in &paths {
         // SAFETY: without QDC_VIRTUAL_MODE_AWARE the union holds `modeInfoIdx`.
         let mode_index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
@@ -343,15 +377,24 @@ fn listed_paths() -> Result<Vec<Listed>> {
             None
         };
         // A cloned desktop shows one source at 0,0 on several displays: only the first is the primary.
-        let primary = at_origin && !out.iter().any(|l| l.display.primary);
-        out.push(Listed {
-            display: Connected {
-                instance_id,
-                connection: Connection::from_technology(path.targetInfo.outputTechnology),
-                primary,
+        let primary = at_origin && !out.iter().any(|(l, _)| l.display.primary);
+        let source = source_device(path);
+        out.push((
+            Listed {
+                display: Connected {
+                    instance_id,
+                    connection: Connection::from_technology(path.targetInfo.outputTechnology),
+                    primary,
+                },
+                sources: source.clone().into_iter().collect(),
             },
-            sources: source_device(path).into_iter().collect(),
-        });
+            PathRate {
+                source,
+                available: path.targetInfo.targetAvailable != 0,
+                numerator: path.targetInfo.refreshRate.Numerator,
+                denominator: path.targetInfo.refreshRate.Denominator,
+            },
+        ));
     }
     Ok(out)
 }
@@ -527,31 +570,6 @@ fn rate_of_source(device: &[u16], paths: &[PathRate]) -> Option<RefreshRate> {
         }
     }
     rate
-}
-
-/// The refresh rate Windows runs the display that shows `shown`'s window at, now (item 406, REL-F02): the window's
-/// monitor (`MonitorFromWindow` again, as the window may have moved since `shown` was taken), that monitor's GDI
-/// device name (`GetMonitorInfoW`), the active display paths whose source has that name
-/// (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo` with
-/// `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`), and their `targetInfo.refreshRate`, "the refresh rate of the
-/// target" (Microsoft Learn, `DISPLAYCONFIG_PATH_TARGET_INFO`) as [`rate_of_source`] judges it. `None` when any step
-/// fails or the rate is invalid. This is the mode Windows runs, not the monitor's preferred timing (its EDID, which
-/// the inventory reads). Needs the caller's interactive session; reads no window title.
-pub fn refresh_of(shown: Shown) -> Option<RefreshRate> {
-    let window: windows_sys::Win32::Foundation::HWND =
-        core::ptr::without_provenance_mut(shown.window);
-    let device = monitor_device(monitor_of(window)?)?;
-    let (paths, _) = active_paths().ok()?;
-    let rates: Vec<PathRate> = paths
-        .iter()
-        .map(|p| PathRate {
-            source: source_device(p),
-            available: p.targetInfo.targetAvailable != 0,
-            numerator: p.targetInfo.refreshRate.Numerator,
-            denominator: p.targetInfo.refreshRate.Denominator,
-        })
-        .collect();
-    rate_of_source(&device, &rates)
 }
 
 #[cfg(test)]
@@ -771,41 +789,91 @@ mod tests {
         assert_eq!(position_of(&wide(r"\\.\DISPLAY1"), &[]), None);
     }
 
+    /// One path of one read: its entry of the list and its rate.
+    fn read(
+        id: &str,
+        primary: bool,
+        source: &str,
+        numerator: u32,
+        denominator: u32,
+    ) -> (Listed, PathRate) {
+        (
+            listed(Some(id), primary, &[source]),
+            path(Some(source), true, numerator, denominator),
+        )
+    }
+
+    /// Item 483 (R466-F2): one read gives the place of the display that shows the window and the rate of that same
+    /// display: with the secondary display (60 Hz) first in Windows' path order and the primary (144 Hz) second, a
+    /// window on the secondary is at position 1 of the list (primary first) with 60 Hz, one on the primary at 0 with
+    /// 144 Hz. A window on no display has neither, a cloned source a rate (when its displays agree) but no place.
+    #[test]
+    fn the_place_and_the_rate_of_one_read_are_those_of_one_display() {
+        let paths = || {
+            vec![
+                read(r"DISPLAY\B\2", false, r"\\.\DISPLAY2", 60, 1),
+                read(r"DISPLAY\A\1", true, r"\\.\DISPLAY1", 144_000, 1_000),
+                read(r"DISPLAY\C\3", false, r"\\.\DISPLAY3", 75, 1),
+                read(r"DISPLAY\D\4", false, r"\\.\DISPLAY3", 75, 1),
+            ]
+        };
+        let on = |device: Option<&str>| showing_from(paths(), device.map(wide).as_deref());
+        let second = on(Some(r"\\.\DISPLAY2"));
+        assert_eq!(second.position, Some(1));
+        assert_eq!(
+            second.connected[1].instance_id.as_deref(),
+            Some(r"DISPLAY\B\2")
+        );
+        assert_eq!(second.rate.map(RefreshRate::hz), Some(60.0));
+        let primary = on(Some(r"\\.\DISPLAY1"));
+        assert_eq!(primary.position, Some(0));
+        assert_eq!(
+            primary.connected[0].instance_id.as_deref(),
+            Some(r"DISPLAY\A\1")
+        );
+        assert_eq!(primary.rate.map(RefreshRate::hz), Some(144.0));
+        let nowhere = on(None);
+        assert_eq!((nowhere.position, nowhere.rate), (None, None));
+        assert_eq!(nowhere.connected.len(), 4, "the list is read all the same");
+        let clone = on(Some(r"\\.\DISPLAY3"));
+        assert_eq!(clone.position, None, "no single display");
+        assert_eq!(clone.rate.map(RefreshRate::hz), Some(75.0));
+        assert_eq!(
+            on(Some(r"\\.\DISPLAY9")).rate,
+            None,
+            "no path of that source"
+        );
+        // The list is `connected`'s: primary first, then Windows' order.
+        assert!(second.connected[0].primary && !second.connected[1].primary);
+    }
+
     /// Item 466: valid in an interactive session: the list read with the foreground window's display is a valid
-    /// `connected` list, and the position, when there is one, names an entry of it.
+    /// `connected` list, and the position, when there is one, names an entry of it; item 483: a rate goes with a
+    /// position or a cloned source, never with a window on no display.
     #[test]
     fn os_the_foreground_display_is_an_entry_of_the_connected_list() {
         let Some(shown) = foreground() else {
             return;
         };
-        if let Ok((list, position)) = connected_showing(shown) {
+        if let Ok(s) = showing(shown) {
+            let list = &s.connected;
             assert!(list.iter().skip(1).all(|c| !c.primary), "{list:?}");
             assert!(
-                position.is_none_or(|p| p < list.len()),
-                "{position:?} of {list:?}"
+                s.position.is_none_or(|p| p < list.len()),
+                "{:?} of {list:?}",
+                s.position
             );
         }
     }
 
-    /// Item 466: a handle that is no window is on no display: the list is still read, without a position.
+    /// Items 406, 466: a handle that is no window is on no display (`MonitorFromWindow` gives NULL): the list is still
+    /// read, without a position or a refresh rate.
     #[test]
     fn os_a_handle_that_is_no_window_is_on_no_listed_display() {
         for window in [0, usize::MAX - 0xFF] {
-            if let Ok((_, position)) = connected_showing(Shown { window, monitor: 0 }) {
-                assert_eq!(position, None, "{window:#x}");
+            if let Ok(s) = showing(Shown { window, monitor: 0 }) {
+                assert_eq!((s.position, s.rate), (None, None), "{window:#x}");
             }
-        }
-    }
-
-    /// Item 406: a handle that is no window has no display, so no refresh rate (`MonitorFromWindow` gives NULL).
-    #[test]
-    fn os_a_handle_that_is_no_window_has_no_refresh_rate() {
-        for window in [0, usize::MAX - 0xFF] {
-            assert_eq!(
-                refresh_of(Shown { window, monitor: 0 }),
-                None,
-                "{window:#x}"
-            );
         }
     }
 
@@ -820,7 +888,7 @@ mod tests {
         let Some(shown) = foreground() else {
             return;
         };
-        let Some(rate) = refresh_of(shown) else {
+        let Some(rate) = showing(shown).ok().and_then(|s| s.rate) else {
             return;
         };
         let hz = rate.hz();

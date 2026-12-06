@@ -2848,6 +2848,7 @@ mod tests {
         "pagefile.files",
         "pagefile.error",
         "display.count",
+        "display.0.monitor",
         "display.0.vertical_range",
         "display.0.mode",
         "display.0.refresh_rates",

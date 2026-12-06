@@ -433,7 +433,10 @@ fn a_144_hz_monitor_at_60_hz_gets_the_refresh_setting_not_a_display() {
     );
     // A VRR range above the mode counts as the monitor's maximum as well.
     assert_eq!(
-        display_max_hz(Inv(Some(&inventory(&[("display.0.vrr", "48-165 Hz")]))), 0),
+        display_max_hz(
+            Inv(Some(&inventory(&[("display.0.vrr", "48-165 Hz")]))),
+            Some(0)
+        ),
         Some(165.0)
     );
     // Absurd EDID values are ignored.
@@ -443,7 +446,7 @@ fn a_144_hz_monitor_at_60_hz_gets_the_refresh_setting_not_a_display() {
                 "display.0.refresh_rates",
                 "NaN, -5, 1e9, 75.00 Hz"
             )]))),
-            0
+            Some(0)
         ),
         Some(75.0)
     );

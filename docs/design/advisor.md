@@ -1343,10 +1343,20 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   game, not always the primary display's `display.0`: the collector gives each session the inventory index that
   `session.display.index` held in most of its GAME seconds, and the items read `display.<n>.*` of the session the
   running rate comes from (without a running rate, of the latest session with an index). Without an index (sessions
-  stored before item 466, no agent), or with one that `display.count` does not reach (a display removed since), they
-  read `display.0` as before. With a monitor of up to 144 Hz as the primary display and the game on a 60 Hz one, no
-  step sets 144 Hz; the other way round, the 144 Hz step comes (tests
+  stored before item 466, no agent) they read `display.0` as before. With a monitor of up to 144 Hz as the primary
+  display and the game on a 60 Hz one, no step sets 144 Hz; the other way round, the 144 Hz step comes (tests
   `the_refresh_step_reads_the_display_that_showed_the_game`, `a_game_on_a_faster_second_display_gets_its_refresh_step`).
+  Item 483 (R466-F1): the index is a position in the display list of its second, which a dock, a change of primary
+  display or a display added ahead of another changes, so the collector resolves each GAME second's index to the
+  monitor at that position in the inventory snapshot in effect then (`display.<n>.monitor`, the EDID's manufacturer and
+  product code), the session takes the monitor of most of its seconds (`ShownOn`), and the items read the display that
+  monitor is today, wherever the list puts it (`after_a_change_of_the_displays_the_sessions_monitor_is_read_where_it_is_now`).
+  When the inventory no longer lists that monitor, or the snapshot named none at that index (no EDID, a display
+  connected after the snapshot, no snapshot), the items read no display's EDID facts: no refresh step from advertised
+  rates, no VRR step or range, no preferred mode, no display fact cited; the steps on the running rate stay
+  (`a_monitor_no_longer_listed_gives_no_edid_step`). Before, such a session read `display.0` or another monitor. The
+  agent's facts reach the inventory at most every 10 minutes (SG3AR-F02), so the seconds just after a change of the
+  displays can resolve against the former list; the majority of a session's seconds decides.
   **The SPIN-CAP state per game** (BC-3155): the
   collector also gives each game's median headroom over its CAPPED seconds (the game of the stored session holding
   the second, `GameHeadroom`), and "the PC is close to its own limit" needs the highest of them to give less than 1.10
@@ -2577,9 +2587,10 @@ request).
 - The GAME seconds (item 408, `workload_cmd::game_seconds`, `WorkloadTelemetry::game_seconds`): one UTC day at a time
   over the days whose rollups hold GAME seconds, the series `label.workload`, `label.state`, `label.tags`,
   `label.headroom`, `session.display.refresh`, `session.display.index` and `power.ac` (from 10 s before the day); per
-  stored GAME session the median running refresh rate over its seconds with a value in `REFRESH_RANGE`, the display
-  index of most of its seconds (a whole number 0-15; a tie to the lower index; item 466) and its seconds by power
-  source; the
+  stored GAME session the median running refresh rate over its seconds with a value in `REFRESH_RANGE`, the monitor
+  of most of its seconds (item 466: the display index, a whole number 0-15; item 483: resolved to `display.<n>.monitor`
+  of the inventory snapshot in effect at each second, `inventory_history_with`, unidentified without one; a tie to an
+  identified monitor) and its seconds by power source; the
   CAPPED, `ecore_misplaced` and `power` GAME seconds by power source; per game the upper median of `label.headroom`
   over its CAPPED seconds. An optional input: a read error leaves it empty (the items then read the preferred mode and
   no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire

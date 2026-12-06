@@ -731,7 +731,7 @@ Agent protocol version 6 (item 406, REL-F02): one more agent message, tag 0x2E, 
 none; 1 followed by an IEEE 754 double, little endian, finite as every float, §2.2): the refresh rate, Hz, Windows runs
 the display that shows the foreground window at, where the inventory's EDID values give only the monitor's preferred
 timing. The agent reads it in its own source (`refresh`, so that a display driver slow to answer stalls only this
-read) with `perfy_win::display::refresh_of`: `MonitorFromWindow` on the foreground window, that monitor's GDI device
+read) with `perfy_win::display::showing`: `MonitorFromWindow` on the foreground window, that monitor's GDI device
 name (`GetMonitorInfoW` with `MONITORINFOEXW`), the active display paths whose source has that name
 (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo` with
 `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`), and their `targetInfo.refreshRate`, a rational. None when a step fails,
@@ -752,18 +752,22 @@ option (u8 0 none; 1 followed by a u8 index of at most 15, `MAX_DISPLAY_INDEX`; 
 directions): which display shows the foreground window, as its index in the inventory's display list, so that the
 GAME advice reads the facts (`display.<index>.*`) of the display the game ran on, not those of the primary one. The
 agent reads it with each `ForegroundRefresh`, under the same schedule, and sends it right after:
-`perfy_win::display::connected_showing` reads the connected displays (the list and order of `connected()`, from
+`perfy_win::display::showing` reads, in the same read as the rate (item 483), the connected displays (the list and order of `connected()`, from
 which the `Displays` report is made: primary first, one entry per monitor) together with the position in that list of
 the display whose active path has the source of the foreground window's monitor (`MonitorFromWindow`,
 `GetMonitorInfoW`, `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`); `perfy_wire::agent::inventory_index` turns the
 position into the inventory index: the place among the report's displays that are not virtual, as the collector
 lists them (`connected_display_items` leaves virtual monitors out). None without a foreground window on a display,
 when the read fails, on a virtual display, beyond the report's 16 displays, or when a source cloned to several
-displays shows the window (no single display, as `refresh_of` gives no single rate for clones at different rates).
+displays shows the window (no single display, as the rate read gives no single rate for clones at different rates).
 Version 6 agents are refused at the `Hello`, and a protocol 7 agent refused by a protocol 6 collector, between an
 upgrade of the files and the service's restart, keeps running, builds no source and asks again (the tests of
 protocol 6, unchanged); the earlier layouts are unchanged byte for byte. Golden frames `agent-foreground-display.hex`
-and `agent-foreground-display-none.hex`.
+and `agent-foreground-display-none.hex`. Item 483 (R466-F2, no wire change): the rate and the index of one report
+come from one `showing` read (one `QueryDisplayConfig`, each path's source name read once), so they always describe the
+same display; two reads could pair one display's rate with another's index during a change of the displays. The index
+is a position in the display list of its second: the GAME advice resolves it to the monitor at that position in the
+inventory snapshot in effect then ([advisor.md](advisor.md) §6.2), not in today's list.
 
 Server implemented (M4a.1, `perfy-collector/src/ipc/agent_session.rs`, `agent_hub.rs`): the service serves
 `\\.\pipe\Perfy.Agent.v1` next to the UI pipe, with the same descriptor and readers; it accepts only the agent

@@ -8,7 +8,11 @@
 //! reads the raw series of the window (30 days, the raw retention): `session.display.refresh` (item 406), `power.ac`
 //! (LAP-04, written only while a system battery is present) and the label series. Item 466: also
 //! `session.display.index`, which display of the inventory showed the game, so that the GAME items read that display's
-//! facts (`display.<n>.*`, [`GameRate::display`]) rather than the primary display's.
+//! facts (`display.<n>.*`, [`GameRate::display`]) rather than the primary display's. Item 483 (R466-F1): the index is a
+//! position in the display list of the session's time, so the collector gives each session the monitor at that
+//! position then ([`ShownOn`], from the inventory snapshot in effect at each second), and the GAME items find that
+//! monitor among today's displays: after a dock, a change of primary display or a display added ahead of it, the same
+//! index names another monitor.
 
 use super::*;
 
@@ -32,7 +36,7 @@ pub struct GameSeconds {
 }
 
 /// What one GAME session's seconds read (item 408).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionReadings {
     /// The session's start ([`SessionSummary::start`]).
     pub start: Timestamp,
@@ -42,10 +46,23 @@ pub struct SessionReadings {
     pub refresh_hz: Option<f64>,
     /// G-08: the session's GAME seconds by power source; `None` without a power reading.
     pub power: Option<PowerSplit>,
-    /// Item 466: the display that showed the game in most of the session's GAME seconds with a reading
-    /// (`session.display.index`), as its index in the inventory's display list (`display.<index>.*`); `None` without
-    /// a reading (seconds stored before item 466, no agent, failed reads).
-    pub display: Option<u8>,
+    /// Items 466 and 483: the monitor that showed the game in most of the session's GAME seconds with a reading of the
+    /// display (`session.display.index`); `None` without a reading (seconds stored before item 466, no agent, failed
+    /// reads).
+    pub display: Option<ShownOn>,
+}
+
+/// Item 483 (R466-F1): the monitor a GAME session showed its game on, from the display index of its seconds
+/// (`session.display.index`, a position in the display list of that second) and the inventory snapshot in effect then.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShownOn {
+    /// The monitor's identity, the `display.<n>.monitor` fact of that snapshot at the second's index: the EDID's
+    /// manufacturer and product code (`ABC 1234`). Two monitors of one model share it, and their EDID facts.
+    Monitor(String),
+    /// The snapshot in effect names no monitor at that index: a display without an EDID that parses, an index beyond
+    /// its `display.count` (a display connected after the snapshot was taken), no snapshot or one that cannot be read.
+    /// No display's EDID facts are read for it.
+    Unidentified,
 }
 
 /// Seconds on mains power and on battery (`power.ac` 1 and 0).
@@ -165,38 +182,54 @@ pub(super) struct GameRate<'a> {
     /// GAME sessions left out of `sessions`: run at another rate, without a reading while others have one, or mostly
     /// on battery.
     pub left_out: usize,
-    /// Item 466: the inventory display (`display.<n>.*`) whose facts the GAME items read: the display that showed the
-    /// game in the session the running rate comes from ([`game_display`]).
-    pub display: usize,
+    /// Item 466: the inventory display (`display.<n>.*` of the current snapshot) whose facts the GAME items read: the
+    /// display of the monitor that showed the game in the session the running rate comes from ([`game_display`]).
+    /// Item 483: `None` when that monitor is not listed now or was not identified: the items then read no EDID fact
+    /// (preferred mode, advertised rates, VRR range) rather than another display's.
+    pub display: Option<usize>,
 }
 
-/// Item 466: the display a session showed its game on, as an index of the inventory's display list, when the
-/// inventory lists that many displays (`display.count`; the list may have changed since the session, and the index is
-/// the agent's report, untrusted).
-fn listed_display(ctx: &Ctx<'_>, index: Option<u8>) -> Option<usize> {
-    let count = ctx.inv().get("display.count").and_then(value::count)?;
-    index
-        .map(usize::from)
-        .filter(|i| u64::try_from(*i).is_ok_and(|i| i < count))
+/// The most displays the inventory lists (`display.0` to `display.15`, as the agent's report lists at most 16).
+const MAX_LISTED_DISPLAYS: u64 = 16;
+
+/// Item 483: the index in the current inventory of the listed display (below `display.count`) whose monitor is
+/// `monitor` (`display.<n>.monitor`); the first one for two monitors of one model, which share their EDID facts.
+/// `None` when no listed display has that monitor (it was disconnected, or the inventory lists no display).
+fn listed_monitor(ctx: &Ctx<'_>, monitor: &str) -> Option<usize> {
+    let count = ctx
+        .inv()
+        .get("display.count")
+        .and_then(value::count)?
+        .min(MAX_LISTED_DISPLAYS);
+    (0..count)
+        .find(|n| ctx.inv().get(&format!("display.{n}.monitor")) == Some(monitor))
+        .and_then(|n| usize::try_from(n).ok())
 }
 
-/// Item 466: the inventory display the GAME items read: the display that showed the game in `latest`, the session the
-/// running rate comes from, else in the latest of `candidates` with a reading of the display; `0`, the primary display,
-/// as before the item, when no such session read one or its index names no display the inventory lists.
+/// Items 466 and 483: the inventory display the GAME items read: the display of the monitor that showed the game in
+/// `latest`, the session the running rate comes from, else in the latest of `candidates` with a reading of the display,
+/// found by its identity among the displays the inventory lists now ([`listed_monitor`]), wherever the list puts it
+/// today. `Some(0)`, the primary display, as before item 466, when no such session read the display (sessions stored
+/// before the item, no agent). `None` when that monitor is not listed now or was not identified ([`ShownOn`]): the
+/// display a game ran on is never given another display's facts (BC-2640).
 fn game_display(
     ctx: &Ctx<'_>,
     candidates: &[&SessionSummary],
     latest: Option<&SessionReadings>,
-) -> usize {
+) -> Option<usize> {
     let shown = match latest {
-        Some(r) => r.display,
+        Some(r) => r.display.as_ref(),
         None => candidates
             .iter()
-            .filter_map(|s| Some((s.start, readings_of(ctx, s)?.display?)))
+            .filter_map(|s| Some((s.start, readings_of(ctx, s)?.display.as_ref()?)))
             .max_by_key(|(start, _)| *start)
             .map(|(_, d)| d),
     };
-    listed_display(ctx, shown).unwrap_or(0)
+    match shown {
+        None => Some(0),
+        Some(ShownOn::Monitor(monitor)) => listed_monitor(ctx, monitor),
+        Some(ShownOn::Unidentified) => None,
+    }
 }
 
 /// The [`SessionReadings`] of a session.

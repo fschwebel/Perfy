@@ -19,16 +19,17 @@
 //!   only the agent can ask it), read at start and every 600 s in its own source, sent when it changes; any error is
 //!   sent as unknown.
 //! - Refresh rate (item 406): the rate Windows runs the display that shows the foreground window at
-//!   (`perfy_win::display::refresh_of`: the active display mode, not the monitor's EDID timing), in its own source so
+//!   (`perfy_win::display::showing`: the active display mode, not the monitor's EDID timing), in its own source so
 //!   that a display driver slow to answer stalls only this read. The foreground window and its display are looked at
 //!   every second (two cheap calls, no title read: DEC-80); the rate is read at once when either changed and every
 //!   [`REFRESH_EVERY`] otherwise, and every read is sent (none without a foreground window on a display or when a step
 //!   of the read fails), so the service can tell a fresh report from a stale one.
 //! - Foreground display (item 466): with each refresh read, which display shows the foreground window, as its index in
-//!   the inventory's display list ([`display_report`]): the position of that display in the list the `Displays`
-//!   report is made of (`perfy_win::display::connected_showing`, one read of the same list and order), counted among
-//!   the displays that are not virtual, as the inventory lists them (`perfy_wire::agent::inventory_index`); none
-//!   without a foreground window on a display, when the read fails, or on a virtual display or a cloned source.
+//!   the inventory's display list ([`foreground_reports`]): the position of that display in the list the `Displays`
+//!   report is made of, counted among the displays that are not virtual, as the inventory lists them
+//!   (`perfy_wire::agent::inventory_index`); none without a foreground window on a display, when the read fails, or on
+//!   a virtual display or a cloned source. Item 483 (R466-F2): the rate and the index come from one read of the display
+//!   configuration (`perfy_win::display::showing`), so they always describe the same display.
 //!
 //! Everything is sent again after a reconnection. The agent runs BitLocker as a source of its own ([`Parts`]), so
 //! that a slow shell property store does not hold the foreground and idle values (AGENTS.md §15).
@@ -101,33 +102,32 @@ impl<T: PartialEq> RefreshWatch<T> {
     }
 }
 
-/// The report of one refresh read (item 406): the rate in hertz of the display that shows the foreground window at
-/// `place`, read by `read`; none without a place (no foreground window on a display) or when the read fails.
-pub fn refresh_report<T>(
+/// The two reports of one read of the display that shows the foreground window at `place`, made by `read` (one read of
+/// the display configuration, `perfy_win::display::showing`), in the order they are sent:
+/// - `ForegroundRefresh` (item 406): the rate in hertz Windows runs that display at;
+/// - `ForegroundDisplay` (item 466): its index in the inventory's display list, from its position in the list the
+///   `Displays` report is made of ([`displays_report`], at most [`MAX_DISPLAYS`] displays) counted among the displays
+///   that are not virtual ([`perfy_wire::agent::inventory_index`]); none for a virtual display or one beyond the report.
+///
+/// Neither without a place (no foreground window on a display) or when the read fails. Item 483 (R466-F2): both come
+/// from the one read, so a change of the displays between two reads cannot pair one display's rate with another
+/// display's index.
+pub fn foreground_reports<T>(
     place: Option<T>,
-    read: impl FnOnce(T) -> Option<perfy_win::display::RefreshRate>,
-) -> AgentMessage {
-    AgentMessage::ForegroundRefresh(
-        place
-            .and_then(read)
-            .map(perfy_win::display::RefreshRate::hz),
-    )
-}
-
-/// The report of the display that shows the foreground window at `place` (item 466), read by `read` with the
-/// connected displays: its index in the inventory's display list, from its position in the list the `Displays` report
-/// is made of ([`displays_report`], at most [`MAX_DISPLAYS`] displays) counted among the displays that are not
-/// virtual ([`perfy_wire::agent::inventory_index`]). None without a place, when the read fails or gives no position,
-/// and for a virtual display or one beyond the report.
-pub fn display_report<T>(
-    place: Option<T>,
-    read: impl FnOnce(T) -> perfy_win::Result<(Vec<perfy_win::display::Connected>, Option<usize>)>,
-) -> AgentMessage {
-    AgentMessage::ForegroundDisplay(place.and_then(|p| read(p).ok()).and_then(
-        |(connected, position)| {
-            perfy_wire::agent::inventory_index(&displays_report(&connected), position?)
-        },
-    ))
+    read: impl FnOnce(T) -> perfy_win::Result<perfy_win::display::Showing>,
+) -> [AgentMessage; 2] {
+    let showing = place.and_then(|p| read(p).ok());
+    let rate = showing
+        .as_ref()
+        .and_then(|s| s.rate)
+        .map(perfy_win::display::RefreshRate::hz);
+    let index = showing.and_then(|s| {
+        perfy_wire::agent::inventory_index(&displays_report(&s.connected), s.position?)
+    });
+    [
+        AgentMessage::ForegroundRefresh(rate),
+        AgentMessage::ForegroundDisplay(index),
+    ]
 }
 
 /// The Xbox Game Bar's state from the count of its packages installed for the user (item 395): installed with at
@@ -578,12 +578,12 @@ impl Source for SessionSource {
         }
         // Item 406: every read is sent, a failed one as no rate, so the service never keeps a rate for a display that
         // changed; a read that hangs sends nothing (the watchdog reports it) and the service lets its rate go stale.
-        // Item 466: the display that shows the window goes with every rate, under the same rules.
+        // Item 466: the display that shows the window goes with every rate, under the same rules; item 483: both from
+        // one read of the display configuration.
         if self.parts.refresh && self.refresh_check.due(now) {
             let place = perfy_win::display::foreground();
             if self.refresh.due(now, place) {
-                out.push(refresh_report(place, perfy_win::display::refresh_of));
-                out.push(display_report(place, perfy_win::display::connected_showing));
+                out.extend(foreground_reports(place, perfy_win::display::showing));
             }
         }
     }
@@ -775,33 +775,88 @@ mod tests {
     /// failed read is sent as no rate, so the service stores no value for it rather than the last rate.
     #[test]
     fn a_failed_or_impossible_refresh_read_is_sent_as_no_rate() {
-        use perfy_win::display::RefreshRate;
+        use perfy_win::display::{RefreshRate, Showing};
+        let rate = |rate: Option<RefreshRate>| {
+            let [refresh, _] = foreground_reports(Some(7u8), |_| {
+                Ok(Showing {
+                    connected: Vec::new(),
+                    position: None,
+                    rate,
+                })
+            });
+            refresh
+        };
         assert_eq!(
-            refresh_report(Some(7u8), |_| RefreshRate::new(144, 1)),
+            rate(RefreshRate::new(144, 1)),
             AgentMessage::ForegroundRefresh(Some(144.0))
         );
         assert_eq!(
-            refresh_report(Some(7u8), |_| RefreshRate::new(60_000, 1_001)),
+            rate(RefreshRate::new(60_000, 1_001)),
             AgentMessage::ForegroundRefresh(Some(60_000.0 / 1_001.0))
         );
+        assert_eq!(rate(None), AgentMessage::ForegroundRefresh(None));
         assert_eq!(
-            refresh_report(Some(7u8), |_| None),
-            AgentMessage::ForegroundRefresh(None)
+            foreground_reports(Some(7u8), |_| Err(perfy_win::Error::win32(
+                "QueryDisplayConfig",
+                5
+            ))),
+            [
+                AgentMessage::ForegroundRefresh(None),
+                AgentMessage::ForegroundDisplay(None)
+            ],
+            "a failed read"
         );
         let mut read = false;
         assert_eq!(
-            refresh_report(None::<u8>, |_| {
+            foreground_reports(None::<u8>, |_| {
                 read = true;
-                RefreshRate::new(60, 1)
+                Ok(Showing {
+                    connected: Vec::new(),
+                    position: None,
+                    rate: RefreshRate::new(60, 1),
+                })
             }),
-            AgentMessage::ForegroundRefresh(None)
+            [
+                AgentMessage::ForegroundRefresh(None),
+                AgentMessage::ForegroundDisplay(None)
+            ]
         );
         assert!(!read, "nothing to read without a place");
         // Whatever Windows answers, what is sent encodes: a valid rate is finite (the codec refuses NaN).
         for (n, d) in [(1, u32::MAX), (u32::MAX, 1), (u32::MAX, u32::MAX)] {
-            let m = refresh_report(Some(0u8), |_| RefreshRate::new(n, d));
+            let m = rate(RefreshRate::new(n, d));
             assert!(m.to_payload().is_ok(), "{m:?}");
         }
+    }
+
+    /// Item 483 (R466-F2): the rate and the index of one report come from one read of the display configuration, so
+    /// they name the same display: here the second display of the list, at 60 Hz, while the primary runs at 144 Hz.
+    /// Before, the rate and the index came from two reads.
+    #[test]
+    fn the_rate_and_the_index_come_from_one_read() {
+        use perfy_win::display::{Connected, Connection, RefreshRate, Showing};
+        let display = |primary| Connected {
+            instance_id: None,
+            connection: Connection::DisplayPort,
+            primary,
+        };
+        let mut reads = 0;
+        let reports = foreground_reports(Some(7u8), |_| {
+            reads += 1;
+            Ok(Showing {
+                connected: vec![display(true), display(false)],
+                position: Some(1),
+                rate: RefreshRate::new(60, 1),
+            })
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(
+            reports,
+            [
+                AgentMessage::ForegroundRefresh(Some(60.0)),
+                AgentMessage::ForegroundDisplay(Some(1))
+            ]
+        );
     }
 
     /// Item 406: the refresh source sends one report at its first poll, nothing before its next look, one at least at
@@ -846,21 +901,29 @@ mod tests {
     /// place send no index.
     #[test]
     fn the_foreground_display_is_its_index_among_the_displays_the_inventory_lists() {
-        use perfy_win::display::{Connected, Connection};
+        use perfy_win::display::{Connected, Connection, Showing};
         let display = |connection, primary| Connected {
             instance_id: None,
             connection,
             primary,
+        };
+        // The `ForegroundDisplay` report of a read of `connected` with the window at `position`.
+        let display_report = |connected: Vec<Connected>, position: Option<usize>| {
+            let [_, index] = foreground_reports(Some(7u8), move |_| {
+                Ok(Showing {
+                    connected,
+                    position,
+                    rate: None,
+                })
+            });
+            index
         };
         let list = vec![
             display(Connection::DisplayPort, true),
             display(Connection::Virtual, false),
             display(Connection::Hdmi, false),
         ];
-        let at = |position: Option<usize>| {
-            let list = list.clone();
-            display_report(Some(7u8), move |_| Ok((list, position)))
-        };
+        let at = |position: Option<usize>| display_report(list.clone(), position);
         assert_eq!(at(Some(0)), AgentMessage::ForegroundDisplay(Some(0)));
         assert_eq!(
             at(Some(2)),
@@ -875,32 +938,14 @@ mod tests {
         assert_eq!(at(Some(3)), AgentMessage::ForegroundDisplay(None));
         assert_eq!(at(None), AgentMessage::ForegroundDisplay(None));
         let many: Vec<Connected> = (0..20).map(|_| display(Connection::Hdmi, false)).collect();
-        let far = |position| {
-            let many = many.clone();
-            display_report(Some(7u8), move |_| Ok((many, Some(position))))
-        };
+        let far = |position| display_report(many.clone(), Some(position));
         assert_eq!(far(15), AgentMessage::ForegroundDisplay(Some(15)));
         assert_eq!(
             far(16),
             AgentMessage::ForegroundDisplay(None),
             "beyond the report"
         );
-        assert_eq!(
-            display_report(Some(7u8), |_| Err(perfy_win::Error::win32(
-                "QueryDisplayConfig",
-                5
-            ))),
-            AgentMessage::ForegroundDisplay(None)
-        );
-        let mut read = false;
-        assert_eq!(
-            display_report(None::<u8>, |_| {
-                read = true;
-                Ok((Vec::new(), Some(0)))
-            }),
-            AgentMessage::ForegroundDisplay(None)
-        );
-        assert!(!read, "nothing to read without a place");
+        // A failed read and no place: a_failed_or_impossible_refresh_read_is_sent_as_no_rate.
         for index in 0..=15 {
             assert!(far(index).to_payload().is_ok(), "{index}");
         }

@@ -154,22 +154,35 @@ fn games(hz: Option<f64>) -> WorkloadTelemetry {
     t
 }
 
-/// `t` with every session's game shown on the inventory display `display` (item 466; `None`: not read).
-fn shown_on(mut t: WorkloadTelemetry, display: Option<u8>) -> WorkloadTelemetry {
+/// `t` with every session's game shown on `display` (items 466, 483; `None`: not read).
+fn shown_on(mut t: WorkloadTelemetry, display: Option<ShownOn>) -> WorkloadTelemetry {
     for r in &mut t.game_seconds.sessions {
-        r.display = display;
+        r.display = display.clone();
     }
     t
 }
 
-/// Item 466: two displays, the primary (`display.0`) a monitor that advertises the rates `primary` and `display.1` one
-/// that advertises `second` (inventory values, "60.00, 144.00 Hz"), both preferring 60 Hz, without VRR.
+/// The monitor of the primary display of [`two_displays`] (`display.0.monitor`).
+const PRIMARY: &str = "AAA 0001";
+/// The monitor of its second display (`display.1.monitor`).
+const SECOND: &str = "BBB 0002";
+
+/// Item 483: the session's game shown on the monitor `monitor` (its identity at the session's time).
+fn on_monitor(monitor: &str) -> Option<ShownOn> {
+    Some(ShownOn::Monitor(monitor.to_owned()))
+}
+
+/// Item 466: two displays, the primary (`display.0`, monitor [`PRIMARY`]) a monitor that advertises the rates
+/// `primary` and `display.1` (monitor [`SECOND`]) one that advertises `second` (inventory values, "60.00, 144.00 Hz"),
+/// both preferring 60 Hz, without VRR.
 fn two_displays(primary: &str, second: &str) -> Snapshot {
     inventory(&[
         ("display.count", "2"),
+        ("display.0.monitor", PRIMARY),
         ("display.0.mode", "2560x1440 60.00 Hz"),
         ("display.0.refresh_rates", primary),
         ("display.0.vrr", "not advertised"),
+        ("display.1.monitor", SECOND),
         ("display.1.mode", "1920x1080 60.00 Hz"),
         ("display.1.refresh_rates", second),
         ("display.1.vrr", "not advertised"),
@@ -437,7 +450,10 @@ const SET_144: &str = "Set the refresh rate to 144 Hz in Settings, System, Displ
 #[test]
 fn the_refresh_step_reads_the_display_that_showed_the_game() {
     let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
-    let a = run(&shown_on(capped(games(Some(60.0)), 60.0), Some(1)), &inv);
+    let a = run(
+        &shown_on(capped(games(Some(60.0)), 60.0), on_monitor(SECOND)),
+        &inv,
+    );
     for x in actions(&a) {
         assert!(!x.contains("144 Hz"), "{x}");
     }
@@ -455,7 +471,7 @@ fn the_refresh_step_reads_the_display_that_showed_the_game() {
     );
     assert!(!cites(d, "display.0.refresh_rates"), "{:?}", d.evidence);
     let a = run(
-        &shown_on(main_thread(games(Some(60.0)), 100.0), Some(1)),
+        &shown_on(main_thread(games(Some(60.0)), 100.0), on_monitor(SECOND)),
         &inv,
     );
     let c = find(&a, RuleKey::GameCpu1t).expect("GAME.cpu1t");
@@ -478,7 +494,10 @@ fn the_refresh_step_reads_the_display_that_showed_the_game() {
 #[test]
 fn a_game_on_a_faster_second_display_gets_its_refresh_step() {
     let inv = two_displays("60.00 Hz", "60.00, 144.00 Hz");
-    let a = run(&shown_on(capped(games(Some(60.0)), 60.0), Some(1)), &inv);
+    let a = run(
+        &shown_on(capped(games(Some(60.0)), 60.0), on_monitor(SECOND)),
+        &inv,
+    );
     let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
     assert_eq!(d.actions, [SET_144]);
     assert!(
@@ -490,32 +509,100 @@ fn a_game_on_a_faster_second_display_gets_its_refresh_step() {
     assert!(cites(d, "display.1.refresh_rates"), "{:?}", d.evidence);
 }
 
-/// Item 466: without a reading of the display (sessions stored before the item, no agent), with an index the
-/// inventory's `display.count` does not reach (a display removed since) and without `display.count`, the GAME items
-/// read `display.0`, as before.
+/// Item 483 (R466-F1): the sessions ran on the monitor [`SECOND`], `display.1` at their time; since then the displays
+/// changed (a dock, another primary display) and that monitor is `display.0`, while `display.1` is now the other
+/// monitor, of 60 Hz only. The GAME items read the session's monitor where it is now: GAME.display sets its refresh
+/// rate to 144 Hz and cites `display.0`. Before, the session's index 1 was read in today's list: the other monitor's
+/// facts, and no step.
 #[test]
-fn without_a_valid_display_index_the_primary_display_is_read() {
-    let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
-    for display in [None, Some(2), Some(15)] {
-        let a = run(&shown_on(capped(games(Some(60.0)), 60.0), display), &inv);
-        let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
-        assert_eq!(d.actions, [SET_144], "{display:?}");
-        assert!(cites(d, "display.0.refresh_rates"), "{display:?}");
-    }
-    let no_count = inventory(&[
-        ("display.0.mode", "2560x1440 60.00 Hz"),
+fn after_a_change_of_the_displays_the_sessions_monitor_is_read_where_it_is_now() {
+    let now = inventory(&[
+        ("display.count", "2"),
+        ("display.0.monitor", SECOND),
+        ("display.0.mode", "1920x1080 60.00 Hz"),
         ("display.0.refresh_rates", "60.00, 144.00 Hz"),
         ("display.0.vrr", "not advertised"),
-        ("display.1.mode", "1920x1080 60.00 Hz"),
+        ("display.1.monitor", PRIMARY),
+        ("display.1.mode", "2560x1440 60.00 Hz"),
         ("display.1.refresh_rates", "60.00 Hz"),
         ("display.1.vrr", "not advertised"),
     ]);
     let a = run(
-        &shown_on(capped(games(Some(60.0)), 60.0), Some(1)),
-        &no_count,
+        &shown_on(capped(games(Some(60.0)), 60.0), on_monitor(SECOND)),
+        &now,
     );
     let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
     assert_eq!(d.actions, [SET_144]);
+    assert!(
+        cites(d, "display.0.refresh_rates") && !cites(d, "display.1.refresh_rates"),
+        "{:?}",
+        d.evidence
+    );
+}
+
+/// Item 483 (R466-F1): a session's monitor that the inventory no longer lists (disconnected since), a display that was
+/// not identified at the session's time, and an inventory without `display.count` give no EDID-based step or figure:
+/// no refresh step from another display's advertised rates, no display fact cited, and the summary states only the rate
+/// Windows ran the display at. The steps on that rate stay (GAME.cpu1t's cap at 60 Hz). Before, the primary display's
+/// facts were read for such a session (`display.0`, the fallback of an index the list does not reach).
+#[test]
+fn a_monitor_no_longer_listed_gives_no_edid_step() {
+    let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
+    let no_count = inventory(&[
+        ("display.0.monitor", PRIMARY),
+        ("display.0.mode", "2560x1440 60.00 Hz"),
+        ("display.0.refresh_rates", "60.00, 144.00 Hz"),
+        ("display.0.vrr", "not advertised"),
+    ]);
+    for (shown, inv) in [
+        (on_monitor("CCC 0003"), &inv),
+        (Some(ShownOn::Unidentified), &inv),
+        (on_monitor(PRIMARY), &no_count),
+    ] {
+        let a = run(
+            &shown_on(capped(games(Some(60.0)), 60.0), shown.clone()),
+            inv,
+        );
+        for x in actions(&a) {
+            assert!(!x.contains("144 Hz"), "{shown:?}: {x}");
+        }
+        let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+        assert!(
+            d.summary.contains("Windows ran the display at 60 Hz.")
+                && !d.summary.contains("advertises"),
+            "{shown:?}: {}",
+            d.summary
+        );
+        assert!(
+            !d.evidence
+                .iter()
+                .any(|e| matches!(&e.source, crate::advice::Source::Inventory(k) if k.starts_with("display."))),
+            "{shown:?}: {:?}",
+            d.evidence
+        );
+        let a = run(
+            &shown_on(main_thread(games(Some(60.0)), 100.0), shown.clone()),
+            inv,
+        );
+        let c = find(&a, RuleKey::GameCpu1t).expect("GAME.cpu1t");
+        assert!(
+            c.actions.iter().any(|x| x
+                .starts_with("Cap the frame rate at 60 Hz, the rate Windows ran the display at")),
+            "{shown:?}: {:?}",
+            c.actions
+        );
+    }
+}
+
+/// Item 466: without a reading of the display (sessions stored before the item, no agent), the GAME items read
+/// `display.0`, the primary display, as before.
+#[test]
+fn without_a_reading_of_the_display_the_primary_display_is_read() {
+    let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
+    let a = run(&shown_on(capped(games(Some(60.0)), 60.0), None), &inv);
+    let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert_eq!(d.actions, [SET_144]);
+    assert!(cites(d, "display.0.refresh_rates"), "{:?}", d.evidence);
 }
 
 /// Item 466: the display is that of the session the running rate comes from, the latest one: older sessions on the
@@ -523,10 +610,10 @@ fn without_a_valid_display_index_the_primary_display_is_read() {
 #[test]
 fn the_display_is_that_of_the_latest_session() {
     let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
-    let mut t = shown_on(capped(games(Some(60.0)), 60.0), Some(1));
+    let mut t = shown_on(capped(games(Some(60.0)), 60.0), on_monitor(SECOND));
     for r in &mut t.game_seconds.sessions {
         if r.start == at(0) {
-            r.display = Some(0);
+            r.display = on_monitor(PRIMARY);
         }
     }
     let a = run(&t, &inv);
