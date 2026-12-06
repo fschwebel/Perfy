@@ -1294,6 +1294,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     panicked both decoders; `instance < 1` is refused first (mutation campaigns with extreme varints: SG4-F14).
   - N3R-F11 2026-10-16: count columns summed with `+=` panicked `relabel::version_counts`, `relabel::inputs_line`
     and `format_stats::Cost::add` on blocks near `i64::MAX`; counts are capped and sums saturate.
+  - 2026-12-06 (item 447): the collector's per-minute Timeline (`ipc::timeline_wire::minute_runs`) added stored tag
+    seconds with `+=` on `u32`, so two damaged buckets made every per-minute Timeline over them answer Internal
+    (capped at a minute per bucket, saturating; `hostile_tag_seconds_of_stored_buckets_do_not_overflow_a_run`); the
+    window's memory tile summed the inventory's module sizes with `sum()` (saturating;
+    `the_installed_capacity_of_absurd_module_sizes_saturates`).
   - 2026-11-16 (item 295): the window's `history::navigator::narrowed` computed `round.px - lo` (u16) on the first
     column index of a fitting answer; an index past the pass's columns panicked (nothing in the window checks
     column indices against the query: `sane::series` fixes gap times only). Columns past the pass are now left
@@ -17109,3 +17114,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy` `ui_pages_other` (a recorded trace, which serves no settings, keeps the default),
   `ui_recording` (an older service keeps the default).
 - **Instances**: 2026-12-06 (item 447): About's Retention row (fixed).
+
+### BC-3253 A byte index stepped by one after a character search
+
+- **Class**: code finds a character with a predicate (`rfind(|c: char| ...)`, `find`) and steps past it by one byte
+  (`j + 1`) to slice; a character of several bytes (a no-break space, "…", "−") puts the slice inside it, and the
+  slice panics on a text that came from outside.
+- **Seen in**: item 447 (code review 2026-12-06): Bottlenecks' Explain panel turned "second 1791576875 s UTC" of the
+  service's trace into local time by slicing after the last non-digit with `j + 1`.
+- **Search**: `rg -n -A2 "rfind\(|find\(\|c: char\|" crates --type rust | rg "\+ 1"`; any index from a character
+  search used with a fixed width.
+- **Prevention**: step by the character's own width (`char_indices`, `c.len_utf8()`), or search for an ASCII byte.
+- **Regression test**: `perfy` `ui::pages::timeline::tests` `trace_times_read_in_local_time` (a no-break space,
+  "…" and "−" before the seconds).
+- **Instances**: 2026-12-06 (item 447): `timeline::trace_local` (fixed). Checked, not affected: the other
+  character searches of the window and the agent slice at the found character's start.

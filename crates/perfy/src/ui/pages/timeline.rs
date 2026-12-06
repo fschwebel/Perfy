@@ -2938,9 +2938,13 @@ pub fn trace_local(line: &str, p: &FormatProfile) -> String {
     out.push_str(rest);
     // "1791576875 s UTC": Unix seconds.
     if let Some(at) = out.find(" s UTC") {
+        // Past the last character that is not a digit, whatever its width (item 447, BC-3253: `j + 1` cut a
+        // character of several bytes, and the slice panicked).
         let digits = out[..at]
-            .rfind(|c: char| !c.is_ascii_digit())
-            .map_or(0, |j| j + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_ascii_digit())
+            .map_or(0, |(j, c)| j + c.len_utf8());
         if let Ok(secs) = out[digits..at].parse::<i64>()
             && at > digits
         {
@@ -4365,6 +4369,15 @@ mod tests {
             trace_local("state LIMITED, GPU[0] = 1002:7550", &p),
             "state LIMITED, GPU[0] = 1002:7550"
         );
+        // Item 447 (BC-3253): a character of several bytes before the seconds (the line comes from the service);
+        // the slice started inside it and panicked.
+        for sep in ['\u{a0}', '\u{2026}', '\u{2212}'] {
+            assert_eq!(
+                trace_local(&format!("second{sep}1791072150 s UTC"), &p),
+                format!("second{sep}{}", p.date_time(at))
+            );
+        }
+        assert_eq!(trace_local("\u{a0} s UTC", &p), "\u{a0} s UTC");
     }
 
     #[test]

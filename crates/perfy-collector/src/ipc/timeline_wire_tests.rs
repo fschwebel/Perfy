@@ -342,3 +342,33 @@ fn the_filter_note_names_the_workload_as_the_window_does() {
         "{unknown}"
     );
 }
+
+/// Item 447 (BC-66): the tag seconds of two damaged stored buckets add up past `u32::MAX`; the per-minute runs
+/// count at most a minute per bucket and never overflow (the sum panicked, so every per-minute Timeline over the
+/// range answered Internal).
+#[test]
+fn hostile_tag_seconds_of_stored_buckets_do_not_overflow_a_run() {
+    use perfy_store::label_rollup::{Combo, LabelBucket, LabelRollup};
+    let combo = Combo {
+        state: perfy_analyze::label::State::Unconstrained.code(),
+        dominant: None,
+        workload: None,
+    };
+    let bucket = |index| LabelBucket {
+        index,
+        seconds: 60,
+        combos: vec![(combo, 60)],
+        tags: vec![(0, u32::MAX)],
+        ..LabelBucket::default()
+    };
+    let rollup = LabelRollup {
+        level: perfy_store::rollup::Level::L1,
+        day: at(0),
+        resources: Vec::new(),
+        buckets: vec![bucket(0), bucket(1)],
+        overlaps_counted: true,
+    };
+    let runs = minute_runs(&[rollup], at(0), at(120), None);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].seconds, 120);
+}

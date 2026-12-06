@@ -240,8 +240,10 @@ fn minute_runs(
                     run.seconds = run.seconds.saturating_add(seconds);
                     run.confidence.0 += confidence.0;
                     run.confidence.1 = run.confidence.1.saturating_add(confidence.1);
+                    // Item 447 (BC-66): stored counts, at most a minute per bucket; the sum saturates.
                     for (bit, n) in &b.tags {
-                        *run.tags.entry(*bit).or_default() += n;
+                        let sum = run.tags.entry(*bit).or_default();
+                        *sum = sum.saturating_add((*n).min(60));
                     }
                 }
                 _ => {
@@ -254,7 +256,7 @@ fn minute_runs(
                         to: end,
                         seconds,
                         confidence,
-                        tags: b.tags.iter().copied().collect(),
+                        tags: b.tags.iter().map(|(bit, n)| (*bit, (*n).min(60))).collect(),
                     });
                 }
             }

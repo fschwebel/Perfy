@@ -661,7 +661,7 @@ fn memory(model: &Model, profile: &FormatProfile) -> Tile {
     let modules = installed_modules(model);
     if !modules.is_empty() {
         let q = |x: f64| profile.quantity(Unit::Byte, "mem.total", x);
-        let installed: u64 = modules.iter().sum();
+        let installed = installed_total(&modules);
         let mut line = format!("{} installed", q(installed as f64));
         let reserved = total.map(|t| installed as f64 - t).filter(|r| *r > 0.0);
         if let Some(r) = reserved {
@@ -708,6 +708,12 @@ pub fn installed_modules(model: &Model) -> Vec<u64> {
         })
         .filter_map(|i| size_bytes(&i.value))
         .collect()
+}
+
+/// The installed capacity of the inventory's module sizes; it saturates (item 447, BC-66: the sum of sizes read
+/// from the inventory overflowed, a panic with the release build's overflow checks).
+pub fn installed_total(modules: &[u64]) -> u64 {
+    modules.iter().fold(0u64, |s, m| s.saturating_add(*m))
 }
 
 /// "32 GiB" as bytes; `None` for any other form.
@@ -1125,6 +1131,15 @@ pub fn network_line(received: Option<&str>, sent: Option<&str>) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 447 (BC-66): two absurd module sizes from the inventory saturate instead of overflowing.
+    #[test]
+    fn the_installed_capacity_of_absurd_module_sizes_saturates() {
+        let huge = size_bytes("17179869183 GiB").expect("a size");
+        assert_eq!(installed_total(&[huge, huge]), u64::MAX);
+        assert_eq!(installed_total(&[32 << 30, 32 << 30]), 64 << 30);
+        assert_eq!(installed_total(&[]), 0);
+    }
 
     #[test]
     fn gpu_entity_keys_give_the_inventory_pci_id() {
