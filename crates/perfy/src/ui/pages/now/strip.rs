@@ -38,9 +38,19 @@ pub fn tiles(model: &Model, profile: &FormatProfile) -> Vec<(Domain, Tile)> {
         (Domain::Cpu, cpu(model, profile)),
         (Domain::Gpu, gpu(model, profile)),
         (Domain::Memory, memory(model, profile)),
-        (Domain::Frames, frames(model, profile)),
-        (Domain::Disk, storage(model, profile)),
-        (Domain::Network, network(model, profile)),
+        // DEC-251: the tiles without a known maximum get their top (`tops`).
+        (
+            Domain::Frames,
+            super::tops::frames(frames(model, profile), model, profile),
+        ),
+        (
+            Domain::Disk,
+            super::tops::storage(storage(model, profile), model, profile),
+        ),
+        (
+            Domain::Network,
+            super::tops::network(network(model, profile), model, profile),
+        ),
     ];
     // While disconnected the values read as a dash (DEC-119) and the sparklines, dated history, are drawn weak.
     for (_, t) in &mut all {
@@ -912,7 +922,7 @@ impl StorageValue {
 }
 
 /// The metric whose format a drive's rate takes (MB/s).
-const DRIVE_RATE_METRIC: &str = "disk.read.bytes";
+pub(super) const DRIVE_RATE_METRIC: &str = "disk.read.bytes";
 
 /// A drive's rate now (DEC-182): the sum of its read and write rates that are finite and not negative (absurd values
 /// are left out); `None` without one, or when the sum is not finite.

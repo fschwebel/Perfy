@@ -2298,8 +2298,13 @@ fn plausible_hz(h: f64) -> Option<f64> {
 /// range (`display.<n>.vrr`, "48-144 Hz"); `None` when neither was read. The vertical range limits are not used: they
 /// bound the timings, they are not a mode. Item 466: `n` is the display that showed the game.
 fn display_max_hz(inv: Inv<'_>, n: usize) -> Option<f64> {
-    let rates = inv
-        .get(&format!("display.{n}.refresh_rates"))
+    advertised_max_hz(|key| inv.get(key), n)
+}
+
+/// [`display_max_hz`] over any inventory: `get` gives the value of a key. The window's Frames tile takes it as its top
+/// (DEC-251, item 479).
+pub fn advertised_max_hz<'a>(get: impl Fn(&str) -> Option<&'a str>, n: usize) -> Option<f64> {
+    let rates = get(&format!("display.{n}.refresh_rates"))
         .into_iter()
         .flat_map(|v| {
             v.trim()
@@ -2307,8 +2312,7 @@ fn display_max_hz(inv: Inv<'_>, n: usize) -> Option<f64> {
                 .split(',')
                 .filter_map(|r| r.trim().parse::<f64>().ok().and_then(plausible_hz))
         });
-    let vrr = inv
-        .get(&format!("display.{n}.vrr"))
+    let vrr = get(&format!("display.{n}.vrr"))
         .and_then(|v| v.trim().strip_suffix(" Hz"))
         .and_then(|r| r.split_once('-'))
         .and_then(|(_, hi)| hi.trim().parse::<f64>().ok())

@@ -52,6 +52,16 @@ pub struct TraceSource {
     settings: super::trace_settings::ServedSettings,
     /// The oldest data per retention tier (v8, item 219; without it: `Unsupported`).
     history_span: Option<perfy_wire::settings::HistorySpan>,
+    /// The record of each component (v9, item 479; without them: `Unsupported`): every group of a `QueryRecords` is
+    /// answered with its component's, or with none.
+    records: Option<
+        Vec<(
+            perfy_wire::records::Component,
+            perfy_wire::records::GroupRecord,
+        )>,
+    >,
+    /// The `QueryRecords` requests that reached the source, in order (a test reads them).
+    records_asked: std::sync::Arc<std::sync::Mutex<Vec<perfy_wire::records::RecordsQuery>>>,
     /// The lines of every `Explain` answer, if set (without them: `Unsupported`, as the trace has no classifier).
     explain: Option<Vec<perfy_wire::advice::Line>>,
 }
@@ -90,6 +100,8 @@ impl TraceSource {
             protocol: perfy_wire::ui::PROTO_VERSION,
             settings: super::trace_settings::ServedSettings::default(),
             history_span: None,
+            records: None,
+            records_asked: std::sync::Arc::default(),
             explain: None,
         }
     }
@@ -164,6 +176,25 @@ impl TraceSource {
     pub fn with_history_span(mut self, span: perfy_wire::settings::HistorySpan) -> TraceSource {
         self.history_span = Some(span);
         self
+    }
+
+    /// Answers `QueryRecords` with the record of each group's component in `records` (v9, item 479).
+    pub fn with_records(
+        mut self,
+        records: Vec<(
+            perfy_wire::records::Component,
+            perfy_wire::records::GroupRecord,
+        )>,
+    ) -> TraceSource {
+        self.records = Some(records);
+        self
+    }
+
+    /// The `QueryRecords` requests that reached the source, in order, shared with the test.
+    pub fn records_asked(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<perfy_wire::records::RecordsQuery>>> {
+        std::sync::Arc::clone(&self.records_asked)
     }
 
     /// Acknowledges `Hello` with protocol `protocol` (an older service).
@@ -744,6 +775,38 @@ impl DataSource for TraceSource {
             _ => Err(SourceError::new(
                 ErrorKind::Unsupported,
                 "a recorded trace has no history span",
+            )),
+        }
+    }
+
+    fn records(
+        &mut self,
+        query: &perfy_wire::records::RecordsQuery,
+    ) -> Result<perfy_wire::records::Records, SourceError> {
+        self.require()?;
+        if let Ok(mut asked) = self.records_asked.lock() {
+            asked.push(query.clone());
+        }
+        let none = perfy_wire::records::GroupRecord {
+            since: None,
+            record: None,
+        };
+        match &self.records {
+            Some(records) if self.protocol >= 9 => Ok(perfy_wire::records::Records {
+                groups: query
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        records
+                            .iter()
+                            .find(|(c, _)| *c == g.component)
+                            .map_or(none, |(_, r)| *r)
+                    })
+                    .collect(),
+            }),
+            _ => Err(SourceError::new(
+                ErrorKind::Unsupported,
+                "a recorded trace has no records",
             )),
         }
     }

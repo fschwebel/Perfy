@@ -72,9 +72,10 @@ per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sens
   a peer that meets an unknown value refuses it with `DecodeError::UnknownTag` and does not panic (N2 review I-1).
 - Messages are added by the milestone that needs them (§6.3).
 - v1: `proto_version` = 1 (v2 M7b, v3 track W, v4 the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE, v7 history
-  size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479). `build_id` is 1 to 64 printable ASCII characters without spaces (product
-  version and revision). `client_kind`: 1 UI, 2 CLI, 3 agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4)
-  are frozen across protocol versions, so that a mismatch can always be decoded and reported.
+  size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479). `build_id` is 1
+  to 64 printable ASCII characters without spaces (product version and revision). `client_kind`: 1 UI, 2 CLI, 3
+  agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4) are frozen across protocol versions, so that a
+  mismatch can always be decoded and reported.
 - Since v2 a protocol version only adds tags: the layouts of the earlier messages stay byte for byte (golden frames),
   so a client decodes every message of an older server. The server still accepts only its own version, so a window
   of protocol 6 is refused by a service of protocol 7 with `ProtocolMismatch`, and a window of protocol 7 by a
@@ -386,6 +387,21 @@ two configuration changes of §6.2, all answered with `Settings`. Layouts in §6
   query pool as one of the caller's costly store reads. The window asks it with `Settings` and uses it only to leave
   out the shortening question and the pending-deletion notice when nothing stored would be deleted; without it (a
   service of protocol 7, a read that failed) it asks as before.
+- The collector serves them since plan step S6 (history-and-recording-plan §2, review §3.3). `Unavailable` comes
+  only before the host has read its settings at start, and for a change whose write failed (§6.2).
+- Stop recording (`SetRecording{on: false}`, DEC-184), in this order: the file is written, the stop event is queued,
+  the runtime is held (its pending frames stored and flushed, no provider called, [sensors.md](sensors.md) §14),
+  the store is flushed, the broker client drops its connection (the broker then idles its helpers, RS-3, §8), the
+  agents are sent `Shutdown{RecordingStopped}` (§7.2) and PresentMon gets no target (its child and ETW session
+  stop). While stopped: `Status` lists every source as `Disabled{RecordingStopped}`; the inventory thread and the
+  Advice refresh read nothing from the machine (an Advice evaluation uses the stored snapshot and says so); the
+  writer thread keeps running its daily job. A start writes the file, then runs the other steps in reverse (its
+  event is committed with the next frames; the providers restart their deltas at the Release, and the inventory
+  thread takes a snapshot at once); the window that sent it starts the agent (RS-5, DEC-189). A stop persists: a
+  host whose file says stopped starts held, before its pipe serves agents and before the broker client connects
+  (the switch counts as stopped until the file is read, S6-L1). No step of a change waits for room in the writer's
+  queue (BC-2203): an event or policy a full queue refused is sent again from the host loop.
+
 v9 (`proto_version` 9, item 479, DEC-251): one read-only request, answered with `Records` (`perfy_wire::records`,
 filled by `perfy-collector` `ipc::records_wire`). Layout in §6.4.
 
@@ -409,22 +425,8 @@ filled by `perfy-collector` `ipc::records_wire`). Layout in §6.4.
   and `record` (option of `at`, the minute's start, at or after `since`, and `mean`, the sum in the series' SI unit as
   a finite f32, saturated). No field of the request is a time: the range comes from the service's clock and the store.
 - A window of protocol 9 connected to a service of protocol 2 to 8 (§2.3) gets `Unsupported` for it and keeps the
-  stepped top of its tiles ([ui.md](ui.md), TILE-SCALE).
-
-- The collector serves them since plan step S6 (history-and-recording-plan §2, review §3.3). `Unavailable` comes
-  only before the host has read its settings at start, and for a change whose write failed (§6.2).
-- Stop recording (`SetRecording{on: false}`, DEC-184), in this order: the file is written, the stop event is queued,
-  the runtime is held (its pending frames stored and flushed, no provider called, [sensors.md](sensors.md) §14),
-  the store is flushed, the broker client drops its connection (the broker then idles its helpers, RS-3, §8), the
-  agents are sent `Shutdown{RecordingStopped}` (§7.2) and PresentMon gets no target (its child and ETW session
-  stop). While stopped: `Status` lists every source as `Disabled{RecordingStopped}`; the inventory thread and the
-  Advice refresh read nothing from the machine (an Advice evaluation uses the stored snapshot and says so); the
-  writer thread keeps running its daily job. A start writes the file, then runs the other steps in reverse (its
-  event is committed with the next frames; the providers restart their deltas at the Release, and the inventory
-  thread takes a snapshot at once); the window that sent it starts the agent (RS-5, DEC-189). A stop persists: a
-  host whose file says stopped starts held, before its pipe serves agents and before the broker client connects
-  (the switch counts as stopped until the file is read, S6-L1). No step of a change waits for room in the writer's
-  queue (BC-2203): an event or policy a full queue refused is sent again from the host loop.
+  stepped top of its tiles ([ui.md](ui.md), TILE-TOP); the window asks it only while Now is shown, at most every
+  30 s and otherwise every 5 minutes, and a time-out is not asked again.
 
 - Subscriptions use a bounded queue per subscriber. A slow subscriber receives `Lagged` and never blocks the
   assembler. Results have no hole or duplicate at the seam between the live ring and the store.

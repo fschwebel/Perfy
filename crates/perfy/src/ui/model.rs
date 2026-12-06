@@ -778,6 +778,12 @@ pub struct Model {
     pub settings: Option<Result<perfy_wire::settings::SettingsReply, SourceError>>,
     /// The latest answer to [`Command::HistorySpan`] (v8, item 219): the oldest data per retention tier.
     pub history_span: Option<Result<perfy_wire::settings::HistorySpan, SourceError>>,
+    /// The latest answer to [`Command::Records`] with the query it answers (v9, item 479, DEC-251): the records that
+    /// set the top of Now's tiles (`pages::now::tops`); cleared by a new connection.
+    pub records: Option<(
+        perfy_wire::records::RecordsQuery,
+        Result<perfy_wire::records::Records, SourceError>,
+    )>,
     pub lagged_frames: u64,
     /// The UI clock's reading for this frame ([`Model::set_now`]); `None` until the shell sets it.
     now: Option<Timestamp>,
@@ -856,6 +862,7 @@ impl Default for Model {
             advice_status: None,
             settings: None,
             history_span: None,
+            records: None,
             lagged_frames: 0,
             now: None,
             connected_at: None,
@@ -955,6 +962,8 @@ impl Model {
                 self.settings = None;
                 // Security review of 219, L1: a span of another connection's store never judges a shortening.
                 self.history_span = None;
+                // Item 479: the records of another connection's store never set a tile's top.
+                self.records = None;
                 // A new connection replays the live ring from its start, except after a busy spell, where the
                 // values received so far stay (the replay adds only the frames after the latest).
                 if !was_busy {
@@ -1022,6 +1031,7 @@ impl Model {
             Event::AdviceStatus(a) => self.advice_status = Some(a),
             Event::Settings(s) => self.settings = Some(s),
             Event::HistorySpan(s) => self.history_span = Some(s),
+            Event::Records { query, result } => self.records = Some((query, result)),
             // A change answers with the settings after it; a refused change leaves the last answer (the window says
             // why under the card, `App::poll`).
             Event::SettingsChanged { change, result } => {

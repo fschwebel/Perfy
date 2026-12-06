@@ -340,7 +340,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the newest at the right edge, and nothing older is drawn or counted in the scale; the live ring stays 15 minutes for
   the cards' minimum and maximum, Measurements' live tail and the tile's statistics. A gap breaks the area: more
   than 2.5 times the usual spacing between samples (the median), a reset, or values that are not usable. It has no
-  mid-scale line, no "15 min" or "now" label, no scale label and no hover text. The fill is the text
+  mid-scale line, no "15 min" or "now" label, no hover text, and no scale label other than the top of the tiles
+  without a known maximum (TILE-TOP, below). The fill is the text
   colour at 25 % opacity (the warning and error colours at 22 % where a limit applies, from 80 % and 95 % of it, half
   as opaque while the values are not current). The texts of a tile use the strong text colour and a brighter weak grey
   (176 dark, 70 light) so that, where the area is at its highest, body, weak and strong text keep 4.5:1 (WCAG),
@@ -362,6 +363,37 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the lower step. Temperatures are not zero-based: from the minimum floored to a multiple of 10 °C to the maximum
   ceiled to one, at least 10 °C apart. A series with a negative value gets the symmetric stepped range. Measurements'
   charts have labelled axes and keep their own bounds (UIR-15, UIR-16). Tests: `widgets::tile`.
+  The tiles without a known maximum have a top of their own (TILE-TOP, DEC-251, item 479; `pages::now::tops`), so
+  that a tile's full height means something one can read:
+  - Frames: the highest refresh rate the display that shows the game advertises (its EDID facts
+    `display.<n>.refresh_rates` and `display.<n>.vrr`, read as the GAME advice reads them, `n` being the per-second
+    `session.display.index`, display 0 without a valid index), at least 120 Hz, so that a 60 Hz display reads at half
+    height; 120 Hz without any display fact. Frames faster than the top are drawn at the top.
+  - Storage (while it charts an SSD's rate, DEC-182), Network and Power: the highest 1-minute mean since the
+    component last changed, and at least the stepped top of the last 5 minutes, so that the live chart never clips.
+    The service answers it from its minute rollups (`QueryRecords`, [ipc.md](ipc.md) §6.3, protocol 9; a minute counts
+    from 30 s of samples, so one second of a burst never sets a record; at most the last 366 days). The component is
+    known by its newest inventory change event: for Storage the drives (`disk.count`, `disk.<i>.{model,class,bus}`,
+    not their volume letters), for Network the adapters (`net.count`, `net.<i>.{entity,kind,physical,description,
+    speed_max}`, not the name the user gives an interface), for Power the processor and the graphics cards
+    (`cpu.{name,vendor,family,model,stepping}`, `gpu.count`, `gpu.<i>.{device,kind,vram}`, not a driver or the
+    microcode). The series summed minute by minute: Storage, the followed drive's read and write rates; Network, the
+    received rate of every adapter read on this connection; Power, the CPU power the estimate reads (with every other
+    processor's package power) and each graphics card's board power, the record then turned into wall power by the
+    estimate with the rest-of-PC allowance at load.
+  - The window asks the records while Now is shown: at the first frame of a connection, every 5 minutes, and 30 s
+    after the series of a tile or the inventory changed; a time-out is not asked again and does not make the service
+    busy. The answer is kept with the query it answers, and a tile takes it only for its own series. Without one (a
+    service of protocol 2 to 8, a request refused or timed out, a tile whose series changed since) the tile keeps the
+    stepped top.
+  - The top is written discreetly in the tile's corner ("120 Hz", "280 MB/s", "20 kbit/s", "520 W"; node
+    `Summary: <title>: top`): top right, in the tile's weak colour, which keeps 4.5:1 over the fill
+    (`the_chart_keeps_every_text_readable`), at the look's caption size; on the title's first line while the title's
+    longest word fits beside the room of the widest top ("888.8 Mbit/s", kept whatever the text, so that a top that
+    changes never moves the title, the tile or the row, BC-766), else on a line of its own under the title. It never
+    lies on the title, the number or a line, at any width and in both themes. The chart's description gives the same
+    top ("last 5 minutes, scale 0 to 280 MB/s"). Tests: `pages::now::tops`, `ui_tile_top`, `ui_tiles`
+    (`every_text_of_a_tile_lies_on_its_chart`), `ui_now` (`the_summary_tiles_keep_their_shape_as_values_change`).
 - Frames tile without frames (M5.313): "No capture", the reason ("No game in the foreground" while PresentMon runs:
   a game in the background is not captured; "Frame timing is not installed" while PresentMon reports `NotPresent`,
   T4-UI; otherwise the source's state) and, when the 15-minute ring holds one,

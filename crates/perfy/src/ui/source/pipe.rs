@@ -380,6 +380,17 @@ impl DataSource for PipeSource {
     fn set_recording(&mut self, on: bool) -> Result<SettingsReply, SourceError> {
         self.settings_request(Request::SetRecording { on }, "SetRecording")
     }
+
+    fn records(
+        &mut self,
+        query: &perfy_wire::records::RecordsQuery,
+    ) -> Result<perfy_wire::records::Records, SourceError> {
+        let request = Request::QueryRecords(query.clone());
+        match self.request_since(9, request, "the tops of the summary tiles")? {
+            Reply::Records(r) => Ok(r),
+            other => Err(unexpected("QueryRecords", &other)),
+        }
+    }
 }
 
 impl PipeSource {
@@ -716,6 +727,35 @@ mod tests {
                 e.detail
             );
         }
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    /// Item 479: over protocol 8 the records request says that the service is older without reaching it; the
+    /// connection stays usable (the tiles keep their stepped top).
+    #[test]
+    fn os_an_older_service_is_sent_no_records_request() {
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, 8);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, 8);
+        let query = perfy_wire::records::RecordsQuery {
+            groups: vec![perfy_wire::records::RecordGroup {
+                component: perfy_wire::records::Component::NetworkAdapters,
+                ids: vec![perfy_model::identity::SeriesId(1)],
+            }],
+        };
+        let e = s.records(&query).expect_err("no records over protocol 8");
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert!(
+            e.detail.contains("the tops of the summary tiles"),
+            "{}",
+            e.detail
+        );
         assert_eq!(
             s.status().expect("still connected").state,
             ServiceState::Running

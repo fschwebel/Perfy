@@ -118,6 +118,15 @@ pub fn event(mut event: Event) -> Event {
         Event::Sessions { result: Ok(r), .. } => sessions(r),
         Event::SessionDetail { result: Ok(r), .. } => timeline(r),
         Event::Settings(Ok(s)) | Event::SettingsChanged { result: Ok(s), .. } => settings(s),
+        Event::Records { result: Ok(r), .. } => {
+            // Both times move the same way, so a record stays at or after its change.
+            for g in &mut r.groups {
+                g.since = g.since.map(time);
+                if let Some(record) = &mut g.record {
+                    record.at = time(record.at);
+                }
+            }
+        }
         _ => {}
     }
     event

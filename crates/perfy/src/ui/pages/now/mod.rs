@@ -22,6 +22,7 @@ mod cpu_card;
 mod power_tile;
 mod strip;
 mod summary;
+pub mod tops;
 
 pub use cards::{
     AGENT_SOURCES, BOARD_CHECKED, BOARD_UNCHECKED, BUS_BUSY, EXPECTED, Expected, GONE_HOVER,
@@ -197,6 +198,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     pause_row(ui, app);
     // DEC-144: today's energy for the Power (estimated) tile, asked while a power supply is set.
     power_tile::ask_today(app);
+    // DEC-251: the records that set the top of the Storage, Network and Power tiles.
+    tops::ask(app);
     // A paused Now draws the values it held; the live model is untouched.
     let held = app.now_pause.take();
     let model = held.as_ref().map_or(&app.model, |p| &*p.model);

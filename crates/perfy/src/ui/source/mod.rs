@@ -490,6 +490,13 @@ pub trait DataSource: Send {
     fn set_recording(&mut self, _on: bool) -> Result<SettingsReply, SourceError> {
         Err(SourceError::new(ErrorKind::Unsupported, NO_SETTINGS))
     }
+    /// The highest 1-minute mean of each group of series since its component last changed (v9, item 479, DEC-251).
+    fn records(
+        &mut self,
+        _query: &perfy_wire::records::RecordsQuery,
+    ) -> Result<perfy_wire::records::Records, SourceError> {
+        unsupported("The tiles' records")
+    }
 }
 
 /// The `Unsupported` answer of a source without the settings requests (a recorded trace, a test double).
@@ -717,6 +724,11 @@ pub enum Event {
     Settings(Result<SettingsReply, SourceError>),
     /// The answer to [`Command::HistorySpan`] (v8).
     HistorySpan(Result<perfy_wire::settings::HistorySpan, SourceError>),
+    /// The answer to [`Command::Records`] (v9, item 479), with the query it answers.
+    Records {
+        query: perfy_wire::records::RecordsQuery,
+        result: Result<perfy_wire::records::Records, SourceError>,
+    },
     /// The answer to [`Command::ChangeSettings`]: the settings after the change, or why it was not made (v7).
     SettingsChanged {
         change: SettingsChange,
@@ -786,6 +798,11 @@ pub enum Command {
     /// A `HistorySpan` request (v8, item 219); the answer comes back as [`Event::HistorySpan`]. A newer one queued
     /// behind it replaces it unsent; its answer, which names no request, answers both.
     HistorySpan,
+    /// A `QueryRecords` request (v9, item 479, DEC-251); the answer comes back as [`Event::Records`] with the query. A
+    /// newer one queued behind it replaces it unsent (only the newest groups matter). A time-out is not retried and
+    /// does not make the service busy: the records only set the top of Now's tiles, which keep their stepped top
+    /// meanwhile, and the window asks again at its next refresh.
+    Records(perfy_wire::records::RecordsQuery),
     /// A `SetRetention` or `SetRecording` request (v7); the answer comes back as [`Event::SettingsChanged`].
     ChangeSettings(SettingsChange),
     /// Drop the connection and connect again at once.

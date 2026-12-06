@@ -403,6 +403,21 @@ impl<S: DataSource> Session<S> {
                         return Duration::ZERO;
                     }
                 }
+                Command::Records(query) => {
+                    if self
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, Command::Records(_)))
+                    {
+                        continue;
+                    }
+                    // Item 479: a decoration of Now's tiles; a time-out is answered as it is (no retry, no busy
+                    // state), and the window asks again at its next refresh.
+                    let result = self.source.records(&query);
+                    if self.answer(now, result, |result| Event::Records { query, result }, out) {
+                        return Duration::ZERO;
+                    }
+                }
                 Command::ChangeSettings(change) => {
                     // A change is asked again after a time-out like a query: both requests set a state, so a
                     // repeated one changes nothing more.
@@ -758,6 +773,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::AdviceStatus => "advice status",
         Command::Settings => "settings",
         Command::HistorySpan => "history span",
+        Command::Records(_) => "records",
         Command::ChangeSettings(_) => "settings change",
         Command::Refresh | Command::Reconnect => REFRESH_KIND,
     }
@@ -806,6 +822,10 @@ fn failed(command: Command, error: &SourceError) -> Option<Event> {
         Command::AdviceStatus => Event::AdviceStatus(e(error)),
         Command::Settings => Event::Settings(e(error)),
         Command::HistorySpan => Event::HistorySpan(e(error)),
+        Command::Records(query) => Event::Records {
+            query,
+            result: e(error),
+        },
         Command::ChangeSettings(change) => Event::SettingsChanged {
             change,
             result: e(error),
@@ -1604,6 +1624,17 @@ mod tests {
         ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
             self.inner.compare(r)
         }
+        fn records(
+            &mut self,
+            q: &perfy_wire::records::RecordsQuery,
+        ) -> Result<perfy_wire::records::Records, SourceError> {
+            self.asked += 1;
+            if self.queries > 0 {
+                self.queries -= 1;
+                return timeout();
+            }
+            self.inner.records(q)
+        }
     }
 
     fn sluggish(queries: usize, connects: usize) -> Session<Sluggish> {
@@ -1636,6 +1667,40 @@ mod tests {
         let mut out = Vec::new();
         session.pump(now, Duration::ZERO, &mut out);
         out
+    }
+
+    /// Item 479: a records query that times out is answered as it is: not asked again, the service not made busy and
+    /// the pipe kept; the window asks again at its next refresh.
+    #[test]
+    fn a_records_query_that_times_out_is_not_retried_and_does_not_make_the_service_busy() {
+        let mut session = sluggish(1, 0);
+        let query = perfy_wire::records::RecordsQuery {
+            groups: vec![perfy_wire::records::RecordGroup {
+                component: perfy_wire::records::Component::NetworkAdapters,
+                ids: vec![perfy_model::identity::SeriesId(1)],
+            }],
+        };
+        session.push_command(Command::Records(query.clone()));
+        let out = events(&mut session, Duration::from_secs(10));
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                Event::Records { query: q, result: Err(err) } if *q == query && err.kind == ErrorKind::Timeout
+            )),
+            "{out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, Event::Busy { .. } | Event::Disconnected { .. })),
+            "{out:?}"
+        );
+        assert!(session.is_connected());
+        let later = events(&mut session, Duration::from_secs(20));
+        assert!(
+            !later.iter().any(|e| matches!(e, Event::Records { .. })),
+            "{later:?}"
+        );
+        assert_eq!(session.source().asked, 1, "asked once");
     }
 
     /// BUSY-BANNER: a query that times out is not a lost connection. The session says the service is busy, keeps the

@@ -418,6 +418,8 @@ pub struct App {
     /// The inputs of the estimated power over the local day so far, for the energy of today on the Power (estimated)
     /// tile of Now (DEC-144).
     pub(crate) now_power: crate::ui::power::Asked,
+    /// When the records that set the top of Now's tiles were last asked on this connection (item 479, DEC-251).
+    pub(crate) now_records: pages::now::tops::Asked,
     pub(crate) local: Box<dyn crate::ui::local::Local>,
     /// The local facts, read when Components or About first shows and on "Check again".
     pub(crate) local_facts: Option<crate::ui::local::LocalFacts>,
@@ -532,6 +534,7 @@ impl App {
             timelines: pages::timeline::cache::TimelineCache::default(),
             sessions: pages::sessions::SessionsState::default(),
             now_power: crate::ui::power::Asked::default(),
+            now_records: pages::now::tops::Asked::default(),
             local: config.local,
             local_facts: None,
             agent_note: None,
@@ -739,6 +742,7 @@ impl App {
                 // is waited for.
                 self.settings_asked = None;
                 self.span_asked = None;
+                self.now_records = pages::now::tops::Asked::default();
                 self.recording.reset();
             }
             // BC-761: no page sees a time that its arithmetic could overflow on.
@@ -1016,9 +1020,11 @@ impl App {
             return;
         }
         self.send(Command::Refresh);
-        // The history and recording settings are asked again at the end of this frame's poll.
+        // The history and recording settings are asked again at the end of this frame's poll, the tiles' records
+        // by Now.
         self.settings_asked = None;
         self.span_asked = None;
+        self.now_records = pages::now::tops::Asked::default();
         if self.page == Page::Advice && !self.advice.is_pending() {
             // The page requests again when it holds no answer.
             self.advice = pages::advice::AdviceState::default();
@@ -1287,6 +1293,7 @@ impl App {
             self.timelines = pages::timeline::cache::TimelineCache::default();
             self.sessions = pages::sessions::SessionsState::default();
             self.now_power = crate::ui::power::Asked::default();
+            self.now_records = pages::now::tops::Asked::default();
             self.recording.reset();
             self.settings_asked = None;
             self.span_asked = None;

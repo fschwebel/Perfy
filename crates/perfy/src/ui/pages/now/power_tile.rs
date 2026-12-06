@@ -353,7 +353,9 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
             None => format!("{assumed}."),
         });
     }
-    with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None)
+    let t = with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None);
+    // DEC-251: the top is the highest 1-minute mean of the CPU and graphics power since they last changed.
+    super::tops::power(t, model, profile, &psu)
 }
 
 #[cfg(test)]

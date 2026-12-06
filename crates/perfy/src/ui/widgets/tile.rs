@@ -13,7 +13,10 @@
 //! every text keeps 4.5:1. A gap in the samples breaks the area. The scale moves only in steps
 //! (TILE-SCALE, [`sparkline_range`]): ratios 0-100 %, a limit 0 to the limit, temperatures between multiples of
 //! 10 °C, other values from 0 to the 1, 2, 5 x 10^n step above the window's maximum, so that the area already drawn
-//! keeps its height when time passes. A tile with a limit (memory against its total) fills in the warning and error
+//! keeps its height when time passes; the tiles without a known maximum get a top of their own
+//! (`pages::now::tops`, DEC-251), written discreetly in the tile's corner ([`Tile::corner`]): top right, on the
+//! title's first line when the title's longest word still fits beside it, else on a line of its own under the title,
+//! so that it never overlaps the title or the number. A tile with a limit (memory against its total) fills in the warning and error
 //! colours what passes 80 % and 95 % of it. The chart has no text and no hover: its description ("last 5 minutes,
 //! scale 0 to 20 kbit/s") is an AccessKit node named `Summary: <title>: chart` and its statistics ("15 min: min x,
 //! max y, mean z, last at HH:mm:ss", over the whole 15-minute ring, as the cards' columns) are in the tile's hover text and a node named
@@ -109,6 +112,10 @@ pub struct Tile {
     /// What a click does, when it is not to show the tile's card: the click target's accessible name and the first
     /// line of its hover text ("Open Settings, Power supply"). `None`: `Show the <title> card`.
     pub open: Option<String>,
+    /// The top of the chart written in the tile's corner ("120 Hz", "280 MB/s"; DEC-251), in the weak colour and the
+    /// look's caption size; `None` for a tile whose top needs no words (a ratio's 100 %, a limit). An AccessKit node
+    /// named `Summary: <title>: top` ([`corner_name`]).
+    pub corner: Option<String>,
 }
 
 /// The span a tile's chart covers, µs (TILE-SPAN): the last 5 minutes up to the latest tick, 300 one-second samples at
@@ -133,6 +140,24 @@ pub fn trend_name(title: &str) -> String {
 /// The accessible name of a tile's chart: `Summary: CPU: chart`; its value is "last 5 minutes, scale 0 to 20 kbit/s".
 pub fn chart_name(title: &str) -> String {
     format!("{}: chart", accessible_name(title))
+}
+
+/// The accessible name of a tile's corner, the top of its chart: `Summary: Network: top`.
+pub fn corner_name(title: &str) -> String {
+    format!("{}: top", accessible_name(title))
+}
+
+/// The room between the title and the corner, points.
+pub const CORNER_GAP: f32 = 6.0;
+
+/// The widest top a corner writes, whose width the corner keeps whatever its text (a 1, 2, 5 step or a record has at
+/// most three digits and one decimal before its unit steps up; `kbit/s` and `Mbit/s` are the longest units).
+pub const CORNER_TEMPLATE: &str = "888.8\u{a0}Mbit/s";
+
+/// The colour of a tile's corner: the tile's weak text colour, which keeps 4.5:1 over the chart's fill
+/// (`the_chart_keeps_every_text_readable`).
+pub fn corner_colour(visuals: &egui::Visuals) -> Color32 {
+    tile_text_colours(visuals).1
 }
 
 /// The chart's description for screen readers.
@@ -594,14 +619,7 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
     // digit changes the height only where the text no longer fits them (BC-766). The headline is never cut: it takes
     // a smaller step of the headline font (TILE-2).
     // DEC-177 (2): the title in the medium weight and the weak colour, the number above everything else.
-    content.add(
-        egui::Label::new(
-            RichText::new(&tile.title)
-                .family(crate::ui::fonts::medium_in(content.ctx()))
-                .color(weak),
-        )
-        .wrap(),
-    );
+    title_and_corner(content, tile, width, weak);
     headline(content, tile, &name, width);
     for s in &tile.secondary {
         let named = format!("{name}: {}", s.name);
@@ -653,6 +671,92 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
         top,
         natural,
     }
+}
+
+/// The title of `tile` and, with a [`Tile::corner`], the top of its chart in the corner (DEC-251): on the title's first
+/// line, right-aligned, when the title's longest word fits in the width the corner leaves (the title then wraps in
+/// that width), else on a line of its own under the title, right-aligned. Either way the two never overlap, and the
+/// number below is never reached.
+fn title_and_corner(content: &mut Ui, tile: &Tile, width: f32, weak: Color32) {
+    let medium = crate::ui::fonts::medium_in(content.ctx());
+    let title = egui::Label::new(
+        RichText::new(&tile.title)
+            .family(medium.clone())
+            .color(weak),
+    )
+    .wrap();
+    let Some(text) = &tile.corner else {
+        content.add(title);
+        return;
+    };
+    let size = crate::ui::look::current(content.ctx()).scale.caption;
+    let corner =
+        content
+            .painter()
+            .layout_no_wrap(text.clone(), egui::FontId::proportional(size), weak);
+    let body = egui::TextStyle::Body.resolve(content.style()).size;
+    let title_font = egui::FontId::new(body, medium);
+    let measure = |s: &str| {
+        content
+            .painter()
+            .layout_no_wrap(s.to_owned(), title_font.clone(), weak)
+            .size()
+    };
+    let longest = tile
+        .title
+        .split_whitespace()
+        .map(|w| measure(w).x)
+        .fold(0.0, f32::max);
+    let row = measure("Ag").y;
+    // BC-766: the corner's room is that of the widest top it writes, so that a top that changes with the values never
+    // moves the title's wrapping, the tile's height or the corner's place; a wider text (an absurd value) takes its
+    // own width.
+    let reserved = content
+        .painter()
+        .layout_no_wrap(
+            CORNER_TEMPLATE.to_owned(),
+            egui::FontId::proportional(size),
+            weak,
+        )
+        .size()
+        .x
+        .max(corner.size().x);
+    let beside = (width - reserved - CORNER_GAP).max(0.0);
+    let left = content.cursor().left();
+    let room = if longest <= beside {
+        let title_rect = content
+            .scope(|ui| {
+                ui.set_max_width(beside);
+                ui.add(title).rect
+            })
+            .inner;
+        // The corner's line sits on the title's first: its bottom on that line's bottom.
+        Rect::from_min_size(
+            Pos2::new(
+                left + width - reserved,
+                title_rect.top() + (row - corner.size().y).max(0.0),
+            ),
+            vec2(reserved, corner.size().y),
+        )
+    } else {
+        content.add(title);
+        let (rect, _) = content.allocate_exact_size(vec2(width, corner.size().y), Sense::hover());
+        Rect::from_min_size(
+            Pos2::new(rect.right() - reserved, rect.top()),
+            vec2(reserved, corner.size().y),
+        )
+    };
+    // The text right-aligned in its room.
+    let pos = Pos2::new(room.right() - corner.size().x, room.top());
+    content.painter().galley(pos, corner, weak);
+    let name = corner_name(&tile.title);
+    content
+        .interact(room, egui::Id::unique((&name, "node")), Sense::hover())
+        .widget_info(|| {
+            let mut info = WidgetInfo::labeled(Role::Unknown, true, &name);
+            info.current_text_value = Some(text.clone());
+            info
+        });
 }
 
 /// Draws one tile in `ui` and returns its response; `min_height` is the least height of its content.
@@ -738,6 +842,7 @@ mod tests {
             stale: false,
             hover: None,
             open: None,
+            corner: None,
         };
         let harness = Harness::new_ui(|ui| {
             tile(ui, &t, 170.0, 100.0);

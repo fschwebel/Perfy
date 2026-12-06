@@ -174,6 +174,15 @@ impl FormatProfile {
         )
     }
 
+    /// The top of a chart's scale as a tile's corner writes it (DEC-251): the upper end of
+    /// [`FormatProfile::range_compact`] from 0 ("20 kbit/s", "500 W", "283.5 MB/s", "144 Hz").
+    pub fn top_compact(&self, unit: Unit, metric: &str, top: f64) -> String {
+        let s = shown_scale(unit, metric, top.abs());
+        let decimals =
+            resolution_decimals(metric, s.factor).map_or(s.decimals, |d| d.min(s.decimals));
+        unit_or_bare(&self.compact(top * s.factor, decimals), s.symbol)
+    }
+
     /// `v` with at most `decimals` decimals, fewer when the value is exact without them.
     fn compact(&self, v: f64, decimals: usize) -> String {
         let mut d = decimals;

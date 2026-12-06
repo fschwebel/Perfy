@@ -133,10 +133,12 @@ fn the_chart_keeps_every_text_readable() {
         let h = now_page(look);
         let visuals = h.ctx.style_of(h.ctx.theme()).visuals.clone();
         let (body, weak) = tile::tile_text_colours(&visuals);
+        // DEC-251: the top written in the corner of the Frames, Storage, Network and Power tiles.
         let texts = [
             ("body", body),
             ("weak", weak),
             ("strong", visuals.strong_text_color()),
+            ("corner", tile::corner_colour(&visuals)),
         ];
         for under in [visuals.panel_fill, visuals.window_fill] {
             for level in [Level::Normal, Level::Warn, Level::Error] {
