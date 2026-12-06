@@ -9,8 +9,8 @@
 //! and on request (resume, device change), and hands each snapshot to the store, which keeps it only when its
 //! facts changed and writes a change event per key.
 //!
-//! Privacy: no serial number (the EDID and SMBIOS serial fields are never read), no SID of a local or domain account, no
-//! user name (user-profile folders in PATH entries are written `X:\Users\<user>\...`), and never the content
+//! Privacy: no serial number (the EDID and SMBIOS serial fields are never read), no SID of a local, domain or
+//! Microsoft Entra ID account, no user name (user-profile folders in PATH entries are written `X:\Users\<user>\...`), and never the content
 //! of `.wslconfig`, only its SHA-256.
 
 #![deny(
@@ -1278,7 +1278,9 @@ impl ParentAcl {
 }
 
 /// A SID as text for the inventory: well-known names for the usual trustees, a placeholder for the SIDs of
-/// local and domain accounts (identifiers), the SID itself otherwise.
+/// local, domain and Microsoft Entra ID accounts (identifiers), the SID itself otherwise. Item 447 (BC-3258): an
+/// Entra ID account's SID (`S-1-12-1-`, a reader Perfy supports) was written as such into the PATH facts and
+/// shown in D8's steps; it takes the placeholder of the other accounts, whose wording the analyzer matches.
 pub fn trustee(sid: &str) -> String {
     match sid {
         "S-1-1-0" => "Everyone".to_owned(),
@@ -1288,9 +1290,38 @@ pub fn trustee(sid: &str) -> String {
         "S-1-5-4" => "Interactive".to_owned(),
         "S-1-3-0" => "Creator Owner".to_owned(),
         "S-1-15-2-1" => "All Application Packages".to_owned(),
-        s if s.starts_with("S-1-5-21-") => "a local or domain account".to_owned(),
-        s => s.to_owned(),
+        s if s.starts_with("S-1-5-21-") || s.starts_with("S-1-12-1-") => {
+            "a local or domain account".to_owned()
+        }
+        s if names_no_one(s) => s.to_owned(),
+        _ => OTHER_ACCOUNT.to_owned(),
     }
+}
+
+/// The trustee text of a SID that may identify someone or something and has no name above.
+pub const OTHER_ACCOUNT: &str = "an account Perfy does not name";
+
+/// Whether a SID names no one and is kept as it is (security review of item 447, F2: the rule listed the
+/// personal SIDs and kept every other, so a virtual machine's `S-1-5-83-1-<GUID>`, a logon session's
+/// `S-1-5-5-X-Y` or a Microsoft account's `S-1-11-96-...` was stored): built-in groups (`S-1-5-32-`), service
+/// SIDs (`S-1-5-80-`, a hash of a service's name), app package and capability SIDs (`S-1-15-`), integrity
+/// labels (`S-1-16-`), the world, local and creator authorities (`S-1-1-`, `S-1-2-`, `S-1-3-`) and the
+/// well-known NT accounts of one sub-authority (`S-1-5-18`, `S-1-5-19`).
+fn names_no_one(sid: &str) -> bool {
+    [
+        "S-1-5-32-",
+        "S-1-5-80-",
+        "S-1-15-",
+        "S-1-16-",
+        "S-1-1-",
+        "S-1-2-",
+        "S-1-3-",
+    ]
+    .iter()
+    .any(|p| sid.starts_with(p))
+        || sid
+            .strip_prefix("S-1-5-")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The verdict of the admin-only policy on a parsed descriptor.

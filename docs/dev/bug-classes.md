@@ -17183,3 +17183,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 447): `netpath::classify` (fixed). Checked, not affected: the broker's settings
   (`plain_syntax`: a drive letter first, no `.`, `..` or component ending in a blank or a dot) and the helper's
   folder check; the inventory's PATH entries, trimmed before the check and opened as trimmed.
+
+### BC-3258 One kind of user account left out of an account rule
+
+- **Class**: a rule written for user accounts names only the SID prefix of local and domain accounts
+  (`S-1-5-21-`), while Perfy also serves Microsoft Entra ID accounts (`S-1-12-1-`, `READER_PREFIXES`), so an Entra
+  account falls into the branch meant for other principals.
+- **Seen in**: item 447 (code review 2026-12-06): the inventory's `trustee` wrote an Entra account's SID as such into
+  the PATH facts (`owner S-1-12-1-...`), which the store keeps and D8's steps showed, where a local account reads "a
+  local or domain account"; the module promises no account SID.
+- **Search**: `rg -n '"S-1-5-21-"' crates --type rust`; each rule about user accounts lists both prefixes.
+- **Prevention**: the account prefixes of `perfy-broker` `setup::jobs::READER_PREFIXES` in every account rule; the
+  inventory keeps a SID as it is only when it names no one (`names_no_one`: built-in groups, service, package and
+  capability SIDs, integrity labels, well-known accounts), every other takes a placeholder (security review of item
+  447, F2: a virtual machine's or a logon session's SID).
+- **Regression test**: `perfy-collect` `inventory::tests` `trustees_of_accounts_are_never_written_as_sids` (an
+  Entra SID).
+- **Instances**: 2026-12-06 (item 447): `inventory::trustee` (fixed). Checked, not affected: the agent's preflight,
+  the broker's reader check, the pipe SDDL and `vendor` (both prefixes); the window's built-in Administrator test
+  (`S-1-5-21-...-500` only, by definition).

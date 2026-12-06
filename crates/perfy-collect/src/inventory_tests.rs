@@ -1054,7 +1054,29 @@ fn a_driver_image_read_during_another_still_reads_the_image() {
 fn trustees_of_accounts_are_never_written_as_sids() {
     assert_eq!(trustee("S-1-5-11"), "Authenticated Users");
     assert_eq!(trustee("S-1-5-21-1-2-3-1001"), "a local or domain account");
+    // Item 447 (BC-3258): a Microsoft Entra ID account.
+    assert_eq!(
+        trustee("S-1-12-1-1234567890-1234567890-1234567890-1234567890"),
+        "a local or domain account"
+    );
     assert_eq!(trustee("S-1-5-80-123"), "S-1-5-80-123");
+    // Security review of item 447 (F2): only SIDs that name no one are kept as they are.
+    for kept in [
+        "S-1-5-32-544",
+        "S-1-5-18",
+        "S-1-15-3-1024-1",
+        "S-1-16-12288",
+        "S-1-3-1",
+    ] {
+        assert_eq!(trustee(kept), kept);
+    }
+    for personal in [
+        "S-1-5-83-1-1234567890-1234567890-1234567890-1234567890",
+        "S-1-5-5-0-123456",
+        "S-1-11-96-3623454863-58364-18864-2661722203-1597581903-1234567890-1234567890",
+    ] {
+        assert_eq!(trustee(personal), OTHER_ACCOUNT, "{personal}");
+    }
     assert_eq!(
         acl_of(Err(secdesc::AclProblem::OwnerNotTrusted(Some(
             "S-1-5-21-1-2-3-1001".to_owned()
