@@ -189,21 +189,16 @@ pub(super) struct GameRate<'a> {
     pub display: Option<usize>,
 }
 
-/// The most displays the inventory lists (`display.0` to `display.15`, as the agent's report lists at most 16).
-const MAX_LISTED_DISPLAYS: u64 = 16;
-
-/// Item 483: the index in the current inventory of the listed display (below `display.count`) whose monitor is
-/// `monitor` (`display.<n>.monitor`); the first one for two monitors of one model, which share their EDID facts.
-/// `None` when no listed display has that monitor (it was disconnected, or the inventory lists no display).
+/// Item 483: the index in the current inventory of the listed display (below `display.count`, read as the classifier
+/// and the collector read it, `crate::mapper::listed_displays`, R483-F5) whose monitor is `monitor`
+/// (`display.<n>.monitor`); the first one for two monitors of one model, which share their EDID facts. `None` when no
+/// listed display has that monitor (it was disconnected, or the inventory lists no display).
 fn listed_monitor(ctx: &Ctx<'_>, monitor: &str) -> Option<usize> {
     let count = ctx
         .inv()
         .get("display.count")
-        .and_then(value::count)?
-        .min(MAX_LISTED_DISPLAYS);
-    (0..count)
-        .find(|n| ctx.inv().get(&format!("display.{n}.monitor")) == Some(monitor))
-        .and_then(|n| usize::try_from(n).ok())
+        .and_then(crate::mapper::listed_displays)?;
+    (0..count).find(|n| ctx.inv().get(&format!("display.{n}.monitor")) == Some(monitor))
 }
 
 /// Items 466 and 483: the inventory display the GAME items read: the display of the monitor that showed the game in

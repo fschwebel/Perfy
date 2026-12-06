@@ -383,6 +383,19 @@ impl StoreView {
         Ok(crate::inventory::history_with(&self.conn, from, to, f)?)
     }
 
+    /// [`StoreView::inventory_history_with`] that keeps the newest rows of a range with more than
+    /// `MAX_HISTORY` of them ([`crate::inventory::history_newest_with`], R483-F3).
+    pub fn inventory_history_newest_with<T>(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        f: impl FnMut(perfy_model::inventory::Snapshot) -> T,
+    ) -> Result<crate::inventory::HistoryRead<T>, ViewError> {
+        Ok(crate::inventory::history_newest_with(
+            &self.conn, from, to, f,
+        )?)
+    }
+
     /// The number of stored inventory snapshots and the time of the last one.
     pub fn inventory_summary(&self) -> Result<(u64, Option<Timestamp>), ViewError> {
         Ok(crate::inventory::summary(&self.conn)?)

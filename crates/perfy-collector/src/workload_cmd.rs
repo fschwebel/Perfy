@@ -1724,17 +1724,31 @@ fn most_seconds(seconds: &BTreeMap<Option<usize>, u64>) -> Option<Option<usize>>
 
 /// Item 483: the monitors of an inventory snapshot's display list, by index: `display.<n>.monitor` (the EDID's
 /// manufacturer and product code, `perfy_collect::inventory::display_items`) of each listed display, below
-/// `display.count` and at most 16 (`perfy_analyze::mapper::MAX_DISPLAYS`, the indices an agent reports); `None` for a
-/// display without one (no EDID, one that does not parse or could not be read). Empty without a valid count.
+/// `display.count` (read as the classifier reads it, `perfy_analyze::mapper::listed_displays`: at most 16, the indices
+/// an agent reports); `None` for a display without one (no EDID, one that does not parse or could not be read). Empty
+/// without a valid count.
 fn snapshot_monitors(s: &perfy_model::inventory::Snapshot) -> Vec<Option<String>> {
     let count = s
         .get("display.count")
-        .and_then(|c| c.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(perfy_analyze::mapper::MAX_DISPLAYS);
+        .and_then(perfy_analyze::mapper::listed_displays)
+        .unwrap_or(0);
     (0..count)
         .map(|n| s.get(&format!("display.{n}.monitor")).map(str::to_owned))
         .collect()
+}
+
+/// Item 483 (review R483-F3): what the scan of the GAME seconds read of the inventory's display lists, named in the
+/// Advice Inputs paragraph ([`notes_lines`]) when it leaves the displays of some GAME seconds unidentified.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DisplaysRead {
+    /// The inventory's history did not read (an interrupted read ends the scan instead): every display index is
+    /// unidentified, so the GAME items read no display's EDID facts.
+    pub error: Option<String>,
+    /// Snapshots of the window that did not decode, left out: their seconds are resolved in the snapshot before them.
+    pub skipped: u32,
+    /// More snapshots in the window than one read returns: the newest were read, and the GAME seconds before this
+    /// time (the oldest snapshot read; the end of the window when none decoded) are not identified.
+    pub cut_before: Option<Timestamp>,
 }
 
 /// Item 483 (R466-F1): the monitor at each display index of the inventory snapshots in effect over the scanned window.
@@ -1750,45 +1764,67 @@ struct ListedMonitors {
     snapshots: Vec<(i64, Vec<Option<usize>>)>,
     /// The distinct monitors.
     names: Vec<String>,
-    /// The read stopped at `perfy_store::inventory::MAX_HISTORY` rows: from the last snapshot read on, another one may
-    /// be in effect, so those seconds are not resolved.
-    truncated: bool,
+    /// What the read left out, for the Inputs paragraph.
+    read: DisplaysRead,
 }
 
 impl ListedMonitors {
-    /// From a read of the snapshots in effect over the window (each mapped by [`snapshot_monitors`]); a read with a
-    /// row that does not decode resolves nothing (a snapshot in effect is missing, and where is not known).
+    /// From a read of the snapshots in effect over the window, the newest kept when there are too many
+    /// (`perfy_store::inventory::history_newest_with`, each mapped by [`snapshot_monitors`]), ending at `to`. A row that
+    /// does not decode is left out and counted (R483-F3: it made every display unidentified). Each monitor is looked up
+    /// in a map (R483-F2: a list scan cost up to about 10^8 comparisons over 1000 snapshots of 16 displays).
     fn new(
         read: perfy_store::inventory::HistoryRead<(i64, Vec<Option<String>>)>,
+        to: Timestamp,
     ) -> ListedMonitors {
         let mut out = ListedMonitors {
-            truncated: read.truncated,
+            read: DisplaysRead {
+                skipped: read.skipped,
+                cut_before: read.truncated.then(|| {
+                    read.within
+                        .first()
+                        .map_or(to, |(at, _)| Timestamp::from_micros(*at))
+                }),
+                error: None,
+            },
             ..ListedMonitors::default()
         };
-        if read.skipped > 0 {
-            return out;
-        }
+        let mut ids: BTreeMap<String, usize> = BTreeMap::new();
         for (at, monitors) in read.before.into_iter().chain(read.within) {
-            let ids = monitors
+            let listed = monitors
                 .into_iter()
                 .map(|m| {
-                    m.map(|m| match out.names.iter().position(|n| *n == m) {
-                        Some(i) => i,
+                    m.map(|m| match ids.get(&m) {
+                        Some(&i) => i,
                         None => {
+                            let i = out.names.len();
+                            ids.insert(m.clone(), i);
                             out.names.push(m);
-                            out.names.len().saturating_sub(1)
+                            i
                         }
                     })
                 })
                 .collect();
-            out.snapshots.push((at, ids));
+            out.snapshots.push((at, listed));
         }
         out
     }
 
+    /// No snapshot read: every display unidentified, and why (R483-F3).
+    fn unread(error: String) -> ListedMonitors {
+        ListedMonitors {
+            read: DisplaysRead {
+                error: Some(error),
+                ..DisplaysRead::default()
+            },
+            ..ListedMonitors::default()
+        }
+    }
+
     /// The monitor (its index in `names`) at display `index` of the snapshot in effect at `t` µs, the last one taken at
     /// or before it; `cursor` is that snapshot's place in `snapshots`, moved forward as `t` grows (the seconds are
-    /// scanned in time order). `None` when no snapshot is known to be in effect or it names no monitor at `index`.
+    /// scanned in time order). `None` when no snapshot read is in effect (before the first one: none was stored, or the
+    /// read kept only the newest) or it names no monitor at `index`.
     fn at(&self, cursor: &mut usize, t: i64, index: u8) -> Option<usize> {
         while self
             .snapshots
@@ -1798,8 +1834,7 @@ impl ListedMonitors {
             *cursor = cursor.saturating_add(1);
         }
         let (at, monitors) = self.snapshots.get(*cursor)?;
-        let last = cursor.saturating_add(1) >= self.snapshots.len();
-        if *at > t || (self.truncated && last) {
+        if *at > t {
             return None;
         }
         monitors.get(usize::from(index)).copied().flatten()
@@ -1817,8 +1852,9 @@ impl ListedMonitors {
 /// GAME session, also the display that showed the game in most of its GAME seconds with a valid
 /// `session.display.index` ([`display_index`], [`most_seconds`]); item 483: as the monitor at that index in the
 /// inventory snapshot in effect at each second ([`ListedMonitors`]), [`ShownOn::Unidentified`] when that snapshot names
-/// none (an inventory that cannot be read names none). Without the label series nothing is read; a missing
-/// `session.display.refresh`, `session.display.index` or `power.ac` series reads as no value.
+/// none (an inventory that cannot be read names none), with what that read left out ([`DisplaysRead`], for the Inputs
+/// paragraph). Without the label series nothing is read; a missing `session.display.refresh`, `session.display.index`
+/// or `power.ac` series reads as no value.
 pub(crate) fn game_seconds(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -1826,13 +1862,13 @@ pub(crate) fn game_seconds(
     game_days: &BTreeSet<Date>,
     from: Timestamp,
     to: Timestamp,
-) -> Result<GameSeconds, String> {
+) -> Result<(GameSeconds, DisplaysRead), String> {
     let sys = EntityKey::system();
     let (Some(ws), Some(ss)) = (
         find(entries, "label.workload", sys.as_str()),
         find(entries, "label.state", sys.as_str()),
     ) else {
-        return Ok(GameSeconds::default());
+        return Ok((GameSeconds::default(), DisplaysRead::default()));
     };
     let tags_e = find(entries, "label.tags", sys.as_str());
     let head_e = find(entries, "label.headroom", sys.as_str());
@@ -1858,14 +1894,16 @@ pub(crate) fn game_seconds(
     // Item 483: the monitors of the snapshots in effect, read only with display readings to resolve. An inventory
     // that cannot be read leaves every display unidentified (an interrupted read ends the scan, BC-975).
     let monitors = if index_e.is_some() && !games.is_empty() {
-        match view
-            .inventory_history_with(from, to, |s| (s.taken_at.micros(), snapshot_monitors(&s)))
-        {
-            Ok(read) => ListedMonitors::new(read),
+        // R483-F3: the newest snapshots when the window holds more than one read returns (the latest games count
+        // most), and a read error named in the Inputs paragraph.
+        match view.inventory_history_newest_with(from, to, |s| {
+            (s.taken_at.micros(), snapshot_monitors(&s))
+        }) {
+            Ok(read) => ListedMonitors::new(read, to),
             Err(e) if perfy_store::interrupt::interrupted() => {
                 return Err(format!("inventory: {e}"));
             }
-            Err(_) => ListedMonitors::default(),
+            Err(e) => ListedMonitors::unread(e.to_string()),
         }
     } else {
         ListedMonitors::default()
@@ -1990,7 +2028,7 @@ pub(crate) fn game_seconds(
             })
         })
         .collect();
-    Ok(out)
+    Ok((out, monitors.read))
 }
 
 /// The series of `metric` on the discrete GPUs (inventory `gpu.N.kind`; every GPU when the inventory names none).
@@ -2594,6 +2632,8 @@ pub(crate) struct ReadNotes {
     /// Item 408: the error that ended the scan of the GAME seconds ([`game_seconds`]); the GAME items then read the
     /// preferred display mode and no power source, as for older data.
     pub game_seconds_error: Option<String>,
+    /// Item 483 (R483-F3): what that scan read of the inventory's display lists, when it left displays unidentified.
+    pub game_displays: DisplaysRead,
 }
 
 /// The Inputs line of the cool-start clock (DEC-152): what it read and what it learned; empty after a read error
@@ -2702,6 +2742,32 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
     if let Some(e) = &n.game_seconds_error {
         out.push_str(&format!(
             "  GAME seconds (refresh rate Windows ran, power source, headroom per game): read error ({e})\n"
+        ));
+    }
+    // Item 483 (R483-F3): why the monitor of a game's display is not known, so its EDID facts are not read.
+    let d = &n.game_displays;
+    if let Some(e) = &d.error {
+        out.push_str(&format!(
+            "  monitors of the games' displays (inventory history): read error ({e}); no display's EDID facts are read \
+             for the games\n"
+        ));
+    }
+    if let Some(at) = d.cut_before {
+        out.push_str(&format!(
+            "  monitors of the games' displays: more than {} inventory snapshots in the window, the newest read; the \
+             displays of the GAME seconds before {} are not identified\n",
+            perfy_store::inventory::MAX_HISTORY,
+            crate::format::utc(at)
+        ));
+    }
+    if d.skipped > 0 {
+        out.push_str(&format!(
+            "  monitors of the games' displays: {} that did not decode left out\n",
+            perfy_analyze::advice::words::count(
+                usize::try_from(d.skipped).unwrap_or(usize::MAX),
+                "inventory snapshot",
+                "inventory snapshots"
+            )
         ));
     }
     let g = &n.game_vram;
@@ -2875,7 +2941,10 @@ pub(crate) fn telemetry_read(
     let game_seconds = match crate::advice_cmd::optional(game_seconds(
         view, &entries, &sessions, &game_days, from, to,
     ))? {
-        Ok(g) => g,
+        Ok((g, displays)) => {
+            notes.game_displays = displays;
+            g
+        }
         Err(e) => {
             notes.game_seconds_error = Some(e);
             GameSeconds::default()

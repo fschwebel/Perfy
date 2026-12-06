@@ -108,7 +108,49 @@ pub fn history_with<T>(
     mut f: impl FnMut(Snapshot) -> T,
 ) -> rusqlite::Result<HistoryRead<T>> {
     let mut skipped = 0u32;
-    let mut before = None;
+    let before = before_with(conn, from, &mut f, &mut skipped)?;
+    let (within, truncated) = within_with(conn, from, to, false, &mut f, &mut skipped)?;
+    Ok(HistoryRead {
+        before,
+        within,
+        truncated,
+        skipped,
+    })
+}
+
+/// [`history_with`] for a reader of the latest data (item 483, review R483-F3): with more than [`MAX_HISTORY`] rows
+/// within the range, the newest ones are read and the oldest left out, and `before` is `None`, since the snapshot in
+/// effect before the oldest row read is one of those left out. `within` is by time as in [`history_with`].
+pub fn history_newest_with<T>(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+    mut f: impl FnMut(Snapshot) -> T,
+) -> rusqlite::Result<HistoryRead<T>> {
+    let mut skipped = 0u32;
+    let (mut within, truncated) = within_with(conn, from, to, true, &mut f, &mut skipped)?;
+    within.reverse();
+    let before = if truncated {
+        None
+    } else {
+        before_with(conn, from, &mut f, &mut skipped)?
+    };
+    Ok(HistoryRead {
+        before,
+        within,
+        truncated,
+        skipped,
+    })
+}
+
+/// The last snapshot taken before `from` that decodes, among the 16 newest rows before it, mapped by `f`; the newer
+/// rows that do not decode are counted in `skipped`.
+fn before_with<T>(
+    conn: &Connection,
+    from: Timestamp,
+    f: &mut impl FnMut(Snapshot) -> T,
+    skipped: &mut u32,
+) -> rusqlite::Result<Option<T>> {
     // The lower bound is i64::MIN: the snapshots before `from`, newest first.
     let mut st = conn.prepare(
         "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT 16",
@@ -117,41 +159,46 @@ pub fn history_with<T>(
     while let Some(row) = rows.next()? {
         let data: Vec<u8> = row.get(1)?;
         match decode(Timestamp::from_micros(row.get(0)?), &data) {
-            Ok(s) => {
-                before = Some(f(s));
-                break;
-            }
-            Err(_) => skipped = skipped.saturating_add(1),
+            Ok(s) => return Ok(Some(f(s))),
+            Err(_) => *skipped = skipped.saturating_add(1),
         }
     }
-    drop(rows);
-    let mut st = conn.prepare(
-        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3",
-    )?;
+    Ok(None)
+}
+
+/// The snapshots taken within `[from, to)`, at most [`MAX_HISTORY`] rows, the oldest first, or the newest first with
+/// `newest`, each mapped by `f` as it is decoded; rows that do not decode are counted in `skipped`. With whether more
+/// rows were stored than read.
+fn within_with<T>(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+    newest: bool,
+    f: &mut impl FnMut(Snapshot) -> T,
+    skipped: &mut u32,
+) -> rusqlite::Result<(Vec<T>, bool)> {
+    let mut st = conn.prepare(if newest {
+        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3"
+    } else {
+        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3"
+    })?;
     // One row more than the limit tells a full read from a read of exactly the limit.
     let limit = i64::try_from(MAX_HISTORY.saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows = st.query((from.micros(), to.micros(), limit))?;
     let mut within = Vec::new();
     let mut read = 0usize;
-    let mut truncated = false;
     while let Some(row) = rows.next()? {
         if read >= MAX_HISTORY {
-            truncated = true;
-            break;
+            return Ok((within, true));
         }
         read = read.saturating_add(1);
         let data: Vec<u8> = row.get(1)?;
         match decode(Timestamp::from_micros(row.get(0)?), &data) {
             Ok(s) => within.push(f(s)),
-            Err(_) => skipped = skipped.saturating_add(1),
+            Err(_) => *skipped = skipped.saturating_add(1),
         }
     }
-    Ok(HistoryRead {
-        before,
-        within,
-        truncated,
-        skipped,
-    })
+    Ok((within, false))
 }
 
 /// The number of stored snapshots and the time of the last one.
@@ -639,6 +686,48 @@ mod tests {
         assert_eq!(
             (read(n + 2), read(n + 1)),
             ((MAX_HISTORY - 1, true, 1), (MAX_HISTORY - 1, false, 1))
+        );
+    }
+
+    /// R483-F3 (item 483): a read of the newest rows keeps the newest `MAX_HISTORY` of the range, by time, and gives no
+    /// snapshot before it when it is cut (the one in effect is among the rows left out); a read that is not cut is the
+    /// same as `history_with`'s, the row before the range included, and a row that does not decode is left out and
+    /// counted. The oldest-first read of the same range keeps the oldest rows.
+    #[test]
+    fn a_newest_history_read_keeps_the_newest_rows() {
+        let dir = TestDir::new("store-inventory-history-newest");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let n = i64::try_from(MAX_HISTORY).expect("limit");
+        raw_rows(
+            &conn,
+            (0..=n + 1).map(|t| (t, (t != 5).then(|| t.to_string()))),
+        );
+        let secs = |s: Snapshot| s.taken_at.micros() / 1_000_000;
+        let range = |to: i64| (Timestamp::from_secs(1), Timestamp::from_secs(to));
+        let (from, to) = range(n + 2);
+        let cut = history_newest_with(&conn, from, to, secs).expect("history");
+        assert_eq!(
+            (
+                cut.before,
+                cut.within.first().copied(),
+                cut.within.last().copied(),
+                cut.within.len(),
+                cut.truncated,
+                cut.skipped
+            ),
+            (None, Some(2), Some(n + 1), MAX_HISTORY - 1, true, 1)
+        );
+        assert!(cut.within.windows(2).all(|w| w[0] < w[1]), "by time");
+        let oldest = history_with(&conn, from, to, secs).expect("history");
+        assert_eq!(
+            (oldest.within.last().copied(), oldest.truncated),
+            (Some(n), true)
+        );
+        let (from, to) = range(n + 1);
+        assert_eq!(
+            history_newest_with(&conn, from, to, secs).expect("history"),
+            history_with(&conn, from, to, secs).expect("history"),
+            "a read that is not cut"
         );
     }
 

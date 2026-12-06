@@ -2589,8 +2589,11 @@ request).
   `label.headroom`, `session.display.refresh`, `session.display.index` and `power.ac` (from 10 s before the day); per
   stored GAME session the median running refresh rate over its seconds with a value in `REFRESH_RANGE`, the monitor
   of most of its seconds (item 466: the display index, a whole number 0-15; item 483: resolved to `display.<n>.monitor`
-  of the inventory snapshot in effect at each second, `inventory_history_with`, unidentified without one; a tie to an
-  identified monitor) and its seconds by power source; the
+  of the inventory snapshot in effect at each second, unidentified without one; a tie to an identified monitor. Review
+  R483: the snapshots are read newest first, `inventory_history_newest_with`, so a window with more than 1000 keeps its
+  latest ones and its older seconds are unidentified; a snapshot that does not decode is left out; each monitor is
+  looked up in a map; and the Inputs paragraph names an inventory read error, the snapshots left out and the time
+  before which seconds are unidentified, `workload_cmd::DisplaysRead`) and its seconds by power source; the
   CAPPED, `ecore_misplaced` and `power` GAME seconds by power source; per game the upper median of `label.headroom`
   over its CAPPED seconds. An optional input: a read error leaves it empty (the items then read the preferred mode and
   no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire
