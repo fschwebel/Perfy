@@ -161,7 +161,9 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
 - Format 2 (HR-1, DEC-248; `crates/perfy/src/cli/hwreport.rs`): the title `# Perfy hardware report` and the header
   line `- Report: hardware, format 2`; a header with the generation time (UTC), the Perfy version, the service's build,
   protocol and uptime, the Windows version and the redaction state; then these sections, each written even when it
-  could not be read, with a sentence that says so:
+  could not be read, with a sentence that says so (item 451: also when the service cannot be reached, each part
+  that needs it reading "Not read: the service is not reachable (...)", exit code 0; the window's Save writes
+  the same text as Copy, connected or not):
   - Hardware support: the card's rows (ui.md §3.8.1). The Network row names the physical adapters by kind and
     description and counts the virtual ones (`Wired: <description>; Wi-Fi: <description>; 13 virtual adapters`),
     never an alias; it reads the aliases only for an inventory of a service that predates these facts. The Board

@@ -1004,6 +1004,19 @@ pub struct Collected {
     pub readings: Result<Vec<SeriesReading>, String>,
 }
 
+impl Collected {
+    /// Item 451: every answer not read, for `why` (the service could not be reached).
+    pub fn unread(why: &str) -> Collected {
+        Collected {
+            status: Err(why.to_owned()),
+            diagnostics: Err(why.to_owned()),
+            series: Err(why.to_owned()),
+            inventory: Err(why.to_owned()),
+            readings: Err(why.to_owned()),
+        }
+    }
+}
+
 /// Connects as a command-line client and asks for `Status`, `Diagnostics` (without `quick_check`), the catalogue and
 /// the inventory; each answer is kept with the display-safe reason it failed. A failed connection is an error.
 pub fn collect(endpoint: &Endpoint) -> Result<Collected, String> {
@@ -1063,11 +1076,15 @@ pub fn collect(endpoint: &Endpoint) -> Result<Collected, String> {
 /// `perfy report --hardware`: the answers, the AMD runtimes and the Windows version, rendered and written like the
 /// advice report (`report::emit`).
 pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
-    let collected = match collect(endpoint) {
-        Ok(c) => c,
+    // Item 451 (review 447, A-04): without the service the report is still written (compatibility.md section 5),
+    // each part it would have read saying so, and the parts read here (runtimes, files, chip IDs, Windows) as
+    // always: a tester whose service fails on unsupported hardware still has them. It exited with one sentence.
+    let (collected, connected) = match collect(endpoint) {
+        Ok(c) => (c, true),
         Err(e) => {
-            eprintln!("perfy report: {}", sanitize::text(&e, 512));
-            return ExitCode::FAILURE;
+            let why = format!("the service is not reachable ({})", sanitize::text(&e, 512));
+            eprintln!("perfy report: {why}; each part of the report that needs it says so");
+            (Collected::unread(&why), false)
         }
     };
     let runtimes = crate::ui::local::amd_runtimes();
@@ -1092,7 +1109,7 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
         runtimes: Some(&runtimes),
         nvml: Some(&nvml),
         windows,
-        connected: true,
+        connected,
         generated: args.generated.unwrap_or_else(super::report::now),
         version: &perfy_model::build::version_text(),
         redactor: redactor.as_ref(),

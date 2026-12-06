@@ -1373,7 +1373,8 @@ fn save_the_report_writes_the_redacted_report_and_shows_its_folder_in_both_theme
 }
 
 /// HW-REPORT-BUTTON: a report that cannot be written says why in words, with the attention dot, and nothing is
-/// written: the service is not connected, or the folder refuses the file. In both themes.
+/// written (the folder refuses the file). Item 451 (review 447, A-04): without a connection the report is saved
+/// as "Copy the report" gives it, saying it is not connected (Save refused it). In both themes.
 #[test]
 fn a_report_that_is_not_saved_says_why_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -1389,11 +1390,14 @@ fn a_report_that_is_not_saved_says_why_in_both_themes() {
         };
         h.run();
         save_the_report(&mut h);
-        assert_eq!(
-            value_of(&h, REPORT_STATUS),
-            perfy::ui::report_save::NOT_CONNECTED
+        let saved = saves.lock().unwrap().clone();
+        assert_eq!(saved.len(), 1, "saved without a connection");
+        assert!(saved[0].1.contains("- Not connected: "), "{}", saved[0].1);
+        assert!(
+            value_of(&h, REPORT_STATUS).starts_with("Saved to Documents\\"),
+            "{}",
+            value_of(&h, REPORT_STATUS)
         );
-        assert!(saves.lock().unwrap().is_empty());
         let mut local = perfy::ui::local::FixedLocal::default();
         local.save = Err("access is denied".to_owned());
         let mut h = on_components_with(this_machine(), local, look);

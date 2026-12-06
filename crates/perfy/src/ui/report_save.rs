@@ -30,10 +30,6 @@ pub const STATUS_NAME: &str = "Report status";
 /// The state line while the report is built.
 pub const WRITING: &str = "Writing the report";
 
-/// The state line without a connection.
-pub const NOT_CONNECTED: &str = "Not saved: the service is not connected, and the report is built from its answers. \
-                                 Try again when the top bar reads \"Service running\".";
-
 /// The state line when the report could not be built.
 pub const NOT_BUILT: &str = "Not saved: the report could not be built.";
 
@@ -275,11 +271,9 @@ pub fn copy(app: &App, ctx: &egui::Context) -> Copied {
 }
 
 /// The click on [`SAVE_REPORT`]: builds the report on a worker thread (the window keeps drawing) and waits for it.
+/// Item 451 (review 447, A-04): also without a connection, as "Copy the report" does: the report says it is not
+/// connected and what it could not read (Save refused while Copy gave the text).
 pub fn start(app: &mut App, ctx: &egui::Context) {
-    if !app.model.is_connected() {
-        app.report = ReportSave::Failed(NOT_CONNECTED.to_owned());
-        return;
-    }
     let generated = app.clock.now_utc();
     let answers = answers(app);
     let text = Pending::default();

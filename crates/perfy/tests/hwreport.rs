@@ -928,7 +928,9 @@ fn os_the_hardware_report_comes_through_the_pipe() {
 }
 
 #[test]
-fn os_without_a_service_the_hardware_report_fails_with_one_sentence() {
+fn os_without_a_service_the_hardware_report_is_written_and_says_so() {
+    // Item 451 (review 447, A-04): the report is written with every heading, each part that needs the service
+    // saying it is not reachable (compatibility.md section 5); it exited 1 with one sentence and no report.
     let out = Command::new(env!("CARGO_BIN_EXE_perfy"))
         .args([
             "report",
@@ -938,10 +940,28 @@ fn os_without_a_service_the_hardware_report_fails_with_one_sentence() {
         ])
         .output()
         .expect("perfy starts");
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(0));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(err.trim_end().lines().count(), 1, "{err}");
-    assert!(err.starts_with("perfy report: "), "{err}");
+    assert!(
+        err.starts_with("perfy report: the service is not reachable"),
+        "{err}"
+    );
     assert!(!err.contains("panicked"), "{err}");
-    assert!(out.stdout.is_empty());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with(perfy::cli::hwreport::TITLE), "{text}");
+    assert!(
+        text.contains("- Not connected: no status received from the service yet."),
+        "{text}"
+    );
+    for heading in [
+        "## Hardware support",
+        "## Sources",
+        "## Readings",
+        "## Vendor runtimes and drivers",
+        "## Inventory",
+    ] {
+        assert!(text.contains(heading), "{heading}: {text}");
+    }
+    assert!(text.contains("the service is not reachable"), "{text}");
 }
