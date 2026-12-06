@@ -659,6 +659,12 @@ fn a_clock_step_seen_by_a_revived_lane_is_reported_once_and_a_second_one_too() {
         }
     }
     assert!(back, "the revived provider samples again");
+    // The loop above advances the clock without waiting for the lanes, so a lane can read the wall clock before an
+    // advance and QPC after it, and measure its next step 1 s off (61 s, in 2 of 10 runs). One reading of both lanes
+    // on a still clock gives each a consistent pair before the step.
+    assert!(h.ticker.wait_for_idle(2, WAIT), "lanes not idle");
+    h.ticker.advance_micros(S);
+    h.frame();
     step_both_lanes(&h, 60 * S);
     // Both lanes sample once more, so that each has seen the first step before the second.
     assert!(h.ticker.wait_for_idle(2, WAIT), "lanes not idle");

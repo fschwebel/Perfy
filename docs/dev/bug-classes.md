@@ -7032,6 +7032,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-10-14: `runtime_fault_tests.rs` revival test (fixed by N5).
   - 2026-11-01: `runtime_fault_tests.rs` hang test of the `power` source (LAP-03; fixed by N4-W2C-01).
+  - 2026-12-06 (item 464's test): `a_clock_step_seen_by_a_revived_lane_is_reported_once_and_a_second_one_too`
+    advanced the clock by 1 s at a time without waiting for the lanes while the provider revived, so a lane
+    could read the wall clock before an advance and QPC after it, and measure the next step as 61 s (2 of 10
+    gate runs; 2 of 320 runs with 24 copies at once). Fixed: both lanes take one reading on a still clock
+    before the step (0 of 320). Also search: every `step_utc_micros` after a loop of `advance_micros` that does
+    not wait for the lanes.
 
 ### BC-1030 A bit mask or code shown as a bare number
 
