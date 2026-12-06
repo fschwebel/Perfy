@@ -38,7 +38,7 @@ use perfy_analyze::advice::workload_rules::{
 };
 use perfy_analyze::inventory::DiskClass;
 use perfy_analyze::label::{State, Tag, Tags};
-use perfy_analyze::mapper::{MachineFacts, disk_model, gpu_device};
+use perfy_analyze::mapper::{MachineFacts, disk_model, display_index, gpu_device};
 use perfy_analyze::record;
 use perfy_analyze::score::ResourceKind;
 use perfy_analyze::signals::{clock_mhz, temperature_limit_c};
@@ -1706,14 +1706,6 @@ fn add_power(split: &mut Option<PowerSplit>, ac: Option<f64>) {
     } else {
         s.battery = s.battery.saturating_add(1);
     }
-}
-
-/// Item 466: a stored `session.display.index` value as an index of the inventory's display list: a whole number in
-/// `perfy_model::metrics::DISPLAY_INDEX_RANGE` (0 to 15); any other value (the store keeps what was written) is none.
-fn display_index(v: f64) -> Option<u8> {
-    (perfy_model::metrics::DISPLAY_INDEX_RANGE.contains(v) && v.fract() == 0.0)
-        .then(|| u8::try_from(v as i64).ok())
-        .flatten()
 }
 
 /// Item 466: the display a session's GAME seconds were shown on most, from its seconds per display; a tie goes to the

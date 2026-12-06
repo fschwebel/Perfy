@@ -36,7 +36,11 @@
 //!   `session.display.refresh` (item 406) gives [`SessionSignals::refresh_hz`], the refresh rate Windows ran the
 //!   display of the foreground window at, when the second has a value inside `perfy_model::metrics::REFRESH_RANGE`
 //!   (the collector stores no value once the agent's report is older than 15 s); the CAPPED tests read it before the
-//!   EDID preferred mode `display.0.mode` (RD-08, item 408, classifier version 18).
+//!   EDID preferred mode (RD-08, item 408, classifier version 18). `session.display.index` (item 466) gives
+//!   [`SessionSignals::display`], the display of the foreground window as its index in the inventory's display list
+//!   ([`display_index`]); the CAPPED tests read that display's preferred mode and VRR flag (`display.<n>.mode`,
+//!   `display.<n>.vrr` of the snapshot in effect), `display.0`'s without a valid index (item 482, classifier version
+//!   20, [`Inventory::display_of`]).
 //!   `session.game_mode` is the user's Game Mode *setting* (DEC-100 item 8), not Game Mode being active, which
 //!   is what [`SessionSignals::game_mode`] means: a setting that is off gives `Some(false)` (Game Mode cannot be
 //!   active), a setting that is on gives `None` (it may or may not be active), so the setting never makes a
@@ -218,6 +222,7 @@ pub const READS: &[(&str, EntityForm)] = &[
     ("session.game_mode", Sys),
     ("session.interactive", Sys),
     ("session.display.refresh", Sys),
+    ("session.display.index", Sys),
 ];
 
 /// The metrics of [`READS`] that only an Intel CPU stores (the broker's IntelMSR reads, cpu-support.md §4.3).
@@ -345,8 +350,10 @@ enum SessionField {
     Interactive,
     /// `session.display.refresh` (item 406, RD-08).
     DisplayRefresh,
+    /// `session.display.index` (item 466, item 482).
+    DisplayIndex,
 }
-const SESSION_FIELDS: usize = 3;
+const SESSION_FIELDS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskField {
@@ -474,6 +481,7 @@ fn field(metric: &str, form: EntityForm) -> Option<Field> {
         ("session.game_mode", Sys) => Field::Session(S::GameModeSetting),
         ("session.interactive", Sys) => Field::Session(S::Interactive),
         ("session.display.refresh", Sys) => Field::Session(S::DisplayRefresh),
+        ("session.display.index", Sys) => Field::Session(S::DisplayIndex),
         _ => return None,
     })
 }
@@ -810,20 +818,26 @@ impl Layout {
                     phy_median_7d_bps: None,
                 })
                 .collect(),
-            display: facts.display,
+            displays: facts.displays.clone(),
             cpu: facts.cpu(),
         }
     }
 }
+
+/// The most displays the inventory's display list holds: the indices of `perfy_model::metrics::DISPLAY_INDEX_RANGE`
+/// (0 to 15), as the agent's report lists at most 16 connected displays.
+pub const MAX_DISPLAYS: usize = 16;
 
 /// Machine facts of the inventory snapshot (sensors.md §12) that the classifier needs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MachineFacts {
     pub gpus: Vec<GpuFact>,
     pub disks: Vec<DiskFact>,
-    /// The first display's preferred refresh rate (its EDID preferred timing, not the rate Windows runs it at, which
-    /// the second's [`SessionSignals::refresh_hz`] gives) and VRR support.
-    pub display: Option<DisplayInfo>,
+    /// Item 482: each listed display's preferred refresh rate (its EDID preferred timing, not the rate Windows runs it
+    /// at, which the second's [`SessionSignals::refresh_hz`] gives) and VRR support, by index (`display.<n>.mode`,
+    /// `display.<n>.vrr`); `None` for a display without a preferred mode that parses. As many as `display.count` says
+    /// (at most [`MAX_DISPLAYS`]), and display 0 also without a count, as before item 482 ([`Inventory::displays`]).
+    pub displays: Vec<Option<DisplayInfo>>,
     /// The L3 size of each CCD entity (`cpu.pkgP.ccdC.l3_bytes`), bytes: the V-Cache CCD is the one with the
     /// strictly largest ([`crate::inventory::vcache_ccd`]).
     pub ccd_l3: Vec<(EntityKey, u64)>,
@@ -927,14 +941,16 @@ impl MachineFacts {
 
     /// Reads the facts from snapshot items: `gpu.N.device` (`VVVV:DDDD`), `gpu.N.kind` (`discrete`,
     /// `integrated`), `gpu.N.dedicated_bytes` (decimal), `gpu.N.hags` (`on`, `off`), `disk.N.model`,
-    /// `disk.N.class` (`nvme`, `ssd`, `hdd`), `display.0.mode` (`<w>x<h> <rate> Hz`), `display.0.vrr`,
-    /// `cpu.pkgP.ccdC.l3_bytes` (decimal), `cpu.vendor`, `cpu.name` and `cpu.pkgP.ccdC.kind` and
+    /// `disk.N.class` (`nvme`, `ssd`, `hdd`), `display.count` (decimal), `display.N.mode` (`<w>x<h> <rate> Hz`),
+    /// `display.N.vrr`, `cpu.pkgP.ccdC.l3_bytes` (decimal), `cpu.vendor`, `cpu.name` and `cpu.pkgP.ccdC.kind` and
     /// `.efficiency_class` (cpu-support.md §5.2). Unknown or malformed values are left out.
     pub fn from_items(items: &[Item]) -> MachineFacts {
         let mut gpus: BTreeMap<u32, GpuFact> = BTreeMap::new();
         let mut disks: BTreeMap<u32, (Option<String>, Option<DiskClass>)> = BTreeMap::new();
-        let mut refresh = None;
-        let mut vrr = None;
+        let mut display_count: Option<usize> = None;
+        // Per display index below MAX_DISPLAYS: the preferred refresh rate and the VRR flag.
+        let mut refresh: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut vrr: BTreeMap<usize, bool> = BTreeMap::new();
         let mut ccd_l3: Vec<(EntityKey, u64)> = Vec::new();
         let mut cpu_vendor = None;
         let mut cpu_name = None;
@@ -986,8 +1002,22 @@ impl MachineFacts {
                         _ => {}
                     }
                 }
-                ["display", "0", "mode"] => refresh = parse_refresh(v),
-                ["display", "0", "vrr"] => vrr = Some(v.ends_with(" Hz")),
+                ["display", "count"] => {
+                    display_count = canonical(v).and_then(|d| d.parse::<usize>().ok());
+                }
+                ["display", n, name @ ("mode" | "vrr")] => {
+                    let Some(n) = canonical(n)
+                        .and_then(|d| d.parse::<usize>().ok())
+                        .filter(|n| *n < MAX_DISPLAYS)
+                    else {
+                        continue;
+                    };
+                    if *name == "vrr" {
+                        vrr.insert(n, v.ends_with(" Hz"));
+                    } else if let Some(hz) = parse_refresh(v) {
+                        refresh.insert(n, hz);
+                    }
+                }
                 ["cpu", pkg, ccd, "l3_bytes"] => {
                     let (Some(entity), Ok(bytes)) = (group_entity(pkg, ccd), v.parse::<u64>())
                     else {
@@ -1033,10 +1063,19 @@ impl MachineFacts {
                     })
                 })
                 .collect(),
-            display: refresh.map(|refresh_hz| DisplayInfo {
-                refresh_hz,
-                vrr: vrr.unwrap_or(false),
-            }),
+            // The listed displays: `display.count` of them (at most MAX_DISPLAYS), and display 0 also without a count
+            // when it has a preferred mode, as the classifier read `display.0.mode` before item 482.
+            displays: (0..display_count
+                .unwrap_or(0)
+                .min(MAX_DISPLAYS)
+                .max(usize::from(refresh.contains_key(&0))))
+                .map(|n| {
+                    refresh.get(&n).map(|&refresh_hz| DisplayInfo {
+                        refresh_hz,
+                        vrr: vrr.get(&n).copied().unwrap_or(false),
+                    })
+                })
+                .collect(),
             ccd_l3,
             cpu_vendor,
             cpu_name,
@@ -1882,8 +1921,9 @@ fn nets(v: &Values) -> Vec<NetSignals> {
 }
 
 /// The agent's session facts: the Game Mode setting (only "off" is a fact about Game Mode being active, see the
-/// module documentation), the Interactive flag and the refresh rate Windows ran the foreground window's display at
-/// (item 406; a stored value outside `REFRESH_RANGE` is no rate, as the collector's hub drops such a report).
+/// module documentation), the Interactive flag, the refresh rate Windows ran the foreground window's display at
+/// (item 406; a stored value outside `REFRESH_RANGE` is no rate, as the collector's hub drops such a report) and that
+/// display's index (item 466, [`display_index`]).
 fn session(v: &Values) -> SessionSignals {
     SessionSignals {
         foreground: None,
@@ -1895,7 +1935,20 @@ fn session(v: &Values) -> SessionSignals {
         refresh_hz: v
             .session(SessionField::DisplayRefresh)
             .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz)),
+        display: v
+            .session(SessionField::DisplayIndex)
+            .and_then(display_index),
     }
+}
+
+/// Item 466: a stored `session.display.index` value as an index of the inventory's display list: a whole number in
+/// `perfy_model::metrics::DISPLAY_INDEX_RANGE` (0 to 15); any other value (the store keeps what was written: NaN, a
+/// fraction, a negative or larger number) is none. The classifier's mapper and the collector's scan of the GAME
+/// seconds read it alike.
+pub fn display_index(v: f64) -> Option<u8> {
+    (perfy_model::metrics::DISPLAY_INDEX_RANGE.contains(v) && v.fract() == 0.0)
+        .then(|| u8::try_from(v as i64).ok())
+        .flatten()
 }
 
 /// The processes holding the most GPU memory per adapter (AI.1): (adapter, PID, local bytes, non-local bytes).

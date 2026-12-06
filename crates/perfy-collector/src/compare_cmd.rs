@@ -82,9 +82,13 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// RENDER, AI, VM, MEDIA and OTHER; VR is left out (rule 1 reads no render card). Its row lists those workloads on
 /// every machine: Compare does not read the GPU count of a unit, so a unit of a machine with one discrete GPU is
 /// counted as reached, a "not comparable" that the labels themselves would not need; v19 (411, G-04, G-05, G-12) changes
-/// tags only: NVIDIA's clock-event reasons set the GPU `power` and `thermal` tags, and four GPU tags are new.
+/// tags only: NVIDIA's clock-event reasons set the GPU `power` and `thermal` tags, and four GPU tags are new; v20 (482,
+/// BC-2640: the CAPPED tests read the preferred mode of the display that showed the foreground window, `display.0`'s
+/// only without an index) can change the state and the dominant resource of GAME seconds with frame data, on machines
+/// with two or more displays only; Compare does not read a unit's display count, so its row reaches every machine, as
+/// v18's does.
 /// A raise needs its row here (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 18] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 19] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -220,6 +224,8 @@ const LABEL_CHANGES: [(u32, &[Workload]); 18] = [
     ),
     // 411: tags only (NVIDIA's clock-event reasons and four GPU tags); states and roles are unchanged.
     (19, &[]),
+    // 482: the CAPPED tests on the preferred mode of the game's display (GAME seconds with frame data).
+    (20, &[Workload::Game]),
 ];
 
 /// The raises of [`LABEL_CHANGES`] that change labels only on a machine whose inventory lists a disk model with a

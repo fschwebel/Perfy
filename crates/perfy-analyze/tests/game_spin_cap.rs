@@ -23,10 +23,10 @@ use perfy_analyze::workload::Workload;
 
 fn run_on(inputs: &[SecondInput], refresh_hz: f64) -> Vec<TickLabel> {
     let mut inv = Inventory::reference_machine();
-    inv.display = Some(DisplayInfo {
+    inv.displays = vec![Some(DisplayInfo {
         refresh_hz,
         vrr: false,
-    });
+    })];
     classify(inputs, &inv, &ClassifierConfig::default()).0
 }
 
@@ -193,10 +193,10 @@ fn spin_capped_seconds_without_gpu_busy_store_no_headroom() {
         i
     });
     let mut inv = Inventory::reference_machine();
-    inv.display = Some(DisplayInfo {
+    inv.displays = vec![Some(DisplayInfo {
         refresh_hz: 60.0,
         vrr: false,
-    });
+    })];
     let cfg = ClassifierConfig::default();
     let labels = classify(&inputs, &inv, &cfg).0;
     let spun: Vec<&TickLabel> = labels.iter().filter(|l| spin_capped(l)).collect();

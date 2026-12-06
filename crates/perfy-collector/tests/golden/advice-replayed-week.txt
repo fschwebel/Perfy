@@ -15,7 +15,7 @@ Inputs (read-only):
   platform facts: built in, as of 2026-10-03
   Drive health over the last 30 days: 0 drives with readings; Power settings (power mode and Energy saver over the last 24 h): no data; Wired network speed (link speed of the network adapters other than Wi-Fi over the last 24 h): 0 adapters; Free space on the Windows drive (free space of the disks over the last 24 h): 0 drives
 
-Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 19
+Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 20
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)

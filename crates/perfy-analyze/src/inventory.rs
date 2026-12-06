@@ -22,10 +22,11 @@ pub struct Inventory {
     pub disks: Vec<DiskInfo>,
     /// Network interfaces, indexed by `NetSignals::interface`.
     pub nets: Vec<NetInfo>,
-    /// Primary display from the inventory: its EDID preferred timing and VRR support; `None` when unknown. The CAPPED
-    /// tests read [`Inventory::display_of`], which takes the rate Windows ran the display at in the second when the
-    /// agent gave one (RD-08, item 408).
-    pub display: Option<DisplayInfo>,
+    /// The inventory's displays by index (`display.<n>`, 0 the primary display): each one's EDID preferred timing and
+    /// VRR support, `None` when unknown (`crate::mapper::MachineFacts::displays`). The CAPPED tests read
+    /// [`Inventory::display_of`], which takes the display of the foreground window in the second (item 482) and the rate
+    /// Windows ran it at when the agent gave one (RD-08, item 408).
+    pub displays: Vec<Option<DisplayInfo>>,
     /// CPU facts (cpu-support.md §6.1). No constant power prior: a 200 W prior made every other CPU's power tags
     /// wrong (CS-F01); `probable_power_limit` takes a measured limit or the in-episode plateau.
     pub cpu: CpuFacts,
@@ -235,10 +236,10 @@ pub struct NetInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayInfo {
-    /// Hz: the EDID preferred timing in [`Inventory::display`]; the rate Windows ran the display at in the
+    /// Hz: the EDID preferred timing in [`Inventory::displays`]; the rate Windows ran the display at in the
     /// [`DisplayInfo`] of [`Inventory::display_of`] when the second has one.
     pub refresh_hz: f64,
-    /// The monitor advertises a VRR range (`display.0.vrr`).
+    /// The monitor advertises a VRR range (`display.<n>.vrr`).
     pub vrr: bool,
 }
 
@@ -271,7 +272,13 @@ impl Inventory {
     /// inventory's (false without an inventory display). The preferred timing can say 60 Hz on a monitor Windows runs
     /// at 144 Hz (BC-3160), so a game held at 144 fps by vsync was not CAPPED; the other way round, a 72 fps frame time
     /// was taken for two refresh periods. `None` when neither gives a rate.
+    ///
+    /// Item 482 (BC-2640): the inventory's facts are those of the display that showed the foreground window in that
+    /// second ([`crate::signals::SessionSignals::display`], `session.display.index`), so that the rate and the VRR
+    /// flag of one second come from one display; `display.0`'s, the primary display's, without an index the inventory
+    /// lists ([`Inventory::listed_display`]).
     pub fn display_of(&self, input: &crate::signals::SecondInput) -> Option<DisplayInfo> {
+        let listed = self.listed_display(input.session.display);
         match input
             .session
             .refresh_hz
@@ -279,10 +286,21 @@ impl Inventory {
         {
             Some(refresh_hz) => Some(DisplayInfo {
                 refresh_hz,
-                vrr: self.display.is_some_and(|d| d.vrr),
+                vrr: listed.is_some_and(|d| d.vrr),
             }),
-            None => self.display,
+            None => listed,
         }
+    }
+
+    /// Item 482: the facts of display `index` of the inventory's list ([`Inventory::displays`]); of display 0, the
+    /// primary display, when `index` is `None` or names no listed display (the index is the agent's report, external
+    /// input). `None` when that display has no known preferred mode.
+    pub fn listed_display(&self, index: Option<u8>) -> Option<DisplayInfo> {
+        let n = index
+            .map(usize::from)
+            .filter(|n| *n < self.displays.len())
+            .unwrap_or(0);
+        self.displays.get(n).copied().flatten()
     }
 
     /// The GPU the second's game draws on (PG-06, analytics.md §4, §5.3): with two or more discrete adapters, the one
@@ -385,10 +403,10 @@ impl Inventory {
                     phy_median_7d_bps: None,
                 },
             ],
-            display: Some(DisplayInfo {
+            displays: vec![Some(DisplayInfo {
                 refresh_hz: 60.0,
                 vrr: false,
-            }),
+            })],
             cpu: CpuFacts {
                 vendor: Some(CpuVendor::Amd),
                 tjmax_c: Some(95.0),
@@ -568,10 +586,11 @@ mod tests {
     #[test]
     fn the_capped_display_is_the_running_rate_else_the_preferred_mode() {
         let mut inv = Inventory::reference_machine();
-        inv.display = Some(DisplayInfo {
+        let preferred = Some(DisplayInfo {
             refresh_hz: 60.0,
             vrr: true,
         });
+        inv.displays = vec![preferred];
         assert_eq!(
             inv.display_of(&with_refresh(Some(143.98))),
             Some(DisplayInfo {
@@ -579,8 +598,8 @@ mod tests {
                 vrr: true
             })
         );
-        assert_eq!(inv.display_of(&with_refresh(None)), inv.display);
-        inv.display = None;
+        assert_eq!(inv.display_of(&with_refresh(None)), preferred);
+        inv.displays = Vec::new();
         assert_eq!(
             inv.display_of(&with_refresh(Some(144.0))),
             Some(DisplayInfo {
@@ -607,8 +626,64 @@ mod tests {
             4.3e9,
             f64::MAX,
         ] {
-            assert_eq!(inv.display_of(&with_refresh(Some(hz))), inv.display, "{hz}");
+            assert_eq!(
+                inv.display_of(&with_refresh(Some(hz))),
+                inv.displays[0],
+                "{hz}"
+            );
         }
+    }
+
+    /// Item 482 (BC-2640): with two displays, the CAPPED tests of a second read the VRR flag and the preferred mode of
+    /// the display that showed the foreground window in that second (`session.display.index`), not the primary
+    /// display's; `display.0`'s without an index, or with one the inventory does not list (external input).
+    #[test]
+    fn the_capped_display_is_the_one_that_showed_the_window() {
+        let mut inv = Inventory::reference_machine();
+        let primary = DisplayInfo {
+            refresh_hz: 60.0,
+            vrr: false,
+        };
+        let second = DisplayInfo {
+            refresh_hz: 144.0,
+            vrr: true,
+        };
+        inv.displays = vec![Some(primary), Some(second)];
+        let at = |inv: &Inventory, display: Option<u8>, hz: Option<f64>| {
+            let mut i = with_refresh(hz);
+            i.session.display = display;
+            inv.display_of(&i)
+        };
+        let on = |display, hz| at(&inv, display, hz);
+        assert_eq!(
+            on(Some(1), Some(120.0)),
+            Some(DisplayInfo {
+                refresh_hz: 120.0,
+                vrr: true
+            }),
+            "the running rate with the game's display's VRR flag"
+        );
+        assert_eq!(on(Some(1), None), Some(second), "its preferred mode");
+        assert_eq!(on(Some(0), None), Some(primary));
+        for absent in [None, Some(2), Some(15), Some(u8::MAX)] {
+            assert_eq!(on(absent, None), Some(primary), "{absent:?}");
+            assert_eq!(
+                on(absent, Some(120.0)),
+                Some(DisplayInfo {
+                    refresh_hz: 120.0,
+                    vrr: false
+                }),
+                "{absent:?}"
+            );
+        }
+        // A listed display without a preferred mode has none: not the primary display's (here with VRR).
+        inv.displays = vec![Some(second), None];
+        assert_eq!(at(&inv, Some(1), None), None);
+        assert_eq!(
+            at(&inv, Some(1), Some(75.0)).map(|d| d.vrr),
+            Some(false),
+            "no VRR flag of another display"
+        );
     }
 
     /// BC-3142 (item 408): with two discrete cards and no memory of the presenting process, the card the frames are

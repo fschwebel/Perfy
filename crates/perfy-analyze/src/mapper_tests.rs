@@ -953,7 +953,7 @@ fn facts_are_read_from_the_inventory_snapshot() {
     assert_eq!(facts.gpus[1].kind, Some(GpuKind::Integrated));
     assert_eq!(facts.gpus[0].dedicated_bytes, Some(16_974_905_344));
     assert_eq!(facts.disks[1].class, DiskClass::Hdd);
-    let d = facts.display.expect("display");
+    let d = facts.displays[0].expect("display");
     assert_eq!((d.refresh_hz, d.vrr), (60.0, false));
     let bad = [
         Item::new("gpu.x.kind", "discrete").expect("item"),
@@ -961,7 +961,78 @@ fn facts_are_read_from_the_inventory_snapshot() {
         Item::new("display.0.mode", "garbage").expect("item"),
     ];
     let f = MachineFacts::from_items(&bad);
-    assert!(f.gpus.is_empty() && f.display.is_none(), "{f:?}");
+    assert!(f.gpus.is_empty() && f.displays.is_empty(), "{f:?}");
+}
+
+/// Item 482: every listed display's preferred mode and VRR flag are read, by index, as many as `display.count` says
+/// (at most 16); display 0 also without a count, as before. A display without a mode that parses has none, and an
+/// index the count does not cover, or that is not a canonical decimal, is left out.
+#[test]
+fn every_listed_displays_facts_are_read_by_index() {
+    let items = |pairs: &[(&str, &str)]| -> Vec<Item> {
+        let mut v: Vec<Item> = pairs
+            .iter()
+            .map(|(k, v)| Item::new(k, v).expect("item"))
+            .collect();
+        v.sort_by(|a, b| a.key.cmp(&b.key));
+        v
+    };
+    let info = |refresh_hz, vrr| Some(DisplayInfo { refresh_hz, vrr });
+    let two = MachineFacts::from_items(&items(&[
+        ("display.count", "3"),
+        ("display.0.mode", "2560x1440 60 Hz"),
+        ("display.0.vrr", "not advertised"),
+        ("display.1.mode", "2560x1440 143.98 Hz"),
+        ("display.1.vrr", "48-144 Hz"),
+        ("display.2.edid", "absent"),
+        ("display.3.mode", "1920x1080 75 Hz"),
+        ("display.01.mode", "1920x1080 75 Hz"),
+    ]));
+    assert_eq!(
+        two.displays,
+        [info(60.0, false), info(143.98, true), None],
+        "display 3 is beyond the count"
+    );
+    let uncounted = MachineFacts::from_items(&items(&[
+        ("display.0.mode", "1920x1080 60 Hz"),
+        ("display.1.mode", "1920x1080 144 Hz"),
+    ]));
+    assert_eq!(uncounted.displays, [info(60.0, false)]);
+    let many = MachineFacts::from_items(&items(&[
+        ("display.count", "99"),
+        ("display.15.mode", "1920x1080 60 Hz"),
+        ("display.16.mode", "1920x1080 60 Hz"),
+    ]));
+    assert_eq!(many.displays.len(), MAX_DISPLAYS);
+    assert_eq!(many.displays[15], info(60.0, false));
+    for garbage in ["-1", "1e3", "two", "", "18446744073709551616"] {
+        let f = MachineFacts::from_items(&items(&[("display.count", garbage)]));
+        assert!(f.displays.is_empty(), "{garbage}: {f:?}");
+    }
+}
+
+/// Item 482: `session.display.index` gives the second's display as a whole index from 0 to 15; a sample without a
+/// value (STALE) and any other stored value (AGENTS.md section 15: a fraction, a negative or larger number, NaN,
+/// infinite) give none.
+#[test]
+fn the_display_index_maps_when_valid() {
+    let keys = vec![key("session.display.index", EntityKey::system())];
+    let id = id_of(&keys, "session.display.index", &EntityKey::system());
+    let mut m = Mapper::new(layout(&keys));
+    let mut s = 0;
+    let mut at = |v: Option<f64>| {
+        s += 1;
+        m.second(Timestamp::from_secs(s), &[(id, v)], None)
+            .session
+            .display
+    };
+    assert_eq!(at(Some(1.0)), Some(1));
+    assert_eq!(at(Some(0.0)), Some(0));
+    assert_eq!(at(Some(15.0)), Some(15));
+    assert_eq!(at(None), None, "a STALE sample");
+    for garbage in [16.0, 255.0, -1.0, 0.5, f64::NAN, f64::INFINITY, f64::MAX] {
+        assert_eq!(at(Some(garbage)), None, "{garbage}");
+    }
 }
 
 #[test]
@@ -974,7 +1045,7 @@ fn the_inventory_of_the_reference_series_and_facts_is_the_reference_machine_wher
     let reference = Inventory::reference_machine();
     assert_eq!(inv.logical_processors, reference.logical_processors);
     assert_eq!(inv.ccds.len(), reference.ccds.len());
-    assert_eq!(inv.display, reference.display);
+    assert_eq!(inv.displays, reference.displays);
     assert_eq!(inv.dgpu(), reference.dgpu());
     for (a, b) in inv.gpus.iter().zip(&reference.gpus) {
         assert_eq!(

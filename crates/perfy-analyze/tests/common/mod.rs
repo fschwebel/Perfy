@@ -188,6 +188,7 @@ pub fn base(t: i64) -> SecondInput {
         game_mode: Some(false),
         interactive: Some(true),
         refresh_hz: None,
+        display: None,
     };
     i.processes = Some(vec![
         process(SYSTEM, "System", 0.05),

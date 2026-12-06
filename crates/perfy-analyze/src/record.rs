@@ -98,8 +98,14 @@ use perfy_model::time::Timestamp;
 /// recomputes the stored seconds. 19 (411, G-04, G-05, G-12; tags only): NVIDIA's clock-event reasons set the GPU
 /// `power` (SW Power Cap) and `thermal` (SW or HW Thermal Slowdown) tags, which an NVIDIA card never had (no per-model
 /// prior); and four GPU tags are new: `gpu_hw_thermal`, `gpu_fan_stopped`, `gpu_hot_gap` and `pcie_slow`. States,
-/// roles and dominant resources are unchanged; the relabel of DEC-153 recomputes the stored seconds' tags.
-pub const CLASSIFIER_VERSION: u32 = 19;
+/// roles and dominant resources are unchanged; the relabel of DEC-153 recomputes the stored seconds' tags. 20 (482,
+/// BC-2640): the CAPPED tests and the spin-waiting limiter's target read the preferred mode and the VRR flag of the
+/// display that showed the foreground window in the second (`session.display.index`, item 466;
+/// `Inventory::display_of`), `display.0`'s only without an index the inventory lists. So, on a PC with two or more
+/// displays, the state, reason, headroom, `vsync_quantised` tag and dominant resource of GAME seconds with frame data
+/// and an index but no running rate (a failed or implausible rate read) can change; the relabel of DEC-153 recomputes
+/// the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 20;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

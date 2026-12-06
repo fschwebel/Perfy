@@ -23,7 +23,7 @@ id  metric                 entity                                               
 22  label.confidence       sys                                                              analytics       42.9 %         2026-10-04T08:27:22Z
 23  label.headroom         sys                                                              analytics      no data         -
 24  label.tags             sys                                                              analytics            0         2026-10-04T08:27:22Z
-25  label.version          sys                                                              analytics           19         2026-10-04T08:27:22Z
+25  label.version          sys                                                              analytics           20         2026-10-04T08:27:22Z
 26  label.score.cpu_all    cpu/pkg0                                                         analytics        0.0 %         2026-10-04T08:27:14Z
 27  label.role.cpu_all     cpu/pkg0                                                         analytics            0         2026-10-04T08:27:22Z
 28  label.score.cpu_1t     cpu/pkg0                                                         analytics        0.0 %         2026-10-04T08:27:14Z

@@ -401,6 +401,9 @@ fn wild_second(rng: &mut Rng, t: i64) -> SecondInput {
         i.frames = Some(f);
     }
     i.session.game_mode = [None, Some(true), Some(false)][rng.below(3) as usize];
+    // Item 482: the display index is the agent's report (any index, listed or not).
+    i.session.display =
+        [None, Some(0), Some(1), Some(2), Some(15), Some(u8::MAX)][rng.below(6) as usize];
     let mut a = threaded(
         500,
         [
@@ -457,6 +460,11 @@ fn wild_display(rng: &mut Rng) -> Option<DisplayInfo> {
     })
 }
 
+/// Item 482: none to three listed displays, each with wild facts or none.
+fn wild_displays(rng: &mut Rng) -> Vec<Option<DisplayInfo>> {
+    (0..rng.below(4)).map(|_| wild_display(rng)).collect()
+}
+
 /// The invariants of every label, whatever the input (the fault battery, AGENTS.md section 15).
 fn well_formed(labels: &[TickLabel]) -> Result<(), String> {
     for l in labels {
@@ -484,7 +492,7 @@ fn hostile_and_missing_inputs_never_panic() {
     let cfg = ClassifierConfig::default();
     check("hostile-inputs-no-panic", 300, |rng, _| {
         let mut inv = Inventory::reference_machine();
-        inv.display = wild_display(rng);
+        inv.displays = wild_displays(rng);
         let n = 1 + rng.below(90) as i64;
         let mut t = 0;
         let inputs: Vec<SecondInput> = (0..n)
@@ -584,7 +592,7 @@ fn pinned_spin_runs_with_wild_single_fields_never_panic() {
     let spin_seconds = Cell::new(0_u64);
     check("pinned-spin-runs-wild-fields", 300, |rng, _| {
         let mut inv = Inventory::reference_machine();
-        inv.display = wild_display(rng);
+        inv.displays = wild_displays(rng);
         let f = 1000.0 / caps[rng.below(8) as usize];
         let n = 10 + rng.below(21) as i64;
         let wild_share = [0.0, 0.05, 0.15][rng.below(3) as usize];

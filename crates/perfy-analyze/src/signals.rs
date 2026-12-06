@@ -414,6 +414,11 @@ pub struct SessionSignals {
     /// The CAPPED tests read it before the inventory's preferred mode (RD-08, item 408:
     /// [`crate::inventory::Inventory::display_of`]).
     pub refresh_hz: Option<f64>,
+    /// The display that shows the foreground window in this second, as its index in the inventory's display list
+    /// (`session.display.index`, item 466: 0 is `display.0`); `None` when the series has no fresh valid value (no agent,
+    /// a failed read, a virtual or cloned display, a report older than 15 s, seconds stored before item 466). Item 482:
+    /// [`crate::inventory::Inventory::display_of`] reads that display's facts, `display.0`'s without it.
+    pub display: Option<u8>,
 }
 
 /// One process of the class 5 snapshot for this second.

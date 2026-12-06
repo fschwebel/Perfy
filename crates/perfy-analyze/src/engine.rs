@@ -285,7 +285,7 @@ mod tests {
                 model: "x".into(),
                 class: crate::inventory::DiskClass::Hdd,
             }],
-            display: None,
+            displays: Vec::new(),
             ccd_l3: vec![(perfy_model::identity::EntityKey::cpu_ccd(0, 0), 96 << 20)],
             cpu_vendor: None,
             cpu_name: None,
@@ -304,5 +304,8 @@ mod tests {
             (Some(crate::inventory::GroupKind::PCores), Some(1)),
         );
         assert_ne!(a, d, "a group fact changes the inventory");
+        let mut e = a.clone();
+        e.displays.push(None);
+        assert_ne!(a, e, "a listed display changes the inventory");
     }
 }

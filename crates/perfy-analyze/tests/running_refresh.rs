@@ -1,8 +1,9 @@
 //! RD-08 (item 408, classifier version 18): the CAPPED tests read the refresh rate Windows ran the display of the
 //! foreground window at in each second (`session.display.refresh`, `SessionSignals::refresh_hz`), and the monitor's
-//! EDID preferred timing (`Inventory::display`) only without it (analytics.md §7.2). The preferred timing can differ
+//! EDID preferred timing (`Inventory::displays`) only without it (analytics.md §7.2). The preferred timing can differ
 //! from the running rate in both directions (BC-3160): a monitor that prefers 60 Hz run at 144 Hz, or one that
-//! prefers 144 Hz run at 60 Hz.
+//! prefers 144 Hz run at 60 Hz. Item 482 (classifier version 20): the preferred timing is that of the display that
+//! showed the foreground window in the second (`session.display.index`), the primary display's without an index.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -19,10 +20,10 @@ use perfy_analyze::workload::Workload;
 /// The labels of `inputs` on the reference machine whose monitor prefers `preferred_hz` (no VRR).
 fn run_preferring(inputs: &[SecondInput], preferred_hz: f64) -> Vec<TickLabel> {
     let mut inv = Inventory::reference_machine();
-    inv.display = Some(DisplayInfo {
+    inv.displays = vec![Some(DisplayInfo {
         refresh_hz: preferred_hz,
         vrr: false,
-    });
+    })];
     classify(inputs, &inv, &ClassifierConfig::default()).0
 }
 
@@ -160,4 +161,48 @@ fn absent_or_absurd_running_rates_fall_back_per_second() {
     );
     let labels = run_preferring(&inputs, 60.0);
     assert_eq!(labels.len(), inputs.len());
+}
+
+/// Item 482 (BC-2640): without the running rate, a game held at 144 fps by vsync on the second display, whose monitor
+/// prefers 144 Hz, is CAPPED (vsync) against that display's preferred mode; the primary display prefers 60 Hz, against
+/// which it was not (before item 482 the classifier read `display.0` whatever the display). Without an index, or with
+/// one the inventory does not list, the primary display's mode decides, as before.
+#[test]
+fn the_preferred_mode_is_that_of_the_display_that_showed_the_game() {
+    let mut inv = Inventory::reference_machine();
+    inv.displays = vec![
+        Some(DisplayInfo {
+            refresh_hz: 60.0,
+            vrr: false,
+        }),
+        Some(DisplayInfo {
+            refresh_hz: 144.0,
+            vrr: true,
+        }),
+    ];
+    let on = |display: Option<u8>| {
+        let mut inputs = running(vsync_144(), None);
+        for i in &mut inputs {
+            i.session.display = display;
+        }
+        classify(&inputs, &inv, &ClassifierConfig::default()).0
+    };
+    let second = on(Some(1));
+    let g = game(&second);
+    assert!(g.len() > 60, "GAME seconds {}", g.len());
+    assert!(
+        g.iter()
+            .all(|l| (l.state, l.reason) == (State::Capped, Some(LabelReason::CappedVsync))),
+        "{:?}",
+        g.iter()
+            .find(|l| l.reason != Some(LabelReason::CappedVsync))
+    );
+    for primary in [None, Some(0), Some(2), Some(u8::MAX)] {
+        assert!(
+            game(&on(primary))
+                .iter()
+                .all(|l| l.reason != Some(LabelReason::CappedVsync)),
+            "{primary:?}: the primary display's 60 Hz cannot hold 144 fps"
+        );
+    }
 }
