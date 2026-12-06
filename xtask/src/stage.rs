@@ -14,7 +14,6 @@ use crate::powershell::encoded_command;
 use crate::sha256::{hex, sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// UTC timestamp `yyyymmddThhmmssZ` from seconds since the Unix epoch (proleptic Gregorian calendar).
@@ -139,7 +138,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn pwsh(script: &str) -> Result<String, String> {
-    let out = Command::new("pwsh.exe")
+    let out = crate::powershell::shell_command("pwsh.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -430,7 +429,7 @@ mod tests {
             "the check comes before any import"
         );
         let head = format!("{}\n{}\n'past the check' }}", lines[0], lines[1]);
-        let out = Command::new("pwsh.exe")
+        let out = crate::powershell::shell_command("pwsh.exe")
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
             .arg(encoded_command(&head))
             .output()
@@ -486,7 +485,7 @@ mod tests {
                 "[System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('{culture}'); [DateTime]::UtcNow.ToString('yyyy'); {stamp}"
             );
             let before = now();
-            let out = Command::new("pwsh.exe")
+            let out = crate::powershell::shell_command("pwsh.exe")
                 .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
                 .arg(encoded_command(&script))
                 .output()
@@ -524,7 +523,7 @@ mod tests {
         )
         .expect("valid");
         let script = "$e = $null; $t = $null; $ast = [System.Management.Automation.Language.Parser]::ParseInput($env:PERFY_BOOTSTRAP, [ref]$t, [ref]$e); '{0} {1}' -f $e.Count, $ast.EndBlock.Statements.Count";
-        let out = Command::new("pwsh.exe")
+        let out = crate::powershell::shell_command("pwsh.exe")
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
             .arg(encoded_command(script))
             .env("PERFY_BOOTSTRAP", &text)
