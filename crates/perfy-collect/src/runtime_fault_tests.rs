@@ -620,6 +620,60 @@ fn a_hung_provider_comes_back_once_its_call_returns() {
     );
 }
 
+/// Steps the wall clock by `us` while both fast lanes wait (the healthy provider's, restarted without the hung one,
+/// and the revived provider's own), wakes them and waits for the frame after the step.
+fn step_both_lanes(h: &Harness, us: i64) {
+    assert!(h.ticker.wait_for_idle(2, WAIT), "lanes not idle");
+    h.ticker.clock().step_utc_micros(us);
+    let after = h.ticker.clock().now_utc();
+    h.ticker.advance_micros(0);
+    while h.frame().tick.micros() + S <= after.micros() {}
+}
+
+/// Item 464: a wall-clock step is reported once while a revived provider samples on a fast lane of its own next to
+/// the fast lane (both lanes detect it), and a second step of the same size within the hour is reported too.
+#[test]
+fn a_clock_step_seen_by_a_revived_lane_is_reported_once_and_a_second_one_too() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    assert!(control.wait_hanging(WAIT), "the call hangs");
+    h.ticker.advance_micros(2_100_000);
+    h.wait_for_log("fast lane abandoned", 1);
+    control.set(Fault::None);
+    h.wait_for_log("its hung call returned; restart in 1000 ms", 1);
+    let mut back = false;
+    for _ in 0..30 {
+        h.ticker.advance_micros(S);
+        if let Ok(frame) = h.frames.recv_timeout(Duration::from_secs(2))
+            && frame
+                .samples
+                .iter()
+                .any(|(id, s)| *id == SeriesId(2) && s.value.is_some())
+        {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "the revived provider samples again");
+    step_both_lanes(&h, 60 * S);
+    // Both lanes sample once more, so that each has seen the first step before the second.
+    assert!(h.ticker.wait_for_idle(2, WAIT), "lanes not idle");
+    h.ticker.advance_micros(S);
+    h.frame();
+    step_both_lanes(&h, 60 * S);
+    let stopped = h.stop();
+    let sizes: Vec<String> = steps(&stopped)
+        .iter()
+        .filter_map(|s| s.rsplit(' ').next().map(str::to_owned))
+        .collect();
+    assert_eq!(sizes, ["60000000", "60000000"], "{:?}", stopped.sink.trace);
+    assert_eq!(stopped.stats.time_steps, 2);
+}
+
 /// R28-F05: a sink that panics on every frame is given up after `max_sink_panics` panics in a row: no frame is
 /// offered to it any more (each is counted as a sink error), and the runtime says so for the host.
 #[test]

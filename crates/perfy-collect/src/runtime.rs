@@ -27,9 +27,9 @@
 //!   manager restarts it.
 //! - Lifecycle events from [`RuntimeEvents`] (or [`RuntimeHandle::broadcast`]) wake the lanes and reach every
 //!   live provider before its next tick; a detected wall-clock step is forwarded as `RuntimeEvent::TimeStep`
-//!   and reported once to the sink as [`LifecycleRecord::TimeStep`] (by the fast lane; without a fast lane,
-//!   by the first slow lane that sees it: a step of the same direction within 1 s of the last one reported in
-//!   the hour before is the same step).
+//!   and reported once to the sink as [`LifecycleRecord::TimeStep`], by the first lane that sees it: another
+//!   lane's report whose wall-clock and QPC readings moved together since the step reported last (within 0.5 s,
+//!   in the hour after it) is the same step, and a new step, of any size, moves them apart (item 464).
 //! - Suspend: the supervisor closes the pending frames, hands them to the sink, records
 //!   [`LifecycleRecord::Suspended`] and asks the sink to flush; [`RuntimeEvents::send_and_wait`] returns once
 //!   that is done (the acknowledgement Windows waits for). The lanes take no tick until Resume.
@@ -335,10 +335,10 @@ type Slot = Arc<Mutex<Box<dyn Provider>>>;
 
 enum Msg {
     Report(Report),
-    /// A lane detected a wall-clock step.
+    /// A lane detected a wall-clock step, at its wake with these wall-clock and QPC readings.
     TimeStep {
-        lane: Lane,
         at: Timestamp,
+        qpc: QpcInstant,
         delta_us: i64,
     },
     Skipped(u64),
@@ -758,7 +758,6 @@ fn gate_events(
 }
 
 fn run_lane(
-    kind: Lane,
     grid: TickGrid,
     mut members: Vec<Member>,
     env: LaneEnv,
@@ -824,8 +823,8 @@ fn run_lane(
         if let Some(delta_us) = wake.and_then(|w| w.step_us) {
             events.push(RuntimeEvent::TimeStep { delta_us });
             let step = Msg::TimeStep {
-                lane: kind,
                 at: utc,
+                qpc,
                 delta_us,
             };
             if env.tx.send(step).is_err() {
@@ -1055,7 +1054,7 @@ fn spawn_lane(
         // The events from `entry.cursor` on are delivered by this lane.
         std::thread::Builder::new()
             .name(name)
-            .spawn(move || run_lane(kind, grid, lane_members, env, ctl, entry))?
+            .spawn(move || run_lane(grid, lane_members, env, ctl, entry))?
     };
     Ok(LaneRun {
         kind,
@@ -1172,11 +1171,20 @@ struct Supervisor<S> {
     held: Option<Timestamp>,
     /// The current description of every provider.
     descs: Vec<Vec<SeriesDesc>>,
-    /// The last wall-clock step reported to the sink: when and by how much.
-    last_step: Option<(Timestamp, i64)>,
+    /// The wall-clock and QPC readings of the lane wake that reported the last wall-clock step to the sink.
+    last_step: Option<(Timestamp, QpcInstant)>,
     /// Restarts after a hang, per provider (R28-F03).
     hangs: Vec<u32>,
 }
+
+/// Longest time between two lanes' reports of one wall-clock step (item 464): each lane reports it at its first
+/// wake after the step, and the slowest lane wakes every 10 minutes (an ATA drive's SMART read).
+const SAME_STEP_WITHIN_US: i64 = 3_600_000_000;
+
+/// Largest difference between the wall-clock and QPC times elapsed since the last reported step for a report of the
+/// same step (item 464): half the lanes' 1 s detection threshold, far above the drift of the two clocks within
+/// [`SAME_STEP_WITHIN_US`] (tens of milliseconds) and below the smallest step a lane reports.
+const SAME_STEP_SKEW_US: i64 = 500_000;
 
 /// Longest monotonic step counted as awake time while suspended (the supervisor looks every
 /// [`AWAKE_CHECK_US`] meanwhile).
@@ -1329,7 +1337,7 @@ impl<S: FrameSink> Supervisor<S> {
             }
             Msg::Skipped(n) => self.stats.skipped_ticks += n,
             Msg::Described { provider, descs } => self.described(provider, descs),
-            Msg::TimeStep { lane, at, delta_us } => self.time_step(lane, at, delta_us),
+            Msg::TimeStep { at, qpc, delta_us } => self.time_step(at, qpc, delta_us),
             Msg::Returned { provider } => self.returned(provider),
         }
     }
@@ -1496,18 +1504,24 @@ impl<S: FrameSink> Supervisor<S> {
         self.stats.redescribed += 1;
     }
 
-    /// Reports a wall-clock step once: the fast lane's, or without a fast lane the first slow lane's.
-    fn time_step(&mut self, lane: Lane, at: Timestamp, delta_us: i64) {
-        let fast_lane = self.lanes.iter().any(|l| l.kind == Lane::Fast);
-        let repeated = self.last_step.is_some_and(|(last_at, last_delta)| {
-            (last_delta > 0) == (delta_us > 0)
-                && last_delta.abs_diff(delta_us) <= 1_000_000
-                && at.micros_since(last_at) < 3_600_000_000
+    /// Reports a wall-clock step once, whichever lanes detect it (item 464). Every lane that wakes after a step
+    /// detects it at its own wake: the fast lane, the slow lanes, and a revived provider's lane of its own, which the
+    /// rule "the fast lane's report only" let through as a second fast lane. A report whose wall-clock and QPC
+    /// readings moved together since the step reported last is that step seen again; a new step moves them apart by
+    /// its size, so a second step of the same size within the hour is reported too (comparing the sizes would drop
+    /// it).
+    fn time_step(&mut self, at: Timestamp, qpc: QpcInstant, delta_us: i64) {
+        let frequency = self.factory.env.clock.qpc_frequency();
+        let seen = self.last_step.is_some_and(|(last_at, last_qpc)| {
+            let elapsed_us = qpc_micros_between(last_qpc, qpc, frequency);
+            let skew_us = at.micros_since(last_at).saturating_sub(elapsed_us);
+            elapsed_us.unsigned_abs() <= SAME_STEP_WITHIN_US.unsigned_abs()
+                && skew_us.unsigned_abs() <= SAME_STEP_SKEW_US.unsigned_abs()
         });
-        if (fast_lane && lane != Lane::Fast) || (!fast_lane && repeated) {
+        if seen {
             return;
         }
-        self.last_step = Some((at, delta_us));
+        self.last_step = Some((at, qpc));
         self.stats.time_steps += 1;
         self.lifecycle_record(&LifecycleRecord::TimeStep { at, delta_us });
     }

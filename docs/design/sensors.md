@@ -2318,10 +2318,13 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
 - Clock steps: SERVICE_CONTROL_TIMECHANGE, or a per-tick check |ΔUTC − ΔQPC| > 1 s, raises `TimeStep` and re-aligns
   the grid. Timestamps stay strictly increasing per group: after a backward step, ticks are dropped until UTC passes
   the last stored timestamp; a forward step leaves a gap. M2a.33: a step detected by a lane is reported once to the
-  sink as `LifecycleRecord::TimeStep { at, delta_us }` (from the fast lane; without a fast lane, from the first slow
-  lane that sees it, a step of the same direction within 1 s of the last one reported in the hour before being
-  the same step); the console host stores it as a `TimeStep` event without a group, so `history` labels a gap
-  it explains as a clock step ([storage.md](storage.md) §5). TIMECHANGE (SCM) joins with the service host.
+  sink as `LifecycleRecord::TimeStep { at, delta_us }`, from the first lane that sees it. Item 464 (2026-12-06):
+  every lane that wakes after a step detects it, a revived provider's lane of its own included (it was a second
+  fast lane, and the step was reported twice); another lane's report is the same step when the wall clock and QPC
+  moved together since the step reported last (|ΔUTC − ΔQPC| ≤ 0.5 s, within the hour after it), and a new step,
+  of any size, moves them apart (comparing step sizes would drop a second step of the same size). The console host
+  stores it as a `TimeStep` event without a group, so `history` labels a gap it explains as a clock step
+  ([storage.md](storage.md) §5). TIMECHANGE (SCM) joins with the service host.
 - Session = (boot time, service start).
 - Time and locale are injected (`Clock`, `FormatProfile`); tests use a manual clock and never sleep. DST ends on
   2026-10-25 here; UTC storage is unaffected.
