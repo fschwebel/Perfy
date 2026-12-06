@@ -81,6 +81,14 @@
         <FileSearch Id="PerfyPawnioFile" Name="PawnIOLib.dll" />
       </DirectorySearch>
     </Property>
+    <!--
+      485 (R475-F6, decided 2026-12-06): recorded data that an earlier installation left (a removal keeps the data
+      by default). The folder itself is listable by any user (C:\ProgramData), and only its existence is read; the
+      setup page then says so and offers to start empty (PERFY_START_EMPTY).
+    -->
+    <Property Id="PERFY_EARLIER_DATA">
+      <DirectorySearch Id="PerfyEarlierDataDir" Path="C:\ProgramData\Perfy" Depth="0" AssignToProperty="yes" />
+    </Property>
     <Property Id="PERFY_ADMIN_APPROVAL">
       <RegistrySearch Id="PerfyAdminApprovalSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
                       Name="TypeOfAdminApprovalMode" Type="raw" Bitness="always64" />
@@ -97,6 +105,9 @@
     <Property Id="PERFY_UI_READER" Secure="yes" />
     <Property Id="PERFY_RECONFIGURE" Secure="yes" />
     <Property Id="PERFY_PURGE" Secure="yes" />
+    <!-- 485: the setup page's Start empty box (a first install over an earlier installation's data); PerfyConfigure
+         sets the earlier tree aside, untouched, instead of reusing it. -->
+    <Property Id="PERFY_START_EMPTY" Secure="yes" />
 
     <!-- The application icon (M5.9) of Apps and features and of the Start-menu shortcut: the file built by
          `cargo xtask icon` from the same PNGs as the icon group linked into perfy.exe. The lint compares the Icon
@@ -333,7 +344,7 @@
 
     <!-- CustomActionData setters (type 51). The custom actions compare root and install with the fixed layout. -->
     <SetProperty Id="PerfyConfigure" Action="SetPerfyConfigure" Sequence="execute" Before="PerfyConfigureRollback"
-                 Value="v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID]"
+                 Value="v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID];fresh=[PERFY_START_EMPTY]"
                  Condition="NOT Installed" />
     <!--
       Item 211 (D-02): a double-clicked first install gives no READER_SID; the reader is then the signed-in user who
@@ -393,7 +404,7 @@
       <Error Id="1611" Message="Some programs could not be closed. Click OK to continue: Windows may replace some of Perfy's files only at the next restart. Click Cancel to stop setup and keep the installed version." />
 
       <!-- First install or major upgrade: what Perfy adds, its optional components, the reader account. -->
-      <Dialog Id="PerfySetupDlg" Width="370" Height="270" Title="Perfy setup">
+      <Dialog Id="PerfySetupDlg" Width="370" Height="314" Title="Perfy setup">
         <Control Id="TitleInstall" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Hidden="yes"
                  ShowCondition="NOT WIX_UPGRADE_DETECTED" HideCondition="WIX_UPGRADE_DETECTED"
                  Text="{\PerfyTitleFont}Install Perfy" />
@@ -447,12 +458,22 @@
         <Control Id="UpgradeText" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
                  ShowCondition="WIX_UPGRADE_DETECTED" HideCondition="NOT WIX_UPGRADE_DETECTED"
                  Text="Upgrade keeps Perfy's reader account, settings and data (a data folder whose permissions were changed is moved aside), and the components checked above. Windows asks for administrator approval." />
-        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <!-- 485 (R475-F6): a first install over the recorded data an earlier installation left. By default Install
+             keeps it (the reader above can then read that history); the box sets it aside instead (PerfyConfigure
+             renames it Perfy.quarantine-<UTC>-<hex>, untouched; About names it afterwards). The dialog is 44
+             units taller than the others for these two lines. -->
+        <Control Id="EarlierData" Type="Text" X="15" Y="234" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND PERFY_EARLIER_DATA" HideCondition="WIX_UPGRADE_DETECTED OR NOT PERFY_EARLIER_DATA"
+                 Text="An earlier installation of Perfy left recorded data in C:\ProgramData\Perfy. Install keeps it, so the account above can read that history." />
+        <Control Id="StartEmpty" Type="CheckBox" X="15" Y="259" Width="340" Height="14" Property="PERFY_START_EMPTY" CheckBoxValue="1" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND PERFY_EARLIER_DATA" HideCondition="WIX_UPGRADE_DETECTED OR NOT PERFY_EARLIER_DATA"
+                 Text="Start &amp;empty: set the earlier data aside instead (it is kept, not deleted)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="278" Width="370" Height="0" />
         <!-- Install (DEC-194): enabled for the signed-in user's account, for a reader given by an elevated command line,
              or for an upgrade; never by a vendor or optional-component condition. It publishes the choices of the two
              check boxes as feature states (the hardware sensors box only while it is shown), then ends the dialog.
              Item 229: labelled Upgrade on an upgrade (PERFY_UI_BUTTON, SetPerfyUiButton). -->
-        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="[PERFY_UI_BUTTON]"
+        <Control Id="Install" Type="PushButton" X="236" Y="287" Width="56" Height="17" Default="yes" Text="[PERFY_UI_BUTTON]"
                  DisableCondition="NOT (PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED)" EnableCondition="PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED">
           <Publish Event="AddLocal" Value="FrameTiming" Condition="PERFY_UI_FRAMETIMING" Order="1" />
           <Publish Event="Remove" Value="FrameTiming" Condition="NOT PERFY_UI_FRAMETIMING" Order="2" />
@@ -460,7 +481,7 @@
           <Publish Event="Remove" Value="Broker" Condition="NOT PERFY_UI_SENSORS" Order="4" />
           <Publish Event="EndDialog" Value="Return" Order="5" />
         </Control>
-        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+        <Control Id="Cancel" Type="PushButton" X="304" Y="287" Width="56" Height="17" Cancel="yes" Text="Cancel">
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
         <!-- After the buttons in the tab order, so that Install has the focus first. -->

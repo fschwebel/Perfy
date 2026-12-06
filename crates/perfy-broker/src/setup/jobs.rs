@@ -375,11 +375,20 @@ const CONFIGURE: &str = "configure";
 /// Reader (DEC-113): an empty READER_SID keeps `ReaderSid` as it is (a list included, its first reader checked as
 /// the collector reads it, [`check_stored_reader`]); a non-empty READER_SID (the command line, or the setup window's
 /// signed-in user) is fully validated ([`validate_reader`]) and sets exactly that one reader as `REG_SZ`, whatever
-/// is stored (a stored `REG_SZ` of exactly that reader is left untouched). A replaced value is journaled whole (type and data), so
-/// the rollback restores a list of readers as it was (BC-193).
+/// is stored (a stored `REG_SZ` of exactly that reader is left untouched). A replaced value is journaled whole (type
+/// and data), so the rollback restores a list of readers as it was (BC-193).
+///
+/// Data tree (485, R475-F6): `fresh=1` (the setup page's Start empty, `PERFY_START_EMPTY`) sets an existing tree
+/// aside first ([`tree::set_aside`]), so the install starts with an empty history; empty keeps and reuses a trusted
+/// tree, as before. Any other value is refused before any change.
 pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
-    let d = data::parse(text, &["root", "install", "reader"])?;
+    let d = data::parse(text, &["root", "install", "reader", "fresh"])?;
     check_paths(ctx, &d, &["root", "install"])?;
+    let fresh = match d.get("fresh") {
+        "" => false,
+        "1" => true,
+        other => return Err(format!("CustomActionData fresh={other:?}")),
+    };
     let stored_value = stored_reader_value(ctx)?;
     let stored = match &stored_value {
         Some(value) => first_reader(value)?,
@@ -431,6 +440,9 @@ pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
     drop(key);
 
     let mut step = |s: &str| journal_append(ctx, CONFIGURE, s);
+    if fresh {
+        tree::set_aside(&ctx.root, ctx.names, &mut step, ctx.log)?;
+    }
     tree::ensure(&ctx.root, &ctx.trust, ctx.names, &mut step, ctx.log)?;
 
     if ctx.sys.add_member(GROUP_MONITOR, SERVICE_SID)? {
@@ -1152,7 +1164,7 @@ mod tests {
 
     fn configure_data(s: &Scratch, reader: &str) -> String {
         format!(
-            r"v=1;root={};install=C:\Program Files\Perfy\;reader={reader}",
+            r"v=1;root={};install=C:\Program Files\Perfy\;reader={reader};fresh=",
             s.root().display()
         )
     }
@@ -1906,12 +1918,12 @@ mod tests {
         let log = |_: &str| {};
         let c = ctx(&s, &sys, &names, &log);
         let moved = format!(
-            r"v=1;root={};install=D:\Perfy\;reader={READER}",
+            r"v=1;root={};install=D:\Perfy\;reader={READER};fresh=",
             s.root().display()
         );
         assert!(configure(&c, &moved).unwrap_err().contains("install"));
         let elsewhere = format!(
-            r"v=1;root=C:\Users\Public\Perfy;install=C:\Program Files\Perfy\;reader={READER}"
+            r"v=1;root=C:\Users\Public\Perfy;install=C:\Program Files\Perfy\;reader={READER};fresh="
         );
         assert!(configure(&c, &elsewhere).unwrap_err().contains("root"));
     }
@@ -2523,6 +2535,68 @@ mod tests {
         let log = |_: &str| {};
         let c = ctx(&s, &sys, &names, &log);
         assert!(unconfigure(&c, "").unwrap_err().contains(ADMINISTRATORS));
+    }
+
+    /// 485 (R475-F6): a first install over the data an earlier installation left keeps and reuses it by default;
+    /// with the setup page's Start empty (`fresh=1`) the earlier tree is set aside untouched (its database kept in
+    /// the quarantine folder) and a fresh, empty tree is created; the rollback renames it back. Another value is
+    /// refused before any change.
+    #[test]
+    fn start_empty_sets_the_earlier_data_aside_and_the_default_keeps_it() {
+        let earlier = |label: &str| {
+            let s = Scratch::new(label);
+            let mut step = |_: &str| Ok(());
+            let trust = Trust::for_tests().expect("not elevated");
+            let names = FixedNames(RefCell::new(100));
+            tree::ensure(&s.root(), &trust, &names, &mut step, &|_: &str| {}).unwrap();
+            std::fs::write(s.root().join("data").join("perfy.db"), b"history").unwrap();
+            s
+        };
+        let db = |c: &Ctx| c.root.join("data").join("perfy.db");
+        let fresh_data = |s: &Scratch, fresh: &str| {
+            format!(
+                r"v=1;root={};install=C:\Program Files\Perfy\;reader={READER};fresh={fresh}",
+                s.root().display()
+            )
+        };
+
+        let s = earlier("fresh-keep");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        configure(&c, &fresh_data(&s, "")).unwrap();
+        assert_eq!(std::fs::read(db(&c)).unwrap(), b"history");
+
+        let s = earlier("fresh-empty");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        configure(&c, &fresh_data(&s, "1")).unwrap();
+        assert!(!db(&c).exists(), "the new tree is empty");
+        assert_eq!(
+            tree::classify(&c.root, &c.trust),
+            tree::State::Trusted { missing: vec![] }
+        );
+        let aside = tree::quarantine_folders(&c.root).unwrap().0;
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(
+            std::fs::read(aside[0].join("data").join("perfy.db")).unwrap(),
+            b"history"
+        );
+        configure_rollback(&c, "").unwrap();
+        assert_eq!(std::fs::read(db(&c)).unwrap(), b"history", "renamed back");
+        assert!(tree::quarantine_folders(&c.root).unwrap().0.is_empty());
+
+        let s = earlier("fresh-bad");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        assert!(configure(&c, &fresh_data(&s, "yes")).is_err());
+        assert_eq!(std::fs::read(db(&c)).unwrap(), b"history");
+        assert!(regsetup::open_key(c.hive, &c.perfy_key).unwrap().is_none());
     }
 
     /// Regression (484, R475-F4): a real uninstall keeps the broker's safety marks (`RmsdkDisabled`,

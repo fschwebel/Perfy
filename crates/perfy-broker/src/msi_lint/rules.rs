@@ -147,7 +147,7 @@ pub const ACTIONS: [Action; 27] = [
         name: "SetPerfyConfigure",
         kind: SET_PROPERTY,
         source: "PerfyConfigure",
-        target: "v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID]",
+        target: "v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID];fresh=[PERFY_START_EMPTY]",
     },
     // Item 211 (D-02): the reader of a double-clicked first install, when no command line gave READER_SID.
     Action {
@@ -609,8 +609,7 @@ pub fn properties(p: &Package) -> Vec<String> {
 /// SecureCustomProperties (item 211, DEC-194): the UI reader, the maintenance dialog's PERFY_RECONFIGURE and
 /// PERFY_PURGE (MSI-T9 must show that a standard user's maintenance run with them is refused or asks for an
 /// administrator's approval), and WiX's two upgrade properties. READER_SID, RMSDK_DIR and PAWNIO_DIR stay out.
-pub const SECURE_PROPERTIES: &str =
-    "PERFY_PURGE;PERFY_RECONFIGURE;PERFY_UI_READER;WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED";
+pub const SECURE_PROPERTIES: &str = "PERFY_PURGE;PERFY_RECONFIGURE;PERFY_START_EMPTY;PERFY_UI_READER;WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED";
 
 /// SG2-19: features and their components.
 pub fn features(p: &Package) -> Vec<String> {
@@ -1391,6 +1390,7 @@ pub fn prerequisite(p: &Package) -> Vec<String> {
             &format!("{VENDOR_PROPERTY} | PerfyCpuVendorSearch"),
             &format!("{PAWNIO_PROPERTY} | PerfyPawnioFile"),
             &format!("{APPROVAL_PROPERTY} | PerfyAdminApprovalSearch"),
+            &format!("{EARLIER_DATA_PROPERTY} | PerfyEarlierDataDir"),
         ]),
     );
     // Root 2: HKLM; Type 18: a raw value (2) in the 64-bit view (16).
@@ -1452,6 +1452,8 @@ pub fn prerequisite(p: &Package) -> Vec<String> {
             "PerfyRmsdkDeviceFile | PerfyRmsdkDeviceDir |  | ",
             &format!("PerfyPawnioDir |  | {} | 0", plan::PAWNIO_DIR),
             "PerfyPawnioFile | PerfyPawnioDir |  | ",
+            // 485: the data folder itself, whose existence any user can see (C:\ProgramData is listable).
+            &format!("PerfyEarlierDataDir |  | {} | 0", plan::PROGRAMDATA_ROOT),
         ]),
     );
     for table in ["InstallUISequence", "InstallExecuteSequence"] {
@@ -1486,13 +1488,16 @@ pub const PAWNIO_PROPERTY: &str = "PERFY_PAWNIO";
 /// The type of Admin Approval Mode (item 211): `#2` is Administrator protection, under which an elevated window runs
 /// as a separate system-managed account.
 pub const APPROVAL_PROPERTY: &str = "PERFY_ADMIN_APPROVAL";
+/// The data an earlier installation left (485, R475-F6): `C:\ProgramData\Perfy` exists.
+pub const EARLIER_DATA_PROPERTY: &str = "PERFY_EARLIER_DATA";
 /// Every detection property.
-pub const DETECTION_PROPERTIES: [&str; 5] = [
+pub const DETECTION_PROPERTIES: [&str; 6] = [
     SDK_PROPERTIES[0],
     SDK_PROPERTIES[1],
     VENDOR_PROPERTY,
     PAWNIO_PROPERTY,
     APPROVAL_PROPERTY,
+    EARLIER_DATA_PROPERTY,
 ];
 /// The custom actions whose sequence condition may name a detection property (beyond AppSearch and the control
 /// conditions): the user-interface setters and the two defaults of the broker's folders.
@@ -1559,23 +1564,26 @@ pub const CONTROL_TYPES: [&str; 7] = [
 ];
 /// The check boxes, "dialog/control | property", and the CheckBox table (property | value): the optional
 /// components on the setup and maintenance dialogs, and the deletion of the data with Remove (item 211).
-pub const CHECK_BOXES: [&str; 5] = [
+pub const CHECK_BOXES: [&str; 6] = [
     "PerfySetupDlg/FrameTiming | PERFY_UI_FRAMETIMING",
     "PerfySetupDlg/Sensors | PERFY_UI_SENSORS",
     "PerfyMaintenanceDlg/FrameTiming | PERFY_UI_CHANGE_FRAMETIMING",
     "PerfyMaintenanceDlg/Sensors | PERFY_UI_CHANGE_SENSORS",
     "PerfyMaintenanceDlg/Purge | PERFY_PURGE",
+    // 485: Start empty, shown on a first install over an earlier installation's data.
+    "PerfySetupDlg/StartEmpty | PERFY_START_EMPTY",
 ];
-pub const CHECK_BOX_VALUES: [&str; 5] = [
+pub const CHECK_BOX_VALUES: [&str; 6] = [
     "PERFY_PURGE | 1",
     "PERFY_UI_CHANGE_FRAMETIMING | 1",
     "PERFY_UI_CHANGE_SENSORS | 1",
     "PERFY_UI_FRAMETIMING | 1",
     "PERFY_UI_SENSORS | 1",
+    "PERFY_START_EMPTY | 1",
 ];
 /// The properties whose names a condition of Install may not hold: a detection or an optional component never
 /// decides whether Perfy can be installed (item 211, rule of 2026-11-10).
-pub const OPTIONAL_PROPERTIES: [&str; 8] = [
+pub const OPTIONAL_PROPERTIES: [&str; 10] = [
     SDK_PROPERTIES[0],
     SDK_PROPERTIES[1],
     VENDOR_PROPERTY,
@@ -1584,6 +1592,8 @@ pub const OPTIONAL_PROPERTIES: [&str; 8] = [
     "PERFY_UI_SENSORS",
     "PERFY_UI_FRAMETIMING",
     "PERFY_PURGE",
+    EARLIER_DATA_PROPERTY,
+    "PERFY_START_EMPTY",
 ];
 /// Words that are developer jargon in a dialog, a title or a launch-condition message (D-10): property names,
 /// repository paths, msiexec and the staged flow.
@@ -1779,6 +1789,13 @@ pub fn control_conditions() -> BTreeSet<String> {
             "AdminUser",
             "NOT AdminUser",
         );
+    }
+    // 485 (R475-F6): on a first install over an earlier installation's data, what Install does with it and the
+    // box that sets it aside instead.
+    let earlier = format!("NOT {upgrade} AND {EARLIER_DATA_PROPERTY}");
+    let not_earlier = format!("{upgrade} OR NOT {EARLIER_DATA_PROPERTY}");
+    for control in ["EarlierData", "StartEmpty"] {
+        pair(&mut out, s, control, show, &earlier, &not_earlier);
     }
     let kept = "PERFY_SENSORS_FOUND OR (!Broker=3)";
     pair(

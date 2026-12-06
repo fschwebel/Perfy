@@ -336,6 +336,37 @@ pub fn ensure(
     }
 }
 
+/// 485 (R475-F6): sets the tree at `root` aside, as a quarantine does, when the setup page's Start empty was chosen
+/// on a first install over the data an earlier installation left: the root is renamed `Perfy.quarantine-<UTC>-<16
+/// hex>` through a handle that follows no link, untouched and unopened, the step journaled first so that the rollback
+/// renames it back ([`undo`]). Returns the new name, or `None` when there is no tree. [`ensure`] then creates a fresh
+/// one.
+pub fn set_aside(
+    root: &Path,
+    names: &dyn Names,
+    journal: &mut dyn FnMut(&str) -> Result<(), String>,
+    log: &dyn Fn(&str),
+) -> Result<Option<String>, String> {
+    let root_text = text(root)?;
+    match fsobj::inspect(root_text) {
+        Ok(None) => return Ok(None),
+        Ok(Some(_)) => {}
+        Err(e) => return Err(format!("{root_text} cannot be inspected: {e}")),
+    }
+    let parent = root
+        .parent()
+        .ok_or_else(|| format!("{root_text} has no parent"))?;
+    let name = quarantine_name(&names.utc_stamp(), &names.random_hex16());
+    let target = parent.join(&name);
+    journal(&format!("{ROOT_QUARANTINED}:{name}"))?;
+    fsobj::rename_no_follow(root_text, text(&target)?)
+        .map_err(|e| format!("setting {root_text} aside: {e}"))?;
+    log(&format!(
+        "set {root_text} aside as {name}: Start empty was chosen; it is kept, untouched"
+    ));
+    Ok(Some(name))
+}
+
 /// Undoes one journaled tree step (the journal is read in reverse order by the caller). Never fails the
 /// rollback: what cannot be undone safely is left and reported.
 pub fn undo(root: &Path, trust: &Trust, step: &str, log: &dyn Fn(&str)) {

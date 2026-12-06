@@ -318,6 +318,14 @@ by the collector that verifies them exactly at start (C2-F04). The owner is the 
 collector accept either (C2-F05).
 Users have no access to `C:\ProgramData\Perfy`: clients read data only through the UI pipe.
 
+A removal keeps the tree unless the purge is asked for, and a later install reuses a trusted tree as it is, so its
+reader sees the history an earlier installation recorded (the foreground image names and times of whoever used the
+PC then). 485 (R475-F6, decided 2026-12-06, option A): the setup page of a first install says so when the folder
+exists and offers Start empty, which sets the earlier tree aside (`Perfy.quarantine-<UTC>-<hex>`, untouched, named
+afterwards by the service log and About, see 487 below) instead of reusing it; the default keeps the data as before
+(§7.1). A staged install or upgrade with another `READER_SID` still gives the new reader the stored history unless
+it passes `PERFY_START_EMPTY=1`.
+
 Creation rules (installer custom action, §7.4):
 
 - All checks and operations use handles opened with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`;
@@ -697,8 +705,15 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
     installed or migrated) and Hardware sensors service ("runs as SYSTEM and only reads sensors"; shown when a
     prerequisite is found or the broker is kept, checked by default on a first install when found, DQ-1); what was
     found (the SDK, on an AMD CPU only; PawnIO); on an AMD CPU without the SDK what it adds and the download link (the
-    plain address in its place when the window runs elevated, item 216); one reader text. Every text fits its control
-    at every display scale (lint rule `text_fit`, item 216). Install publishes the boxes as feature states
+    plain address in its place when the window runs elevated, item 216); one reader text. 485 (R475-F6, decided
+    2026-12-06, option A): on a first install whose AppSearch finds `C:\ProgramData\Perfy` (`PERFY_EARLIER_DATA`,
+    a directory search of the folder itself, which any user can see in `C:\ProgramData`), the page says that an
+    earlier installation left recorded data that Install keeps for the reader above, and offers the box Start empty
+    (`PERFY_START_EMPTY`, secure, unchecked): `SetPerfyConfigure` passes it as `fresh=`, and `PerfyConfigure` then sets
+    the earlier tree aside as a quarantine does (renamed `Perfy.quarantine-<UTC>-<hex>`, untouched, journaled so the
+    rollback renames it back) before creating a fresh tree; unchecked, the data is reused as before. The dialog is 44
+    units taller than the others for these two lines. Every text fits its control at every display scale (lint rule
+    `text_fit`, item 216). Install publishes the boxes as feature states
     (AddLocal or Remove of FrameTiming, and of Broker only while its box is shown), then EndDialog. Install is
     enabled for the signed-in user (`PERFY_UI_READER`), for a `READER_SID` given by an elevated command line, or for
     an upgrade of an installed Perfy (`WIX_UPGRADE_DETECTED`), opened from any folder (§7.5); no vendor or
