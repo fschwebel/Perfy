@@ -80,7 +80,13 @@ fn drive_prefix(s: &str) -> Option<(char, &str)> {
 
 /// The drive letter of a local-syntax drive path, or why the path is not one. Pure: no system call.
 pub fn classify(path: &str) -> Result<char, NotLocal> {
-    let p = path.trim();
+    // Item 447 (BC-3257): a blank before the path makes it relative (resolved against the current folder, which
+    // may be on a network drive), and Windows drops one after it: either way the path opened is not the one
+    // checked. Checked as given, not trimmed.
+    if path.trim() != path {
+        return Err(NotLocal::Relative);
+    }
+    let p = path;
     let mut chars = p.chars();
     let (a, b) = (chars.next(), chars.next());
     if a.is_some_and(sep) && b.is_some_and(sep) {
@@ -90,6 +96,17 @@ pub fn classify(path: &str) -> Result<char, NotLocal> {
         let marker = r.next();
         if matches!(marker, Some('?' | '.')) && r.next().is_some_and(sep) {
             let inner = r.as_str();
+            // Item 447 (BC-3257): Windows removes `.` and `..` from a `\\.\` path before opening it, so
+            // `\\.\C:\..\UNC\host\share` is the UNC path `\\.\UNC\host\share`; a verbatim `\\?\` path
+            // with them is no plain drive path either.
+            // Security review of item 447 (F3): a component that ends in a dot or a blank is trimmed by Windows,
+            // so `.. ` or `...` may count as `..`: refused too, as the broker's plain_syntax does.
+            if inner
+                .split(sep)
+                .any(|c| c == "." || c == ".." || c.ends_with(['.', ' ']))
+            {
+                return Err(NotLocal::DevicePath);
+            }
             if inner
                 .get(..4)
                 .is_some_and(|u| u.eq_ignore_ascii_case("UNC\\") || u.eq_ignore_ascii_case("UNC/"))
@@ -172,6 +189,12 @@ mod tests {
             r"\\.\C:",
             r"\??\C:\x",
             r"\??\UNC\server\share",
+            // Item 447 (BC-3257): normalised to UNC paths and pipes before they are opened.
+            r"\\.\C:\..\UNC\server\share\bin",
+            "//./C:/../pipe/x",
+            r"\\?\C:\.\x",
+            r"\\.\C:\.. \UNC\server\share",
+            r"\\.\C:\...\UNC\server\share",
         ] {
             assert_eq!(classify(p), Err(NotLocal::DevicePath), "{p}");
         }
@@ -187,6 +210,9 @@ mod tests {
             "C:bin",
             "",
             "1:\\x",
+            // Item 447 (BC-3257): a blank before the path makes it relative; one after it is dropped by Windows.
+            r" C:\tools",
+            "C:\\tools ",
         ] {
             assert_eq!(classify(p), Err(NotLocal::Relative), "{p:?}");
         }

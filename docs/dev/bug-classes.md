@@ -17164,3 +17164,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 447): the power tile's activity word (fixed). Checked, not affected:
   `perfy_model::power::estimate` (takes `psu.allowance()`); `allowance_w`, the desktop's, is called by its own
   tests only.
+
+### BC-3257 A path guard that checks another form than the one opened
+
+- **Class**: a guard classifies a path in a form other than the one later opened (trimmed, or before the
+  normalisation Windows applies), so a path it accepts as a local drive path opens something else: a relative path
+  resolved against the current folder, or a UNC path or pipe reached through `.` and `..` after a `\\.\` prefix.
+- **Seen in**: item 447 (code review 2026-12-06): `perfy_win::netpath::classify` trimmed the path before checking it
+  and accepted `\\.\C:\..\UNC\host\share\bin` and `//./C:/../pipe/x` as drive C; callers such as
+  `vendor::open_folder` (the inventory's PATH check, as the service account) open the original string.
+- **Search**: `rg -n "netpath::(check|classify)" crates --type rust`; for each guard of a path: is the string checked
+  the one opened, and does Windows rewrite it (`.`, `..`, trailing dots and spaces, `\\.\` and `\\?\` prefixes)?
+- **Prevention**: `classify` refuses a path with a blank at either end and, after a device prefix, any `.` or `..`
+  component or one ending in a dot or a blank (Windows trims those; security review of item 447, F3); callers keep
+  passing the string they open.
+- **Regression test**: `perfy-win` `netpath::tests` `device_paths_other_than_drives_are_refused`,
+  `paths_without_a_drive_are_relative` (the new forms).
+- **Instances**: 2026-12-06 (item 447): `netpath::classify` (fixed). Checked, not affected: the broker's settings
+  (`plain_syntax`: a drive letter first, no `.`, `..` or component ending in a blank or a dot) and the helper's
+  folder check; the inventory's PATH entries, trimmed before the check and opened as trimmed.
