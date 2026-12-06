@@ -320,8 +320,9 @@ Users have no access to `C:\ProgramData\Perfy`: clients read data only through t
 
 A removal keeps the tree unless the purge is asked for, and a later install reuses a trusted tree as it is, so its
 reader sees the history an earlier installation recorded (the foreground image names and times of whoever used the
-PC then). 485 (R475-F6, decided 2026-12-06, option A): the setup page of a first install says so when the folder
-exists and offers Start empty, which sets the earlier tree aside (`Perfy.quarantine-<UTC>-<hex>`, untouched, named
+PC then). 485 (R475-F6, decided 2026-12-06, option A): the setup page of a first install says so (since R475b-3 on
+every first install, worded "If an earlier installation ... left recorded data", since the package no longer
+searches that folder) and offers Start empty, which sets the earlier tree aside (`Perfy.quarantine-<UTC>-<hex>`, untouched, named
 afterwards by the service log and About, see 487 below) instead of reusing it; the default keeps the data as before
 (§7.1). A staged install or upgrade with another `READER_SID` still gives the new reader the stored history unless
 it passes `PERFY_START_EMPTY=1`.
@@ -715,10 +716,14 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
     prerequisite is found or the broker is kept, checked by default on a first install when found, DQ-1); what was
     found (the SDK, on an AMD CPU only; PawnIO); on an AMD CPU without the SDK what it adds and the download link (the
     plain address in its place when the window runs elevated, item 216); one reader text. 485 (R475-F6, decided
-    2026-12-06, option A): on a first install whose AppSearch finds `C:\ProgramData\Perfy` (`PERFY_EARLIER_DATA`,
-    a directory search of the folder itself, which any user can see in `C:\ProgramData`), the page says that an
-    earlier installation left recorded data that Install keeps for the reader above, and offers the box Start empty
-    (`PERFY_START_EMPTY`, secure, unchecked): `SetPerfyConfigure` passes it as `fresh=`, and `PerfyConfigure` then sets
+    2026-12-06, option A): on a first install the page says that recorded data an earlier installation left in
+    `C:\ProgramData\Perfy`, if any, is kept for the reader above, and offers the box Start empty
+    (`PERFY_START_EMPTY`, secure, unchecked; with no earlier data it changes nothing). R475b-3 (2026-12-06): shown on
+    every first install, worded for the case; the directory search that showed them only when the folder existed
+    (`PERFY_EARLIER_DATA`) is gone, because AppSearch also runs in InstallExecuteSequence as LocalSystem and a
+    directory search follows links, so a symbolic link planted there could make LocalSystem authenticate to a remote
+    host (TM-100); the lint refuses a search under a folder a user can create in. `SetPerfyConfigure` passes the box
+    as `fresh=`, and `PerfyConfigure` then sets
     the earlier tree aside as a quarantine does (renamed `Perfy.quarantine-<UTC>-<hex>`, untouched, journaled so the
     rollback renames it back) before creating a fresh tree; unchecked, the data is reused as before. The dialog is 44
     units taller than the others for these two lines. Every text fits its control at every display scale (lint rule

@@ -44,7 +44,7 @@ $Controls = @('Setup.TitleInstall', 'Setup.TitleUpgrade', 'Setup.Sensors', 'Setu
     'Setup.Download', 'Setup.DownloadAddress', 'Setup.ReaderUser', 'Setup.ReaderElevated', 'Setup.ReaderGiven', 'Setup.ReaderUnknown', 'Setup.ReaderUnsupported',
     'Setup.UpgradeText', 'Setup.Install', 'Maintenance.Intro', 'Maintenance.IntroUser', 'Maintenance.FrameTiming', 'Maintenance.Sensors',
     'Maintenance.Change', 'Maintenance.Purge', 'Maintenance.Remove', 'Setup.EarlierData', 'Setup.StartEmpty')
-$SetterValues = @('PERFY_UI_READER', 'PERFY_UI_SENSORS', 'PERFY_UI_FRAMETIMING', 'PERFY_SENSORS_FOUND', 'PERFY_EARLIER_DATA')
+$SetterValues = @('PERFY_UI_READER', 'PERFY_UI_SENSORS', 'PERFY_UI_FRAMETIMING', 'PERFY_SENSORS_FOUND')
 
 function Get-DialogCondition([string]$Path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -107,8 +107,6 @@ function Invoke-Scenario([pscustomobject]$Scenario) {
     $values = [ordered]@{}
     foreach ($n in $SetterValues) { $values[$n] = [string]$session.Property($n) }
     $values['PERFY_UI_READER'] = if ($values['PERFY_UI_READER'] -eq '') { '' } elseif ($values['PERFY_UI_READER'] -ceq [string]$session.Property('UserSID')) { 'UserSID' } else { 'other' }
-    # 485: whether the search found the data folder, not its path.
-    $values['PERFY_EARLIER_DATA'] = if ($values['PERFY_EARLIER_DATA'] -eq '') { '' } else { 'found' }
     $evaluated = New-Object System.Collections.ArrayList
     foreach ($row in $Scenario.rows) {
         $null = $evaluated.Add([ordered]@{ control = $row.control; action = $row.action; value = [int]$session.EvaluateCondition([string]$row.condition) })
@@ -201,9 +199,9 @@ function Get-ComponentExpect([string]$CpuVendor, [bool]$Sdk, [bool]$Pawnio, [boo
         'value PERFY_UI_SENSORS' = $(if ($sensors) { '1' } else { '' })
     }
 }
-# 485: no earlier installation's data unless a scenario says so (this machine's own search may find it).
-$firstInstall = @{ WIX_UPGRADE_DETECTED = ''; READER_SID = ''; MsiRunningElevated = ''; PERFY_ADMIN_APPROVAL = ''; PERFY_EARLIER_DATA = '' }
-$readerUser = @{ 'Setup.EarlierData' = 'hidden'; 'Setup.StartEmpty' = 'hidden'; 'Setup.ReaderUser' = 'shown'; 'Setup.ReaderElevated' = 'hidden'; 'Setup.ReaderGiven' = 'hidden'; 'Setup.ReaderUnknown' = 'hidden'; 'Setup.ReaderUnsupported' = 'hidden'; 'Setup.UpgradeText' = 'hidden'; 'Setup.TitleInstall' = 'shown'; 'Setup.TitleUpgrade' = 'hidden'; 'Setup.Install' = 'enabled'; 'value PERFY_UI_READER' = 'UserSID'; 'value PERFY_UI_FRAMETIMING' = '1'; 'dialog Setup' = 'shown'; 'dialog Maintenance' = 'hidden' }
+# 485, R475b-3: every first install shows the earlier-data text and Start empty (no search looks for that data).
+$firstInstall = @{ WIX_UPGRADE_DETECTED = ''; READER_SID = ''; MsiRunningElevated = ''; PERFY_ADMIN_APPROVAL = '' }
+$readerUser = @{ 'Setup.EarlierData' = 'shown'; 'Setup.StartEmpty' = 'shown'; 'Setup.ReaderUser' = 'shown'; 'Setup.ReaderElevated' = 'hidden'; 'Setup.ReaderGiven' = 'hidden'; 'Setup.ReaderUnknown' = 'hidden'; 'Setup.ReaderUnsupported' = 'hidden'; 'Setup.UpgradeText' = 'hidden'; 'Setup.TitleInstall' = 'shown'; 'Setup.TitleUpgrade' = 'hidden'; 'Setup.Install' = 'enabled'; 'value PERFY_UI_READER' = 'UserSID'; 'value PERFY_UI_FRAMETIMING' = '1'; 'dialog Setup' = 'shown'; 'dialog Maintenance' = 'hidden' }
 $related = '{00000000-0000-0000-0000-000000000000}'
 
 # First installs, double-clicked (non-elevated): every vendor, with and without the optional components.
@@ -228,10 +226,6 @@ Add-Scenario -Name 'first install, elevated window, no Administrator protection'
 # An account that cannot be the reader (here the local system's SID).
 $e = Join-Map @($readerUser, @{ 'Setup.ReaderUser' = 'hidden'; 'Setup.ReaderUnsupported' = 'shown'; 'Setup.Install' = 'disabled'; 'value PERFY_UI_READER' = '' })
 Add-Scenario -Name 'first install, an account type that cannot be the reader' -Flags 1 -Before @{} -After (Join-Map @($firstInstall, @{ UserSID = 'S-1-5-18' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $false))) -Expect $e
-# 485 (R475-F6): a first install over the data an earlier installation left: the page says so and offers Start
-# empty (unchecked).
-$e = Join-Map @($readerUser, @{ 'Setup.EarlierData' = 'shown'; 'Setup.StartEmpty' = 'shown' })
-Add-Scenario -Name 'first install, double-clicked, data of an earlier installation found' -Flags 1 -Before @{} -After (Join-Map @($firstInstall, @{ PERFY_EARLIER_DATA = 'C:\ProgramData\Perfy\' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $false))) -Expect $e
 # Upgrades, double-clicked (DEC-114, DEC-115): from a user-writable folder too.
 $upgrade = @{ 'Setup.EarlierData' = 'hidden'; 'Setup.StartEmpty' = 'hidden'; 'Setup.ReaderUser' = 'hidden'; 'Setup.ReaderElevated' = 'hidden'; 'Setup.ReaderGiven' = 'hidden'; 'Setup.ReaderUnknown' = 'hidden'; 'Setup.ReaderUnsupported' = 'hidden'; 'Setup.UpgradeText' = 'shown'; 'Setup.TitleInstall' = 'hidden'; 'Setup.TitleUpgrade' = 'shown'; 'Setup.Install' = 'enabled'; 'value PERFY_UI_READER' = ''; 'dialog Setup' = 'shown'; 'dialog Maintenance' = 'hidden' }
 Add-Scenario -Name 'major upgrade, double-clicked, AMD, SDK found, from a user folder' -Flags 1 -Before @{} -After (Join-Map @($firstInstall, @{ WIX_UPGRADE_DETECTED = $related; OriginalDatabase = 'C:\ProgramData\Perfy Setup\perfy-upgrade.msi' }, (Get-Machine -CpuVendor 'AuthenticAMD' -Sdk $true -Pawnio $false))) -Expect $upgrade
@@ -247,11 +241,8 @@ Add-Scenario -Name 'maintenance (Modify), standard user, PawnIO found' -Flags 1 
 # This machine as it is, double-clicked: its own search results against the oracle.
 $machine = Join-Map @((Get-ComponentExpect -CpuVendor $vendor -Sdk $found -Pawnio $pawnioFound -Elevated $false))
 $machine.Remove('value PERFY_UI_SENSORS')
-# 485: the directory search finds the data folder from this non-elevated session although only administrators can
-# open it (C:\ProgramData is listable).
-$machine['value PERFY_EARLIER_DATA'] = $(if (Test-Path -LiteralPath 'C:\ProgramData\Perfy') { 'found' } else { '' })
-if ($installedPerfy) { $machine['dialog Setup'] = 'shown'; $machine['Setup.UpgradeText'] = 'shown'; $machine['Setup.Install'] = 'enabled' }
-else { $machine['dialog Setup'] = 'shown'; $machine['Setup.ReaderUser'] = 'shown'; $machine['Setup.Install'] = 'enabled' }
+if ($installedPerfy) { $machine['dialog Setup'] = 'shown'; $machine['Setup.UpgradeText'] = 'shown'; $machine['Setup.Install'] = 'enabled'; $machine['Setup.StartEmpty'] = 'hidden' }
+else { $machine['dialog Setup'] = 'shown'; $machine['Setup.ReaderUser'] = 'shown'; $machine['Setup.Install'] = 'enabled'; $machine['Setup.StartEmpty'] = 'shown' }
 Add-Scenario -Name ('this machine, double-clicked (Perfy installed: ' + $installedPerfy + ')') -Flags 0 -Before @{} -After @{} -Expect $machine
 
 $shell = (Get-Process -Id $PID).Path

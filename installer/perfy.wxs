@@ -82,13 +82,11 @@
       </DirectorySearch>
     </Property>
     <!--
-      485 (R475-F6, decided 2026-12-06): recorded data that an earlier installation left (a removal keeps the data
-      by default). The folder itself is listable by any user (C:\ProgramData), and only its existence is read; the
-      setup page then says so and offers to start empty (PERFY_START_EMPTY).
+      R475b-3: no search reads C:\ProgramData\Perfy (the earlier-data detection of 485 is gone). AppSearch also runs
+      in InstallExecuteSequence, as LocalSystem, and a directory search follows links: a symbolic link a user created
+      there (Developer Mode lets a user create one) could make LocalSystem authenticate to a remote host. The setup
+      page offers Start empty on every first install instead (PerfySetupDlg).
     -->
-    <Property Id="PERFY_EARLIER_DATA">
-      <DirectorySearch Id="PerfyEarlierDataDir" Path="C:\ProgramData\Perfy" Depth="0" AssignToProperty="yes" />
-    </Property>
     <Property Id="PERFY_ADMIN_APPROVAL">
       <RegistrySearch Id="PerfyAdminApprovalSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
                       Name="TypeOfAdminApprovalMode" Type="raw" Bitness="always64" />
@@ -460,14 +458,15 @@
                  Text="Upgrade keeps Perfy's reader account, settings and data (a data folder whose permissions were changed is moved aside), and the components checked above. Windows asks for administrator approval." />
         <!-- 485 (R475-F6): a first install over the recorded data an earlier installation left. By default Install
              keeps it (the reader above can then read that history); the box sets it aside instead (PerfyConfigure
-             renames it Perfy.quarantine-<UTC>-<hex>, untouched; About names it afterwards). The dialog is 44
-             units taller than the others for these two lines. -->
+             renames it Perfy.quarantine-<UTC>-<hex>, untouched; About names it afterwards; with no earlier data the box
+             changes nothing). R475b-3: shown on every first install, worded for the case, since the package no longer
+             searches for that data. The dialog is 44 units taller than the others for these two lines. -->
         <Control Id="EarlierData" Type="Text" X="15" Y="234" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND PERFY_EARLIER_DATA" HideCondition="WIX_UPGRADE_DETECTED OR NOT PERFY_EARLIER_DATA"
-                 Text="An earlier installation of Perfy left recorded data in C:\ProgramData\Perfy. Install keeps it, so the account above can read that history." />
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED" HideCondition="WIX_UPGRADE_DETECTED"
+                 Text="If an earlier installation of Perfy left recorded data in C:\ProgramData\Perfy, Install keeps it, so the account above can read that history." />
         <Control Id="StartEmpty" Type="CheckBox" X="15" Y="259" Width="340" Height="14" Property="PERFY_START_EMPTY" CheckBoxValue="1" Hidden="yes"
-                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND PERFY_EARLIER_DATA" HideCondition="WIX_UPGRADE_DETECTED OR NOT PERFY_EARLIER_DATA"
-                 Text="Start &amp;empty: set the earlier data aside instead (it is kept, not deleted)" />
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED" HideCondition="WIX_UPGRADE_DETECTED"
+                 Text="Start &amp;empty: set any earlier data aside instead (it is kept, not deleted)" />
         <Control Id="BottomLine" Type="Line" X="0" Y="278" Width="370" Height="0" />
         <!-- Install (DEC-194): enabled for the signed-in user's account, for a reader given by an elevated command line,
              or for an upgrade; never by a vendor or optional-component condition. It publishes the choices of the two

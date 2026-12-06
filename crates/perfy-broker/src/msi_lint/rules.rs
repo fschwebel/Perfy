@@ -1391,7 +1391,6 @@ pub fn prerequisite(p: &Package) -> Vec<String> {
             &format!("{VENDOR_PROPERTY} | PerfyCpuVendorSearch"),
             &format!("{PAWNIO_PROPERTY} | PerfyPawnioFile"),
             &format!("{APPROVAL_PROPERTY} | PerfyAdminApprovalSearch"),
-            &format!("{EARLIER_DATA_PROPERTY} | PerfyEarlierDataDir"),
         ]),
     );
     // Root 2: HKLM; Type 18: a raw value (2) in the 64-bit view (16).
@@ -1453,10 +1452,25 @@ pub fn prerequisite(p: &Package) -> Vec<String> {
             "PerfyRmsdkDeviceFile | PerfyRmsdkDeviceDir |  | ",
             &format!("PerfyPawnioDir |  | {} | 0", plan::PAWNIO_DIR),
             "PerfyPawnioFile | PerfyPawnioDir |  | ",
-            // 485: the data folder itself, whose existence any user can see (C:\ProgramData is listable).
-            &format!("PerfyEarlierDataDir |  | {} | 0", plan::PROGRAMDATA_ROOT),
         ]),
     );
+    // R475b-3: AppSearch also runs in InstallExecuteSequence, as LocalSystem, and a directory search follows links, so
+    // no search may read a folder where a user can create a folder or a link (the earlier-data search of 485 read
+    // C:\ProgramData\Perfy).
+    for row in p.rows("DrLocator") {
+        let path = p.cell("DrLocator", row, "Path");
+        let lower = path.to_ascii_lowercase();
+        if USER_CREATABLE_ROOTS
+            .iter()
+            .any(|r| lower.starts_with(&r.to_ascii_lowercase()))
+        {
+            out.push(format!(
+                "DrLocator {} searches {path}, where a user can create a folder or a link; AppSearch runs as \
+                 LocalSystem in InstallExecuteSequence too",
+                p.cell("DrLocator", row, "Signature_")
+            ));
+        }
+    }
     for table in ["InstallUISequence", "InstallExecuteSequence"] {
         let search = p.find(table, "Action", "AppSearch");
         let launch = sequence(p, table, "LaunchConditions");
@@ -1489,16 +1503,25 @@ pub const PAWNIO_PROPERTY: &str = "PERFY_PAWNIO";
 /// The type of Admin Approval Mode (item 211): `#2` is Administrator protection, under which an elevated window runs
 /// as a separate system-managed account.
 pub const APPROVAL_PROPERTY: &str = "PERFY_ADMIN_APPROVAL";
-/// The data an earlier installation left (485, R475-F6): `C:\ProgramData\Perfy` exists.
-pub const EARLIER_DATA_PROPERTY: &str = "PERFY_EARLIER_DATA";
 /// Every detection property.
-pub const DETECTION_PROPERTIES: [&str; 6] = [
+pub const DETECTION_PROPERTIES: [&str; 5] = [
     SDK_PROPERTIES[0],
     SDK_PROPERTIES[1],
     VENDOR_PROPERTY,
     PAWNIO_PROPERTY,
     APPROVAL_PROPERTY,
-    EARLIER_DATA_PROPERTY,
+];
+/// Folders, as a search path starts, under which a user can create a folder or a link (R475b-3): no AppSearch search
+/// may read them.
+pub const USER_CREATABLE_ROOTS: [&str; 8] = [
+    r"C:\ProgramData",
+    r"C:\Users",
+    "[CommonAppDataFolder]",
+    "[AppDataFolder]",
+    "[LocalAppDataFolder]",
+    "[TempFolder]",
+    "[ProfilesFolder]",
+    "[PersonalFolder]",
 ];
 /// The custom actions whose sequence condition may name a detection property (beyond AppSearch and the control
 /// conditions): the user-interface setters and the two defaults of the broker's folders.
@@ -1584,7 +1607,7 @@ pub const CHECK_BOX_VALUES: [&str; 6] = [
 ];
 /// The properties whose names a condition of Install may not hold: a detection or an optional component never
 /// decides whether Perfy can be installed (item 211, rule of 2026-11-10).
-pub const OPTIONAL_PROPERTIES: [&str; 10] = [
+pub const OPTIONAL_PROPERTIES: [&str; 9] = [
     SDK_PROPERTIES[0],
     SDK_PROPERTIES[1],
     VENDOR_PROPERTY,
@@ -1593,7 +1616,6 @@ pub const OPTIONAL_PROPERTIES: [&str; 10] = [
     "PERFY_UI_SENSORS",
     "PERFY_UI_FRAMETIMING",
     "PERFY_PURGE",
-    EARLIER_DATA_PROPERTY,
     "PERFY_START_EMPTY",
 ];
 /// Words that are developer jargon in a dialog, a title or a launch-condition message (D-10): property names,
@@ -1791,12 +1813,11 @@ pub fn control_conditions() -> BTreeSet<String> {
             "NOT AdminUser",
         );
     }
-    // 485 (R475-F6): on a first install over an earlier installation's data, what Install does with it and the
-    // box that sets it aside instead.
-    let earlier = format!("NOT {upgrade} AND {EARLIER_DATA_PROPERTY}");
-    let not_earlier = format!("{upgrade} OR NOT {EARLIER_DATA_PROPERTY}");
+    // 485 (R475-F6): on a first install, what Install does with an earlier installation's data and the box that
+    // sets it aside instead; R475b-3: on every first install, since no search looks for that data.
+    let first = format!("NOT {upgrade}");
     for control in ["EarlierData", "StartEmpty"] {
-        pair(&mut out, s, control, show, &earlier, &not_earlier);
+        pair(&mut out, s, control, show, &first, upgrade);
     }
     let kept = "PERFY_SENSORS_FOUND OR (!Broker=3)";
     pair(
@@ -4972,6 +4993,39 @@ mod tests {
     /// 486 (R475-F2 a): while rollback is disabled no commit action runs, so a removal that asks for the data's
     /// deletion would keep the data; it is refused. A removal without the purge (D-06), an upgrade's removal and a
     /// purge with rollback on are not.
+    /// Regression (R475b-3): no AppSearch search reads a folder where a user can create a folder or a link (a search
+    /// runs as LocalSystem in InstallExecuteSequence too and follows links); the earlier-data search of 485 read
+    /// `C:\ProgramData\Perfy`.
+    #[test]
+    fn no_search_reads_a_folder_a_user_can_create() {
+        for path in [
+            r"C:\ProgramData\Perfy",
+            r"c:\programdata\Perfy",
+            r"[CommonAppDataFolder]Perfy",
+            r"C:\Users\Public",
+        ] {
+            let mut p = reviewed();
+            p.tables.get_mut("DrLocator").unwrap().rows.push(vec![
+                s("PerfyEarlierDataDir"),
+                Field::Null,
+                s(path),
+                Field::Int(0),
+            ]);
+            let found = check(&p, EMPTY, EMPTY);
+            assert!(
+                found.iter().any(|f| f.contains(&format!(
+                    "DrLocator PerfyEarlierDataDir searches {path}, where a user can create"
+                ))),
+                "{path}: {found:#?}"
+            );
+        }
+        let found = check(&reviewed(), EMPTY, EMPTY);
+        assert!(
+            !found.iter().any(|f| f.contains("where a user can create")),
+            "{found:#?}"
+        );
+    }
+
     #[test]
     fn a_purge_is_refused_while_rollback_is_disabled() {
         // ICE03: the CustomAction Target column holds 255 characters (a first wording of 277 failed validation).

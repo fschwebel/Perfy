@@ -59,10 +59,11 @@ session (not from an administrator window). The page "Install Perfy" says what P
   CPUs see nothing about it.
 - The account whose data Perfy records: "Perfy's recorded data will be readable by this Windows account: <you>, and
   by administrators."
-- When an earlier installation left its recorded data in `C:\ProgramData\Perfy` (a removal keeps it unless its data
-  box is checked): "An earlier installation of Perfy left recorded data in C:\ProgramData\Perfy. Install keeps it, so
-  the account above can read that history." and the box **Start empty** (unchecked; 485). Checked, setup sets the
-  earlier data aside, untouched, as `C:\ProgramData\Perfy.quarantine-<date>-<code>` (About names it afterwards; an
+- On a first install, about the recorded data an earlier installation may have left in `C:\ProgramData\Perfy` (a
+  removal keeps it unless its data box is checked): "If an earlier installation of Perfy left recorded data in
+  C:\ProgramData\Perfy, Install keeps it, so the account above can read that history." and the box **Start empty**
+  (unchecked; 485). Setup does not look into that folder to decide whether to show them (R475b-3), so they appear on
+  every first install; without earlier data the box changes nothing. Checked, setup sets the earlier data aside, untouched, as `C:\ProgramData\Perfy.quarantine-<date>-<code>` (About names it afterwards; an
   administrator can delete it) and Perfy starts with an empty history. A command line passes `PERFY_START_EMPTY=1`
   for the same, also on an upgrade.
 

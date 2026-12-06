@@ -37,7 +37,6 @@ row: PublishProduct |  | 6400
 columns: Property:s72 | Signature_:s72
 row: PERFY_ADMIN_APPROVAL | PerfyAdminApprovalSearch
 row: PERFY_CPU_VENDOR | PerfyCpuVendorSearch
-row: PERFY_EARLIER_DATA | PerfyEarlierDataDir
 row: PERFY_OS_BUILD | PerfyOsBuildSearch
 row: PERFY_PAWNIO | PerfyPawnioFile
 row: PERFY_RMSDK_DEVICE | PerfyRmsdkDeviceFile
@@ -138,7 +137,7 @@ row: PerfySetupDlg | BottomLine | Line | 0 | 278 | 370 | 0 | 1 |  |  |  |
 row: PerfySetupDlg | Cancel | PushButton | 304 | 287 | 56 | 17 | 3 |  | Cancel | Download | 
 row: PerfySetupDlg | Download | Hyperlink | 15 | 181 | 340 | 12 | 2 |  | <a href="https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html">Download page: open AMD's Ryzen Master Monitoring SDK page in your browser</a> | FrameTiming | 
 row: PerfySetupDlg | DownloadAddress | Text | 15 | 181 | 340 | 12 | 131074 |  | https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html |  | 
-row: PerfySetupDlg | EarlierData | Text | 15 | 234 | 340 | 24 | 131074 |  | An earlier installation of Perfy left recorded data in C:\\ProgramData\\Perfy. Install keeps it, so the account above can read that history. |  | 
+row: PerfySetupDlg | EarlierData | Text | 15 | 234 | 340 | 24 | 131074 |  | If an earlier installation of Perfy left recorded data in C:\\ProgramData\\Perfy, Install keeps it, so the account above can read that history. |  | 
 row: PerfySetupDlg | FrameTiming | CheckBox | 15 | 82 | 340 | 14 | 3 | PERFY_UI_FRAMETIMING | &Frame timing: frames per second in games, with PresentMon (included) | Sensors | 
 row: PerfySetupDlg | Install | PushButton | 236 | 287 | 56 | 17 | 3 |  | [PERFY_UI_BUTTON] | Cancel | 
 row: PerfySetupDlg | Intro | Text | 15 | 42 | 340 | 36 | 131075 |  | Perfy records this PC's sensors and performance in the background and shows them in its window. It adds a background service and a helper that starts when you sign in. It changes no hardware settings. |  | 
@@ -150,7 +149,7 @@ row: PerfySetupDlg | ReaderUser | Text | 15 | 196 | 340 | 36 | 131074 |  | Perfy
 row: PerfySetupDlg | Sensors | CheckBox | 15 | 98 | 340 | 14 | 2 | PERFY_UI_SENSORS | &Hardware sensors service: runs as SYSTEM and only reads sensors | StartEmpty | 
 row: PerfySetupDlg | SensorsAmd | Text | 30 | 113 | 325 | 12 | 131074 |  | Found: AMD's Ryzen Master Monitoring SDK (CPU temperature, power limits). |  | 
 row: PerfySetupDlg | SensorsPawnio | Text | 30 | 125 | 325 | 12 | 131074 |  | Found: PawnIO (sensors of supported motherboards). |  | 
-row: PerfySetupDlg | StartEmpty | CheckBox | 15 | 259 | 340 | 14 | 2 | PERFY_START_EMPTY | Start &empty: set the earlier data aside instead (it is kept, not deleted) | Install | 
+row: PerfySetupDlg | StartEmpty | CheckBox | 15 | 259 | 340 | 14 | 2 | PERFY_START_EMPTY | Start &empty: set any earlier data aside instead (it is kept, not deleted) | Install | 
 row: PerfySetupDlg | TitleInstall | Text | 15 | 10 | 340 | 18 | 131074 |  | {\\PerfyTitleFont}Install Perfy |  | 
 row: PerfySetupDlg | TitleUpgrade | Text | 15 | 10 | 340 | 18 | 131074 |  | {\\PerfyTitleFont}Upgrade Perfy |  | 
 row: PerfySetupDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
@@ -205,8 +204,8 @@ row: PerfySetupDlg | Download | Hide | NOT PERFY_CPU_VENDOR="AuthenticAMD" OR (P
 row: PerfySetupDlg | Download | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND NOT MsiRunningElevated
 row: PerfySetupDlg | DownloadAddress | Hide | NOT PERFY_CPU_VENDOR="AuthenticAMD" OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR NOT MsiRunningElevated
 row: PerfySetupDlg | DownloadAddress | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND MsiRunningElevated
-row: PerfySetupDlg | EarlierData | Hide | WIX_UPGRADE_DETECTED OR NOT PERFY_EARLIER_DATA
-row: PerfySetupDlg | EarlierData | Show | NOT WIX_UPGRADE_DETECTED AND PERFY_EARLIER_DATA
+row: PerfySetupDlg | EarlierData | Hide | WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | EarlierData | Show | NOT WIX_UPGRADE_DETECTED
 row: PerfySetupDlg | Install | Disable | NOT (PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED)
 row: PerfySetupDlg | Install | Enable | PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED
 row: PerfySetupDlg | ReaderElevated | Hide | WIX_UPGRADE_DETECTED OR NOT PERFY_UI_READER OR NOT MsiRunningElevated
@@ -225,8 +224,8 @@ row: PerfySetupDlg | SensorsAmd | Hide | NOT (PERFY_CPU_VENDOR="AuthenticAMD" AN
 row: PerfySetupDlg | SensorsAmd | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
 row: PerfySetupDlg | SensorsPawnio | Hide | NOT PERFY_PAWNIO
 row: PerfySetupDlg | SensorsPawnio | Show | PERFY_PAWNIO
-row: PerfySetupDlg | StartEmpty | Hide | WIX_UPGRADE_DETECTED OR NOT PERFY_EARLIER_DATA
-row: PerfySetupDlg | StartEmpty | Show | NOT WIX_UPGRADE_DETECTED AND PERFY_EARLIER_DATA
+row: PerfySetupDlg | StartEmpty | Hide | WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | StartEmpty | Show | NOT WIX_UPGRADE_DETECTED
 row: PerfySetupDlg | TitleInstall | Hide | WIX_UPGRADE_DETECTED
 row: PerfySetupDlg | TitleInstall | Show | NOT WIX_UPGRADE_DETECTED
 row: PerfySetupDlg | TitleUpgrade | Hide | NOT WIX_UPGRADE_DETECTED
@@ -335,7 +334,6 @@ row: TARGETDIR |  | SourceDir
 
 [DrLocator]
 columns: Signature_:s72 | Parent:S72 | Path:S255 | Depth:I2
-row: PerfyEarlierDataDir |  | C:\\ProgramData\\Perfy | 0
 row: PerfyPawnioDir |  | C:\\Program Files\\PawnIO | 0
 row: PerfyPawnioFile | PerfyPawnioDir |  | 
 row: PerfyRmsdkDeviceDir |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin | 0
