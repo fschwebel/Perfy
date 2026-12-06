@@ -31,6 +31,11 @@ pub const WRITER_CACHE_KIB: i64 = 2_000;
 /// once; 512 KiB keeps the B-tree pages it revisits (measured: the same query time as with 2,000 KiB, 1 MB
 /// less per running query).
 pub const READER_CACHE_KIB: i64 = 512;
+/// `PRAGMA journal_size_limit` of a writing connection, bytes (storage.md §2: 64 MiB, the soak test's bound on the
+/// log): when the log restarts after a checkpoint, SQLite truncates the `-wal` file to this size. Without it the file
+/// keeps the largest size it ever reached, for example after reads that overlapped long enough to starve the
+/// checkpoints (R476-B6).
+pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
 /// The objects of schema version 1, those of version 0 unchanged. STRICT tables, blobs only in rowid tables,
 /// timestamps in microseconds UTC. Version 2 adds [`V2_OBJECTS`].
@@ -325,6 +330,7 @@ pub fn open(path: &Path, access: Access) -> Result<Connection, DbError> {
             )?;
             expect_pragma(&conn, "journal_mode", "wal", "journal_mode=WAL")?;
             expect_pragma(&conn, "synchronous", "2", "synchronous=FULL")?;
+            limit_log(&conn)?;
         }
         Access::ReadOnly => {
             conn.pragma_update(None, "query_only", true)?;
@@ -367,6 +373,7 @@ pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
             conn.pragma_update(None, "synchronous", "FULL")?;
             expect_pragma(&conn, "journal_mode", "wal", "journal_mode=WAL")?;
             expect_pragma(&conn, "synchronous", "2", "synchronous=FULL")?;
+            limit_log(&conn)?;
         }
         Access::ReadOnly => {
             conn.pragma_update(None, "query_only", true)?;
@@ -481,6 +488,18 @@ fn harden(conn: &Connection) -> Result<(), DbError> {
     expect_pragma(conn, "temp_store", "2", "temp_store=MEMORY")?;
     expect_pragma(conn, "trusted_schema", "0", "trusted_schema off")?;
     Ok(())
+}
+
+/// Sets [`JOURNAL_SIZE_LIMIT`] on a writing connection and reads it back (R476-B6: documented in storage.md §2 since
+/// M1a, set by no code).
+fn limit_log(conn: &Connection) -> Result<(), DbError> {
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
+    expect_pragma(
+        conn,
+        "journal_size_limit",
+        &JOURNAL_SIZE_LIMIT.to_string(),
+        "journal_size_limit",
+    )
 }
 
 fn expect_pragma(
@@ -661,6 +680,26 @@ mod tests {
             .query_row("SELECT count(*) FROM unit", [], |r| r.get(0))
             .expect("units");
         assert_eq!(units, Unit::all().len() as i64);
+    }
+
+    /// R476-B6: every writing connection, the migration's included, truncates the log to 64 MiB when it restarts
+    /// (storage.md §2); read-only connections never write the log. SQLite's default, -1, kept the largest size the
+    /// file ever reached.
+    #[test]
+    fn writing_connections_limit_the_log_they_keep() {
+        let dir = TestDir::new("db-journal-limit");
+        let path = dir.join("perfy.db");
+        let writer = open(&path, Access::ReadWrite).expect("create");
+        let older = open_older(&path, Access::ReadWrite).expect("older");
+        let reader = open(&path, Access::ReadOnly).expect("reader");
+        assert_eq!(
+            [
+                pragma(&writer, "journal_size_limit"),
+                pragma(&older, "journal_size_limit"),
+                pragma(&reader, "journal_size_limit")
+            ],
+            ["67108864", "67108864", "-1"]
+        );
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub const CLIENT_ACCESS: u32 = GENERIC_READ | FILE_WRITE_DATA;
 pub const MAX_NAME: usize = 200;
 /// Largest single read.
 pub const READ_CHUNK: usize = 64 * 1024;
+/// The write buffer a pipe keeps between two writes, bytes at most (R476-B7): the pipe buffer's size, so that the
+/// usual small messages reuse it and a large reply's copy is freed once written.
+pub const WRITE_KEPT: usize = 64 * 1024;
 /// How long one wait step lasts while a connect or a client open polls for a stop request or a free
 /// instance.
 const POLL: Duration = Duration::from_millis(50);
@@ -696,8 +699,26 @@ impl Pipe {
 
     /// Writes all of `data` within `timeout`. On a timeout the write is cancelled and
     /// `Error::Timeout{WriteFile}` returned; the stream may then hold a partial frame, so the caller closes
-    /// the pipe.
+    /// the pipe. Afterwards the write slot keeps at most [`WRITE_KEPT`] bytes of buffer (R476-B7): it kept the
+    /// size of the largest message written, up to a 16 MiB reply, for as long as the connection lasted.
     pub fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+        let written = self.write_all_slot(data, timeout);
+        // No operation is pending here (completed, or cancelled and waited for), so the buffer may move.
+        if !self.write.pending && self.write.buf.capacity() > WRITE_KEPT {
+            self.write.buf.clear();
+            self.write.buf.shrink_to(WRITE_KEPT);
+        }
+        written
+    }
+
+    /// The capacity of the write slot's buffer, for tests.
+    #[cfg(test)]
+    fn write_capacity(&self) -> usize {
+        self.write.buf.capacity()
+    }
+
+    /// [`Pipe::write_all`] through the write slot's buffer.
+    fn write_all_slot(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
         let h = self.raw();
         let deadline = deadline_after(timeout);
         // A write left pending (none should be) is cancelled and waited for before its buffer is reused
@@ -1029,6 +1050,37 @@ mod tests {
         let got = reader.join().unwrap();
         assert!(got.ends_with(b"after"), "{} bytes", got.len());
         assert!(got[..got.len() - 5].iter().all(|&b| b == 5));
+    }
+
+    /// R476-B7: after a large message, written or timed out, the write slot keeps at most `WRITE_KEPT` bytes of
+    /// buffer, and a small message after it is still written whole. The slot kept the largest message's size.
+    #[test]
+    fn os_the_write_slot_keeps_a_small_buffer_after_a_large_message() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        let large = vec![7u8; 4 << 20];
+        let reader = std::thread::spawn(move || {
+            let got = read_exact(&mut client, (4 << 20) + 5);
+            (got, client)
+        });
+        srv.write_all(&large, Duration::from_secs(20)).unwrap();
+        let after_large = srv.write_capacity();
+        srv.write_all(b"small", Duration::from_secs(5)).unwrap();
+        let (got, _client) = reader.join().unwrap();
+        // The client no longer reads: this one times out.
+        let timed_out = srv.write_all(&large, Duration::from_millis(100)).is_err();
+        assert_eq!(
+            (
+                after_large <= WRITE_KEPT,
+                got.len(),
+                got.ends_with(b"small"),
+                timed_out,
+                srv.write_capacity() <= WRITE_KEPT
+            ),
+            (true, (4 << 20) + 5, true, true, true)
+        );
     }
 
     #[test]

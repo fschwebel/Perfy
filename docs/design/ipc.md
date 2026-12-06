@@ -538,7 +538,10 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   every connection of a pipe with silent connections before, each held until its `Hello` time-out; 8 lets a user
   and an administrator's elevated CLI of one session have their 4 each; residual: two sessions of one account fill
   a pipe), 4 per caller SID (counted after the first frame, which identification needs), `Hello` within 2 s, 10 min idle (a live subscription counts as activity), 5 s
-  write timeout per message plus 1 s per MiB, 8 subscriptions per connection, 64 KiB pipe buffers.
+  write timeout per message plus 1 s per MiB, 8 subscriptions per connection, 64 KiB pipe buffers. A message is
+  written from a copy in the pipe's write slot (an overlapped write needs a buffer that outlives a cancelled call);
+  after each write the slot keeps at most 64 KiB (`perfy_win::pipe::WRITE_KEPT`, R476-B7: it kept the largest reply,
+  up to 16 MiB per connection).
 - Requests are answered one at a time per connection, so `Cancel` always finds its request answered and returns
   `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
   and none before the first snapshot or while the store cannot be read: the UI refreshes it every 5 s and an error

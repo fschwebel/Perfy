@@ -48,7 +48,13 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
   (tested).
 - Settings proposed by the storage research, adopted at M1a unless the benchmarks object: `page_size=4096`,
   `wal_autocheckpoint=1000` (pages), `journal_size_limit` 64 MiB (the soak test requires a WAL ≤ 64 MB),
-  `temp_store=MEMORY`, `cache_size=-8192` (8 MiB).
+  `temp_store=MEMORY`, `cache_size=-8192` (8 MiB). As built: `page_size` 4096 and `wal_autocheckpoint` 1000 are the
+  bundled build's defaults (`tests/golden/sqlite-build.txt`); `journal_size_limit` is set to 64 MiB on every writing
+  connection and read back (`db::JOURNAL_SIZE_LIMIT`, R476-B6, 2026-12-06: documented here since M1a and set by no
+  code, so the `-wal` file kept the largest size it ever reached, the build's default being -1); SQLite truncates
+  the log to it when the log restarts after a checkpoint, so readers that hold a snapshot long enough to starve the
+  checkpoints still let it grow until they let go (`writing_connections_limit_the_log_they_keep`). The cache sizes
+  are `db::WRITER_CACHE_KIB` and `db::READER_CACHE_KIB`.
 - `auto_vacuum=INCREMENTAL`, set before the first table is created, because the daily job runs an incremental vacuum
   (§10). The research had proposed `auto_vacuum=NONE` with VACUUM only on request.
 - Read connections in the query pool: `query_only=ON`, short read transactions *(research: under 100 ms, busy timeout
