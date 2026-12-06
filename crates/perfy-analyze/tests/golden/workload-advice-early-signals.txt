@@ -59,7 +59,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
       - The game runs at the refresh of the display's preferred mode (about 60 frames per second on a display whose preferred mode is 60 Hz): this is how a frame cap or vsync is meant to work.
-      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160.
+      - An option, not advice: a display of 120 Hz or more with variable refresh at 3840x2160.
 
 BUILD: 4 sessions, 1.0 h on 2 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 10 builds or ≥ 2 h: not met; early signals (Low, 4 sessions)

@@ -175,7 +175,7 @@ fn the_trace_uses_display_names_not_codes() {
     }
     for words in [
         "state Limited, dominant GPU 0, reason highest score",
-        "workload Game",
+        "workload Gaming",
         "CPU (single thread): ",
         "Memory bandwidth: ",
         "top processes on GPU 0: ",
@@ -206,4 +206,9 @@ fn display_names_follow_the_ui_glossary() {
     assert_eq!(state_text(State::Unconstrained), "Not limited");
     assert_eq!(reason_text(LabelReason::CappedVsync), "vsync");
     assert_eq!(workload_text(Workload::Vm), "Virtual machine");
+    assert_eq!(
+        workload_text(Workload::Build),
+        "Compiling",
+        "item 447: as every page names it"
+    );
 }

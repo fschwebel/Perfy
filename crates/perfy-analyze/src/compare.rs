@@ -566,7 +566,7 @@ impl Comparison {
             }
         }
         out.push_str(
-            "Frame-time distribution: not available (PresentMon frame timing arrives with M8).\n",
+            "Frame-time distribution: not computed (the frame rates above are medians and 1st percentiles).\n",
         );
         out
     }

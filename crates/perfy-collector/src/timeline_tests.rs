@@ -53,7 +53,7 @@ fn explain_recomputes_the_stored_label_of_a_second() {
         .expect("explain");
     perfy_testkit::golden::assert_text(&golden("explain-compile.txt"), &text);
     assert!(
-        text.contains("stored record: Limited, dominant CPU (all cores), workload Build"),
+        text.contains("stored record: Limited, dominant CPU (all cores), workload Compiling"),
         "{text}"
     );
     // Worded for a user (glossary names, no classifier codes or Debug forms).

@@ -2394,8 +2394,10 @@ fn workloads_text(aggs: &[(Workload, Agg)], of: impl Fn(&Agg) -> u64) -> Option<
 
 fn display_purchase(res: Option<&str>) -> String {
     match res {
-        Some(r) => format!("a display of ≥ 120 Hz with VRR at {r}"),
-        None => "a display of ≥ 120 Hz with VRR at the current resolution".to_owned(),
+        Some(r) => format!("a display of 120 Hz or more with variable refresh at {r}"),
+        None => {
+            "a display of 120 Hz or more with variable refresh at the current resolution".to_owned()
+        }
     }
 }
 
@@ -4512,8 +4514,14 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                  recorded): memory they hold is not available to the build."
             ),
             VmKind::Wsl | VmKind::Unknown if native => format!(
-                "{what} held about half of the RAM for {dur} while a Windows build ran: memory it holds is not \
-                 available to the build."
+                "{what} held about half of the RAM for {dur} while a Windows build ran: memory {} not \
+                 available to the build.",
+                // Item 447: two virtual machines hold it together.
+                if vmmem > 0.0 {
+                    "they hold is"
+                } else {
+                    "it holds is"
+                }
             ),
             // REL-F19 (BC-3156): half of the RAM is WSL's cap only without a memory line in .wslconfig, which Perfy
             // does not read: the summary says so instead of calling it the cap.
@@ -5746,7 +5754,7 @@ fn memory_purchase(
     // Without a size, the board's maximum leaves room for more only above the installed RAM (the facts give GiB).
     if let Some(max) = board_max_gb.filter(|max| m.bytes >= max.saturating_mul(GIB)) {
         item.notes.push(format!(
-            "No RAM purchase: the installed {installed} already reaches the board's maximum of {max} GB."
+            "No RAM purchase: the installed {installed} already reaches the board's maximum of {max} GiB."
         ));
         return None;
     }
@@ -5760,7 +5768,7 @@ fn memory_purchase(
          four"
     );
     if let Some(max) = board_max_gb {
-        text.push_str(&format!("; the board takes at most {max} GB"));
+        text.push_str(&format!("; the board takes at most {max} GiB"));
     }
     Some(text)
 }

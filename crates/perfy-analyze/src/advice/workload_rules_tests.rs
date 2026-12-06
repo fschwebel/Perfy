@@ -230,9 +230,9 @@ fn the_display_rule_suppresses_gpu_tier_advice_and_gives_no_headroom_figure() {
     // 247 (DEC-204): the display is an option, never the advice.
     assert_eq!(d.purchase, None);
     assert!(
-        d.notes
-            .iter()
-            .any(|n| n.starts_with("An option, not advice: a display of ≥ 120 Hz with VRR")),
+        d.notes.iter().any(|n| n.starts_with(
+            "An option, not advice: a display of 120 Hz or more with variable refresh"
+        )),
         "{:?}",
         d.notes
     );
@@ -263,7 +263,7 @@ fn the_display_rule_tells_the_headroom_trend_of_the_per_day_medians() {
     let note = d
         .notes
         .iter()
-        .find(|n| n.starts_with("Trend of the GPU's idle share"))
+        .find(|n| n.starts_with("Trend of how much of each frame"))
         .expect("a headroom trend note");
     assert!(
         note.contains("capped: 60 % from")
@@ -1719,7 +1719,7 @@ fn a_game_at_the_refresh_with_a_little_headroom_is_information_with_a_display_op
     assert!(
         i.notes
             .iter()
-            .any(|n| n == "An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160."),
+            .any(|n| n == "An option, not advice: a display of 120 Hz or more with variable refresh at 3840x2160."),
         "{:?}",
         i.notes
     );
@@ -2002,7 +2002,10 @@ fn a_memory_purchase_names_the_boards_maximum_from_the_board_facts() {
         "Micro-Star International Co., Ltd.",
         "MPG X870E CARBON WIFI (MS-7E49)",
     ));
-    assert!(text.ends_with("; the board takes at most 256 GB"), "{text}");
+    assert!(
+        text.ends_with("; the board takes at most 256 GiB"),
+        "{text}"
+    );
     assert!(
         sources
             .iter()
@@ -2892,7 +2895,7 @@ fn no_ram_purchase_above_the_boards_maximum() {
     assert!(
         m.notes.iter().any(|n| n
             == "No RAM purchase: the installed 64.0 GiB DDR5 in 2 modules already reaches the board's maximum of 64 \
-                GB."),
+                GiB."),
         "{:?}",
         m.notes
     );

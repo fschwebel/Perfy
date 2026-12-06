@@ -11,4 +11,4 @@ Means with 95 % bootstrap intervals over units (not seconds):
   unit length: before 300.0 s [300.0, 300.0] (n = 4) | after 300.0 s [300.0, 300.0] (n = 4) | difference +0.0 s [+0.0, +0.0]
 Limiter shares of the units' labelled seconds:
   CPU_ALL: before 100.0 % | after 100.0 %
-Frame-time distribution: not available (PresentMon frame timing arrives with M8).
+Frame-time distribution: not computed (the frame rates above are medians and 1st percentiles).

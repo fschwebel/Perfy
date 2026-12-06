@@ -1,13 +1,13 @@
 explain 2026-10-04T00:02:30Z (recomputed from the stored data since 2026-10-03T23:57:30Z; 150 s of warm-up)
 resources: GPU 0 = 1002:7550, GPU 1 = 1002:7551, Disk 0 = A Fixture NVMe, Disk 1 = B Fixture HDD, Network 0 = {00000000...}, Network 1 = {00000000...}
 second 1791072150 s UTC
-state Limited, dominant CPU (all cores), reason highest score, confidence 0.80 (High), workload Build
+state Limited, dominant CPU (all cores), reason highest score, confidence 0.80 (High), workload Compiling
 idle gate: active
   [x] busy 0.99 >= 0.1
   [ ] foreground thread 0.00 >= 0.5
   [ ] GPU activity 0.00 >= 0.15: missing
   [ ] Memory S 0.00 > 0
-workload rule: Build: compiler/linker trees hold 0.99 of CPU time >= 0.5 [P]
+workload rule: Compiling: compiler/linker trees hold 0.99 of CPU time >= 0.5 [P]
 resources:
   CPU (all cores): raw 1.000, S~ 1.000, on, coverage 0.80, onsets 2
     u = 0.990; ramp 0.8..0.97 [PAL] -> 1.000
@@ -54,4 +54,4 @@ confidence: coverage 0.80, margin 1.00, f 1.0, cap - -> 0.80
 tags: -
 top processes on CPU (all cores): cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %; other 73 %
 missing sources: none
-stored record: Limited, dominant CPU (all cores), workload Build, confidence 80 %
+stored record: Limited, dominant CPU (all cores), workload Compiling, confidence 80 %

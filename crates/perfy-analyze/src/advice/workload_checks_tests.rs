@@ -185,9 +185,10 @@ fn a_stopped_fan_at_the_limit_is_advice_with_a_card_makers_steps() {
     );
     assert_eq!(i.actions.len(), 4, "{:?}", i.actions);
     assert!(
-        i.summary.ends_with(
-            "Confidence high: the graphics card reported it for 30 s or more on 3 days."
-        )
+        i.summary
+            .ends_with("Confidence high: its fan read as stopped for 30 s or more on 3 days."),
+        "{}",
+        i.summary
     );
     // One day: an early signal.
     let a = run(

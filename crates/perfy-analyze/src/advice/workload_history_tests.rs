@@ -421,8 +421,8 @@ fn a_headroom_that_grows_between_the_halves_is_rising_with_both_periods_named() 
     assert_eq!(
         t,
         format!(
-            "Trend of the GPU's idle share of each frame while the frame rate was capped: 25 % from {} to {}, 50 % \
-             from {} to {} (daily medians): rising.",
+            "Trend of how much of each frame the busier of the graphics card and the processor was idle while the \
+             frame rate was capped: 25 % from {} to {}, 50 % from {} to {} (daily medians): rising.",
             day(4),
             day(3),
             day(2),

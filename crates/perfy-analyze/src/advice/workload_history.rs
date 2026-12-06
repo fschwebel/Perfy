@@ -393,7 +393,8 @@ pub fn headroom_trend(days: &[HeadroomDay], w: Workload) -> Option<String> {
     let (e_from, e_to) = (early.first()?.day, early.last()?.day);
     let (l_from, l_to) = (late.first()?.day, late.last()?.day);
     Some(format!(
-        "Trend of the GPU's idle share of each frame while the frame rate was capped: {} from {e_from} to \
+        "Trend of how much of each frame the busier of the graphics card and the processor was idle while the \
+         frame rate was capped: {} from {e_from} to \
          {e_to}, {} from {l_from} to {l_to} (daily medians): {verdict}.",
         pct(e),
         pct(l),

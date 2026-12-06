@@ -15,7 +15,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
       1. Lower the graphics settings until frames stay within one refresh period.
-    Purchase (only if the limit remains after the free fixes, cost medium): a display of ≥ 120 Hz with VRR at 3840x2160
+    Purchase (only if the limit remains after the free fixes, cost medium): a display of 120 Hz or more with variable refresh at 3840x2160
     Notes:
       - Trend: frames held to the refresh 11 % of gaming time from 2026-10-01 to 2026-10-02, 11 % from 2026-10-03 to 2026-10-04: steady.
   GAME.vram VRAM spill: advised (cost free, score 0.031, confidence High)
@@ -59,7 +59,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Notes:
       - No GPU purchase is advised: the GPU is not what limits the frame rate.
       - The game runs at the refresh of the display's preferred mode (about 60 frames per second on a display whose preferred mode is 60 Hz): this is how a frame cap or vsync is meant to work.
-      - An option, not advice: a display of ≥ 120 Hz with VRR at 3840x2160.
+      - An option, not advice: a display of 120 Hz or more with variable refresh at 3840x2160.
       - Trend: capped frame rate 40 % of gaming time from 2026-10-01 to 2026-10-02, 40 % from 2026-10-03 to 2026-10-04: steady.
 
 BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)

@@ -1,5 +1,5 @@
 second 70 s UTC
-state Limited, dominant GPU 0, reason highest score, confidence 1.00 (High), workload Game
+state Limited, dominant GPU 0, reason highest score, confidence 1.00 (High), workload Gaming
 idle gate: active
   [x] busy 0.25 >= 0.1
   [x] foreground thread 0.60 >= 0.5
@@ -9,7 +9,7 @@ idle gate: active
   [ ] Disk 1 busy or throughput
   [ ] Network 0 u_net 0.00 >= 0.1
   [ ] Memory S 0.00 > 0
-workload rule: Game: Game Mode is active
+workload rule: Gaming: Game Mode is active
 resources:
   CPU (all cores): raw 0.000, S~ 0.000, off, coverage 0.80, onsets 0
     u = 0.250; ramp 0.8..0.97 [PAL] -> 0.000

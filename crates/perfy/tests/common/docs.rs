@@ -212,7 +212,7 @@ pub fn advice() -> AdviceReply {
         ),
     ];
     display.purchase = Some(l(
-        "medium cost: a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU \
+        "medium cost: a display of 120 Hz or more with variable refresh at 3840x2160; the GPU has time to spare, so a GPU \
          purchase is not advised while this holds",
     ));
     display.notes = vec![l(

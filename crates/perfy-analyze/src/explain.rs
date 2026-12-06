@@ -6,7 +6,7 @@
 //!
 //! The rendered trace is read by users (Timeline's Explain panel, `perfy explain`): resources, states, reasons and
 //! workloads are written with the display names of the UI glossary (`perfy/src/ui/glossary.rs`: "CPU (single
-//! thread)", "Capped", "vsync", "Game"), not as classifier codes; per-device resources carry the classifier's
+//! thread)", "Capped", "vsync", "Gaming"), not as classifier codes; per-device resources carry the classifier's
 //! index ("GPU 0", "Disk 1"), which the collector's trace header maps to the device. Signal symbols (`u`, `g`,
 //! `S~`) and provenance tags stay: they are the formulas of analytics.md.
 
@@ -269,18 +269,10 @@ pub fn reason_text(r: LabelReason) -> &'static str {
     }
 }
 
-/// The display name of a workload ("Virtual machine" for `VM`).
+/// The display name of a workload ("Compiling" for `BUILD`), the one every page and Advice use (DEC-129,
+/// `advice::words::workload_name`); the trace said "Game" and "Build" where the window said Gaming and Compiling.
 pub fn workload_text(w: Workload) -> &'static str {
-    match w {
-        Workload::Vr => "VR",
-        Workload::Game => "Game",
-        Workload::Build => "Build",
-        Workload::Ai => "AI",
-        Workload::Vm => "Virtual machine",
-        Workload::Media => "Media",
-        Workload::Other => "Other",
-        Workload::Render => "Render",
-    }
+    crate::advice::words::workload_name(w)
 }
 
 /// A resource mark in words ("caused by Memory").

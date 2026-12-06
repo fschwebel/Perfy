@@ -297,8 +297,14 @@ pub(super) fn gpu_cooling(
         let days = tag_days(t, aggs, fault_tag, GPU_FAULT_DAY_SECONDS);
         let met = days >= GPU_FAULT_DAYS;
         let mut item = finish(item, severity, mean_conf, false, met);
+        // Item 447: a stopped fan is Perfy's reading of 0, not a report of the card; HW Thermal Slowdown is.
+        let source = if fan_fault {
+            "its fan read as stopped"
+        } else {
+            "the graphics card reported it"
+        };
         let reason = format!(
-            "the graphics card reported it for {GPU_FAULT_DAY_SECONDS} s or more on {}{}",
+            "{source} for {GPU_FAULT_DAY_SECONDS} s or more on {}{}",
             words::count(days, "day", "days"),
             if met {
                 String::new()

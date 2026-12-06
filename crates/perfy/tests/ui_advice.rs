@@ -240,7 +240,9 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
             ceiling.starts_with("Possible gain: ") && ceiling.contains("1.82 ×"),
             "{ceiling}"
         );
-        assert!(value_of(&h, "GAME.display purchase").contains("≥ 120 Hz with VRR"));
+        assert!(
+            value_of(&h, "GAME.display purchase").contains("120 Hz or more with variable refresh")
+        );
         assert!(has_value(&h, "D1 action 1"), "the first row stays open");
         click(&mut h, "BIOS update");
         assert!(!has_value(&h, "D1 action 1"), "closed again");

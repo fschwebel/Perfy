@@ -190,6 +190,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - UIR-40 2026-10-06: Timeline resource lanes passed fractions to `widgets::heat_strip::colour`, which takes percent;
     the test was `resource_lanes_shade_dominant_on_and_off_seconds_apart` until M5.270 (LUI-32).
+  - 2026-12-06 (item 447): X.memory wrote the board's maximum, a GiB fact (`BoardMemory::max_gib`), as "64 GB"
+    beside the installed "64.0 GiB" (fixed; `no_ram_purchase_above_the_boards_maximum`,
+    `a_memory_purchase_names_the_boards_maximum_from_the_board_facts`).
 
 ### BC-07 FFI layout and size mismatch
 
@@ -17053,3 +17056,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_refused_reopen_after_a_dropped_session_withdraws_the_declaration` (the AMD one failed without the flag).
 - **Instances**: 2026-12-06 (item 447): both agent GPU sources (fixed). Checked, not affected: the cooler source
   (it declares nothing: it sends samples and its status only).
+
+### BC-3254 One thing named two ways
+
+- **Class**: a workload, metric, page, component or unit that the window names one way is named another way by a
+  second place (a trace, a hover text, another page, a report, a note), so the user cannot tell they are the same,
+  or reads a stale or internal name.
+- **Seen in**: item 447 (code review 2026-12-06): the Explain trace wrote the workloads "Game", "Build", "AI",
+  "Other" and "Render" where every page writes Gaming, Compiling, Local AI, General use and Rendering (DEC-129).
+- **Search**: for each display-name function (`glossary::workload`, `words::workload_name`, `glossary::metric`,
+  `METRIC_LABELS`, `cpu_card` labels, page names in `app::Page`), `rg` its words across `crates/*/src` and the
+  lessons; a second table of names for the same codes is an instance. Page names of retired pages
+  (`rg -n "Sensors & coverage" crates`), units beside their quantity (`GB` with a GiB fact).
+- **Prevention**: one display-name function per kind of thing; other places call it (`explain::workload_text`
+  returns `words::workload_name`).
+- **Regression test**: `perfy-analyze` `explain` `display_names_follow_the_ui_glossary` ("Compiling" for BUILD),
+  `the_trace_uses_display_names_not_codes`; goldens `explain-f3.txt`, `explain-compile.txt`.
+- **Instances**: 2026-12-06 (item 447): the Explain trace's workloads (fixed).
