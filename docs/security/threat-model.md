@@ -399,7 +399,8 @@ differs from it or settles an MSI research question, the text says "as built" an
   `Perfy.quarantine-<UTC>-<16 random hex>` through a handle opened with `DELETE` only (no ownership is taken; SYSTEM's
   delete-child right on `C:\ProgramData` grants it), without touching its content, and a new root is created with
   `CreateDirectoryW` and the protected descriptor; if that returns `ERROR_ALREADY_EXISTS`, quarantine again, at most
-  3 times, then fail the install. The rollback renames a quarantined root back when the name is free again.
+  3 times, then fail the install. The rollback puts back only the first root it set aside (the one found), after
+  moving aside, untouched, whatever is at the root then (R475b-5); later quarantines stay aside.
 - At start the collector only verifies the owner, the DACL, the absence of reparse points and the ownership of
   `config.toml`. Folder mismatch: refuse to start (`UnsafeDirectoryAcl` event). Config mismatch: compiled defaults and
   ConfigError. In service mode the data folder is fixed (`C:\ProgramData\Perfy\data`); `config.toml` has no data

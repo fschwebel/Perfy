@@ -543,6 +543,10 @@ pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
 pub fn configure_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
     data::expect_empty(text)?;
     let steps = journal_take(ctx, CONFIGURE);
+    let set_aside_prefix = format!("{}:", tree::ROOT_QUARANTINED);
+    let first_set_aside = steps
+        .iter()
+        .find_map(|s| s.strip_prefix(set_aside_prefix.as_str()));
     let mut delete_key = false;
     for step in steps.iter().rev() {
         if let Some(group) = step.strip_prefix("group-added:") {
@@ -569,7 +573,14 @@ pub fn configure_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
         } else if step == "key-created" {
             delete_key = true;
         } else {
-            tree::undo(&ctx.root, &ctx.trust, ctx.names, step, ctx.log);
+            tree::undo(
+                &ctx.root,
+                &ctx.trust,
+                ctx.names,
+                step,
+                first_set_aside,
+                ctx.log,
+            );
         }
     }
     if delete_key && let Err(e) = regsetup::delete_tree(ctx.hive, &ctx.perfy_key) {
@@ -2817,6 +2828,54 @@ mod tests {
                 .any(|l| l.starts_with("warning: purged ") && l.contains(&name)),
             "{lines:?}"
         );
+    }
+
+    /// Regression (R475b-5): the rollback puts back only the first tree the transaction set aside (the one found at
+    /// the root), after moving aside, untouched, whatever has taken the root's place since; a later quarantine (a
+    /// folder planted at the root after the first was set aside) stays where it is, and a journaled name that is not a
+    /// quarantine name is never followed. Before, each journaled quarantine was renamed back while the root was
+    /// free, newest first, so the planted folder took the root and the tree found at install stayed aside.
+    #[test]
+    fn the_rollback_puts_back_only_the_first_tree_set_aside() {
+        let found = "Perfy.quarantine-20261004T120000Z-00000000000000a1";
+        let planted = "Perfy.quarantine-20261004T120000Z-00000000000000b2";
+        for occupied in [false, true] {
+            let s = Scratch::new(&format!("rollback-first-{occupied}"));
+            let sys = Fake::installed();
+            let names = FixedNames(RefCell::new(0));
+            let lines = RefCell::new(Vec::<String>::new());
+            let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+            let c = ctx(&s, &sys, &names, &log);
+            for (name, file) in [(found, "found.txt"), (planted, "planted.txt")] {
+                std::fs::create_dir(s.dir.join(name)).unwrap();
+                std::fs::write(s.dir.join(name).join(file), b"x").unwrap();
+            }
+            for step in [found, planted, "..\\outside"] {
+                journal_append(&c, CONFIGURE, &format!("{}:{step}", tree::ROOT_QUARANTINED))
+                    .unwrap();
+            }
+            if occupied {
+                std::fs::create_dir(&c.root).unwrap();
+                std::fs::write(c.root.join("occupant.txt"), b"x").unwrap();
+            }
+            configure_rollback(&c, "").unwrap();
+            let lines = lines.borrow();
+            assert!(c.root.join("found.txt").exists(), "{occupied}: {lines:?}");
+            assert!(
+                s.dir.join(planted).join("planted.txt").exists(),
+                "{occupied}"
+            );
+            let aside: Vec<PathBuf> = tree::quarantine_folders(&c.root).unwrap().collect();
+            assert_eq!(aside.len(), 1 + usize::from(occupied), "{aside:?}");
+            assert_eq!(
+                aside.iter().any(|p| p.join("occupant.txt").exists()),
+                occupied
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("not a quarantine name")),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]

@@ -1212,7 +1212,9 @@ Choices made while building, which differ from or settle the text above (SG2 rev
    action: SG2-21 forbids immediate DLL actions; a bad reader still fails the install (1603, rolled back).
 2. The quarantine renames the untrusted root without taking ownership: the rename handle needs only `DELETE`, which
    the parent's delete-child right grants SYSTEM whatever the folder's DACL says, and the content stays exactly as
-   found. The rollback renames a quarantined root back when the name is free again. A trusted root is one with owner
+   found. The rollback puts back only the first root the transaction set aside (the one it found;
+   R475b-5, 2026-12-06), after moving aside, untouched, whatever is at the root then; a later quarantine (a folder
+   planted at the root in between) stays aside. A trusted root is one with owner
    SY or BA, the exact protected DACL, `data` and `logs` likewise, and a `config.toml` (if present) with one link,
    owner SY or BA and no other writer; a missing entry of a trusted root is created.
 3. `config.toml` is created with the compiled defaults (`Config::default().to_toml()`) and

@@ -371,7 +371,21 @@ pub fn set_aside(
 
 /// Undoes one journaled tree step (the journal is read in reverse order by the caller). Never fails the
 /// rollback: what cannot be undone safely is left and reported.
-pub fn undo(root: &Path, trust: &Trust, names: &dyn Names, step: &str, log: &dyn Fn(&str)) {
+///
+/// A set-aside tree is put back only when it is `first_set_aside`, the first one the transaction journaled: the tree
+/// it found at the root (R475b-5). A later quarantine holds what took the root's place after that (a folder planted
+/// at the root before the fresh tree was made) and stays where it is; whatever is at the root when the first one is
+/// put back is moved aside first, under a new quarantine name, untouched. Before, every quarantine was renamed back
+/// while the root was free, newest first, so a planted folder took the root and the tree found at install stayed
+/// aside.
+pub fn undo(
+    root: &Path,
+    trust: &Trust,
+    names: &dyn Names,
+    step: &str,
+    first_set_aside: Option<&str>,
+    log: &dyn Fn(&str),
+) {
     let Ok(root_text) = text(root) else {
         return;
     };
@@ -407,10 +421,37 @@ pub fn undo(root: &Path, trust: &Trust, names: &dyn Names, step: &str, log: &dyn
         let Some(parent) = root.parent() else {
             return;
         };
-        let held = parent.join(name);
-        if classify(root, trust) != State::Absent {
-            log(&format!("rollback keeps {name}: {root_text} exists"));
+        if !datatree::is_quarantine_name(name) {
+            log(&format!("rollback keeps {name:?}: not a quarantine name"));
             return;
+        }
+        if first_set_aside != Some(name) {
+            log(&format!(
+                "rollback keeps {name}: only the first tree set aside, the one found at {root_text}, is put back"
+            ));
+            return;
+        }
+        let held = parent.join(name);
+        let occupant = match classify(root, trust) {
+            State::Absent => None,
+            State::Trusted { .. } => Some("a tree of Perfy's".to_owned()),
+            State::Untrusted(why) => Some(why),
+        };
+        if let Some(what) = occupant {
+            let aside = quarantine_name(&names.utc_stamp(), &names.random_hex16());
+            match text(&parent.join(&aside))
+                .and_then(|a| fsobj::rename_no_follow(root_text, a).map_err(|e| e.to_string()))
+            {
+                Ok(()) => log(&format!(
+                    "rollback moved {root_text} aside as {aside} ({what}) to put {name} back"
+                )),
+                Err(e) => {
+                    log(&format!(
+                        "rollback keeps {name}: {root_text} exists and could not be moved aside: {e}"
+                    ));
+                    return;
+                }
+            }
         }
         match text(&held)
             .and_then(|h| fsobj::rename_no_follow(h, root_text).map_err(|e| e.to_string()))
