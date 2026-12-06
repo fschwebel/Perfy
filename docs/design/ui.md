@@ -1608,9 +1608,12 @@ over per-section summary cards.
 - Change rows name devices by identity (85b, BC-04; Advice's change list and Compare's anchors, `glossary::event_rows`):
   the inventory numbers the devices of a kind by list position, so within one second the devices whose identity
   field changed (a GPU's PCI device id; a disk's model; a display's monitor id; a memory module's slot locator; a
-  PATH folder) are paired by identity across indexes, in index order: "GPU 1002:<device id> removed: AMD Radeon(TM)
-  Graphics, integrated, off", "Disk WDC WD80EAZZ-00BKLB0 added: hdd", and for a device that moved only the fields that
-  differ ("GPU 1002:<device id>: resizable bar on -> off"); a move without such a field has no row, the count row stays. An
+  PATH folder) are paired by identity across indexes, in index order: "GPU 1002:<device id> removed: name AMD
+  Radeon(TM) Graphics; kind integrated; Resizable BAR off", "Disk WDC WD80EAZZ-00BKLB0 added: class hdd" (item
+  449: each value with its field's name, `sensors::field_name`, "; " between them; a display's "refresh rates 60.00,
+  59.95, 30.00 Hz; range 30-75 Hz; variable refresh not advertised; EDID 1.4"), and for a device that moved only the
+  fields that differ ("GPU 1002:<device id>: Resizable BAR on -> off"); a move without such a field has no row, the
+  count row stays. An
   old and a new identity without a partner at one index are a change of that index, not a device removed and another
   added (N4-UI-01: a disk model or a slot label that a driver or BIOS update rewrites); a GPU's name is no identity,
   since a driver install or update renames the adapter at its PCI id ("GPU 1: name Microsoft Basic Display Adapter ->
@@ -1618,7 +1621,7 @@ over per-section summary cards.
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
   Sessions and Timeline lists keep one line per key (H6). An adapter's identifier (`net.N.entity`, its interface
   GUID) is no name: a row leaves its values out, the alias naming the adapter ("Network adapter in inventory slot 5
-  added: Ethernet"), and says "identifier changed" after the other changes, since a GUID changed at an index is
+  added: alias Ethernet"), and says "identifier changed" after the other changes, since a GUID changed at an index is
   another interface there, not a renamed one ("Network adapter in inventory slot 3: alias Wi-Fi -> Wi-Fi 4;
   identifier changed"; alone, "Network adapter in inventory slot 6: identifier changed"; item 302, BC-2999; the row
   keeps the key, which Compare leaves out, LC-05). A row names the adapter's inventory slot at that time, not

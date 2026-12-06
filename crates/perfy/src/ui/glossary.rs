@@ -582,10 +582,18 @@ fn identity_rows(
                 .map(|e| (crate::ui::pages::sensors::key_subject(e.key).2, e))
                 .collect();
             fields.sort_by_key(|(rank, _)| *rank);
+            // Item 449 (review 447, A): each value with its field's name, "; " between them, as values hold
+            // commas ("refresh rates 60.00, 59.95 Hz; range 30-75 Hz").
             let shown = fields
                 .iter()
-                .filter_map(|(_, e)| if old { e.old } else { e.new })
-                .map(inventory_value)
+                .filter_map(|(_, e)| {
+                    let v = if old { e.old } else { e.new }?;
+                    Some(format!(
+                        "{} {}",
+                        crate::ui::pages::sensors::field_name(e.field),
+                        inventory_value(v)
+                    ))
+                })
                 .collect();
             // The identity key first: a row's weight (`meaningful_change`) reads its keys.
             let keys = changed
@@ -609,7 +617,7 @@ fn identity_rows(
                 text: if shown.is_empty() {
                     summary.clone()
                 } else {
-                    format!("{summary}: {}", shown.join(", "))
+                    format!("{summary}: {}", shown.join("; "))
                 },
                 summary,
                 keys,
@@ -625,7 +633,7 @@ fn identity_rows(
                 text: if shown.is_empty() {
                     summary.clone()
                 } else {
-                    format!("{summary}: {}", shown.join(", "))
+                    format!("{summary}: {}", shown.join("; "))
                 },
                 summary,
                 keys,
@@ -684,14 +692,14 @@ pub const ID_CHANGED: &str = "identifier changed";
 fn change_row(subject: &str, instance: bool, parts: &[Part]) -> (String, String, Vec<Fact>) {
     const NOT: &str = "not recorded";
     let shown: Vec<&Part> = parts.iter().filter(|p| !id_change(&p.key)).collect();
+    // Item 449 (review 447, A): a device added or removed names each value ("kind integrated; Resizable BAR off").
     let values = |of: fn(&Part) -> Option<&String>| {
         shown
             .iter()
             .copied()
-            .filter_map(of)
-            .map(String::as_str)
+            .filter_map(|p| Some(format!("{} {}", p.field, of(p)?)))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join("; ")
     };
     let with = |summary: &str, values: String| {
         if values.is_empty() {
@@ -1917,7 +1925,7 @@ mod tests {
             texts,
             [
                 "Network adapter in inventory slot 3: alias Wi-Fi -> Wi-Fi 4; identifier changed",
-                "Network adapter in inventory slot 5 added: Ethernet",
+                "Network adapter in inventory slot 5 added: alias Ethernet",
                 "Network adapter in inventory slot 6: identifier changed",
                 "Network adapter in inventory slot 7 removed",
                 "Network adapter in inventory slot 8: alias Ethernet -> Ethernet 2"
@@ -1964,7 +1972,7 @@ mod tests {
             texts,
             [
                 "OS: Game Mode on -> not recorded; BitLocker C: on -> not recorded",
-                "Disk WDC WD80EAZZ-00BKLB0 added: hdd",
+                "Disk WDC WD80EAZZ-00BKLB0 added: class hdd",
                 "Storage: Disks 2 -> 3",
                 "build: wall 1.0 s, CPU 1.0 s, exit code 0",
             ]
@@ -2005,7 +2013,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "GPU 1002:13C0 removed: AMD Radeon(TM) Graphics, integrated, off",
+                "GPU 1002:13C0 removed: name AMD Radeon(TM) Graphics; kind integrated; Resizable BAR off",
                 "GPU: GPUs 2 -> 1",
             ]
         );
@@ -2019,12 +2027,12 @@ mod tests {
         let list = rows(&events);
         let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
         assert!(
-            texts.contains(&"GPU 1002:7550: resizable bar on -> off"),
+            texts.contains(&"GPU 1002:7550: Resizable BAR on -> off"),
             "{texts:?}"
         );
         // A field that changes at a stable index keeps its row by index.
         let list = rows(&[(t, c, "gpu.0.resizable_bar: on -> off")]);
-        assert_eq!(list[0].text, "GPU 1: resizable bar on -> off");
+        assert_eq!(list[0].text, "GPU 1: Resizable BAR on -> off");
     }
 
     /// 85b: two disks of one model are paired in index order; a removed one is named by its model.
@@ -2042,7 +2050,7 @@ mod tests {
         let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
             texts,
-            ["Disk Twin HDD removed: hdd", "Storage: Disks 3 -> 2"]
+            ["Disk Twin HDD removed: class hdd", "Storage: Disks 3 -> 2"]
         );
     }
 
@@ -2084,7 +2092,7 @@ mod tests {
             texts,
             [
                 "GPU 1: name Microsoft Basic Display Adapter -> AMD Radeon RX 9070; kind integrated -> \
-                 discrete; vram 0 B -> 15 GiB"
+                 discrete; VRAM 0 B -> 15 GiB"
             ]
         );
     }
@@ -2112,9 +2120,9 @@ mod tests {
             texts,
             [
                 "Disk 1: model Samsung SSD 990 PRO 2TB -> Samsung SSD 990 PRO with Heatsink 2TB",
-                "Disk WDC WD80EAZZ-00BKLB0 removed: hdd",
+                "Disk WDC WD80EAZZ-00BKLB0 removed: class hdd",
                 "Storage: Disks 2 -> 1",
-                "Memory module 2: locator DIMM_A2 -> A2",
+                "Memory module 2: slot DIMM_A2 -> A2",
             ]
         );
     }

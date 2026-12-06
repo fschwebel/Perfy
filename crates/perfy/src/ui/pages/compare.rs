@@ -96,8 +96,8 @@ enum Named {
 }
 
 /// The subjects of an anchor, in order (CMP-NAMES): a text as it is; a changed field by name and values ("Memory
-/// speed 4800 -> 6000 MT/s"), the same change of several devices once with their count ("Memory speed 4800 ->
-/// 6000 MT/s, 2 modules").
+/// JEDEC speed 4800 -> 6000 MT/s"), the same change of several devices once with their count ("Memory JEDEC speed
+/// 4800 -> 6000 MT/s, 2 modules").
 fn named_subjects(named: Vec<Named>) -> Vec<String> {
     // Name, values, noun, count; the text subjects keep their place with a count of 0.
     let mut out: Vec<(String, Option<String>, usize)> = Vec::new();
@@ -1439,7 +1439,7 @@ mod tests {
             list[0].text,
             [
                 // LC-05: what can affect performance first, then the device count.
-                "Memory speed 4800 -> 6000 MT/s, 2 modules",
+                "Memory JEDEC speed 4800 -> 6000 MT/s, 2 modules",
                 "Memory configured speed 4800 -> 6000 MT/s, 2 modules",
                 "BIOS version 1.A50 -> 1.A30",
                 "Network adapters 5 -> 2",

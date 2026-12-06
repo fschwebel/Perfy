@@ -1224,7 +1224,7 @@ fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes
             rows[0]
         );
         assert!(
-            rows[1].ends_with("Change: Disk SanDisk Ultra USB 3.0 added: unknown"),
+            rows[1].ends_with("Change: Disk SanDisk Ultra USB 3.0 added: class unknown"),
             "{}",
             rows[1]
         );
@@ -1258,7 +1258,7 @@ fn a_setting_change_is_not_buried_among_minor_changes_in_both_themes() {
         let mut h = reply_harness(advice, look);
         click_below(&mut h, "Changes, annotations and runs (51)");
         assert!(
-            value_of(&h, "Event 1").contains("Memory module 1: speed 4800"),
+            value_of(&h, "Event 1").contains("Memory module 1: JEDEC speed 4800"),
             "{}",
             value_of(&h, "Event 1")
         );
@@ -1293,7 +1293,7 @@ fn a_gpu_driver_install_is_one_change_row_in_both_themes() {
         assert!(
             row.ends_with(
                 "Change: GPU 1: name Microsoft Basic Display Adapter -> AMD Radeon RX 9070; kind \
-                 integrated -> discrete; vram 0 B -> 15 GiB"
+                 integrated -> discrete; VRAM 0 B -> 15 GiB"
             ),
             "{row}"
         );

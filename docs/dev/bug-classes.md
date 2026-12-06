@@ -17455,3 +17455,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `each_held_bus_is_named_once_the_status_bucket_is_full_again`.
 - **Instances**: 2026-12-06 (item 473): the held bus (fixed). Earlier, the same need gave the chip IDs line its
   event 4 (`supervisor::chip_ids`).
+
+### BC-3272 Values listed without the names of what they measure
+
+- **Class**: a line lists a record's values in a fixed field order without their names ("<model>, 3840x2160 60.00
+  Hz, 60.00, 59.95, 30.00 Hz, 30-75 Hz, not advertised, 1.4"), so a reader cannot tell which value is which, and
+  commas inside values (a list of rates) run into the separators.
+- **Seen in**: item 449 (review 447, decision A, 2026-12-06): a device's added or removed line in Advice's change
+  list and Compare's anchors (`glossary::event_rows`), while its changed fields were named.
+- **Search**: `rg -n 'join\(", "\)' crates/perfy/src/ui crates/perfy/src/cli`; for each joined list of values, is
+  each value named, or is the list one kind of value (names, a count)?
+- **Prevention**: one table of field names (`sensors::field_name`) for every line that shows an inventory field;
+  "; " between named values.
+- **Regression test**: `perfy` `ui::glossary::tests`
+  `a_device_that_moves_is_named_by_identity_and_only_its_real_changes_are_rows`,
+  `change_events_of_one_second_are_grouped_by_subject_newest_first`.
+- **Instances**: 2026-12-06 (item 449): the added and removed device lines (fixed), and the changed-field names,
+  which were the keys' words ("resizable bar", "locator", "vram"; fixed by the same table). Checked, not affected:
+  Components' inventory rows (their own prefixes, "rates", "VRR", "EDID"), the hardware report (one key per line).

@@ -1774,6 +1774,43 @@ pub const NOT_READ_NO_AGENT: &str = "Not read: the Perfy agent is not running";
 /// which the hover text writes in words (DEC-218).
 const HIDDEN_FIELDS: [&str; 4] = ["device", "dedicated_bytes", "entity", "monitor"];
 
+/// Item 449 (review 447, decision A): the words of an inventory instance's field in a change line, one table for
+/// every family ("refresh rates 60.00, 59.95 Hz; range 30-75 Hz; variable refresh not advertised"); a field not
+/// listed reads as its key's words. Before, a device's added or removed line listed its values without names.
+const FIELD_NAMES: [(&str, &str); 22] = [
+    ("refresh_rates", "refresh rates"),
+    ("vertical_range", "range"),
+    ("vrr", "variable refresh"),
+    ("edid", "EDID"),
+    ("vram", "VRAM"),
+    ("resizable_bar", "Resizable BAR"),
+    ("bar_max", "largest BAR"),
+    ("hags", "hardware scheduling"),
+    ("dedicated_bytes", "dedicated memory"),
+    ("locator", "slot"),
+    ("part_number", "part number"),
+    ("speed", "JEDEC speed"),
+    ("configured_speed", "configured speed"),
+    ("configured_voltage", "configured voltage"),
+    ("manufacturer", "maker"),
+    ("design", "design capacity"),
+    ("refused", "information refused"),
+    ("dir", "folder"),
+    ("acl", "access"),
+    ("parent", "parent folder"),
+    ("parent_acl", "parent access"),
+    ("entity", "identifier"),
+];
+
+/// The words of an inventory instance's `field` ([`FIELD_NAMES`]): "variable refresh" for `vrr`, "configured
+/// speed" for `configured_speed`.
+pub fn field_name(field: &str) -> String {
+    FIELD_NAMES.iter().find(|(f, _)| *f == field).map_or_else(
+        || field.replace(['.', '_'], " "),
+        |(_, name)| (*name).to_owned(),
+    )
+}
+
 /// Single keys shown in the hover text of another key's row (LA-24): the power plan's GUID under its name.
 const HOVER_ONLY_KEYS: [(&str, &str); 1] = [("power.plan_guid", "power.plan")];
 
@@ -2206,7 +2243,7 @@ pub fn key_subject(key: &str) -> (String, String, usize, bool) {
     match instance(key) {
         Some((f, n, field)) => (
             change_subject(f, n),
-            field.replace(['.', '_'], " "),
+            field_name(field),
             f.fields
                 .iter()
                 .position(|(name, _)| *name == field)
@@ -2235,10 +2272,7 @@ pub fn key_fact_name(key: &str) -> (String, Option<String>) {
     } else {
         noun.to_owned()
     };
-    (
-        format!("{family} {}", field.replace(['.', '_'], " ")),
-        Some(noun),
-    )
+    (format!("{family} {}", field_name(field)), Some(noun))
 }
 
 /// The name of an inventory key in words: "Memory module 1 configured speed" for `memory.0.configured_speed` (an
@@ -2246,11 +2280,7 @@ pub fn key_fact_name(key: &str) -> (String, Option<String>) {
 /// `bios.version`.
 pub fn inventory_key_name(key: &str) -> String {
     match instance(key) {
-        Some((f, n, field)) => format!(
-            "{} {}",
-            change_subject(f, n),
-            field.replace(['.', '_'], " ")
-        ),
+        Some((f, n, field)) => format!("{} {}", change_subject(f, n), field_name(field)),
         None => key_label(key),
     }
 }
