@@ -673,6 +673,22 @@ try {
     $null = New-Item -ItemType HardLink -Path $link -Target $mine
     Assert-That (@(Get-PerfyStandardResultFile -Results (Join-Path $genuine 'results') -AccountSid $me).Count -eq 2) 'files owned by the account are copied'
     Assert-That (@(Get-PerfyStandardResultFile -Results (Join-Path $genuine 'results') -AccountSid $acct).Count -eq 0) 'a file or hard link owned by another account is not copied'
+    # R474-F8 (BC-2711): a results\ that cannot be listed stops the copy (std-account-remove then keeps the case
+    # folder), with the session's error preference (Continue); a missing one has no file. Before, the failed listing
+    # read as no file, after which the case folder was deleted and the removal reported success.
+    Assert-That (@(Get-PerfyStandardResultFile -Results (Join-Path $genuine 'no-results') -AccountSid $me).Count -eq 0) 'a missing results\ has no file'
+    $unlisted = Join-Path $work 'results-unlisted'
+    $null = New-Item -ItemType Directory -Path $unlisted
+    [System.IO.File]::WriteAllText((Join-Path $unlisted 'mine.log'), 'mine')
+    $icacls = Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe'
+    $null = & $icacls $unlisted /deny ('*' + $me + ':(RD)')
+    $stopped = 'passed'
+    try {
+        try { $null = Get-PerfyStandardResultFile -Results $unlisted -AccountSid $me -ErrorAction Continue 2>$null }
+        catch { $stopped = [string]$_.FullyQualifiedErrorId }
+    }
+    finally { $null = & $icacls $unlisted /remove:d ('*' + $me) }
+    Assert-That ($stopped -like 'DirUnauthorizedAccessError,*') ('a results\ that cannot be listed stops the copy: ' + $stopped)
     # BC-192: processes are selected by their token owner SID, not a field the owner can rewrite; each keeps the
     # creation time that binds its end (BC-148). Process IDs 3, 7 and 11 are never used (Windows process IDs are
     # multiples of 4), so no process of this machine is named here.

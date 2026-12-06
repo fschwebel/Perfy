@@ -1107,6 +1107,18 @@ try {
             catch { Assert-That $false ('a file held open for writing is read: ' + $_.Exception.Message) }
             Assert-That ($shared -ceq 'line one') ('the held file reads as written: ' + $shared)
         } finally { $writer.Dispose() }
+        # R474-F6: a file the service can write is read only in its last bytes (-TailBytes): the cut first line is
+        # left out, a shorter file is read whole (with its byte-order mark), and the collector's log read passes the
+        # bound. Before, every collector log was read whole into memory, however large.
+        $long = Join-Path $logs 'tail-read.txt'
+        [System.IO.File]::WriteAllText($long, "first line`nsecond line`nthird line`n", (New-Object System.Text.UTF8Encoding($false)))
+        Assert-That ((Read-PerfySharedText -Path $long -TailBytes 15) -ceq "third line`n") ('the tail keeps the whole lines: ' + (Read-PerfySharedText -Path $long -TailBytes 15))
+        Assert-That ((Read-PerfySharedText -Path $long -TailBytes 5) -ceq '') 'a tail inside one line holds no line'
+        Assert-That ((Read-PerfySharedText -Path $long -TailBytes 100) -ceq "first line`nsecond line`nthird line`n") 'a file shorter than the tail is read whole'
+        [System.IO.File]::WriteAllText($long, 'with a mark', (New-Object System.Text.UTF8Encoding($true)))
+        Assert-That ((Read-PerfySharedText -Path $long -TailBytes 100) -ceq 'with a mark') 'a whole file read leaves its byte-order mark out'
+        $logRead = (Get-Command Get-PerfyCollectorLogLine).ScriptBlock.ToString()
+        Assert-That ($logRead.Contains('Read-PerfySharedText -Path $f.FullName -TailBytes $script:CollectorLogTailBytes') -and ((& (Get-Module PerfyAdmin) { $script:CollectorLogTailBytes }) -eq 16MB)) 'the collector log read is bounded to 16 MiB per file'
     } finally { $held.Dispose() }
     # Read-only system views, valid without elevation.
     $names = @(Get-PerfyEtwSessionName)

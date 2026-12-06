@@ -90,6 +90,17 @@ try {
     $r = Initialize-PerfyResult -Name 'test'
     Remove-PerfyOldStaging -Root $cleanRoot -Days 7 -OwnerSid @($me) -Result $r
     Assert-That ((@($r.steps).Count -eq 0) -and -not (Test-Path -LiteralPath $busy)) ('once free, it is removed and no step is recorded: ' + ($r.steps | ConvertTo-Json -Compress))
+    # R474-F8 (BC-2711): a root the cleanup cannot list is recorded as staging-cleanup, with the session's error
+    # preference (Continue). Before, the failed listing removed nothing and recorded no step.
+    $icacls = Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe'
+    $null = & $icacls $cleanRoot /deny ('*' + $me + ':(RD)')
+    try {
+        $r = Initialize-PerfyResult -Name 'test'
+        Remove-PerfyOldStaging -Root $cleanRoot -Days 7 -OwnerSid @($me) -Result $r -ErrorAction Continue 2>$null
+    }
+    finally { $null = & $icacls $cleanRoot /remove:d ('*' + $me) }
+    $cleanup = @($r.steps | Where-Object { $_.name -ceq 'staging-cleanup' })
+    Assert-That (($cleanup.Count -eq 1) -and (-not $cleanup[0].ok) -and ([string]$cleanup[0].detail).Contains('the staging folders could not be listed')) ('a root that cannot be listed is a staging-cleanup step: ' + ($r.steps | ConvertTo-Json -Compress))
 
     # Assert-PerfyStaging refuses a folder a normal user created, a wrong name and a wrong parent.
     $sid = 'S-1-5-21-1-2-3-1001'

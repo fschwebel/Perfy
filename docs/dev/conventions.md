@@ -296,7 +296,10 @@ The encoding, both-shells, SID, locale and staged-flow rules are in [AGENTS.md](
   unless a missing object is a valid answer there and the code checks for it. The bootstrap runs a step with the call
   operator, so the module's functions get the session's preference (`Continue`), not the step's, and a read error
   would be skipped and read as nothing (SG1S-F02, N4-W2P-02, BC-2711; parser check in `ProbeBatch.Tests.ps1`). Every
-  `Copy-Item`, `Remove-Item`, `New-Item` and `New-Service` names `-ErrorAction Stop` (W2PR-F01).
+  `Copy-Item`, `Remove-Item`, `New-Item` and `New-Service` names `-ErrorAction Stop` (W2PR-F01). In PowerShell 7,
+  `Get-ChildItem -Filter` reads a folder it may not list as empty, with no error even under `-ErrorAction Stop`
+  (measured 2026-12-06, R474-F2): a listing whose empty answer would pass a check lists without `-Filter` and filters
+  the names afterwards (`Get-PerfyStateListing`, `Get-PerfyStagingFolderState`).
 - **MSI operations** run `%SystemRoot%\System32\msiexec.exe` on the package in the staging folder, with a verbose log
   (`/l*vx`) in `results\`.
 - **Secrets**: scripts never print or log secrets (for example a BitLocker recovery key, or the random password of a

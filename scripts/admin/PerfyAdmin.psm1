@@ -2,7 +2,10 @@
 #
 # Rules for every elevated step:
 # - It runs only from <staging>\bundle, extracted from the hash-verified bundle by the bootstrap, and
-#   first calls Assert-PerfyStaging and Assert-PerfyBundle.
+#   first calls Assert-PerfyStaging and Assert-PerfyBundle. The entry script imports this module before
+#   Assert-PerfyBundle runs, so the bundle check is this file's own code checking the other members (and this file
+#   by its own reading): this file's integrity rests on the bootstrap's archive hash and on the staging folder, which
+#   only SYSTEM and Administrators can write (R474-F7).
 # - It never executes, imports, writes, deletes or re-ACLs anything under user-writable paths
 #   (the repository, target, TEMP, user profiles).
 # - It writes results only under <staging>\results, readable by the reader SID.
@@ -402,7 +405,11 @@ function Remove-PerfyOldStaging {
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'OwnerSid'
     $limit = [DateTime]::UtcNow.AddDays(-$Days)
     $left = New-Object System.Collections.ArrayList
-    foreach ($dir in (Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue)) {
+    # R474-F8 (BC-2711): a listing that fails is recorded (staging-cleanup), not read as no staging folder.
+    $dirs = @()
+    try { $dirs = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction Stop) }
+    catch { $null = $left.Add('the staging folders could not be listed: ' + $_.Exception.Message) }
+    foreach ($dir in $dirs) {
         if ($dir.Name -cnotmatch $script:StagingPattern) { continue }
         if ($Keep -and ($dir.FullName -eq $Keep)) { continue }
         if ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
@@ -6884,6 +6891,10 @@ $script:PresentMonJobLimits = 'job limits flags 0x2508, 1 active process(es), 26
 # DEC-95: the capture's budget, in percent of one core.
 $script:PresentMonCpuBudget = 1.5
 $script:PerfyLogFolder = 'C:\ProgramData\Perfy\logs'
+# R474-F6: the most bytes read from the end of each collector log (NT SERVICE\Perfy can write the folder, so a file
+# can be made of many GiB). The collector closes a file at 4 MiB (perfy_model::log::MAX_FILE_BYTES), so a genuine file
+# is read whole.
+$script:CollectorLogTailBytes = 16MB
 
 function Get-PerfyEtwSessionName {
     <#
@@ -6962,16 +6973,26 @@ function Read-PerfySharedText {
     Reads a whole text file that another process may still hold open for writing, appending or deletion (a live
     log, a redirected console output, an msiexec log): opened read-only with read, write and delete sharing, so
     the writer's handle neither refuses the open nor is refused. The encoding is detected from a byte-order mark
-    (UTF-8 without one), as File.ReadAllText does. BC-128.
+    (UTF-8 without one), as File.ReadAllText does. BC-128. R474-F6: with -TailBytes (above 0) a longer file is read
+    from that many bytes before its end, as UTF-8, and the first, cut line is left out, so a file that its writer made
+    huge is not read whole into an elevated step's memory.
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [ValidateRange(0, [long]::MaxValue)][long]$TailBytes = 0
+    )
     $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
     $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
     try {
-        $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
-        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        $tail = ($TailBytes -gt 0) -and ($stream.Length -gt $TailBytes)
+        if ($tail) { $null = $stream.Seek(-$TailBytes, [System.IO.SeekOrigin]::End) }
+        $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), (-not $tail))
+        try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        if (-not $tail) { return $text }
+        $cut = $text.IndexOf([char]10)
+        return $(if ($cut -lt 0) { '' } else { $text.Substring($cut + 1) })
     }
     finally { $stream.Dispose() }
 }
@@ -7049,7 +7070,9 @@ function Get-PerfyCollectorLogLine {
     .SYNOPSIS
     The collector's log records written at or after -Since (UTC) that contain -Text, oldest first, from the
     perfy-collector-*.log files of -Folder (C:\ProgramData\Perfy\logs; read-only). A record starts with its UTC
-    time (yyyy-MM-ddTHH:mm:ss.fffZ), parsed in the invariant culture; a line without one is skipped.
+    time (yyyy-MM-ddTHH:mm:ss.fffZ), parsed in the invariant culture; a line without one is skipped. R474-F6: the
+    service can write that folder, so each file is read only in its last $script:CollectorLogTailBytes (16 MiB,
+    Read-PerfySharedText -TailBytes; a genuine file has at most 4 MiB).
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -7066,7 +7089,7 @@ function Get-PerfyCollectorLogLine {
     foreach ($f in $files) {
         # R4-F01: the running collector holds its current log open for appending (read-only sharing), so the
         # log is opened with read, write and delete sharing; a file pruned since the listing is skipped.
-        try { $content = Read-PerfySharedText -Path $f.FullName }
+        try { $content = Read-PerfySharedText -Path $f.FullName -TailBytes $script:CollectorLogTailBytes }
         catch {
             if (-not (Test-Path -LiteralPath $f.FullName -PathType Leaf)) { continue }
             throw
@@ -10563,15 +10586,18 @@ function Get-PerfyStandardResultFile {
     .SYNOPSIS
     The plain files directly under a case folder's results\ owned by the account SID and not reparse points, with
     their lengths; a hard link has the owner of the file it links to, so a link to another account's file is excluded
-    (N3-F07R-02). results\ itself must not be a reparse point, or nothing is returned.
+    (N3-F07R-02). results\ itself must not be a reparse point, or nothing is returned. R474-F8 (BC-2711): a missing
+    results\ has no file; a results\ that cannot be read or listed throws, so std-account-remove keeps the case
+    folder instead of deleting it after copying nothing.
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
     param([Parameter(Mandatory)][string]$Results, [Parameter(Mandatory)][string]$AccountSid)
-    $item = Get-Item -LiteralPath $Results -Force -ErrorAction SilentlyContinue
-    if (($null -eq $item) -or -not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return @() }
+    try { $item = Get-Item -LiteralPath $Results -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return @() }
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return @() }
     $out = New-Object System.Collections.ArrayList
-    foreach ($f in @(Get-ChildItem -LiteralPath $Results -File -Force -ErrorAction SilentlyContinue)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $Results -File -Force -ErrorAction Stop)) {
         if ($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
         $owner = (Get-Acl -LiteralPath $f.FullName -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
         if ($owner -cne $AccountSid) { continue }
