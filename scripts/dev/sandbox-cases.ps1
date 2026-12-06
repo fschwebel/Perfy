@@ -119,13 +119,23 @@ catch {
     $report.smartAppControl = 'not switched off: ' + $_.Exception.Message
 }
 
+function Get-RandomIndex([System.Security.Cryptography.RandomNumberGenerator]$Generator, [int]$Count) {
+    # A uniform index below Count (rejection sampling, as Get-PerfyRandomIndex of PerfyAdmin.psm1): a byte modulo the
+    # 68 characters drew the first 52 of them a third more often than the rest (R474-F9).
+    $limit = [long]4294967296 - ([long]4294967296 % $Count)
+    $bytes = New-Object byte[] 4
+    do {
+        $Generator.GetBytes($bytes)
+        $value = [long][System.BitConverter]::ToUInt32($bytes, 0)
+    } while ($value -ge $limit)
+    return [int]($value % $Count)
+}
+
 function Get-RandomPassword {
     $set = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#%+-=?@^_~'
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try {
-        $bytes = New-Object byte[] 32
-        $rng.GetBytes($bytes)
-        return ('Aa1!' + (-join ($bytes | ForEach-Object { $set[$_ % $set.Length] })))
+        return ('Aa1!' + (-join (1..32 | ForEach-Object { $set[(Get-RandomIndex -Generator $rng -Count $set.Length)] })))
     }
     finally { $rng.Dispose() }
 }

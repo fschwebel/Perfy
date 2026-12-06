@@ -29,7 +29,7 @@ build 20348); Server 2025 is build 26100.
 | File | Where it runs | Role |
 |---|---|---|
 | `scripts/dev/cloud-nvidia.ps1` | this PC, non-elevated, AWS CLI | Check, Setup, Budget, Bundle, Launch (`-ConfirmCost`), Password, Status, Stop, Shortcut |
-| `scripts/dev/nvidia-session.ps1` | the instance only, elevated | `-Phase Driver` (driver from AWS's bucket, silent install), then `-Phase Test` (nvidia-smi, package, probe, 10 min, reports, zip) |
+| `scripts/dev/nvidia-session.ps1` | the instance only, elevated | `-Phase Driver` (driver from AWS's bucket, run only with a Valid Authenticode signature by NVIDIA Corporation, silent install), then `-Phase Test` (nvidia-smi, package, probe, 10 min, reports, zip) |
 | `scripts/dev/NvidiaSession.psm1` | both | the decisions, tested by `scripts/dev/tests/NvidiaSession.Tests.ps1` in the gate |
 
 ## 3. Steps

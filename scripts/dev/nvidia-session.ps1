@@ -73,6 +73,12 @@ if ($Phase -eq 'Driver') {
     $local = Join-Path $env:TEMP (($choice.Key -split '/')[-1])
     Write-Step ('downloading ' + $choice.Key)
     Copy-S3Object -BucketName $bucket -Key $choice.Key -LocalFile $local -Region us-east-1 | Out-Null
+    # R474-F9: the installer runs elevated, so its signature is checked first (Valid, signed by NVIDIA Corporation).
+    $signature = Get-AuthenticodeSignature -FilePath $local
+    $signer = if ($null -ne $signature.SignerCertificate) { [string]$signature.SignerCertificate.Subject } else { '' }
+    $signatureProblem = Get-NvInstallerSignatureProblem -Status ([string]$signature.Status) -Subject $signer
+    if ($signatureProblem -ne '') { throw ('the driver installer was not run: ' + $signatureProblem) }
+    Write-Step ('installer signed by ' + $signer)
     Write-Step 'installing silently (several minutes)'
     $p = Start-Process -FilePath $local -ArgumentList @('-s', '-noreboot') -Wait -PassThru
     Write-Step ('installer exit code ' + $p.ExitCode)

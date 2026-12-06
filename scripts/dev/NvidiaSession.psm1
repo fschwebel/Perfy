@@ -215,6 +215,24 @@ function Get-NvDriverChoice {
     return $null
 }
 
+function Get-NvInstallerSignatureProblem {
+    <#
+    .SYNOPSIS
+    R474-F9: '' when the downloaded driver installer may run, else why not: its Authenticode status must be Valid
+    (Get-AuthenticodeSignature: signed, unchanged since, chain trusted) and its signer's subject must name NVIDIA
+    Corporation (as CN or O; the exact subject of current drivers is unverified, so either field counts). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowEmptyString()][string]$Status = '',
+        [AllowEmptyString()][string]$Subject = ''
+    )
+    if ($Status -cne 'Valid') { return ('its Authenticode signature is ' + $(if ($Status -eq '') { 'unread' } else { $Status }) + ', not Valid') }
+    if ($Subject -notmatch '(?i)(\A|,)\s*(CN|O)=("?)NVIDIA Corporation\3\s*(,|\z)') { return ('it is signed by ' + $Subject + ', not by NVIDIA Corporation') }
+    return ''
+}
+
 function Test-NvBundle {
     <#
     .SYNOPSIS
@@ -344,4 +362,4 @@ function Get-NvRedactedText {
 }
 
 Export-ModuleMember -Function Get-NvRedactedText, Get-NvProbeHint, Get-NvPreflightHint, Test-NvRuntimeCondition, Get-NvSessionConfig, Get-NvUserData, Get-NvRunInstancesArgument, Get-NvLeftover,
-    Get-NvCostEstimate, Get-NvBudgetDecision, Get-NvSpent, Get-NvDriverChoice, Test-NvBundle, Test-NvVcRuntime
+    Get-NvCostEstimate, Get-NvBudgetDecision, Get-NvSpent, Get-NvDriverChoice, Get-NvInstallerSignatureProblem, Test-NvBundle, Test-NvVcRuntime

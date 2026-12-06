@@ -1,6 +1,7 @@
 # Non-elevated behaviour tests for scripts\dev\NvidiaSession.psm1, the decisions of the rented NVIDIA T4 session
 # (PROGRESS item 12, runbook docs\dev\runs\nvidia-t4.md): the self-terminating user data, the launch arguments, the
-# leftover check of the stop button, the cost estimate and the budget rule, the driver choice and the bundle check.
+# leftover check of the stop button, the cost estimate and the budget rule, the driver choice, the driver installer's
+# signature check (R474-F9) and the bundle check.
 # Run by `cargo xtask check` in Windows PowerShell 5.1 and PowerShell 7. Nothing here calls AWS: every input is data.
 # The two session scripts are only parsed here.
 $ErrorActionPreference = 'Stop'
@@ -109,6 +110,19 @@ Assert-That ($null -ne $c -and $c.Key -ceq 'latest/581.42_grid_win10_win11_serve
 $c = Get-NvDriverChoice -Keys @('latest/553.62_grid_win10_win11_server2022_dch_64bit_international.exe')
 Assert-That ($null -ne $c -and $c.Note.Contains('Server 2022')) 'a Server 2022 build is a fallback with a note'
 Assert-That ($null -eq (Get-NvDriverChoice -Keys @('latest/readme.txt', ''))) 'no installer: no choice'
+
+# R474-F9: the driver installer runs only with a Valid Authenticode signature by NVIDIA Corporation, checked before
+# the installer is started.
+$nvidia = 'CN=NVIDIA Corporation, O=NVIDIA Corporation, L=Santa Clara, S=California, C=US'
+Assert-That ((Get-NvInstallerSignatureProblem -Status 'Valid' -Subject $nvidia) -eq '') 'a Valid signature by NVIDIA Corporation runs the installer'
+Assert-That ((Get-NvInstallerSignatureProblem -Status 'Valid' -Subject 'CN=NVIDIA Corporation PE Sign v2023, O="NVIDIA Corporation", C=US') -eq '') 'the organisation alone names NVIDIA Corporation'
+foreach ($bad in @(@('NotSigned', $nvidia), @('HashMismatch', $nvidia), @('UnknownError', $nvidia), @('', ''), @('Valid', 'CN=Someone Else, O=NVIDIA Corporation Fan Club'), @('Valid', 'CN=NVIDIA Corporation Ltd'), @('Valid', ''))) {
+    Assert-That ((Get-NvInstallerSignatureProblem -Status $bad[0] -Subject $bad[1]) -ne '') ('the installer is not run: ' + $bad[0] + ' / ' + $bad[1])
+}
+$sessionText = [System.IO.File]::ReadAllText((Join-Path $dev 'nvidia-session.ps1'))
+$checkAt = $sessionText.IndexOf('Get-NvInstallerSignatureProblem', [System.StringComparison]::Ordinal)
+$runAt = $sessionText.IndexOf('Start-Process -FilePath $local', [System.StringComparison]::Ordinal)
+Assert-That (($checkAt -gt 0) -and ($runAt -gt $checkAt)) 'nvidia-session.ps1 checks the installer''s signature before it starts it'
 
 # Bundle check against the manifest.
 $h1 = ('a' * 64); $h2 = ('b' * 64)

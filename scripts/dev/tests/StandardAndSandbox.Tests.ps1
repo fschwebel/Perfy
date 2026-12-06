@@ -10,6 +10,16 @@ $failures = New-Object System.Collections.ArrayList
 function Assert-That([bool]$Condition, [string]$Message) {
     if (-not $Condition) { $null = $failures.Add($Message) }
 }
+# R474-F9: a generator that returns the given 32-bit values in turn, for the password draw of sandbox-cases.ps1.
+class SequenceRng : System.Security.Cryptography.RandomNumberGenerator {
+    [System.Collections.Queue]$Values
+    [int]$Calls = 0
+    SequenceRng([uint32[]]$Values) { $this.Values = [System.Collections.Queue]::new([object[]]$Values) }
+    [void] GetBytes([byte[]]$Data) {
+        $this.Calls++
+        [System.BitConverter]::GetBytes([uint32]$this.Values.Dequeue()).CopyTo($Data, 0)
+    }
+}
 # The plan JSON follows the -WhatIf lines (which name the ProductCode in braces): it starts at a line start.
 function Get-PlanJson([string]$Text) {
     return $Text.Substring([regex]::Match($Text, '(?m)^\{').Index) | ConvertFrom-Json
@@ -107,6 +117,21 @@ try {
     Assert-That ($press.Contains('PostMessageW($dialog, 0x0111') -and $press.Contains('IsWindow($dialog)')) 'Invoke-SetupButton posts WM_COMMAND to the dialog and waits until the dialog is gone'
     $agent = if ($functionText.ContainsKey('Invoke-AgentProcess')) { $functionText['Invoke-AgentProcess'] } else { '' }
     Assert-That ($agent.Contains('-LogonType Interactive -RunLevel Limited') -and -not $agent.Contains('runas')) 'the same-account agent starts through an interactive, limited scheduled task'
+    # R474-F9: the planting account's password draws each character by rejection sampling, not a byte modulo the 68
+    # characters (which drew the first 52 a third more often). The functions are taken from the script and run here:
+    # a draw at or above the largest multiple of 68 below 2^32 is refused and drawn again.
+    Assert-That ($functionText.ContainsKey('Get-RandomIndex') -and $functionText.ContainsKey('Get-RandomPassword')) 'the password is drawn through Get-RandomIndex'
+    if ($functionText.ContainsKey('Get-RandomIndex') -and $functionText.ContainsKey('Get-RandomPassword')) {
+        . ([scriptblock]::Create($functionText['Get-RandomIndex'] + "`n" + $functionText['Get-RandomPassword']))
+        $rng = [SequenceRng]::new(@([uint32]4294967244, [uint32]4294967243))
+        Assert-That (((Get-RandomIndex -Generator $rng -Count 68) -eq 67) -and ($rng.Calls -eq 2)) ('a draw at the limit is refused and the next one used: ' + $rng.Calls + ' draws')
+        $rng = [SequenceRng]::new(@([uint32]69))
+        Assert-That (((Get-RandomIndex -Generator $rng -Count 68) -eq 1) -and ($rng.Calls -eq 1)) 'a draw below the limit is used at once'
+        $set = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#%+-=?@^_~'
+        $drawn = @(1..20 | ForEach-Object { Get-RandomPassword })
+        $bad = @($drawn | Where-Object { ($_.Length -ne 36) -or -not $_.StartsWith('Aa1!', [System.StringComparison]::Ordinal) -or (@($_.Substring(4).ToCharArray() | Where-Object { $set.IndexOf($_) -lt 0 }).Count -gt 0) })
+        Assert-That (($bad.Count -eq 0) -and (@($drawn | Sort-Object -Unique).Count -eq 20)) ('every password has 36 characters of the set and is unique: ' + $bad.Count + ' not')
+    }
 }
 finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 
