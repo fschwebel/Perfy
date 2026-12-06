@@ -7,7 +7,9 @@
 //! The local ref [`STATE`] holds the last main commit already published. `--start <rev>` sets it once, only when the
 //! tree of the `github-snapshot` tip is the tree of `<rev>` (the last aggregated snapshot was made from it). The
 //! replay follows main's first-parent chain from that commit to `HEAD`, refuses merges, and refuses a commit whose
-//! parent tree is not the tree of the tip it goes on (the public diff must equal the private one).
+//! parent tree is not the tree of the tip it goes on (the public diff must equal the private one). It runs only in
+//! the checkout of `main` (`HEAD` is [`MAIN`], R477-F5): from a track's worktree it would publish the track's
+//! commits, which are not integrated, and move [`STATE`], which every worktree shares.
 //!
 //! Every check runs before anything is written: for each commit, the leak check of its message and of the files it
 //! adds or changes, and the licence scan of those files; then the full leak check and licence scan of the final
@@ -27,6 +29,9 @@ use std::process::Stdio;
 /// The local ref that holds the last main commit published on [`BRANCH`]. It is not under `refs/heads/`, so the
 /// push of the branch never sends it.
 pub const STATE: &str = "refs/perfy/published";
+
+/// The branch whose first-parent chain is published.
+pub const MAIN: &str = "refs/heads/main";
 
 /// Seconds in a day, and noon.
 const DAY: u64 = 86_400;
@@ -271,6 +276,27 @@ fn chain(repo: &Path, from: &str, head: &str) -> Result<Vec<(String, Commit)>, S
     Ok(out)
 }
 
+/// R477-F5: refuses unless `HEAD` is the branch [`MAIN`] (not another branch, not a detached `HEAD`).
+fn require_main(repo: &Path) -> Result<(), String> {
+    let out = crate::gitcmd::git(repo)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && head == MAIN {
+        return Ok(());
+    }
+    let what = if head.is_empty() {
+        "a detached HEAD".to_owned()
+    } else {
+        head
+    };
+    Err(format!(
+        "snapshot --replay publishes main's commits: run it in the checkout of main, not on {what}; nothing was \
+         written"
+    ))
+}
+
 /// Prepares and, unless `o.dry_run`, makes the replay on `repo`, after `check` found no problem in any message,
 /// changed files or the final tree. Nothing is written unless every check passed.
 pub fn run_in(
@@ -279,6 +305,7 @@ pub fn run_in(
     check: impl Fn(Check<'_>) -> Vec<String>,
 ) -> Result<Outcome, String> {
     crate::snapshot::require_clean(repo)?;
+    require_main(repo)?;
     let previous = resolve(repo, &format!("{BRANCH}^{{commit}}"))?.ok_or_else(|| {
         format!("{BRANCH} does not exist: the first publication is made by hand (docs/dev/publishing.md section 4)")
     })?;
@@ -1304,5 +1331,52 @@ mod tests {
         );
         assert_eq!(state(dir).as_deref(), Some(f.main[3].as_str()));
         assert_eq!(git(dir, &["rev-parse", BRANCH]), tip);
+    }
+
+    /// R477-F5: from a track's branch that descends from main, or on a detached HEAD, the replay refuses before it
+    /// writes anything (no commit object, no branch move, no state ref); from main it replays.
+    #[test]
+    fn the_replay_runs_only_on_main() {
+        let Some(f) = fixture("track") else { return };
+        let dir = &f.dir;
+        let before = git(dir, &["rev-parse", BRANCH]);
+        git(dir, &["checkout", "-q", "-b", "track"]);
+        write(dir, "a.txt", b"track");
+        commit(dir, "5 A track commit\n", "2026-11-12T08:00:00+00:00");
+        let loose = objects(dir);
+        git(dir, &["checkout", "-q", "--detach", "main"]);
+        let detached = run_in(dir, &start(&f.main[0], false), no_problem);
+        git(dir, &["checkout", "-q", "track"]);
+        let track = run_in(dir, &start(&f.main[0], false), no_problem);
+        for refused in [&detached, &track] {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("snapshot --replay publishes main's commits")),
+                "{refused:?}"
+            );
+        }
+        assert!(
+            track
+                .as_ref()
+                .is_err_and(|e| e.contains("not on refs/heads/track")),
+            "{track:?}"
+        );
+        assert!(
+            detached
+                .as_ref()
+                .is_err_and(|e| e.contains("not on a detached HEAD")),
+            "{detached:?}"
+        );
+        assert_eq!(
+            (git(dir, &["rev-parse", BRANCH]), state(dir), objects(dir)),
+            (before, None, loose)
+        );
+        git(dir, &["checkout", "-q", "main"]);
+        let Ok(Outcome::Replayed { plan, .. }) = run_in(dir, &start(&f.main[0], false), no_problem)
+        else {
+            panic!("main is replayed");
+        };
+        assert_eq!(plan.steps.len(), 3);
     }
 }

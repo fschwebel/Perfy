@@ -231,7 +231,8 @@ identities ([bug-classes.md](bug-classes.md), BC-04).
     more than two columns. Whoever commits the fixture reads it first.
 - **`cargo xtask leakcheck`** (part of V1) reads this machine's identifiers at run time (Windows user name, computer
   name, SMBIOS UUID and serial numbers, disk serial numbers, MAC addresses, git author e-mail) and fails if any appears
-  in a tracked or staged file. The identifiers are never written to disk. Before any publication it also runs on build
+  in a tracked or staged file, in a hex-dump golden also as the bytes it encodes (R477-F6). The identifiers are never
+  written to disk. Before any publication it also runs on build
   artefacts (MSI tables, summary information and payload; binaries can embed local paths):
   `cargo xtask leakcheck --artefacts <package or folder>...` reads a package stream by stream and expands its cabinets.
   It also refuses the private terms of `%LOCALAPPDATA%\Perfy-dev\private-terms.txt` (personal activity, kept outside

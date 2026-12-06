@@ -131,7 +131,8 @@ commands:
              the tree (leakcheck, licence), copies the previous snapshot's author and committer (GitHub
              noreply addresses only), never pushes: it prints the push command, which the user runs.
              snapshot --replay [--dry-run] [--start <rev>]: publish each main commit after
-             refs/perfy/published (first-parent chain to HEAD, no merge) as one commit on github-snapshot:
+             refs/perfy/published (first-parent chain to HEAD, which must be main, no merge) as one commit on
+             github-snapshot:
              the main commit's tree and message, the previous snapshot's identity, both dates 12:00:00
              +0000 of the UTC day of its author date; checks each message and changed file (leakcheck,
              licence) and the final tree before writing anything, then moves the branch and the ref in

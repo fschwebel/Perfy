@@ -732,8 +732,47 @@ fn file_problems(
     if !in_content.is_empty() {
         out.push(format!("{shown} contains: {}", in_content.join(", ")));
     }
+    // R477-F6: a binary golden is committed as a hex dump, whose text no spelling of an identifier matches.
+    if let Some(bytes) = hex_dump_bytes(&f.content) {
+        let in_bytes = matcher.found_in(&bytes);
+        if !in_bytes.is_empty() {
+            out.push(format!(
+                "{shown} contains, in the bytes of its hex dump: {}",
+                in_bytes.join(", ")
+            ));
+        }
+    }
     out.extend(crate::conversation::problem(&shown, &f.content));
     out
+}
+
+/// R477-F6: the bytes of a hex dump as `perfy-testkit` writes binary goldens (`golden::hex_dump`: per line an
+/// 8-digit hexadecimal offset, then 1 to 16 bytes as two hexadecimal digits each, separated by spaces); `None` for
+/// any other content.
+pub fn hex_dump_bytes(content: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(content).ok()?;
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut bytes = Vec::new();
+    let mut lines = 0usize;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let offset = fields.next()?;
+        if offset.len() != 8 || !hex(offset) {
+            return None;
+        }
+        let before = bytes.len();
+        for field in fields {
+            if field.len() != 2 || !hex(field) {
+                return None;
+            }
+            bytes.push(u8::from_str_radix(field, 16).ok()?);
+        }
+        if !(1..=16).contains(&(bytes.len() - before)) {
+            return None;
+        }
+        lines += 1;
+    }
+    (lines > 0).then_some(bytes)
 }
 
 /// Most threads that scan files at the same time (the gate runs the tests beside the leak check).
@@ -1228,6 +1267,63 @@ mod tests {
                 "logs/XXXX/run.txt contains: computer name",
             ]
         );
+    }
+
+    /// The hex dump of `bytes` as `perfy-testkit`'s `golden::hex_dump` writes it.
+    fn testkit_hex_dump(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for (i, chunk) in bytes.chunks(16).enumerate() {
+            out.push_str(&format!("{:08x} ", i * 16));
+            for b in chunk {
+                out.push_str(&format!(" {b:02x}"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// R477-F6: an identifier in the bytes of a hex-dump golden is found, also when it is split across two dump
+    /// lines and in UTF-16, while the dump's text holds no spelling of it; a file that is not a dump is scanned as
+    /// before.
+    #[test]
+    fn an_identifier_in_the_bytes_of_a_hex_dump_golden_is_found() {
+        let mut blob = vec![0u8; 14];
+        blob.extend_from_slice(b"QZ7K");
+        blob.extend_from_slice(&[0; 9]);
+        blob.extend_from_slice(&utf16le("AlicePerfy"));
+        let dump = testkit_hex_dump(&blob);
+        assert!(dump.lines().next().expect("a line").ends_with(" 51 5a"));
+        assert_eq!(hex_dump_bytes(dump.as_bytes()), Some(blob.clone()));
+        let file = |path: &str, content: &[u8]| crate::index::IndexFile {
+            path: path.to_owned(),
+            content: content.to_vec(),
+        };
+        let files = [
+            file("crates/x/tests/golden/frame.hex", dump.as_bytes()),
+            file(
+                "crates/x/tests/golden/clean.hex",
+                testkit_hex_dump(b"nothing here").as_bytes(),
+            ),
+        ];
+        assert_eq!(
+            files_problems(&files, &ids()),
+            [
+                "crates/x/tests/golden/frame.hex contains, in the bytes of its hex dump: user name, computer name"
+            ]
+        );
+        for not_a_dump in [
+            "",
+            "00000000  51 5a 37\nnot hex\n",
+            "0000000  51\n",
+            "00000000  515a\n",
+            "00000000\n",
+        ] {
+            assert_eq!(
+                hex_dump_bytes(not_a_dump.as_bytes()),
+                None,
+                "{not_a_dump:?}"
+            );
+        }
     }
 
     /// A file scan without identifiers reports that, instead of passing every file unchecked (BC-21).

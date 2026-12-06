@@ -113,15 +113,18 @@ starting point never published). Main, its commits and the git configuration sta
   `refs/perfy/published` (the last main commit published; not under `refs/heads/`, so never pushed) and is
   accepted once, only when the tree of the `github-snapshot` tip equals the tree of `<rev>`. Without `--start`, the
   command refuses while the ref is absent.
-- **Each commit.** For each main commit after `refs/perfy/published` on the first-parent chain up to `HEAD`, oldest
-  first: a commit made with `git commit-tree` whose tree is the main commit's tree, whose only parent is the current
+- **Each commit.** The command runs only in the checkout of main (`HEAD` is `refs/heads/main`; R477-F5: from a
+  track's worktree it would publish the track's commits, which are not integrated, and move the shared ref). For
+  each main commit after `refs/perfy/published` on the first-parent chain up to `HEAD`, oldest first: a commit made
+  with `git commit-tree` whose tree is the main commit's tree, whose only parent is the current
   `github-snapshot` tip and whose message is the main commit's message, byte for byte. A merge is refused, and so is
   a commit whose parent tree is not the tree of the tip it goes on: the public diff of each commit equals main's.
 - **Identity and dates.** Author and committer are copied from the `github-snapshot` tip, GitHub noreply addresses
   only (section 1), never printed. Both dates are 12:00:00 +0000 of the UTC day of the main commit's author date: the
   day is kept, the time of day is not.
 - **Checks, before anything is written.** For each commit, the leak check of its message and of the files it adds
-  or changes (`git diff-tree` against its parent, not the whole tree) and the licence scan of those files: the rules
+  or changes (`git diff-tree` against its parent, not the whole tree; a hex-dump golden also as the bytes it encodes,
+  R477-F6) and the licence scan of those files: the rules
   of each file, an unlisted binary asset and the never-committed names (the rules over the whole tree, such as the
   hashed assets at today's SHA-256, are left to the final scan, as an earlier commit may hold an earlier version of
   an asset). Then the full leak check and licence scan of the final tree, as in section 3. The first commit with a
