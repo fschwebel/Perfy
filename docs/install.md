@@ -269,6 +269,14 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
   `Perfy PerfyPurge: failed:` line names the reason. Remove Perfy without the data box, then have an administrator
   check that folder. A `C:\ProgramData\Perfy.quarantine-*` folder that is not Perfy's is kept by a removal that
   succeeds, and named in the log (`kept ...`).
+- An uninstall ends with "Perfy setup stopped" (exit code 1603) and Perfy stays installed when the service account
+  `NT SERVICE\Perfy` (`S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743`) is a member of the
+  Administrators group (R475-F12). Perfy never adds it there (only to Performance Monitor Users and, with Frame
+  timing, Performance Log Users); an administrator or another program did. The uninstall checks that no membership of
+  that account remains in these three groups and refuses to finish otherwise; the verbose log's
+  `Perfy PerfyUnconfigure: failed:` line names the group (`... is still a member of S-1-5-32-544`). Remove the
+  membership from an elevated PowerShell window, then remove Perfy again:
+  `Remove-LocalGroupMember -SID 'S-1-5-32-544' -Member 'S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743'`.
 - The install ends with error 1920 ("Service 'Perfy' failed to start") and is rolled back: the collector service
   refused to start, and the rollback removes `C:\ProgramData\Perfy`, its log included. The reason stays in the
   Windows event logs. The System log's event 7024 gives the service's own exit code, but Windows prints it with the

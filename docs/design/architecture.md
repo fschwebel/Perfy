@@ -886,7 +886,10 @@ Custom actions (one first-party Rust DLL):
   SYSTEM child processes (CVE-2023-26078, CVE-2024-38014), SYSTEM custom actions loading code from user-writable
   folders (CVE-2023-26077, CVE-2023-6080), and paths built from the repairing user's environment.
 - Perfy's controls: no table carries user-influenced data; custom actions are conditioned out of repair and non-admin
-  maintenance (§7.4); the installer properties are never Secure; custom actions open no window and use no temporary
+  maintenance (§7.4); `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure, and the three secure properties
+  of item 211 (`PERFY_PURGE`, `PERFY_RECONFIGURE`, `PERFY_UI_READER`, §7.3) do nothing in a repair (every Perfy
+  custom action excludes `REINSTALL`) and are refused in a non-admin maintenance run (`PerfyRefuseStandardUserChange`;
+  refreshed for R475-F10, 2026-12-06); custom actions open no window and use no temporary
   folder.
 - Operating-system layers, not relied upon: MS14-049 secure repair (hash of the install source checked before a
   repair); since the servicing of 2025-10-28, an elevated custom action that executes during a repair needs admin
@@ -935,7 +938,8 @@ Custom actions (one first-party Rust DLL):
     The type 19 action `PerfyRefuseUserWritableSource` of M3b.17, which ended such an upgrade unless
     `OriginalDatabase` started with `C:\Program Files\Perfy Setup\`, and the dialog's matching text and Install
     condition were removed in M3b.20. The lint refuses the guard's return, an Install condition other than
-    `READER_SID OR WIX_UPGRADE_DETECTED` and any custom action that would run on repair
+    `PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED` (item 211; `READER_SID OR
+    WIX_UPGRADE_DETECTED` from M3b.20 to item 211) and any custom action that would run on repair
     (`a_double_clicked_upgrade_runs_from_any_folder`); the reviewed golden tables name `OriginalDatabase` nowhere.
   - Residual risk (accepted, AR12; threat TM-84): an undocumented repair path of Windows Installer that reads the
     registered source folder, which may be user-writable (`target\msi\`, Downloads), as SYSTEM; code running as the

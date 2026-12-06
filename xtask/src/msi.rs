@@ -324,7 +324,8 @@ pub fn setup_function_problems(functions: &[(String, String)]) -> Vec<String> {
 pub const ALLOWED_ICE_WARNINGS: [(&str, &str); 3] = [
     (
         "ICE61",
-        "AllowSameVersionUpgrades: development builds of the same hour share a version and must still upgrade",
+        "AllowSameVersionUpgrades: development builds of the same commit (a rebuild, or a build with uncommitted \
+         changes) share a version, the month's commit count (item 287), and must still upgrade",
     ),
     (
         "ICE69",

@@ -4512,7 +4512,8 @@ mod tests {
 
     /// DEC-115 (it reverses the BC-270 guard of DEC-114): a double-clicked upgrade runs from any folder. The
     /// package has no source-folder guard, nothing in it names `OriginalDatabase`, and Install's conditions are
-    /// exactly `READER_SID OR WIX_UPGRADE_DETECTED` and its negation. Restoring the guard, a source-folder test in the
+    /// exactly `PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED` (item 211) and its
+    /// negation. Restoring the guard, a source-folder test in the
     /// dialog, or a custom action that would run on repair is refused (architecture.md §7.5: no custom action runs
     /// on repair, so the registered source folder is never read by Perfy's code).
     #[test]
