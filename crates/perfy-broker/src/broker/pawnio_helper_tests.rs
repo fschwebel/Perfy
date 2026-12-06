@@ -1426,6 +1426,82 @@ fn a_bus_that_still_fails_at_a_resume_leaves_the_others_reading() {
     assert!(refused.is_empty(), "statuses over the burst at {refused:?}");
 }
 
+/// The statuses of a run that name a held bus (item 473), with their time in milliseconds; each is a `Running`
+/// status without a reason or code.
+fn held_lines(sent: &[(Duration, Record)]) -> Vec<(u128, String)> {
+    sent.iter()
+        .filter_map(|(t, r)| match &r.body {
+            Body::Status(s)
+                if ["ISA bus held: ", "PCI bus held: ", "SMBus held: "]
+                    .iter()
+                    .any(|p| s.detail.starts_with(p)) =>
+            {
+                assert_eq!(
+                    (s.state, s.reason, s.code),
+                    (State::Running, None, 0),
+                    "{s:?}"
+                );
+                Some((t.as_millis(), s.detail.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Item 473 (R452-F3): each bus held after its failed cycles is named in one `Running` status, `<bus> held: <error
+/// of its last failed cycle>`, which the supervisor writes as an event. The Super I/O and the DIMMs fail from 1 s to
+/// 30 s beside a CPU that reads: the Super I/O is held at 10 s while the DIMMs are failing too (its hold sends
+/// Unavailable, so its line waits for a read's recovery and then for a quiet second), the DIMMs at 25 s. Each line
+/// comes once the supervisor's status bucket is full again (`RESUME_QUIET` after the status before it), every status
+/// fits the bucket, and after the `Resume` (31 s), which ends the holds, the buses read and no line comes. Failed
+/// before: no status named a held bus (the `Running` at a hold carried the devices line, which the supervisor does
+/// not publish nor write).
+#[test]
+fn each_held_bus_is_named_once_the_status_bucket_is_full_again() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(31.0, Command::Resume)
+        .at(45.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.time = Rc::clone(&clock.offset);
+    let failing = (Duration::from_secs(1), Duration::from_secs(30));
+    hw.exec.fail_buses = vec![
+        (Bus::Isa, failing.0, failing.1),
+        (Bus::Smbus, failing.0, failing.1),
+    ];
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 1), exit::OK);
+    let lines = held_lines(&channel.sent);
+    assert_eq!(
+        lines,
+        [
+            (12_000, "ISA bus held: simulated module error".to_owned()),
+            (26_000, "SMBus held: simulated module error".to_owned()),
+        ]
+    );
+    let statuses: Vec<(u128, String)> = channel
+        .sent
+        .iter()
+        .filter_map(|(t, r)| match &r.body {
+            Body::Status(s) => Some((t.as_millis(), s.detail.clone())),
+            _ => None,
+        })
+        .collect();
+    for (at, line) in &lines {
+        let i = statuses
+            .iter()
+            .position(|(t, l)| t == at && l == line)
+            .unwrap();
+        let before = statuses[..i].last().map_or(0, |(t, _)| *t);
+        assert!(
+            *at >= before + RESUME_QUIET.as_millis(),
+            "{line} at {at} ms, the status before it at {before} ms"
+        );
+    }
+    let refused = statuses_over_the_burst(&channel.sent);
+    assert!(refused.is_empty(), "statuses over the burst at {refused:?}");
+}
+
 /// Item 309 security review L1 and N1: a refusal that lasts detects the chip again at each of
 /// `SUPERIO_REFUSAL_LIMIT` cycles (30 s), then holds the Super I/O: no detection, no read and no ISA mutex wait
 /// until the next `Resume`, which detects it again, while its groups are still sent without values each period, so
@@ -3958,6 +4034,61 @@ fn the_chip_ids_line_has_one_bounded_shape_for_every_word() {
     ] {
         assert!(!ChipIds::is_detail(bad), "{bad:?}");
     }
+}
+
+/// Item 473: the held-bus line has one bounded shape. For each bus and any error (blank, short, longer than the wire's
+/// detail, not ASCII) it has at most 64 printable characters, which a status carries whole and `held_bus` reads back
+/// to the same bus and a non-blank error; `held_bus`, which the supervisor applies before it writes the event,
+/// accepts no other shape, and the helper's other `Running` details (chip IDs, devices, evidence) are not one.
+#[test]
+fn the_held_bus_line_has_one_bounded_shape() {
+    use perfy_wire::broker::DETAIL_LEN;
+    let long = "x".repeat(100);
+    for bus in Bus::ALL {
+        for error in [
+            "simulated module error",
+            "",
+            "   ",
+            long.as_str(),
+            "caf\u{e9} \u{1F600}",
+        ] {
+            let line = held_detail(bus, error);
+            assert!(line.chars().count() <= DETAIL_LEN, "{line}");
+            assert!(line.chars().all(|c| (' '..='~').contains(&c)), "{line}");
+            assert_eq!(Status::new(State::Running, None, 0, &line).detail, line);
+            let (read, rest) = held_bus(&line).unwrap_or_else(|| panic!("{line:?}"));
+            assert_eq!(read, bus, "{line}");
+            assert!(!rest.trim().is_empty(), "{line}");
+            assert!(!ChipIds::is_detail(&line), "{line}");
+        }
+    }
+    assert_eq!(held_detail(Bus::Isa, " "), "ISA bus held: no detail");
+    assert_eq!(held_detail(Bus::Smbus, &long).len(), DETAIL_LEN);
+    let too_long = format!("ISA bus held: {long}");
+    for bad in [
+        "",
+        "ISA bus held: ",
+        "ISA bus held:   ",
+        "ISA bus held:x",
+        "isa bus held: x",
+        "SMBus  held: x",
+        "USB bus held: x",
+        " ISA bus held: x",
+        "ISA bus held x",
+        too_long.as_str(),
+        "ISA bus held: caf\u{e9}",
+        "ISA bus held: a\tb",
+        "Super I/O chip IDs 0x2E=0xD592 0x4E=-",
+        "devices io=none ccd=2 dimm=51,53",
+        "modules=9; privileges=SeChangeNotifyPrivilege",
+    ] {
+        assert_eq!(held_bus(bad), None, "{bad:?}");
+    }
+    assert_eq!(
+        held_event(Bus::Pci, "ReadSmn(Tctl) failed"),
+        "the PCI bus (CPU temperatures) is held after 5 failed cycles in a row, until the next start or resume: \
+         ReadSmn(Tctl) failed"
+    );
 }
 
 /// R429-F04, "no new hardware access" as a regression test: every call of a 20 s run, with the bus mutex held at

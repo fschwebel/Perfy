@@ -44,7 +44,10 @@
 //!    first call: a slot's detection, one EC register, a CPU or DIMM cycle); audits the modules every
 //!    [`AUDIT_EVERY`]; a bus whose cycles fail [`MAX_FAILED_CYCLES`] times in a row is held until the next
 //!    start or `Resume` while the other buses keep reading (item 452), and the helper ends when nothing is
-//!    left to read;
+//!    left to read; each hold is named, with the error of the bus's last failed cycle, in one more `Running`
+//!    status ([`held_detail`], item 473, R452-F3), sent under the chip IDs line's rule (once [`RESUME_QUIET`] has
+//!    passed since the last status and while no failed cycle is in force; a `Resume` before that drops it), which
+//!    the broker writes as an event of its own and publishes to no client;
 //! 9. on `Resume` detects every device again as in step 7 (holds and counts of failed cycles end; a detection that
 //!    fails is a bus's first failed cycle), once the running budget second has ended and [`RESUME_QUIET`] has
 //!    passed since the helper's last status; on `Stop` or a closed broker end: audit, close the executors, exit.
@@ -81,7 +84,7 @@ use perfy_model::status::ReasonCode;
 use perfy_wire::broker::{
     BoardGroup, BoardSample, Body, COMMAND_LEN, Command, Record, Source, State, Status,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
@@ -760,6 +763,70 @@ impl ChipIds {
             .and_then(|rest| rest.split_once(" 0x4E="))
             .is_some_and(|(first, second)| value(first) && value(second))
     }
+}
+
+/// Item 473 (R452-F3): the words that name `bus` at the start of the held-bus line ([`held_detail`]).
+pub fn held_name(bus: Bus) -> &'static str {
+    match bus {
+        Bus::Isa => "ISA bus",
+        Bus::Pci => "PCI bus",
+        Bus::Smbus => "SMBus",
+    }
+}
+
+/// What follows the bus's name in the held-bus line.
+pub const HELD_MARK: &str = " held: ";
+
+/// The error the held-bus line names when the failed cycle gave none (a blank detail).
+const HELD_NO_DETAIL: &str = "no detail";
+
+/// Item 473 (R452-F3): the detail of the `Running` status that names a bus held after [`MAX_FAILED_CYCLES`] failed
+/// cycles in a row, with the error of its last one: `ISA bus held: <error>` (`PCI bus`, `SMBus`), in printable ASCII
+/// (`?` for any other character) and at most [`perfy_wire::broker::DETAIL_LEN`] characters, the error cut to fit
+/// (`no detail` for a blank one). The supervisor writes it as an event ([`held_event`]) and publishes nothing; the
+/// wire is unchanged.
+pub fn held_detail(bus: Bus, error: &str) -> String {
+    let error = if error.trim().is_empty() {
+        HELD_NO_DETAIL
+    } else {
+        error
+    };
+    format!("{}{HELD_MARK}{error}", held_name(bus))
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .take(perfy_wire::broker::DETAIL_LEN)
+        .collect()
+}
+
+/// The bus and the error of `detail` when it has exactly the shape [`held_detail`] writes: one of the three names,
+/// [`HELD_MARK`] and an error that is not blank, at most [`perfy_wire::broker::DETAIL_LEN`] printable characters in
+/// all; `None` for anything else (the supervisor writes its event only for such a detail).
+pub fn held_bus(detail: &str) -> Option<(Bus, &str)> {
+    if detail.chars().count() > perfy_wire::broker::DETAIL_LEN
+        || !detail.chars().all(|c| (' '..='~').contains(&c))
+    {
+        return None;
+    }
+    Bus::ALL.into_iter().find_map(|bus| {
+        let error = detail
+            .strip_prefix(held_name(bus))?
+            .strip_prefix(HELD_MARK)?;
+        (!error.trim().is_empty()).then_some((bus, error))
+    })
+}
+
+/// The broker's event text after `pawnio: ` for a held bus (item 473): `the ISA bus (Super I/O) is held after 5
+/// failed cycles in a row, until the next start or resume: <error>` (`PCI bus (CPU temperatures)`, `SMBus (DIMM
+/// temperatures)`).
+pub fn held_event(bus: Bus, error: &str) -> String {
+    let what = match bus {
+        Bus::Isa => "ISA bus (Super I/O)",
+        Bus::Pci => "PCI bus (CPU temperatures)",
+        Bus::Smbus => "SMBus (DIMM temperatures)",
+    };
+    format!(
+        "the {what} is held after {MAX_FAILED_CYCLES} failed cycles in a row, until the next start or resume: {error}"
+    )
 }
 
 /// The configuration-mode part of one slot's detection (the caller sends the exit key): the chip ID word read, and
@@ -1459,6 +1526,8 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
     // the IntelMSR lane's failed cycles in a row; each bus counts its own ([`Devices::failed_cycles`]).
     let mut unavailable = false;
     let mut msr_failed = 0u32;
+    // Item 473: the lines that name the buses held since the last start, not sent yet (at most one per bus).
+    let mut held_lines: VecDeque<String> = VecDeque::new();
     loop {
         if let Some(bytes) = out.channel.poll()? {
             match Command::decode(&bytes) {
@@ -1477,6 +1546,8 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                     retry.fill(None);
                     unavailable = false;
                     msr_failed = 0;
+                    // The holds ended: a line not sent yet would name a bus that is read again.
+                    held_lines.clear();
                 }
                 Err(e) => {
                     out.status(
@@ -1552,9 +1623,13 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                     // Item 452: failed cycles are counted per bus. A bus held after MAX_FAILED_CYCLES of them leaves
                     // the others reading: its groups without values (its series SOURCE_ERROR), and Running, unless
                     // another bus is failing too. The status carries the devices line (the bus `none`), which the
-                    // supervisor does not publish (it relays Running without a detail; review of item 452, m3: row
-                    // 473). With nothing left to read the helper ends.
+                    // supervisor does not publish (it relays Running without a detail); the held-bus line below
+                    // names the bus and the error for the broker's event (item 473). With nothing left to read the
+                    // helper ends.
                     let held = !e.fatal && hw.devices.fail(*bus, &e.detail);
+                    if held {
+                        held_lines.push_back(held_detail(*bus, &e.detail));
+                    }
                     let others = held && hw.reads_anything();
                     if others {
                         send_refused(out, *bus)?;
@@ -1633,6 +1708,15 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
             && let Some(ids) = hw.devices.chip_ids.take()
         {
             out.status(State::Running, None, 0, &ids.detail())?;
+        }
+        // Item 473 (R452-F3): each bus held after its failed cycles, named with the error of its last one in one
+        // `Running` status (the supervisor's event; no wire change), under the chip IDs line's rule: once the status
+        // bucket is full again and while no failed cycle is in force, so one deferred line per RESUME_QUIET at most.
+        if !unavailable
+            && out.quiet()
+            && let Some(line) = held_lines.pop_front()
+        {
+            out.status(State::Running, None, 0, &line)?;
         }
         if !ran {
             let next = due

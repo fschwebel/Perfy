@@ -204,6 +204,10 @@ pub trait Machine: Send {
     /// HRS-5; and the log line). Another id than the state events, which the staged checks read as the newest state;
     /// required, with no default, so that no machine can write it as a state event (R429-F06).
     fn chip_ids_event(&mut self, text: &str);
+    /// Writes the Information event of a bus the PawnIO helper holds after its failed cycles
+    /// ([`super::notice::id::BUS_HELD`], item 473; and the log line). Its own id, for the reason of
+    /// [`Machine::chip_ids_event`], and required with no default for the same one.
+    fn bus_held_event(&mut self, text: &str);
     /// The helper's source (`rmsdk` unless the machine says otherwise).
     fn source(&self) -> Source {
         Source::Rmsdk
@@ -830,6 +834,8 @@ impl Supervisor {
                     relay_budget: Budget::new(),
                     chip_budget: Budget::new(),
                     chip_line: String::new(),
+                    held_budget: Budget::new(),
+                    held_line: String::new(),
                     settle: Some(AFTER_BROKER_START),
                     listening: Listening::new(Instant::now(), hub_audience),
                     refused: None,
@@ -895,6 +901,10 @@ struct Run {
     chip_budget: Budget,
     /// The last chip IDs line written as an event (empty: none yet), kept across helper runs.
     chip_line: String,
+    /// The budget of the held-bus events ([`Run::bus_held`], item 473), apart from the others.
+    held_budget: Budget,
+    /// The last held-bus line written as an event (empty: none yet), kept across helper runs.
+    held_line: String,
     /// The next helper start settles first, after what (DEC-103: no start was attempted by this process yet; RS-3:
     /// a resume while idle).
     settle: Option<&'static str>,
@@ -1391,6 +1401,35 @@ impl Run {
         true
     }
 
+    /// Item 473 (R452-F3): a `Running` status of the PawnIO helper whose detail is exactly a held-bus line
+    /// ([`super::pawnio_helper::held_bus`]: the bus and the error of its last failed cycle) is not a state: the source
+    /// stays as it is (Running while the other buses read) and nothing is published. It is written as the event
+    /// `pawnio: the <bus> is held after ...` ([`super::pawnio_helper::held_event`]) of its own id, within its own
+    /// budget (30 an hour, silent when used up, as the chip IDs'), when the line differs from the last one this broker
+    /// run wrote: the same bus held again with the same error after a `Resume` adds no fact. Before, the helper's
+    /// `Running` at a hold was relayed without its detail and nothing named the bus. Returns whether the status was
+    /// one.
+    fn bus_held(&mut self, status: &Status) -> bool {
+        if self.source != Source::Pawnio || status.reason.is_some() || status.code != 0 {
+            return false;
+        }
+        let Some((bus, error)) = super::pawnio_helper::held_bus(&status.detail) else {
+            return false;
+        };
+        if status.detail != self.held_line {
+            status.detail.clone_into(&mut self.held_line);
+            if self.held_budget.take(Instant::now()).is_some() {
+                let text = format!(
+                    "{}: {}",
+                    self.source.name(),
+                    super::pawnio_helper::held_event(bus, error)
+                );
+                self.machine.bus_held_event(&text);
+            }
+        }
+        true
+    }
+
     /// Starts the record reader of the helper of `generation`; an error when its thread could not be created.
     fn read_records(&self, mut reader: RecordReader, generation: u64) -> std::io::Result<()> {
         let tx = self.sender.clone();
@@ -1844,6 +1883,12 @@ impl Run {
                             }
                             // HRS-5: the PawnIO helper's chip IDs line, sent after its start's `Running`.
                             State::Running if verified && self.chip_ids(&s) => {
+                                if !resuming {
+                                    deadline = Instant::now() + self.timings.heartbeat;
+                                }
+                            }
+                            // Item 473: the PawnIO helper's line that names a held bus, sent while it samples.
+                            State::Running if verified && self.bus_held(&s) => {
                                 if !resuming {
                                     deadline = Instant::now() + self.timings.heartbeat;
                                 }

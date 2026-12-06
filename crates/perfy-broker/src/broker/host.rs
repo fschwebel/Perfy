@@ -133,6 +133,9 @@ impl Machine for RealMachine {
     fn chip_ids_event(&mut self, text: &str) {
         self.notices.info(id::CHIP_IDS, text);
     }
+    fn bus_held_event(&mut self, text: &str) {
+        self.notices.info(id::BUS_HELD, text);
+    }
 }
 
 /// The descriptor of the bus mutexes the broker creates (security-architecture.md §6): SYSTEM and Administrators
@@ -859,6 +862,31 @@ mod tests {
                     "pawnio: Running after a passed side-effect check (modules=1)".to_owned()
                 )
             ]
+        );
+    }
+
+    /// Item 473: the held-bus event is an Information event of its own id (5), neither the state events' (1), whose
+    /// newest text per source the staged checks read as the source's state, nor the chip IDs' (4), whose newest text
+    /// the hardware report parses.
+    #[test]
+    fn the_bus_held_event_has_its_own_id() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let mut machine = RealMachine {
+            source: Source::Pawnio,
+            sdk: SdkSource::Fixed(None),
+            store: Box::new(super::super::settings::MemoryStore::default()),
+            notices: Notices::from_fn(move |kind, id, text| {
+                sink.lock().unwrap().push((kind, id, text.to_owned()));
+            }),
+        };
+        let text = "pawnio: the ISA bus (Super I/O) is held after 5 failed cycles in a row, until the next \
+                    start or resume: simulated module error";
+        machine.bus_held_event(text);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(perfy_win::eventlog::Kind::Information, 5, text.to_owned())]
         );
     }
 

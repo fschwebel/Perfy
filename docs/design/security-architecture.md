@@ -596,7 +596,9 @@ supervisor's whole status burst, and a `Resume` three; a status added to the sta
 (N3F-F01, BC-2650). Then cycles: Super I/O every 2 s, CPU every 1 s, DIMMs every
 5 s; a bus whose cycles fail 5 times in a row (its failed detection at a start or `Resume` included) is held until the
 next start or `Resume`, with no call and no mutex wait, while the others read, and the helper ends when nothing is
-left to read (items 452 and 472); a module audit every 10 minutes; `Resume` detects every device again; `Stop` or a
+left to read (items 452 and 472); each hold is named with the error of the bus's last failed cycle in one more
+`Running` status (`ISA bus held: <error>`, sent once the status bucket is full again and no failed cycle is in
+force), which the supervisor writes as event 5 and publishes to no client (item 473); a module audit every 10 minutes; `Resume` detects every device again; `Stop` or a
 closed broker end: audit, executors closed, exit.
 
 Compile-time call allow-list (`broker/pawnio_calls.rs`): a `Call` value is the only thing that reaches

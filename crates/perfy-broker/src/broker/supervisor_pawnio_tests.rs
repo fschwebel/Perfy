@@ -58,6 +58,10 @@ impl Machine for PawnioMachine {
     fn chip_ids_event(&mut self, text: &str) {
         self.infos.lock().unwrap().push(format!("#4 {text}"));
     }
+    /// The held-bus events, with the id 5 in front.
+    fn bus_held_event(&mut self, text: &str) {
+        self.infos.lock().unwrap().push(format!("#5 {text}"));
+    }
     fn source(&self) -> Source {
         self.source
     }
@@ -243,6 +247,82 @@ fn the_chip_ids_budget_is_30_an_hour_and_leaves_the_state_events_alone() {
     let infos = infos.lock().unwrap();
     assert_eq!(
         infos.iter().filter(|t| t.starts_with("#4 ")).count(),
+        usize::try_from(crate::broker::notice::Budget::PER_HOUR).unwrap(),
+        "{infos:?}"
+    );
+    assert!(
+        infos
+            .iter()
+            .any(|t| t.starts_with("pawnio: Running after a passed side-effect check"))
+    );
+}
+
+/// Waits for two board samples of the helper (sent after its status lines, so those were handled).
+fn two_board_samples(rx: &std::sync::mpsc::Receiver<Item>, within: Duration) {
+    let mut boards = 0;
+    let end = Instant::now() + within;
+    while boards < 2 {
+        assert!(Instant::now() < end, "no board sample after the lines");
+        if let Ok(Item::Board(..)) = rx.recv_timeout(Duration::from_millis(100)) {
+            boards += 1;
+        }
+    }
+}
+
+/// Item 473 (R452-F3): the helper's line that names a held bus (a `Running` status sent while it samples) is written
+/// as the event `pawnio: the <bus> is held after ...` of its own id (5), with the bus's devices and the error the line
+/// carries, not as a state event and not published: the published status stays the start's `Running` without a
+/// detail. A line equal to the last one written adds no event, a line of another bus does, and a line of another
+/// shape (nothing after the mark) is a plain `Running` status.
+#[test]
+fn a_held_bus_line_is_one_event_of_its_own_and_no_state() {
+    let (s, hub, infos) = start("held");
+    let (_, rx) = hub.subscribe();
+    two_board_samples(&rx, Duration::from_secs(20));
+    let current = hub.current(Source::Pawnio).map(|st| (st.state, st.detail));
+    s.stop();
+    let infos = infos.lock().unwrap();
+    let after = "is held after 5 failed cycles in a row, until the next start or resume";
+    assert_eq!(
+        infos
+            .iter()
+            .filter(|t| t.contains("held"))
+            .cloned()
+            .collect::<Vec<String>>(),
+        [
+            format!(
+                "#5 pawnio: the ISA bus (Super I/O) {after}: ReadConfigWord(ChipId) failed: HRESULT 0x8007001F"
+            ),
+            format!(
+                "#5 pawnio: the SMBus (DIMM temperatures) {after}: SmbusIdentity failed: HRESULT 0x8007001F"
+            ),
+        ],
+        "{infos:?}"
+    );
+    assert_eq!(
+        current,
+        Some((State::Running, String::new())),
+        "no held-bus text is published as the status"
+    );
+    assert!(
+        infos
+            .iter()
+            .any(|t| t.starts_with("pawnio: Running after a passed side-effect check")),
+        "the verified start's event stays: {infos:?}"
+    );
+}
+
+/// Item 473: the held-bus budget is 30 events an hour and silent past it, apart from the other budgets: 40 different
+/// lines give 30 events, and the state event of the verified start is still written.
+#[test]
+fn the_held_bus_budget_is_30_an_hour_and_leaves_the_state_events_alone() {
+    let (s, hub, infos) = start("held-many");
+    let (_, rx) = hub.subscribe();
+    two_board_samples(&rx, Duration::from_secs(40));
+    s.stop();
+    let infos = infos.lock().unwrap();
+    assert_eq!(
+        infos.iter().filter(|t| t.starts_with("#5 ")).count(),
         usize::try_from(crate::broker::notice::Budget::PER_HOUR).unwrap(),
         "{infos:?}"
     );
@@ -501,6 +581,40 @@ fn fake_pawnio_helper() {
                     "Super I/O chip IDs 0x2E=0xD592 0x4E=-",
                 );
                 [a, a, b, b, a].map(str::to_owned).to_vec()
+            };
+            for line in lines {
+                let status = Status::new(State::Running, None, 0, &line);
+                send(&mut channel, &mut seq, Source::Pawnio, Body::Status(status));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                let b = BoardSample::new(BoardGroup::CpuTemperature, &[Some(48.5)]);
+                let board = Body::Board(Box::new(b));
+                send(&mut channel, &mut seq, Source::Pawnio, board);
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command | perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "held" | "held-many" => {
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Running));
+            std::thread::sleep(Duration::from_millis(400));
+            let lines: Vec<String> = if mode == "held-many" {
+                (0..40)
+                    .map(|i| format!("ISA bus held: error {i}"))
+                    .collect()
+            } else {
+                let isa = "ISA bus held: ReadConfigWord(ChipId) failed: HRESULT 0x8007001F";
+                let smbus = "SMBus held: SmbusIdentity failed: HRESULT 0x8007001F";
+                // The same line twice, another bus's, then a line with nothing after the mark.
+                [isa, isa, smbus, "ISA bus held: "]
+                    .map(str::to_owned)
+                    .to_vec()
             };
             for line in lines {
                 let status = Status::new(State::Running, None, 0, &line);

@@ -7,6 +7,7 @@
 //! | [`id::STATE`] | Information | `rmsdk: Running after a passed side-effect check (<helper evidence>)`, or `rmsdk: <state> (<reason>): <detail>` when the source's state or reason changes, and at the end of a helper run when that text differs from the last state event |
 //! | [`id::CLIENT`] | Information | `broker: client admitted (protocol <n>, build <id>)` |
 //! | [`id::CHIP_IDS`] | Information | `pawnio: Super I/O chip IDs 0x2E=<v> 0x4E=<v>`, when a Super I/O detection (a helper start, a `Resume`, a detection after a refused image or an abandoned bus mutex) reads other words than the last line this broker run wrote (a repeat adds no fact), within a budget of its own of 30 an hour that is silent when used up, so that the text stays the exact line: `<v>` is `0x` and four upper-case hex digits, `none` when no chip answered (0xFFFF or 0x0000), or `-` for a slot not probed; its own id, so that the newest id 1 event of a source stays its state, which the staged checks read |
+//! | [`id::BUS_HELD`] | Information | `pawnio: the <bus> is held after <n> failed cycles in a row, until the next start or resume: <error>`, with `<bus>` one of `ISA bus (Super I/O)`, `PCI bus (CPU temperatures)`, `SMBus (DIMM temperatures)`, `<n>` the helper's `MAX_FAILED_CYCLES` and `<error>` the error of the bus's last failed cycle as the helper sent it (item 473, R452-F3), when the helper names a held bus in a line that differs from the last one this broker run wrote (the same bus held again with the same error, after a `Resume`, adds no fact), within a budget of its own of 30 an hour that is silent when used up; its own id, so that the newest id 1 event of a source stays its state and the newest id 4 event the chip IDs line |
 //! | [`id::ERROR`] | Error | a side effect, a disabled state that cannot be persisted, a refused start, a helper run ended or limited by a flood |
 //!
 //! State events are limited to [`Budget::PER_HOUR`] per one-hour window (a window opens at its first event, so at
@@ -32,6 +33,9 @@ pub mod id {
     pub const ERROR: u32 = 3;
     /// The chip IDs the PawnIO helper's Super I/O detection read (a hardware fact, not a state).
     pub const CHIP_IDS: u32 = 4;
+    /// A bus the PawnIO helper holds after its failed cycles, and why (item 473; not a state: the source stays
+    /// Running while the other buses read).
+    pub const BUS_HELD: u32 = 5;
 }
 
 type Sink = dyn Fn(Kind, u32, &str) + Send + Sync;
