@@ -39,6 +39,7 @@ mod perfycsv;
 mod png;
 mod powershell;
 mod presentmon;
+mod progpath;
 mod pscache;
 mod remap;
 mod replay;

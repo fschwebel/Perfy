@@ -679,7 +679,6 @@ mod tests {
 
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
@@ -774,7 +773,7 @@ mod tests {
     // github-snapshot tip is c0's tree as one commit with no parent, by SNAPSHOT_ID.
 
     fn git_available() -> bool {
-        Command::new("git")
+        crate::progpath::command("git.exe")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())

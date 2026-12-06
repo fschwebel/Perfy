@@ -13,7 +13,7 @@ pub fn git(dir: &Path) -> Command {
 
 /// Same, from an explicit parent environment (the tests add a decoy `GIT_DIR`).
 fn command_with_env(dir: &Path, inherited: impl Iterator<Item = (OsString, OsString)>) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::progpath::command("git.exe");
     cmd.env_clear();
     for (name, value) in inherited {
         if !name

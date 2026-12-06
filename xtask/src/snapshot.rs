@@ -490,7 +490,6 @@ pub fn run(args: &[String]) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
@@ -648,7 +647,7 @@ mod tests {
     // A temporary repository with a first snapshot (no parent, its own identity) and later commits on main.
 
     fn git_available() -> bool {
-        Command::new("git")
+        crate::progpath::command("git.exe")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())

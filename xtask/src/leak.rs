@@ -177,7 +177,7 @@ pub fn parse_identifiers(output: &str) -> (Vec<Identifier>, Vec<String>) {
 
 pub fn read_identifiers() -> Result<Vec<Identifier>, String> {
     let out = crate::gaterun::output_within(
-        Command::new("pwsh.exe")
+        crate::powershell::shell_command("pwsh.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",

@@ -2589,7 +2589,7 @@ fn the_amd_run_matches_the_golden_recorded_before_the_intel_work() {
         .join("tests")
         .join("fixtures")
         .join("pawnio-amd-run.txt");
-    if std::env::var_os("PERFY_BLESS").is_some() {
+    if std::env::var("PERFY_BLESS").as_deref() == Ok("1") {
         std::fs::write(&path, &golden).unwrap();
     }
     let expected = std::fs::read_to_string(&path)

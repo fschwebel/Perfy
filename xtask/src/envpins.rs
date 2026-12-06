@@ -13,7 +13,6 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Variables pinned in `.cargo/config.toml` `[env]` (with `force = true`), with the only accepted value.
 pub const PINNED: &[(&str, &str)] = &[
@@ -130,6 +129,51 @@ pub fn problems_os(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<
     problems(vars.iter().map(|(n, v)| (n.as_str(), v.as_str())))
 }
 
+/// The `PERFY_` variables a gate accepts (R477-F7): build inputs and settings that no test of the gate reads
+/// (`PERFY_RMSDK_DIR` builds the `rmsdk` feature, which the gate does not build; `PERFY_MACHINE_PROFILE` is read by
+/// the `hw` tier only).
+pub const GATE_PERFY_ALLOWED: &[&str] = &["PERFY_RMSDK_DIR", "PERFY_MACHINE_PROFILE"];
+
+/// R477-F7: the test-control and child-role variables set in a gate's environment. With `PERFY_BLESS=1` every golden
+/// test rewrites its golden and passes, `PERFY_TEST_CASE` runs one case of every property and `PERFY_TEST_SEED`
+/// changes their seeds, and a child-role variable (`PERFY_STORE_MIGRATE_DB`, `PERFY_T_HELPER`, ...) makes a test
+/// process act as another test's helper: every `PERFY_` variable but [`GATE_PERFY_ALLOWED`] is refused. Names only,
+/// never values.
+pub fn test_control_problems<'a>(
+    vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    vars.into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let upper = name.to_ascii_uppercase();
+            upper.starts_with("PERFY_") && !GATE_PERFY_ALLOWED.contains(&upper.as_str())
+        })
+        .map(|name| {
+            format!(
+                "{name} is set: a test-control or child-role variable changes what the tests check (unset it for the \
+                 gate)"
+            )
+        })
+        .collect()
+}
+
+/// The gate's environment check (step "env pins"): [`current_problems`] and [`test_control_problems`].
+pub fn gate_problems() -> Vec<String> {
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(n, v)| {
+            (
+                n.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let mut out = current_problems();
+    out.extend(test_control_problems(
+        vars.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+    ));
+    out
+}
+
 /// Cargo configuration files that apply to this repository but live outside it: in one of `parents` (the
 /// parent folders of the repository), or in Cargo's home folder.
 pub fn config_file_problems<'a>(
@@ -194,7 +238,9 @@ pub fn current_problems() -> Vec<String> {
     match pinned_channel(&toolchain) {
         None => out.push("rust-toolchain.toml has no channel".to_owned()),
         Some(channel) => match crate::gaterun::output_within(
-            Command::new("rustc").arg("--version").current_dir(&repo),
+            crate::progpath::command("rustc.exe")
+                .arg("--version")
+                .current_dir(&repo),
             crate::gaterun::SHORT_LIMIT,
         ) {
             Ok(o) if o.status.success() => {
@@ -248,6 +294,42 @@ mod tests {
             ("PATH", r"C:\Windows"),
         ]);
         assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    /// R477-F7: a gate refuses the test-control and child-role variables (by name, in any case, never showing the
+    /// value) and accepts the listed build inputs; the build pins alone did not see them.
+    #[test]
+    fn test_control_and_child_role_variables_are_refused_in_a_gate() {
+        let vars = [
+            ("PERFY_BLESS", "1"),
+            ("perfy_test_case", "3"),
+            ("PERFY_TEST_SEED", "secret-seed"),
+            ("PERFY_STORE_MIGRATE_DB", r"C:\x\perfy.db"),
+            ("PERFY_RMSDK_DIR", r"C:\sdk"),
+            ("PERFY_MACHINE_PROFILE", r"C:\m.toml"),
+            ("PATH", r"C:\Windows"),
+        ];
+        assert!(problems(vars).is_empty());
+        let found = test_control_problems(vars);
+        let names: Vec<&str> = found
+            .iter()
+            .map(|p| p.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "PERFY_BLESS",
+                "perfy_test_case",
+                "PERFY_TEST_SEED",
+                "PERFY_STORE_MIGRATE_DB"
+            ]
+        );
+        assert!(
+            found
+                .iter()
+                .all(|p| !p.contains("secret-seed") && !p.contains(r"C:\x")),
+            "{found:?}"
+        );
     }
 
     #[test]

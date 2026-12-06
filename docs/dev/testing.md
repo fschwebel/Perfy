@@ -89,7 +89,7 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 | # | Step | Command or check |
 |---|---|---|
 | 0 | changelog | `CHANGELOG.md` follows its rules and every release of `docs/dev/releases.tsv` has its entry (quick step, item 230) |
-| 1 | env pins | The variables, Cargo configuration files and toolchain overrides listed in `xtask/src/envpins.rs` are absent or equal to the pin: `CFLAGS_x86_64_pc_windows_msvc` and `CXXFLAGS_x86_64_pc_windows_msvc` are `/guard:cf` (forced in `.cargo/config.toml`); `rustc --version` reports the channel of `rust-toolchain.toml`. Also run before `hardening`, `manifests` and `stage` |
+| 1 | env pins | The variables, Cargo configuration files and toolchain overrides listed in `xtask/src/envpins.rs` are absent or equal to the pin: `CFLAGS_x86_64_pc_windows_msvc` and `CXXFLAGS_x86_64_pc_windows_msvc` are `/guard:cf` (forced in `.cargo/config.toml`); `rustc --version` reports the channel of `rust-toolchain.toml`. Also run before `hardening`, `manifests` and `stage`. In the gate only, no `PERFY_` variable is set but `PERFY_RMSDK_DIR` and `PERFY_MACHINE_PROFILE` (R477-F7: `PERFY_BLESS` would rewrite the goldens instead of comparing them, `PERFY_TEST_CASE` and `PERFY_TEST_SEED` change every property, a child-role variable such as `PERFY_STORE_MIGRATE_DB` turns a test into another's helper). `git`, `pwsh`, `powershell` and `rustc` are started by their full path on `PATH`, never from the target directory or xtask's own folder (R477-F10, `xtask/src/progpath.rs`) |
 | 2 | fmt | `cargo fmt --all -- --check` |
 | 3 | clippy | `cargo clippy --workspace --all-targets --locked --quiet -- -D warnings` |
 | 4 | tests | `cargo nextest run --workspace --locked -E <scope>` (default profile; `--full`: profile `full`, no filter); fails when the filter selects no test |
@@ -218,8 +218,9 @@ Rules per tier:
 
 - **`perfy-testkit`** (std only, dev-only, `#![forbid(unsafe_code)]`):
   - `golden::assert_text` and `golden::assert_bytes` compare output with a committed golden file (`hex_dump` for
-    binary data); `PERFY_BLESS=1` rewrites the goldens. Formats: hex dumps for blobs and wire frames, text for
-    reports and `doctor` output. Blessed changes are reviewed as a diff ([conventions.md](conventions.md#1-commits)).
+    binary data); `PERFY_BLESS=1` rewrites the goldens (the gate refuses it). Formats: hex dumps for blobs and wire
+    frames, text for reports and `doctor` output. Blessed changes are reviewed as a diff
+    ([conventions.md](conventions.md#1-commits)).
   - `TestDir::new(label)`: unique directory under the system temporary folder, named from the label, the process
     id, a per-process counter and the current time; removed on drop. Databases created by tests live there, so
     parallel runs never share a file.
@@ -238,7 +239,8 @@ Rules per tier:
 - **Dev-dependencies**: only `egui_kittest` (`default-features = false`; no `wgpu`, `snapshot` or `eframe` feature).
   `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (DEC-77). Dev-dependencies need cargo-vet
   `safe-to-run`; build scripts and proc-macros need `safe-to-deploy` (AGENTS.md §7).
-- **Seeds and scale**: `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays one failing case;
+- **Seeds and scale**: `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays one failing case (outside the gate,
+  which refuses them);
   `PERFY_TEST_CASES_SCALE=<n>` multiplies every case count (the `slow` campaigns use it to reach ≥ 10^6 cases per
   parser). There is no shrinking: generators bias towards small and edge values instead, and the failure message
   prints the input.

@@ -199,7 +199,7 @@ fn try_acquire(dir: &Path, files: (&str, &str)) -> Result<CheckLock, NotTaken> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     /// A scratch folder, removed when dropped: declared first, it is dropped after the locks taken in it
     /// (BC-3079).
@@ -293,7 +293,7 @@ mod tests {
         let lock_path = dir.join(LOCK_FILE);
         let script = "$f = [System.IO.File]::Open($env:PERFY_LOCK_PATH, 'OpenOrCreate', 'ReadWrite', 'None'); \
                       [Console]::Out.WriteLine('held'); Start-Sleep -Seconds 120";
-        let mut child = Command::new("pwsh.exe")
+        let mut child = crate::powershell::shell_command("pwsh.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("PERFY_LOCK_PATH", &lock_path)
             .stdout(Stdio::piped())

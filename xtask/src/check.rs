@@ -214,7 +214,7 @@ fn run_step(name: &str, repo: &Path, options: &Options) -> Option<Result<(), Str
     let use_cache = !options.no_cache;
     let limit = limit_of(name, options.full);
     Some(match name {
-        "env pins" => from_problems(crate::envpins::current_problems()),
+        "env pins" => from_problems(crate::envpins::gate_problems()),
         "fmt" => cargo(&["fmt", "--all", "--", "--check"], limit),
         "clippy" => cargo(
             &[

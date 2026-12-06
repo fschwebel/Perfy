@@ -23,7 +23,12 @@ const PROCESS_LIMIT: Duration = Duration::from_secs(600);
 /// the variable, which it adjusts itself. pwsh cleans the variable when it starts `powershell.exe` itself, but not
 /// for a child of a child such as xtask.
 pub fn shell_command(shell: &str) -> Command {
-    let mut command = Command::new(shell);
+    // R477-F10: a bare name is found on PATH only, never in the folder of xtask.exe.
+    let mut command = if shell.contains(['\\', '/']) {
+        Command::new(shell)
+    } else {
+        crate::progpath::command(shell)
+    };
     if windows_powershell(shell) {
         command.env_remove("PSModulePath");
     }
@@ -151,7 +156,7 @@ fn run_analyzer(
     last: bool,
     limit: Duration,
 ) -> Result<(bool, String, String), String> {
-    let mut command = Command::new("pwsh.exe");
+    let mut command = shell_command("pwsh.exe");
     command
         .args([
             "-NoProfile",

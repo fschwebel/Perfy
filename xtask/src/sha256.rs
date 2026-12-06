@@ -115,7 +115,7 @@ mod tests {
             expected.push(format!("{len} {}", h(&data)));
         }
         let script = "Get-ChildItem -LiteralPath $env:PERFY_DIR -Filter *.bin | Sort-Object { [int]$_.BaseName } | ForEach-Object { '{0} {1}' -f $_.BaseName, (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash }";
-        let out = std::process::Command::new("pwsh.exe")
+        let out = crate::powershell::shell_command("pwsh.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("PERFY_DIR", &dir)
             .output()
