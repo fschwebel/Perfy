@@ -96,9 +96,10 @@ Queries (read-only; the database is opened with read-only flags):
     --per <p>        second (runs of identical seconds; default up to 10 minutes) or minute (label rollups)
     --end <utc>      end of the range (default: now)
   explain <utc>      why the second at <utc> got its label: the classifier recomputed over the 300 s of
-                     stored data before it, with every signal, threshold and rule (raw data: 30 days)
+                     stored data before it, with every signal, threshold and rule (raw data: as long as
+                     the history size in Settings says)
   stats              storage efficiency statistics
-  advice             the day-0 advice D1-D9 from the last inventory snapshot, its change events and the stored
+  advice             the day-0 advice D1-D19 from the last inventory snapshot, its change events and the stored
                      memory, disk and network telemetry, then the per-workload telemetry advice over the
                      classifier's labels of the last 30 days
     --end <utc>      evaluate as of this time (default: now)
@@ -107,7 +108,7 @@ Queries (read-only; the database is opened with read-only flags):
     --a, --b <from>/<to>  the two windows (UTC times)
     --around <utc>   instead: the days before and after this time (a change event)
     --days <n>       days on each side of --around (1-365, default 7)
-    --workload <w>   only the sessions of GAME, VR, BUILD, AI, VM, MEDIA or OTHER
+    --workload <w>   only the sessions of GAME, VR, BUILD, AI, VM, MEDIA, RENDER or OTHER
     --label <label>  the perfy run runs of this label instead of sessions
 
 Doctor (read-only on the database; exit code 1 when a problem is found):
@@ -304,7 +305,13 @@ fn parse_compare(p: &mut Parsed) -> Result<CompareArgs, UsageError> {
                 .find(|x| x.name().eq_ignore_ascii_case(&w))
                 .ok_or_else(|| {
                     UsageError(format!(
-                        "--workload must be GAME, VR, BUILD, AI, VM, MEDIA or OTHER, not {}",
+                        // Item 447: from the parser's own list (RENDER was missing, DEC-172).
+                        "--workload must be one of {}, not {}",
+                        perfy_analyze::workload::Workload::all()
+                            .iter()
+                            .map(|x| x.name())
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         quoted(&w)
                     ))
                 })?,
@@ -783,7 +790,7 @@ fn parse_query(args: &[String]) -> Result<Command, UsageError> {
     let mut positional = p.positional.clone().into_iter();
     let name = positional.next().ok_or_else(|| {
         UsageError(
-            "a query is required: series, now, history, top, timeline, explain, stats or advice"
+            "a query is required: series, now, history, top, timeline, explain, stats, advice or compare"
                 .to_owned(),
         )
     })?;

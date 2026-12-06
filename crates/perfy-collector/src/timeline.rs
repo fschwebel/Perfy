@@ -6,7 +6,8 @@
 //!   then the limiter episodes and workload sessions that overlap the range.
 //! - `explain <utc>` recomputes the classifier over the stored data before that second
 //!   ([`crate::recompute`], [`crate::recompute::WARM_UP_SECONDS`]) and prints the Explain trace of the second,
-//!   with the stored record for comparison. Raw data is kept 30 days; an older second has no trace.
+//!   with the stored record for comparison. Raw data is kept as long as the history size says (1 day to
+//!   forever, #87); an older second has no trace.
 //!
 //! Resources are named by kind and a short entity label (GPU vendor and device id, disk model, the first
 //! group of an interface GUID), never a serial number. Image names go through `perfy_model::sanitize`.
@@ -616,7 +617,9 @@ pub fn render_explain(
     let data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {
         return Err(format!(
-            "no stored data at {} (raw data is kept 30 days; the second must be one of the 1 s group)",
+            // Item 447: raw data is kept as long as the history size says (#87), not always 30 days.
+            "no stored data at {} (raw data is kept as long as the history size in Settings says; the second \
+             must be one of the 1 s group)",
             format::utc(at)
         ));
     };

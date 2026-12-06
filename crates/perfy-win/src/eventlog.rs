@@ -63,8 +63,9 @@ impl Kind {
 pub enum Unavailable {
     /// No registration (the installer did not run, or the source name is not Perfy's).
     NotRegistered,
-    /// The registration's message file is not the installed executable.
-    MessageFileMismatch { found: String },
+    /// The registration's message file is not the expected one ([`expected_message_file`], since #145 .NET's
+    /// `EventLogMessages.dll`, not a Perfy executable).
+    MessageFileMismatch { found: String, expected: String },
     /// Reading the registration or opening the source failed.
     Os(Error),
 }
@@ -73,10 +74,17 @@ impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unavailable::NotRegistered => f.write_str("the event source is not registered"),
-            Unavailable::MessageFileMismatch { found } => {
+            // Item 447: it said "not the installed executable", the rule before #145.
+            // Security review of item 447 (F6): without the Windows folder the expected path is empty.
+            Unavailable::MessageFileMismatch { found, expected } if expected.is_empty() => write!(
+                f,
+                "the event source's message file is {found}; the expected one is not known (the Windows folder \
+                 was not read)"
+            ),
+            Unavailable::MessageFileMismatch { found, expected } => {
                 write!(
                     f,
-                    "the event source's message file is {found}, not the installed executable"
+                    "the event source's message file is {found}, not {expected}"
                 )
             }
             Unavailable::Os(e) => write!(f, "{e}"),
@@ -97,6 +105,7 @@ pub fn check_registration(
         Some([one]) if one.eq_ignore_ascii_case(expected_message_file) => Ok(()),
         Some(other) => Err(Unavailable::MessageFileMismatch {
             found: other.join(";"),
+            expected: expected_message_file.to_owned(),
         }),
     }
 }
@@ -197,6 +206,20 @@ mod tests {
         assert_eq!(
             check_registration(None, EXE),
             Err(Unavailable::NotRegistered)
+        );
+        assert_eq!(
+            check_registration(Some(&[r"C:\x.dll".to_owned()]), EXE).map_err(|e| e.to_string()),
+            Err(format!(
+                "the event source's message file is C:\\x.dll, not {EXE}"
+            )),
+            "item 447: the message names the file expected"
+        );
+        assert!(
+            check_registration(Some(&["x.dll".to_owned()]), "")
+                .map_err(|e| e.to_string())
+                .is_err_and(|e| e
+                    .ends_with("the expected one is not known (the Windows folder was not read)")),
+            "no message ending in 'not '"
         );
         for found in [
             vec![r"C:\Users\Public\evil.dll".to_owned()],

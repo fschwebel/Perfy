@@ -20,7 +20,7 @@
 //! level = "info"          # "error", "warn", "info" (default) or "debug" (M3a.9)
 //!
 //! [analytics]             # the app -> workload map (M8.15, analytics.md §4); every key optional
-//! game = ["MyGame.exe"]   # lists of image names: game, vr, build, ai, media, vm, other, never
+//! game = ["MyGame.exe"]   # lists of image names: game, vr, build, ai, media, render, vm, other, never
 //! never = ["Bank.exe"]
 //! ```
 //!

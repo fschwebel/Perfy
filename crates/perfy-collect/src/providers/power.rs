@@ -302,7 +302,8 @@ impl Plan {
         if channels.is_empty() {
             return Err(ProviderError::Unavailable {
                 reason: ReasonCode::NotPresent,
-                detail: "no RAPL package, core, PP0 or PP1 channel on the energy meters".to_owned(),
+                detail: "no RAPL package, core, PP0, PP1 or DRAM channel on the energy meters"
+                    .to_owned(),
             });
         }
         let cores_of = |group_cores: &[usize]| -> Option<Vec<usize>> {

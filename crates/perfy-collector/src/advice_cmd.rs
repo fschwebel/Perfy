@@ -1,4 +1,4 @@
-//! `perfy-collector query advice`: the day-0 advice D1-D9 (`perfy_analyze::advice`, docs/design/advisor.md
+//! `perfy-collector query advice`: the day-0 advice D1-D19 (`perfy_analyze::advice`, docs/design/advisor.md
 //! §3-§5) from what the store holds, read-only: the latest inventory snapshot, the inventory change events of
 //! the last [`CHANGE_DAYS`] days, and summary telemetry built here from the stored series:
 //!

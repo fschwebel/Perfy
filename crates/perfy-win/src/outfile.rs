@@ -53,6 +53,8 @@ pub enum OutFileError {
     InvalidPath(&'static str),
     /// Something already exists under the name (file, hard link, folder, junction): nothing was written.
     AlreadyExists,
+    /// A log file to append to is a reparse point or has another hard link: it is not opened ([`open_append`]).
+    Linked,
     /// The file is not where it was asked for (a drive mapping, junction or mount point on the way).
     /// `left` is `None` when the file created there was deleted again, otherwise why it may remain at
     /// `actual`.
@@ -70,6 +72,10 @@ impl fmt::Display for OutFileError {
         match self {
             Self::InvalidPath(why) => write!(f, "invalid output path: {why}"),
             Self::AlreadyExists => f.write_str("the output file already exists"),
+            // Item 447: an existing log file is expected; "already exists" named the wrong cause.
+            Self::Linked => {
+                f.write_str("the log file is a link or a reparse point: it is not opened")
+            }
             Self::Redirected {
                 requested,
                 actual,
@@ -267,7 +273,7 @@ pub fn open_append(path: &str) -> Result<File, OutFileError> {
         return Err(OutFileError::Os(Error::last("GetFileInformationByHandle")));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
-        return Err(OutFileError::AlreadyExists);
+        return Err(OutFileError::Linked);
     }
     let actual = final_path(&file)?;
     if !crate::vendor::final_names(&actual, path) {
@@ -513,7 +519,7 @@ mod tests {
         std::fs::hard_link(&target, &linked).unwrap();
         assert_eq!(
             open_append(linked.to_str().unwrap()).unwrap_err(),
-            OutFileError::AlreadyExists
+            OutFileError::Linked
         );
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
