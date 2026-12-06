@@ -586,7 +586,12 @@ zeros leaves the CPU unknown and detected again, at most 30 times in a row, L3; 
 detection, not fatal, is that bus's first failed cycle and the start goes on with its device unknown, sending no
 status for it, unless no other bus nor the IntelMSR lane is left to read, when the start fails with that error as
 before, item 472, R452-F6); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
-are not sent (N3B-F06); a second module audit; `Starting` with the devices
+are not sent (N3B-F06); a start that leaves nothing to read without a failed detection (every device absent, as on
+an Intel PC whose board has another Super I/O chip) ends there with `Unavailable` (`NotSupported`) and `nothing to
+read: <devices line>`, after the chip IDs line as a `Starting` status, which the supervisor writes as event 4 (HRS-5)
+and publishes to no client: a configuration reason, retried after the 10-minute configuration wait and not counted
+as a crash (review R476a, R476-A1: such a start reported `Running`, then sent nothing and was killed as hung into
+`CrashLoop`); a second module audit; `Starting` with the devices
 (`devices io=D592@<base> ccd=<n> dimm=<addresses>`, `ccd=unchecked` for a CPU whose CCD layout is not checked and
 which is read for Tctl only (item 342), then ` msr=<cores>` on `GenuineIntel`, with `!<mask>` when an
 MSR read failed, sensors.md §10; the supervisor publishes a helper's non-empty `Starting` detail, so the console
@@ -596,7 +601,11 @@ supervisor's whole status burst, and a `Resume` three; a status added to the sta
 (N3F-F01, BC-2650). Then cycles: Super I/O every 2 s, CPU every 1 s, DIMMs every
 5 s; a bus whose cycles fail 5 times in a row (its failed detection at a start or `Resume` included) is held until the
 next start or `Resume`, with no call and no mutex wait, while the others read, and the helper ends when nothing is
-left to read (items 452 and 472); each hold is named with the error of the bus's last failed cycle in one more
+left to read (items 452 and 472; without a hold, with `NotSupported` as a start with nothing to read, R476-A1);
+after 2 s without a record (`LIVENESS`) the loop sends the state in force again, `Running` without a detail or the
+`Unavailable` status of a failed cycle in force, which the supervisor neither publishes again nor writes as an event,
+so that the DIMMs alone (every 5 s) or a CPU still detected (a Tctl of zeros) stay within the supervisor's 3 s
+heartbeat (R476-A1); each hold is named with the error of the bus's last failed cycle in one more
 `Running` status (`ISA bus held: <error>`, sent once the status bucket is full again and no failed cycle is in
 force), which the supervisor writes as event 5 and publishes to no client (item 473); a module audit every 10 minutes; `Resume` detects every device again; `Stop` or a
 closed broker end: audit, executors closed, exit.

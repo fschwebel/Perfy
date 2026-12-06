@@ -28,7 +28,10 @@
 //!    device `?`, and the loop's next cycle of the bus detects it again, so that a bus that keeps failing is held
 //!    after [`MAX_FAILED_CYCLES`] failed cycles in a row (step 8) while the others read. A fatal error, or failed
 //!    detections that leave no other bus nor the IntelMSR lane to read, still end the start with `Unavailable`
-//!    (`NotSupported`) and the first error, and the supervisor's backoff applies.
+//!    (`NotSupported`) and the first error, and the supervisor's backoff applies. A start that leaves nothing to read
+//!    without a failed detection (every device absent: an Intel PC whose board has another Super I/O chip) ends with
+//!    `Unavailable` (`NotSupported`), [`NOTHING_TO_READ`] and the devices line, after the chip IDs line as a
+//!    `Starting` status, which the supervisor writes as their event: no `Running` (review R476a, R476-A1).
 //!    With load's status, the first start sends four statuses, the supervisor's whole status burst, and a `Resume`
 //!    three (N3F-F01), the first of them [`RESUME_QUIET`] after the helper's last status (N4-BRK-03). The chip ID
 //!    words the Super I/O detection read ([`ChipIds`], HRS-5) follow as one more `Running` status, sent once
@@ -44,7 +47,11 @@
 //!    first call: a slot's detection, one EC register, a CPU or DIMM cycle); audits the modules every
 //!    [`AUDIT_EVERY`]; a bus whose cycles fail [`MAX_FAILED_CYCLES`] times in a row is held until the next
 //!    start or `Resume` while the other buses keep reading (item 452), and the helper ends when nothing is
-//!    left to read; each hold is named, with the error of the bus's last failed cycle, in one more `Running`
+//!    left to read (`Transient` after a hold; without one, `NotSupported` as a start with nothing to read, R476-A1);
+//!    after [`LIVENESS`] without a record it sends the state in force again, `Running` without a detail or the
+//!    `Unavailable` status of a failed cycle in force, so that a helper whose only reading is slower than the
+//!    supervisor's heartbeat (the DIMMs alone) or still detected (a Tctl of zeros) is not judged hung (R476-A1);
+//!    each hold is named, with the error of the bus's last failed cycle, in one more `Running`
 //!    status ([`held_detail`], item 473, R452-F3), sent under the chip IDs line's rule (once [`RESUME_QUIET`] has
 //!    passed since the last status and while no failed cycle is in force; a `Resume` before that drops it), which
 //!    the broker writes as an event of its own and publishes to no client;
@@ -157,6 +164,20 @@ pub const COMMAND_POLL: Duration = Duration::from_millis(100);
 pub const RESUME_QUIET: Duration = Duration::from_micros(
     1_000_000 / super::supervisor::StatusBucket::RATE * super::supervisor::StatusBucket::BURST,
 );
+/// The longest the loop sends nothing (review R476a, R476-A1): after this much silence it sends the state in force
+/// again, `Running` without a detail or the `Unavailable` status of a failed cycle in force, which the supervisor
+/// neither publishes again nor writes as an event. A helper whose only reading has a longer period (the DIMMs alone,
+/// every [`DIMM_PERIOD`]) or whose only device is still being detected (a Tctl register of zeros) was killed as hung
+/// by the supervisor's heartbeat (3 s). One second below the heartbeat, the margin a helper that reads the Super I/O
+/// alone has; at least [`RESUME_QUIET`], so the status finds the supervisor's status bucket full again.
+pub const LIVENESS: Duration = Duration::from_secs(2);
+const _: () = assert!(
+    LIVENESS.as_millis() + 1000 <= super::supervisor::Timings::PRODUCTION.heartbeat.as_millis()
+        && LIVENESS.as_micros() >= RESUME_QUIET.as_micros()
+);
+/// The start of the detail of the `Unavailable` (`NotSupported`) status of a helper with nothing to read, followed by
+/// the devices line (R476-A1).
+pub const NOTHING_TO_READ: &str = "nothing to read: ";
 
 /// A failed module call: the HRESULT (or 0) and what was called.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1333,9 +1354,23 @@ struct Out<'a, C: Channel, K: Clock> {
     seq: u64,
     /// When this `Out` last sent a status (none yet): a `Resume`'s start sends its first one [`RESUME_QUIET`] later.
     last_status: Option<Instant>,
+    /// R476-A1: when this `Out` last sent a record of any kind, and the last status it sent ([`LIVENESS`]).
+    last_record: Option<Instant>,
+    last: Option<Status>,
 }
 
-impl<C: Channel, K: Clock> Out<'_, C, K> {
+impl<'a, C: Channel, K: Clock> Out<'a, C, K> {
+    fn new(channel: &'a mut C, clock: &'a K, seq: u64) -> Out<'a, C, K> {
+        Out {
+            channel,
+            clock,
+            seq,
+            last_status: None,
+            last_record: None,
+            last: None,
+        }
+    }
+
     fn record(&mut self, body: Body) -> Result<(), String> {
         let record = Record {
             source: Source::Pawnio,
@@ -1344,6 +1379,7 @@ impl<C: Channel, K: Clock> Out<'_, C, K> {
             body,
         };
         self.seq = self.seq.wrapping_add(1);
+        self.last_record = Some(self.clock.now());
         let bytes = record.encode().map_err(|e| e.to_string())?;
         self.channel.send(&bytes)
     }
@@ -1356,7 +1392,15 @@ impl<C: Channel, K: Clock> Out<'_, C, K> {
         detail: &str,
     ) -> Result<(), String> {
         self.last_status = Some(self.clock.now());
-        self.record(Body::Status(Status::new(state, reason, code, detail)))
+        let status = Status::new(state, reason, code, detail);
+        self.last = Some(status.clone());
+        self.record(Body::Status(status))
+    }
+
+    /// R476-A1: when the loop sends the state in force again if nothing else is sent ([`LIVENESS`] after the last
+    /// record; none before the first).
+    fn liveness_due(&self) -> Option<Instant> {
+        self.last_record.and_then(|at| at.checked_add(LIVENESS))
     }
 
     fn failure(&mut self, f: &Failure) -> Result<(), String> {
@@ -1388,12 +1432,7 @@ pub fn run<E: Exec, L: Locks, C: Channel, K: Clock>(
     clock: &K,
     first_seq: u64,
 ) -> u8 {
-    let mut out = Out {
-        channel,
-        clock,
-        seq: first_seq,
-        last_status: None,
-    };
+    let mut out = Out::new(channel, clock, first_seq);
     let code = sample_loop(hw, audit, &mut out).unwrap_or(exit::OK);
     if let Err(f) = audit.audit() {
         let _ = out.failure(&f);
@@ -1488,6 +1527,25 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
             Some(ReasonCode::NotSupported),
             e.code,
             &e.detail,
+        )?;
+        return Ok(Err(exit::FAILED));
+    }
+    // R476-A1: a start that leaves nothing to read without a failed detection (every device absent: on an Intel PC
+    // whose board has another Super I/O chip, the CPU and SMBus buses not served and the Super I/O not found) ends the
+    // same way, with the devices line, so the supervisor retries it after its configuration wait and counts no crash.
+    // Before, it sent Running and then nothing, and the supervisor killed it as hung until CrashLoop. The chip IDs
+    // the Super I/O detection read go first, as a `Starting` status that the supervisor writes as their event (HRS-5:
+    // the hardware report names the chip of a board Perfy does not read): with load's status the first start sends
+    // four statuses, the supervisor's whole burst, and a Resume three (BC-2650).
+    if !hw.reads_anything() {
+        if let Some(ids) = hw.devices.chip_ids.take() {
+            out.status(State::Starting, None, 0, &ids.detail())?;
+        }
+        out.status(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            0,
+            &format!("{NOTHING_TO_READ}{}", hw.evidence()),
         )?;
         return Ok(Err(exit::FAILED));
     }
@@ -1694,12 +1752,26 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
         // Item 452 (review, m2): once a bus is held after its failed cycles, the helper ends when nothing is left to
         // read, also when the last readable bus became unreadable another way (the Super I/O's refusal hold, a CPU or
         // DIMMs found absent again). A refusal hold alone never ends it (item 309, M1).
-        if Bus::ALL.into_iter().any(|b| hw.devices.held(b)) && !hw.reads_anything() {
+        let any_held = Bus::ALL.into_iter().any(|b| hw.devices.held(b));
+        if any_held && !hw.reads_anything() {
             out.status(
                 State::Unavailable,
                 Some(ReasonCode::Transient),
                 0,
                 "no device left to read after failed cycles",
+            )?;
+            return Ok(exit::FAILED);
+        }
+        // R476-A1: without a hold, a loop left with nothing to read (a CPU whose Tctl kept reading 0 found absent, a
+        // device found absent again after an abandoned mutex) ends as a start with nothing to read does. A Super I/O
+        // held after its refusals still sends its groups each period, and alone keeps the helper (item 309, M1).
+        if !any_held && !hw.reads_anything() && hw.devices.superio_refusals < SUPERIO_REFUSAL_LIMIT
+        {
+            out.status(
+                State::Unavailable,
+                Some(ReasonCode::NotSupported),
+                0,
+                &format!("{NOTHING_TO_READ}{}", hw.evidence()),
             )?;
             return Ok(exit::FAILED);
         }
@@ -1722,11 +1794,24 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
         {
             out.status(State::Running, None, 0, &line)?;
         }
+        // R476-A1: LIVENESS without a record (the DIMMs alone, every 5 s; a CPU detected again while its Tctl reads 0)
+        // sends the state in force again: while a failed cycle's Unavailable is in force, that status, the last one
+        // sent (the lines above wait for its end); otherwise Running without a detail. The supervisor publishes and
+        // writes neither again, and LIVENESS >= RESUME_QUIET keeps it within the status bucket.
+        if out.liveness_due().is_none_or(|at| out.clock.now() >= at) {
+            let again = match out.last.clone() {
+                Some(s) if unavailable => s,
+                _ => Status::new(State::Running, None, 0, ""),
+            };
+            out.status(again.state, again.reason, again.code, &again.detail)?;
+        }
         if !ran {
+            let alive = out.liveness_due();
             let next = due
                 .iter()
                 .chain(retry.iter().flatten())
                 .chain(msr_due.iter())
+                .chain(alive.iter())
                 .min()
                 .copied()
                 .unwrap_or(now);
@@ -2173,12 +2258,7 @@ pub fn main(args: &[String]) -> u8 {
     };
     let mut channel = PipeChannel(channel);
     let clock = SystemClock;
-    let mut out = Out {
-        channel: &mut channel,
-        clock: &clock,
-        seq: 0,
-        last_status: None,
-    };
+    let mut out = Out::new(&mut channel, &clock, 0);
     let (lib_dir, modules_dir) = match parse_args(args) {
         Ok(d) => d,
         Err(e) => {

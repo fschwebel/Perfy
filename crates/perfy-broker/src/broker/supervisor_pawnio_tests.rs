@@ -497,6 +497,132 @@ fn the_intel_helper_start_fits_the_status_burst() {
     assert_eq!(running, Some(State::Running));
 }
 
+/// A supervisor of the PawnIO source with `timings`, running the helper process of
+/// `pawnio_helper::tests::fake_board_pawnio_helper` over the simulated board `board`, on a hub subscribed to before
+/// the start, so the subscription receives every status published.
+fn start_board(
+    board: &str,
+    timings: Timings,
+) -> (
+    Supervisor,
+    Arc<Hub>,
+    crate::broker::hub::Subscription,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let hub = Arc::new(Hub::default());
+    let (_, rx) = hub.subscribe();
+    let infos = Arc::new(Mutex::new(Vec::new()));
+    let m = PawnioMachine {
+        store: MemoryStore::default(),
+        infos: Arc::clone(&infos),
+        source: Source::Pawnio,
+    };
+    let launch = launch_test(
+        "broker::pawnio_helper::tests::fake_board_pawnio_helper",
+        board,
+    );
+    let s = Supervisor::start(Box::new(m), launch, Arc::clone(&hub), timings, true).unwrap();
+    (s, hub, rx, infos)
+}
+
+/// Review R476a, R476-A1: the real helper loop over a simulated Intel board whose Super I/O is another chip has nothing
+/// to read: its start ends with `Unavailable{NotSupported}` and the devices line, which the supervisor publishes as the
+/// source's state with no failure counted (code 0) and no restart before its configuration wait (an hour here), and the
+/// chip IDs line the helper sent first is written as its event, so the hardware report names the chip. Failed before:
+/// the helper reported Running and then sent nothing, and the supervisor killed it as hung after its heartbeat and
+/// restarted it with backoff into `CrashLoop`.
+#[test]
+fn a_helper_with_nothing_to_read_is_not_supported_and_not_restarted_as_a_crash() {
+    let timings = Timings {
+        config_retry: Duration::from_secs(3600),
+        ..FAST
+    };
+    let (s, hub, rx, infos) = start_board("nothing", timings);
+    wait_until("the helper's end", || {
+        hub.current(Source::Pawnio)
+            .is_some_and(|st| st.state == State::Unavailable)
+    });
+    // A restart as a crash comes within the backoff (50 ms), and a hang is judged within a heartbeat.
+    std::thread::sleep(FAST.heartbeat * 2);
+    let current = hub.current(Source::Pawnio);
+    s.stop();
+    let seen: Vec<Status> = rx
+        .try_iter()
+        .filter_map(|i| match i {
+            Item::Status(Source::Pawnio, st) => Some(st),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        current,
+        Some(Status::new(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            0,
+            "nothing to read: devices io=none ccd=none dimm=none"
+        )),
+        "{seen:?}"
+    );
+    let starts = seen
+        .iter()
+        .filter(|st| st.detail == "starting the helper")
+        .count();
+    assert_eq!(starts, 1, "{seen:?}");
+    assert!(
+        !seen.iter().any(|st| st.state == State::Running),
+        "{seen:?}"
+    );
+    let infos = infos.lock().unwrap().clone();
+    assert!(
+        infos.contains(&"#4 pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none".to_owned()),
+        "{infos:?}"
+    );
+    assert!(
+        !infos
+            .iter()
+            .any(|t| t.contains("Hung") || t.contains("CrashLoop")),
+        "{infos:?}"
+    );
+}
+
+/// R476-A1: the real helper loop over a simulated AMD board whose only reading is the DIMMs (every 5 s) stays up past
+/// four of the supervisor's production heartbeats (3 s): the state in force it sends again after its liveness interval
+/// keeps it from being judged hung, the source stays Running and the DIMM samples are published. Failed before: killed
+/// as hung 3 s after its Running, then restarted.
+#[test]
+fn a_helper_whose_only_reading_is_the_dimms_is_not_judged_hung() {
+    let timings = Timings {
+        heartbeat: Timings::PRODUCTION.heartbeat,
+        ..FAST
+    };
+    let (s, hub, rx, infos) = start_board("dimms-only", timings);
+    wait_until("Running", || {
+        hub.current(Source::Pawnio)
+            .is_some_and(|st| st.state == State::Running)
+    });
+    let end = Instant::now() + timings.heartbeat * 4;
+    let mut dimms = 0;
+    let mut seen = Vec::new();
+    while Instant::now() < end {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Item::Board(_, b)) if b.group == BoardGroup::DimmTemperature => dimms += 1,
+            Ok(Item::Status(Source::Pawnio, st)) => seen.push(st),
+            _ => {}
+        }
+    }
+    let current = hub.current(Source::Pawnio).map(|st| st.state);
+    s.stop();
+    assert_eq!(current, Some(State::Running), "{seen:?}");
+    assert!(dimms >= 2, "{dimms} DIMM samples");
+    let starts = seen
+        .iter()
+        .filter(|st| st.detail == "starting the helper")
+        .count();
+    assert_eq!(starts, 1, "{seen:?}");
+    let infos = infos.lock().unwrap().clone();
+    assert!(!infos.iter().any(|t| t.contains("Hung")), "{infos:?}");
+}
+
 /// A record of another source from the PawnIO helper kills it (a crash, retried with backoff).
 #[test]
 fn a_record_of_another_source_kills_the_pawnio_helper() {

@@ -26,8 +26,9 @@
 //!    record, a failed resume, a stop) kills the helper, then takes the same comparison with the same result
 //!    (SG3B-F01).
 //! 4. Liveness: no record within [`Timings::init_timeout`] before `Running`, or within [`Timings::heartbeat`]
-//!    after it (the helper samples once per second), kills the helper. Silence is judged by when the record
-//!    reader read each record (N1r2b-L01): a record that arrived by the deadline while the supervisor was held
+//!    after it (the helper samples once per second; the PawnIO helper sends its state in force again after
+//!    [`super::pawnio_helper::LIVENESS`] without a record, R476-A1), kills the helper. Silence is judged by when
+//!    the record reader read each record (N1r2b-L01): a record that arrived by the deadline while the supervisor was held
 //!    (a snapshot, an event-log write) is processed, not taken for a hang. A step of the loop longer than twice
 //!    [`Timings::listener_check`] (a sleep of the PC, which `Instant` counts, or a supervisor held that long) moves the
 //!    deadline forward by the whole step ([`after_step`]; item 292 security review F2, integration follow-up review
@@ -1379,7 +1380,8 @@ impl Run {
     }
 
     /// HRS-5: a `Running` status of the PawnIO helper whose detail is exactly the chip IDs line
-    /// ([`super::pawnio_helper::ChipIds::detail`]) is not a state: it is written as the event
+    /// ([`super::pawnio_helper::ChipIds::detail`]), or a `Starting` one before the start's `Running` (the line of a
+    /// start that ends with nothing to read, R476-A1), is not a state: it is written as the event
     /// `pawnio: Super I/O chip IDs ...` of its own id, within its own budget, and published to no client. Only a line
     /// that differs from the last one this broker run wrote is written (R429-F01: a re-detection after a refused
     /// image or an abandoned mutex reads the same words and adds no fact). The budget (30 an hour) is silent when
@@ -1946,6 +1948,10 @@ impl Run {
                                 resuming = false;
                                 verified = false;
                             }
+                            // R476-A1: the PawnIO helper's chip IDs line, sent as a `Starting` status before a start
+                            // that ends with nothing to read (`Unavailable{NotSupported}`), so that the hardware report
+                            // still names the chip of a board Perfy does not read.
+                            State::Starting if !verified && self.chip_ids(&s) => {}
                             State::Starting => {
                                 if verified {
                                     child.kill();

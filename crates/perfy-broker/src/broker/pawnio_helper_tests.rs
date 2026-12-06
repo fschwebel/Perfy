@@ -1272,6 +1272,173 @@ fn every_bus_failing_ends_the_helper_once_each_is_held() {
     assert_eq!(ended.as_secs(), 25, "the DIMMs' fifth failed cycle");
 }
 
+/// The statuses a run sent: state, reason and detail.
+fn sent_statuses(sent: &[(Duration, Record)]) -> Vec<(State, Option<ReasonCode>, String)> {
+    sent.iter()
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) => Some((s.state, s.reason, s.detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The longest time a run sent nothing, from its first `Running` to `end` (the end of the run).
+fn longest_silence(sent: &[(Duration, Record)], end: Duration) -> Duration {
+    let running = sent
+        .iter()
+        .position(|(_, r)| matches!(&r.body, Body::Status(s) if s.state == State::Running))
+        .expect("a Running status");
+    let times: Vec<Duration> = sent[running..]
+        .iter()
+        .map(|(t, _)| *t)
+        .chain([end])
+        .collect();
+    times
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .max()
+        .unwrap_or_default()
+}
+
+/// Review R476a, R476-A1: a start that finds nothing to read without a failed detection (an Intel PC whose board has
+/// another Super I/O chip: the CPU and SMBus buses not served, no NCT6687 at either slot; an AMD PC with no NCT6687,
+/// an implausible Tctl and no DIMM hub) ends with `Unavailable{NotSupported}` and the devices line, after the chip IDs
+/// line as a `Starting` status, within the status burst, and sends no `Running` and no sample. Failed before: the
+/// helper sent `Running`, then the chip IDs line and nothing more, which the supervisor killed as hung until
+/// `CrashLoop`.
+#[test]
+fn a_start_with_nothing_to_read_ends_not_supported_after_the_chip_ids() {
+    let held = Rc::new(Cell::new(None));
+    let mut hw = Hardware::new(
+        Board::new(Rc::clone(&held)),
+        FakeLocks::new(held),
+        Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI),
+    );
+    hw.exec.chip_word = 0xD802;
+    let (code, sent) = run_for(&mut hw, 10.5);
+    assert_eq!(code, exit::FAILED);
+    let statuses = sent_statuses(&sent);
+    assert_eq!(
+        statuses.get(1..),
+        Some(
+            &[
+                (
+                    State::Starting,
+                    None,
+                    "Super I/O chip IDs 0x2E=0xD802 0x4E=none".to_owned()
+                ),
+                (
+                    State::Unavailable,
+                    Some(ReasonCode::NotSupported),
+                    "nothing to read: devices io=none ccd=none dimm=none".to_owned()
+                ),
+            ][..]
+        ),
+        "{statuses:?}"
+    );
+    assert!(
+        sent.iter().all(|(_, r)| matches!(r.body, Body::Status(_))),
+        "no sample"
+    );
+    assert!(statuses_over_the_burst(&sent).is_empty(), "{statuses:?}");
+    let mut hw = hardware();
+    hw.exec.no_chip = true;
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0xFFE0_0000);
+    hw.exec.spd.clear();
+    let (code, sent) = run_for(&mut hw, 10.5);
+    assert_eq!(code, exit::FAILED);
+    let statuses = sent_statuses(&sent);
+    assert_eq!(
+        statuses
+            .get(1..)
+            .map(|s| s.iter().map(|(_, _, d)| d.as_str()).collect::<Vec<_>>()),
+        Some(vec![
+            "Super I/O chip IDs 0x2E=none 0x4E=none",
+            "nothing to read: devices io=none ccd=none dimm=0"
+        ]),
+        "{statuses:?}"
+    );
+}
+
+/// R476-A1: a helper whose only reading is the DIMMs (every 5 s, longer than the supervisor's 3 s heartbeat; here no
+/// NCT6687 and an implausible Tctl) sends the state in force, `Running` without a detail, after `LIVENESS` without a
+/// record, so no silence reaches the heartbeat; the DIMMs keep their period and every status fits the status bucket.
+/// Failed before: 4 s between the chip IDs line and the first DIMM sample, then 5 s between samples, and the supervisor
+/// killed the helper as hung.
+#[test]
+fn the_dimms_alone_send_a_record_within_the_heartbeat() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(20.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.no_chip = true;
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0xFFE0_0000);
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 0), exit::OK);
+    assert_eq!(channel.devices(), "devices io=none ccd=none dimm=51,53");
+    let dimms: Vec<u64> = channel
+        .boards(BoardGroup::DimmTemperature)
+        .iter()
+        .map(|(t, _)| t.as_secs())
+        .collect();
+    assert_eq!(dimms, [5, 10, 15, 20]);
+    let silence = longest_silence(&channel.sent, clock.elapsed());
+    assert!(
+        silence <= LIVENESS && silence < crate::broker::supervisor::Timings::PRODUCTION.heartbeat,
+        "{silence:?}"
+    );
+    let statuses = sent_statuses(&channel.sent);
+    assert!(
+        statuses
+            .iter()
+            .all(|(state, _, _)| *state != State::Unavailable),
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.contains(&(State::Running, None, String::new())),
+        "the state in force sent again: {statuses:?}"
+    );
+    assert!(statuses_over_the_burst(&channel.sent).is_empty());
+}
+
+/// R476-A1: a CPU whose Tctl reads 0 at the detection and nothing else to read (no NCT6687, no DIMM hub): the start
+/// reaches `Running` (`ccd=?`), the loop detects the CPU again each second and sends the state in force after
+/// `LIVENESS` without a record, and once the CPU is absent after `TCTL_UNFILLED_LIMIT` detections, nothing being left
+/// to read, the helper ends with `Unavailable{NotSupported}` and the devices line. Failed before: nothing after the chip
+/// IDs line (the supervisor killed the helper as hung 3 s later), and no end once the CPU was absent.
+#[test]
+fn a_tctl_of_zeros_alone_keeps_a_record_within_the_heartbeat_then_ends_not_supported() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(40.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.no_chip = true;
+    hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0);
+    hw.exec.spd.clear();
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::FAILED
+    );
+    assert_eq!(channel.devices(), "devices io=none ccd=? dimm=0");
+    let statuses = sent_statuses(&channel.sent);
+    assert_eq!(
+        statuses.last(),
+        Some(&(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            "nothing to read: devices io=none ccd=none dimm=0".to_owned()
+        ))
+    );
+    let ended = channel.sent.last().map(|(t, _)| *t).unwrap();
+    assert_eq!(
+        ended.as_secs(),
+        u64::from(TCTL_UNFILLED_LIMIT) - 1,
+        "the last detection, the start's counted"
+    );
+    let silence = longest_silence(&channel.sent, clock.elapsed());
+    assert!(silence <= LIVENESS, "{silence:?}");
+    assert!(statuses_over_the_burst(&channel.sent).is_empty());
+}
+
 /// Item 452: a failed cycle counts for its own bus only: a bus that fails now and then, with reads between, is
 /// never held.
 #[test]
@@ -3229,12 +3396,7 @@ fn a_resume_after_two_late_loop_statuses_fits_the_status_burst() {
     let mut hw = hardware();
     let mut audit = CountAudit::default();
     {
-        let mut out = Out {
-            channel: &mut channel,
-            clock: &clock,
-            seq: 0,
-            last_status: None,
-        };
+        let mut out = Out::new(&mut channel, &clock, 0);
         assert!(hw.budget.reserve(clock.now(), 100));
         clock.sleep(Duration::from_millis(850));
         out.status(
@@ -3275,12 +3437,7 @@ fn a_resume_after_two_late_loop_statuses_fits_the_status_burst() {
 fn fake_intel_pawnio_helper() {
     let mut channel = PipeChannel(perfy_win::helper::ChildChannel::from_environment().unwrap());
     let clock = SystemClock;
-    let mut out = Out {
-        channel: &mut channel,
-        clock: &clock,
-        seq: 0,
-        last_status: None,
-    };
+    let mut out = Out::new(&mut channel, &clock, 0);
     out.status(
         State::Starting,
         None,
@@ -3297,6 +3454,49 @@ fn fake_intel_pawnio_helper() {
         &clock,
         seq,
     );
+}
+
+/// Not a test on its own: the helper process of the PawnIO supervisor tests of R476-A1. As `main` does, it sends
+/// load's status, runs the real loop through the real child channel on the system clock and exits with the loop's
+/// code, over the simulated board `PERFY_T_PAWNIO` names: `nothing` (an Intel PC whose board has another Super I/O
+/// chip: nothing to read) or `dimms-only` (an AMD board without an NCT6687 and with an implausible Tctl, whose only
+/// reading is the DIMMs).
+#[test]
+#[ignore = "helper process of the PawnIO supervisor tests"]
+fn fake_board_pawnio_helper() {
+    let mut hw = match std::env::var("PERFY_T_PAWNIO").unwrap().as_str() {
+        "nothing" => {
+            let held = Rc::new(Cell::new(None));
+            let mut hw = Hardware::new(
+                Board::new(Rc::clone(&held)),
+                FakeLocks::new(held),
+                Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI),
+            );
+            hw.exec.chip_word = 0xD802;
+            hw
+        }
+        "dimms-only" => {
+            let mut hw = hardware();
+            hw.exec.no_chip = true;
+            hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0xFFE0_0000);
+            hw
+        }
+        other => panic!("unknown board {other}"),
+    };
+    let mut channel = PipeChannel(perfy_win::helper::ChildChannel::from_environment().unwrap());
+    let clock = SystemClock;
+    let mut out = Out::new(&mut channel, &clock, 0);
+    out.status(
+        State::Starting,
+        None,
+        0,
+        "PawnIOLib loaded and audited (24 modules)",
+    )
+    .unwrap();
+    let seq = out.seq;
+    let mut audit = CountAudit::default();
+    let code = run(&mut hw, &mut audit, &mut channel, &clock, seq);
+    std::process::exit(i32::from(code));
 }
 
 /// §8.2: on this machine (an AMD CPU) there is no IntelMSR lane and the IntelMSR module is never among the modules

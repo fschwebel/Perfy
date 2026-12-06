@@ -1429,6 +1429,9 @@ Rules:
     security architecture), and 0x4E is not probed when 0x2E held an NCT6687. The helper carries the text to the
     broker in a `Running` status after its start's (when the supervisor's status bucket is full again, 1 s later; a `Resume`
     that comes sooner detects up to 1 s later, with the same calls), which the supervisor writes as the event, within a budget of 30 an hour that is silent when used up, and does not publish; a `Resume` before the line was sent replaces it; the wire is unchanged.
+    A start with nothing to read (no NCT6687 and no other device, as on an Intel PC whose board has another chip) sends
+    the line as a `Starting` status before its `Unavailable` (`NotSupported`), and the supervisor writes it the same
+    way, so the hardware report names that chip (review R476a, R476-A1).
   - **AMDFamily17** (families 17h-1Ah, `AuthenticAMD` only, so not Hygon, and not loaded on another family, N4-BRK-02;
     mutex `Global\Access_PCI` for SMN):
     `read_smn` for Tctl and per-CCD temperatures (the Ryzen Master SDK has no per-CCD temperature); `read_msr` is limited to an allow-list that includes the AMD
