@@ -539,6 +539,12 @@ fn the_self_cost_budget_is_a_problem_when_exceeded() {
         p.iter().any(|l| l.contains("private bytes 120.0 MB")),
         "{p:?}"
     );
+    // Item 447: the p95 budget the report prints is checked too.
+    assert!(
+        p.iter()
+            .any(|l| l.ends_with("p95 CPU 30.00 ms/s above the budget of 20 ms/s")),
+        "{p:?}"
+    );
     r.self_cost = None;
     assert_eq!(problems(&r).len(), 1, "only the store");
 }

@@ -34,6 +34,8 @@ use std::path::Path;
 
 /// V5 budget: mean CPU time per second of wall time (1.5 % of one core, DEC-81).
 pub const CPU_BUDGET_S_PER_S: f64 = 0.015;
+/// V5 budget: the 95th percentile of the CPU time per second (sensors.md section 1).
+pub const CPU_P95_BUDGET_S_PER_S: f64 = 0.020;
 /// V5 budget: private bytes per process.
 pub const PRIVATE_BUDGET_BYTES: f64 = 100e6;
 /// Window of the self-cost figures.
@@ -512,6 +514,16 @@ pub fn problems(r: &Report) -> Vec<String> {
             out.push(format!(
                 "self-cost: mean CPU {:.2} ms/s above the budget of 15 ms/s{}",
                 mean * 1e3,
+                relabel_note(c)
+            ));
+        }
+        // Item 447: the report prints the p95 budget; a p95 above it was never a problem.
+        if let Some((_, p95, _)) = c.cpu
+            && p95 > CPU_P95_BUDGET_S_PER_S
+        {
+            out.push(format!(
+                "self-cost: p95 CPU {:.2} ms/s above the budget of 20 ms/s{}",
+                p95 * 1e3,
                 relabel_note(c)
             ));
         }
