@@ -35,7 +35,7 @@ use super::column::TimeColumn;
 use super::compose::HeaderAction;
 use super::limiters::Asked;
 use super::range::ViewChange;
-use super::{Chart, HistoryState, MAX_CHARTS, views};
+use super::{Chart, HistoryState, views};
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::{FormatProfile, with_unit};
@@ -123,14 +123,11 @@ pub(crate) struct LanesView {
 }
 
 impl HistoryState {
-    /// Adds the lanes item at the top (item 298), or says why not: the page has it already, or holds [`MAX_CHARTS`]
-    /// items.
+    /// Adds the lanes item at the top (item 298), or says why not: the page has it already. The lanes item is no chart
+    /// of the page's limit (item 458 (i)).
     pub(super) fn add_lanes(&mut self) -> Result<(), String> {
         if self.charts.iter().any(Chart::is_lanes) {
             return Err(format!("The page shows the {TITLE} already"));
-        }
-        if self.charts.len() >= MAX_CHARTS {
-            return Err(format!("The page takes at most {MAX_CHARTS} charts"));
         }
         self.charts.insert(0, Chart::lanes());
         Ok(())
@@ -1121,7 +1118,8 @@ fn legend(
             p.duration(total.round())
         )
     } else {
-        format!("Limited by: no limited or unconstrained second in {over}")
+        // Item 458 (d): "unconstrained" is the classifier's word (LE-22).
+        format!("Limited by: no second with work in {over}")
     };
     widgets::named_value_truncated(ui, &node("shares"), &head, false);
     let cell = widgets::live::texts_width(ui, [with_unit("100", "%").as_str()]);
@@ -1138,8 +1136,9 @@ fn legend(
                 });
                 ui.end_row();
             }
-            swatch(ui, built.idle, "Idle");
-            ui.label(RichText::new("Idle (not counted)").weak());
+            // Item 458 (a): the state's name everywhere else (DEC-128).
+            swatch(ui, built.idle, "Not limited (idle)");
+            ui.label(RichText::new("Not limited (idle), not counted").weak());
             widgets::empty_cell(ui);
             ui.end_row();
             // The rows of the shares the range does not have, empty: as high as a share's (a swatch and a cell of one

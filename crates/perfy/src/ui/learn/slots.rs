@@ -91,6 +91,10 @@ pub fn value(slot: &Slot, machine: &Machine<'_>, profile: &FormatProfile) -> Opt
 /// `{fact:KEY}`: a `_bytes` fact in MiB or GiB, any other as written, its units kept with their numbers.
 fn fact_value(machine: &Machine<'_>, key: &str, profile: &FormatProfile) -> Option<String> {
     let v = machine.fact(key)?;
+    // Item 458 (j): the page file's setting in the words Components shows.
+    if key == "pagefile.mode" {
+        return Some(crate::ui::pages::sensors::pagefile_mode_words(v).to_owned());
+    }
     if key.ends_with("_bytes") {
         return Some(bytes_text(profile, v.parse().ok()?));
     }

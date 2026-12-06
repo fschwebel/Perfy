@@ -706,8 +706,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     fixed width (node "Measurements Bottlenecks lanes share: Memory"). Every share is listed while there are at most
     six, else the five largest and "Other (n)"; the percentages add up to 100, the largest remainders taking the
     points the rounding down left (BC-135, `context::percents`); each run counts for its part inside the range shown,
-    idle seconds are left out, and a row "Idle (not counted)" shows their swatch. Without a counted second:
-    "Limited by: no limited or unconstrained second in the range shown". The legend keeps one height whatever the
+    idle seconds are left out, and a row "Not limited (idle), not counted" shows their swatch. Without a counted
+    second: "Limited by: no second with work in the range shown" (item 458). The legend keeps one height whatever the
     shares (BC-766): its first line is one line, cut with an ellipsis on a narrow page (the whole text in its node and
     hover text), and an empty row is kept for each of the six shares the range does not have, so that a limiter
     entering or leaving the range (at each refresh of a range that follows live data) moves no chart below the item.
@@ -1109,8 +1109,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     Sessions & events", not in a gap: that page on the
     covering session, which it opens, else on the run's span, "Bottlenecks selection" in its range row); the full
     actions are their hover texts.
-  - "Explain workload" ("Workload: Compiling"; "Workload: none" while idle or without a workload, as Now's limiter
-    line), "Explain verdict" ("Limited by: GPU <card name>, high confidence (86 %)", "Capped by vsync, ...",
+  - "Explain workload" ("Workload: Compiling"; "No workload" while idle or without a workload, as Now's limiter
+    line, item 458), "Explain verdict" ("Limited by: GPU <card name>, high confidence (86 %)", "Capped by vsync, ...",
     "Not limited, ...", "Not limited (idle), ..."; the resources also on in its hover text), "Explain tags" ("Tags:
     ...", when the run has tags) and "Explain reason" ("Reason: tie broken by priority", only when a limited
     second's reason is not the highest score).

@@ -554,7 +554,8 @@ fn limiters_text(
         .join(", ")
 }
 
-/// The one-line heading of a session: "Gaming · 12 Oct 18:02:00–19:40:59 · 1 h 38 min · Limited by: GPU 62 %".
+/// The one-line heading of a session: "Gaming · 12 Oct 18:02:00–19:40:59 · 1 h 38 min · Limited by: GPU 62 % of the
+/// time" (item 458 (e): the share is of the session's time).
 pub fn session_heading(s: &SessionSummary, p: &FormatProfile, devices: &DeviceNames) -> String {
     let mut parts = vec![
         workload_text(Some(s.workload)),
@@ -563,7 +564,7 @@ pub fn session_heading(s: &SessionSummary, p: &FormatProfile, devices: &DeviceNa
     ];
     let limiters = limiters_text(s, p, devices, 1);
     if !limiters.is_empty() {
-        parts.push(format!("Limited by: {limiters}"));
+        parts.push(format!("Limited by: {limiters} of the time"));
     }
     parts.join(FIELD_SEP)
 }
@@ -619,7 +620,7 @@ pub fn summary_lines(
     }
     let limiters = limiters_text(s, p, devices, s.limiters.len());
     if !limiters.is_empty() {
-        lines.push(("limiters", format!("Limited by: {limiters}")));
+        lines.push(("limiters", format!("Limited by: {limiters} of the time")));
     }
     // H2-10: the classifier's pressure score is not a load or a share of time ("CPU 100 %" next to "Limited by: GPU
     // 62 %" read as a contradiction); the line names the resources that came close to their limit, in words.

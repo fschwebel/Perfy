@@ -205,7 +205,7 @@ fn named(response: &egui::Response, kind: Role, name: &str) {
 /// power chart (DEC-214) has no "+ Series", rename, duplicate or sources item: it has no series and is one per page.
 pub(super) fn header(
     ui: &mut egui::Ui,
-    (index, count, number): (usize, usize, usize),
+    (index, count, number, charts): (usize, usize, usize, usize),
     chart: &Chart,
     title: &str,
     cpu: bool,
@@ -283,7 +283,7 @@ pub(super) fn header(
                 item(
                     ui,
                     format!("Duplicate chart {n}"),
-                    count < MAX_CHARTS,
+                    charts < MAX_CHARTS,
                     HeaderAction::Duplicate,
                 );
                 let sources = if chart.all_sources {
@@ -419,10 +419,16 @@ impl HistoryState {
         Ok(())
     }
 
+    /// The charts of the page, without the Bottlenecks lanes item, which is no chart of [`MAX_CHARTS`] (item 458 (i):
+    /// "at most 10 charts" counted it).
+    pub(super) fn chart_count(&self) -> usize {
+        self.charts.iter().filter(|c| !c.is_lanes()).count()
+    }
+
     /// Adds a chart of `ids` and their limits, or refuses with the reason (more than two units, or the page's
     /// [`MAX_CHARTS`]).
     pub(super) fn new_chart(&mut self, ids: &[SeriesId], model: &Model) -> Result<(), String> {
-        if self.charts.len() >= MAX_CHARTS {
+        if self.chart_count() >= MAX_CHARTS {
             return Err(format!("The page takes at most {MAX_CHARTS} charts"));
         }
         let series = defaults::with_limits(model, ids);
@@ -475,7 +481,7 @@ impl HistoryState {
                 }
             }
             HeaderAction::Duplicate => {
-                if self.charts.len() < MAX_CHARTS
+                if self.chart_count() < MAX_CHARTS
                     && let Some(copy) = self.charts.get(index).cloned()
                 {
                     self.charts.insert(index + 1, copy);

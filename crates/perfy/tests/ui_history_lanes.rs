@@ -1222,7 +1222,7 @@ fn an_answer_without_runs_says_that_no_second_counts_in_both_themes() {
         assert!(h.query_by_label(LANES_NODE).is_some());
         assert_eq!(
             value_of(&h, &lanes_node("shares")),
-            "Limited by: no limited or unconstrained second in the range shown"
+            "Limited by: no second with work in the range shown"
         );
         assert!(shares(&h).is_empty());
     }

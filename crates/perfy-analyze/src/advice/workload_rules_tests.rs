@@ -1601,7 +1601,8 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let d = item(&section(&vrr, Workload::Game).items, RuleKey::GameDisplay).unwrap();
     assert_eq!(d.purchase, None);
     assert!(
-        d.actions[0].contains("raise that cap to a few frames per second below 144 Hz")
+        d.actions[0]
+            .contains("raise that cap to a few frames per second below 144 frames per second")
             && !d.actions[0].contains("remove"),
         "{:?}",
         d.actions
@@ -1612,7 +1613,7 @@ fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let d = item(&section(&fixed, Workload::Game).items, RuleKey::GameDisplay).unwrap();
     assert_eq!(d.purchase, None);
     assert!(
-        d.actions[0].contains("raise that cap to 144 Hz or remove it"),
+        d.actions[0].contains("raise that cap to 144 frames per second or remove it"),
         "{:?}",
         d.actions
     );
@@ -1688,7 +1689,7 @@ fn a_game_below_the_refresh_gets_the_cap_step_without_a_figure() {
     let i = display_item(Some(90.0), 0.45);
     assert!(
         i.actions.first().is_some_and(|a| a.starts_with(
-            "If the game or the graphics driver caps the frame rate below 144 Hz, the rate Windows ran the display at"
+            "If the game or the graphics driver caps the frame rate below the display's 144 Hz, the rate Windows ran it at"
         ) && a
             .ends_with("the sessions ran at a median 90 frames per second.")),
         "{:?}",
@@ -1782,8 +1783,8 @@ fn a_cap_below_the_refresh_is_raised_instead_of_buying_a_display() {
     );
     assert!(
         i.actions.first().is_some_and(|a| a.starts_with(
-            "If the game or the graphics driver caps the frame rate below 144 Hz, the rate Windows ran the display \
-             at, raise that cap to 144 Hz or remove it"
+            "If the game or the graphics driver caps the frame rate below the display's 144 Hz, the rate Windows ran \
+             it at, raise that cap to 144 frames per second or remove it"
         )),
         "{:?}",
         i.actions

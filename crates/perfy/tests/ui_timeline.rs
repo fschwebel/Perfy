@@ -836,7 +836,7 @@ fn cursor_keys_step_by_run_and_episode_and_the_panel_follows_in_both_themes() {
             local(look, 180),
             "the panel follows the step"
         );
-        assert_eq!(value_of(&h, "Explain workload"), "Workload: none");
+        assert_eq!(value_of(&h, "Explain workload"), "No workload");
         h.key_press(egui::Key::Enter);
         h.run();
         assert_eq!(asked.lock().expect("lock").explains.len(), 3);
@@ -999,7 +999,7 @@ fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
             "Legend: Disk, reddish purple, a second shade for the second resource",
             "Legend: Network, vermillion, a second shade for the second resource",
             "Legend: Not limited, light grey",
-            "Legend: Idle, faint grey",
+            "Legend: Not limited (idle), faint grey",
             "Legend: Capped, hatched",
             "Legend: Dominant, solid, in the family colour",
             "Legend: On, light, in the family colour",
@@ -2860,7 +2860,7 @@ fn the_rows_keep_the_hidden_fields_in_their_hover_texts() {
     );
 }
 
-/// D1: an idle second reads "Workload: none" and "Not limited (idle)", with the span of the idle time and no
+/// D1: an idle second reads "No workload" and "Not limited (idle)", with the span of the idle time and no
 /// session row; a capped second names vsync and the span of the capped time. In both themes.
 #[test]
 fn idle_and_capped_seconds_give_their_state_and_its_span_in_both_themes() {
@@ -2870,7 +2870,7 @@ fn idle_and_capped_seconds_give_their_state_and_its_span_in_both_themes() {
         click_lanes(&mut h);
         h.key_press(egui::Key::ArrowRight);
         h.run();
-        assert_eq!(value_of(&h, "Explain workload"), "Workload: none");
+        assert_eq!(value_of(&h, "Explain workload"), "No workload");
         assert_eq!(
             value_of(&h, "Explain verdict"),
             "Not limited (idle), high confidence (75\u{a0}%)"

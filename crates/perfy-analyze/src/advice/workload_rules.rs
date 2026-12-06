@@ -2888,18 +2888,20 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 };
                 let raise_cap = || match refresh {
                     Some(r) if r.running() => {
-                        let below = format!("{:.0} Hz, the rate Windows ran the display at", r.hz);
+                        // Item 458 (g): a cap is a frame rate, the display's refresh a rate in Hz.
+                        let below =
+                            format!("the display's {:.0} Hz, the rate Windows ran it at", r.hz);
                         if vrr_display {
                             format!(
                                 "If the game or the graphics driver caps the frame rate below {below}{plugged}, raise \
-                                 that cap to a few frames per second below {:.0} Hz, which keeps the frame rate in the \
-                                 display's VRR range",
+                                 that cap to a few frames per second below {:.0} frames per second, which keeps the \
+                                 frame rate in the display's VRR range",
                                 r.hz
                             )
                         } else {
                             format!(
                                 "If the game or the graphics driver caps the frame rate below {below}{plugged}, raise \
-                                 that cap to {:.0} Hz or remove it",
+                                 that cap to {:.0} frames per second or remove it",
                                 r.hz
                             )
                         }

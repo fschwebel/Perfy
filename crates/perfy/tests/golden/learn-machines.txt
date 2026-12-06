@@ -142,7 +142,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -624,7 +624,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -1005,7 +1005,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -1287,7 +1287,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -1598,7 +1598,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -1883,7 +1883,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -2214,7 +2214,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 
@@ -2790,7 +2790,7 @@ Perfy reports the two separately: "Memory" for physical memory, "Commit charge" 
 [More detail]
 ## The page file
 The page file is a file on a drive. Windows moves rarely used memory pages there to free RAM, and its size counts in the commit limit. Windows can also compress memory pages in RAM before it moves them out.
-The settings Perfy names are "automatic" (Windows manages the size on every drive), "system managed" (Windows manages the size of a page file on a chosen drive), "custom" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
+The settings Perfy names are "managed by Windows on all drives", "size managed by Windows" (the size of a page file on a chosen drive), "custom size" (an initial and a maximum size chosen by hand) and "none". When Windows manages the size, it grows the file as the commit charge nears the limit, and Bottlenecks then marks "page file grew".
 ## What raises the commit charge
 Every program's private memory counts, used or not. Memory that a graphics driver allocates for the graphics card is most likely backed by commit as well, and a virtual machine commits the memory its guest uses.
 

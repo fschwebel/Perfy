@@ -528,10 +528,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
         // the lanes item goes to the top of the page.
         let wall = h.picker.power && !h.charts.iter().any(Chart::is_power);
         let lanes = h.picker.lanes && !h.charts.iter().any(Chart::is_lanes);
-        let new = usize::from(wall)
-            + usize::from(lanes)
-            + usize::from(h.picker.target.is_none() && !ids.is_empty());
-        let result = if h.charts.len() + new > MAX_CHARTS {
+        // Item 458 (i): the lanes item is no chart of the limit.
+        let new = usize::from(wall) + usize::from(h.picker.target.is_none() && !ids.is_empty());
+        let result = if h.chart_count() + new > MAX_CHARTS {
             Err(format!("The page takes at most {MAX_CHARTS} charts"))
         } else {
             let series = match h.picker.target {

@@ -1065,7 +1065,11 @@ pub fn run_lines(
             span_text(p, run.from, run.to, dated),
             p.duration(len as f64)
         ),
-        format!("Workload: {}", workload_text(run.workload)),
+        // Item 458 (b): "No workload" alone, not "Workload: No workload".
+        run.workload.map_or_else(
+            || workload_text(None),
+            |w| format!("Workload: {}", workload_text(Some(w))),
+        ),
         limit_text(run, p, devices),
     ];
     lines.extend(run_extras(run, devices));
@@ -1158,7 +1162,8 @@ pub fn session_text(
         })
         .collect();
     if !limiters.is_empty() {
-        parts.push(format!("Limited by: {}", limiters.join(", ")));
+        // Item 458 (e): the shares are of the session's time.
+        parts.push(format!("Limited by: {} of the time", limiters.join(", ")));
     }
     if !s.top.is_empty() {
         parts.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
@@ -2720,7 +2725,7 @@ fn legend(
         ui.label(RichText::new("State:").weak());
         for (fill, name, colour) in [
             (Fill::Solid(c.unconstrained), "Not limited", "light grey"),
-            (Fill::Solid(c.idle), "Idle", "faint grey"),
+            (Fill::Solid(c.idle), "Not limited (idle)", "faint grey"),
             (Fill::Hatched(c.gap), "Capped", "hatched"),
         ] {
             legend_entry(ui, fill, name, colour);
@@ -2963,8 +2968,8 @@ pub fn whole_rows(room: f32, row: f32) -> f32 {
     (room / row).floor().max(1.0) * row
 }
 
-/// The lines of an explained second above its spans (DEC-128): "Workload: Compiling" ("none" while idle or without
-/// a workload, as Now's limiter line), the verdict "Limited by: CPU (all cores), high confidence (80 %)", "Tags: ..."
+/// The lines of an explained second above its spans (DEC-128): "Workload: Compiling" ("No workload" while idle or
+/// without a workload, as Now's limiter line and the lanes, item 458 (b)), the verdict "Limited by: CPU (all cores), high confidence (80 %)", "Tags: ..."
 /// when the run has tags, and "Reason: tie broken by priority" when a limited second's reason is not the highest
 /// score. The verdict's hover text names the other resources that are on ("Also on: VRAM").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2982,8 +2987,8 @@ pub struct Verdict {
 pub fn explain_verdict(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNames) -> Verdict {
     let state = state_of(run.state);
     let workload = match run.workload {
-        Some(w) if state != State::Idle => workload_text(Some(w)),
-        _ => "none".to_owned(),
+        Some(w) if state != State::Idle => format!("Workload: {}", workload_text(Some(w))),
+        _ => workload_text(None),
     };
     let reason = run
         .reason
@@ -2997,7 +3002,7 @@ pub fn explain_verdict(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNam
         .map(|n| resource_text(n.as_str(), devices).0)
         .collect();
     Verdict {
-        workload: format!("Workload: {workload}"),
+        workload,
         limit: limit_text(run, p, devices),
         limit_hover: (!also_on.is_empty()).then(|| format!("Also on: {}", also_on.join(", "))),
         tags: (!run.tags.is_empty())

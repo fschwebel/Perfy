@@ -190,7 +190,7 @@ fn a_game_holding_vram_while_a_model_loads_is_vram_taken() {
         .iter()
         .find(|n| n.starts_with("vram_taken:"))
         .expect("vram_taken line");
-    assert!(line.contains("game.exe 10.0 GB, dwm.exe 0.3 GB"), "{line}");
+    assert!(line.contains("game.exe 9.3 GiB, dwm.exe 0.3 GiB"), "{line}");
 }
 
 #[test]
@@ -467,7 +467,7 @@ fn explain_recomputes_the_ai_second_and_names_the_rule() {
     );
     assert!(
         text.contains(
-            "AI inference: model in ollama.exe on GPU 0: in VRAM 15.6 GB, in system memory 5.5 GB"
+            "AI inference: model in ollama.exe on GPU 0: in VRAM 14.5 GiB, in system memory 5.1 GiB"
         ),
         "{text}"
     );
@@ -476,7 +476,7 @@ fn explain_recomputes_the_ai_second_and_names_the_rule() {
         "{text}"
     );
     assert!(
-        text.contains("  offload: 5.5 GB of the model's GPU memory is in system memory"),
+        text.contains("  offload: 5.1 GiB of the model's GPU memory is in system memory"),
         "{text}"
     );
     assert!(!text.contains("Some("), "BC-390: no Debug forms\n{text}");

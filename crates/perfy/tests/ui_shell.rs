@@ -815,7 +815,7 @@ fn the_workload_line_shows_the_live_label() {
                 capped,
                 "Workload: Gaming   Capped by vsync   Medium confidence",
             ),
-            (idle, "Workload: none   Not limited (idle)"),
+            (idle, "No workload   Not limited (idle)"),
         ] {
             let (trace, tick) = labelled_trace(values);
             let (mut h, clock) = clocked_harness(TraceSource::new(trace), look);
@@ -840,18 +840,19 @@ fn the_workload_text_does_not_move_when_the_limiter_dot_appears() {
         ("label.role.gpu", "gpu", 3.0),
     ];
     let idle: &[(&str, &str, f64)] = &[("label.state", "sys", 1.0)];
-    let left = |values: &[(&str, &str, f64)]| {
+    // Item 458 (b): the idle line starts with "No workload", without a field name.
+    let left = |values: &[(&str, &str, f64)], first: &str| {
         let (trace, tick) = labelled_trace(values);
         let (mut h, clock) = clocked_harness(TraceSource::new(trace), DARK);
         clock.advance_micros(tick.micros_since(last_tick(&common::trace())));
         h.run();
-        h.get_all_by_label("Workload:")
+        h.get_all_by_label(first)
             .next()
             .expect("top bar field")
             .rect()
             .left()
     };
-    assert_eq!(left(limited), left(idle));
+    assert_eq!(left(limited, "Workload:"), left(idle, "No workload"));
 }
 
 /// Bug class BC-326 (LUI-31): the dot before the dominant limiter, in the top bar and on Now's limiter line, is in

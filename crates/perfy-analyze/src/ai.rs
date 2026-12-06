@@ -46,7 +46,9 @@ pub const ABSENT_KEEP_SECONDS: i64 = 300;
 /// `cpu_split`: P's saturated threads ≥ half the logical processors (every physical core of an SMT CPU) [P].
 pub const CPU_SPLIT_LP_SHARE: f64 = 0.5;
 
-const GB: f64 = 1e9;
+/// Item 458 (m): the notes give sizes in GiB, as the window does; the thresholds above stay in decimal GB [P], so
+/// the notes give them with two decimals (0.5 GB is 0.47 GiB).
+const GIB: f64 = 1_073_741_824.0;
 
 /// The phase of an inference second (§4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,8 +220,8 @@ fn held(p: &ProcessSample, adapter: usize) -> u64 {
     g.local_bytes.saturating_add(g.nonlocal_bytes)
 }
 
-fn gb(bytes: u64) -> f64 {
-    bytes as f64 / GB
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / GIB
 }
 
 impl AiState {
@@ -412,9 +414,9 @@ impl AiState {
             offload,
             if by_shared {
                 format!(
-                    "{:.1} GB of the model's GPU memory is in system memory, >= {:.1} GB above its lowest level since the runtime was first seen [P]",
-                    gb(shared),
-                    gb(OFFLOAD_SHARED_BYTES)
+                    "{:.1} GiB of the model's GPU memory is in system memory, >= {:.2} GiB above its lowest level since the runtime was first seen [P]",
+                    gib(shared),
+                    gib(OFFLOAD_SHARED_BYTES)
                 )
             } else {
                 format!(
@@ -449,9 +451,9 @@ impl AiState {
             Tag::WrongGpu,
             wrong_gpu,
             format!(
-                "{} holds {:.1} GB on the integrated GPU {} while a discrete GPU exists [P]",
+                "{} holds {:.1} GiB on the integrated GPU {} while a discrete GPU exists [P]",
                 p.image,
-                gb(adapter.map_or(0, |a| held(p, a))),
+                gib(adapter.map_or(0, |a| held(p, a))),
                 adapter.unwrap_or(0)
             ),
         );
@@ -469,9 +471,9 @@ impl AiState {
             Tag::VramTaken,
             taken,
             format!(
-                "other programs hold {:.1} GB of VRAM (>= {:.1} GB){} [P]",
-                gb(others.unwrap_or(0)),
-                gb(VRAM_TAKEN_BYTES),
+                "other programs hold {:.1} GiB of VRAM (>= {:.2} GiB){} [P]",
+                gib(others.unwrap_or(0)),
+                gib(VRAM_TAKEN_BYTES),
                 if vram_holders.is_empty() {
                     String::new()
                 } else {
@@ -479,7 +481,7 @@ impl AiState {
                         ": {}",
                         vram_holders
                             .iter()
-                            .map(|(i, b)| format!("{i} {:.1} GB", gb(*b)))
+                            .map(|(i, b)| format!("{i} {:.1} GiB", gib(*b)))
                             .collect::<Vec<_>>()
                             .join(", ")
                     )
@@ -490,9 +492,9 @@ impl AiState {
             Tag::KvGrowth,
             kv_growth,
             format!(
-                "the model's VRAM grew {:.1} GB (>= {:.1} GB) since generation started, then part of it moved to system memory [P]",
-                gb(vram.saturating_sub(self.kv_reference.map_or(vram, |(r, _)| r))),
-                gb(KV_GROWTH_BYTES)
+                "the model's VRAM grew {:.1} GiB (>= {:.2} GiB) since generation started, then part of it moved to system memory [P]",
+                gib(vram.saturating_sub(self.kv_reference.map_or(vram, |(r, _)| r))),
+                gib(KV_GROWTH_BYTES)
             ),
         );
         put(
@@ -507,10 +509,10 @@ impl AiState {
         let limiter = limiter_of(out, mem_bw_on);
         let where_text = match adapter {
             Some(a) => format!(
-                "GPU {a}: in VRAM {:.1} GB, in system memory {:.1} GB ({:.1} GB as read)",
-                gb(vram),
-                gb(shared),
-                gb(shared_raw)
+                "GPU {a}: in VRAM {:.1} GiB, in system memory {:.1} GiB ({:.1} GiB as read)",
+                gib(vram),
+                gib(shared),
+                gib(shared_raw)
             ),
             None => "the CPU (no GPU memory)".to_owned(),
         };
@@ -519,7 +521,7 @@ impl AiState {
                 "model in {} on {where_text}; {} threads at full load; VRAM of other programs {}",
                 p.image,
                 p.saturated_threads,
-                others.map_or_else(|| "unknown".to_owned(), |o| format!("{:.1} GB", gb(o)))
+                others.map_or_else(|| "unknown".to_owned(), |o| format!("{:.1} GiB", gib(o)))
             ),
             format!(
                 "phase: {} (compute {}, memory activity {})",

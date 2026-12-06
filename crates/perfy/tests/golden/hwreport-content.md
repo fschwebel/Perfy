@@ -1,6 +1,6 @@
 # Perfy hardware report
 
-Summary: 5 of 9 components supported; partial: CPU, GPU, Memory, Battery. 18 sources listed, all ok except 1 with no device on this computer: nvml. With series but not in the status: analytics, wlan.
+Summary: 5 of the 9 components of this PC supported; partial: CPU, GPU, Memory, Battery. 18 sources listed, all ok except 1 with no device on this computer: nvml. With series but not in the status: analytics, wlan.
 
 As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T11:00:00Z)
 
@@ -13,7 +13,7 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 
 ## Hardware support
 
-Summary: 5 of 9 components supported; partial: CPU, GPU, Memory, Battery.
+Summary: 5 of the 9 components of this PC supported; partial: CPU, GPU, Memory, Battery.
 - CPU: Partial (AMD Ryzen 9 9950X3D 16-Core Processor)
   - PPT, TDC, EDC, the HTC limit and core voltages: not read. Ryzen Master SDK delivers no reading.
 - GPU: Partial (AMD Radeon RX 9070)

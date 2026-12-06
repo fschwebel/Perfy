@@ -217,7 +217,7 @@ impl Default for HistoryState {
 /// The name of the page's gap line: the page's gaps per cause over the page range (PA-10).
 pub const GAPS_NAME: &str = "Measurements gaps";
 
-/// Most charts on the page.
+/// Most charts on the page; the Bottlenecks lanes item is no chart and does not count (item 458 (i)).
 pub const MAX_CHARTS: usize = 10;
 
 /// Above this width, in points, the legend table stands to the right of its chart (UIR-14).
@@ -471,6 +471,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             // Item 298 (SD6): the pointer on the lanes moves the cursor, drawn by every chart; a click holds a second.
             let mut hold = None;
             let count = app.history.charts.len();
+            let charts = app.history.chart_count();
             for (i, spec) in app.history.charts.clone().iter().enumerate() {
                 ui.add_space(6.0);
                 if spec.is_lanes() {
@@ -515,7 +516,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         gaps: &page_gaps,
                         column,
                     };
-                    let out = power::chart(ui, app, (i, count, number), spec, &page);
+                    let out = power::chart(ui, app, (i, count, number, charts), spec, &page);
                     if let Some(a) = out.header {
                         header = Some((i, a));
                     }
@@ -538,7 +539,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     _ => spec.title(&infos),
                 };
                 if let Some(a) =
-                    compose::header(ui, (i, count, number), spec, &title, cpu.is_some())
+                    compose::header(ui, (i, count, number, charts), spec, &title, cpu.is_some())
                 {
                     header = Some((i, a));
                 }

@@ -531,8 +531,9 @@ pub fn problems(r: &Report) -> Vec<String> {
             && p >= PRIVATE_BUDGET_BYTES
         {
             out.push(format!(
-                "self-cost: private bytes {:.1} MB above the budget of 100 MB",
-                p / 1e6
+                "self-cost: private bytes {:.1} MiB above the budget of {:.1} MiB",
+                p / 1_048_576.0,
+                PRIVATE_BUDGET_BYTES / 1_048_576.0
             ));
         }
     }
@@ -868,9 +869,10 @@ pub fn render(r: &Report) -> String {
                 ));
             }
             out.push_str(&format!(
-                "  latest: working set {}, private {} (budget 100 MB), {} handles, {} threads\n",
+                "  latest: working set {}, private {} (budget {:.1} MiB), {} handles, {} threads\n",
                 opt(c.working_set.map(|b| b / 1_048_576.0), 1, " MiB"),
                 opt(c.private_bytes.map(|b| b / 1_048_576.0), 1, " MiB"),
+                PRIVATE_BUDGET_BYTES / 1_048_576.0,
                 opt(c.handles, 0, ""),
                 opt(c.threads, 0, "")
             ));

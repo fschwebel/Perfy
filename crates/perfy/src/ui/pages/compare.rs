@@ -689,7 +689,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     ui.label(
         RichText::new(
             "Window A (before) and window B (after): workload sessions or labelled runs (perfy run), with 95 % \
-             bootstrap intervals over units.",
+             confidence intervals.",
         )
         .weak(),
     );

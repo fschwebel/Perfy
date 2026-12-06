@@ -298,3 +298,31 @@ fn every_named_slot_is_known_and_none_panics_on_random_facts() {
         Ok(())
     });
 }
+
+/// Item 458 (j): a lesson gives the page file's setting in the words Components shows ("automatic" was the stored
+/// token); a value it does not know stays as it is.
+#[test]
+fn the_page_file_setting_reads_as_components_says_it() {
+    let fact = |mode: &str| {
+        let f = facts(&[("pagefile.mode", mode)]);
+        let m = Machine {
+            facts: Some(&f),
+            sources: None,
+        };
+        value(&Slot::Fact("pagefile.mode".to_owned()), &m, &profile())
+    };
+    assert_eq!(
+        [
+            fact("automatic"),
+            fact("system managed"),
+            fact("custom"),
+            fact("none")
+        ],
+        [
+            Some("managed by Windows on all drives".to_owned()),
+            Some("size managed by Windows".to_owned()),
+            Some("custom size".to_owned()),
+            Some("none".to_owned()),
+        ]
+    );
+}

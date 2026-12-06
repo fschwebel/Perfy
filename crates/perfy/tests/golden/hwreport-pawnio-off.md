@@ -1,6 +1,6 @@
 # Perfy hardware report
 
-Summary: 7 of 9 components supported; off: Board sensors; not on this computer: Battery. 20 sources listed, 1 not ok: pawnio; 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue.
+Summary: 7 of the 8 components of this PC supported; off: Board sensors; not on this computer: Battery. 20 sources listed, 1 not ok: pawnio; 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue.
 
 As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T10:53:20Z)
 
@@ -13,7 +13,7 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 
 ## Hardware support
 
-Summary: 7 of 9 components supported; off: Board sensors; not on this computer: Battery.
+Summary: 7 of the 8 components of this PC supported; off: Board sensors; not on this computer: Battery.
 - CPU: Supported (AMD Ryzen 9 9950X3D 16-Core Processor)
   - CCD temperatures: not read while PawnIO is off.
 - GPU: Supported (AMD Radeon RX 9070)

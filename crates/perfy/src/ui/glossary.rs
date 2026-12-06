@@ -1135,7 +1135,7 @@ pub fn with_confidence(limit: String, confidence: Option<String>) -> String {
 }
 
 /// The live limiter line in labelled fields (DEC-128): "Workload: Gaming   Limited by: GPU AMD Radeon RX 9070
-/// High confidence", "Workload: none   Not limited (idle)".
+/// High confidence", "No workload   Not limited (idle)".
 pub fn label_line(label: &LiveLabel) -> String {
     label_line_with(label, &DeviceNames::default(), None)
 }
@@ -1156,7 +1156,8 @@ pub struct LimiterField {
     pub optional: bool,
 }
 
-/// The fields of the live limiter line (DEC-128): the workload (its plain name, "none" while idle or unknown), what
+/// The fields of the live limiter line (DEC-128): the workload (its plain name; "No workload" without a field name
+/// while idle or unknown, item 458 (b), as Bottlenecks says it; it read "Workload: none"), what
 /// limits ("Limited by: GPU ...", "Not limited", "Not limited (idle)", "Capped by vsync (60 fps)") and the
 /// confidence ("High confidence"; none while idle). The limiting device is named by its letter and medium
 /// ("Disk D: (HDD)"), its model in the hover text. `fps` is the current frame rate, for a capped label.
@@ -1166,16 +1167,15 @@ pub fn limiter_fields(
     fps: Option<f64>,
 ) -> Vec<LimiterField> {
     let idle = label.state == State::Idle;
-    let workload = match label.workload {
-        Some(w) if !idle => workload(w).to_owned(),
-        _ => "none".to_owned(),
-    };
     let field = |name: Option<&'static str>, value: String| LimiterField {
         name,
         value,
         optional: false,
     };
-    let mut fields = vec![field(Some("Workload"), workload)];
+    let mut fields = vec![match label.workload {
+        Some(w) if !idle => field(Some("Workload"), workload(w).to_owned()),
+        _ => field(None, "No workload".to_owned()),
+    }];
     match (label.state, &label.dominant) {
         (State::Limited, Some((kind, entity))) => {
             let device = devices.entity_short(entity.as_str(), *kind);
@@ -2228,7 +2228,7 @@ mod tests {
         );
         assert_eq!(
             label_line(&label(State::Idle)),
-            "Workload: none   Not limited (idle)"
+            "No workload   Not limited (idle)"
         );
         assert_eq!(
             label_line(&label(State::Unconstrained)),

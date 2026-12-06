@@ -613,7 +613,7 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
             "PawnIO is open to non-administrators: reinstall it without that option."
         }
         ReasonCode::PartRestarting => {
-            "A part of the collector keeps failing; it is retried about every 20 minutes."
+            "A part of the collector keeps failing; it is retried a few times about once an hour."
         }
         // #88, DEC-184: the card that turns it on again is Settings' History and recording.
         ReasonCode::RecordingStopped => {

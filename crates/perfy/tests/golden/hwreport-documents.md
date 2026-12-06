@@ -1,6 +1,6 @@
 # Perfy hardware report
 
-Summary: 8 of 9 components supported; not on this computer: Battery. 20 sources listed, all ok except 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue.
+Summary: All 8 components of this PC are supported. 20 sources listed, all ok except 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue.
 
 As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T10:53:20Z)
 
@@ -13,7 +13,7 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 
 ## Hardware support
 
-Summary: 8 of 9 components supported; not on this computer: Battery.
+Summary: All 8 components of this PC are supported.
 - CPU: Supported (AMD Ryzen 9 9950X3D 16-Core Processor)
 - GPU: Supported (AMD Radeon RX 9070)
 - Memory: Supported (2 modules, DDR5)

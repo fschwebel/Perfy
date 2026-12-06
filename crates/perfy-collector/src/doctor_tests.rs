@@ -536,7 +536,8 @@ fn the_self_cost_budget_is_a_problem_when_exceeded() {
         "{p:?}"
     );
     assert!(
-        p.iter().any(|l| l.contains("private bytes 120.0 MB")),
+        p.iter()
+            .any(|l| l.contains("private bytes 114.4 MiB above the budget of 95.4 MiB")),
         "{p:?}"
     );
     // Item 447: the p95 budget the report prints is checked too.

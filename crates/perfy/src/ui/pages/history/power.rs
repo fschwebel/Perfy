@@ -156,7 +156,7 @@ impl HistoryState {
         if self.charts.iter().any(Chart::is_power) {
             return Err(format!("The page shows {TITLE} already"));
         }
-        if self.charts.len() >= MAX_CHARTS {
+        if self.chart_count() >= MAX_CHARTS {
             return Err(format!("The page takes at most {MAX_CHARTS} charts"));
         }
         self.charts.push(Chart::power());
@@ -481,7 +481,7 @@ pub(super) fn plot_view(app: &App) -> Option<(SeriesInfo, &HistoryData)> {
 pub(super) fn chart(
     ui: &mut egui::Ui,
     app: &mut App,
-    (index, count, number): (usize, usize, usize),
+    (index, count, number, charts): (usize, usize, usize, usize),
     spec: &Chart,
     page: &PageView<'_>,
 ) -> Output {
@@ -489,7 +489,7 @@ pub(super) fn chart(
     if std::mem::take(&mut app.history.power.scroll) {
         ui.scroll_to_cursor(Some(egui::Align::Min));
     }
-    out.header = compose::header(ui, (index, count, number), spec, TITLE, false);
+    out.header = compose::header(ui, (index, count, number, charts), spec, TITLE, false);
     // Item 220: without a power supply chosen the estimate assumes one, says so, and links to Settings.
     let supply = power::supply(&app.view.power.psu, &app.model);
     let s = power::sources(&app.model);

@@ -165,7 +165,7 @@ fn the_cost_card_gives_the_collectors_rates_and_shares_in_both_themes() {
         assert_eq!(cost_of(&h, "CPU now"), unit("13.6"));
         assert_eq!(cost_of(&h, "Mean, 15 min"), unit("10.2"));
         assert_eq!(cost_of(&h, "p95, 15 min"), unit("10.0"));
-        assert_eq!(cost_of(&h, "Of one core"), pct("1.4"));
+        assert_eq!(cost_of(&h, "Of one logical processor"), pct("1.4"));
         assert_eq!(cost_of(&h, "Of the whole CPU"), pct("0.04"));
         let memory = cost_of(&h, "Memory");
         assert_eq!(
@@ -187,7 +187,7 @@ fn the_whole_cpu_share_follows_the_logical_processor_count() {
     let mut h = sensors(LIGHT);
     set_cost(&mut h, &Cost::steady(8), None);
     assert_eq!(cost_of(&h, "Of the whole CPU"), "0.17\u{a0}%");
-    assert_eq!(cost_of(&h, "Of one core"), "1.4\u{a0}%");
+    assert_eq!(cost_of(&h, "Of one logical processor"), "1.4\u{a0}%");
 }
 
 /// DEC-81: the budget is in the warning tone when the mean is above 15 ms/s and in no other case: a mean of
@@ -236,7 +236,7 @@ fn missing_data_gives_dashes_and_the_broker_and_agent_have_no_figures() {
             "CPU now",
             "Mean, 15 min",
             "p95, 15 min",
-            "Of one core",
+            "Of one logical processor",
             "Of the whole CPU",
             "Memory",
         ] {
@@ -286,7 +286,12 @@ fn absurd_cost_values_render_as_dashes_in_both_themes() {
                 logical: 32,
             };
             set_cost(&mut h, &cost, Some(raw));
-            for column in ["CPU now", "Of one core", "Of the whole CPU", "Memory"] {
+            for column in [
+                "CPU now",
+                "Of one logical processor",
+                "Of the whole CPU",
+                "Memory",
+            ] {
                 assert_eq!(cost_of(&h, column), DASH, "{raw}: {column}");
             }
             let mean = cost_of(&h, "Mean, 15 min");

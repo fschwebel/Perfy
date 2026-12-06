@@ -463,7 +463,8 @@ fn own_cost(ui: &mut egui::Ui, app: &App) {
         ("CPU now", "999.9\u{a0}ms/s"),
         ("Mean, 15 min", "999.9\u{a0}ms/s"),
         ("p95, 15 min", "999.9\u{a0}ms/s"),
-        ("Of one core", "99.9\u{a0}%"),
+        // Item 458 (c): a share of one logical processor, not of a core.
+        ("Of one logical processor", "99.9\u{a0}%"),
         ("Of the whole CPU", "99.9\u{a0}%"),
         ("Memory", "999.9\u{a0}MiB"),
     ];
@@ -1814,6 +1815,17 @@ fn pagefile_entry(profile: &FormatProfile, entry: &str) -> String {
     }
 }
 
+/// The words of a `pagefile.mode` value, as the page file's row and the lessons (item 458 (j)) give them; another
+/// value as it is.
+pub fn pagefile_mode_words(mode: &str) -> &str {
+    match mode.trim() {
+        "automatic" => PAGEFILE_AUTOMATIC,
+        "system managed" => "size managed by Windows",
+        "custom" => "custom size",
+        _ => mode,
+    }
+}
+
 /// The page file in one row (LC-19): how its size is set (`pagefile.mode` with the entries of `pagefile.config`),
 /// then the files in use (`pagefile.files`): "managed by Windows on all drives; in use: C:\pagefile.sys", "custom
 /// size: D:\pagefile.sys 4 096 to 8 192 MB; in use: D:\pagefile.sys". `fields` are the row's (field, shown value,
@@ -1843,8 +1855,7 @@ fn pagefile_text(profile: &FormatProfile, fields: &[(String, String, String, Str
     let mut parts: Vec<String> = Vec::new();
     match value("pagefile.mode") {
         Some("automatic") => parts.push(PAGEFILE_AUTOMATIC.to_owned()),
-        Some("system managed") => parts.push(with_entries("size managed by Windows")),
-        Some("custom") => parts.push(with_entries("custom size")),
+        Some(m @ ("system managed" | "custom")) => parts.push(with_entries(pagefile_mode_words(m))),
         Some("none") => parts.push("none".to_owned()),
         Some(other) => parts.push(with_entries(other)),
         None => parts.extend(config.map(entries)),

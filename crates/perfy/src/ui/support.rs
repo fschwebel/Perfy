@@ -209,8 +209,10 @@ impl Support {
             .collect()
     }
 
-    /// "6 of 8 components supported; partial: CPU, GPU; not on this computer: Cooler"; "Not checked now: CPU, ..."
-    /// when no component could be checked (LE-28: without a service it read "0 of 8 components supported").
+    /// "4 of the 6 components of this PC supported; partial: CPU, GPU; not on this computer: Cooler"; "All 6
+    /// components of this PC are supported" (item 458 (h): it read "6 of 8 components supported; not on this
+    /// computer: Battery, Cooler"); "Not checked now: CPU, ..." when no component could be checked (LE-28: without a
+    /// service it read "0 of 8 components supported").
     pub fn summary(&self) -> String {
         let named = |state: State| {
             self.rows
@@ -228,9 +230,23 @@ impl Support {
         if !self.rows.is_empty() && self.rows.iter().all(|r| r.state == State::NotChecked) {
             return format!("Not checked now: {}", named(State::NotChecked));
         }
+        if self.rows.is_empty() {
+            return "No component checked".to_owned();
+        }
+        let present = self
+            .rows
+            .iter()
+            .filter(|r| r.state != State::Absent)
+            .count();
+        if present > 0 && supported == present {
+            return if present == 1 {
+                "The one component of this PC is supported".to_owned()
+            } else {
+                format!("All {present} components of this PC are supported")
+            };
+        }
         let mut parts = vec![format!(
-            "{supported} of {} components supported",
-            self.rows.len()
+            "{supported} of the {present} components of this PC supported"
         )];
         for (state, label) in [
             (State::Partial, "partial"),
@@ -2072,10 +2088,7 @@ mod tests {
         assert!(!s.has_limit());
         assert_eq!(s.notice(), None);
         assert!(s.limit_keys().is_empty());
-        assert_eq!(
-            s.summary(),
-            "8 of 9 components supported; not on this computer: Battery"
-        );
+        assert_eq!(s.summary(), "All 8 components of this PC are supported");
     }
 
     /// #153: the SDK's reads failing (a temporary error, then the crash loop) name AMD Software's CPU metrics as the
@@ -2149,7 +2162,7 @@ mod tests {
         assert!(s.limit_keys().is_empty());
         assert_eq!(
             s.summary(),
-            "7 of 9 components supported; off: Board sensors; not on this computer: Battery"
+            "7 of the 8 components of this PC supported; off: Board sensors; not on this computer: Battery"
         );
         // Know your PC (DEC-157): the row switched off, and the rows with a short off line, have a "Why?".
         for c in [Component::Board, Component::Cpu, Component::Memory] {
@@ -2838,7 +2851,8 @@ mod tests {
         let s = assess(&this_machine());
         assert_eq!(state(&s, Component::Battery), State::Absent);
         assert_eq!(text_of(&s, "battery.none"), NO_BATTERY);
-        assert!(s.summary().contains("not on this computer: Battery"));
+        // Item 458 (h): a component this PC does not have is no limitation of the summary.
+        assert_eq!(s.summary(), "All 8 components of this PC are supported");
 
         let s = assess(&laptop(&ALL_BATTERY, "system"));
         assert_eq!(state(&s, Component::Battery), State::Partial);
@@ -3052,8 +3066,8 @@ mod tests {
         let s = assess(&intel_without_broker());
         assert_eq!(
             s.summary(),
-            "2 of 9 components supported; partial: CPU, GPU, Memory, Board sensors, Frame timing; not on this \
-         computer: Cooler, Battery"
+            "2 of the 7 components of this PC supported; partial: CPU, GPU, Memory, Board sensors, Frame timing; not \
+             on this computer: Cooler, Battery"
         );
     }
 
@@ -3070,11 +3084,11 @@ mod tests {
         assert!(
             assess(&partly)
                 .summary()
-                .starts_with("4 of 9 components supported; ")
+                .starts_with("4 of the 8 components of this PC supported; ")
         );
         assert_eq!(
             Support { rows: Vec::new() }.summary(),
-            "0 of 0 components supported"
+            "No component checked"
         );
     }
 

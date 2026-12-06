@@ -23,7 +23,7 @@ Inventory
 
 Self-cost of the collector (last hour)
   CPU: mean 4.01 ms/s, p95 5.00 ms/s over 119 s (budget: mean 15 ms/s, p95 20 ms/s)
-  latest: working set 48.0 MiB, private 31.0 MiB (budget 100 MB), 310 handles, 24 threads
+  latest: working set 48.0 MiB, private 31.0 MiB (budget 95.4 MiB), 310 handles, 24 threads
 
 Gaps and events (last 24 h)
   last sample of the 1 s timeline: 2026-10-04T11:40:59Z
