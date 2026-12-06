@@ -1814,8 +1814,23 @@ impl Mapper {
         if !self.layout.has.contains("sdk") && !self.layout.has.contains("msr") {
             out.push((Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning));
         }
-        if !self.layout.has.contains("adlx") && !self.layout.has.contains("adl") {
-            out.push((Source::Adlx, ReasonCode::NoAgentInSession));
+        // Item 467 (review 447, B2-05): AMD's GPU library is missing only on a PC with an AMD GPU (PCI vendor 1002), or
+        // whose GPUs are not known; an Intel-only or NVIDIA PC has nothing for it to read, and Explain named it
+        // missing "(the Perfy agent is not running in this session)" while the agent ran. With the agent running, the
+        // library itself is what is missing.
+        let amd_gpu = self.layout.gpus.is_empty()
+            || self
+                .layout
+                .gpus
+                .iter()
+                .any(|g| gpu_device(g).is_some_and(|d| d.starts_with("1002:")));
+        if amd_gpu && !self.layout.has.contains("adlx") && !self.layout.has.contains("adl") {
+            let why = if self.layout.has.contains("agent") {
+                ReasonCode::NotPresent
+            } else {
+                ReasonCode::NoAgentInSession
+            };
+            out.push((Source::Adlx, why));
         }
         if !self.layout.has.contains("presentmon") {
             out.push((Source::PresentMon, ReasonCode::NotPresent));

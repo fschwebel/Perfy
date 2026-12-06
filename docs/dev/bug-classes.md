@@ -8138,6 +8138,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `a_missing_cpu_power_names_the_sdk_on_amd_only_in_both_themes`,
     `timeline::tests::a_parked_group_is_worded_by_the_cpu`,
     `power::tests::a_missing_cpu_power_names_the_sdk_on_amd_only`.
+  - Item 467 2026-12-06 (review 447, B2-05): Explain listed AMD's GPU library (ADLX) as missing on an
+    Intel-only or NVIDIA PC, with the reason "the Perfy agent is not running in this session" while it ran
+    (fixed: `Mapper::unavailable` checks the GPUs' PCI vendor, and the reason is the library's absence
+    when the agent runs); test `mapper::tests` `adlx_is_missing_only_on_a_pc_with_an_amd_gpu`.
 
 ### BC-1505 An inference that names one cause where its evidence allows two
 

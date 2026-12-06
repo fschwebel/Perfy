@@ -1504,6 +1504,30 @@ fn agent_session_and_gpu_values_reach_the_classifier_input() {
     assert_eq!(none.session, SessionSignals::default());
 }
 
+/// Item 467 (review 447, B2-05): AMD's GPU library is missing only where an AMD GPU is: on an Intel-only PC with the
+/// agent running, Explain named it missing "(the Perfy agent is not running in this session)"; with an AMD GPU and
+/// the agent running, the library is what is missing, not the agent.
+#[test]
+fn adlx_is_missing_only_on_a_pc_with_an_amd_gpu() {
+    let session = key("session.display.refresh", EntityKey::system());
+    let missing = |gpu: &str| {
+        let keys = vec![
+            session.clone(),
+            key("gpu.util", EntityKey::gpu(gpu).expect("a GPU")),
+        ];
+        Mapper::new(layout(&keys))
+            .second(Timestamp::from_secs(1), &[], None)
+            .unavailable
+            .into_iter()
+            .find(|(s, _)| *s == Source::Adlx)
+    };
+    assert_eq!(missing(r"PCI\VEN_8086&DEV_A780\3&1&0&0"), None);
+    assert_eq!(
+        missing(r"PCI\VEN_1002&DEV_7550\4&1&0&0"),
+        Some((Source::Adlx, ReasonCode::NotPresent))
+    );
+}
+
 #[test]
 fn without_agent_series_the_agent_and_adlx_are_listed_as_unavailable() {
     let keys = vec![key("cpu.queue.ready", EntityKey::system())];
