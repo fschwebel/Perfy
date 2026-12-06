@@ -670,7 +670,8 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                        (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell)";
         if bitlocker.iter().any(|v| v.trim() == "on") {
             item.actions.push(format!("Before flashing, {suspend}."));
-        } else if bitlocker.is_empty() {
+        } else if bitlocker.is_empty() || bitlocker.iter().any(|v| v.trim() == BITLOCKER_NOT_KNOWN)
+        {
             item.actions.push(format!(
                 "If BitLocker protects a drive, before flashing {suspend}."
             ));
@@ -1744,10 +1745,16 @@ fn mbr2gpt_bitlocker(inv: Inv<'_>) -> String {
                          documentation).";
     match inv.get("bitlocker.c").map(str::trim) {
         Some("on") => format!(" BitLocker protects the system drive: {STEPS}"),
+        None | Some(BITLOCKER_NOT_KNOWN) => {
+            format!(" If BitLocker protects the system drive, {STEPS}")
+        }
         Some(_) => String::new(),
-        None => format!(" If BitLocker protects the system drive, {STEPS}"),
     }
 }
+
+/// Item 460: the inventory value of a volume whose BitLocker state the agent could not read (the collector's
+/// `agent_hub::bitlocker_state`): the steps read it as not known, as a missing value, never as off.
+const BITLOCKER_NOT_KNOWN: &str = "not known";
 
 pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
     let mut g = Gather::new(inv);

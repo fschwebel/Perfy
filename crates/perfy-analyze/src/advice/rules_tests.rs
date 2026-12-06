@@ -1609,6 +1609,12 @@ fn d3_names_bitlocker_in_the_mbr2gpt_step_unless_the_system_drive_is_known_unpro
         on.contains("BitLocker protects the system drive: keep its recovery key"),
         "{on}"
     );
+    // Item 460: a system volume the agent could not read is not known, not unprotected.
+    let not_known = step(&[("bitlocker.c", "not known")]);
+    assert!(
+        not_known.contains("If BitLocker protects the system drive"),
+        "{not_known}"
+    );
     let off = step(&[("bitlocker.c", "off")]);
     assert!(!off.contains("BitLocker"), "{off}");
 }

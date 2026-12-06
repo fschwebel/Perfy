@@ -214,6 +214,8 @@ pub fn bitlocker_state(code: u8) -> String {
         5 => "suspended".to_owned(),
         6 => "locked".to_owned(),
         8 => "waiting_for_activation".to_owned(),
+        // Item 460: the agent could not read this volume and knew no earlier value.
+        perfy_wire::agent::Volume::NOT_READ => "not known".to_owned(),
         other => format!("code {other}"),
     }
 }

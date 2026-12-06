@@ -17270,3 +17270,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 452): the PawnIO helper's loop (fixed). Checked, not affected: the Ryzen Master
   helper (one SDK device), the broker supervisor (one helper run), the collector's frame-timing supervisor (one
   child), the Advice schedule, the totals scan and the store writer (one task each).
+
+### BC-3264 One failing item fails the read of a whole list
+
+- **Class**: a read of several independent items (volumes, devices) collects their results into one result, so one
+  item whose read fails loses every item's value, the ones that read fine included.
+- **Seen in**: item 460 (decision of review 447, D3-02, 2026-12-06): `shellprop::bitlocker_protection` collected
+  the fixed volumes' shell property reads into one result; one volume that failed lost the BitLocker state of every
+  volume, the system volume's included, and the agent sent none.
+- **Search**: `rg -n "collect::<Result<Vec" crates/perfy-win crates/perfy-collect crates/perfy-agent`; for each, are
+  the items independent, and should one failure fail them all?
+- **Prevention**: one result per item; the caller keeps what read, and says which item did not (the agent keeps the
+  value last sent for a failing volume, else sends it as not read).
+- **Regression test**: `perfy-agent` `sources::tests`
+  `a_volume_whose_read_failed_keeps_its_last_value_and_the_others_theirs`.
+- **Instances**: 2026-12-06 (item 460): the BitLocker read (fixed). Checked, not affected: the PDH providers'
+  counter setup (cpu, disk, memory: fixed system counters, all needed; the page-file counter is row 465);
+  `power_mode`'s series descriptions (static); the store's row reads (one query each).

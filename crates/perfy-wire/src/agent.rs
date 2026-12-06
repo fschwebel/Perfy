@@ -852,11 +852,17 @@ impl Wire for ConnectedDisplay {
 }
 
 /// The BitLocker protection state of one volume: the drive letter (`A`-`Z`) and the raw value of the shell
-/// property `System.Volume.BitLockerProtection`.
+/// property `System.Volume.BitLockerProtection`, or [`Volume::NOT_READ`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Volume {
     pub letter: u8,
     pub protection: u8,
+}
+
+impl Volume {
+    /// Item 460: the property of this volume could not be read and no earlier value is known (the encoding is
+    /// unchanged; the property's defined values are 0 to 8, so the value 255 is reserved for this).
+    pub const NOT_READ: u8 = u8::MAX;
 }
 
 impl Wire for Volume {

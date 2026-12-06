@@ -486,6 +486,10 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
                     letter: b'D',
                     protection: 9,
                 },
+                Volume {
+                    letter: b'E',
+                    protection: Volume::NOT_READ,
+                },
             ]),
             wsl: None,
             displays: None,
@@ -495,6 +499,8 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
     assert_eq!(merged.get("game_mode"), Some("on"));
     assert_eq!(merged.get("bitlocker.c"), Some("on"));
     assert_eq!(merged.get("bitlocker.d"), Some("code 9"));
+    // Item 460: a volume the agent could not read is not known.
+    assert_eq!(merged.get("bitlocker.e"), Some("not known"));
     assert_eq!(merged.get("not_available.game_mode"), None);
     assert_eq!(merged.get("not_available.bitlocker"), None);
     assert_eq!(merged.get("cpu.name"), Some("x"));

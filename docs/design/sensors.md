@@ -1727,8 +1727,11 @@ reported, "after" the same register image decoded by the corrected table (golden
   - PATH hygiene: machine PATH directories writable by non-admins (D8; the staged
     `fix-path-acl.ps1` of M0b.4 protects one).
   - Agent (A): BitLocker protection per volume from the shell property `System.Volume.BitLockerProtection` through a
-    minimal `IPropertyStore` COM vtable (`Win32_EncryptableVolume` needs admin); the `.wslconfig` hash, which lives in
-    the user profile *(placement confirmed at M2b)*.
+    minimal `IPropertyStore` COM vtable (`Win32_EncryptableVolume` needs admin), each volume read on its own: a
+    volume whose read fails keeps the value last sent for it, or is sent as not read (protection 255, the wire's
+    `Volume::NOT_READ`, which the inventory writes `not known`), and the others keep their states (item 460; one
+    failing volume lost every volume's state); the `.wslconfig` hash, which lives in the user profile *(placement
+    confirmed at M2b)*.
 - Snapshots are taken at start, at resume, hourly and on device-change events and stored as inventory snapshots.
 - Change events (M7a): BIOS version and date, microcode; configured memory speed and voltage (EXPO); GPU BAR size; GPU
   driver and Adrenalin version; chipset and amd3dvcache drivers; Windows build, power plan, HAGS, VBS/HVCI; pagefile

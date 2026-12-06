@@ -264,15 +264,26 @@ fn listed_now(cache: &mut Option<Children>, fg: &ForegroundProcess, reread: bool
     }
 }
 
-/// The volumes of a BitLocker read: volumes whose property is empty (not BitLocker-capable) or outside 0-255 are
-/// left out.
-pub fn volumes(read: &[(u8, Option<i64>)]) -> Vec<Volume> {
+/// The volumes of a BitLocker read (`None`: that volume's read failed): volumes whose property is empty (not
+/// BitLocker-capable) or outside 0-254 are left out. Item 460 (review 447, D3-02): a volume whose read failed keeps
+/// the value `last` sent for it, or reads [`Volume::NOT_READ`] ("not known") without one; the others keep their
+/// own (one failing volume lost every volume's state, the system volume's included).
+pub fn volumes(read: &[(u8, Option<Option<i64>>)], last: Option<&[Volume]>) -> Vec<Volume> {
     read.iter()
-        .filter_map(|&(letter, state)| {
-            Some(Volume {
+        .filter_map(|&(letter, state)| match state {
+            Some(value) => Some(Volume {
                 letter,
-                protection: u8::try_from(state?).ok()?,
-            })
+                protection: u8::try_from(value?)
+                    .ok()
+                    .filter(|p| *p != Volume::NOT_READ)?,
+            }),
+            None => Some(
+                last.and_then(|l| l.iter().find(|v| v.letter == letter).copied())
+                    .unwrap_or(Volume {
+                        letter,
+                        protection: Volume::NOT_READ,
+                    }),
+            ),
         })
         .collect()
 }
@@ -502,7 +513,11 @@ impl Source for SessionSource {
             && self.bitlocker.due(now)
             && let Ok(read) = perfy_win::shellprop::bitlocker_protection()
         {
-            let current = volumes(&read);
+            let read: Vec<(u8, Option<Option<i64>>)> = read
+                .iter()
+                .map(|(letter, state)| (*letter, state.as_ref().ok().copied()))
+                .collect();
+            let current = volumes(&read, self.sent_bitlocker.as_deref());
             if self.sent_bitlocker.as_ref() != Some(&current) {
                 out.push(AgentMessage::BitLocker(current.clone()));
                 self.sent_bitlocker = Some(current);
@@ -915,15 +930,39 @@ mod tests {
         );
     }
 
+    /// Item 460: a volume whose read failed keeps the value last sent for it, or reads "not read" without one; the
+    /// other volumes keep their own.
+    #[test]
+    fn a_volume_whose_read_failed_keeps_its_last_value_and_the_others_theirs() {
+        let v = |letter: u8, protection: u8| Volume { letter, protection };
+        let read = [(b'C', Some(Some(1))), (b'D', None), (b'E', None)];
+        assert_eq!(
+            volumes(&read, Some(&[v(b'C', 2), v(b'D', 1)])),
+            vec![v(b'C', 1), v(b'D', 1), v(b'E', Volume::NOT_READ)]
+        );
+        assert_eq!(
+            volumes(&read, None),
+            vec![
+                v(b'C', 1),
+                v(b'D', Volume::NOT_READ),
+                v(b'E', Volume::NOT_READ)
+            ]
+        );
+    }
+
     #[test]
     fn empty_and_out_of_range_protection_values_are_left_out() {
         assert_eq!(
-            volumes(&[
-                (b'C', Some(1)),
-                (b'D', None),
-                (b'E', Some(300)),
-                (b'F', Some(2))
-            ]),
+            volumes(
+                &[
+                    (b'C', Some(Some(1))),
+                    (b'D', Some(None)),
+                    (b'E', Some(Some(300))),
+                    (b'F', Some(Some(2))),
+                    (b'G', Some(Some(255)))
+                ],
+                None
+            ),
             vec![
                 Volume {
                     letter: b'C',

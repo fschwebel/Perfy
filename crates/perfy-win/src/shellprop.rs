@@ -190,7 +190,9 @@ pub fn fixed_drive_letters() -> Vec<u8> {
         .collect()
 }
 
-fn read_all(letters: &[u8]) -> Result<Vec<(u8, Option<i64>)>> {
+/// The protection value of each volume of `letters`, each with its own result (item 460: one volume whose read
+/// failed lost the states of every volume); `Err` when the property key or COM cannot be set up.
+fn read_all(letters: &[u8]) -> Result<Vec<(u8, Result<Option<i64>>)>> {
     let api = api()?;
     // SAFETY: first COM call of this (new) thread; reserved pointer null.
     let hr = unsafe { (api.co_initialize_ex)(std::ptr::null(), COINIT_APARTMENTTHREADED) };
@@ -207,22 +209,23 @@ fn read_all(letters: &[u8]) -> Result<Vec<(u8, Option<i64>)>> {
     let result = if hr < 0 {
         Err(Error::hr("PSGetPropertyKeyFromName", hr))
     } else {
-        letters
+        Ok(letters
             .iter()
             .map(|&letter| {
                 let root = format!("{}:\\", char::from(letter));
-                protection(&api, &key, &root).map(|p| (letter, p))
+                (letter, protection(&api, &key, &root))
             })
-            .collect()
+            .collect())
     };
     // SAFETY: balances the successful CoInitializeEx of this thread.
     unsafe { (api.co_uninitialize)() };
     result
 }
 
-/// The raw `System.Volume.BitLockerProtection` value of each fixed volume, in drive-letter order (`None`: the
-/// property is empty for that volume). Runs on a thread of its own (a single-threaded COM apartment).
-pub fn bitlocker_protection() -> Result<Vec<(u8, Option<i64>)>> {
+/// The raw `System.Volume.BitLockerProtection` value of each fixed volume, in drive-letter order, each with its own
+/// result (`Ok(None)`: the property is empty for that volume; `Err`: that volume's read failed, item 460). Runs on a
+/// thread of its own (a single-threaded COM apartment).
+pub fn bitlocker_protection() -> Result<Vec<(u8, Result<Option<i64>>)>> {
     let letters = fixed_drive_letters();
     std::thread::Builder::new()
         .name("perfy-shell-property".to_owned())
@@ -251,6 +254,7 @@ mod tests {
         let states = bitlocker_protection().unwrap();
         assert_eq!(states.iter().map(|(l, _)| *l).collect::<Vec<_>>(), letters);
         for (_, state) in states {
+            let state = state.unwrap();
             assert!(state.is_none_or(|v| (0..=255).contains(&v)), "{state:?}");
         }
     }

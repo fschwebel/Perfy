@@ -252,6 +252,12 @@ fn d1_names_bitlocker_only_when_a_volume_is_protected() {
         unknown.contains("If BitLocker protects a drive"),
         "{unknown}"
     );
+    // Item 460: a volume the agent could not read is not known, not off.
+    let one_not_known = older(&[("bitlocker.c", "off"), ("bitlocker.d", "not known")]);
+    assert!(
+        one_not_known.contains("If BitLocker protects a drive"),
+        "{one_not_known}"
+    );
     assert!(on.contains("often one-way"), "{on}");
 }
 
