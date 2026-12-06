@@ -409,21 +409,37 @@ filled by `perfy-collector` `ipc::records_wire`). Layout in §6.4.
 |---|---|---|
 | `QueryRecords` | groups (1 to 4) of `component` (u8: 1 drives, 2 network adapters, 3 processor and graphics cards) and `ids` (1 to 16 series ids, strictly increasing); at most 32 ids in all | any client; every id in the catalogue (`UnknownSeries` otherwise, before any read); on the query pool, one of the caller's costly store reads, under the query timeout and its interrupt; reply `Records`, one entry per group in the order asked |
 
-- For each group the service finds when its component last changed: the newest inventory change event at or before
-  its clock whose key is one of the component's facts (`perfy_model::inventory`; the drives: `disk.count`,
-  `disk.<i>.{model,class,bus}`; the network adapters: `net.count`, `net.<i>.{entity,kind,physical,description,
-  speed_max}`; the processor and graphics cards: `cpu.{name,vendor,family,model,stepping}`, `gpu.count`,
-  `gpu.<i>.{device,kind,vram}`), reading the change events newest first, at most 100 000 (`perfy_store::record`; a
-  component not found among them is given the time of the oldest event read). Its record is the minute of
-  `[start, now)` whose sum of the group's minute means is the highest, `start` being the latest of that change, the
-  group's oldest sample and 366 days before the service's clock `now`: the minute buckets of the L1 tier (the stored
-  minute rollups, today's computed from the raw samples), a bucket counting when its samples cover at least 30 s,
-  and only minutes that start at or after `start`. One second of a burst weighs one second of its minute's mean, so
-  it never sets a record. The read goes one day of one series at a time (at most 32 series of 367 days), each step
-  checking the job's interrupt, so its work is bounded whatever the size of the store.
-- Each entry of the reply: `since` (option of the change's time; none when no change of the component is recorded)
-  and `record` (option of `at`, the minute's start, at or after `since`, and `mean`, the sum in the series' SI unit as
-  a finite f32, saturated). No field of the request is a time: the range comes from the service's clock and the store.
+- For each group the service finds when its component last changed: the newest inventory change event of the 366
+  days up to its clock whose key is one of the component's facts (`perfy_model::inventory`; the drives:
+  `disk.count`, `disk.<i>.{model,class,bus}`; the network adapters: `net.count`, `net.<i>.{entity,kind,physical,
+  description,speed_max}`; the processor and graphics cards: `cpu.{name,vendor,family,model,stepping}`,
+  `gpu.count`, `gpu.<i>.{device,kind,vram}`). An older change is none: the record never reads further back. The
+  events of those 366 days are read newest first through the `event_ts` index, at most 100 000 rows of any kind
+  (`perfy_store::record`; a component not found among them is given the time of the oldest row read). R479-F1: the
+  scan first filtered on `kind`, which no index holds, and walked every event row since the store began when a part
+  never changed; an index on `(kind, ts)` would have needed schema v3, which every earlier build refuses to open, for
+  a scan the 366 days already bound. Its record is the minute of `[start, now)` whose sum of the group's minute
+  means is the highest, `start` being the latest of that change, the group's oldest sample and 366 days before the
+  service's clock `now`: the minute buckets of the L1 tier (the stored minute rollups, today's computed from the raw
+  samples), a bucket counting when its samples cover at least 30 s, and only minutes that start at or after `start`.
+  One second of a burst weighs one second of its minute's mean, so it never sets a record. The read goes one day of
+  one series at a time (at most 32 series of 367 days), each step checking the job's interrupt, so its work is
+  bounded whatever the size of the store. A group whose minutes cannot be read (a series without its sample group, a
+  failed read) gets no record and a warning in the service log, and the other groups are answered (R479-F3); a read
+  stopped by the time-out ends the request.
+- Measured (release build, the development PC, 2026-12-06; `slow_bench_last_changes_on_two_years_of_events` and
+  `slow_bench_records_at_the_cap` in `perfy-store` `record_tests.rs`): over 1 476 620 events of two years (2 000 a
+  day, the daily notes and marks of two readers, and 20 inventory changes a day), for a part that never changed, the
+  change scan takes 18 ms median (p95 25 ms), against 185 ms for the former `kind` filter. A request at its cap, 32
+  series of 367 days of stored minute rollups, each run on a new connection, takes 1.0 to 1.2 s median (p95 1.3 s)
+  over the query time-out's 5 s: 11 744 day reads, of which the loads with their decode take 0.8 s and preparing
+  their statement again 40 ms, so the statement is not kept across the days (keeping it needs rusqlite's `cache`
+  feature, a new dependency, for 3 % of the time).
+- Each entry of the reply: `since` (option of the change's time; none when the component did not change in the 366
+  days) and `record` (option of `at`, the minute's start, at or after `since`, and `mean`, the sum in the series' SI
+  unit as a finite f32, saturated). No field of the request is a time: the range comes from the service's clock and
+  the store. The reply tells any client the UI pipe admits (§6.1: the reader SIDs, SYSTEM and Administrators) when
+  each part last changed, as the inventory changes among the `Timeline` and `Sessions` events already do.
 - A window of protocol 9 connected to a service of protocol 2 to 8 (§2.3) gets `Unsupported` for it and keeps the
   stepped top of its tiles ([ui.md](ui.md), TILE-TOP); the window asks it only while Now is shown, at most every
   30 s and otherwise every 5 minutes, and a time-out is not asked again.

@@ -61,6 +61,22 @@ impl fmt::Display for ViewError {
 
 impl std::error::Error for ViewError {}
 
+impl ViewError {
+    /// Whether the read stopped because its job's caller gave up ([`crate::interrupt`]): the job's interrupt is set, or
+    /// the error is that of an interrupted statement.
+    pub fn is_interrupt(&self) -> bool {
+        let sqlite = match self {
+            ViewError::Interrupted => return true,
+            ViewError::Db(DbError::Sqlite(e))
+            | ViewError::Read(ReadError::Sqlite(e))
+            | ViewError::Query(QueryError::Sqlite(e))
+            | ViewError::Query(QueryError::Read(ReadError::Sqlite(e))) => Some(e),
+            _ => None,
+        };
+        crate::interrupt::interrupted() || sqlite.is_some_and(crate::interrupt::is_interrupt)
+    }
+}
+
 impl From<DbError> for ViewError {
     fn from(e: DbError) -> Self {
         ViewError::Db(e)
@@ -691,6 +707,37 @@ mod tests {
             1,
             "one sealed block"
         );
+    }
+
+    /// R479-F3: an interrupted read is told from any other failure, however it is wrapped, and every error of a job
+    /// whose caller gave up is one.
+    #[test]
+    fn an_interrupted_read_is_told_from_other_failures() {
+        let interrupted = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            )
+        };
+        for e in [
+            ViewError::Interrupted,
+            ViewError::Db(DbError::Sqlite(interrupted())),
+            ViewError::Read(ReadError::Sqlite(interrupted())),
+            ViewError::Query(QueryError::Sqlite(interrupted())),
+            ViewError::Query(QueryError::Read(ReadError::Sqlite(interrupted()))),
+        ] {
+            assert!(e.is_interrupt(), "{e}");
+        }
+        let unknown = || ViewError::Read(ReadError::UnknownSeries(SeriesId(9)));
+        let busy = ViewError::Db(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )));
+        assert!(!unknown().is_interrupt());
+        assert!(!busy.is_interrupt());
+        let job = crate::interrupt::Interrupt::new();
+        job.interrupt();
+        assert!(crate::interrupt::scope(&job, || unknown().is_interrupt()));
     }
 
     /// T3-F01: inside an interrupt scope, an interrupt from another thread stops the view's running

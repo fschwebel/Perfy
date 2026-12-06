@@ -310,3 +310,305 @@ fn bad_ranges_and_unknown_series_are_errors() {
         Err(QueryError::Read(_))
     ));
 }
+
+/// Inserts `n` event rows of `kind` from `from` (µs), one every `step` µs, with a payload `data` (rows of a kind other
+/// than an inventory change are never decoded by [`last_changes`]).
+fn rows(conn: &rusqlite::Connection, kind: i64, (from, step): (i64, i64), n: i64, data: &[u8]) {
+    let tx = conn.unchecked_transaction().expect("transaction");
+    {
+        let mut st = tx
+            .prepare("INSERT INTO event (ts, kind, data) VALUES (?1, ?2, ?3)")
+            .expect("insert");
+        for i in 0..n {
+            st.execute((from + i * step, kind, data)).expect("row");
+        }
+    }
+    tx.commit().expect("commit");
+}
+
+const MARK: i64 = EventKind::Mark as i64;
+
+/// R479-F1: a change older than the 366 days a record reads is no change: the record would start there anyway.
+#[test]
+fn only_the_changes_of_the_last_366_days_are_read() {
+    let dir = TestDir::new("record-span");
+    let (w, _) = fixture(dir.path(), policy());
+    let now = BASE + 800 * DAY;
+    change(&w, now - 400 * DAY, "disk.0.model");
+    change(&w, now - 300 * DAY, "net.0.entity");
+    let sets: [&[&str]; 2] = [&DRIVE_FIELDS, &ADAPTER_FIELDS];
+    assert_eq!(
+        last_changes(w.connection(), &sets, ts(now)).expect("changes"),
+        [None, Some(ts(now - 300 * DAY))]
+    );
+}
+
+/// R479-F4: a scan that reads its cap of rows (of any kind) gives each part it did not find the time of the oldest
+/// row read; a part found within keeps its own time.
+#[test]
+fn a_scan_at_its_cap_dates_the_parts_it_did_not_find_at_the_oldest_row_read() {
+    let dir = TestDir::new("record-cap");
+    let (w, _) = fixture(dir.path(), policy());
+    // A drive change, then ten marks one hour apart, then an adapter change among the newest rows.
+    change(&w, BASE, "disk.0.model");
+    rows(w.connection(), MARK, (BASE + HOUR, HOUR), 10, b"\x00");
+    change(&w, BASE + 10 * HOUR + 30 * MINUTE, "net.0.kind");
+    let sets: [&[&str]; 3] = [&DRIVE_FIELDS, &ADAPTER_FIELDS, &PROCESSOR_GPU_FIELDS];
+    let at = ts(BASE + DAY);
+    // Five rows: the adapter change and the marks of hours 10, 9, 8 and 7.
+    assert_eq!(
+        last_changes_within(w.connection(), &sets, at, 5).expect("changes"),
+        [
+            Some(ts(BASE + 7 * HOUR)),
+            Some(ts(BASE + 10 * HOUR + 30 * MINUTE)),
+            Some(ts(BASE + 7 * HOUR))
+        ]
+    );
+    // With room for every row, the drive's own change and no processor change.
+    assert_eq!(
+        last_changes(w.connection(), &sets, at).expect("changes"),
+        [
+            Some(ts(BASE)),
+            Some(ts(BASE + 10 * HOUR + 30 * MINUTE)),
+            None
+        ]
+    );
+}
+
+/// R479-F4: a scan whose caller gave up stops with the interrupt error.
+#[test]
+fn an_interrupted_change_scan_stops() {
+    let dir = TestDir::new("record-scan-interrupt");
+    let (w, _) = fixture(dir.path(), policy());
+    rows(w.connection(), MARK, (BASE, SECOND), 5000, b"\x00");
+    let job = crate::interrupt::Interrupt::new();
+    job.interrupt();
+    let sets: [&[&str]; 1] = [&DRIVE_FIELDS];
+    let r = crate::interrupt::scope(&job, || last_changes(w.connection(), &sets, ts(BASE + DAY)));
+    match r {
+        Err(e) => assert!(crate::interrupt::is_interrupt(&e), "{e}"),
+        Ok(found) => panic!("not interrupted: {found:?}"),
+    }
+}
+
+/// R479-F1: the scan walks the `event_ts` index backwards between both ends of its 366 days, with no sort (the former
+/// statement had only the upper end, so it walked every event since the store began).
+#[test]
+fn the_change_scan_reads_the_time_index_newest_first() {
+    let dir = TestDir::new("record-plan");
+    let (w, _) = fixture(dir.path(), policy());
+    let plan = crate::testutil::query_plan(w.connection(), CHANGES_SQL).join("\n");
+    assert!(
+        plan.contains("USING INDEX event_ts (ts>? AND ts<?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+/// Median and p95 (nearest rank) of `times`, ms.
+fn median_p95(mut times: Vec<std::time::Duration>) -> (f64, f64) {
+    times.sort_unstable();
+    let rank = |q: usize| times[((q * times.len()).div_ceil(100)).max(1) - 1];
+    (rank(50).as_secs_f64() * 1e3, rank(95).as_secs_f64() * 1e3)
+}
+
+/// R479-F1 bench: two years of events at 2 000 a day (the notes' and marks' daily cap of two readers, with 20
+/// inventory changes a day of the adapters only), for a part that never changed: the bounded scan against the former
+/// statement, which filtered on `kind` without an index and walked every event row. Numbers only; an optimized build
+/// gives the meaningful ones (bench_tests.rs).
+#[test]
+fn slow_bench_last_changes_on_two_years_of_events() {
+    let dir = TestDir::new("record-bench-changes");
+    let (w, _) = fixture(dir.path(), policy());
+    let days = 731;
+    let first = BASE;
+    let per_day = 2_000;
+    rows(
+        w.connection(),
+        MARK,
+        (first, DAY / per_day),
+        days * per_day,
+        b"\x00\x01\x02\x03",
+    );
+    let net = Event::InventoryChange {
+        ts: ts(first),
+        key: "net.0.alias".to_owned(),
+        old: Some("a".to_owned()),
+        new: Some("b".to_owned()),
+    }
+    .payload();
+    rows(
+        w.connection(),
+        EventKind::InventoryChange as i64,
+        (first + 7, DAY / 20),
+        days * 20,
+        &net,
+    );
+    let now = ts(first + days * DAY);
+    let sets: [&[&str]; 1] = [&DRIVE_FIELDS];
+    let runs = 5;
+    let bounded: Vec<_> = (0..runs)
+        .map(|_| {
+            let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly)
+                .expect("reader");
+            let started = std::time::Instant::now();
+            let found = last_changes(&conn, &sets, now).expect("changes");
+            let took = started.elapsed();
+            // The cap is reached within the 366 days: the drives are dated at the oldest row read.
+            assert!(found[0].is_some_and(|t| t <= now), "{found:?}");
+            took
+        })
+        .collect();
+    let former: Vec<_> = (0..runs)
+        .map(|_| {
+            let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly)
+                .expect("reader");
+            let started = std::time::Instant::now();
+            let mut st = conn
+                .prepare(
+                    "SELECT ts, coalesce(data, x'') FROM event WHERE kind = ?1 AND ts <= ?2 \
+                     ORDER BY ts DESC, id DESC LIMIT ?3",
+                )
+                .expect("former statement");
+            let mut q = st
+                .query((EventKind::InventoryChange as i64, now.micros(), 100_000i64))
+                .expect("query");
+            let mut n = 0u64;
+            while q.next().expect("row").is_some() {
+                n += 1;
+            }
+            assert!(n > 0);
+            started.elapsed()
+        })
+        .collect();
+    let (bm, bp) = median_p95(bounded);
+    let (fm, fp) = median_p95(former);
+    println!(
+        "BENCH last_changes, {} events over {days} days, a part never changed ({runs} runs, {} build): bounded \
+         median {bm:.1} ms, p95 {bp:.1} ms; former kind filter median {fm:.1} ms, p95 {fp:.1} ms",
+        days * (per_day + 20),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
+}
+
+/// A day of minute rollups of `series` with varied values (a realistic decode, not constant columns).
+fn varied_day(seed: i64) -> Rollup {
+    let rows = (0..Level::L1.rows() as i64)
+        .map(|m| {
+            let v = (seed * 7_919 + m * 104_729) % 1_000_000;
+            let spread = (m * 31 + seed) % 5_000;
+            RollupRow {
+                count: 60,
+                min: v,
+                max: v + spread,
+                sum: i128::from(v) * 60 + i128::from(spread) * 30,
+                p95: v + spread,
+                n_hot: 0,
+                hist: Vec::new(),
+            }
+        })
+        .collect();
+    Rollup {
+        level: Level::L1,
+        params: RollupParams::default(),
+        rows,
+    }
+}
+
+/// R479-F2 bench: a request at its cap, 32 series of 367 days of stored minute rollups (11 744 day reads), each run
+/// on a new connection and a new snapshot memo (no statement or page cache of an earlier run). Numbers only.
+#[test]
+fn slow_bench_records_at_the_cap() {
+    let dir = TestDir::new("record-bench-cap");
+    let (mut w, _) = fixture(dir.path(), policy());
+    let ids: Vec<SeriesId> = (0..32)
+        .map(|i| {
+            w.register_series(
+                &crate::testutil::desc(&format!("bench.s{i}"), 1.0),
+                GroupId(1),
+                ts(BASE),
+            )
+            .expect("series")
+        })
+        .collect();
+    let days = 367;
+    let first = BASE - (days - 1) * DAY;
+    {
+        let tx = w.connection().unchecked_transaction().expect("transaction");
+        for (s, id) in ids.iter().enumerate() {
+            for d in 0..days {
+                crate::rollup::store(
+                    &tx,
+                    *id,
+                    ts(first + d * DAY),
+                    &varied_day(s as i64 * 1000 + d),
+                )
+                .expect("rollup");
+            }
+        }
+        tx.execute(
+            "INSERT INTO job_state (name, done_until) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET done_until = excluded.done_until",
+            (crate::jobs::ROLLUP_KEY, BASE + DAY),
+        )
+        .expect("rollup mark");
+        tx.commit().expect("commit");
+    }
+    let runs = 5;
+    let times: Vec<_> = (0..runs)
+        .map(|_| {
+            let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly)
+                .expect("reader");
+            let started = std::time::Instant::now();
+            let r = minute_record(
+                &conn,
+                None,
+                &SnapshotMemo::default(),
+                &ids,
+                ts(first),
+                ts(BASE + DAY),
+            )
+            .expect("record");
+            let took = started.elapsed();
+            assert!(r.is_some());
+            took
+        })
+        .collect();
+    let (m, p) = median_p95(times);
+    // Where the time goes: the statement of each day read, prepared again, and the loads with their decode.
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("reader");
+    let reads = ids.len() as i64 * days;
+    let started = std::time::Instant::now();
+    for _ in 0..reads {
+        drop(
+            conn.prepare(
+                "SELECT id, day, data FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 \
+                 AND day < ?4 ORDER BY day",
+            )
+            .expect("statement"),
+        );
+    }
+    let prepared = started.elapsed().as_secs_f64() * 1e3;
+    let started = std::time::Instant::now();
+    for id in &ids {
+        for d in 0..days {
+            let day = first + d * DAY;
+            crate::rollup::load(&conn, *id, Level::L1, ts(day), ts(day + DAY)).expect("load");
+        }
+    }
+    let loaded = started.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "BENCH minute_record at the cap, 32 series x {days} days of stored rollups ({runs} runs, new connection \
+         each, {} build): median {m:.0} ms, p95 {p:.0} ms; of which {reads} statements prepared {prepared:.0} ms, \
+         {reads} loads with their decode {loaded:.0} ms",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
+}

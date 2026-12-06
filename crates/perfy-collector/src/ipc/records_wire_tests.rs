@@ -103,7 +103,7 @@ fn each_group_has_the_record_of_its_component_since_its_last_change() {
         ],
     };
     let now = Timestamp::from_secs(T0 + 1200);
-    let r = records(&db, &shared, &q, now).expect("records");
+    let r = records(&db, &shared, &q, now, &crate::logging::null()).expect("records");
     let changed = Timestamp::from_secs(T0 + 600);
     assert_eq!(
         r.groups,
@@ -156,7 +156,7 @@ fn a_clock_before_the_data_gives_no_record() {
         Timestamp::from_secs(T0 - 60),
         Timestamp::from_micros(i64::MIN),
     ] {
-        let r = records(&db, &shared, &q, now).expect("records");
+        let r = records(&db, &shared, &q, now, &crate::logging::null()).expect("records");
         assert_eq!(
             r.groups,
             [GroupRecord {
@@ -176,6 +176,94 @@ fn a_series_outside_the_catalogue_is_refused() {
     let q = RecordsQuery {
         groups: vec![group(Component::Drives, &[disk, SeriesId(9_999)])],
     };
-    let refusal = records(&db, &shared, &q, Timestamp::from_secs(T0 + 1200)).expect_err("refused");
+    let refusal = records(
+        &db,
+        &shared,
+        &q,
+        Timestamp::from_secs(T0 + 1200),
+        &crate::logging::null(),
+    )
+    .expect_err("refused");
     assert_eq!(refusal.0, ErrorCode::UnknownSeries, "{}", refusal.1);
+}
+
+/// R479-F3: one group whose minutes cannot be read (here a series whose sample group is gone) gets no record and a
+/// warning in the log; the other groups are answered, and so is that group's change.
+#[test]
+fn a_group_that_cannot_be_read_gets_no_record_and_the_others_are_answered() {
+    let dir = TestDir::new("records-wire-one-fails");
+    let (db, disk, net) = store(&dir);
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    conn.execute_batch("PRAGMA foreign_keys = OFF")
+        .expect("foreign keys off");
+    conn.execute(
+        "UPDATE series SET sample_group = 999 WHERE id = ?1",
+        [i64::from(disk.0)],
+    )
+    .expect("a series without its group");
+    drop(conn);
+    let memory = perfy_model::log::Memory::default();
+    let log = crate::logging::null();
+    log.set_level(perfy_model::log::Level::Warn);
+    log.add_target(
+        Box::new(memory.clone()),
+        perfy_model::log::Level::Warn,
+        false,
+    );
+    let shared = Arc::new(SharedOpenBlock::new());
+    let q = RecordsQuery {
+        groups: vec![
+            group(Component::Drives, &[disk]),
+            group(Component::NetworkAdapters, &[net]),
+        ],
+    };
+    let r = records(&db, &shared, &q, Timestamp::from_secs(T0 + 1200), &log).expect("records");
+    assert_eq!(
+        r.groups,
+        [
+            GroupRecord {
+                since: Some(Timestamp::from_secs(T0 + 600)),
+                record: None,
+            },
+            GroupRecord {
+                since: None,
+                record: Some(MinuteRecord {
+                    at: Timestamp::from_secs(T0 + 300),
+                    mean: 500.0,
+                }),
+            },
+        ]
+    );
+    let lines = memory.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("the record of a group of 1 series was not read"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+/// R479-F3: a read stopped by the request's time-out is the request's error, not a group without a record.
+#[test]
+fn a_timed_out_read_is_the_requests_error() {
+    let dir = TestDir::new("records-wire-interrupted");
+    let (db, disk, _) = store(&dir);
+    let shared = Arc::new(SharedOpenBlock::new());
+    let q = RecordsQuery {
+        groups: vec![group(Component::Drives, &[disk])],
+    };
+    let job = perfy_store::interrupt::Interrupt::new();
+    job.interrupt();
+    let answer = perfy_store::interrupt::scope(&job, || {
+        records(
+            &db,
+            &shared,
+            &q,
+            Timestamp::from_secs(T0 + 1200),
+            &crate::logging::null(),
+        )
+    });
+    assert!(answer.is_err(), "{answer:?}");
 }

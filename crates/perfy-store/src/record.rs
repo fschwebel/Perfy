@@ -2,7 +2,8 @@
 //! up minute by minute, since a component of the machine last changed, as its inventory change events tell.
 //!
 //! - [`last_changes`]: for each set of inventory fields (`perfy_model::inventory::in_fields`), the time of the newest
-//!   `InventoryChange` event of one of them, reading the events newest first, at most [`MAX_CHANGE_SCAN`] of them.
+//!   `InventoryChange` event of one of them in the last [`MAX_SPAN_US`], reading the events of that span newest first
+//!   through the `event_ts` index, at most [`MAX_CHANGE_SCAN`] rows.
 //! - [`minute_record`]: the minute whose summed mean is the highest over a range, from the 1-minute rollup buckets
 //!   (L1: the stored rollups of past days, today's buckets computed from the raw samples, as the L1 tier of a query
 //!   gives them). A bucket counts only when its samples cover at least [`MIN_COVER_US`] of the minute, so that one
@@ -21,10 +22,15 @@ use perfy_model::inventory;
 use perfy_model::time::Timestamp;
 use rusqlite::Connection;
 
-/// The most inventory change events [`last_changes`] reads, newest first, before it stops. A set of fields without a
-/// change among them is given the time of the oldest event read: its component changed at that time or before, so
-/// a record since then is one of a component that did not change.
+/// The most event rows (of any kind) [`last_changes`] reads, newest first, before it stops. A set of fields without a
+/// change among them is given the time of the oldest row read: its component changed at that time or before, so a
+/// record since then is one of a component that did not change.
 pub const MAX_CHANGE_SCAN: usize = 100_000;
+
+/// [`last_changes`]'s statement: the events of a time range, newest first, through the `event_ts` index (R479-F1: a
+/// filter on `kind`, which no index holds, walked every event since the store began when a part never changed).
+pub(crate) const CHANGES_SQL: &str = "SELECT ts, kind, data FROM event WHERE ts >= ?1 AND ts <= ?2 \
+                                      ORDER BY ts DESC, id DESC LIMIT ?3";
 
 /// The least time a minute bucket's samples must cover (its sample count times the series' sampling period) to count
 /// in [`minute_record`]: half the minute.
@@ -40,25 +46,34 @@ pub const MAX_IDS: usize = 64;
 const CHECK_EVERY: usize = 1024;
 
 /// For each of `sets` (inventory fields as `perfy_model::inventory::in_fields` reads them), the time of the newest
-/// `InventoryChange` event at or before `at` whose key is one of its fields; `None` when the events hold none. Reads
-/// the change events newest first, at most [`MAX_CHANGE_SCAN`], and stops once every set has its time; events that
-/// do not decode are skipped.
+/// `InventoryChange` event of the last [`MAX_SPAN_US`] up to `at` whose key is one of its fields; `None` when those
+/// events hold none. An older change does not matter: [`minute_record`] never reads further back. Reads the events of
+/// that span newest first through the `event_ts` index, at most [`MAX_CHANGE_SCAN`] rows of any kind, and stops once
+/// every set has its time; events that do not decode are skipped.
 pub fn last_changes(
     conn: &Connection,
     sets: &[&[&str]],
     at: Timestamp,
 ) -> rusqlite::Result<Vec<Option<Timestamp>>> {
+    last_changes_within(conn, sets, at, MAX_CHANGE_SCAN)
+}
+
+/// [`last_changes`] reading at most `cap` rows.
+pub(crate) fn last_changes_within(
+    conn: &Connection,
+    sets: &[&[&str]],
+    at: Timestamp,
+    cap: usize,
+) -> rusqlite::Result<Vec<Option<Timestamp>>> {
     let mut found: Vec<Option<Timestamp>> = vec![None; sets.len()];
     if sets.is_empty() {
         return Ok(found);
     }
-    let kind = EventKind::InventoryChange as i64;
-    let mut st = conn.prepare(
-        "SELECT ts, coalesce(data, x'') FROM event WHERE kind = ?1 AND ts <= ?2 \
-         ORDER BY ts DESC, id DESC LIMIT ?3",
-    )?;
-    let limit = i64::try_from(MAX_CHANGE_SCAN).unwrap_or(i64::MAX);
-    let mut rows = st.query((kind, at.micros(), limit))?;
+    let change = EventKind::InventoryChange as i64;
+    let mut st = conn.prepare(CHANGES_SQL)?;
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+    let from = at.micros().saturating_sub(MAX_SPAN_US);
+    let mut rows = st.query((from, at.micros(), limit))?;
     let mut read = 0usize;
     let mut oldest = None;
     while let Some(row) = rows.next()? {
@@ -68,8 +83,11 @@ pub fn last_changes(
         read = read.saturating_add(1);
         let ts: i64 = row.get(0)?;
         oldest = Some(Timestamp::from_micros(ts));
-        let data: Vec<u8> = row.get(1)?;
-        let Ok(Event::InventoryChange { key, .. }) = Event::decode(ts, kind, &data) else {
+        if row.get::<_, i64>(1)? != change {
+            continue;
+        }
+        let data: Vec<u8> = row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default();
+        let Ok(Event::InventoryChange { key, .. }) = Event::decode(ts, change, &data) else {
             continue;
         };
         for (slot, fields) in found.iter_mut().zip(sets) {
@@ -81,7 +99,7 @@ pub fn last_changes(
             return Ok(found);
         }
     }
-    if read >= MAX_CHANGE_SCAN {
+    if read >= cap {
         for slot in found.iter_mut().filter(|s| s.is_none()) {
             *slot = oldest;
         }

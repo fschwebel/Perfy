@@ -12,6 +12,7 @@
 use super::handlers::{Refusal, internal, open_shared};
 use perfy_model::identity::SeriesId;
 use perfy_model::inventory::{ADAPTER_FIELDS, DRIVE_FIELDS, PROCESSOR_GPU_FIELDS};
+use perfy_model::log::Logger;
 use perfy_model::time::Timestamp;
 use perfy_store::query::{QUERY_MAX, QUERY_MIN};
 use perfy_store::record::MAX_SPAN_US;
@@ -40,12 +41,15 @@ fn f32_of(v: f64) -> f32 {
     }
 }
 
-/// The `Records` reply to `q` as of `now`.
+/// The `Records` reply to `q` as of `now`. A group whose minutes cannot be read (a series without its sample group, a
+/// failed read) gets no record, and `log` says why, while the other groups are answered (R479-F3, AGENTS.md section
+/// 15); a read stopped by the request's time-out is the request's error.
 pub fn records(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     q: &RecordsQuery,
     now: Timestamp,
+    log: &Logger,
 ) -> Result<Records, Refusal> {
     let view = open_shared(db, shared)?;
     let first: BTreeMap<SeriesId, Option<Timestamp>> = view
@@ -83,8 +87,20 @@ pub fn records(
             .max()
             .unwrap_or(oldest);
         let record = if start < now {
-            view.minute_record(&group.ids, start, now)
-                .map_err(internal)?
+            match view.minute_record(&group.ids, start, now) {
+                Ok(record) => record,
+                Err(e) if e.is_interrupt() => return Err(internal(e)),
+                Err(e) => {
+                    log.warn(
+                        "records",
+                        &format!(
+                            "the record of a group of {} series was not read: {e}",
+                            group.ids.len()
+                        ),
+                    );
+                    None
+                }
+            }
         } else {
             None
         };

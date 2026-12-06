@@ -467,8 +467,9 @@ fn handle(
         // Protocol 9 (item 479, DEC-251): the records of Now's tiles, as of the store's clock.
         Request::QueryRecords(q) => {
             let (db, shared, now) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block), ctx.now());
+            let log = Arc::clone(&ctx.log);
             on_pool_capped(ctx, sid, move || {
-                super::records_wire::records(&db, &shared, &q, now).map(Reply::Records)
+                super::records_wire::records(&db, &shared, &q, now, &log).map(Reply::Records)
             })
         }
         Request::Compare(c) => {
