@@ -874,6 +874,14 @@ try {
         $script:cPolls = 0
         $w = Wait-PerfyHelperEvidence -Source pawnio -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -Read $lateHold
         Assert-That ([bool]$w.confirmed -and ($w.pawnio.held.Count -eq 1)) ('the re-enable step''s wait reads a hold written after the verified start: polls ' + $script:cPolls)
+        # Final review of items 472 and 473, finding 1: the helper restarts inside the window (a hold, an end, a new
+        # verified start); the new start restarts the window, so the hold it writes is read. Before, the window ran
+        # from the first start, the wait ended at the second poll, and the older hold was not this start's.
+        $pEnded = & $ev 1 'pawnio: Unavailable (Failed): the helper ended'
+        $restart = { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 2) { @($pRunning, $cAdmitted, $cRunning) } elseif ($script:cPolls -lt 3) { @($pRunning, $pEnded, $pHeld, $pRunning, $cAdmitted, $cRunning) } else { @($pHeld, $pRunning, $pEnded, $pHeld, $pRunning, $cAdmitted, $cRunning) } }
+        $script:cPolls = 0
+        $w = Wait-PerfyHelperEvidence -Source pawnio -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -Read $restart
+        Assert-That ([bool]$w.confirmed -and ($script:cPolls -eq 3) -and ($w.pawnio.held.Count -eq 1) -and ($w.pawnio.starts -eq 2)) ('a restart inside the hold window restarts it: polls ' + $script:cPolls + ', held ' + $w.pawnio.held.Count)
     }
     finally { & $module { param($v) $script:PawnioHoldMilliseconds = $v } $holdWas }
 
