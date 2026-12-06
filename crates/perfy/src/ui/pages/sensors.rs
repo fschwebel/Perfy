@@ -166,7 +166,7 @@ pub fn cost_name(row: &str, column: &str) -> String {
 }
 
 /// The note under the cost card: the broker's and the agent's rows are not in it.
-pub const COST_NOTE: &str = "The broker's and the agent's cost is not shown: the service stores process rows only \
+pub const COST_NOTE: &str = "The cost of the hardware sensors service and of the agent is not shown: the service stores process rows only \
      for the busiest processes of each second, so their CPU time and memory have no history to read.";
 
 /// The collector's cost figures, from its stored `self.cpu.time` series and the window's 15-minute ring of it.

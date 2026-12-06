@@ -2600,8 +2600,8 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   inputs") and its source's status (accessible as
   `<caption> status`); a value undefined without activity (a disk latency without operations, the frame values
   without frames) reads as a dash with the reason in its hover text and no warning (BC-302). A card whose source
-  delivers no fresh value names the reason (`broker not running`, `PawnIO not configured`, `no agent in this
-  session: start Perfy agent`, `no capture running`, `Frame timing is not installed`, `Hardware broker not installed`
+  delivers no fresh value names the reason (`hardware sensors service not running`, `PawnIO not configured`, `no agent in this
+  session: start Perfy agent`, `no capture running`, `Frame timing is not installed`, `Hardware sensors service not installed`
   for `pawnio` or `rmsdk` without a status entry, `not reported by this service` for another source without one). Two sources of one metric on one entity add the source to the label (`Tctl (rmsdk)`).
 - **Sensors & coverage with the vendor sources** (M5.12, `pages::sensors`, `ui::local`): an Agent card; when
   `Status` reports `NoAgentInSession`, a "Start Perfy agent" button starts `C:\Program Files\Perfy\perfy-agent.exe

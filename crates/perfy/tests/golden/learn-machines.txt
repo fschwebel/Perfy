@@ -35,7 +35,7 @@
 - 9.4 Two ways to sleep
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 On your PC, Perfy reads 19 sources.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
@@ -103,7 +103,7 @@ Its temperature limit in the same table is 95 degrees Celsius: the processor may
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware broker. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
+PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware sensors service. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
 
 1.3 3D V-Cache: the large cache and the CCDs
 An AMD processor with 3D V-Cache has an extra layer of level-3 cache, L3, stacked with a CCD, the die that holds its cores. A cache keeps recently used data next to the cores, so they wait less for the memory. A game whose working data fits in a large cache runs faster with it.
@@ -533,7 +533,7 @@ Perfy reads the model from the power capabilities that Windows reports, in its i
 - 9.3 What Perfy itself costs
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
   - The power at the wall: Perfy adds the power of the processor and of the graphics cards, an allowance for the rest of the PC, and the losses of the power supply chosen in Settings.
@@ -585,7 +585,7 @@ Its TjMax in the same table is 100 degrees Celsius.
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware broker. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
+PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware sensors service. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
 
 1.4 Performance cores, efficient cores and Thread Director
 ## Two kinds of core
@@ -915,7 +915,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
 - 9.3 What Perfy itself costs
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
   - The power at the wall: Perfy adds the power of the processor and of the graphics cards, an allowance for the rest of the PC, and the losses of the power supply chosen in Settings.
@@ -967,7 +967,7 @@ Its TjMax in the same table is 105 degrees Celsius.
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware broker. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
+PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware sensors service. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
 
 1.4 Performance cores, efficient cores and Thread Director
 ## Two kinds of core
@@ -1210,7 +1210,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
 - 9.3 What Perfy itself costs
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
   - The power at the wall: Perfy adds the power of the processor and of the graphics cards, an allowance for the rest of the PC, and the losses of the power supply chosen in Settings.
@@ -1262,7 +1262,7 @@ Its temperature limit in the same table is 95 degrees Celsius: the processor may
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware broker. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
+PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware sensors service. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
 
 1.6 Two threads on one core
 ## Cores and logical processors
@@ -1514,7 +1514,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
 - 9.3 What Perfy itself costs
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
   - The power at the wall: Perfy adds the power of the processor and of the graphics cards, an allowance for the rest of the PC, and the losses of the power supply chosen in Settings.
@@ -1566,7 +1566,7 @@ Its temperature limit in the same table is 95 degrees Celsius: the processor may
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware broker. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
+PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware sensors service. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
 
 1.3 3D V-Cache: the large cache and the CCDs
 An AMD processor with 3D V-Cache has an extra layer of level-3 cache, L3, stacked with a CCD, the die that holds its cores. A cache keeps recently used data next to the cores, so they wait less for the memory. A game whose working data fits in a large cache runs faster with it.
@@ -1801,7 +1801,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
 - 9.3 What Perfy itself costs
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
   - The power at the wall: Perfy adds the power of the processor and of the graphics cards, an allowance for the rest of the PC, and the losses of the power supply chosen in Settings.
@@ -1851,7 +1851,7 @@ Your processor does not run at one fixed clock. It raises its clock while it has
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware broker. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
+PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware sensors service. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
 
 1.3 3D V-Cache: the large cache and the CCDs
 An AMD processor with 3D V-Cache has an extra layer of level-3 cache, L3, stacked with a CCD, the die that holds its cores. A cache keeps recently used data next to the cores, so they wait less for the memory. A game whose working data fits in a large cache runs faster with it.
@@ -2105,7 +2105,7 @@ The "Perfy's own cost" card of About shows the service's measured cost against t
 - 9.4 Two ways to sleep
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 On your PC, Perfy reads 16 sources.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
@@ -2174,7 +2174,7 @@ Its TjMax in the same table is 100 degrees Celsius.
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware broker. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
+PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware sensors service. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
 
 1.4 Performance cores, efficient cores and Thread Director
 ## Two kinds of core
@@ -2685,7 +2685,7 @@ Perfy reads the model from the power capabilities that Windows reports, in its i
 - 9.3 What Perfy itself costs
 
 0.1 What Perfy measures, how often, and what it estimates
-Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware broker and a frame-timing tool give the others.
+Perfy reads the sensors and counters of your PC once per second: the load, clocks and power of the processor, the memory in use, the graphics cards, the drives and the network. Windows gives most of these readings; the graphics driver, Perfy's hardware sensors service and a frame-timing tool give the others.
 Each reading is stored with its time, so the Measurements page can show earlier periods. Each second also gets one label: what the PC was doing, and which part, if any, set the pace. The "Limited by" line names that part.
 Some values are estimates, worked out from other readings:
   - The power at the wall: Perfy adds the power of the processor and of the graphics cards, an allowance for the rest of the PC, and the losses of the power supply chosen in Settings.
@@ -2735,7 +2735,7 @@ Your processor does not run at one fixed clock. It raises its clock while it has
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware broker. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
+PPT, TDC, EDC and the temperature limit are read through AMD's Ryzen Master SDK, part of Perfy's optional hardware sensors service. The package power that Windows reports without it is a different measurement from PPT. Precision Boost Overdrive is a BIOS and Ryzen Master option that moves these limits; Perfy describes it and never changes it.
 
 1.3 3D V-Cache: the large cache and the CCDs
 An AMD processor with 3D V-Cache has an extra layer of level-3 cache, L3, stacked with a CCD, the die that holds its cores. A cache keeps recently used data next to the cores, so they wait less for the memory. A game whose working data fits in a large cache runs faster with it.

@@ -154,7 +154,7 @@ pub fn not_recorded_explanation(id: &str) -> String {
 /// starts the helper again.
 pub fn not_recorded_end(id: &str) -> String {
     format!(
-        "If Perfy still cannot record the stop when the Perfy broker service stops (for example when Windows \
+        "If Perfy still cannot record the stop when Perfy's hardware sensors service stops (for example when Windows \
          restarts), the stop ends and Perfy tries {} again when the service starts.",
         short(id)
     )
@@ -473,7 +473,7 @@ mod tests {
         );
         assert_eq!(
             not_recorded_end("rmsdk"),
-            "If Perfy still cannot record the stop when the Perfy broker service stops (for example when Windows \
+            "If Perfy still cannot record the stop when Perfy's hardware sensors service stops (for example when Windows \
              restarts), the stop ends and Perfy tries the Ryzen Master SDK again when the service starts."
         );
         assert!(

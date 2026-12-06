@@ -147,7 +147,11 @@ pub fn read_with(
     newest: impl FnOnce(&str) -> Result<Option<(u64, String)>, String>,
 ) -> ChipRead {
     let (pid, created) = match broker {
-        Err(why) => return ChipRead::NotRead(format!("the broker service was not queried: {why}")),
+        Err(why) => {
+            return ChipRead::NotRead(format!(
+                "the hardware sensors service was not queried: {why}"
+            ));
+        }
         Ok(None) => return ChipRead::NotLogged,
         Ok(Some(broker)) => broker,
     };
@@ -157,7 +161,9 @@ pub fn read_with(
         Ok(Some((ticks, _))) if ticks < created => ChipRead::NotLogged,
         Ok(Some((ticks, text))) => match (parse(&text), filetime(ticks)) {
             (Some(ids), Some(_)) => ChipRead::Logged { ids },
-            _ => ChipRead::NotRead("the newest event is not in the broker's form".to_owned()),
+            _ => ChipRead::NotRead(
+                "the newest event is not in the hardware sensors service's form".to_owned(),
+            ),
         },
     }
 }
@@ -220,9 +226,11 @@ fn running_broker() -> Result<Option<Broker>, String> {
     let entry = processes
         .iter()
         .find(|p| p.info.pid == u64::from(pid))
-        .ok_or_else(|| "the broker process is not in the process list".to_owned())?;
+        .ok_or_else(|| {
+            "the hardware sensors service's process is not in the process list".to_owned()
+        })?;
     let created = u64::try_from(entry.info.create_time)
-        .map_err(|_| "the broker process has no creation time".to_owned())?;
+        .map_err(|_| "the hardware sensors service's process has no creation time".to_owned())?;
     Ok(Some((pid, created)))
 }
 
@@ -243,12 +251,16 @@ pub fn read() -> ChipRead {
 pub fn line(read: &ChipRead) -> String {
     match read {
         ChipRead::Logged { ids } => format!(
-            "Super I/O chip IDs the broker read: at 0x2E {}; at 0x4E {} (from the Application log)",
+            "Super I/O chip IDs the hardware sensors service read: at 0x2E {}; at 0x4E {} (from the Application log)",
             ids.at_2e.text(),
             ids.at_4e.text()
         ),
-        ChipRead::NotLogged => "Super I/O chip IDs the broker read: not logged".to_owned(),
-        ChipRead::NotRead(why) => format!("Super I/O chip IDs the broker read: not read ({why})"),
+        ChipRead::NotLogged => {
+            "Super I/O chip IDs the hardware sensors service read: not logged".to_owned()
+        }
+        ChipRead::NotRead(why) => {
+            format!("Super I/O chip IDs the hardware sensors service read: not read ({why})")
+        }
     }
 }
 
@@ -349,7 +361,7 @@ mod tests {
         let line = line(&got);
         assert_eq!(
             line,
-            "Super I/O chip IDs the broker read: at 0x2E 0xD802; at 0x4E no chip answered (from the Application log)"
+            "Super I/O chip IDs the hardware sensors service read: at 0x2E 0xD802; at 0x4E no chip answered (from the Application log)"
         );
         assert!(!line.contains("20") && !line.contains("logged"), "{line}");
     }
@@ -390,7 +402,7 @@ mod tests {
         let not_read = |why: &str| ChipRead::NotRead(why.to_owned());
         assert_eq!(
             read_with(Err("access denied".to_owned()), never),
-            not_read("the broker service was not queried: access denied")
+            not_read("the hardware sensors service was not queried: access denied")
         );
         assert_eq!(
             read_with(Ok(Some((5, CREATED))), |_| Err("timed out".to_owned())),
@@ -398,11 +410,11 @@ mod tests {
         );
         assert_eq!(
             line(&ChipRead::NotLogged),
-            "Super I/O chip IDs the broker read: not logged"
+            "Super I/O chip IDs the hardware sensors service read: not logged"
         );
         assert_eq!(
             line(&not_read("the Application log was not read: timed out")),
-            "Super I/O chip IDs the broker read: not read (the Application log was not read: timed out)"
+            "Super I/O chip IDs the hardware sensors service read: not read (the Application log was not read: timed out)"
         );
     }
 
@@ -424,7 +436,10 @@ mod tests {
             let ChipRead::NotRead(why) = &got else {
                 panic!("{got:?}");
             };
-            assert_eq!(why, "the newest event is not in the broker's form");
+            assert_eq!(
+                why,
+                "the newest event is not in the hardware sensors service's form"
+            );
             let shown = line(&got);
             for part in ["evil", "jdoe", "Jdoe", "script", "secret", "\u{1b}"] {
                 assert!(!shown.contains(part), "{part}: {shown}");

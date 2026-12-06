@@ -132,10 +132,10 @@ of the two components; it installs without the SDK (PawnIO alone, an Intel PC am
    that has it.
 3. Paste the bootstrap into an elevated `pwsh -NoProfile` window. Expected duration: about 15 s. Msiexec takes about
    5 s, then the checks run. The step waits up to 20 s for the collector's start record and up to 90 s for its
-   connection to the broker; each wait ends as soon as its condition holds, normally at once. The step does not wait
+   connection to the hardware sensors service; each wait ends as soon as its condition holds, normally at once. The step does not wait
    for the agent (DEC-121, section 5.1).
 
-The step checks both services, the component folders and the collector's connection to the broker. Sensors &
+The step checks both services, the component folders and the collector's connection to the hardware sensors service. Sensors &
 coverage then shows the `rmsdk` and `pawnio` sources as Ok, and the PawnIO device row reads "closed to this account".
 
 ## 5. Upgrade
@@ -147,7 +147,7 @@ updater.
 
 ### 5.1 Staged upgrade
 
-Build a newer package and stage `msi-upgrade` (or `msi-upgrade-pawnio`) when the broker is installed, and
+Build a newer package and stage `msi-upgrade` (or `msi-upgrade-pawnio`) when the hardware sensors service is installed, and
 `msi-install` otherwise. Expected duration: about 15 s (DEC-121; msiexec about 5 s, then the checks). The upgrade
 closes the agent and the window. Windows restarts the agent when it can. The step does not wait for it and prints
 one line: either the agent was restarted, or opening Perfy starts it (in a window left open, **Start Perfy agent**
@@ -256,7 +256,7 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
 - Exit code 2: the result JSON `results\msi-<step>-<UTC>.json` names the failed precondition, and nothing was
   changed.
 - Exit code 1: the result JSON names the failed check, and `results\msi-<step>.log` is the verbose msiexec log.
-- A source shown as unavailable: About's Sources table and the component's row on Components give the reason, such as a missing component, a stopped broker
+- A source shown as unavailable: About's Sources table and the component's row on Components give the reason, such as a missing component, a stopped hardware sensors service
   or no agent in the session.
 - The next staged run removes staging folders older than 7 days.
 - A Windows Installer rollback policy (`DisableRollback`) refuses an install, an upgrade or a change ("Perfy is not

@@ -80,7 +80,7 @@ fn status(no_agent: bool) -> StatusReply {
                 "rmsdk",
                 SourceStatus::Unavailable {
                     reason: ReasonCode::BrokerNotRunning,
-                    detail: "the broker service is not installed".to_owned(),
+                    detail: "the hardware sensors service is not installed".to_owned(),
                 },
             ),
         ],
@@ -372,7 +372,9 @@ fn vendor_source_statuses_carry_their_reasons() {
             && !pawnio.contains("ExposedToNonAdmins"),
         "{pawnio}"
     );
-    assert!(value_of(&h, "rmsdk reason").starts_with("The Perfy broker service is not running"));
+    assert!(
+        value_of(&h, "rmsdk reason").starts_with("Perfy's hardware sensors service is not running")
+    );
     // Without System32 facts (the default fixed facts), Components says so under the GPU.
     let h = components(
         trace_source().with_status(status(true)),

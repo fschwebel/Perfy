@@ -1416,7 +1416,7 @@ fn broken_machine_status() -> StatusReply {
                 "rmsdk",
                 SourceStatus::Unavailable {
                     reason: ReasonCode::BrokerNotRunning,
-                    detail: "the broker service is not installed".to_owned(),
+                    detail: "the hardware sensors service is not installed".to_owned(),
                 },
             ),
             entry(
@@ -1448,7 +1448,7 @@ fn absent_sources_say_why_instead_of_empty_cells() {
         for (what, why) in [
             (
                 "Tctl, PPT, TDC, EDC and voltages",
-                "Ryzen Master SDK: broker not running".to_owned(),
+                "Ryzen Master SDK: hardware sensors service not running".to_owned(),
             ),
             (
                 "CCD temperatures",

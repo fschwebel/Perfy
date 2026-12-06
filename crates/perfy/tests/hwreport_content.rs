@@ -979,7 +979,7 @@ fn the_chip_ids_line_is_under_the_board_sensors_row() {
         .collect();
     assert!(
         lines.iter().any(|l| **l
-            == "  - Super I/O chip IDs the broker read: at 0x2E 0xD802; at 0x4E no chip answered \\(from the Application log\\)"),
+            == "  - Super I/O chip IDs the hardware sensors service read: at 0x2E 0xD802; at 0x4E no chip answered \\(from the Application log\\)"),
         "{lines:?}"
     );
     // R431-F06: no time of the broker's start or wake in the line.
@@ -997,11 +997,11 @@ fn the_chip_ids_line_is_under_the_board_sensors_row() {
     };
     assert_eq!(
         state(Some(&ChipRead::NotLogged)),
-        "  - Super I/O chip IDs the broker read: not logged"
+        "  - Super I/O chip IDs the hardware sensors service read: not logged"
     );
     assert_eq!(
         state(None),
-        "  - Super I/O chip IDs the broker read: not checked"
+        "  - Super I/O chip IDs the hardware sensors service read: not checked"
     );
     // The reason of a failure is escaped and redacted like any text of the report.
     let hostile = ChipRead::NotRead(
@@ -1034,7 +1034,7 @@ fn the_versions_of_the_vendor_files_are_listed_and_the_header_no_longer_leaves_t
         .expect("the line");
     assert_eq!(
         not_included,
-        "- Not included: register snapshots of the board sensor chips (they need the broker)"
+        "- Not included: register snapshots of the board sensor chips (they need the hardware sensors service)"
     );
     for gone in ["PawnIO", "PresentMon", "readings", "Ryzen"] {
         assert!(!not_included.contains(gone), "{gone}");

@@ -646,7 +646,7 @@ fn a_connection_thread_that_cannot_start_is_reported_for_both_sources() {
             Err(ProviderError::Unavailable {
                 reason: ReasonCode::Transient,
                 detail,
-            }) if detail.contains("connection thread could not be started: no thread (test)")
+            }) if detail.contains("hardware sensors service could not be started: no thread (test)")
         );
         seen.push((p.source().to_owned(), reported, format!("{answer:?}")));
     }
@@ -1276,7 +1276,7 @@ fn a_panic_in_a_connection_marks_the_link_down_and_the_thread_retries() {
         (
             2,
             Some(Link::Down(
-                "the broker connection failed (internal error)".to_owned()
+                "the connection to the hardware sensors service failed (internal error)".to_owned()
             ))
         )
     );

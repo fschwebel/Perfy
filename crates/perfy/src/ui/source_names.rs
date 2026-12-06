@@ -181,7 +181,7 @@ pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
 pub enum Unlisted {
     /// A source of the agent ([`needs_agent`]) while the status says no agent runs in the session.
     NoAgent,
-    /// A broker source ([`BROKER_SOURCES`]): the Perfy broker service is not installed.
+    /// A broker source ([`BROKER_SOURCES`]): Perfy's hardware sensors service is not installed.
     BrokerNotInstalled,
     /// Any other source: this service does not report it (an older build than the window).
     NotInThisService,
@@ -567,7 +567,7 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
         ReasonCode::NotPresent => "The device or data source is not present on this computer.",
         ReasonCode::NotSupported => "The hardware or its driver does not support this measurement.",
         ReasonCode::NeedsElevation => {
-            "It needs administrator rights and runs in the Perfy broker service."
+            "It needs administrator rights and runs in Perfy's hardware sensors service."
         }
         ReasonCode::NeedsUserSession => {
             "It needs an interactive user session and runs in the Perfy agent."
@@ -597,7 +597,7 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
              recorded yet and Perfy tries again about every minute."
         }
         ReasonCode::BrokerNotRunning => {
-            "The Perfy broker service is not running: start it in Services (service \"PerfyBroker\")."
+            "Perfy's hardware sensors service is not running: start \"Perfy hardware sensors\" in Services."
         }
         ReasonCode::DisabledByConfig => "It is turned off in config.toml.",
         ReasonCode::BuiltWithoutFeature => "This build of Perfy does not include it.",

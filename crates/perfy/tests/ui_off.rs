@@ -199,7 +199,7 @@ fn a_stop_not_recorded_shows_no_command_and_says_what_ends_it_in_both_themes() {
         );
         assert_eq!(
             value_of(&h, "pawnio end"),
-            "If Perfy still cannot record the stop when the Perfy broker service stops (for example when Windows \
+            "If Perfy still cannot record the stop when Perfy's hardware sensors service stops (for example when Windows \
              restarts), the stop ends and Perfy tries PawnIO again when the service starts."
         );
         assert!(!has_value(&h, "pawnio command"));

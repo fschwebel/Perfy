@@ -574,7 +574,7 @@ pub fn render(input: &HardwareInput<'_>) -> String {
         Some(_) => o.line(format!("- Redaction: on ({})", redact::CLASSES)),
         None => o.line("- Redaction: off (--no-redact): the report may contain identifiers"),
     }
-    o.line("- Not included: register snapshots of the board sensor chips (they need the broker)");
+    o.line("- Not included: register snapshots of the board sensor chips (they need the hardware sensors service)");
     if !input.connected {
         let line = crate::ui::pages::support::disconnected_line(input.status.is_ok());
         o.line(format!("- {line}"));
@@ -603,11 +603,11 @@ fn hardware_support(o: &mut Out, input: &HardwareInput<'_>, support: &Support, m
         )),
         (Ok(_), Ok(_)) => {}
     }
-    // DEC-248 HRS-5: the Super I/O chip IDs the broker read, under the Board sensors row.
+    // DEC-248 HRS-5: the Super I/O chip IDs the hardware sensors service read, under the Board sensors row.
     let chips = |component: support::Component| match (component, input.extras.chips) {
         (support::Component::Board, Some(read)) => vec![md.text(&hwchip::line(read))],
         (support::Component::Board, None) => {
-            vec!["Super I/O chip IDs the broker read: not checked".to_owned()]
+            vec!["Super I/O chip IDs the hardware sensors service read: not checked".to_owned()]
         }
         _ => Vec::new(),
     };

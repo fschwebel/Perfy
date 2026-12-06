@@ -64,7 +64,7 @@ fn main() -> ExitCode {
         }
         _ => {
             let mut about = String::from(
-                "optional hardware broker service (--service under the SCM; --console --pipe <name> for development)",
+                "optional hardware sensors service (--service under the SCM; --console --pipe <name> for development)",
             );
             if !rmsdk::SHIM_MARKER.is_empty() {
                 about.push_str("; ");

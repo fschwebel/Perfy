@@ -1931,7 +1931,7 @@ mod tests {
         ]);
         let broker = SourceStatus::Unavailable {
             reason: ReasonCode::BrokerNotRunning,
-            detail: "the broker service is not installed".to_owned(),
+            detail: "the hardware sensors service is not installed".to_owned(),
         };
         statuses.insert("pawnio".to_owned(), broker.clone());
         statuses.insert("rmsdk".to_owned(), broker);

@@ -9,7 +9,7 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 - Windows: 10.0.26100
 - Report: hardware, format 2
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
-- Not included: register snapshots of the board sensor chips (they need the broker)
+- Not included: register snapshots of the board sensor chips (they need the hardware sensors service)
 
 ## Hardware support
 
@@ -19,7 +19,7 @@ Summary: 8 of 9 components supported; not on this computer: Battery.
 - Memory: Supported (2 modules, DDR5)
 - Board sensors: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Input names: they follow the layout of MSI's 800-series boards, checked against HWiNFO on one of them.
-  - Super I/O chip IDs the broker read: not checked
+  - Super I/O chip IDs the hardware sensors service read: not checked
 - Cooler: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB, WDC WD80EAAZ-00BXBB0)
 - Network: Supported (\<interface-alias\>)

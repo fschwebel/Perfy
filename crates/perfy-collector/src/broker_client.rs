@@ -310,7 +310,7 @@ pub fn connect(target: &Target) -> Result<Pipe, String> {
 /// [`connect`] on a pipe name with a server check (tests pass the production check on a test name).
 pub fn connect_with(name: &str, check: &ServerCheck) -> Result<Pipe, String> {
     let mut pipe = Pipe::open_client(name, Duration::from_secs(1))
-        .map_err(|e| format!("the broker pipe is not available: {e}"))?;
+        .map_err(|e| format!("the hardware sensors service's pipe is not available: {e}"))?;
     authenticate(&pipe, check).map_err(|e| e.to_string())?;
     let hello = Hello::new(perfy_ipc::BUILD_ID)
         .encode()
@@ -396,7 +396,7 @@ fn pump_stream(
         }
         if !stream.acked && connected.elapsed() > HELLO_ACK_WAIT {
             return format!(
-                "the broker sent no HelloAck within {} s",
+                "the hardware sensors service sent no HelloAck within {} s",
                 HELLO_ACK_WAIT.as_secs()
             );
         }
@@ -412,9 +412,9 @@ fn pump_stream(
                 continue;
             }
             Ok(ReadWait::Read(ReadOutcome::Closed)) => {
-                return "the broker closed the connection".to_owned();
+                return "the hardware sensors service closed the connection".to_owned();
             }
-            Err(e) => return format!("the broker pipe failed: {e}"),
+            Err(e) => return format!("the hardware sensors service's pipe failed: {e}"),
         }
         while buf.len() >= RECORD_LEN {
             let not_after = latest_sample_qpc(
@@ -422,7 +422,7 @@ fn pump_stream(
                 perfy_win::clock::qpc_frequency(),
             );
             let event = Record::decode(&buf[..RECORD_LEN])
-                .map_err(|e| format!("malformed broker record: {e}"))
+                .map_err(|e| format!("malformed record from the hardware sensors service: {e}"))
                 .and_then(|r| stream.accept(r, not_after));
             buf.drain(..RECORD_LEN);
             let mut s = lock(shared);
@@ -482,7 +482,7 @@ impl BrokerClient {
             )
             .map_err(|e| ProviderError::Unavailable {
                 reason: ReasonCode::Transient,
-                detail: format!("the broker connection thread could not be started: {e}"),
+                detail: format!("the connection thread to the hardware sensors service could not be started: {e}"),
             })?
         };
         Ok(BrokerClient {
@@ -605,7 +605,8 @@ fn run_loop(
         let (why, acked) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut attempt))
             .unwrap_or_else(|_| {
                 (
-                    "the broker connection failed (internal error)".to_owned(),
+                    "the connection to the hardware sensors service failed (internal error)"
+                        .to_owned(),
                     false,
                 )
             });
@@ -691,7 +692,7 @@ impl Provider for BrokerClient {
             None => {
                 return Err(ProviderError::Absent {
                     reason: ReasonCode::Transient,
-                    detail: "no status from the broker yet".to_owned(),
+                    detail: "no status from the hardware sensors service yet".to_owned(),
                 });
             }
         }
@@ -1123,7 +1124,7 @@ impl Provider for PawnioProvider {
             None => {
                 return Err(ProviderError::Absent {
                     reason: ReasonCode::Transient,
-                    detail: "no PawnIO status from the broker yet".to_owned(),
+                    detail: "no PawnIO status from the hardware sensors service yet".to_owned(),
                 });
             }
         }
@@ -1296,11 +1297,11 @@ pub fn service_providers(
         Ok(Some(_)) => Ok(providers(Target::Service, recording, skipped)),
         Ok(None) => Err(ProviderError::Unavailable {
             reason: ReasonCode::BrokerNotRunning,
-            detail: "the broker service is not installed".to_owned(),
+            detail: "the hardware sensors service is not installed".to_owned(),
         }),
         Err(e) => Err(ProviderError::Unavailable {
             reason: ReasonCode::BrokerNotRunning,
-            detail: format!("the broker service cannot be queried: {e}"),
+            detail: format!("the hardware sensors service cannot be queried: {e}"),
         }),
     }
 }

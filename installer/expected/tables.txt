@@ -547,7 +547,7 @@ row: PerfyServiceControl | Perfy | 163 |  | 1 | Collector
 
 [ServiceInstall]
 columns: ServiceInstall:s72 | Name:s255 | DisplayName:L255 | ServiceType:i4 | StartType:i4 | ErrorControl:i4 | LoadOrderGroup:S255 | Dependencies:S255 | StartName:S255 | Password:S255 | Arguments:S255 | Component_:s72 | Description:L255
-row: PerfyBrokerService | PerfyBroker | Perfy hardware broker | 16 | 2 | 32769 |  |  | LocalSystem |  | --service | Broker | Perfy optional hardware broker
+row: PerfyBrokerService | PerfyBroker | Perfy hardware sensors | 16 | 2 | 32769 |  |  | LocalSystem |  | --service | Broker | Perfy optional hardware sensors service
 row: PerfyService | Perfy | Perfy | 16 | 2 | 32769 |  |  | NT SERVICE\\Perfy |  | --service | Collector | Perfy hardware and performance collector
 
 [Shortcut]

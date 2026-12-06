@@ -2457,7 +2457,7 @@ pub(crate) fn evaluate_bounded(
             // N3F-F05: the seconds with a mask read, 0 (no reason) included, as D14's evidence counts them.
             if let Some(p) = &c.power_limits {
                 out.push_str(&format!(
-                    "  Intel power limits over the last {cpu_days} days (broker): {} s with the package registers \
+                    "  Intel power limits over the last {cpu_days} days (hardware sensors service): {} s with the package registers \
                      read\n",
                     p.throttle_seconds
                 ));

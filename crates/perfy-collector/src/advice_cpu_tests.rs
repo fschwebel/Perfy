@@ -346,7 +346,7 @@ fn the_inputs_line_counts_the_seconds_with_the_package_registers_read() {
     let e = crate::advice_cmd::evaluate(&view, now()).expect("advice");
     assert!(
         e.inputs
-            .contains("(broker): 600 s with the package registers read"),
+            .contains("(hardware sensors service): 600 s with the package registers read"),
         "{}",
         e.inputs
     );

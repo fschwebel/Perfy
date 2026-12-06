@@ -272,7 +272,7 @@ mod tests {
             (
                 ProviderError::Absent {
                     reason: ReasonCode::BrokerNotRunning,
-                    detail: "the broker service is not installed".into(),
+                    detail: "the hardware sensors service is not installed".into(),
                 },
                 ReasonCode::BrokerNotRunning,
             ),

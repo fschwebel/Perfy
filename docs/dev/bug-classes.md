@@ -17088,7 +17088,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   hover "Confidence: High (0.76)" where every other confidence is a percentage; a note that pointed to "Sensors &
   coverage", the page About replaced (DEC-212); Settings' notes that named ui.toml keys (`text_size`,
   `number_style`) (all fixed; `ui_compare` metric names, `plurals_and_counts_of_one_read_right` for the glossary).
-  Open, for a decision: the hardware sensors service named four ways, "none" and "No workload" for one second.
+  Open, for a decision: "none" and "No workload" for one second (458). 2026-12-06 (item 457): the optional
+  component was "broker" on Now, "Perfy broker service" in the source reasons and the stop notes, "hardware
+  broker" in Know your PC and in Windows' Services list, "(broker)" in Advice's inputs, and "the broker" in
+  the hardware report and the source details; now "hardware sensors service" everywhere a user reads it, the
+  Windows service shown as "Perfy hardware sensors" (fixed; the design documents keep "broker" for
+  `perfy-broker.exe`).
 
 ### BC-3259 A count of one written in the plural
 

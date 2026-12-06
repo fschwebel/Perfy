@@ -174,7 +174,7 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
     let pawnio = source == "pawnio";
     let text = match reason {
         None => "no reading yet",
-        Some(ReasonCode::BrokerNotRunning) => "broker not running",
+        Some(ReasonCode::BrokerNotRunning) => "hardware sensors service not running",
         Some(ReasonCode::NoAgentInSession) => NEEDS_AGENT,
         Some(ReasonCode::NotPresent) if pawnio => "PawnIO not configured",
         Some(ReasonCode::NotPresent) if source == "kraken" => "no NZXT Kraken found",

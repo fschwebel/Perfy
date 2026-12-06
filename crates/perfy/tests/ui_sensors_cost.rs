@@ -246,8 +246,10 @@ fn missing_data_gives_dashes_and_the_broker_and_agent_have_no_figures() {
         assert!(!has_value(&h, "Perfy cost: Agent: CPU now"));
         tall(&mut h);
         assert!(
-            h.query_by_label_contains("The broker's and the agent's cost is not shown")
-                .is_some()
+            h.query_by_label_contains(
+                "The cost of the hardware sensors service and of the agent is not shown"
+            )
+            .is_some()
         );
     }
 }

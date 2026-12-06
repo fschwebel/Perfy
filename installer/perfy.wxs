@@ -181,8 +181,8 @@
         <File Id="PerfyBrokerExe" Name="perfy-broker.exe" Source="!(bindpath.bin)perfy-broker.exe" KeyPath="yes" />
         <ServiceInstall Id="PerfyBrokerService"
                         Name="PerfyBroker"
-                        DisplayName="Perfy hardware broker"
-                        Description="Perfy optional hardware broker"
+                        DisplayName="Perfy hardware sensors"
+                        Description="Perfy optional hardware sensors service"
                         Type="ownProcess"
                         Start="auto"
                         ErrorControl="normal"
