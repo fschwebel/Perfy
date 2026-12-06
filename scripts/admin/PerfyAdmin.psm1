@@ -5759,7 +5759,8 @@ function Get-PerfyRmsdkEvidence {
             if ($m.Success) { $out.starts++ }
             if ($m.Success -and -not $out.running) {
                 $out.running = $true
-                $out.startAt = [string]$e.timeUtc
+                # A dictionary without the key reads as '' (StrictMode refuses a missing property).
+                $out.startAt = if ($e -is [System.Collections.IDictionary]) { [string]$e['timeUtc'] } else { [string]$e.timeUtc }
                 $out.modules = [int]::Parse($m.Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture)
                 $out.privileges = $m.Groups[2].Value
             }
@@ -5767,6 +5768,33 @@ function Get-PerfyRmsdkEvidence {
         if (([int]$e.id -eq 2) -and $text.StartsWith('broker: client admitted (', [System.StringComparison]::Ordinal)) { $out.admitted = $true }
     }
     return $out
+}
+
+function Get-PerfyPawnioHelperJudgement {
+    <#
+    .SYNOPSIS
+    pawnio-helper-running of msi-upgrade: {ok, detail} from the problems of the PawnIO helper evidence
+    (Get-PerfyHelperRunningProblem). With -Routine (an upgrade without -WithPawnio, PawnIO configured and its driver
+    running) a held bus is recorded in the detail, not failed: a bus that fails at every start (item 472) would
+    fail every routine upgrade although the upgrade changed nothing (review R472 of the fix of finding 2); the
+    PawnIO steps (-WithPawnio, pawnio-reenable) still fail on it.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Evidence,
+        [AllowNull()][System.Collections.IDictionary]$Driver,
+        [switch]$Routine,
+        [switch]$ContendedSeen
+    )
+    $held = 'the pawnio helper holds a bus'
+    $problems = @(Get-PerfyHelperRunningProblem -Evidence $Evidence -Driver $Driver)
+    $holds = @(if ($Routine) { $problems | Where-Object { ([string]$_).StartsWith($held, [System.StringComparison]::Ordinal) } })
+    $p = @($problems | Where-Object { -not ($Routine -and ([string]$_).StartsWith($held, [System.StringComparison]::Ordinal)) })
+    $detail = if ($p.Count -gt 0) { $p -join '; ' } else { Get-PerfyHelperRunningDetail -Evidence $Evidence }
+    if (($p.Count -eq 0) -and $ContendedSeen) { $detail += '; a contended state was seen and recovered (BC-350)' }
+    if ($holds.Count -gt 0) { $detail += '; recorded, not judged in a routine upgrade: ' + ($holds -join '; ') }
+    return [ordered]@{ ok = ($p.Count -eq 0); detail = $detail }
 }
 
 function Get-PerfyHelperRunningProblem {
@@ -6029,7 +6057,9 @@ function Wait-PerfyBrokerEvidence {
         # restarts it, so that the new start's hold is read; the evidence judges the newest start only.
         $start = if ($Pawnio) { [string]$pawnioEvidence.startAt + '#' + [string]$pawnioEvidence.starts } else { '' }
         if (-not $pawnioRunning) { $pawnioSince = $null }
-        elseif (($null -eq $pawnioSince) -or ($start -cne $pawnioStart)) { $pawnioSince = $sw.Elapsed.TotalMilliseconds }
+        # Review R472 of the fix: a new start restarts the window only until -TimeoutSeconds plus two windows, so that
+        # start events written again and again (forged in the Application log, ADM-SR-07) cannot keep the step waiting.
+        elseif (($null -eq $pawnioSince) -or (($start -cne $pawnioStart) -and ($sw.Elapsed.TotalMilliseconds -lt ($TimeoutSeconds * 1000.0 + 2 * $pawnioConfirm)))) { $pawnioSince = $sw.Elapsed.TotalMilliseconds }
         $pawnioStart = $start
         $pawnioHolding = $pawnioRunning -and (($sw.Elapsed.TotalMilliseconds - $pawnioSince) -lt $pawnioConfirm)
         $rmsdkContended = Test-PerfyEvidenceContended -Evidence $evidence
@@ -6337,7 +6367,8 @@ function Wait-PerfyHelperEvidence {
         # Final review of items 472 and 473, finding 1: a new verified start inside the window restarts it.
         $start = [string]$evidence.startAt + '#' + [string]$evidence.starts
         if (-not $running) { $runningSince = $null }
-        elseif (($null -eq $runningSince) -or ($start -cne $runningStart)) { $runningSince = $sw.Elapsed.TotalMilliseconds }
+        # Review R472 of the fix: restarts end at -TimeoutSeconds plus two windows, as in Wait-PerfyBrokerEvidence.
+        elseif (($null -eq $runningSince) -or (($start -cne $runningStart) -and ($sw.Elapsed.TotalMilliseconds -lt ($TimeoutSeconds * 1000.0 + 2 * $confirm)))) { $runningSince = $sw.Elapsed.TotalMilliseconds }
         $runningStart = $start
         $confirmed = $running -and (($sw.Elapsed.TotalMilliseconds - $runningSince) -ge $confirm)
         if ($confirmed) { break }
@@ -8369,10 +8400,8 @@ function Invoke-PerfyMsiUpgradeStep {
             Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ([bool]$marked.ok) -Detail ([string]$marked.detail)
         }
         else {
-            $p = @(Get-PerfyHelperRunningProblem -Evidence $waited.pawnio -Driver $Result.pawnioDriver)
-            $pDetail = if ($p.Count -gt 0) { $p -join '; ' } else { Get-PerfyHelperRunningDetail -Evidence $waited.pawnio }
-            if (($p.Count -eq 0) -and (@($waited.contendedSeen) -contains 'pawnio')) { $pDetail += '; a contended state was seen and recovered (BC-350)' }
-            Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ($p.Count -eq 0) -Detail $pDetail
+            $j = Get-PerfyPawnioHelperJudgement -Evidence $waited.pawnio -Driver $Result.pawnioDriver -Routine:(-not $WithPawnio) -ContendedSeen:(@($waited.contendedSeen) -contains 'pawnio')
+            Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ([bool]$j.ok) -Detail ([string]$j.detail)
         }
     }
     Add-PerfyStep -Result $Result -Name 'collector-admitted' -Ok ([bool]$waited.evidence.admitted) -Detail ('broker event 2 after ' + $waited.waitedSeconds + ' s')
@@ -8549,7 +8578,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
     Invoke-PerfyMsiUninstallStep, ConvertTo-PerfyMsiexecArgumentLine, Get-PerfyMsiexecCommandLine, Get-PerfyServiceControl,
     Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Test-PerfyBrokerImageName, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
     Get-PerfyPipeInstanceCount, Get-PerfyBrokerPipeProblem, Wait-PerfyBrokerClient, Wait-PerfyServiceStarted, Get-PerfyServiceStartedProblem, Test-PerfyCollectorStartRecord, Get-PerfyUpgradeProblem, Get-PerfyMsiLogProblem, Get-PerfyBrokerEvent,
-    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Test-PerfyEvidenceUnfilled, Get-PerfyHelperRunningDetail, Get-PerfyReadingsProof, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
+    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Get-PerfyPawnioHelperJudgement, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Test-PerfyEvidenceUnfilled, Get-PerfyHelperRunningDetail, Get-PerfyReadingsProof, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
     Test-PerfyPawnioFolder, Get-PerfyAgentProcess, Get-PerfyAgentArgument, Get-PerfyInstalledReaderSid, ConvertTo-PerfyReaderList, Get-PerfyAgentSummary, Get-PerfyAgentProblem, Test-PerfyAgentImage,
     Get-PerfyAgentRequest, Get-PerfyAgentUpgradeNote, Read-PerfyAgentAfterUpgrade, Invoke-PerfyAgentConnectedStep, Get-PerfyFrameTimingSkip, Invoke-PerfyFrameTimingStep
 #endregion MSI install and uninstall

@@ -857,6 +857,15 @@ try {
     $otherId = Get-PerfyRmsdkEvidence -Events @((& $ev 4 ([string]$pHeld.text)), $pRunning) -Source pawnio
     Assert-That (($otherSource.held.Count -eq 0) -and ($otherId.held.Count -eq 0)) 'only the source''s own events 5 are holds'
     Assert-That ((Get-PerfyRmsdkEvidence -Events @($pHeld, $cRunning)).held.Count -eq 0) 'the rmsdk evidence has no PawnIO hold'
+    # Review R472 of the fix of finding 2: a routine upgrade records a held bus, the PawnIO steps fail on it.
+    $routine = Get-PerfyPawnioHelperJudgement -Evidence $he -Driver $cDriverOn -Routine
+    $pawnioStep = Get-PerfyPawnioHelperJudgement -Evidence $he -Driver $cDriverOn
+    Assert-That ([bool]$routine.ok -and ([string]$routine.detail).Contains('recorded, not judged in a routine upgrade: the pawnio helper holds a bus')) ('a routine upgrade records the hold: ' + ($routine | ConvertTo-Json -Compress))
+    Assert-That ((-not [bool]$pawnioStep.ok) -and ([string]$pawnioStep.detail).Contains('holds a bus')) ('the PawnIO step fails on the hold: ' + ($pawnioStep | ConvertTo-Json -Compress))
+    $neverRan = Get-PerfyPawnioHelperJudgement -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted) -Source pawnio) -Driver $cDriverOn -Routine
+    Assert-That (-not [bool]$neverRan.ok) 'a routine upgrade still fails a helper that never ran'
+    $noTime = Get-PerfyRmsdkEvidence -Events @([ordered]@{ id = 1; level = 'Information'; text = [string]$pRunning.text }) -Source pawnio
+    Assert-That ([bool]$noTime.running -and ($noTime.startAt -eq '')) 'an event without its time reads as no time, not an error'
     # The waits keep a newest PawnIO Running for the hold window ($script:PawnioHoldMilliseconds, 25 s; 300 ms here),
     # so that the event 5, written seconds after the verified start, is read; with -ConfirmMilliseconds 0 the wait
     # ends at the first poll and does not see it (the wait before review R-2).
@@ -882,6 +891,15 @@ try {
         $script:cPolls = 0
         $w = Wait-PerfyHelperEvidence -Source pawnio -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -Read $restart
         Assert-That ([bool]$w.confirmed -and ($script:cPolls -eq 3) -and ($w.pawnio.held.Count -eq 1) -and ($w.pawnio.starts -eq 2)) ('a restart inside the hold window restarts it: polls ' + $script:cPolls + ', held ' + $w.pawnio.held.Count)
+        # Review R472 of the fix: a new verified start at every poll (forged events) restarts the window only until
+        # -TimeoutSeconds plus two windows, so both waits end.
+        $flood = { param($Since) $null = $Since; $script:cPolls++; @(@(1..$script:cPolls | ForEach-Object { $pRunning }) + @($cAdmitted, $cRunning)) }
+        $script:cPolls = 0
+        $w = Wait-PerfyHelperEvidence -Source pawnio -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -Read $flood
+        Assert-That ([bool]$w.confirmed -and ($script:cPolls -le 4)) ('a flood of starts ends the re-enable wait: polls ' + $script:cPolls)
+        $script:cPolls = 0
+        $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Pawnio -PollMilliseconds 20 -Read $flood
+        Assert-That ($script:cPolls -le 12) ('a flood of starts ends the upgrade''s wait: polls ' + $script:cPolls)
     }
     finally { & $module { param($v) $script:PawnioHoldMilliseconds = $v } $holdWas }
 
