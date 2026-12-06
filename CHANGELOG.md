@@ -3,6 +3,20 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.35 - 2026-12-06
+
+- The optional component that reads the board and CPU sensors is called the hardware sensors service everywhere: on
+  Now, in the sources' reasons, in Know your PC, in the hardware report and in Windows' Services list.
+- `perfy report --hardware` and "Save the report" write the hardware report also when the service cannot be reached,
+  each part that needs the service saying so, with the runtimes, files and Windows version read as always.
+- Measurements' "Is it running hot?" charts an Intel PC's temperatures, the board's and the coolant's, and "Is the CPU
+  held back by its limits?" charts an Intel PC's package power with its long- and short-term power limits.
+- Components names the common chassis types (tower desktop, mini-tower, portable) instead of their codes, and Advice
+  counts a portable, hand-held or sub-notebook chassis as a laptop.
+- One drive whose BitLocker state cannot be read no longer hides the state of the others: it reads "not known".
+- The frames of a game's last second, handed over after its capture stopped, are counted in the rejected rows instead
+  of being dropped without a trace.
+
 ## 0.3.27 - 2026-12-06
 
 - A monitor that goes to sleep no longer adds a "Display ... removed" and "added" pair to Sessions & events and to
