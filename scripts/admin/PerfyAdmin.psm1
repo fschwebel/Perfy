@@ -5391,18 +5391,52 @@ function Get-PerfyBrokerHelper {
     <#
     .SYNOPSIS
     The broker's helpers ({id, role}, role from Get-PerfyHelperRole): the processes whose parent is the broker and
-    whose image name is like perfy-broker*.exe (CIM, filtered by parent and name, case-insensitive). A name that is
+    whose image name is like perfy-broker*.exe (CIM, filtered by parent and name, case-insensitive), kept by
+    Select-PerfyBrokerHelper (owned by LocalSystem and created at or after the broker process, R474b-1). A name that is
     neither perfy-broker.exe nor a helper copy (Test-PerfyBrokerImageName) gets the role '' so that the mitigation
     check fails it rather than skipping it (BC-2942 review L1).
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
     param([Parameter(Mandatory)][int]$BrokerId)
+    if ($BrokerId -le 0) { return @() }
     Import-Module ($PSHOME + '\Modules\CimCmdlets')
+    $broker = @(Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + [string]$BrokerId) -ErrorAction Stop)
+    $brokerCreated = if ($broker.Count -eq 1) { $broker[0].CreationDate } else { $null }
     $filter = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "ParentProcessId={0} AND Name LIKE 'perfy-broker%.exe'", $BrokerId)
-    return @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object {
-            $role = if (Test-PerfyBrokerImageName -Name ([string]$_.Name)) { Get-PerfyHelperRole -CommandLine ([string]$_.CommandLine) } else { '' }
-            [pscustomobject]@{ id = [int]$_.ProcessId; role = $role }
+    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object {
+            $sid = ''
+            try {
+                $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop
+                if ([int]$owner.ReturnValue -eq 0) { $sid = [string]$owner.Sid }
+            }
+            catch { $sid = '' }
+            [pscustomobject]@{ id = [int]$_.ProcessId; name = [string]$_.Name; commandLine = [string]$_.CommandLine; created = $_.CreationDate; ownerSid = $sid }
+        })
+    return @(Select-PerfyBrokerHelper -BrokerCreated $brokerCreated -Candidate $candidates)
+}
+
+function Select-PerfyBrokerHelper {
+    <#
+    .SYNOPSIS
+    R474b-1: the broker's helpers among -Candidate (the perfy-broker*.exe processes that name the broker's PID as
+    their parent: {id, name, commandLine, created, ownerSid}), as {id, role}: only those owned by LocalSystem
+    (S-1-5-18), as the broker's helpers run, and created at or after the broker process (-BrokerCreated). A process ID
+    is reused, so a process of another account whose parent ended (started suspended, for example) can name a later
+    broker as its parent; with a forged Running event it would otherwise pass a re-enable step. None without the
+    broker's creation time. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param(
+        [AllowNull()][object]$BrokerCreated,
+        [AllowEmptyCollection()][AllowNull()][object[]]$Candidate = @()
+    )
+    if ($null -eq $BrokerCreated) { return @() }
+    $since = [datetime]$BrokerCreated
+    return @(@($Candidate) | Where-Object { ($null -ne $_) -and ([string]$_.ownerSid -ceq 'S-1-5-18') -and ($null -ne $_.created) -and ([datetime]$_.created -ge $since) } | ForEach-Object {
+            $role = if (Test-PerfyBrokerImageName -Name ([string]$_.name)) { Get-PerfyHelperRole -CommandLine ([string]$_.commandLine) } else { '' }
+            [pscustomobject]@{ id = [int]$_.id; role = $role }
         })
 }
 
@@ -5542,6 +5576,9 @@ function Invoke-PerfyHelperMitigationCheck {
     $Result.helperWaitedSeconds = [int]$clock.Elapsed.TotalSeconds
     # ADM-SR-02: the roles of every listed helper, also one whose mitigations could not be read.
     $Result.helperRoles = [string[]]@($helpers | ForEach-Object { [string]$_.role })
+    # R474b-3: the role of every listed helper by its ID, so a step can tell whether that role's helpers passed.
+    $Result.helperIds = [ordered]@{}
+    foreach ($h in $helpers) { $Result.helperIds[[string][int]$h.id] = [string]$h.role }
     $Result.helpers = [ordered]@{}
     foreach ($h in $helpers) {
         $id = [int]$h.id
@@ -6662,7 +6699,9 @@ function Invoke-PerfyHelperReenableStep {
     and judged as msi-upgrade does (Invoke-PerfyHelperMitigationCheck under the running PerfyBroker process, steps
     helper-mitigations-<id>): a helper the events show Running (Get-PerfyHelperExpectation; for PawnIO also when its
     driver runs and the mark stays absent) must be listed with the source's role (PawnioHelper, Helper), or the
-    running step and helper-mitigations-<role> fail; readings.proven needs that process too (readings.helperListed).
+    running step and helper-mitigations-<role> fail; readings.proven needs that process too (readings.helperListed)
+    and its helper-mitigations step passed (readings.helperJudged, R474b-3). The settings are read right after the
+    wait (afterWait, for that expectation) and again after the listing for settings-after (R474b-2).
     -ReadState, -ClearMark, -WaitEvidence, -ReadDriver, -ReadHold, -ReadBroker (the broker's service runtime),
     -ListHelpers, -ReadMitigation and -HelperSeconds (Invoke-PerfyHelperMitigationCheck's -List, -Mitigation and
     -Seconds) are the test seams (refused in an elevated session).
@@ -6739,8 +6778,9 @@ function Invoke-PerfyHelperReenableStep {
     $Result.evidence.events = @($wait.events)
     $Result.evidence.waitedSeconds = [int]$wait.waitedSeconds
     $driver = & $ReadDriver
-    $after = & $ReadState
-    $Result.after = $after
+    # The settings right after the wait, for the helpers the broker should run now (settings-after reads them again).
+    $afterWait = & $ReadState
+    $Result.afterWait = $afterWait
     $problems = @(Get-PerfyHelperRunningProblem -Evidence $evidence -Driver $driver)
     # Review L1: with the driver not running the broker starts no helper; the step says the start is not proven.
     $runningDetail = if ($problems.Count -gt 0) { $problems -join '; ' }
@@ -6751,7 +6791,7 @@ function Invoke-PerfyHelperReenableStep {
     # running driver implies while the mark stays absent, R25b-F01) must be a process of the running broker with the
     # source's role, listed and judged after the events as in msi-upgrade.
     $expectation = if ($Source -ceq 'pawnio') {
-        Get-PerfyHelperExpectation -Pawnio $evidence -PawnioConfigured:([string]$after[$t.dirKey] -ceq [string]$t.dir) -PawnioDriver $driver -PawnioDisabled:([bool]$after.disabledPresent)
+        Get-PerfyHelperExpectation -Pawnio $evidence -PawnioConfigured:([string]$afterWait[$t.dirKey] -ceq [string]$t.dir) -PawnioDriver $driver -PawnioDisabled:([bool]$afterWait.disabledPresent)
     }
     else { Get-PerfyHelperExpectation -Rmsdk $evidence }
     $broker = & $ReadBroker
@@ -6774,7 +6814,15 @@ function Invoke-PerfyHelperReenableStep {
     $confirmed = ($null -ne $wait.PSObject.Properties['confirmed']) -and [bool]$wait.confirmed
     $Result.readings = Get-PerfyReadingsProof -Evidence $evidence -Confirmed:$confirmed
     $Result.readings.helperListed = $listed
-    if (-not $listed) { $Result.readings.proven = $false }
+    # R474b-3: and every listed helper of that role passed its helper-mitigations step.
+    $roleIds = @(if ($Result.Contains('helperIds')) { @($Result.helperIds.Keys) | Where-Object { [string]$Result.helperIds[$_] -ceq [string]$t.role } })
+    $judged = ($roleIds.Count -gt 0) -and (@($roleIds | Where-Object { $name = 'helper-mitigations-' + $_; @($Result.steps | Where-Object { ([string]$_['name'] -ceq $name) -and [bool]$_['ok'] }).Count -eq 0 }).Count -eq 0)
+    $Result.readings.helperJudged = $judged
+    if (-not ($listed -and $judged)) { $Result.readings.proven = $false }
+    # R474b-2: the settings are read again for settings-after, once the helper listing (up to 10 s) is done, so the
+    # step sees a mark the broker wrote again meanwhile.
+    $after = & $ReadState
+    $Result.after = $after
     $afterOk = [bool]$after.keyExists -and (-not [bool]$after.disabledPresent) -and ([string]$after[$t.dirKey] -ceq [string]$t.dir)
     $afterDetail = if ([bool]$after.disabledPresent) { $t.mark + ' is set again: ' + [string]$after.disabledText } else { $t.mark + ' absent; ' + $t.dirValue + '=' + [string]$after[$t.dirKey] }
     Add-PerfyStep -Result $Result -Name 'settings-after' -Ok $afterOk -Detail $afterDetail
@@ -8879,7 +8927,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
     Get-PerfyUninstallEntry, Get-PerfyLocalPackage, Get-PerfyMsiexecEnvironment, Invoke-PerfyScQuery,
     Get-PerfyServiceRuntime, Invoke-PerfyMsiexec, Assert-PerfyInstallerPolicyClear, Invoke-PerfyMsiInstallStep,
     Invoke-PerfyMsiUninstallStep, ConvertTo-PerfyMsiexecArgumentLine, Get-PerfyMsiexecCommandLine, Get-PerfyServiceControl,
-    Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Test-PerfyBrokerImageName, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
+    Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Test-PerfyBrokerImageName, Get-PerfyBrokerHelper, Select-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
     Get-PerfyPipeInstanceCount, Get-PerfyBrokerPipeProblem, Wait-PerfyBrokerClient, Wait-PerfyServiceStarted, Get-PerfyServiceStartedProblem, Test-PerfyCollectorStartRecord, Get-PerfyUpgradeProblem, Get-PerfyMsiLogProblem, Get-PerfyBrokerEvent,
     Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Get-PerfyPawnioHelperJudgement, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Test-PerfyEvidenceUnfilled, Get-PerfyHelperRunningDetail, Get-PerfyReadingsProof, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
     Test-PerfyPawnioFolder, Get-PerfyAgentProcess, Get-PerfyAgentArgument, Get-PerfyInstalledReaderSid, ConvertTo-PerfyReaderList, Get-PerfyAgentSummary, Get-PerfyAgentProblem, Test-PerfyAgentImage,

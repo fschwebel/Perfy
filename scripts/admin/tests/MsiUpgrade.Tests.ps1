@@ -274,6 +274,22 @@ try {
     }
     # SG5-F11: each helper is judged against its own launch set, chosen by its command line.
     Assert-That (@(Get-PerfyBrokerHelper -BrokerId $PID).Count -eq 0) 'this process has no helper child (with roles)'
+    Assert-That (@(Get-PerfyBrokerHelper -BrokerId 0).Count -eq 0) 'no broker process, no helper'
+    # R474b-1: a helper is a process of LocalSystem created at or after the broker. A process ID is reused, so a
+    # standard user's orphan (perfy-broker.exe --helper rmsdk started suspended, its parent ended) can name a later
+    # broker as its parent; it is not the broker's helper. Before, the parent PID and the name alone listed it.
+    $brokerStart = [DateTime]::new(2026, 12, 6, 10, 0, 0, [DateTimeKind]::Local)
+    $rmsdkLine = '"C:\Program Files\Perfy\perfy-broker.exe" --helper rmsdk --sdk-dir "C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin"'
+    $orphans = @(
+        [pscustomobject]@{ id = 601; name = 'perfy-broker.exe'; commandLine = $rmsdkLine; created = $brokerStart.AddSeconds(5); ownerSid = 'S-1-5-18' },
+        [pscustomobject]@{ id = 602; name = 'perfy-broker.exe'; commandLine = $rmsdkLine; created = $brokerStart.AddSeconds(5); ownerSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001' },
+        [pscustomobject]@{ id = 603; name = 'perfy-broker.exe'; commandLine = $rmsdkLine; created = $brokerStart.AddSeconds(-30); ownerSid = 'S-1-5-18' },
+        [pscustomobject]@{ id = 604; name = 'perfy-broker.exe'; commandLine = $rmsdkLine; created = $brokerStart.AddSeconds(5); ownerSid = '' },
+        [pscustomobject]@{ id = 605; name = 'perfy-broker.exe'; commandLine = $rmsdkLine; created = $null; ownerSid = 'S-1-5-18' }
+    )
+    $kept = @(Select-PerfyBrokerHelper -BrokerCreated $brokerStart -Candidate $orphans)
+    Assert-That (($kept.Count -eq 1) -and ($kept[0].id -eq 601) -and ($kept[0].role -ceq 'Helper')) ('only a LocalSystem helper created after the broker is listed (another owner, an earlier process, an unread owner or time are not): ' + ($kept | ConvertTo-Json -Compress))
+    Assert-That (@(Select-PerfyBrokerHelper -BrokerCreated $null -Candidate $orphans).Count -eq 0) 'without the broker''s creation time no helper is listed'
     $roles = @(
         @('"C:\Program Files\Perfy\perfy-broker.exe" --helper pawnio --modules-dir "C:\Program Files\Perfy\pawnio" --pawnio-dir "C:\Program Files\PawnIO"', 'PawnioHelper'),
         @('"C:\Program Files\Perfy\perfy-broker.exe" --helper rmsdk --sdk-dir "C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin"', 'Helper'),

@@ -65,7 +65,7 @@ $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $calls = New-Object System.Collections.ArrayList
 $result = Initialize-PerfyResult -Name 'pawnio-reenable'
 Invoke-PerfyPawnioReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $null = $calls.Add('clear'); $true }.GetNewClosure() `
     -WaitEvidence { param($since) $null = $since; $null = $calls.Add('wait'); [pscustomobject]@{ events = @(); pawnio = (Get-RunningEvidence); waitedSeconds = 3 } }.GetNewClosure() `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @() }
@@ -79,7 +79,7 @@ $reads.Enqueue((Get-State $false)); $reads.Enqueue((Get-State $false))
 $calls = New-Object System.Collections.ArrayList
 $result = Initialize-PerfyResult -Name 'pawnio-reenable'
 Invoke-PerfyPawnioReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $null = $calls.Add('clear'); $true }.GetNewClosure() `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); pawnio = (Get-RunningEvidence); waitedSeconds = 0 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @() }
@@ -123,7 +123,7 @@ $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $true))
 $result = Initialize-PerfyResult -Name 'pawnio-reenable'
 $noHelper = Get-Seam -Helpers @()
 Invoke-PerfyPawnioReenableStep -Result $result @noHelper `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $true } `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); pawnio = (Get-RunningEvidence 'pawnio: Disabled (UnexpectedSideEffect): UnexpectedSideEffect: 1 side effect(s): new service NewDrv'); waitedSeconds = 1 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @() }
@@ -148,7 +148,7 @@ $reads = [System.Collections.Queue]::new()
 $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $result = Initialize-PerfyResult -Name 'pawnio-reenable'
 Invoke-PerfyPawnioReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $true } `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); pawnio = (Get-RunningEvidence); waitedSeconds = 0 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @($rmsdkHold, $recorded, $unwritten) }.GetNewClosure()
@@ -161,7 +161,7 @@ $reads = [System.Collections.Queue]::new()
 $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $result = Initialize-PerfyResult -Name 'pawnio-reenable'
 $noHelper = Get-Seam -Helpers @()
-Invoke-PerfyPawnioReenableStep -Result $result @noHelper -ReadState { $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+Invoke-PerfyPawnioReenableStep -Result $result @noHelper -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() -ClearMark { $true } `
     -WaitEvidence { param($since) Wait-PerfyHelperEvidence -Source pawnio -Since $since -TimeoutSeconds 5 -PollMilliseconds 10 -ConfirmMilliseconds 50 -Read { param($s) $null = $s; @($forged) }.GetNewClosure() }.GetNewClosure() `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @() }
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,pawnio-reenable:True,pawnio-helper-running:False,helper-mitigations-PawnioHelper:False,settings-after:True') ('a forged Running event without a PawnIO helper fails the step: ' + (Get-StepList $result))
@@ -174,7 +174,7 @@ $result = Initialize-PerfyResult -Name 'pawnio-reenable'
 $none = Get-Seam -Helpers @()
 $contended = [ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-12-06T00:00:01Z'; text = 'pawnio: Unavailable (Contended): another tool holds the bus' }
 $started = [ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-12-06T00:00:00Z'; text = 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)' }
-Invoke-PerfyPawnioReenableStep -Result $result @none -ReadState { $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+Invoke-PerfyPawnioReenableStep -Result $result @none -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() -ClearMark { $true } `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); pawnio = (Get-PerfyRmsdkEvidence -Events @($contended, $started) -Source pawnio); waitedSeconds = 0; confirmed = $false } }.GetNewClosure() `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Manual' } } -ReadHold { @() }
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,pawnio-reenable:True,pawnio-helper-running:False,helper-mitigations-PawnioHelper:False,settings-after:True') ('a running PawnIO driver without a PawnIO helper fails the step: ' + (Get-StepList $result))

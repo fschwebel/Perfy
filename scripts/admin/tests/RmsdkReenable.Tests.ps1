@@ -70,7 +70,7 @@ $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $calls = New-Object System.Collections.ArrayList
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 Invoke-PerfyRmsdkReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $null = $calls.Add('clear'); $true }.GetNewClosure() `
     -WaitEvidence { param($since) $null = $since; $null = $calls.Add('wait'); [pscustomobject]@{ events = @(); rmsdk = (Get-RunningEvidence); waitedSeconds = 3; confirmed = $true } }.GetNewClosure() `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
@@ -86,7 +86,7 @@ $reads.Enqueue((Get-State $false)); $reads.Enqueue((Get-State $false))
 $calls = New-Object System.Collections.ArrayList
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 Invoke-PerfyRmsdkReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $null = $calls.Add('clear'); $true }.GetNewClosure() `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); rmsdk = (Get-RunningEvidence); waitedSeconds = 0 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
@@ -132,7 +132,7 @@ $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $true))
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 $noHelper = Get-Seam -Helpers @()
 Invoke-PerfyRmsdkReenableStep -Result $result @noHelper `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $true } `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); rmsdk = (Get-RunningEvidence 'rmsdk: Disabled (UnexpectedSideEffect): UnexpectedSideEffect: 1 side effect(s): new service NewDrv'); waitedSeconds = 1 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
@@ -157,7 +157,7 @@ $reads = [System.Collections.Queue]::new()
 $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 Invoke-PerfyRmsdkReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() `
     -ClearMark { $true } `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); rmsdk = (Get-RunningEvidence); waitedSeconds = 0 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @($pawnioHold, $recorded, $unwritten) }.GetNewClosure()
@@ -175,7 +175,7 @@ $reads = [System.Collections.Queue]::new()
 $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 Invoke-PerfyRmsdkReenableStep -Result $result @seams `
-    -ReadState { $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+    -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() -ClearMark { $true } `
     -WaitEvidence { param($since) $null = $since; [pscustomobject]@{ events = @(); rmsdk = (Get-PerfyRmsdkEvidence -Events @() -Source rmsdk); waitedSeconds = 0 } } `
     -ReadDriver { [ordered]@{ exists = $true; state = 'Stopped'; startMode = 'Auto' } } -ReadHold { @() }
 $running = @($result.steps | Where-Object { $_.name -ceq 'rmsdk-helper-running' })[0]
@@ -197,7 +197,7 @@ foreach ($c in $cases) {
     $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
     $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
     $caseSeams = Get-Seam -Helpers $c[1] -Broker $c[2]
-    Invoke-PerfyRmsdkReenableStep -Result $result @caseSeams -ReadState { $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+    Invoke-PerfyRmsdkReenableStep -Result $result @caseSeams -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() -ClearMark { $true } `
         -WaitEvidence $forgedWait -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
     Assert-That ((Get-StepList $result) -ceq $c[3]) ('a forged Running event with ' + $c[0] + ' fails the step: ' + (Get-StepList $result))
     $running = @($result.steps | Where-Object { $_.name -ceq 'rmsdk-helper-running' })[0]
@@ -208,7 +208,7 @@ foreach ($c in $cases) {
 $reads = [System.Collections.Queue]::new()
 $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
-Invoke-PerfyRmsdkReenableStep -Result $result @seams -ReadState { $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+Invoke-PerfyRmsdkReenableStep -Result $result @seams -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() -ClearMark { $true } `
     -WaitEvidence $forgedWait -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,rmsdk-reenable:True,rmsdk-helper-running:True,helper-mitigations-501:True,settings-after:True') ('a Running event with its helper process passes: ' + (Get-StepList $result))
 Assert-That ([bool]$result.readings.proven -and [bool]$result.readings.helperListed -and ([int]$result.broker['processId'] -eq 4000)) ('a confirmed Running state with its helper process proves the readings: ' + ($result.readings | ConvertTo-Json -Compress))
@@ -218,9 +218,24 @@ $reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false))
 $result = Initialize-PerfyResult -Name 'rmsdk-reenable'
 $wrongSet = Get-Seam
 $wrongSet.ReadMitigation = { param($Id) $null = $Id; Get-DesignedSet 'PawnioHelper' }
-Invoke-PerfyRmsdkReenableStep -Result $result @wrongSet -ReadState { $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+Invoke-PerfyRmsdkReenableStep -Result $result @wrongSet -ReadState { if ($reads.Count -gt 1) { $reads.Dequeue() } else { $reads.Peek() } }.GetNewClosure() -ClearMark { $true } `
     -WaitEvidence $forgedWait -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
 Assert-That ((Get-StepList $result) -ceq 'settings-before:True,rmsdk-reenable:True,rmsdk-helper-running:True,helper-mitigations-501:False,settings-after:True') ('a helper with the wrong mitigations fails its step: ' + (Get-StepList $result))
+# R474b-3: and it proves no reading (before, readings.proven stayed true with that step failed).
+Assert-That ((-not [bool]$result.readings.proven) -and [bool]$result.readings.helperListed -and (-not [bool]$result.readings.helperJudged)) ('a helper that fails its mitigations proves no reading: ' + ($result.readings | ConvertTo-Json -Compress))
+
+# R474b-2: settings-after is read after the helper listing, so a mark the broker wrote again during the listing (up to
+# 10 s) fails it. Reads: before (set), right after the wait (absent), after the listing (set again). Before, the read
+# made right after the wait judged settings-after, which passed.
+$reads = [System.Collections.Queue]::new()
+$reads.Enqueue((Get-State $true)); $reads.Enqueue((Get-State $false)); $reads.Enqueue((Get-State $true))
+$order = New-Object System.Collections.ArrayList
+$lateMark = Get-Seam
+$lateMark.ListHelpers = { param($Id) $null = $Id; $null = $order.Add('list'); @([pscustomobject]@{ id = 501; role = 'Helper' }) }.GetNewClosure()
+$result = Initialize-PerfyResult -Name 'rmsdk-reenable'
+Invoke-PerfyRmsdkReenableStep -Result $result @lateMark -ReadState { $null = $order.Add('read'); $reads.Dequeue() }.GetNewClosure() -ClearMark { $true } `
+    -WaitEvidence $forgedWait -ReadDriver { [ordered]@{ exists = $true; state = 'Running'; startMode = 'Auto' } } -ReadHold { @() }
+Assert-That ((($order -join ',') -ceq 'read,read,list,read') -and ((Get-StepList $result) -ceq 'settings-before:True,rmsdk-reenable:True,rmsdk-helper-running:True,helper-mitigations-501:True,settings-after:False')) ('a mark written again during the listing fails settings-after: ' + ($order -join ',') + ' ' + (Get-StepList $result))
 
 # Wait-PerfyHelperEvidence -Source rmsdk through its Read seam: empty, then the verified start; and a timeout
 # (-ConfirmMilliseconds 0: the confirmation has its own tests below).
