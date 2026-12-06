@@ -7,8 +7,10 @@
 //!
 //! The last 5 minutes of the tile's series are its chart (UIR-25, TILE-AREA): one filled area through every sample of
 //! the window at its own time (no column, mean or maximum: a value drawn never changes, it only moves to the left),
-//! with a line along its top ([`line_colour`]), in a band of [`CHART_BAND`] points at the bottom of the frame, under
-//! the texts, never behind them (DEC-177 (2)), in a low-contrast fill ([`fill_colour`], [`ALPHA_NEUTRAL`]). A gap in the samples breaks the area. The scale moves only in steps
+//! over the whole tile inside its stroke and behind its texts, with no line along its top, so that
+//! the tile's height is the scale (a ratio's 100 % is the top of the tile; DEC-250, which replaces the band of 36
+//! points under the texts of DEC-177 (2)), in a low-contrast fill ([`fill_colour`], [`ALPHA_NEUTRAL`]) over which
+//! every text keeps 4.5:1. A gap in the samples breaks the area. The scale moves only in steps
 //! (TILE-SCALE, [`sparkline_range`]): ratios 0-100 %, a limit 0 to the limit, temperatures between multiples of
 //! 10 °C, other values from 0 to the 1, 2, 5 x 10^n step above the window's maximum, so that the area already drawn
 //! keeps its height when time passes. A tile with a limit (memory against its total) fills in the warning and error
@@ -197,17 +199,6 @@ pub fn fill_colour(visuals: &egui::Visuals, level: Level, weak: bool) -> Color32
     base.gamma_multiply(if weak { alpha / 2.0 } else { alpha })
 }
 
-/// The colour of the chart's line at `level`: the fill's colour at full strength (the weak text grey below the
-/// warning level), at half strength for values that are not current.
-pub fn line_colour(visuals: &egui::Visuals, level: Level, weak: bool) -> Color32 {
-    let base = match level {
-        Level::Normal => tile_text_colours(visuals).1,
-        Level::Warn => widgets::warn_colour_in(visuals),
-        Level::Error => widgets::error_colour_in(visuals),
-    };
-    if weak { base.gamma_multiply(0.5) } else { base }
-}
-
 /// The most the gap between two samples may be, as a multiple of the usual gap (the median), before the area breaks.
 const GAP_FACTOR: f64 = 2.5;
 
@@ -391,13 +382,6 @@ pub fn sparkline_range(
 /// first is the look's title size (DEC-177 (2)).
 pub const HEADLINE_SIZES: [f32; 5] = [26.0, 22.0, 19.0, 16.0, 14.0];
 
-/// The height of the band at the bottom of a tile that holds its chart, in points (DEC-177 (2)): the chart is a
-/// thin line over a faint fill in this band, under the texts, never behind them.
-pub const CHART_BAND: f32 = 36.0;
-
-/// The width of the chart's line, in points.
-pub const CHART_LINE: f32 = 1.5;
-
 /// How a tile's headline was drawn: the font size, and whether it still had to be cut to fit (only at the smallest
 /// step, for a text no tile can hold).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -523,15 +507,9 @@ impl Pending {
             .prepared
             .frame
             .widget_rect(self.prepared.content_ui.min_rect());
-        // The chart fills the band at the bottom of the frame, inside its stroke (DEC-177 (2)).
-        let inside = frame.shrink(1.0);
-        let area = Rect::from_min_max(
-            Pos2::new(
-                inside.left(),
-                (inside.bottom() - CHART_BAND).max(inside.top()),
-            ),
-            inside.max,
-        );
+        // DEC-250: the chart fills the whole frame inside its stroke, behind the texts, so that the tile's height is
+        // the scale.
+        let area = frame.shrink(1.0);
         self.draw_chart(ui, area);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -586,25 +564,9 @@ impl Pending {
             });
             fill_colour(visuals, level, chart.stale)
         };
-        let mut shapes = vec![Shape::mesh(chart_mesh(&runs, area, colour_at))];
-        // DEC-177 (2): the line along the top of the fill, in the fill's colour at full strength.
-        let colour_of_run = |run: &[Pos2]| {
-            let top = run.iter().map(|p| p.y).fold(area.bottom(), f32::min);
-            let share = (area.bottom() - top) / area.height().max(f32::MIN_POSITIVE);
-            line_colour(
-                visuals,
-                chart.thresholds.map_or(Level::Normal, |t| {
-                    t.level(lo + f64::from(share) * (hi - lo))
-                }),
-                chart.stale,
-            )
-        };
-        for run in runs.iter().filter(|r| r.len() > 1) {
-            shapes.push(Shape::line(
-                run.clone(),
-                egui::Stroke::new(CHART_LINE, colour_of_run(run)),
-            ));
-        }
+        let shapes = vec![Shape::mesh(chart_mesh(&runs, area, colour_at))];
+        // DEC-250: no line along the top of the fill: behind the texts it crossed them where the values jump (the
+        // network's, the drives'); the fill alone keeps every text at 4.5:1.
         ui.painter().set(self.chart_slot, Shape::Vec(shapes));
     }
 }
@@ -662,8 +624,6 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
         // UIR-22: neutral below 80 % of the limit, then the warning and error colours.
         widgets::bar(content, f64::from(share), width).rect
     });
-    // The chart's band at the bottom of the tile (DEC-177 (2)): no text reaches it.
-    content.add_space(CHART_BAND);
     let top = content.min_rect().top();
     let natural = content.min_rect().height();
     let open = tile.open.clone().unwrap_or_else(|| open_name(&tile.title));

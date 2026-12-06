@@ -222,12 +222,12 @@ fn the_gpu_vram_line_and_bar_are_inside_the_row() {
     );
     let drawn = tile::drawn_state(&with.ctx, "GPU").expect("drawn");
     let bar = drawn.bar.expect("the VRAM bar");
-    // DEC-177 (2): the bar is in the tile, above the chart's band, never over the chart.
+    // DEC-250: the bar is in the tile, on its chart, which is the tile's background.
     let frame = frames(&with)[1];
     assert!(frame.contains_rect(bar), "{bar:?} in {frame:?}");
     assert!(
-        bar.bottom() <= drawn.area.top() + 0.5,
-        "{bar:?} above {:?}",
+        drawn.area.expand(0.5).contains_rect(bar),
+        "{bar:?} on {:?}",
         drawn.area
     );
 }
@@ -460,10 +460,10 @@ fn assert_spans_the_tile(h: &Harness<'static, App>, width: f32, what: &str, min_
         let drawn = tile::drawn_state(&h.ctx, title).unwrap_or_else(|| panic!("{title} not drawn"));
         let inner = frame.width() - FRAME_INSET;
         let at = format!("{what}: {title} at {width} points (inner {inner})");
-        // The chart is the band at the bottom of the tile: the frame's width inside its stroke, the band's height.
+        // DEC-250: the chart is the whole tile inside its stroke.
         assert!(
             (drawn.area.width() - (frame.width() - 2.0)).abs() <= 1.0
-                && (drawn.area.height() - tile::CHART_BAND).abs() <= 1.0
+                && (drawn.area.height() - (frame.height() - 2.0)).abs() <= 1.0
                 && (drawn.area.left() - (frame.left() + 1.0)).abs() <= 1.0
                 && (drawn.area.bottom() - (frame.bottom() - 1.0)).abs() <= 1.0,
             "{at}: chart {:?} in frame {frame:?}",
@@ -616,10 +616,10 @@ fn no_text_of_a_tile_is_cut() {
     }
 }
 
-/// DEC-177 (2): the chart is a band at the bottom of the tile, under every text of the tile (its title, number and
-/// lines), never behind them, at every width and in both themes.
+/// DEC-250 (replacing the band of DEC-177 (2)): the chart is the tile's background, so every text of the tile (its title,
+/// number and lines) lies on it, at every width and in both themes.
 #[test]
-fn no_text_of_a_tile_reaches_its_chart() {
+fn every_text_of_a_tile_lies_on_its_chart() {
     for look in [DARK, LIGHT] {
         for width in WIDTHS {
             let h = now(fixture_trace(), look, width);
@@ -632,10 +632,12 @@ fn no_text_of_a_tile_reaches_its_chart() {
                     if chart.contains(&label) {
                         continue;
                     }
+                    // DEC-250: the chart is the tile's background, so every text lies on it (and keeps 4.5:1 over
+                    // its fill: `the_chart_keeps_every_text_readable`).
                     let r = node.rect();
                     assert!(
-                        r.bottom() <= area.top() + 0.5,
-                        "{width} points: {label} at {r:?} reaches the chart {area:?}"
+                        area.expand(0.5).contains_rect(r),
+                        "{width} points: {label} at {r:?} outside the chart {area:?}"
                     );
                 }
             }

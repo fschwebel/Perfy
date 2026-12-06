@@ -310,7 +310,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (DEC-177 (2); 1 000 before), below it two rows of four and three; the tiles of a row have one height and no
   headline is cut. Code: `ui::power`,
   `pages::now::power_tile`; tests: `ui_power`, `ui_tiles`.
-- KPI tiles with a 5-minute chart in a band at their bottom (live data through `Subscribe`; DEC-177 (2): the
+- KPI tiles with a 5-minute chart as their background (live data through `Subscribe`; DEC-250; DEC-177 (2): the
   title in the medium weight and the weak colour, the number in the semibold weight from the look's title size, 26
   points, down to 22, 19, 16 and 14 where it does not fit): CPU total and per-CCD load
   (CCD0 V-Cache vs CCD1), effective clocks, temperature, package power; GPU load, temperatures, power, VRAM of 16 GB;
@@ -331,10 +331,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   The chart (TILE-AREA, UIR-25; decided 2026-10-15, its place and line DEC-177 (2)): one filled area
   through every sample of the last 5 minutes at its own time (x is the sample's place in the window, y its place in
   the range; no column, mean or maximum is computed, so a drawn value never changes and only moves to the left as
-  time passes), with a line of 1.5 points along its top in the fill's colour at full strength (the tile's weak grey,
-  or the warning and error colours), in a band of 36 points at the bottom of the tile across the frame's width
-  inside its stroke (`tile::CHART_BAND`), under the title, value, secondary lines and bar, never behind them (test
-  `no_text_of_a_tile_reaches_its_chart`). It covers exactly the last 5
+  time passes), over the whole tile inside its stroke, behind the title, value, secondary lines and bar, so that the
+  tile's height is the scale (a ratio's 100 % is the top of the tile; DEC-250, which replaced the band of 36 points
+  under the texts of DEC-177 (2); test `every_text_of_a_tile_lies_on_its_chart`). No line runs along the top of the
+  fill: behind the texts it crossed them where the values jump; the fill alone keeps every text at 4.5:1
+  (`the_chart_keeps_every_text_readable`). It covers exactly the last 5
   minutes (`tile::CHART_SPAN_US`, TILE-SPAN; decided 2026-10-15), 300 one-second samples across the tile's width,
   the newest at the right edge, and nothing older is drawn or counted in the scale; the live ring stays 15 minutes for
   the cards' minimum and maximum, Measurements' live tail and the tile's statistics. A gap breaks the area: more
