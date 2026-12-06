@@ -777,7 +777,15 @@ fn cursor_row(ui: &mut egui::Ui, data: &HistoryData, cursor: Option<Timestamp>, 
                 |c| power::watts(p, f64::from(c.last)),
             ),
     };
-    let when = cursor.map_or_else(|| "Last".to_owned(), |t| format!("At {}", p.time(t)));
+    let when = cursor.map_or_else(
+        || "Last".to_owned(),
+        |t| {
+            format!(
+                "At {}",
+                super::chart::cursor_label(p, t, (data.from, data.to))
+            )
+        },
+    );
     widgets::named_value(
         ui,
         &node("cursor row"),

@@ -203,8 +203,9 @@ pub fn at_cursor(
         Some(g) => format!(
             "no data ({} {}\u{2013}{}, {})",
             gap_label(g.reason),
-            profile.time(g.from),
-            profile.time(g.to),
+            // Item 447 (BC-3254): with its date when the range covers more than one local day, as the cursor label.
+            super::chart::cursor_label(profile, g.from, (data.from, data.to)),
+            super::chart::cursor_label(profile, g.to, (data.from, data.to)),
             profile.duration(g.to.micros_since(g.from) as f64 / 1e6)
         ),
         None => "no data".to_owned(),
@@ -647,7 +648,15 @@ pub(super) fn cursor_row(
             format!("{} {value}", r.info.caption())
         })
         .collect();
-    let when = cursor.map_or_else(|| "Last".to_owned(), |t| format!("At {}", profile.time(t)));
+    let when = cursor.map_or_else(
+        || "Last".to_owned(),
+        |t| {
+            format!(
+                "At {}",
+                super::chart::cursor_label(profile, t, (data.from, data.to))
+            )
+        },
+    );
     widgets::named_value(
         ui,
         &format!("Measurements {title}: cursor row"),

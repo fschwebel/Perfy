@@ -782,7 +782,7 @@ impl Strip {
                     "busiest: {}, {} at {}",
                     cpu_view::logical_label(lp),
                     with_unit(&profile.number(f64::from(v), 0), "%"),
-                    profile.time(t)
+                    super::chart::cursor_label(profile, t, (data.from, data.to))
                 )
             }
             None => "no data".to_owned(),

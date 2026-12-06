@@ -873,10 +873,11 @@ fn page_state(ui: &mut egui::Ui, app: &App) -> bool {
         Connection::Connected { .. } if h.charts.is_empty() => (no_chart_text(), true),
         Connection::Connected { .. } => match h.round {
             Some(r) if h.is_pending() => (
+                // Item 447: the end with its date when the range covers more than one local day.
                 format!(
                     "Loading {} to {}",
                     app.profile.date_time(r.from),
-                    app.profile.time(r.to)
+                    chart::cursor_label(&app.profile, r.to, (r.from, r.to))
                 ),
                 false,
             ),

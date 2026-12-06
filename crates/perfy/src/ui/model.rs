@@ -613,8 +613,12 @@ impl Freshness {
             Freshness::Estimated { processors } => estimated_text(processors).to_owned(),
             Freshness::Implausible => IMPLAUSIBLE_TAG.to_owned(),
             Freshness::Old { age_us } => {
-                // BC-225: no line break between the number and its unit.
-                format!("stale: no sample for {}\u{a0}s", age_us / 1_000_000)
+                // BC-225: no line break between the number and its unit. Item 447 (BC-3254): a minute or more reads
+                // in minutes and seconds (ui.md section 5), as the value's own "12 min 34 s old" (it read "754 s").
+                format!(
+                    "stale: no sample for {}",
+                    crate::ui::format::FormatProfile::en_us().duration(age_us as f64 / 1e6)
+                )
             }
         }
     }
@@ -1970,6 +1974,23 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 447: a stale row's age reads in minutes and seconds from a minute on, as its value's "12 min 34 s old"
+    /// (it read "stale: no sample for 754 s"); under a minute it stays in seconds.
+    #[test]
+    fn a_stale_age_reads_in_minutes_and_seconds() {
+        assert_eq!(
+            Freshness::Old {
+                age_us: 754_000_000
+            }
+            .text(),
+            "stale: no sample for 12\u{a0}min\u{a0}34\u{a0}s"
+        );
+        assert_eq!(
+            Freshness::Old { age_us: 6_000_000 }.text(),
+            "stale: no sample for 6\u{a0}s"
+        );
+    }
 
     /// LAP-06: the power source, Energy saver, the effective mode and the battery are one Measurements section, after
     /// Network, and never a Now card.

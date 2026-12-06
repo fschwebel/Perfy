@@ -1693,7 +1693,10 @@ fn top_tooltip(
     )
     .gap(12.0)
     .show(|ui| {
-        ui.label(format!("Highest at {}", profile.time(t)));
+        ui.label(format!(
+            "Highest at {}",
+            cursor_label(profile, t, (data.from, data.to))
+        ));
         for (n, (caption, value)) in top.iter().enumerate() {
             widgets::named_value(
                 ui,
