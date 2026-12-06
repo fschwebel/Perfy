@@ -424,7 +424,9 @@ impl SourceThread {
                         )),
                     };
                     if let (Some(status), Some(g)) = (self.spec.status, self.generation) {
-                        let _ = self.out.send((g, vec![status(failure.clone())]));
+                        // Item 447: through hand_over, which also wakes the connection thread (it waited for its
+                        // next heartbeat, up to 5 s).
+                        let _ = self.hand_over(g, vec![status(failure.clone())]);
                     }
                     self.failure = Some(failure);
                 }
@@ -513,7 +515,8 @@ impl SourceThread {
             detail: status_detail(&detail),
         };
         if let (Some(status), Some(g)) = (self.spec.status, self.generation) {
-            let _ = self.out.send((g, vec![status(failure.clone())]));
+            // Item 447: through hand_over, which also wakes the connection thread.
+            let _ = self.hand_over(g, vec![status(failure.clone())]);
         }
         self.failure = Some(failure);
     }
