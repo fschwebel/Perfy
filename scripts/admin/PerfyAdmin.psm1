@@ -6000,7 +6000,8 @@ function Test-PerfyEvidenceContended {
 # held after the start is read. A bus whose detection fails at the start is held at its fourth failed cycle after it
 # (MAX_FAILED_CYCLES 5, the start's failure included): the CPU after 4 s, the Super I/O after 8 s, the DIMMs after
 # 20 s (periods 1, 2 and 5 s), and the helper's line that names it follows a quiet second later (RESUME_QUIET), which
-# the broker writes as event 5; 25 s leaves a margin.
+# the broker writes as event 5; 25 s leaves a margin. Item 480: the perfy-broker test
+# the_admin_scripts_hold_window_covers_the_latest_held_bus_line ties this value to those constants.
 $script:PawnioHoldMilliseconds = 25000
 
 function Wait-PerfyBrokerEvidence {

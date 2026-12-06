@@ -4136,3 +4136,30 @@ fn the_detection_call_lists_match_the_golden_recorded_before_the_chip_ids_event(
         .replace("\r\n", "\n");
     assert_eq!(golden, expected);
 }
+
+/// Item 480 (review R472, F5): the admin scripts' hold window (`$script:PawnioHoldMilliseconds` in PerfyAdmin.psm1,
+/// how long the staged checks keep a PawnIO Running state before they end) covers the latest a held-bus line can
+/// come after a start: a bus that fails at the start is held at its `MAX_FAILED_CYCLES`-th failure in a row, the
+/// start's included, so after `MAX_FAILED_CYCLES - 1` periods of the slowest bus, and its line follows after
+/// `RESUME_QUIET`. The window keeps at least 2 s over that (a failed cycle takes time too) and stays under a minute.
+/// The window was set by hand from these constants; this test fails when either side changes alone.
+#[test]
+fn the_admin_scripts_hold_window_covers_the_latest_held_bus_line() {
+    let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+    let window_ms: u64 = module
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("$script:PawnioHoldMilliseconds = "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("the hold window in PerfyAdmin.psm1");
+    let slowest = [CPU_PERIOD, SUPERIO_PERIOD, DIMM_PERIOD]
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    let latest = slowest * (MAX_FAILED_CYCLES - 1) + RESUME_QUIET;
+    let latest_ms = u64::try_from(latest.as_millis()).unwrap_or(u64::MAX);
+    assert!(
+        window_ms >= latest_ms + 2_000,
+        "the hold window {window_ms} ms leaves less than 2 s over the latest held-bus line, {latest_ms} ms"
+    );
+    assert!(window_ms <= 60_000, "the hold window {window_ms} ms");
+}
