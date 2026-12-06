@@ -194,18 +194,41 @@ fn fact<'a>(model: &'a Model, key: &str) -> Option<&'a str> {
         .map(|i| i.value.as_str())
 }
 
-/// `t` scaled from 0 to `top` (in `unit`, the unit of its chart's `metric`; its accessible description says the
-/// scale), the top written in its corner as `corner`.
+/// The word before the top in a tile's corner (decision 488, option A): "max 500 W".
+pub const MAX_WORD: &str = "max";
+
+/// What a top is, after "Chart scale: 0 to <top>, " in a tile's hover text and chart description.
+pub const FRAMES_SCALE: &str =
+    "the highest refresh rate the display that shows the game advertises, at least 120 Hz";
+
+/// What a stepped top is (no record, or a record below the last 5 minutes).
+pub const STEPPED_SCALE: &str = "a round number above the last 5 minutes";
+
+/// What a record's top is: the highest 1-minute average since `part` last changed.
+pub fn record_scale(part: &str) -> String {
+    format!("the highest 1-minute average since {part} last changed")
+}
+
+/// The parts whose last change starts each tile's record, as the sentence names them.
+pub const DRIVES: &str = "the drives";
+pub const ADAPTERS: &str = "the network adapters";
+pub const PROCESSOR_OR_GPU: &str = "the processor or graphics card";
+
+/// `t` scaled from 0 to `top` (in `unit`, the unit of its chart's `metric`): the top written in its corner after
+/// [`MAX_WORD`], and "Chart scale: 0 to <top>, `what`" in its hover text and chart description.
 fn with_top(
     mut t: Tile,
     profile: &FormatProfile,
-    (unit, metric): (Unit, &str),
+    (unit, metric, corner_unit): (Unit, &str, (Unit, &str)),
     top: f64,
-    corner: String,
+    what: &str,
 ) -> Tile {
+    let range = profile.range_compact(unit, metric, 0.0, top);
+    let shown = profile.top_compact(corner_unit.0, corner_unit.1, top);
+    t.scale_note = Some(format!("Chart scale: 0 to {shown}, {what}"));
     t.range = Some((0.0, top));
-    t.scale_range = Some(profile.range_compact(unit, metric, 0.0, top));
-    t.corner = Some(corner);
+    t.scale_range = Some(range);
+    t.corner = Some(format!("{MAX_WORD} {shown}"));
     t
 }
 
@@ -216,17 +239,23 @@ pub fn frames(t: Tile, model: &Model, profile: &FormatProfile) -> Tile {
         .next()
         .and_then(|s| model.last_value(s.id));
     let hz = frames_top(index, |key| fact(model, key));
-    let corner = profile.top_compact(Unit::Hertz, REFRESH_METRIC, hz);
-    with_top(t, profile, (Unit::PerSecond, "frame.fps"), hz, corner)
+    with_top(
+        t,
+        profile,
+        (Unit::PerSecond, "frame.fps", (Unit::Hertz, REFRESH_METRIC)),
+        hz,
+        FRAMES_SCALE,
+    )
 }
 
 /// A rate or power tile with its top ([`recorded_top`]): its live stepped top, raised to `record` (in the chart's
-/// unit). A chart with negative values (absurd for these tiles) keeps its symmetric range and no corner.
+/// unit), the record of the last change of `part`. A chart with negative values (absurd for these tiles) keeps its
+/// symmetric range and no corner.
 pub fn recorded(
     t: Tile,
     profile: &FormatProfile,
     (unit, metric): (Unit, &str),
-    record: Option<f64>,
+    (record, part): (Option<f64>, &str),
 ) -> Tile {
     if t.range.is_some_and(|(lo, _)| lo != 0.0) {
         return t;
@@ -235,8 +264,13 @@ pub fn recorded(
     let Some(top) = recorded_top(stepped, record) else {
         return t;
     };
-    let corner = profile.top_compact(unit, metric, top);
-    with_top(t, profile, (unit, metric), top, corner)
+    // The record is the top when it is not below the stepped one (`recorded_top` keeps the larger).
+    let what = if record == Some(top) {
+        record_scale(part)
+    } else {
+        STEPPED_SCALE.to_owned()
+    };
+    with_top(t, profile, (unit, metric, (unit, metric)), top, &what)
 }
 
 /// The Storage tile with its top, while it charts an SSD's rate.
@@ -249,14 +283,19 @@ pub fn storage(t: Tile, model: &Model, profile: &FormatProfile) -> Tile {
         t,
         profile,
         (Unit::BytePerSecond, super::strip::DRIVE_RATE_METRIC),
-        record,
+        (record, DRIVES),
     )
 }
 
 /// The Network tile with its top.
 pub fn network(t: Tile, model: &Model, profile: &FormatProfile) -> Tile {
     let record = network_group(model).and_then(|g| record_of(model, &g));
-    recorded(t, profile, (Unit::BytePerSecond, "net.rx"), record)
+    recorded(
+        t,
+        profile,
+        (Unit::BytePerSecond, "net.rx"),
+        (record, ADAPTERS),
+    )
 }
 
 /// The Power tile with its top: the record of the CPU and graphics card power turned into wall power by the estimate
@@ -278,7 +317,12 @@ pub fn power(
             perfy_model::power::estimate(psu, &inputs).ok()
         })
         .map(|e| e.wall_w);
-    recorded(t, profile, (Unit::Watt, "power.wall"), record)
+    recorded(
+        t,
+        profile,
+        (Unit::Watt, "power.wall"),
+        (record, PROCESSOR_OR_GPU),
+    )
 }
 
 #[cfg(test)]

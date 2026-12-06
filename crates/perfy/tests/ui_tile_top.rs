@@ -131,29 +131,100 @@ fn the_corner_is_top_right_and_on_no_other_text_at_every_width() {
     }
 }
 
-/// The corners say the tops: the 144 Hz display for Frames, Network's record (100 Mbit/s, above its 5 minutes), and
-/// the chart's description gives the same top.
+/// "max 144 Hz": the corner of a top in `unit` (decision 488, option A).
+fn max(p: &perfy::ui::format::FormatProfile, unit: Unit, metric: &str, top: f64) -> String {
+    format!("max {}", p.top_compact(unit, metric, top))
+}
+
+/// The tile's hover text: the tooltip of its click target (a tooltip is a label, whose text AccessKit keeps as its
+/// value and label).
+fn hover_text(h: &mut Harness<'static, App>, title: &str) -> String {
+    let target = if title == perfy::ui::pages::now::POWER_TITLE {
+        [
+            perfy::ui::pages::now::POWER_OPEN_SETTINGS,
+            perfy::ui::pages::now::POWER_OPEN_HISTORY,
+        ]
+        .into_iter()
+        .find(|n| h.query_by_label(n).is_some())
+        .expect("the Power tile's target")
+        .to_owned()
+    } else {
+        tile::open_name(title)
+    };
+    // Nothing shows the sentence before the pointer is on the tile (the chart's description is its value, not a label).
+    assert!(
+        h.query_all_by_label_contains("Chart scale: 0 to ")
+            .next()
+            .is_none(),
+        "{title}: a sentence before the hover"
+    );
+    h.get_by_label(&target).hover();
+    h.run_steps(60);
+    let text = h
+        .query_all_by_label_contains("Chart scale: 0 to ")
+        .map(|n| {
+            n.value()
+                .unwrap_or_else(|| n.accesskit_node().label().unwrap_or_default())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.hover_at(egui::pos2(0.0, 0.0));
+    h.run_steps(10);
+    text
+}
+
+/// The corners say the tops after "max": the 144 Hz display for Frames, Network's record (100 Mbit/s, above its 5
+/// minutes), Power's; the chart's description and the hover text say what each top is.
 #[test]
 fn the_corners_say_the_tops_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = fixture(look, 1920.0);
+        let mut h = fixture(look, 1920.0);
         let p = profile(look);
         assert_eq!(
             value_of(&h, &tile::corner_name("Frames")),
+            max(&p, Unit::Hertz, "session.display.refresh", 144.0)
+        );
+        let frames = format!(
+            "Chart scale: 0 to {}, the highest refresh rate the display that shows the game advertises, at least \
+             120 Hz",
             p.top_compact(Unit::Hertz, "session.display.refresh", 144.0)
         );
-        let network = p.top_compact(Unit::BytePerSecond, "net.rx", f64::from(12.5e6f32));
-        assert_eq!(value_of(&h, &tile::corner_name("Network")), network);
+        let record = f64::from(12.5e6f32);
+        assert_eq!(
+            value_of(&h, &tile::corner_name("Network")),
+            max(&p, Unit::BytePerSecond, "net.rx", record)
+        );
+        let network = format!(
+            "Chart scale: 0 to {}, the highest 1-minute average since the network adapters last changed",
+            p.top_compact(Unit::BytePerSecond, "net.rx", record)
+        );
         assert_eq!(
             value_of(&h, &tile::chart_name("Network")),
             format!(
-                "last 5 minutes, scale {}",
-                p.range_compact(Unit::BytePerSecond, "net.rx", 0.0, f64::from(12.5e6f32))
+                "last 5 minutes, scale {}. {network}",
+                p.range_compact(Unit::BytePerSecond, "net.rx", 0.0, record)
             )
         );
         // Power: the record's wall power, above 400 W (the supply's loss and the rest of the PC).
         let power = value_of(&h, &tile::corner_name("Power (estimated)"));
-        assert!(power.ends_with('W'), "{power}");
+        assert!(power.starts_with("max ") && power.ends_with('W'), "{power}");
+        let power_note = format!(
+            "Chart scale: 0 to {}, the highest 1-minute average since the processor or graphics card last changed",
+            power.trim_start_matches("max ")
+        );
+        assert!(
+            value_of(&h, &tile::chart_name("Power (estimated)")).ends_with(&power_note),
+            "{power_note}"
+        );
+        // The hover text of each tile says what its top is.
+        for (title, note) in [
+            ("Frames", frames),
+            ("Network", network),
+            ("Power (estimated)", power_note),
+        ] {
+            let hover = hover_text(&mut h, title);
+            assert!(hover.contains(&note), "{title}: {hover:?}");
+        }
         // CPU, GPU and Memory have a known top: no corner.
         for title in ["CPU", "GPU", "Memory"] {
             assert!(!has_value(&h, &tile::corner_name(title)), "{title}");
@@ -211,11 +282,18 @@ fn without_records_the_tiles_keep_their_stepped_top() {
     assert_eq!(network.range, Some((0.0, stepped)));
     assert_eq!(
         value_of(&older, &tile::corner_name("Network")),
-        p.top_compact(Unit::BytePerSecond, "net.rx", stepped)
+        max(&p, Unit::BytePerSecond, "net.rx", stepped)
+    );
+    assert_eq!(
+        network.scale_note,
+        Some(format!(
+            "Chart scale: 0 to {}, a round number above the last 5 minutes",
+            p.top_compact(Unit::BytePerSecond, "net.rx", stepped)
+        ))
     );
     assert_eq!(
         value_of(&older, &tile::corner_name("Frames")),
-        p.top_compact(Unit::Hertz, "session.display.refresh", 144.0)
+        max(&p, Unit::Hertz, "session.display.refresh", 144.0)
     );
 }
 
@@ -267,8 +345,21 @@ fn the_storage_tile_takes_the_drives_record_above_its_five_minutes() {
             let shown = value_of(&h, &tile::corner_name("Storage"));
             assert_eq!(
                 shown,
-                p.top_compact(Unit::BytePerSecond, "disk.read.bytes", top),
+                max(&p, Unit::BytePerSecond, "disk.read.bytes", top),
                 "record {record_mb} MB/s"
+            );
+            let what = if record_mb == 800.0 {
+                "the highest 1-minute average since the drives last changed"
+            } else {
+                "a round number above the last 5 minutes"
+            };
+            let description = value_of(&h, &tile::chart_name("Storage"));
+            assert!(
+                description.ends_with(&format!(
+                    "Chart scale: 0 to {}, {what}",
+                    p.top_compact(Unit::BytePerSecond, "disk.read.bytes", top)
+                )),
+                "{description}"
             );
             let first = asked
                 .lock()

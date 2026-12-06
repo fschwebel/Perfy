@@ -199,8 +199,13 @@ fn with_space(number: &str, unit: &str) -> String {
     format!("{number}{}{unit}", crate::ui::format::UNIT_SPACE)
 }
 
+/// "max 144 Hz": the corner's text (decision 488, option A).
+fn max(number: &str, unit: &str) -> String {
+    format!("max {}", with_space(number, unit))
+}
+
 /// Frames faster than the top are drawn at the top: a 240 fps second under a 144 Hz display's top sits on the
-/// tile's top edge, a 72 fps second at half height. The corner and the chart's description say the top.
+/// tile's top edge, a 72 fps second at half height. The corner says the top after "max", and the scale note what it is.
 #[test]
 fn frames_faster_than_the_top_are_drawn_at_the_top() {
     let mut model = Model::default();
@@ -208,10 +213,21 @@ fn frames_faster_than_the_top_are_drawn_at_the_top() {
     let profile = FormatProfile::en_us();
     let t = frames(Tile::default(), &model, &profile);
     assert_eq!(t.range, Some((0.0, 144.0)));
-    assert_eq!(t.corner, Some(with_space("144", "Hz")));
+    assert_eq!(t.corner, Some(max("144", "Hz")));
     assert_eq!(
         t.scale_range,
         Some(format!("0 to {}", with_space("144", "fps")))
+    );
+    assert_eq!(
+        t.scale_note.as_deref(),
+        Some(
+            format!(
+                "Chart scale: 0 to {}, the highest refresh rate the display that shows the game advertises, at \
+                 least 120 Hz",
+                with_space("144", "Hz")
+            )
+            .as_str()
+        )
     );
     let rect = eframe::egui::Rect::from_min_size(
         eframe::egui::pos2(0.0, 0.0),
@@ -228,11 +244,12 @@ fn frames_faster_than_the_top_are_drawn_at_the_top() {
     // Without facts: 120 Hz.
     let t = frames(Tile::default(), &Model::default(), &profile);
     assert_eq!(t.range, Some((0.0, 120.0)));
-    assert_eq!(t.corner, Some(with_space("120", "Hz")));
+    assert_eq!(t.corner, Some(max("120", "Hz")));
 }
 
-/// A rate tile keeps its stepped top under its record's, takes a higher record, and writes the top in its corner; a
-/// chart with negative values keeps its symmetric range without a corner.
+/// A rate tile keeps its stepped top under its record's, takes a higher record, and writes the top in its corner after
+/// "max"; its scale note says which top it is. A chart with negative values keeps its symmetric range without a
+/// corner.
 #[test]
 fn a_rate_tile_takes_the_higher_of_its_record_and_its_stepped_top() {
     let profile = FormatProfile::en_us();
@@ -241,29 +258,89 @@ fn a_rate_tile_takes_the_higher_of_its_record_and_its_stepped_top() {
         ..Tile::default()
     };
     let unit = (Unit::BytePerSecond, "disk.read.bytes");
-    let t = recorded(tile(Some((0.0, 5e8))), &profile, unit, Some(2.8e8));
+    let note = |top: &str, what: &str| {
+        Some(format!(
+            "Chart scale: 0 to {}, {what}",
+            with_space(top, "MB/s")
+        ))
+    };
+    let t = recorded(
+        tile(Some((0.0, 5e8))),
+        &profile,
+        unit,
+        (Some(2.8e8), DRIVES),
+    );
     assert_eq!(t.range, Some((0.0, 5e8)));
-    assert_eq!(t.corner, Some(with_space("500", "MB/s")));
-    let t = recorded(tile(Some((0.0, 2e8))), &profile, unit, Some(2.8e8));
+    assert_eq!(t.corner, Some(max("500", "MB/s")));
+    assert_eq!(
+        t.scale_note,
+        note("500", "a round number above the last 5 minutes")
+    );
+    let t = recorded(
+        tile(Some((0.0, 2e8))),
+        &profile,
+        unit,
+        (Some(2.8e8), DRIVES),
+    );
     assert_eq!(t.range, Some((0.0, 2.8e8)));
-    assert_eq!(t.corner, Some(with_space("280", "MB/s")));
+    assert_eq!(t.corner, Some(max("280", "MB/s")));
+    assert_eq!(
+        t.scale_note,
+        note(
+            "280",
+            "the highest 1-minute average since the drives last changed"
+        )
+    );
     // No record: the stepped top, written.
-    let t = recorded(tile(Some((0.0, 2e8))), &profile, unit, None);
+    let t = recorded(tile(Some((0.0, 2e8))), &profile, unit, (None, DRIVES));
     assert_eq!(t.range, Some((0.0, 2e8)));
-    assert_eq!(t.corner, Some(with_space("200", "MB/s")));
+    assert_eq!(t.corner, Some(max("200", "MB/s")));
+    assert_eq!(
+        t.scale_note,
+        note("200", "a round number above the last 5 minutes")
+    );
     // Absurd values: a symmetric range stays without a corner, nothing without a value or a record.
-    let t = recorded(tile(Some((-5e8, 5e8))), &profile, unit, Some(2.8e8));
-    assert_eq!((t.range, t.corner), (Some((-5e8, 5e8)), None));
-    let t = recorded(tile(None), &profile, unit, Some(f64::NAN));
+    let t = recorded(
+        tile(Some((-5e8, 5e8))),
+        &profile,
+        unit,
+        (Some(2.8e8), DRIVES),
+    );
+    assert_eq!(
+        (t.range, t.corner, t.scale_note),
+        (Some((-5e8, 5e8)), None, None)
+    );
+    let t = recorded(tile(None), &profile, unit, (Some(f64::NAN), DRIVES));
     assert_eq!((t.range, t.corner), (None, None));
-    // Network rates are written in bits.
+    // Network rates are written in bits; the adapters and the processor or graphics card name their part.
     let t = recorded(
         tile(Some((0.0, 2_500.0))),
         &profile,
         (Unit::BytePerSecond, "net.rx"),
-        None,
+        (Some(2_500.0), ADAPTERS),
     );
-    assert_eq!(t.corner, Some(with_space("20", "kbit/s")));
+    assert_eq!(t.corner, Some(max("20", "kbit/s")));
+    assert_eq!(
+        t.scale_note,
+        Some(format!(
+            "Chart scale: 0 to {}, the highest 1-minute average since the network adapters last changed",
+            with_space("20", "kbit/s")
+        ))
+    );
+    let t = recorded(
+        tile(Some((0.0, 200.0))),
+        &profile,
+        (Unit::Watt, "power.wall"),
+        (Some(520.0), PROCESSOR_OR_GPU),
+    );
+    assert_eq!(t.corner, Some(max("520", "W")));
+    assert_eq!(
+        t.scale_note,
+        Some(format!(
+            "Chart scale: 0 to {}, the highest 1-minute average since the processor or graphics card last changed",
+            with_space("520", "W")
+        ))
+    );
 }
 
 /// The Power tile's record is the CPU and graphics power, turned into wall power with the load allowance; one the

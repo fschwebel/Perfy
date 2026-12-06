@@ -159,6 +159,47 @@ fn the_chart_keeps_every_text_readable() {
     }
 }
 
+/// DEC-251: the top in a tile's corner has the least contrast that keeps 4.5:1 over the chart's fill at its densest,
+/// in every level, and over the tile, in both themes: one grey level closer to the background falls below it.
+#[test]
+fn the_corner_has_the_least_contrast_that_stays_readable() {
+    for look in [DARK, LIGHT] {
+        let h = now_page(look);
+        let visuals = h.ctx.style_of(h.ctx.theme()).visuals.clone();
+        let mut backgrounds = Vec::new();
+        for under in [visuals.panel_fill, visuals.window_fill] {
+            backgrounds.push(rgb(under));
+            for level in [Level::Normal, Level::Warn, Level::Error] {
+                for stale in [false, true] {
+                    let c = composite(fill_colour(&visuals, level, stale), under);
+                    let c = egui::Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8);
+                    backgrounds.push(rgb(c));
+                }
+            }
+        }
+        let worst = |g: u8| {
+            backgrounds
+                .iter()
+                .map(|b| contrast(rgb(egui::Color32::from_gray(g)), *b))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let corner = tile::corner_colour(&visuals);
+        let grey = corner.r();
+        assert_eq!(corner, egui::Color32::from_gray(grey));
+        assert!(worst(grey) >= 4.5, "{}", worst(grey));
+        // One level closer to the background: darker on the dark theme, lighter on the light one.
+        let closer = if visuals.dark_mode {
+            grey - 1
+        } else {
+            grey + 1
+        };
+        assert!(worst(closer) < 4.5, "{closer}: {}", worst(closer));
+        // Less contrast than the tile's weak text.
+        let weak = tile::tile_text_colours(&visuals).1;
+        assert!(worst(grey) < worst(weak.r()), "{grey} against {}", weak.r());
+    }
+}
+
 /// TILE-SPAN: the chart covers the last 5 minutes and its scale is computed on them only: a burst that ended more
 /// than 5 minutes ago (inside the 15-minute ring) neither shapes the scale nor is drawn.
 #[test]
@@ -182,7 +223,8 @@ fn the_chart_and_its_scale_cover_only_the_last_five_minutes() {
         h.run();
         assert_eq!(
             value_of(&h, &tile::chart_name("Network")),
-            "last 5 minutes, scale 0 to 10\u{a0}kbit/s"
+            "last 5 minutes, scale 0 to 10\u{a0}kbit/s. Chart scale: 0 to 10\u{a0}kbit/s, a round number above \
+             the last 5 minutes"
         );
         let app = h.state();
         let tiles = perfy::ui::pages::now::tiles(&app.model, app.profile());

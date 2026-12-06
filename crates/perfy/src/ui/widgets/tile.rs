@@ -16,8 +16,9 @@
 //! keeps its height when time passes; the tiles without a known maximum get a top of their own
 //! (`pages::now::tops`, DEC-251), written discreetly in the tile's corner ([`Tile::corner`]): top right, on the
 //! title's first line when the title's longest word still fits beside it, else on a line of its own under the title,
-//! so that it never overlaps the title or the number. A tile with a limit (memory against its total) fills in the warning and error
-//! colours what passes 80 % and 95 % of it. The chart has no text and no hover: its description ("last 5 minutes,
+//! so that it never overlaps the title or the number; it is smaller and greyer than every other text of the tile
+//! ([`CORNER_SIZE`], [`corner_colour`]), so that it does not read as a value. A tile with a limit (memory against its
+//! total) fills in the warning and error colours what passes 80 % and 95 % of it. The chart has no text and no hover: its description ("last 5 minutes,
 //! scale 0 to 20 kbit/s") is an AccessKit node named `Summary: <title>: chart` and its statistics ("15 min: min x,
 //! max y, mean z, last at HH:mm:ss", over the whole 15-minute ring, as the cards' columns) are in the tile's hover text and a node named
 //! `Summary: <title>: 15 min`.
@@ -112,10 +113,13 @@ pub struct Tile {
     /// What a click does, when it is not to show the tile's card: the click target's accessible name and the first
     /// line of its hover text ("Open Settings, Power supply"). `None`: `Show the <title> card`.
     pub open: Option<String>,
-    /// The top of the chart written in the tile's corner ("120 Hz", "280 MB/s"; DEC-251), in the weak colour and the
-    /// look's caption size; `None` for a tile whose top needs no words (a ratio's 100 %, a limit). An AccessKit node
+    /// The top of the chart written in the tile's corner ("120 Hz", "280 MB/s"; DEC-251), in [`corner_colour`] at
+    /// [`CORNER_SIZE`] ("max 120 Hz"); `None` for a tile whose top needs no words (a ratio's 100 %, a limit). An AccessKit node
     /// named `Summary: <title>: top` ([`corner_name`]).
     pub corner: Option<String>,
+    /// What the chart's top is ("Chart scale: 0 to 120 Hz, the highest refresh rate ..."; DEC-251): a line of the hover
+    /// text after the statistics, and a sentence of the chart's accessible description.
+    pub scale_note: Option<String>,
 }
 
 /// The span a tile's chart covers, µs (TILE-SPAN): the last 5 minutes up to the latest tick, 300 one-second samples at
@@ -152,12 +156,27 @@ pub const CORNER_GAP: f32 = 6.0;
 
 /// The widest top a corner writes, whose width the corner keeps whatever its text (a 1, 2, 5 step or a record has at
 /// most three digits and one decimal before its unit steps up; `kbit/s` and `Mbit/s` are the longest units).
-pub const CORNER_TEMPLATE: &str = "888.8\u{a0}Mbit/s";
+pub const CORNER_TEMPLATE: &str = "max 888.8\u{a0}Mbit/s";
 
-/// The colour of a tile's corner: the tile's weak text colour, which keeps 4.5:1 over the chart's fill
-/// (`the_chart_keeps_every_text_readable`).
+/// The size of a tile's corner, points: a step below the look's caption (12.5), so that the top reads as a scale
+/// and not as a value, and still legible at 100 %.
+pub const CORNER_SIZE: f32 = 11.0;
+
+/// Grey level of a tile's corner in the dark theme: the lowest-contrast grey that keeps 4.5:1 over the chart's fill at
+/// its densest in every level and over the tile (171 does not: `the_corner_has_the_least_contrast_that_stays_readable`).
+pub const CORNER_GREY_DARK: u8 = 172;
+
+/// Grey level of a tile's corner in the light theme, by the same rule (87 does not keep 4.5:1).
+pub const CORNER_GREY_LIGHT: u8 = 86;
+
+/// The colour of a tile's corner: less contrast than the tile's weak text, as little as keeps 4.5:1 over the chart's
+/// fill (`the_chart_keeps_every_text_readable`), so that the top does not read as the tile's value.
 pub fn corner_colour(visuals: &egui::Visuals) -> Color32 {
-    tile_text_colours(visuals).1
+    Color32::from_gray(if visuals.dark_mode {
+        CORNER_GREY_DARK
+    } else {
+        CORNER_GREY_LIGHT
+    })
 }
 
 /// The chart's description for screen readers.
@@ -654,16 +673,19 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
             range: tile.range,
             thresholds: tile.thresholds,
             stale: tile.stale,
-            description: tile
-                .range
-                .and(tile.scale_range.as_deref())
-                .map(chart_description),
+            description: tile.range.and(tile.scale_range.as_deref()).map(|r| {
+                match &tile.scale_note {
+                    Some(note) => format!("{}. {note}", chart_description(r)),
+                    None => chart_description(r),
+                }
+            }),
             trend: tile.trend.clone(),
         },
         title: tile.title.clone(),
         bar,
         hover: std::iter::once(open.clone())
             .chain(tile.trend.clone())
+            .chain(tile.scale_note.clone())
             .chain(tile.hover.clone())
             .collect::<Vec<_>>()
             .join("\n"),
@@ -689,11 +711,12 @@ fn title_and_corner(content: &mut Ui, tile: &Tile, width: f32, weak: Color32) {
         content.add(title);
         return;
     };
-    let size = crate::ui::look::current(content.ctx()).scale.caption;
+    let size = CORNER_SIZE;
+    let colour = corner_colour(content.visuals());
     let corner =
         content
             .painter()
-            .layout_no_wrap(text.clone(), egui::FontId::proportional(size), weak);
+            .layout_no_wrap(text.clone(), egui::FontId::proportional(size), colour);
     let body = egui::TextStyle::Body.resolve(content.style()).size;
     let title_font = egui::FontId::new(body, medium);
     let measure = |s: &str| {
@@ -748,7 +771,7 @@ fn title_and_corner(content: &mut Ui, tile: &Tile, width: f32, weak: Color32) {
     };
     // The text right-aligned in its room.
     let pos = Pos2::new(room.right() - corner.size().x, room.top());
-    content.painter().galley(pos, corner, weak);
+    content.painter().galley(pos, corner, colour);
     let name = corner_name(&tile.title);
     content
         .interact(room, egui::Id::unique((&name, "node")), Sense::hover())
@@ -843,6 +866,7 @@ mod tests {
             hover: None,
             open: None,
             corner: None,
+            scale_note: None,
         };
         let harness = Harness::new_ui(|ui| {
             tile(ui, &t, 170.0, 100.0);

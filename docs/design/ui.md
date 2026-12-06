@@ -386,13 +386,21 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     busy. The answer is kept with the query it answers, and a tile takes it only for its own series. Without one (a
     service of protocol 2 to 8, a request refused or timed out, a tile whose series changed since) the tile keeps the
     stepped top.
-  - The top is written discreetly in the tile's corner ("120 Hz", "280 MB/s", "20 kbit/s", "520 W"; node
-    `Summary: <title>: top`): top right, in the tile's weak colour, which keeps 4.5:1 over the fill
-    (`the_chart_keeps_every_text_readable`), at the look's caption size; on the title's first line while the title's
-    longest word fits beside the room of the widest top ("888.8 Mbit/s", kept whatever the text, so that a top that
+  - The top is written discreetly in the tile's corner after the word "max" (decision 488, option A: "max 120 Hz",
+    "max 280 MB/s", "max 20 kbit/s", "max 520 W"; node `Summary: <title>: top`): top right, at 11 points, a step
+    below the look's 12.5-point caption, in the grey of the least contrast that keeps 4.5:1 over the fill at its
+    densest and over the tile (172 dark, 86 light: 4.52:1 at the densest fill, 7.3:1 over the tile; the tile's weak
+    text is 176 and 70), so that it does not read as the tile's value (`the_chart_keeps_every_text_readable`,
+    `the_corner_has_the_least_contrast_that_stays_readable`); on the title's first line while the title's longest
+    word fits beside the room of the widest top ("max 888.8 Mbit/s", kept whatever the text, so that a top that
     changes never moves the title, the tile or the row, BC-766), else on a line of its own under the title. It never
-    lies on the title, the number or a line, at any width and in both themes. The chart's description gives the same
-    top ("last 5 minutes, scale 0 to 280 MB/s"). Tests: `pages::now::tops`, `ui_tile_top`, `ui_tiles`
+    lies on the title, the number or a line, at any width and in both themes.
+  - The tile's hover text (after the statistics) and its chart's description ("last 5 minutes, scale 0 to 280 MB/s.
+    ...") say what the top is: for Frames "Chart scale: 0 to 120 Hz, the highest refresh rate the display that shows
+    the game advertises, at least 120 Hz"; for Storage, Network and Power, while the record is the top, "Chart scale:
+    0 to 280 MB/s, the highest 1-minute average since the drives last changed" (the network adapters; the processor
+    or graphics card), and otherwise (no record yet, or one below the last 5 minutes) "Chart scale: 0 to 100 MB/s, a
+    round number above the last 5 minutes". Tests: `pages::now::tops`, `ui_tile_top`, `ui_tiles`
     (`every_text_of_a_tile_lies_on_its_chart`), `ui_now` (`the_summary_tiles_keep_their_shape_as_values_change`).
 - Frames tile without frames (M5.313): "No capture", the reason ("No game in the foreground" while PresentMon runs:
   a game in the background is not captured; "Frame timing is not installed" while PresentMon reports `NotPresent`,
