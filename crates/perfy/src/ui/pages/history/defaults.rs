@@ -32,14 +32,17 @@ pub const DEFAULT_CHARTS: [(&str, &[&str]); 8] = [
     ("Network", &["net.rx", "net.tx"]),
 ];
 
-/// The value metrics whose chart draws a limit, with the limit's metric (UIR-22).
-pub const LIMITS: [(&str, &str); 5] = [
+/// The value metrics whose chart draws a limit, with the limit's metric (UIR-22); a value may have several.
+pub const LIMITS: [(&str, &str); 7] = [
     ("cpu.ppt", "cpu.ppt.limit"),
     ("cpu.tdc", "cpu.tdc.limit"),
     ("cpu.edc", "cpu.edc.limit"),
     ("cpu.tctl", "cpu.htc.limit"),
     // CP2-11 G5: Intel's package temperature with TjMax.
     ("cpu.temp.package", "cpu.temp.limit"),
+    // Item 459: Intel's package power with PL1 and PL2.
+    ("cpu.power.package", "cpu.pl1.limit"),
+    ("cpu.power.package", "cpu.pl2.limit"),
 ];
 
 /// Whether `metric` is a limit drawn with its value ([`LIMITS`]).
@@ -70,24 +73,23 @@ pub fn preferred(model: &Model, ids: &[SeriesId]) -> Vec<SeriesId> {
         .collect()
 }
 
-/// `ids` and, after them, the limit series of their PPT, TDC, EDC, Tctl and package temperature series on the same
-/// entity, each once.
+/// `ids` and, after them, the limit series of their PPT, TDC, EDC, Tctl, package temperature and package power
+/// series on the same entity ([`LIMITS`], every limit of a value), each once.
 pub fn with_limits(model: &Model, ids: &[SeriesId]) -> Vec<SeriesId> {
     let mut out = ids.to_vec();
     for id in ids {
         let Some(info) = model.series.get(id) else {
             continue;
         };
-        let Some((_, limit)) = LIMITS.iter().find(|(v, _)| *v == info.metric()) else {
-            continue;
-        };
-        let found = model.series.values().find(|s| {
-            s.metric() == *limit && s.desc.key.entity.as_str() == info.desc.key.entity.as_str()
-        });
-        if let Some(l) = found
-            && !out.contains(&l.id)
-        {
-            out.push(l.id);
+        for (_, limit) in LIMITS.iter().filter(|(v, _)| *v == info.metric()) {
+            let found = model.series.values().find(|s| {
+                s.metric() == *limit && s.desc.key.entity.as_str() == info.desc.key.entity.as_str()
+            });
+            if let Some(l) = found
+                && !out.contains(&l.id)
+            {
+                out.push(l.id);
+            }
         }
     }
     out

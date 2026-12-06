@@ -637,8 +637,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   chart of the nine saturation scores, which are no loads: they stay in the series picker, read from 0 to 1 as on
   Bottlenecks (D3: two decimals, no percent sign, an axis from 0 to 1 with 5 % of room above it, so that a score of
   exactly 1.00 is not drawn on the plot's frame, item 291, BC-261), and on Bottlenecks' score lanes, item 283),
-  Is it running hot? (every temperature), Is the cooling keeping up? (coolant, pump and fans; heat load), Is the CPU
-  held back by its limits? (PPT, TDC and EDC with their limits; clock and load), Is memory running out? (memory,
+  Is it running hot? (every temperature: AMD's Tctl and CCDs, Intel's package and cores, the ACPI thermal zone while
+  no CPU temperature is read, the GPUs, DIMMs, drives, board and coolant; item 459), Is the cooling keeping up?
+  (coolant, pump and fans; heat load), Is the CPU held back by its limits? (PPT, TDC and EDC with their limits;
+  Intel's package power with PL1 and PL2, a chart left out without them since AMD PCs read the package power too;
+  clock and load), Is memory running out? (memory,
   commit and its limit, hard page-ins; standby and compressed) and Do my games run smoothly? (frame rate and 99th
   percentile; frame build time; GPU load and VRAM). A view uses stored metrics or chart kinds only, at most two units
   per chart, and leaves out a chart without series. Choosing a view replaces the charts; an edit leaves no option

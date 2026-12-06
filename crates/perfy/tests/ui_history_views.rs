@@ -62,6 +62,8 @@ fn trace_with_metrics(extra: &[&str]) -> Trace {
         EntityKey::memory(),
         EntityKey::cpu_package(0),
         EntityKey::cpu_ccd(0, 0),
+        // Item 459: Intel's core temperatures.
+        EntityKey::cpu_core(0, 0, 0),
         gpu,
         disk,
         EntityKey::net("00000000-0000-4000-8000-000000000001").expect("net"),

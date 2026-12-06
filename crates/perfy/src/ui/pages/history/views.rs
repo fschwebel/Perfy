@@ -58,16 +58,24 @@ pub const VIEWS: [View; 6] = [
     ),
     (
         "Is it running hot?",
+        // Item 459 (review 447, A2-01): Intel's package and core temperatures, the ACPI thermal zone (shown only
+        // while no CPU temperature is read, DEC-202: the one an Intel PC has without the IntelMSR lane), the
+        // board's and the coolant's; AMD's Tctl and CCD temperatures before.
         &[(
             "Temperatures",
             &[
                 "cpu.tctl",
                 "cpu.temp.ccd",
+                "cpu.temp.package",
+                "cpu.temp.core",
+                THERMAL_ZONE,
                 "gpu.temp",
                 "gpu.temp.hotspot",
                 "gpu.temp.memory",
                 "mem.dimm.temp",
                 "disk.temp",
+                "board.temp",
+                "cooler.temp.coolant",
             ],
         )],
     ),
@@ -91,6 +99,12 @@ pub const VIEWS: [View; 6] = [
         &[
             ("Package power", &["cpu.ppt"]),
             ("Current", &["cpu.tdc", "cpu.edc"]),
+            // Item 459: Intel's package power with PL1 and PL2; a chart that lists limits is left out without
+            // one (the package power alone is read on AMD PCs too).
+            (
+                "Package power, PL1 and PL2",
+                &["cpu.power.package", "cpu.pl1.limit", "cpu.pl2.limit"],
+            ),
             ("Clock and load", &["cpu.freq.actual", "cpu.busy"]),
         ],
     ),
@@ -170,7 +184,19 @@ pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
             } else {
                 ids
             };
-            // One source per quantity (UIR-21), and the limits of PPT, TDC, EDC and Tctl (UIR-22).
+            // Item 459: a chart that lists limits (Intel's PL1 and PL2) needs one of them.
+            let lists_limits = metrics.iter().any(|m| defaults::is_limit(m));
+            let has_limit = ids.iter().any(|id| {
+                model
+                    .series
+                    .get(id)
+                    .is_some_and(|s| defaults::is_limit(s.metric()))
+            });
+            if lists_limits && !has_limit {
+                return None;
+            }
+            // One source per quantity (UIR-21), and the limits of PPT, TDC, EDC, Tctl and Intel's package power
+            // and temperature (UIR-22).
             let ids = defaults::with_limits(model, &defaults::preferred(model, &ids));
             (!ids.is_empty()).then(|| Chart::titled(title, ids))
         })
@@ -393,6 +419,65 @@ mod tests {
     /// The kinds of the charts of option `index` for `model`.
     fn charts_kinds(model: &Model, index: usize) -> Vec<ChartKind> {
         charts(model, index).iter().map(|c| c.kind).collect()
+    }
+
+    /// Item 459 (review 447, A2-01): an Intel PC's views chart its temperatures and its package power with PL1 and
+    /// PL2, as dashed limits; without them (an AMD PC reads the package power too) the PL chart is left out, and
+    /// the thermal zone shows only while no CPU temperature is read (DEC-202).
+    #[test]
+    fn the_views_chart_an_intel_pcs_temperatures_and_power_limits() {
+        use perfy_model::identity::EntityKey;
+        let pkg = EntityKey::cpu_package(0);
+        let zone = EntityKey::chip(r"acpitz:\_TZ.THM0").expect("a zone");
+        let view = |model: &Model, question: &str| -> Vec<Vec<String>> {
+            let index = VIEWS
+                .iter()
+                .position(|(q, _)| *q == question)
+                .expect("a view");
+            charts(model, index + 1)
+                .iter()
+                .map(|c| {
+                    c.series
+                        .iter()
+                        .filter_map(|id| model.series.get(id))
+                        .map(|s| s.metric().to_owned())
+                        .collect()
+                })
+                .collect()
+        };
+        let limits = "Is the CPU held back by its limits?";
+        let hot = "Is it running hot?";
+        let intel = model_of(&[
+            ("cpu.power.package", pkg.clone(), "emi"),
+            ("cpu.pl1.limit", pkg.clone(), "pawnio"),
+            ("cpu.pl2.limit", pkg.clone(), "pawnio"),
+            ("cpu.temp.package", pkg.clone(), "pawnio"),
+            ("cpu.temp.limit", pkg.clone(), "pawnio"),
+            ("board.temp.zone", zone.clone(), "pdh-tz"),
+        ]);
+        assert_eq!(
+            view(&intel, limits),
+            [vec!["cpu.power.package", "cpu.pl1.limit", "cpu.pl2.limit"]]
+        );
+        assert_eq!(
+            view(&intel, hot),
+            [vec!["cpu.temp.package", "cpu.temp.limit"]],
+            "the zone left out while the package temperature is read"
+        );
+        let no_lane = model_of(&[
+            ("cpu.power.package", pkg.clone(), "emi"),
+            ("board.temp.zone", zone, "pdh-tz"),
+        ]);
+        assert!(
+            view(&no_lane, limits).is_empty(),
+            "no PL chart without PL1 or PL2"
+        );
+        assert_eq!(view(&no_lane, hot), [vec!["board.temp.zone"]]);
+        let amd = model_of(&[
+            ("cpu.ppt", pkg.clone(), "rmsdk"),
+            ("cpu.power.package", pkg, "emi"),
+        ]);
+        assert_eq!(view(&amd, limits), [vec!["cpu.ppt"]], "AMD unchanged");
     }
 
     #[test]
