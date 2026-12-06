@@ -39,8 +39,8 @@
 //!   EDID preferred mode (RD-08, item 408, classifier version 18). `session.display.index` (item 466) gives
 //!   [`SessionSignals::display`], the display of the foreground window as its index in the inventory's display list
 //!   ([`display_index`]); the CAPPED tests read that display's preferred mode and VRR flag (`display.<n>.mode`,
-//!   `display.<n>.vrr` of the snapshot in effect), `display.0`'s without a valid index (item 482, classifier version
-//!   20, [`Inventory::display_of`]).
+//!   `display.<n>.vrr` of the snapshot in effect), `display.0`'s without an index and none for an index the snapshot
+//!   does not list (item 482, classifier version 20, [`Inventory::display_of`]).
 //!   `session.game_mode` is the user's Game Mode *setting* (DEC-100 item 8), not Game Mode being active, which
 //!   is what [`SessionSignals::game_mode`] means: a setting that is off gives `Some(false)` (Game Mode cannot be
 //!   active), a setting that is on gives `None` (it may or may not be active), so the setting never makes a
@@ -828,6 +828,16 @@ impl Layout {
 /// (0 to 15), as the agent's report lists at most 16 connected displays.
 pub const MAX_DISPLAYS: usize = 16;
 
+/// The displays an inventory snapshot lists, from its `display.count` value: a decimal in the canonical form the
+/// collector writes (no sign, no leading zero, no space), at most [`MAX_DISPLAYS`] counted; `None` for any other text.
+/// The classifier's facts, the collector's monitors of the GAME seconds and the GAME advice read the count with this
+/// one function (review R483-F5: three readings accepted `+2`, `02` or ` 2 ` differently).
+pub fn listed_displays(count: &str) -> Option<usize> {
+    canonical(count)
+        .and_then(|d| d.parse::<usize>().ok())
+        .map(|n| n.min(MAX_DISPLAYS))
+}
+
 /// Machine facts of the inventory snapshot (sensors.md §12) that the classifier needs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MachineFacts {
@@ -1002,9 +1012,7 @@ impl MachineFacts {
                         _ => {}
                     }
                 }
-                ["display", "count"] => {
-                    display_count = canonical(v).and_then(|d| d.parse::<usize>().ok());
-                }
+                ["display", "count"] => display_count = listed_displays(v),
                 ["display", n, name @ ("mode" | "vrr")] => {
                     let Some(n) = canonical(n)
                         .and_then(|d| d.parse::<usize>().ok())
@@ -1067,7 +1075,6 @@ impl MachineFacts {
             // when it has a preferred mode, as the classifier read `display.0.mode` before item 482.
             displays: (0..display_count
                 .unwrap_or(0)
-                .min(MAX_DISPLAYS)
                 .max(usize::from(refresh.contains_key(&0))))
                 .map(|n| {
                     refresh.get(&n).map(|&refresh_hz| DisplayInfo {

@@ -275,8 +275,8 @@ impl Inventory {
     ///
     /// Item 482 (BC-2640): the inventory's facts are those of the display that showed the foreground window in that
     /// second ([`crate::signals::SessionSignals::display`], `session.display.index`), so that the rate and the VRR
-    /// flag of one second come from one display; `display.0`'s, the primary display's, without an index the inventory
-    /// lists ([`Inventory::listed_display`]).
+    /// flag of one second come from one display; `display.0`'s, the primary display's, only without an index, and none
+    /// for an index the inventory does not list ([`Inventory::listed_display`]).
     pub fn display_of(&self, input: &crate::signals::SecondInput) -> Option<DisplayInfo> {
         let listed = self.listed_display(input.session.display);
         match input
@@ -293,14 +293,16 @@ impl Inventory {
     }
 
     /// Item 482: the facts of display `index` of the inventory's list ([`Inventory::displays`]); of display 0, the
-    /// primary display, when `index` is `None` or names no listed display (the index is the agent's report, external
-    /// input). `None` when that display has no known preferred mode.
+    /// primary display, when `index` is `None` (no agent, a failed read, seconds stored before the series). `None` when
+    /// that display has no known preferred mode, and for an index the list does not reach (review R483-F1, BC-2640): a
+    /// display connected since the snapshot was taken (the agent's facts reach the inventory at most every 10 minutes,
+    /// SG3AR-F02) is not the primary one, and the GAME advice reads no display's facts for it either
+    /// (`advice::workload_rules::ShownOn::Unidentified`). The index is the agent's report, external input.
     pub fn listed_display(&self, index: Option<u8>) -> Option<DisplayInfo> {
-        let n = index
-            .map(usize::from)
-            .filter(|n| *n < self.displays.len())
-            .unwrap_or(0);
-        self.displays.get(n).copied().flatten()
+        match index {
+            None => self.displays.first().copied().flatten(),
+            Some(n) => self.displays.get(usize::from(n)).copied().flatten(),
+        }
     }
 
     /// The GPU the second's game draws on (PG-06, analytics.md §4, §5.3): with two or more discrete adapters, the one
@@ -636,7 +638,7 @@ mod tests {
 
     /// Item 482 (BC-2640): with two displays, the CAPPED tests of a second read the VRR flag and the preferred mode of
     /// the display that showed the foreground window in that second (`session.display.index`), not the primary
-    /// display's; `display.0`'s without an index, or with one the inventory does not list (external input).
+    /// display's; `display.0`'s without an index.
     #[test]
     fn the_capped_display_is_the_one_that_showed_the_window() {
         let mut inv = Inventory::reference_machine();
@@ -665,17 +667,14 @@ mod tests {
         );
         assert_eq!(on(Some(1), None), Some(second), "its preferred mode");
         assert_eq!(on(Some(0), None), Some(primary));
-        for absent in [None, Some(2), Some(15), Some(u8::MAX)] {
-            assert_eq!(on(absent, None), Some(primary), "{absent:?}");
-            assert_eq!(
-                on(absent, Some(120.0)),
-                Some(DisplayInfo {
-                    refresh_hz: 120.0,
-                    vrr: false
-                }),
-                "{absent:?}"
-            );
-        }
+        assert_eq!(on(None, None), Some(primary), "no index");
+        assert_eq!(
+            on(None, Some(120.0)),
+            Some(DisplayInfo {
+                refresh_hz: 120.0,
+                vrr: false
+            })
+        );
         // A listed display without a preferred mode has none: not the primary display's (here with VRR).
         inv.displays = vec![Some(second), None];
         assert_eq!(at(&inv, Some(1), None), None);
@@ -684,6 +683,37 @@ mod tests {
             Some(false),
             "no VRR flag of another display"
         );
+    }
+
+    /// R483-F1 (BC-2640): a second whose index the snapshot in effect does not list (a monitor connected since the
+    /// snapshot, the agent's facts reaching the inventory up to 10 minutes later; or a garbage index) reads no
+    /// display's facts: no preferred mode and no VRR flag, as the GAME advice reads none for it. Before, it read the
+    /// primary display's (here 144 Hz with VRR).
+    #[test]
+    fn an_index_the_snapshot_does_not_list_reads_no_display() {
+        let mut inv = Inventory::reference_machine();
+        inv.displays = vec![Some(DisplayInfo {
+            refresh_hz: 144.0,
+            vrr: true,
+        })];
+        for index in [1, 2, 15, u8::MAX] {
+            let mut i = with_refresh(None);
+            i.session.display = Some(index);
+            assert_eq!(inv.display_of(&i), None, "{index}: no preferred mode");
+            i.session.refresh_hz = Some(60.0);
+            assert_eq!(
+                inv.display_of(&i),
+                Some(DisplayInfo {
+                    refresh_hz: 60.0,
+                    vrr: false
+                }),
+                "{index}: the running rate without another display's VRR flag"
+            );
+        }
+        inv.displays = Vec::new();
+        let mut i = with_refresh(None);
+        i.session.display = Some(0);
+        assert_eq!(inv.display_of(&i), None, "an empty list");
     }
 
     /// BC-3142 (item 408): with two discrete cards and no memory of the presenting process, the card the frames are

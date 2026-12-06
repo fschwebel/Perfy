@@ -165,8 +165,8 @@ fn absent_or_absurd_running_rates_fall_back_per_second() {
 
 /// Item 482 (BC-2640): without the running rate, a game held at 144 fps by vsync on the second display, whose monitor
 /// prefers 144 Hz, is CAPPED (vsync) against that display's preferred mode; the primary display prefers 60 Hz, against
-/// which it was not (before item 482 the classifier read `display.0` whatever the display). Without an index, or with
-/// one the inventory does not list, the primary display's mode decides, as before.
+/// which it was not (before item 482 the classifier read `display.0` whatever the display). Without an index the
+/// primary display's mode decides, as before; with one the inventory does not list, no display's mode (R483-F1).
 #[test]
 fn the_preferred_mode_is_that_of_the_display_that_showed_the_game() {
     let mut inv = Inventory::reference_machine();
@@ -197,12 +197,42 @@ fn the_preferred_mode_is_that_of_the_display_that_showed_the_game() {
         g.iter()
             .find(|l| l.reason != Some(LabelReason::CappedVsync))
     );
-    for primary in [None, Some(0), Some(2), Some(u8::MAX)] {
+    for other in [None, Some(0), Some(2), Some(u8::MAX)] {
         assert!(
-            game(&on(primary))
+            game(&on(other))
                 .iter()
                 .all(|l| l.reason != Some(LabelReason::CappedVsync)),
-            "{primary:?}: the primary display's 60 Hz cannot hold 144 fps"
+            "{other:?}: neither the primary display's 60 Hz nor no display holds 144 fps"
         );
     }
+}
+
+/// R483-F1 (BC-2640): the snapshot in effect lists one display, whose monitor prefers 144 Hz, while the game runs on
+/// a display connected since (index 1; the agent's facts reach the inventory up to 10 minutes later). Without the
+/// running rate, its vsync at 144 fps is judged against no display's mode, so it is not CAPPED (vsync); before, the
+/// primary display's 144 Hz made it so. With the index of the primary display, its mode decides.
+#[test]
+fn a_display_the_snapshot_does_not_list_is_judged_against_no_mode() {
+    let labels = |display: Option<u8>| {
+        let mut inputs = running(vsync_144(), None);
+        for i in &mut inputs {
+            i.session.display = display;
+        }
+        run_preferring(&inputs, 144.0)
+    };
+    let capped = |labels: &[TickLabel]| {
+        game(labels)
+            .iter()
+            .filter(|l| l.reason == Some(LabelReason::CappedVsync))
+            .count()
+    };
+    let unlisted = labels(Some(1));
+    assert!(
+        game(&unlisted).len() > 60,
+        "GAME seconds {}",
+        game(&unlisted).len()
+    );
+    assert_eq!(capped(&unlisted), 0);
+    assert!(capped(&labels(Some(0))) > 60, "the listed primary display");
+    assert!(capped(&labels(None)) > 60, "no index: the primary display");
 }

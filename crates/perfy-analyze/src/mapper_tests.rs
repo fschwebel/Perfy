@@ -1005,10 +1005,24 @@ fn every_listed_displays_facts_are_read_by_index() {
     ]));
     assert_eq!(many.displays.len(), MAX_DISPLAYS);
     assert_eq!(many.displays[15], info(60.0, false));
-    for garbage in ["-1", "1e3", "two", "", "18446744073709551616"] {
+    for garbage in [
+        "-1",
+        "1e3",
+        "two",
+        "",
+        "18446744073709551616",
+        "+2",
+        "02",
+        " 2",
+    ] {
         let f = MachineFacts::from_items(&items(&[("display.count", garbage)]));
         assert!(f.displays.is_empty(), "{garbage}: {f:?}");
+        assert_eq!(listed_displays(garbage), None, "{garbage}");
     }
+    // R483-F5: one reading of the count for the classifier, the collector and the advice.
+    assert_eq!(listed_displays("0"), Some(0));
+    assert_eq!(listed_displays("2"), Some(2));
+    assert_eq!(listed_displays("99"), Some(MAX_DISPLAYS));
 }
 
 /// Item 482: `session.display.index` gives the second's display as a whole index from 0 to 15; a sample without a
