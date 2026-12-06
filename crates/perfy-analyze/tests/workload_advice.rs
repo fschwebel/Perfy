@@ -2075,6 +2075,7 @@ fn power_row(d: &DayAggregate, power_read: u64) -> CrossDay {
         stress_commit_on: 0,
         stress_cpu_on: 0,
         stress_thermal: 0,
+        stress_deficit: 0,
         stress_power: [0; 4],
         thermal_read: 0,
         thermal_deficit: 0,

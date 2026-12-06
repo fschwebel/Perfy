@@ -558,6 +558,30 @@ fn x_cooling_without_a_temperature_keeps_the_other_cases() {
     );
 }
 
+/// Item 463 (review 447, B2-03, H1-04): the stress seconds left the CPU-bound time but not the lost clock, so a stress
+/// run's clock loss counted against a time without it: 1,500 s of prime95 a day, all of the deficit, gave "In at least
+/// 100 % of ...". They now leave both; a deficit outside the stress tool still counts, against the time without it.
+#[test]
+fn x_cooling_without_the_temperature_leaves_the_stress_seconds_out_of_the_loss() {
+    let stressed = |deficit: u64| {
+        let mut t = builds(4, &[(Tag::ClockDeficit, 1500)]);
+        t.cross_days = (0..4)
+            .map(|n| CrossDay {
+                stress_seconds: deficit,
+                stress_cpu_on: deficit,
+                stress_deficit: deficit,
+                ..cross_day(n)
+            })
+            .collect();
+        run(&t, Some(&intel()))
+    };
+    assert!(find(&stressed(1500), RuleKey::CrossCooling).is_none());
+    // 1,000 s of the deficit outside the stress tool, of 2,500 s CPU-bound without it: 40 %.
+    let a = stressed(500);
+    let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+    assert!((i.share - 0.4).abs() < 1e-9, "{i:?}");
+}
+
 // --- BC-3136, BC-3138: X.power and D14 agree on PL1 ----------------------------------------------------------------
 
 /// BC-3136, BC-3138: D14 holds the Core i5-12400's PL1 to its base power (65 W, Intel's recommended PL1 for its line);
@@ -981,6 +1005,7 @@ fn cross_day(n: i64) -> CrossDay {
         stress_commit_on: 0,
         stress_cpu_on: 0,
         stress_thermal: 0,
+        stress_deficit: 0,
         stress_power: [0; 4],
         thermal_read: 0,
         thermal_deficit: 0,

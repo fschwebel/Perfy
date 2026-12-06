@@ -1752,7 +1752,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   limit lowered the clock.", the missing input "telemetry cpu.temp.package (the processor's temperature and its limit;
   Perfy reads them through PawnIO)", a note that without it Perfy cannot tell a temperature limit from the board
   slowing the processor or a current limit (the cases of X.vrm), no step, no purchase, confidence Low; its days the
-  cross items' (3 with 10 min). D14 says why it is skipped without PawnIO (item 383) and is unchanged.
+  cross items' (3 with 10 min). D14 says why it is skipped without PawnIO (item 383) and is unchanged. Item 463
+  (2026-12-06): the stress tool's seconds leave the `clock_deficit` seconds as they leave the CPU-bound time
+  (`CrossDay::stress_deficit`; the scan ranks the hours by their `clock_deficit` seconds too, as a stress hour
+  without the temperature has no `thermal_limit` second); before, a stress run's clock loss counted against a
+  CPU-bound time without it.
 - Power (X.power, CS-C5, "Power limit sets the all-core clock"): `pl1_limit`, `pl2_limit`, `ppt_limit` and
   `probable_power_limit` together on ≥ 20 % of CPU-bound time [P], information (it describes designed behaviour); with ≥ 3 days of ≥ 10 min its
   confidence is the label class, else Low (246, DEC-203: never an early signal). A second at several of them counts once (N3A-F01): the cross scan counts the seconds it read, and

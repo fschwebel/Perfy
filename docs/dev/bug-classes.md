@@ -6905,6 +6905,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-14: `X.memory`, `X.commit`, `X.cooling` (fixed by H1-04).
   - 2026-10-15 N3A-F02: `X.power` kept stress seconds' power-limit seconds in its numerator (fixed:
     `CrossDay::stress_power`).
+  - 2026-12-06 item 463 (review 447, B2-03): X.cooling without the temperature kept the stress seconds'
+    `clock_deficit` in its loss while its CPU-bound time left them out (fixed: `CrossDay::stress_deficit`, and
+    the scan ranks hours by `clock_deficit` too); tests
+    `x_cooling_without_the_temperature_leaves_the_stress_seconds_out_of_the_loss`,
+    `the_clock_deficit_of_a_stress_tool_is_counted_as_its_own`,
+    `a_clock_deficit_hour_is_read_before_the_power_limited_hours`.
 
 ### BC-991 Purchase advice not sized to the installed hardware
 

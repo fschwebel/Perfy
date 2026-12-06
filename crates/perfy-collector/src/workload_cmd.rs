@@ -314,11 +314,13 @@ fn bucket_power(r: &LabelRollup, b: &LabelBucket) -> u64 {
 /// The hours (start, µs) whose L1 buckets hold MEM ON, COMMIT ON, `thermal_limit` or power-limit seconds (X.power's
 /// tags, N3A-F01: their union per second is read from the labels), at most [`MAX_SCAN_HOURS`], and how many hours hold
 /// such seconds in all. N3V-F04: the hours rank by their MEM ON, COMMIT ON and `thermal_limit` seconds first (what a
-/// stress tool's seconds are left out of), then by their power-limit seconds, so long power-limited builds take only
-/// the reads the other hours leave (they no longer push a short stress-tool hour out).
+/// stress tool's seconds are left out of), then (item 463) by their `clock_deficit` seconds (without the processor's
+/// temperature a stress hour has no `thermal_limit` second; ranked second, so that long builds whose clock falls do
+/// not push a short stress-tool hour of MEM or COMMIT seconds out, review R472), then by their power-limit seconds,
+/// so long power-limited builds take only the reads the other hours leave.
 fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
-    // Per hour: the stress-relevant seconds, then the power-limit seconds.
-    let mut by_hour: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    // Per hour: the stress-relevant seconds, the `clock_deficit` seconds, then the power-limit seconds.
+    let mut by_hour: BTreeMap<i64, (u64, u64, u64)> = BTreeMap::new();
     for r in rollups {
         let wanted: BTreeSet<usize> = r
             .resources
@@ -336,15 +338,20 @@ fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
                     .filter(|(i, _)| wanted.contains(i))
                     .fold(0u64, |a, (_, n)| a.saturating_add(u64::from(*n)));
             let stress = on.saturating_add(bucket_tag(b, Tag::ThermalLimit));
+            let deficit = bucket_tag(b, Tag::ClockDeficit);
             let power = bucket_power(r, b);
-            if stress > 0 || power > 0 {
+            if stress > 0 || deficit > 0 || power > 0 {
                 let hour = r.bucket_start(b).micros().div_euclid(HOUR_US);
                 let e = by_hour.entry(hour).or_default();
-                *e = (e.0.saturating_add(stress), e.1.saturating_add(power));
+                *e = (
+                    e.0.saturating_add(stress),
+                    e.1.saturating_add(deficit),
+                    e.2.saturating_add(power),
+                );
             }
         }
     }
-    let mut hours: Vec<(i64, (u64, u64))> = by_hour.into_iter().collect();
+    let mut hours: Vec<(i64, (u64, u64, u64))> = by_hour.into_iter().collect();
     let all = hours.len();
     hours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     hours.truncate(MAX_SCAN_HOURS);
@@ -391,6 +398,7 @@ fn cross_day(w: Workload, day: Date) -> CrossDay {
         stress_commit_on: 0,
         stress_cpu_on: 0,
         stress_thermal: 0,
+        stress_deficit: 0,
         stress_power: [0; 4],
         thermal_read: 0,
         thermal_deficit: 0,
@@ -1275,6 +1283,8 @@ impl CrossCount {
                     c.stress_commit_on += on(ResourceKind::Commit);
                     c.stress_cpu_on += on(ResourceKind::CpuAll);
                     c.stress_thermal += u64::from(thermal);
+                    // Item 463: the stress second's clock deficit, which the day's tag loses.
+                    c.stress_deficit += u64::from(l.tags.contains(Tag::ClockDeficit));
                     // N3A-F02: X.power's tags of the stress second, so that its counts lose them.
                     for (n, t) in c.stress_power.iter_mut().zip(POWER_TAGS) {
                         *n += u64::from(l.tags.contains(t));

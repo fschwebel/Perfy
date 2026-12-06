@@ -2562,6 +2562,7 @@ fn cross_day(n: i64, w: Workload) -> CrossDay {
         stress_commit_on: 0,
         stress_cpu_on: 0,
         stress_thermal: 0,
+        stress_deficit: 0,
         stress_power: [0; 4],
         thermal_read: 0,
         thermal_deficit: 0,
@@ -2778,6 +2779,7 @@ fn the_thermal_limit_without_a_clock_deficit_is_not_a_cooling_item() {
             stress_seconds: 3600,
             stress_cpu_on: 3600,
             stress_thermal: 3000,
+            stress_deficit: 0,
             thermal_read: 3000,
             ..cross_day(n, Workload::Build)
         })

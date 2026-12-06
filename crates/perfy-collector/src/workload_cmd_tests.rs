@@ -2500,6 +2500,68 @@ fn power_limited_hours_do_not_push_a_thermal_hour_out_of_the_scan() {
     );
 }
 
+/// Item 463: an hour whose only stress-relevant seconds are `clock_deficit` (a stress tool without the processor's
+/// temperature has no `thermal_limit` second) ranks before the power-limited hours, so it is read.
+#[test]
+fn a_clock_deficit_hour_is_read_before_the_power_limited_hours() {
+    let bucket = |index: usize, tag: Tag, seconds: u32| LabelBucket {
+        index,
+        seconds: 60,
+        tags: vec![(tag as u8, seconds)],
+        ..LabelBucket::default()
+    };
+    let mut rollups: Vec<LabelRollup> = (0..3)
+        .map(|d| LabelRollup {
+            level: Level::L1,
+            day: Timestamp::from_secs(T0 + d * DAY),
+            resources: Vec::new(),
+            buckets: (0..20).map(|h| bucket(h * 60, Tag::Pl1Limit, 60)).collect(),
+            overlaps_counted: true,
+        })
+        .collect();
+    rollups[2]
+        .buckets
+        .push(bucket(22 * 60, Tag::ClockDeficit, 10));
+    let deficit_hour = (T0 + 2 * DAY + 22 * 3600) * 1_000_000;
+    let (hours, all) = scan_hours(&rollups);
+    assert_eq!((all, hours.first().copied()), (61, Some(deficit_hour)));
+    // Review R472: the `clock_deficit` seconds rank after MEM ON, COMMIT ON and `thermal_limit`, so 60 hours of
+    // builds whose clock falls do not push a short thermal hour (a stress tool's, 10 s) out of the scan.
+    let mut builds: Vec<LabelRollup> = (0..3)
+        .map(|d| LabelRollup {
+            level: Level::L1,
+            day: Timestamp::from_secs(T0 + d * DAY),
+            resources: Vec::new(),
+            buckets: (0..20)
+                .map(|h| bucket(h * 60, Tag::ClockDeficit, 60))
+                .collect(),
+            overlaps_counted: true,
+        })
+        .collect();
+    builds[2]
+        .buckets
+        .push(bucket(22 * 60, Tag::ThermalLimit, 10));
+    let (hours, _) = scan_hours(&builds);
+    assert_eq!(hours.first().copied(), Some(deficit_hour));
+}
+
+/// Item 463 (review 447, B2-03): three days of a stress tool (prime95.exe) whose clock falls 12 % without the
+/// processor's temperature: the scan counts its seconds with `clock_deficit` as the stress tool's, which the day's
+/// tag then loses (before, it counted none).
+#[test]
+fn the_clock_deficit_of_a_stress_tool_is_counted_as_its_own() {
+    let inputs: Vec<SecondInput> = (0..3)
+        .flat_map(|d| {
+            let start = d * DAY + 10 * 3600;
+            run_under(&plateau_run(start, false), start, (960, "prime95.exe"))
+        })
+        .collect();
+    let dir = TestDir::new("workload-cross-stress-deficit");
+    let (t, _) = cross_items(&dir, &inputs, 3);
+    let deficit: u64 = t.cross_days.iter().map(|c| c.stress_deficit).sum();
+    assert!(deficit >= 3 * 600, "{:?}", t.cross_days);
+}
+
 /// The seconds of `run` from `start` (seconds since `T0`), with the process `image` (8 GiB) running as `pid` (one
 /// PID per image: the store keeps the image of an instance's first rows).
 fn run_under(run: &[SecondInput], start: i64, (pid, image): (u32, &str)) -> Vec<SecondInput> {

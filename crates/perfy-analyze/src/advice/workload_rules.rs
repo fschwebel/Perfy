@@ -393,6 +393,10 @@ pub struct CrossDay {
     pub stress_commit_on: u64,
     pub stress_cpu_on: u64,
     pub stress_thermal: u64,
+    /// Item 463 (review 447, B2-03): the stress seconds with `clock_deficit`; the day's `clock_deficit` loses them
+    /// as CPU_ALL ON loses the stress seconds, so that X.cooling without the temperature
+    /// (`checks::cooling_unread`) compares a loss and a CPU-bound time that both leave the stress tool out.
+    pub stress_deficit: u64,
     /// `thermal_limit` seconds read (stress seconds included), and among the seconds without a stress tool those
     /// that also had `clock_deficit`. N4-F01R-06: the rules read only `thermal_deficit` (X.cooling's lost clock speed
     /// of the hours read); `thermal_read` is a count of the scan, kept for its tests.
@@ -1533,6 +1537,9 @@ fn cross_days(t: &WorkloadTelemetry) -> CrossRead {
                     for (tag, n) in POWER_TAGS.iter().zip(c.stress_power) {
                         take_tag(&mut d.tags, *tag, n);
                     }
+                    // Item 463 (review 447, B2-03): and the clock deficit its stress seconds; before, a stress run's
+                    // lost clock counted against a CPU-bound time without it.
+                    take_tag(&mut d.tags, Tag::ClockDeficit, c.stress_deficit);
                     // N4-F01-02, N4-F01R-01 (BC-2730): the hours read count from their labels, the hours not read
                     // from their own minute buckets; neither borrows the other's thermal-limit or deficit seconds.
                     let counted = c.thermal_deficit.saturating_add(
