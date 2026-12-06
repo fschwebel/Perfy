@@ -638,9 +638,8 @@ mod tests {
 
     #[test]
     fn os_two_collections_give_values_for_live_pids() {
-        let Some(mut g) = ProcessGpu::new() else {
-            return;
-        };
+        // The GPU Engine counters open on any Windows 11 PC, with or without a GPU (R477-F12).
+        let mut g = ProcessGpu::new().expect("the GPU Engine counters open");
         assert_eq!(g.sample(), None, "the first collection is a baseline");
         std::thread::sleep(std::time::Duration::from_millis(200));
         let Some(m) = g.sample() else {

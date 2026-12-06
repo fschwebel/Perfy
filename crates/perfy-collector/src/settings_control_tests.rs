@@ -391,15 +391,19 @@ fn retry_pending_never_waits_behind_a_change_waiting_for_the_writer() {
     ));
     let changing = Arc::clone(&control);
     let change = std::thread::spawn(move || changing.set_retention(READER, Choice::OneWeek));
-    // The change has written the file and waits for the writer's answer to its policy.
-    std::thread::sleep(Duration::from_millis(500));
+    // The change has written the file and waits for the writer's answer to its policy, which the writer has taken
+    // and does not answer (R477-F9: taken from the queue, instead of a fixed sleep that assumed it was sent).
+    let held = queue
+        .take_unanswered(Duration::from_secs(10))
+        .expect("the change sends its policy");
     let started = std::time::Instant::now();
     control.retry_pending();
     let waited = started.elapsed();
     let changed = change.join().expect("the change thread");
-    drop(queue);
+    drop((held, queue));
     assert_eq!(changed, Ok(()));
-    assert!(waited < Duration::from_millis(100), "waited {waited:?}");
+    // A wait behind the change would last until its 2 s wait for the answer ends.
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
 }
 
 /// S6-INFO I1: a stop event that a full writer queue refused is kept and sent again, with a flush that commits it

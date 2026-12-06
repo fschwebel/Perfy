@@ -549,15 +549,12 @@ fn any_off_status_draws_on_every_page_at_any_width() {
                 .with_inventory(inv),
             look,
         );
-        // Now first (the window opens on it), then the other pages.
-        h.set_size(eframe::egui::vec2(360.0, 900.0));
-        h.run();
-        for page in ["About", "Components", "Measurements"] {
-            h.set_size(eframe::egui::Vec2::from(SIZE));
-            h.run();
-            open(&mut h, page);
-            h.set_size(eframe::egui::vec2(360.0, 900.0));
-            h.run();
+        // Every page, Now first (the window opens on it), narrow or wide in turn (each page both ways over the
+        // statuses); R477-F8: none falls back to its failure notice.
+        for (n, page) in perfy::ui::app::Page::ALL.into_iter().enumerate() {
+            let width = if (i + n) % 2 == 0 { 360.0 } else { SIZE[0] };
+            let failed = draw_page(&mut h, page, width);
+            assert!(failed.is_empty(), "{source} {i}: {failed:?}");
         }
     }
 }

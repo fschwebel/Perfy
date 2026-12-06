@@ -402,10 +402,27 @@ fn a_stop_ends_an_idle_worker_promptly() {
         turns: None,
     })
     .expect("worker");
-    std::thread::sleep(Duration::from_millis(300));
+    // R477-F9: the worker has listed the store (its progress is set) and waits; `Idle` alone is also the phase of a
+    // worker that has not looked yet.
+    let looking = Instant::now();
+    let status = loop {
+        let status = worker.status();
+        if status.progress.is_some() || status.last_error.is_some() {
+            break status;
+        }
+        assert!(
+            looking.elapsed() < Duration::from_secs(10),
+            "the worker lists the store"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(
-        worker.status().phase,
-        Phase::Idle,
+        (
+            status.phase,
+            status.progress.map(|p| p.left()),
+            status.last_error
+        ),
+        (Phase::Idle, Some(0), None),
         "no label series: nothing to do"
     );
     let t = Instant::now();

@@ -95,15 +95,21 @@ fn os_a_slow_subscriber_gets_lagged_with_the_exact_count() {
     let (server, name) = start(limits, ring.clone(), PathBuf::from("absent.db"));
     let mut c = client(&name);
     let sub = subscribe(&mut c, SeriesSelection::All);
-    // Frame 0 (about 24 KB) does not fit the 4 KiB pipe buffer: the session blocks writing it.
+    // Frame 0 (about 24 KB) does not fit the 4 KiB pipe buffer: the session blocks writing it. R477-F9: the pushes
+    // below start once the session has taken it (a fixed sleep let a slow start lose frame 0 to the ring).
     ring.push(frame(0, 2000));
-    std::thread::sleep(Duration::from_millis(300));
+    let taken = Instant::now();
+    while ring.served() < 1 {
+        assert!(taken.elapsed() < WAIT, "the session takes frame 0");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let started = Instant::now();
     for s in 1..40 {
         ring.push(frame(s, 2000));
     }
+    // Pushes that waited for the subscriber would wait for its 10 s write timeout.
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_secs(5),
         "pushes never wait for a subscriber"
     );
     let mut got = Vec::new();

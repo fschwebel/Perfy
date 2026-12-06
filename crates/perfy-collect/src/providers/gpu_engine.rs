@@ -713,10 +713,10 @@ mod tests {
 
     #[test]
     fn os_two_shared_readers_take_one_collection_of_the_counter() {
-        // Valid on any Windows 11 PC: the object exists without a GPU too (no instance then).
-        let Ok(mut a) = EngineReader::shared() else {
-            return;
-        };
+        // Valid on any Windows 11 PC: the object exists without a GPU too (no instance then), so a reader that does
+        // not open fails the test (R477-F12).
+        let mut a =
+            EngineReader::shared().expect("the GPU Engine counters open on any Windows 11 PC");
         let mut b = EngineReader::shared().expect("the share is open");
         assert!(Arc::ptr_eq(&a.share, &b.share), "one share");
         assert_eq!((a.read(), b.read()), (Read::Baseline, Read::Baseline));
@@ -731,9 +731,7 @@ mod tests {
 
     #[test]
     fn os_the_share_is_closed_with_its_last_reader_and_opened_again() {
-        let Ok(a) = EngineReader::shared() else {
-            return;
-        };
+        let a = EngineReader::shared().expect("the GPU Engine counters open on any Windows 11 PC");
         let first = Arc::downgrade(&a.share);
         drop(a);
         assert!(first.upgrade().is_none(), "closed");
@@ -743,9 +741,8 @@ mod tests {
 
     #[test]
     fn os_a_private_reader_shares_with_nobody() {
-        let Ok(mut a) = EngineReader::private() else {
-            return;
-        };
+        let mut a =
+            EngineReader::private().expect("the GPU Engine counters open on any Windows 11 PC");
         let mut b = EngineReader::private().expect("a second query");
         assert!(!Arc::ptr_eq(&a.share, &b.share));
         assert_eq!((a.read(), b.read()), (Read::Baseline, Read::Baseline));

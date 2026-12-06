@@ -2648,8 +2648,10 @@ mod tests {
     /// the event and in the ticks within the settle time; it stays to be taken.
     #[test]
     fn os_the_pdh_provider_defers_a_device_change_during_a_settle_time() {
-        let Ok(mut p) = GpuPdh::new() else {
-            return; // No hardware GPU.
+        let mut p = match GpuPdh::new() {
+            Ok(p) => p,
+            // No hardware GPU: said in the test output (R477-F12), not a silent pass.
+            Err(e) => return eprintln!("skipped: no GPU provider on this PC ({e:?})"),
         };
         // Starts a settle time of the process's gate (this test runs in a process of its own).
         let started: Option<Result<(), perfy_win::Error>> = Gate::global()
@@ -2747,7 +2749,10 @@ mod tests {
     /// and the temperature provider's entities are a subset of the PDH provider's.
     #[test]
     fn os_both_gpu_providers_use_the_same_pnp_instance_id_entities() {
-        let Ok(pdh) = GpuPdh::new() else { return };
+        let pdh = match GpuPdh::new() {
+            Ok(p) => p,
+            Err(e) => return eprintln!("skipped: no GPU provider on this PC ({e:?})"),
+        };
         let pdh_entities: HashSet<EntityKey> =
             pdh.describe().into_iter().map(|d| d.key.entity).collect();
         for e in &pdh_entities {

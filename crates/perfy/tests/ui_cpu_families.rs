@@ -641,14 +641,19 @@ fn every_page_draws_with_the_facts_missing_or_absurd() {
         ],
     ];
     for items in absurd {
-        for page in ["Now", "Measurements", "Components", "About"] {
-            let mut h = harness_on(&cpu, items.clone(), DARK, page);
-            if page == "Now" {
-                assert!(has_value(&h, "CPU package 0: Load"), "{items:?}");
-                h.get_by_label("Per-core details (24 cores, 32 logical processors)")
-                    .click();
-                h.run();
+        let mut h = harness_on(&cpu, items.clone(), DARK, "Now");
+        assert!(has_value(&h, "CPU package 0: Load"), "{items:?}");
+        h.get_by_label("Per-core details (24 cores, 32 logical processors)")
+            .click();
+        h.run();
+        // R477-F8: every page draws, none falls back to its failure notice; Components with its rows open.
+        for page in perfy::ui::app::Page::ALL {
+            let mut failed = draw_page(&mut h, page, SIZE[0]);
+            if page == perfy::ui::app::Page::Components {
+                open_component_rows(&mut h);
+                failed.extend(draw_page(&mut h, page, SIZE[0]));
             }
+            assert!(failed.is_empty(), "{items:?}: {failed:?}");
         }
     }
     // Without any fact, the labels read as before the facts existed.

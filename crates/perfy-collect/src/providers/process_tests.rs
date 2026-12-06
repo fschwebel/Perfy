@@ -570,10 +570,22 @@ fn os_sampling_twice_gives_counts_then_rates() {
     );
 }
 
+/// R477-F12: an `os_` test holds on any Windows 11 PC, so a process provider or reader that does not start fails it,
+/// unless this build of Windows is outside the layout allow-list (then the source is not supported here, by design).
+fn not_supported_here(what: &str, e: &dyn std::fmt::Debug) {
+    let build = perfy_win::nt::os_version().expect("the OS version").build;
+    assert!(
+        !perfy_win::nt::layout_allowed(build),
+        "{what} does not start on build {build}, which the layout allow-list holds: {e:?}"
+    );
+    eprintln!("skipped: {what} is not supported on build {build}");
+}
+
 #[test]
 fn os_resume_makes_the_next_rates_invalid() {
-    let Ok(mut p) = ProcessProvider::new() else {
-        return;
+    let mut p = match ProcessProvider::new() {
+        Ok(p) => p,
+        Err(e) => return not_supported_here("the process provider", &e),
     };
     let mut w = FrameWriter::new();
     p.sample(&ctx(), &mut w).unwrap();
@@ -587,8 +599,9 @@ fn os_resume_makes_the_next_rates_invalid() {
 /// Prints the cost of the snapshot and of the derivation (run with `--no-capture`, in release for budget numbers).
 #[test]
 fn os_sample_cost_is_reported() {
-    let Ok(mut reader) = ProcessReader::new() else {
-        return;
+    let mut reader = match ProcessReader::new() {
+        Ok(r) => r,
+        Err(e) => return not_supported_here("the process reader", &e),
     };
     let mut tr = Tracker::new();
     let (mut query, mut derive) = (Vec::new(), Vec::new());

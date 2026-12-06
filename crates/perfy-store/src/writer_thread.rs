@@ -828,6 +828,22 @@ impl Unread {
     pub fn drain(&self) -> usize {
         self.0.try_iter().count()
     }
+
+    /// Takes the next command once it is queued, within `timeout`, and keeps it unanswered while the returned value
+    /// lives: a writer that has read a command and not answered it yet (busy in a daily job). `None` when no command
+    /// came. Tests wait on it instead of sleeping (R477-F9).
+    pub fn take_unanswered(&self, timeout: Duration) -> Option<Unanswered> {
+        self.0
+            .recv_timeout(timeout)
+            .ok()
+            .map(|command| Unanswered { _command: command })
+    }
+}
+
+/// A command taken from an [`Unread`] queue and never answered: its caller waits for an answer until its own time
+/// limit, or until this is dropped.
+pub struct Unanswered {
+    _command: Command,
 }
 
 impl WriterHandle {

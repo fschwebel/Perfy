@@ -280,6 +280,31 @@ pub fn has_value(h: &Harness<'static, App>, name: &str) -> bool {
         .is_some()
 }
 
+/// Draws `page` in a window `width` points wide (a page asks for its data in its first frame and draws the answer in
+/// a later one) and returns its failures: the faults its guard caught, its own and its parts' (BC-2970), and the
+/// failure notice when it shows. A sweep over the pages asserts these are empty (R477-F8): the guard turns a page
+/// that panics into a notice, which a plain draw does not notice.
+pub fn draw_page(
+    h: &mut Harness<'static, App>,
+    page: perfy::ui::app::Page,
+    width: f32,
+) -> Vec<String> {
+    h.set_size(egui::vec2(width, 900.0));
+    h.state_mut().page = page;
+    h.run();
+    h.run();
+    let mut failed: Vec<String> = h
+        .state()
+        .faults_on(page)
+        .into_iter()
+        .map(|(part, fault)| format!("{} ({part:?}): {}", page.title(), fault.message))
+        .collect();
+    if has_value(h, perfy::ui::guard::NOTICE) {
+        failed.push(format!("{}: the failure notice shows", page.title()));
+    }
+    failed
+}
+
 /// Clicks the node labelled `name` as a user does: scrolled into view first (a click on a widget outside the window
 /// does nothing; DEC-174's sizes put more of the pages below the fold of the 900-point window).
 pub fn click_in_view(h: &mut Harness<'static, App>, name: &str) {

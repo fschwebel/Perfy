@@ -153,6 +153,10 @@ pub struct LiveRing {
     state: Arc<Mutex<State>>,
     /// The wake-up events of the subscribers' connection threads (item 255).
     wakers: Arc<super::wakers::Wakers>,
+    /// The cursor after the newest frame a read has handed out (tests wait on it: a subscriber has taken a frame,
+    /// R477-F9).
+    #[cfg(test)]
+    served: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for LiveRing {
@@ -176,6 +180,8 @@ impl LiveRing {
                 process_ticks: BTreeMap::new(),
             })),
             wakers: Arc::default(),
+            #[cfg(test)]
+            served: Arc::default(),
         }
     }
 
@@ -262,6 +268,9 @@ impl LiveRing {
         let next = frames
             .last()
             .map_or(start, |(seq, _)| seq.saturating_add(1));
+        #[cfg(test)]
+        self.served
+            .fetch_max(next, std::sync::atomic::Ordering::SeqCst);
         RingRead {
             dropped: oldest.saturating_sub(cursor),
             frames,
@@ -273,6 +282,12 @@ impl LiveRing {
     #[cfg(test)]
     pub fn wakers_registered(&self) -> usize {
         self.wakers.count()
+    }
+
+    /// The cursor after the newest frame a read has handed out: 1 once frame 0 was taken (tests).
+    #[cfg(test)]
+    pub fn served(&self) -> u64 {
+        self.served.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Frames kept.
