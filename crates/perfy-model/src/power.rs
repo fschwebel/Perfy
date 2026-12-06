@@ -322,10 +322,10 @@ pub fn efficiency(points: &[Point], load: f64) -> Option<Efficiency> {
     })
 }
 
-/// The rest of the PC while idle: board, memory, drives, fans and USB, W [P].
+/// A desktop's rest of the PC while idle: board, memory, drives, fans and USB, W [P] ([`LAPTOP`] for a laptop).
 pub const IDLE_ALLOWANCE_W: f64 = 40.0;
 
-/// The rest of the PC under load (memory, drives and fans work harder), W [P].
+/// A desktop's rest of the PC under load (memory, drives and fans work harder), W [P] ([`LAPTOP`] for a laptop).
 pub const LOAD_ALLOWANCE_W: f64 = 60.0;
 
 /// The rest-of-PC allowance of a kind of PC, W [P] (DEC-145, item 220).

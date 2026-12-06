@@ -17147,3 +17147,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   with `power.ac` in a 5 s group (failed: 60 s on AC and 120 s on battery instead of 300 s and 600 s).
 - **Instances**: 2026-12-06 (item 447): D13's power source (fixed). Checked, not affected: the counters of
   `advice_cmd` (parked logical processors, memory pressure) read 1 s series.
+
+### BC-3256 A constant of one kind of PC applied to another
+
+- **Class**: a threshold or allowance defined for a desktop (or for one kind of device) is compared with the value
+  of a PC of another kind, for which a sibling constant exists, so the verdict is the same whatever the value.
+- **Seen in**: item 447 (code review 2026-12-06): the Now power tile named the rest of the PC "idle", "light load" or
+  "under load" against the desktop's 40 and 60 W, while a laptop's estimate uses the laptop allowance (4 to 10 W,
+  item 220): a laptop's rest always read "(idle)".
+- **Search**: `rg -n "IDLE_ALLOWANCE_W|LOAD_ALLOWANCE_W|DESKTOP\b" crates --type rust` and every use of a constant
+  that has a laptop or per-kind sibling (`Allowance`, `is_laptop`, chassis facts).
+- **Prevention**: take the allowance of the PC's supply (`Psu::allowance`) wherever the estimate's parts are judged
+  (`power_tile::rest_activity`); the desktop constants' comments say "a desktop's".
+- **Regression test**: `perfy` `ui::pages::now::power_tile::tests`
+  `the_rest_of_a_laptop_is_judged_against_the_laptop_allowance`.
+- **Instances**: 2026-12-06 (item 447): the power tile's activity word (fixed). Checked, not affected:
+  `perfy_model::power::estimate` (takes `psu.allowance()`); `allowance_w`, the desktop's, is called by its own
+  tests only.

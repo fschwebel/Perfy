@@ -47,9 +47,27 @@ pub const ABOVE_NOTE: &str =
 /// What the headline is (DEC-145, [`power::LIVE_MEAN_US`]).
 pub const MEAN_WORDS: &str = "the mean of the last 5\u{a0}s";
 
+/// The rest of the PC's activity against the allowance of this kind of PC: DEC-145's allowance rises with the load
+/// between its idle and its load figures. Item 447: the desktop's 40 and 60 W were the bounds on a laptop too,
+/// whose rest is 4 to 10 W, so it always read "idle".
+pub fn rest_activity(rest_w: f64, allowance: perfy_model::power::Allowance) -> &'static str {
+    if rest_w <= allowance.idle_w {
+        "idle"
+    } else if rest_w >= allowance.load_w {
+        "under load"
+    } else {
+        "light load"
+    }
+}
+
 /// The DC split: "DC load 460 W: CPU 120 W, graphics card 280 W, rest of the PC 60 W (under load)"; the parts are
 /// rounded so that they add up to the DC load shown (LD-06, `power::whole_parts`).
-pub fn split_text(p: &FormatProfile, e: &Estimate, s: &Sources) -> String {
+pub fn split_text(
+    p: &FormatProfile,
+    e: &Estimate,
+    s: &Sources,
+    allowance: perfy_model::power::Allowance,
+) -> String {
     let [cpu_w, gpu_w, rest_w] = match power::whole_parts(&[e.cpu_w, e.gpu_w, e.rest_w])[..] {
         [c, g, r] => [c, g, r],
         _ => [e.cpu_w, e.gpu_w, e.rest_w],
@@ -60,14 +78,7 @@ pub fn split_text(p: &FormatProfile, e: &Estimate, s: &Sources) -> String {
         1 => parts.push(format!("graphics card {}", power::watts(p, gpu_w))),
         n => parts.push(format!("{n} graphics cards {}", power::watts(p, gpu_w))),
     }
-    // DEC-145: the allowance rises with the load between the idle and the load figures.
-    let activity = if e.rest_w <= perfy_model::power::IDLE_ALLOWANCE_W {
-        "idle"
-    } else if e.rest_w >= perfy_model::power::LOAD_ALLOWANCE_W {
-        "under load"
-    } else {
-        "light load"
-    };
+    let activity = rest_activity(e.rest_w, allowance);
     parts.push(format!(
         "rest of the PC {} ({activity})",
         power::watts(p, rest_w)
@@ -297,9 +308,9 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
                 t.hover = Some(format!(
                     "Wall power, {}: {MEAN_WORDS}.\n{}\nThis second: {} at the wall; {}\n{}",
                     power::ESTIMATED,
-                    split_text(profile, &e, &s),
+                    split_text(profile, &e, &s, psu.allowance()),
                     w(now.wall_w),
-                    split_text(profile, &now, &s),
+                    split_text(profile, &now, &s, psu.allowance()),
                     efficiency_text(
                         profile,
                         &now,
@@ -348,6 +359,23 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 447 (BC-3256): a laptop's rest of the PC is idle, light or under load against the laptop allowance (4 and
+    /// 10 W), not the desktop's 40 and 60 W, under which 10 W always read "idle".
+    #[test]
+    fn the_rest_of_a_laptop_is_judged_against_the_laptop_allowance() {
+        use perfy_model::power::{DESKTOP, LAPTOP};
+        let laptop: Vec<&str> = [3.0, 7.0, 10.0]
+            .into_iter()
+            .map(|w| rest_activity(w, LAPTOP))
+            .collect();
+        assert_eq!(laptop, ["idle", "light load", "under load"]);
+        let desktop: Vec<&str> = [10.0, 50.0, 60.0]
+            .into_iter()
+            .map(|w| rest_activity(w, DESKTOP))
+            .collect();
+        assert_eq!(desktop, ["idle", "light load", "under load"]);
+    }
 
     /// DEC-214, BC-2965: once a power supply is set, the click target names the Measurements chart the click opens
     /// on by its title; it named the former "Power (estimated)" section, which the chart replaced.
