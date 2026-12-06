@@ -17245,3 +17245,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 453): `compare_cmd::compare` (fixed). Checked, not affected: the other readers
   of the sessions (the timeline, the Sessions page, Advice's workload window) each read one window and compare
   no two.
+
+### BC-3263 One failure count for independent parts
+
+- **Class**: a count of consecutive failures serves several independent parts (buses, devices, sources), and a
+  success of any part resets it, so a part that fails every time beside one that works never reaches the limit:
+  the failure is never acted on, and the state flips between failed and working at each cycle.
+- **Seen in**: item 452 (decision of review 447, E-01, 2026-12-06): the PawnIO helper's `failed` counter served
+  the Super I/O, SMN and SMBus buses and the IntelMSR lane; a bus whose module call failed every cycle while the
+  CPU's worked sent Unavailable and Running at each of its cycles, called the bus without end and never ended the
+  helper (19 Unavailable statuses and 6 878 calls in 38 s on the simulated board).
+- **Search**: `rg -n "(failed|failures|errors) = 0" crates --type rust`; for each counter: does it serve one
+  part, and which successes reset it?
+- **Prevention**: one count per part (`Devices::failed_cycles` per bus); a part at its limit is held alone while
+  the others work, and the process ends when no part is left (`Hardware::reads_anything`).
+- **Regression test**: `perfy-broker` `broker::pawnio_helper::tests`
+  `a_bus_that_fails_every_cycle_is_held_and_the_others_keep_reading`,
+  `failed_cycles_are_counted_per_bus_and_in_a_row`.
+- **Instances**: 2026-12-06 (item 452): the PawnIO helper's loop (fixed). Checked, not affected: the Ryzen Master
+  helper (one SDK device), the broker supervisor (one helper run), the collector's frame-timing supervisor (one
+  child), the Advice schedule, the totals scan and the store writer (one task each).

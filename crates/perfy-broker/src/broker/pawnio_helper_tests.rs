@@ -177,6 +177,9 @@ struct Board {
     /// Calls that fail once each with a fatal error (what the production executor returns for a call it may
     /// not make).
     fatal_at: Vec<Call>,
+    /// Every call of each of these buses fails (as a module error) from the first time to the second, in the
+    /// virtual time of the run (item 452: a bus whose module call fails every cycle).
+    fail_buses: Vec<(Bus, Duration, Duration)>,
 }
 
 impl Board {
@@ -227,6 +230,7 @@ impl Board {
             fail_from: None,
             fail_at: Vec::new(),
             fatal_at: Vec::new(),
+            fail_buses: Vec::new(),
         }
     }
 
@@ -253,6 +257,11 @@ impl Exec for Board {
         }
         if let Some(i) = self.fail_at.iter().position(|c| *c == call) {
             self.fail_at.remove(i);
+            return Err(Board::error("simulated module error"));
+        }
+        if self.fail_buses.iter().any(|(bus, from, until)| {
+            call.bus() == Some(*bus) && (*from..*until).contains(&self.time.get())
+        }) {
             return Err(Board::error("simulated module error"));
         }
         if let Some(i) = self.fatal_at.iter().position(|c| *c == call) {
@@ -1058,6 +1067,248 @@ fn a_super_io_refused_alone_does_not_end_the_helper() {
     );
 }
 
+/// The Unavailable statuses of a run.
+fn unavailable(sent: &[(Duration, Record)]) -> Vec<String> {
+    sent.iter()
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) if s.state == State::Unavailable => Some(s.detail.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Item 452 (review 447, E-01): a bus whose module call fails every cycle beside buses that read is held after
+/// `MAX_FAILED_CYCLES` failed cycles in a row: no call and no mutex wait until the next `Resume`, its groups sent
+/// without values each period, the devices line naming it `none`, while the CPU and the DIMMs keep reading.
+/// Failed before: one counter served every bus and each CPU cycle reset it, so the helper sent Unavailable and
+/// Running again at every Super I/O cycle (19 Unavailable statuses while the bus failed here), went on calling the
+/// bus (6 878 Super I/O calls where none is made now), and never held it nor ended.
+#[test]
+fn a_bus_that_fails_every_cycle_is_held_and_the_others_keep_reading() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(61.0, Command::Resume)
+        .at(66.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.time = Rc::clone(&clock.offset);
+    hw.exec.fail_buses = vec![(Bus::Isa, Duration::from_secs(1), Duration::from_secs(40))];
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 0), exit::OK);
+    let limit = usize::try_from(MAX_FAILED_CYCLES).unwrap();
+    // The Super I/O cycles at 2, 4, 6 and 8 s fail; the one at 10 s is the fifth and holds the bus.
+    assert_eq!(unavailable(&channel.sent).len(), limit - 1);
+    let held_at = Duration::from_secs(10);
+    let isa_calls_while_held = hw
+        .exec
+        .calls
+        .iter()
+        .zip(&hw.exec.times)
+        .filter(|((c, _), t)| c.bus() == Some(Bus::Isa) && **t > held_at && t.as_secs() < 61)
+        .count();
+    assert_eq!(isa_calls_while_held, 0, "no Super I/O call while held");
+    let lines: Vec<String> = channel
+        .sent
+        .iter()
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) if s.detail.starts_with("devices ") => Some(s.detail.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "devices io=D592@0A20 ccd=2 dimm=51,53",
+            "devices io=none ccd=2 dimm=51,53",
+            "devices io=D592@0A20 ccd=2 dimm=51,53",
+        ],
+        "the start, the hold, the Resume's detection"
+    );
+    // One Super I/O period every 2 s from 2 s to 60 s: the failed ones send no sample, every later one its
+    // groups without values; the CPU reads every second throughout.
+    let temps = sent_boards(&channel.sent, BoardGroup::SuperIoTemperature);
+    assert!(temps.iter().take(26).all(refused), "{temps:?}");
+    assert_eq!(
+        temps.len(),
+        26 + 2,
+        "26 held periods, then two read after the Resume"
+    );
+    assert!(
+        temps.iter().skip(26).all(|s| s.get(0) == Some(45.5)),
+        "read again after the Resume: {temps:?}"
+    );
+    let cpu = sent_boards(&channel.sent, BoardGroup::CpuTemperature);
+    assert!(cpu.len() >= 64 && cpu.iter().all(|s| s.get(0) == Some(45.0)));
+    // ISA mutex waits: the start, the five failed cycles, the Resume, the two cycles after it; none while held.
+    let isa_waits = hw.locks.waits.iter().filter(|b| **b == Bus::Isa).count();
+    assert_eq!(isa_waits, 1 + limit + 1 + 2);
+    // The state sent at the hold, at 10 s.
+    let at_hold: Vec<State> = channel
+        .sent
+        .iter()
+        .filter(|(t, _)| *t == held_at)
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) => Some(s.state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(at_hold, [State::Running]);
+}
+
+/// The simulated board without a DIMM hub (`dimm=0`, a DDR4 PC) and every Super I/O and CPU call failing after the
+/// start.
+fn without_hubs_failing(clock: &FakeClock, buses: &[Bus]) -> Hardware<Board, FakeLocks> {
+    let mut hw = hardware();
+    hw.exec.spd.clear();
+    hw.exec.time = Rc::clone(&clock.offset);
+    hw.exec.fail_buses = buses
+        .iter()
+        .map(|b| (*b, Duration::from_secs(1), Duration::MAX))
+        .collect();
+    hw
+}
+
+/// Review of item 452, M1: a DIMM bus without a hub reads nothing, so once the CPU (5 s) and the Super I/O (10 s)
+/// are held the helper ends, and the supervisor's backoff restarts it. Failed before the fix: the DIMM bus counted
+/// as readable and the helper stayed `Running` with nothing to read until the next `Resume`.
+#[test]
+fn a_dimm_bus_without_hubs_does_not_keep_the_helper_alive() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(60.5, Command::Stop);
+    let mut hw = without_hubs_failing(&clock, &[Bus::Isa, Bus::Pci]);
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::FAILED
+    );
+    assert!(
+        channel.devices().ends_with("dimm=0"),
+        "{}",
+        channel.devices()
+    );
+    let ended = channel.sent.last().map(|(t, _)| *t).unwrap();
+    assert_eq!(ended.as_secs(), 10, "the Super I/O's fifth failed cycle");
+}
+
+/// Review of item 452, m2: after the CPU is held (5 s), the Super I/O whose images are refused is held at its
+/// refusal limit (30 s) and the DIMM bus has no hub: nothing is left to read, so the helper ends, with the reason.
+/// A refusal hold alone never ends it (`a_super_io_refused_alone_does_not_end_the_helper`).
+#[test]
+fn a_hold_then_nothing_else_to_read_ends_the_helper() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(60.5, Command::Stop);
+    let mut hw = without_hubs_failing(&clock, &[Bus::Pci]);
+    hw.exec.zero_after_reads = Some(u32::try_from(nct6687::MSI.reads().len()).unwrap());
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::FAILED
+    );
+    assert_eq!(
+        unavailable(&channel.sent).last().map(String::as_str),
+        Some("no device left to read after failed cycles")
+    );
+    let ended = channel.sent.last().map(|(t, _)| *t).unwrap();
+    assert_eq!(ended.as_secs(), 30, "the Super I/O's fifteenth refusal");
+}
+
+/// Item 452: a bus that fails alone (an Intel CPU without the IntelMSR lane uses the Super I/O only) leaves nothing
+/// to read once held, so the helper ends after `MAX_FAILED_CYCLES` failed cycles as before, and the supervisor's
+/// backoff applies.
+#[test]
+fn a_bus_that_fails_with_nothing_else_to_read_ends_the_helper() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(30.5, Command::Stop);
+    let held = Rc::new(Cell::new(None));
+    let mut hw = Hardware::new(
+        Board::new(Rc::clone(&held)),
+        FakeLocks::new(held),
+        Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI),
+    );
+    hw.exec.time = Rc::clone(&clock.offset);
+    hw.exec.fail_buses = vec![(Bus::Isa, Duration::from_secs(1), Duration::MAX)];
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::FAILED
+    );
+    assert_eq!(
+        unavailable(&channel.sent).len(),
+        usize::try_from(MAX_FAILED_CYCLES).unwrap()
+    );
+}
+
+/// Item 452: when every bus fails after the start, each is held after its own `MAX_FAILED_CYCLES` failed cycles
+/// (the CPU at 5 s, the Super I/O at 10 s, the DIMMs at 25 s), the source never reads Running meanwhile (a hold
+/// while another bus fails sends Unavailable), and the helper ends with the last one, nothing being left to read.
+#[test]
+fn every_bus_failing_ends_the_helper_once_each_is_held() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(60.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.time = Rc::clone(&clock.offset);
+    hw.exec.fail_buses = Bus::ALL
+        .into_iter()
+        .map(|b| (b, Duration::from_secs(1), Duration::MAX))
+        .collect();
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::FAILED
+    );
+    let after_start: Vec<State> = channel
+        .sent
+        .iter()
+        .filter(|(t, _)| *t >= Duration::from_secs(1))
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) => Some(s.state),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !after_start.is_empty() && after_start.iter().all(|s| *s == State::Unavailable),
+        "{after_start:?}"
+    );
+    let ended = channel.sent.last().map(|(t, _)| *t).unwrap();
+    assert_eq!(ended.as_secs(), 25, "the DIMMs' fifth failed cycle");
+}
+
+/// Item 452: a failed cycle counts for its own bus only: a bus that fails now and then, with reads between, is
+/// never held.
+#[test]
+fn failed_cycles_are_counted_per_bus_and_in_a_row() {
+    let mut hw = hardware();
+    for _ in 0..3 {
+        for _ in 1..MAX_FAILED_CYCLES {
+            assert!(!hw.devices.fail(Bus::Isa, "error"));
+            assert!(!hw.devices.fail(Bus::Pci, "error"));
+        }
+        hw.devices.succeeded(Bus::Isa);
+        hw.devices.succeeded(Bus::Pci);
+    }
+    assert!(!hw.devices.held(Bus::Isa) && !hw.devices.held(Bus::Pci));
+    for _ in 1..MAX_FAILED_CYCLES {
+        hw.devices.fail(Bus::Smbus, "error");
+    }
+    assert!(hw.devices.fail(Bus::Smbus, "HRESULT 0x8007001F"));
+    assert!(hw.devices.held(Bus::Smbus) && !hw.devices.held(Bus::Isa));
+    assert_eq!(
+        hw.devices.dimms,
+        Device::Absent("5 failed cycles in a row: HRESULT 0x8007001F".to_owned())
+    );
+    hw.devices.clear_failures();
+    assert!(
+        !hw.devices.held(Bus::Smbus),
+        "a start or Resume ends the hold"
+    );
+    // Review of item 452, L4: an abandoned mutex detects the device again and keeps its count, so a process that
+    // abandons the mutex now and then does not keep a failing bus from being held.
+    for _ in 1..MAX_FAILED_CYCLES {
+        hw.devices.fail(Bus::Isa, "error");
+    }
+    hw.devices.forget(Bus::Isa);
+    assert!(hw.devices.fail(Bus::Isa, "error"), "the fifth in a row");
+}
+
 /// Item 309 security review L1 and N1: a refusal that lasts detects the chip again at each of
 /// `SUPERIO_REFUSAL_LIMIT` cycles (30 s), then holds the Super I/O: no detection, no read and no ISA mutex wait
 /// until the next `Resume`, which detects it again, while its groups are still sent without values each period, so
@@ -1848,7 +2099,8 @@ fn a_tctl_that_keeps_reading_0_is_detected_a_bounded_number_of_times() {
     );
 }
 
-/// Module errors in five cycles in a row end the helper; a good cycle in between resets the count.
+/// Module errors from a start's first call on end the helper at that start's detection, with no sample sent (the
+/// loop's case, each bus held after its own failed cycles: `every_bus_failing_ends_the_helper_once_each_is_held`).
 #[test]
 fn repeated_call_errors_end_the_helper() {
     let mut hw = hardware();
@@ -1856,6 +2108,10 @@ fn repeated_call_errors_end_the_helper() {
     hw.exec.fail_from = Some(hw.exec.calls.len());
     let (code, sent) = run_for(&mut hw, 30.0);
     assert_eq!(code, exit::FAILED);
+    assert!(
+        !sent.iter().any(|(_, r)| matches!(&r.body, Body::Board(_))),
+        "ended at the start"
+    );
     let unavailable = sent
         .iter()
         .filter(|(_, r)| matches!(&r.body, Body::Status(s) if s.state == State::Unavailable))

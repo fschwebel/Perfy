@@ -37,7 +37,9 @@
 //!    sends a `contended` sample and skips the period; an abandoned mutex detects that bus's device again), within
 //!    a call budget ([`MAX_CALLS_PER_SECOND`], a fuse against a loop, checked for each whole sequence before its
 //!    first call: a slot's detection, one EC register, a CPU or DIMM cycle); audits the modules every
-//!    [`AUDIT_EVERY`];
+//!    [`AUDIT_EVERY`]; a bus whose cycles fail [`MAX_FAILED_CYCLES`] times in a row is held until the next
+//!    start or `Resume` while the other buses keep reading (item 452), and the helper ends when nothing is
+//!    left to read;
 //! 9. on `Resume` detects every device again, once the running budget second has ended and [`RESUME_QUIET`] has
 //!    passed since the helper's last status; on `Stop` or a closed broker end: audit, close the executors, exit.
 //!
@@ -122,7 +124,13 @@ pub const SUPERIO_REFUSAL_LIMIT: u32 = 15;
 /// (an implausible Tctl is, and leaves the CPU absent at once), so it is read again at the next cycles, one SMN read
 /// each, as long as a monitor that is still starting needs, and no longer.
 pub const TCTL_UNFILLED_LIMIT: u32 = 30;
-/// Consecutive failed cycles (call errors, not contention) after which the helper exits.
+/// Consecutive failed cycles (call errors, not contention) of one bus after which that bus is held: its device is
+/// absent until the next start or `Resume`, it makes no call and no mutex wait, and its groups are sent without
+/// values each period, while the other buses keep reading (item 452, review 447 E-01: one counter served every
+/// bus, so a bus failing every cycle beside one that worked never ended the helper, and the source turned
+/// Unavailable and Running again every second). The helper exits when no bus nor lane is left to read, and
+/// after as many failed cycles of the IntelMSR lane. A start or `Resume` ends the holds (a bus that still fails
+/// at its detection then ends the start, as before: row 472).
 pub const MAX_FAILED_CYCLES: u32 = 5;
 /// Module audit while sampling (SG3A-F06).
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
@@ -406,6 +414,8 @@ pub struct Devices {
     /// CPU detections in a row whose Tctl register read 0; at [`TCTL_UNFILLED_LIMIT`] the CPU is absent until the
     /// next start or `Resume`.
     pub tctl_unfilled: u32,
+    /// Failed cycles in a row of each bus ([`bus_slot`]); at [`MAX_FAILED_CYCLES`] the bus is held (item 452).
+    pub failed_cycles: [u32; 3],
     /// Why the board product is not known, for the start's first status ([`Devices::detecting_detail`]; security
     /// review of item 309, N3): the SMBIOS read failed, or the table names no board product. `None` when it is known.
     pub board_note: Option<String>,
@@ -428,6 +438,7 @@ impl Devices {
             superio_refusals: 0,
             chip_ids: None,
             tctl_unfilled: 0,
+            failed_cycles: [0; 3],
             board_note: None,
             #[cfg(test)]
             unchecked_ccd_layouts: false,
@@ -504,6 +515,71 @@ impl Devices {
             return zen_thermal::ccd_layout(family, model).map(|l| l.offset);
         }
         zen_thermal::ccd_offset(family, model)
+    }
+
+    /// Item 452: whether `bus` is held after [`MAX_FAILED_CYCLES`] failed cycles in a row.
+    pub fn held(&self, bus: Bus) -> bool {
+        self.failed_cycles
+            .get(bus_slot(bus))
+            .is_some_and(|n| *n >= MAX_FAILED_CYCLES)
+    }
+
+    /// Item 452: a failed cycle of `bus` (a call error, not contention). At [`MAX_FAILED_CYCLES`] in a row the bus
+    /// is held, its device absent with the last error, until the next start or `Resume` ([`Devices::clear_failures`]).
+    /// Returns whether it is held now.
+    fn fail(&mut self, bus: Bus, detail: &str) -> bool {
+        let Some(n) = self.failed_cycles.get_mut(bus_slot(bus)) else {
+            return false;
+        };
+        *n = n.saturating_add(1);
+        if *n < MAX_FAILED_CYCLES {
+            return false;
+        }
+        let why = format!("{n} failed cycles in a row: {detail}");
+        match bus {
+            Bus::Isa => self.superio = Device::Absent(why),
+            Bus::Pci => self.cpu = Device::Absent(why),
+            Bus::Smbus => self.dimms = Device::Absent(why),
+        }
+        true
+    }
+
+    /// Item 452: whether a bus that is not held has failed cycles in a row that no read has ended yet (a contended,
+    /// timed-out or refused cycle neither adds to the count nor ends it).
+    fn failing(&self) -> bool {
+        self.failed_cycles
+            .iter()
+            .any(|n| *n > 0 && *n < MAX_FAILED_CYCLES)
+    }
+
+    /// Item 452: a cycle of `bus` that read its device; its count of failed cycles starts again.
+    fn succeeded(&mut self, bus: Bus) {
+        if let Some(n) = self.failed_cycles.get_mut(bus_slot(bus)) {
+            *n = 0;
+        }
+    }
+
+    /// Item 452: whether `bus` has a device to read or to detect: its module serves this CPU, it is not held, and
+    /// its device is not absent (a Super I/O held after its refusals is absent) nor, for the DIMMs, present without
+    /// a hub (`dimm=0`: its cycles read nothing; review of item 452, M1).
+    fn readable(&self, bus: Bus) -> bool {
+        self.served(bus).is_ok()
+            && !self.held(bus)
+            && match bus {
+                Bus::Isa => !matches!(self.superio, Device::Absent(_)),
+                Bus::Pci => !matches!(self.cpu, Device::Absent(_)),
+                Bus::Smbus => match &self.dimms {
+                    Device::Unknown => true,
+                    Device::Present(d) => !d.is_empty(),
+                    Device::Absent(_) => false,
+                },
+            }
+    }
+
+    /// Item 452: a start or `Resume` reads every bus again: the holds and counts of failed cycles end (an abandoned
+    /// mutex, which [`Devices::forget`] handles, keeps them: review of item 452, L4).
+    fn clear_failures(&mut self) {
+        self.failed_cycles = [0; 3];
     }
 
     fn forget(&mut self, bus: Bus) {
@@ -963,6 +1039,15 @@ fn groups(bus: Bus) -> &'static [BoardGroup] {
     }
 }
 
+/// The place of `bus` in [`Devices::failed_cycles`].
+fn bus_slot(bus: Bus) -> usize {
+    match bus {
+        Bus::Isa => 0,
+        Bus::Pci => 1,
+        Bus::Smbus => 2,
+    }
+}
+
 /// The hardware as the loop sees it.
 pub struct Hardware<E: Exec, L: Locks> {
     pub exec: E,
@@ -985,7 +1070,8 @@ enum Cycle {
     TimedOut,
     /// The Super I/O image was not a reading (all 0xFF, SG5-F05, or the ATX rails at 0 V, ING-05): its groups are
     /// sent without values, and the chip is detected again at the next cycle (item 309 security review M1: a
-    /// refusal is the Super I/O's alone, not an error of the helper).
+    /// refusal is the Super I/O's alone, not an error of the helper). Also the cycle of a bus held after its
+    /// refusals or its failed cycles (item 452): no call, its groups without values.
     Refused,
 }
 
@@ -1004,6 +1090,16 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
     pub fn with_intel(mut self, lane: IntelLane) -> Hardware<E, L> {
         self.intel = Some(lane);
         self
+    }
+
+    /// Item 452: whether a bus or the IntelMSR lane is left to read; without one the helper exits (the supervisor's
+    /// backoff applies), as it did after five failed cycles of any bus.
+    fn reads_anything(&self) -> bool {
+        Bus::ALL.into_iter().any(|b| self.devices.readable(b))
+            || self
+                .intel
+                .as_ref()
+                .is_some_and(|l| matches!(l.device, Device::Present(_)))
     }
 
     /// The devices line: the buses' devices, then the IntelMSR lane's part when there is a lane.
@@ -1053,6 +1149,10 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
         // series stay SOURCE_ERROR rather than turn STALE as for a helper that stopped, until the next start or
         // `Resume` forgets it.
         if bus == Bus::Isa && self.devices.superio_refusals >= SUPERIO_REFUSAL_LIMIT {
+            return Ok(Cycle::Refused);
+        }
+        // Item 452: a bus held after MAX_FAILED_CYCLES failed cycles in a row is held the same way.
+        if self.devices.held(bus) {
             return Ok(Cycle::Refused);
         }
         let Hardware {
@@ -1220,6 +1320,7 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
         .map_or(Duration::ZERO, |end| end.saturating_duration_since(now));
     out.clock.sleep(hw.budget.left(now).max(quiet));
     out.status(State::Starting, None, 0, &hw.devices.detecting_detail())?;
+    hw.devices.clear_failures();
     for bus in Bus::ALL {
         hw.devices.forget(bus);
         // A first read under the mutex detects the device; its values are not sent before Running.
@@ -1298,7 +1399,10 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
     let mut next_audit = first + AUDIT_EVERY;
     // The IntelMSR lane's next cycle (no lane: none).
     let mut msr_due = hw.intel.is_some().then(|| first + intel_msr::MSR_PERIOD);
-    let mut failed = 0u32;
+    // Item 452: an Unavailable status of a failed cycle is in force (the next cycle that reads sends Running), and
+    // the IntelMSR lane's failed cycles in a row; each bus counts its own ([`Devices::failed_cycles`]).
+    let mut unavailable = false;
+    let mut msr_failed = 0u32;
     loop {
         if let Some(bytes) = out.channel.poll()? {
             match Command::decode(&bytes) {
@@ -1315,7 +1419,8 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                         *d = now + intel_msr::MSR_PERIOD;
                     }
                     retry.fill(None);
-                    failed = 0;
+                    unavailable = false;
+                    msr_failed = 0;
                 }
                 Err(e) => {
                     out.status(
@@ -1368,10 +1473,11 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
             ran = true;
             match hw.cycle(*bus, now) {
                 Ok(Cycle::Samples(samples)) => {
-                    if failed > 0 {
+                    hw.devices.succeeded(*bus);
+                    if unavailable {
                         out.status(State::Running, None, 0, "")?;
+                        unavailable = false;
                     }
-                    failed = 0;
                     for s in samples {
                         out.record(Body::Board(Box::new(s)))?;
                     }
@@ -1387,15 +1493,30 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                 },
                 Ok(Cycle::Contended | Cycle::TimedOut) => send_contended(out, *bus)?,
                 Err(e) => {
-                    failed = failed.saturating_add(1);
-                    out.status(
-                        State::Unavailable,
-                        Some(ReasonCode::Transient),
-                        e.code,
-                        &e.detail,
-                    )?;
-                    if e.fatal || failed >= MAX_FAILED_CYCLES {
-                        return Ok(exit::FAILED);
+                    // Item 452: failed cycles are counted per bus. A bus held after MAX_FAILED_CYCLES of them leaves
+                    // the others reading: its groups without values (its series SOURCE_ERROR), and Running, unless
+                    // another bus is failing too. The status carries the devices line (the bus `none`), which the
+                    // supervisor does not publish (it relays Running without a detail; review of item 452, m3: row
+                    // 473). With nothing left to read the helper ends.
+                    let held = !e.fatal && hw.devices.fail(*bus, &e.detail);
+                    let others = held && hw.reads_anything();
+                    if others {
+                        send_refused(out, *bus)?;
+                    }
+                    if others && !hw.devices.failing() {
+                        out.status(State::Running, None, 0, &hw.evidence())?;
+                        unavailable = false;
+                    } else {
+                        out.status(
+                            State::Unavailable,
+                            Some(ReasonCode::Transient),
+                            e.code,
+                            &e.detail,
+                        )?;
+                        unavailable = true;
+                        if e.fatal || (held && !others) {
+                            return Ok(exit::FAILED);
+                        }
                     }
                 }
             }
@@ -1407,10 +1528,11 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
             ran = true;
             match hw.msr_cycle(now, out.clock) {
                 Ok(Cycle::Samples(samples)) => {
-                    if failed > 0 {
+                    msr_failed = 0;
+                    if unavailable {
                         out.status(State::Running, None, 0, "")?;
+                        unavailable = false;
                     }
-                    failed = 0;
                     for s in samples {
                         out.record(Body::Board(Box::new(s)))?;
                     }
@@ -1420,23 +1542,36 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                 // A fatal error ends the helper. The cycle has no other error (N3B-F02: a failed affinity restore
                 // keeps the samples and is counted in the lane); the status for one is kept as a defence.
                 Err(e) => {
-                    failed = failed.saturating_add(1);
+                    msr_failed = msr_failed.saturating_add(1);
                     out.status(
                         State::Unavailable,
                         Some(ReasonCode::Transient),
                         e.code,
                         &e.detail,
                     )?;
-                    if e.fatal || failed >= MAX_FAILED_CYCLES {
+                    unavailable = true;
+                    if e.fatal || msr_failed >= MAX_FAILED_CYCLES {
                         return Ok(exit::FAILED);
                     }
                 }
             }
         }
+        // Item 452 (review, m2): once a bus is held after its failed cycles, the helper ends when nothing is left to
+        // read, also when the last readable bus became unreadable another way (the Super I/O's refusal hold, a CPU or
+        // DIMMs found absent again). A refusal hold alone never ends it (item 309, M1).
+        if Bus::ALL.into_iter().any(|b| hw.devices.held(b)) && !hw.reads_anything() {
+            out.status(
+                State::Unavailable,
+                Some(ReasonCode::Transient),
+                0,
+                "no device left to read after failed cycles",
+            )?;
+            return Ok(exit::FAILED);
+        }
         // HRS-5: the chip IDs a detection read, as one `Running` status (the supervisor's event; no wire change).
         // It waits until the status bucket is full again (the start's statuses use all of its burst), and while a
         // failed cycle is not recovered (a `Running` status would announce the recovery).
-        if failed == 0
+        if !unavailable
             && hw.devices.chip_ids.is_some()
             && out.quiet()
             && let Some(ids) = hw.devices.chip_ids.take()
