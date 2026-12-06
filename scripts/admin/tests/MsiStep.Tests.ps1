@@ -479,6 +479,59 @@ try {
         $p = @(Get-PerfyRemovedStateProblem -State $s -Now $now)
         Assert-That (($p.Count -eq 1) -and ($p[0] -ceq $c[2])) ('a left ' + $c[0] + ' is reported as "' + $c[2] + '": ' + ($p -join '; '))
     }
+    # R474-F2: the staging folders are judged by the rule of the cleanup (Remove-PerfyOldStaging): a folder with a
+    # staging name that a standard user created in ProgramData is recorded, not judged, and never fails machine-state
+    # (before, its name alone failed every later msi-uninstall); an owned one is judged by its creation time, as the
+    # cleanup removes it. This test runs as a standard account, so its folders are "foreign" with the production
+    # owners and judged with -OwnerSid set to this account.
+    $stagingRoot = Join-Path $work 'staging-root'
+    $planted = Join-Path $stagingRoot 'PerfyAdmin-20200101T000000Z-deadbeef'
+    $young = Join-Path $stagingRoot 'PerfyAdmin-20200102T000000Z-0123abcd'
+    $null = New-Item -ItemType Directory -Path $planted, $young
+    (Get-Item -LiteralPath $planted).CreationTimeUtc = [DateTime]::UtcNow.AddDays(-30)
+    $null = New-Item -ItemType Junction -Path (Join-Path $stagingRoot 'PerfyAdmin-20200103T000000Z-89abcdef') -Target $young
+    $null = New-Item -ItemType Directory -Path (Join-Path $stagingRoot 'PerfyAdmin-not-a-staging-name')
+    $foreignState = Get-PerfyStagingFolderState -Root $stagingRoot
+    Assert-That ((@($foreignState.folders).Count -eq 0) -and ((@($foreignState.foreign) -join '|') -ceq 'PerfyAdmin-20200101T000000Z-deadbeef (owned by an account other than Administrators or SYSTEM)|PerfyAdmin-20200102T000000Z-0123abcd (owned by an account other than Administrators or SYSTEM)|PerfyAdmin-20200103T000000Z-89abcdef (a reparse point)')) ('folders a standard user created are foreign: ' + ($foreignState | ConvertTo-Json -Compress))
+    $s = [ordered]@{}; foreach ($k in $clean.Keys) { $s[$k] = $clean[$k] }
+    $s.stagingFolders = $foreignState.folders; $s.stagingCreated = $foreignState.created; $s.foreignStagingFolders = $foreignState.foreign
+    $p = @(Get-PerfyRemovedStateProblem -State $s -Now $now)
+    Assert-That ($p.Count -eq 0) ('a planted staging name does not fail machine-state: ' + ($p -join '; '))
+    $ownState = Get-PerfyStagingFolderState -Root $stagingRoot -OwnerSid @($me)
+    Assert-That (((@($ownState.folders) -join '|') -ceq 'PerfyAdmin-20200101T000000Z-deadbeef|PerfyAdmin-20200102T000000Z-0123abcd') -and (@($ownState.foreign).Count -eq 1)) ('the owned folders are the cleanup''s: ' + ($ownState | ConvertTo-Json -Compress))
+    $s.stagingFolders = $ownState.folders; $s.stagingCreated = $ownState.created; $s.foreignStagingFolders = $ownState.foreign
+    $p = @(Get-PerfyRemovedStateProblem -State $s)
+    Assert-That (($p.Count -eq 1) -and ($p[0] -ceq 'staging folders older than 7 days remain: PerfyAdmin-20200101T000000Z-deadbeef')) ('an owned folder is judged by its creation time, not its name: ' + ($p -join '; '))
+    # The cleanup removes exactly the folder the check reported; then the check passes.
+    Remove-PerfyOldStaging -Root $stagingRoot -OwnerSid @($me)
+    $after = Get-PerfyStagingFolderState -Root $stagingRoot -OwnerSid @($me)
+    $s.stagingFolders = $after.folders; $s.stagingCreated = $after.created; $s.foreignStagingFolders = $after.foreign
+    Assert-That ((-not (Test-Path -LiteralPath $planted)) -and (Test-Path -LiteralPath $young) -and (@(Get-PerfyRemovedStateProblem -State $s).Count -eq 0)) ('the cleanup removes what the check reports: ' + ($after | ConvertTo-Json -Compress))
+    # R474-F8 (BC-2711): a listing of the machine state that failed is a problem, not an empty folder; a missing folder
+    # is an empty one.
+    $s.readErrors = [string[]]@('C:\ProgramData: Access is denied.')
+    $p = @(Get-PerfyRemovedStateProblem -State $s)
+    Assert-That (($p.Count -eq 1) -and ($p[0] -ceq 'the machine state could not be read fully: C:\ProgramData: Access is denied.')) ('a failed listing fails the removed state: ' + ($p -join '; '))
+    $missing = Get-PerfyStateListing -Path (Join-Path $work 'no-such-folder')
+    Assert-That ((@($missing.names).Count -eq 0) -and ($missing.error -ceq '')) ('a missing folder lists nothing and is no error: ' + ($missing | ConvertTo-Json -Compress))
+    # With the session's error preference (Continue), as in the staged run (BC-2711).
+    $locked = Join-Path $work 'locked-listing'
+    $null = New-Item -ItemType Directory -Path (Join-Path $locked 'inside')
+    $icacls = Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe'
+    $null = & $icacls $locked /deny ('*' + $me + ':(RD)')
+    # PowerShell 7 reads a folder it may not list as empty, without an error, when Get-ChildItem has -Filter.
+    $stagingThrew = ''
+    try {
+        $listed = Get-PerfyStateListing -Path $locked -Like 'in*' -ErrorAction Continue 2>$null
+        try { $null = Get-PerfyStagingFolderState -Root $locked -ErrorAction Continue 2>$null } catch { $stagingThrew = [string]$_.FullyQualifiedErrorId }
+    }
+    finally { $null = & $icacls $locked /remove:d ('*' + $me) }
+    Assert-That ((@($listed.names).Count -eq 0) -and ([string]$listed.error).StartsWith($locked + ': ', [System.StringComparison]::Ordinal)) ('a folder that cannot be listed is recorded: ' + ($listed | ConvertTo-Json -Compress))
+    Assert-That ($stagingThrew -like 'DirUnauthorizedAccessError,*') ('a staging root that cannot be listed stops the staging read: ' + $stagingThrew)
+    Assert-That (((Get-PerfyStateListing -Path $locked).names -join ',') -ceq 'inside') 'a folder that can be listed gives its names'
+    $installed.readErrors = [string[]]@('x: denied')
+    Assert-That (((Get-PerfyInstalledStateProblem -State $installed -ReaderSid $reader -Features @('FrameTiming')) -join ';').Contains('the machine state could not be read fully: x: denied')) 'a failed listing fails the installed state'
+    $installed.Remove('readErrors')
     # The readers, on scratch keys and a scratch pipe (non-elevated seams).
     $ifeo = $hkcu.CreateSubKey($scratchKey + '\IFEO\perfy-agent.exe')
     $ifeo.Dispose()
@@ -512,10 +565,11 @@ try {
     try {
         $live = Get-PerfyMachineState -KnownPackage @($kept, ($kept + '.gone'))
         Assert-That ((@($live.knownPackagesLeft).Count -eq 1) -and ($live.knownPackagesLeft[0] -ceq $kept)) ('a known cached package still on disk is named, a gone one is not: ' + (@($live.knownPackagesLeft) -join ','))
-        foreach ($k in 'stagingFolders', 'exploitProtection', 'pipes', 'arpEntries', 'localPackages', 'knownPackagesLeft') {
+        foreach ($k in 'stagingFolders', 'foreignStagingFolders', 'readErrors', 'exploitProtection', 'pipes', 'arpEntries', 'localPackages', 'knownPackagesLeft') {
             Assert-That ($live[$k] -is [string[]]) ('the machine state keeps ' + $k + ' an array, even when empty')
         }
         Assert-That ($live.etw.Contains('read') -and $live.etw.Contains('perfyPm')) 'the ETW state says whether it was read'
+        Assert-That ($live.stagingCreated -is [System.Collections.IDictionary]) 'the machine state keeps the staging folders'' creation times'
     }
     finally { Remove-Item -LiteralPath $kept -Force -ErrorAction SilentlyContinue }
 

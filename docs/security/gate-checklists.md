@@ -682,7 +682,9 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
   ProgramData is kept unless purged. *Verify:* MSI-T12/T13 rerun on the release package: the step `machine-state` of
   the uninstall's result JSON (`Get-PerfyRemovedStateProblem`: services, memberships, `HKLM\SOFTWARE\Perfy`, Run
   value, both event sources, install folder, products, Exploit-protection entries, `Perfy.` pipes, `Perfy_PM`, ARP
-  entries, registered and left cached packages, staging folders older than 7 days, data root; SG6D-F06). *Source:* ADV
+  entries, registered and left cached packages, staging folders older than 7 days, data root; SG6D-F06; the staging
+  folders by the cleanup's rule, owned by Administrators or SYSTEM and aged by creation time, a staging name another
+  account created recorded and not judged, and a listing that failed a problem: R474-F2, R474-F8). *Source:* ADV
   threat-model checklist, MSI-T12/T13.
 - [ ] **SG6-07** The full MSI-T suite (MSI-T1 to MSI-T16) passes on the release package. *Verify:* test results.
   *Source:* MSI research.

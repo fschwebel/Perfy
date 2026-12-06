@@ -55,6 +55,9 @@ try {
     Assert-Refused 'PinnedSha256' { Assert-PerfyElevatedTestPayload -Payload $work -PinnedSha256 @('0' * 64) }
     Assert-Refused 'Root' { Remove-PerfyOldStaging -Root $work -WhatIf }
     Assert-Refused 'OwnerSid' { Remove-PerfyOldStaging -OwnerSid @($reader) -WhatIf }
+    # R474-F2: the staging folders the uninstall judges, by the cleanup's rule.
+    Assert-Refused 'Root' { Get-PerfyStagingFolderState -Root $work }
+    Assert-Refused 'OwnerSid' { Get-PerfyStagingFolderState -OwnerSid @($reader) }
     # --- probe steps ----------------------------------------------------------------------------------------------
     Assert-Refused 'Root' { Initialize-PerfyProbeFolder -Root $work -WhatIf }
     Assert-Refused 'ServiceSid' { Initialize-PerfyProbeFolder -Root $work -ServiceSid 'S-1-5-80-1-2-3-4-5' -WhatIf }

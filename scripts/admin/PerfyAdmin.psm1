@@ -285,13 +285,77 @@ function Save-PerfyResult {
     return $path
 }
 
+# R474-F2: the owners whose staging-named folders the cleanup removes, and the days a staged run keeps them; the
+# uninstall's machine-state check judges the staging folders by the same rule (Get-PerfyStagingFolderState).
+$script:StagingOwnerSids = @($script:AdministratorsSid, 'S-1-5-18')
+$script:StagingKeepDays = 7
+
+function Get-PerfyStagingFolderVerdict {
+    <#
+    .SYNOPSIS
+    R474-F2: whether Remove-PerfyOldStaging removes the staging-named folder -Folder once it is old: {ok, reason,
+    unreadable}. ok when it is not a reparse point and its owner is one of -OwnerSid (Administrators or LocalSystem);
+    otherwise reason says why not ('a reparse point', 'owned by an account other than Administrators or SYSTEM', or
+    'owner not readable: <error>' with unreadable set). Any user can create a folder with a staging name in
+    ProgramData, so those folders are neither removed nor judged. Read-only.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][System.IO.DirectoryInfo]$Folder,
+        [Parameter(Mandatory)][string[]]$OwnerSid
+    )
+    if ($Folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return [pscustomobject]@{ ok = $false; reason = 'a reparse point'; unreadable = $false } }
+    try {
+        # Well-known SIDs, never localized account names.
+        $owner = (Get-Acl -LiteralPath $Folder.FullName -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    }
+    catch { return [pscustomobject]@{ ok = $false; reason = ('owner not readable: ' + $_.Exception.Message); unreadable = $true } }
+    if ($owner -notin $OwnerSid) { return [pscustomobject]@{ ok = $false; reason = 'owned by an account other than Administrators or SYSTEM'; unreadable = $false } }
+    return [pscustomobject]@{ ok = $true; reason = ''; unreadable = $false }
+}
+
+function Get-PerfyStagingFolderState {
+    <#
+    .SYNOPSIS
+    R474-F2 (SG6D-F06): the staging-named folders directly under -Root (ProgramData), split by the rule of
+    Remove-PerfyOldStaging (Get-PerfyStagingFolderVerdict): {folders: the names of those it removes once older than
+    7 days, sorted; created: name -> creation time (UTC, ISO 8601), the age it judges by; foreign: '<name> (<reason>)'
+    of the others, recorded and never judged}. A listing that fails throws (BC-2711); it is not filtered by
+    Get-ChildItem -Filter, which in PowerShell 7 reads a folder it may not list as empty without an error
+    (Get-PerfyStateListing). -Root and -OwnerSid are the test seams. Read-only.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param(
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [string[]]$OwnerSid = $script:StagingOwnerSids
+    )
+    # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'OwnerSid'
+    $folders = New-Object System.Collections.ArrayList
+    $created = [ordered]@{}
+    $foreign = New-Object System.Collections.ArrayList
+    foreach ($dir in @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -cmatch $script:StagingPattern } | Sort-Object -Property Name)) {
+        $verdict = Get-PerfyStagingFolderVerdict -Folder $dir -OwnerSid $OwnerSid
+        if (-not $verdict.ok) {
+            $null = $foreign.Add($dir.Name + ' (' + $verdict.reason + ')')
+            continue
+        }
+        $null = $folders.Add($dir.Name)
+        $created[$dir.Name] = $dir.CreationTimeUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    return [ordered]@{ folders = [string[]]@($folders); created = $created; foreign = [string[]]@($foreign) }
+}
+
 function Remove-PerfyOldStaging {
     <#
     .SYNOPSIS
     Removes PerfyAdmin-* staging folders older than the given number of days.
     .DESCRIPTION
     Only exact staging-folder names are considered, never reparse points, and only folders owned by
-    Administrators (S-1-5-32-544) or LocalSystem (S-1-5-18). A folder whose owner cannot be read or that cannot
+    Administrators (S-1-5-32-544) or LocalSystem (S-1-5-18) (Get-PerfyStagingFolderVerdict, the rule the uninstall's
+    machine-state check shares, R474-F2). A folder whose owner cannot be read or that cannot
     be removed is left and the next ones are still removed; the folders left are recorded in Result as the step
     staging-cleanup (not ok, with the reason of each), which the entry scripts leave out of their exit code: a
     housekeeping failure never turns a step that did its work into a failed one (W2S-F05). Without Result they
@@ -300,10 +364,10 @@ function Remove-PerfyOldStaging {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
-        [int]$Days = 7,
+        [int]$Days = $script:StagingKeepDays,
         [string]$Keep = '',
         $Result = $null,
-        [string[]]$OwnerSid = @($script:AdministratorsSid, 'S-1-5-18')
+        [string[]]$OwnerSid = $script:StagingOwnerSids
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'OwnerSid'
@@ -315,9 +379,9 @@ function Remove-PerfyOldStaging {
         if ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
         if ($dir.CreationTimeUtc -gt $limit) { continue }
         try {
-            # Well-known SIDs, never localized account names.
-            $folderOwner = (Get-Acl -LiteralPath $dir.FullName -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-            if ($folderOwner -notin $OwnerSid) { continue }
+            $verdict = Get-PerfyStagingFolderVerdict -Folder $dir -OwnerSid $OwnerSid
+            if ($verdict.unreadable) { throw $verdict.reason }
+            if (-not $verdict.ok) { continue }
             if ($PSCmdlet.ShouldProcess($dir.FullName, 'remove old staging folder')) {
                 Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
             }
@@ -4398,14 +4462,35 @@ function Get-PerfyMachineState {
     $state.eventSource = if ($null -ne $source) { [ordered]@{ messageFile = [string]$source.GetValue('EventMessageFile', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); types = $source.GetValue('TypesSupported') } } else { $null }
     $brokerSource = $lm.OpenSubKey($script:PerfyBrokerEventSourceKey)
     $state.brokerEventSource = if ($null -ne $brokerSource) { [ordered]@{ messageFile = [string]$brokerSource.GetValue('EventMessageFile', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); types = $brokerSource.GetValue('TypesSupported') } } else { $null }
+    # R474-F8 (BC-2711): a listing that fails for another reason than a missing folder is recorded in readErrors, which
+    # the state checks fail on, instead of reading as an empty folder.
+    $readErrors = New-Object System.Collections.ArrayList
     # The names in Perfy's own data folder (MSI-T4: an upgrade keeps them); names only, filtered to that folder.
-    $state.dataFiles = [string[]]@(Get-ChildItem -LiteralPath (Join-Path $script:PerfyDataRoot 'data') -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
-    $state.installFolder = [string[]]@(Get-ChildItem -LiteralPath $script:PerfyInstallFolder -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+    $listing = Get-PerfyStateListing -Path (Join-Path $script:PerfyDataRoot 'data')
+    $state.dataFiles = $listing.names
+    if ($listing.error -ne '') { $null = $readErrors.Add($listing.error) }
+    $listing = Get-PerfyStateListing -Path $script:PerfyInstallFolder
+    $state.installFolder = $listing.names
+    if ($listing.error -ne '') { $null = $readErrors.Add($listing.error) }
     $state.installFolderExists = Test-Path -LiteralPath $script:PerfyInstallFolder
-    $state.dataEntries = [string[]]@(Get-ChildItem -LiteralPath (Get-PerfyKnownFolder -Name ProgramData) -Filter 'Perfy*' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cnotmatch $script:StagingPattern } | ForEach-Object { $_.Name } | Sort-Object)
+    $listing = Get-PerfyStateListing -Path (Get-PerfyKnownFolder -Name ProgramData) -Like 'Perfy*'
+    $state.dataEntries = [string[]]@($listing.names | Where-Object { $_ -cnotmatch $script:StagingPattern })
+    if ($listing.error -ne '') { $null = $readErrors.Add($listing.error) }
     $state.products = [string[]]@(Get-PerfyRelatedProduct)
     # SG6D-F06 (SG6-06): the other objects an uninstall must leave behind none of, each read filtered to Perfy's names.
-    $state.stagingFolders = [string[]]@(Get-ChildItem -LiteralPath (Get-PerfyKnownFolder -Name ProgramData) -Filter 'PerfyAdmin-*' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch $script:StagingPattern } | ForEach-Object { $_.Name } | Sort-Object)
+    # R474-F2: the staging folders by the cleanup's rule; the others (foreign) are recorded, never judged.
+    try {
+        $staging = Get-PerfyStagingFolderState
+        $state.stagingFolders = $staging.folders
+        $state.stagingCreated = $staging.created
+        $state.foreignStagingFolders = $staging.foreign
+    }
+    catch {
+        $null = $readErrors.Add('the staging folders: ' + $_.Exception.Message)
+        $state.stagingFolders = [string[]]@()
+        $state.stagingCreated = [ordered]@{}
+        $state.foreignStagingFolders = [string[]]@()
+    }
     $state.exploitProtection = [string[]]@(Get-PerfyExploitProtectionEntry)
     $state.pipes = [string[]]@(Get-PerfyPipeName)
     $state.etw = Get-PerfyEtwPerfyPmState
@@ -4413,7 +4498,29 @@ function Get-PerfyMachineState {
     $state.localPackages = [string[]]@(Get-PerfyLocalPackage -ProductCode $state.products)
     # The cached packages a state read before an uninstall named (MSI-T12): those still on disk.
     $state.knownPackagesLeft = [string[]]@(@($KnownPackage) | Where-Object { ([string]$_ -ne '') -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Sort-Object)
+    $state.readErrors = [string[]]@($readErrors)
     return $state
+}
+
+function Get-PerfyStateListing {
+    <#
+    .SYNOPSIS
+    R474-F8 (BC-2711): the names of the entries of the folder -Path that are -Like the pattern (hidden ones included)
+    for Get-PerfyMachineState, sorted: {names, error}. No name and no error when the folder does not exist; a listing
+    that fails for another reason gives no name and error '<path>: <message>', which the state checks fail on instead
+    of reading an empty folder. The pattern is applied after the listing: in PowerShell 7 a Get-ChildItem with -Filter
+    reads a folder it may not list as empty, without an error, even with -ErrorAction Stop (measured 2026-12-06).
+    Read-only.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string]$Like = '*'
+    )
+    try { return [pscustomobject]@{ names = [string[]]@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Where-Object { $_.Name -like $Like } | ForEach-Object { $_.Name } | Sort-Object); error = '' } }
+    catch [System.Management.Automation.ItemNotFoundException] { return [pscustomobject]@{ names = [string[]]@(); error = '' } }
+    catch { return [pscustomobject]@{ names = [string[]]@(); error = ($Path + ': ' + $_.Exception.Message) } }
 }
 
 # SG6D-F06: the image names whose Exploit-protection settings (Image File Execution Options) an uninstall must not
@@ -4633,6 +4740,8 @@ function Get-PerfyInstalledStateProblem {
         }
     }
     if (@($State.products).Count -ne 1) { $null = $out.Add('products for the UpgradeCode: ' + (@($State.products) -join ',')) }
+    # R474-F8 (BC-2711): a listing that failed is not an empty folder.
+    if ($State.Contains('readErrors') -and (@($State.readErrors).Count -ne 0)) { $null = $out.Add('the machine state could not be read fully: ' + (@($State.readErrors) -join '; ')) }
     return [string[]]@($out)
 }
 
@@ -4643,8 +4752,12 @@ function Get-PerfyRemovedStateProblem {
     the service SID, no HKLM\SOFTWARE\Perfy (reader setting and setup journal included), Run value, event source
     (Perfy or PerfyBroker), install folder or product; no Exploit-protection entry of a Perfy image, Perfy. pipe,
     Perfy_PM ETW session, Add/Remove Programs entry, registered or left cached package, or staging folder older than
-    the 7 days a staged run keeps them (SG6D-F06); the data root kept, or gone after a purge. A state read before
-    SG6D-F06 lacks those keys and is judged without them. -Now is the test seam.
+    the 7 days a staged run keeps them (SG6D-F06); the data root kept, or gone after a purge. R474-F2: the staging
+    folders are those the cleanup removes (stagingFolders, Get-PerfyStagingFolderState), judged by their creation time
+    as the cleanup is (stagingCreated; a name without one by its stamp); foreignStagingFolders (a folder with a
+    staging name that a standard user can create in ProgramData) is recorded, not judged. R474-F8: a listing that failed
+    (readErrors) is a problem. A state read before SG6D-F06 lacks those keys and is judged without them. -Now is the
+    test seam.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -4679,13 +4792,24 @@ function Get-PerfyRemovedStateProblem {
         elseif ([bool]$State.etw.perfyPm) { $null = $out.Add('the Perfy_PM ETW session remains') }
     }
     if ($State.Contains('stagingFolders')) {
+        # R474-F2: the cleanup's age rule (Remove-PerfyOldStaging removes a folder created 7 days ago or earlier).
+        $created = if ($State.Contains('stagingCreated') -and ($State.stagingCreated -is [System.Collections.IDictionary])) { $State.stagingCreated } else { $null }
+        $limit = $Now.ToUniversalTime().AddDays(-$script:StagingKeepDays)
+        $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
         $old = @(@($State.stagingFolders) | Where-Object {
-                $stamp = [DateTime]::MinValue
-                $ok = ($_ -cmatch $script:StagingPattern) -and [DateTime]::TryParseExact($_.Substring(11, 16), 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal), [ref]$stamp)
-                (-not $ok) -or ($stamp -lt $Now.AddDays(-7))
+                $at = [DateTime]::MinValue
+                $ok = if (($null -ne $created) -and $created.Contains([string]$_)) {
+                    [DateTime]::TryParse([string]$created[[string]$_], [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$at)
+                }
+                else {
+                    ($_ -cmatch $script:StagingPattern) -and [DateTime]::TryParseExact($_.Substring(11, 16), 'yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$at)
+                }
+                (-not $ok) -or ($at.ToUniversalTime() -le $limit)
             })
         if ($old.Count -ne 0) { $null = $out.Add('staging folders older than 7 days remain: ' + ($old -join ',')) }
     }
+    # R474-F8 (BC-2711): a listing that failed is not an empty folder.
+    if ($State.Contains('readErrors') -and (@($State.readErrors).Count -ne 0)) { $null = $out.Add('the machine state could not be read fully: ' + (@($State.readErrors) -join '; ')) }
     $hasRoot = @($State.dataEntries) -ccontains 'Perfy'
     if ($Purged -and $hasRoot) { $null = $out.Add('the data root remains after the purge') }
     if (-not $Purged -and -not $hasRoot) { $null = $out.Add('the data root was removed without a purge') }
@@ -8618,7 +8742,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
     Get-PerfyMsiexecArgument, Get-PerfyMsiexecOutcome, ConvertTo-PerfyPackedGuid, ConvertFrom-PerfyPackedGuid,
     Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyLogTimeText, Measure-PerfyPresentMonChild, Get-PerfyPresentMonCoverage, Select-PerfyFpsSummary, Wait-PerfyFpsSummary, Get-PerfyPresentMonStopCause, Get-PerfyPresentMonStopDetail, ConvertFrom-PerfyPresentMonRecord, Get-PerfyPresentMonAfterStop, Get-PerfyPresentMonLogGap, Get-PerfyFrameTimingGapProblem, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Get-PerfyFrameTimingRequest, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
     Get-PerfyExpectedFile, Get-PerfyFileProblem, Get-PerfyHelperCopyProblem, Get-PerfyInstallFolderProblem, ConvertTo-PerfyCanonicalDacl, Get-PerfyDataTreeDacl, Get-PerfyDataTreeProblem,
-    ConvertFrom-PerfyFailureActionList, Read-PerfyServiceRegistry, Get-PerfyServiceRegistryProblem, Get-PerfyMachineState,
+    ConvertFrom-PerfyFailureActionList, Read-PerfyServiceRegistry, Get-PerfyServiceRegistryProblem, Get-PerfyMachineState, Get-PerfyStateListing,
     Get-PerfyInstalledStateProblem, Get-PerfyRemovedStateProblem, Get-PerfyExploitProtectionEntry, Get-PerfyPipeName, Get-PerfyEtwPerfyPmState,
     Get-PerfyUninstallEntry, Get-PerfyLocalPackage, Get-PerfyMsiexecEnvironment, Invoke-PerfyScQuery,
     Get-PerfyServiceRuntime, Invoke-PerfyMsiexec, Assert-PerfyInstallerPolicyClear, Invoke-PerfyMsiInstallStep,
@@ -8632,7 +8756,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
 
 Export-ModuleMember -Function Test-PerfyElevated, Test-PerfySid, Get-PerfyStagingSddl, Get-PerfyKnownFolder, Assert-PerfyStaging,
     Assert-PerfyBundle, Initialize-PerfyResultFolder, Initialize-PerfyResult, Add-PerfyStep, Save-PerfyResult,
-    Remove-PerfyOldStaging, Get-PerfyDaclAce, Get-PerfyDaclWriter, ConvertTo-PerfyNoUserWriteSddl, Compare-PerfyDacl,
+    Remove-PerfyOldStaging, Get-PerfyStagingFolderVerdict, Get-PerfyStagingFolderState, Get-PerfyDaclAce, Get-PerfyDaclWriter, ConvertTo-PerfyNoUserWriteSddl, Compare-PerfyDacl,
     Get-PerfyProfileRoot, Assert-PerfyPathAclCandidate, Get-PerfyPathAclChain, Get-PerfyPathAclPlan,
     Get-PerfyPathAclTrustedOwner, Get-PerfyPathAclRefusal, Save-PerfyPathAclBackup, Set-PerfyItemDacl, Invoke-PerfyPathAclFix, Invoke-PerfyPathAclFixStep,
     Read-PerfyPathAclBackup, Restore-PerfyPathAcl, Invoke-PerfyPathAclRestoreStep, Get-PerfyFileId,
