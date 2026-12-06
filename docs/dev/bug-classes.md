@@ -17173,7 +17173,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_rest_of_a_laptop_is_judged_against_the_laptop_allowance`.
 - **Instances**: 2026-12-06 (item 447): the power tile's activity word (fixed). Checked, not affected:
   `perfy_model::power::estimate` (takes `psu.allowance()`); `allowance_w`, the desktop's, is called by its own
-  tests only.
+  tests only. 2026-12-06 (item 456, review 447 D-02): the lessons counted the chassis codes of DSP0134's
+  Portable, Hand Held and Sub Notebook as laptops and Advice's shared laptop test did not, so a laptop with
+  such a chassis and no battery facts got the desktop's BIOS steps (fixed: `chassis::PORTABLE_CHASSIS`).
 
 ### BC-3257 A path guard that checks another form than the one opened
 

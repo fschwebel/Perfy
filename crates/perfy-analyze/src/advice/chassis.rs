@@ -5,9 +5,19 @@
 //!
 //! Inventory values are external input: the test trims them, never indexes and never panics (AGENTS.md section 15).
 
-/// The SMBIOS chassis forms of a portable PC (`system.chassis`, `perfy_collect::inventory_platform::chassis_name`).
-pub const PORTABLE_CHASSIS: [&str; 5] =
-    ["laptop", "notebook", "tablet", "convertible", "detachable"];
+/// The SMBIOS chassis forms of a portable PC (`system.chassis`, `perfy_collect::inventory_platform::chassis_name`):
+/// the named ones, and DSP0134's Portable (0x08), Hand Held (0x0B) and Sub Notebook (0x0E), stored as their codes
+/// (item 456, review 447 D-02: the lessons counted these three as laptops and Advice did not).
+pub const PORTABLE_CHASSIS: [&str; 8] = [
+    "laptop",
+    "notebook",
+    "tablet",
+    "convertible",
+    "detachable",
+    "type 0x08",
+    "type 0x0B",
+    "type 0x0E",
+];
 
 /// Most `battery.<i>.kind` facts looked at: the collector's bound on the battery interfaces it reads.
 const MAX_BATTERY_ROWS: u64 = 8;
@@ -103,6 +113,11 @@ mod tests {
     #[test]
     fn without_lid_and_battery_facts_a_portable_chassis_is_a_laptop() {
         assert!(laptop(&[("system.chassis", "notebook")]));
+        // Item 456: DSP0134's Portable, Hand Held and Sub Notebook, stored as their codes.
+        for code in ["type 0x08", "type 0x0B", "type 0x0E"] {
+            assert!(laptop(&[("system.chassis", code)]), "{code}");
+        }
+        assert!(!laptop(&[("system.chassis", "type 0x07")]), "a tower");
         assert!(laptop(&[("system.chassis", " convertible ")]));
         assert!(!laptop(&[("system.chassis", "desktop")]));
         assert!(!laptop(&[]));

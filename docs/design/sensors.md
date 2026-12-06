@@ -1996,7 +1996,11 @@ For the classifier
       read is started then). Full-charge capacity and cycles are series of the
       `battery` source, not facts. `system.chassis`: the SMBIOS type 3 chassis type (byte 0x05 without the lock bit)
       by its DSP0134 name (`desktop`, `laptop`, `notebook`, `all_in_one`, `tablet`, `convertible`, `detachable`,
-      `mini_pc`, else `type 0xNN`); no string of the type 3 structure is read (serial, asset tag). `system.lid` and
+      `mini_pc`, else `type 0xNN`); no string of the type 3 structure is read (serial, asset tag). Components reads
+      the common coded forms in words (`type 0x04` low-profile desktop, `0x06` mini-tower desktop, `0x07` tower
+      desktop, `0x08` portable, `0x0B` hand-held, `0x0E` sub-notebook; item 456), and the shared laptop test
+      counts the three portable codes as laptops; the stored values are unchanged, so no upgrade writes a chassis
+      change. `system.lid` and
       `sleep.modern_standby` (`yes`, `no`): `SYSTEM_POWER_CAPABILITIES.LidPresent` and `AoAc` (PG-11; under `sleep`,
       not the volatile `power` family); `sleep.error` when the capabilities cannot be read. Here: `battery.count` 0,
       `system.chassis` `desktop`, `system.lid` `no`, `sleep.modern_standby` `no` (the machine profile's `[power]`).

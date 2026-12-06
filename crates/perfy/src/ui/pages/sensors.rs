@@ -1917,9 +1917,17 @@ fn shown_value(profile: &FormatProfile, key: &str, field: &str, value: &str) -> 
             }
             other => other.to_owned(),
         },
+        // Item 456 (review 447, D-02): the common forms the inventory stores as their DSP0134 codes read in words
+        // ("type 0x07" for a tower); the stored value is unchanged, so an upgrade writes no chassis change.
         _ if key == "system.chassis" => match value {
             "all_in_one" => "all-in-one".to_owned(),
             "mini_pc" => "mini PC".to_owned(),
+            "type 0x04" => "low-profile desktop".to_owned(),
+            "type 0x06" => "mini-tower desktop".to_owned(),
+            "type 0x07" => "tower desktop".to_owned(),
+            "type 0x08" => "portable".to_owned(),
+            "type 0x0B" => "hand-held".to_owned(),
+            "type 0x0E" => "sub-notebook".to_owned(),
             other => other.to_owned(),
         },
         ("memory", "manufacturer") if value.is_empty() || value.eq_ignore_ascii_case("unknown") => {
@@ -3206,6 +3214,38 @@ mod tests {
                  DeviceIoControl failed: win32 0x00000001",
                 "Battery error: CreateFileW failed: win32 0x00000005",
                 "Battery information from: the power manager only: charge, energy and rate, no capacities",
+            ]
+        );
+    }
+
+    /// Item 456 (review 447, D-02): the chassis codes the inventory stores read in words; another code is shown as
+    /// it is.
+    #[test]
+    fn the_common_chassis_codes_are_shown_in_words() {
+        let shown = |value: &str| {
+            shown_value(&FormatProfile::en_us(), "system.chassis", "", value).unwrap_or_default()
+        };
+        assert_eq!(
+            [
+                "type 0x04",
+                "type 0x06",
+                "type 0x07",
+                "type 0x08",
+                "type 0x0B",
+                "type 0x0E",
+                "type 0x11",
+                "desktop",
+            ]
+            .map(shown),
+            [
+                "low-profile desktop",
+                "mini-tower desktop",
+                "tower desktop",
+                "portable",
+                "hand-held",
+                "sub-notebook",
+                "type 0x11",
+                "desktop",
             ]
         );
     }

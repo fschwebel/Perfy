@@ -100,7 +100,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   virtualization-based security (VBS) and Memory integrity (HVCI) need SVM Mode (Intel VT-x on Intel; both names, with
   both firmware TPM names, when the processor's vendor is not known, `rules::virtualization_setting`, BC-3080).
 - Laptops (249, AR-07): on a PC the shared laptop test names (`rules::is_laptop`: a lid, a system battery that is
-  not a UPS, a portable chassis form, or a laptop row of the CPU table; [cpu-support.md](cpu-support.md) §1.2), the
+  not a UPS, a portable chassis form (DSP0134's Portable, Hand Held and Sub Notebook included, stored as `type
+  0x08`, `0x0B`, `0x0E`, item 456), or a laptop row of the CPU table; [cpu-support.md](cpu-support.md) §1.2), the
   steps leave out the desktop settings (memory profile, Re-Size BAR, fan curves), add "keep the laptop on AC power
   for the whole update" before the flash, and the defaults step names VT-x or SVM Mode only.
 - Severity (250): one rule for both vendors: a running microcode below a fix (a security fix such as EntrySign, or a
