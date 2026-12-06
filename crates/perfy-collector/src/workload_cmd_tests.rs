@@ -3455,4 +3455,48 @@ fn the_throttle_seconds_of_an_episode_add_up_its_deltas() {
     assert_eq!(throttle_seconds([1.0, 0.0, 2.6, 0.4]), 4);
     assert_eq!(throttle_seconds([f64::NAN, -3.0, f64::INFINITY, 2.0]), 2);
     assert_eq!(throttle_seconds(std::iter::empty()), 0);
+    assert_eq!(throttle_seconds([f64::MAX, f64::MAX]), u64::MAX);
+}
+
+/// Item 454 (R454 review, finding 3): an episode's window ends before the next episode of its drive starts, so the
+/// deltas between two close episodes count once, and its count is capped by the time that passed.
+#[test]
+fn an_episodes_throttle_window_stops_at_the_next_one_and_bounds_its_count() {
+    use perfy_analyze::advice::workload_rules::ResourceRef;
+    use perfy_analyze::score::ResourceKind;
+    let episode = |start: i64, name: &str| EpisodeSummary {
+        resource: ResourceRef {
+            kind: ResourceKind::Disk,
+            name: name.to_owned(),
+            media: Some(Media::Nvme),
+        },
+        start: Timestamp::from_secs(start),
+        end: Timestamp::from_secs(start + 60),
+        sustained: true,
+        tags: Tags::default(),
+        workload: None,
+        top: Vec::new(),
+    };
+    let first = episode(T0, "Drive A");
+    let close = episode(T0 + 70, "Drive A");
+    let other = episode(T0 + 65, "Drive B");
+    let thermal = [&close, &other, &first];
+    let s = 1_000_000;
+    // Its own end plus the 30 s tail would reach T0 + 90 s: it stops before the next episode of Drive A.
+    assert_eq!(
+        throttle_window(&first, &thermal),
+        (T0 * s, (T0 + 70) * s - 1)
+    );
+    // The last one keeps its tail; another drive's episode does not cut a window.
+    assert_eq!(
+        throttle_window(&close, &thermal),
+        ((T0 + 70) * s, (T0 + 160) * s)
+    );
+    assert_eq!(
+        throttle_window(&other, &thermal),
+        ((T0 + 65) * s, (T0 + 155) * s)
+    );
+    // At most the window's length and the 30 s the first read may cover before it.
+    assert_eq!(throttle_bound(T0 * s, (T0 + 90) * s), 120);
+    assert_eq!(throttle_bound(5, 1), 30);
 }

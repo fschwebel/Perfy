@@ -2817,19 +2817,51 @@ fn throttle_seconds(values: impl IntoIterator<Item = f64>) -> u64 {
         .into_iter()
         .filter(|v| v.is_finite() && *v > 0.0)
         .fold(0.0f64, |s, v| s + v);
-    if sum.is_finite() && sum >= 0.0 {
-        // Saturating cast: a sum past u64 reads as the largest count.
-        sum.round() as u64
-    } else {
-        0
+    // Saturating cast: a sum past u64 (or one that overflowed to infinity) reads as the largest count, which
+    // [`throttle_bound`] then caps.
+    sum.round() as u64
+}
+
+/// Item 454 (R454 review, finding 3): the window `(from, to)` in microseconds over which `ep`'s thermal-management
+/// time is read: from its start to [`NVME_THROTTLE_TAIL_US`] after its end, at most [`NVME_TEMP_SECONDS`] long,
+/// and ending before the next episode of the same drive model in `thermal` starts, so that two episodes less
+/// than the tail apart do not both count the deltas between them.
+fn throttle_window(ep: &EpisodeSummary, thermal: &[&EpisodeSummary]) -> (i64, i64) {
+    let from = ep.start.micros();
+    let mut to = ep
+        .end
+        .micros()
+        .saturating_add(NVME_THROTTLE_TAIL_US)
+        .min(from.saturating_add(NVME_TEMP_SECONDS.saturating_mul(1_000_000)));
+    if let Some(next) = thermal
+        .iter()
+        .filter(|o| o.resource.name == ep.resource.name && o.start > ep.start)
+        .map(|o| o.start.micros())
+        .min()
+    {
+        to = to.min(next.saturating_sub(1));
     }
+    (from, to.max(from))
+}
+
+/// Item 454 (R454 review, finding 3): the most thermal-management seconds a drive can have counted over the
+/// window `(from, to)`: its length, plus the 30 s that the first health-log read after `from` may cover before
+/// it ([`NVME_THROTTLE_TAIL_US`]). A drive cannot throttle for longer than the time that passed, so larger
+/// counts (a counter that jumped, a wrap read as a delta) are capped here.
+fn throttle_bound(from: i64, to: i64) -> u64 {
+    let us = to
+        .saturating_sub(from)
+        .max(0)
+        .saturating_add(NVME_THROTTLE_TAIL_US);
+    u64::try_from(us / 1_000_000).unwrap_or(0)
 }
 
 /// Item 454 (review 447, B2-01): per NVMe `nvme_thermal` episode read ([`newest_nvme_thermal`]: the newest
 /// [`NVME_TEMP_EPISODES`], each read for [`NVME_TEMP_SECONDS`] at most), its start, its drive's model and the seconds
-/// of its drive's thermal-management counters (`disk.throttle.time`) from its start to [`NVME_THROTTLE_TAIL_US`]
-/// after its end; an episode whose drive has no such series is not listed. The evaluation's interrupt is checked
-/// before each read.
+/// of its drive's thermal-management counters (`disk.throttle.time`) over [`throttle_window`], capped by
+/// [`throttle_bound`]; an episode whose drive has no such series is not listed. Episodes name the drive by its
+/// model only, so with two drives of one model the larger of their counts is taken, never their sum. The
+/// evaluation's interrupt is checked before each read.
 pub(crate) fn nvme_throttle(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -2844,28 +2876,26 @@ pub(crate) fn nvme_throttle(
         })
         .collect();
     let mut out = Vec::new();
-    for ep in newest_nvme_thermal(episodes) {
-        let end = ep.end.micros().saturating_add(NVME_THROTTLE_TAIL_US).min(
-            ep.start
-                .micros()
-                .saturating_add(NVME_TEMP_SECONDS.saturating_mul(1_000_000)),
-        );
-        let mut read_any = false;
-        let mut values = Vec::new();
+    let thermal = newest_nvme_thermal(episodes);
+    for ep in &thermal {
+        let (from, to) = throttle_window(ep, &thermal);
+        let bound = throttle_bound(from, to);
+        let mut counted: Option<u64> = None;
         for (series, _) in counters.iter().filter(|(_, m)| *m == ep.resource.name) {
             crate::advice_cmd::checkpoint()?;
             let read = view
                 .read_series(
                     series.id,
-                    ep.start,
-                    Timestamp::from_micros(end.saturating_add(1)),
+                    Timestamp::from_micros(from),
+                    Timestamp::from_micros(to.saturating_add(1)),
                 )
                 .map_err(|e| format!("disk.throttle.time: {e}"))?;
-            read_any = true;
-            values.extend(read.points.iter().filter_map(|p| p.usable()));
+            let seconds =
+                throttle_seconds(read.points.iter().filter_map(|p| p.usable())).min(bound);
+            counted = Some(counted.map_or(seconds, |c| c.max(seconds)));
         }
-        if read_any {
-            out.push((ep.start, ep.resource.name.clone(), throttle_seconds(values)));
+        if let Some(seconds) = counted {
+            out.push((ep.start, ep.resource.name.clone(), seconds));
         }
     }
     Ok(out)

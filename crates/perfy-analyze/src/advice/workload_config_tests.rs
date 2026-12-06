@@ -1171,18 +1171,23 @@ fn x_nvme_from_the_temperature_alone_is_no_slowdown() {
         nvme.summary
     );
     assert_ne!(nvme.phase, Phase::Advised);
-    t.nvme_throttle = Vec::new();
-    let advice = run_with(&t, None);
-    let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
-    assert!(
-        nvme.summary
-            .contains("in 3 disk episodes of 36 min of disk activity in all")
-            && !nvme
-                .summary
-                .contains("slowed itself to lower its temperature"),
-        "{}",
-        nvme.summary
-    );
+    // R454 review, finding 4: an episode whose counters were not read (the collector reads the newest 32) may have
+    // throttled, so the others' counters do not make the item temperature-only: the episodes' length decides.
+    let read = t.episodes.get(..2).unwrap_or_default();
+    for nvme_throttle in [throttled(read, 0), Vec::new()] {
+        t.nvme_throttle = nvme_throttle;
+        let advice = run_with(&t, None);
+        let nvme = find(&advice, RuleKey::CrossNvme).expect("X.nvme");
+        assert!(
+            nvme.summary
+                .contains("in 3 disk episodes of 36 min of disk activity in all")
+                && !nvme
+                    .summary
+                    .contains("slowed itself to lower its temperature"),
+            "{}",
+            nvme.summary
+        );
+    }
 }
 
 /// AR-08: without the SMR fact, the slowdown's cause is not known: information, no purchase.

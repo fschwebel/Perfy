@@ -6691,8 +6691,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         });
         let throttling: Vec<(Timestamp, u64)> =
             counted.iter().copied().filter(|(_, n)| *n > 0).collect();
-        // The counters were read and never rose: the tag came from the temperature alone, which is no slowdown.
-        let temperature_only = counted_s == 0 && !counted.is_empty();
+        // The counters were read and never rose: the tag came from the temperature alone, which is no slowdown. Only
+        // when every episode was read (R454 review, finding 4: the collector reads the newest 32, and the others
+        // may have throttled); otherwise the episodes' length decides, as without the counters.
+        let temperature_only = counted_s == 0 && !counted.is_empty() && counted.len() == nvme.len();
         let recurrence = if counted_s > 0 {
             super::inputs::EpisodeDays::of_seconds(throttling.iter().copied())
         } else {
@@ -6749,9 +6751,15 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             ev(
                 "disk.throttle.time",
                 format!(
-                    "thermal-management time {} in {} on {}",
+                    "thermal-management time {} in {}{} on {}",
                     words::duration(counted_s),
-                    words::count(nvme.len(), "disk episode", "disk episodes"),
+                    words::count(counted.len(), "disk episode", "disk episodes"),
+                    // R454 review, finding 4: the time is of the episodes read, not of all of them.
+                    if counted.len() < nvme.len() {
+                        format!(" read of {}", nvme.len())
+                    } else {
+                        String::new()
+                    },
                     words::count(days, "day", "days")
                 ),
             )

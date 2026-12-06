@@ -4652,6 +4652,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-10-10: Sensors Sources table, summary and Samples column (fixed).
   - 2026-11-01 N4-COL-04: an `Unstarted` GPU PDH entry showed `pdh` Unavailable beside the disk's Ok (fixed).
+  - 2026-12-06 R472-F3: X.nvme's throttling time summed the `disk.throttle.time` series of every drive of the
+    episode's model, which the episodes name a drive by (fixed: the larger count of those drives, each capped by
+    its window); test `workload_cmd::tests`
+    `an_episodes_throttle_window_stops_at_the_next_one_and_bounds_its_count`.
 
 ### BC-406 A grid or a minimum width that keeps a page wider than a narrow window
 
@@ -17326,6 +17330,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   Checked, not affected: the agent's and the analyzer's `out.clear()` (a writer reset before it is filled, nothing
   pending); the confirmation check's unconfirmed rows (already counted, `Totals::unconfirmed`).
 
+### BC-3266 The length of a period given as the duration of an event inside it
+
+- **Class**: a text or a rule takes the length of the episodes, sessions or periods in which an event was seen as the
+  duration of that event, so a short event inside a long period reads, and counts, as the whole period.
+- **Seen in**: item 454 (decision of review 447, B2-01, 2026-12-06): X.nvme summed the length of the disk episodes
+  that carried the `nvme_thermal` tag as the drive's throttling time: a 12-min install with 4 s of throttling read
+  "slowed itself once for 12 min", and that episode alone met the recurrence (one episode of 10 min).
+- **Search**: `rg -n "end.micros_since\(e.start\)|e.end.micros_since" crates/perfy-analyze/src/advice`; for each sum
+  of episode lengths: is the text about the episodes, or about something measured inside them?
+- **Prevention**: the measured duration comes with the item (`WorkloadTelemetry::nvme_throttle`, the drive's own
+  counters); the episodes' length is named as disk activity when no measure exists.
+- **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests`
+  `x_nvme_states_the_drives_own_throttling_time`, `x_nvme_from_the_temperature_alone_is_no_slowdown`.
+- **Instances**: 2026-12-06 (item 454): X.nvme (fixed). Checked, not affected: X.hdd's `smr_cliff` episodes (the
+  text names the slowed writes over the episodes, which is what the tag covers); the episode items' recurrence texts
+  (they speak of episodes).
+
 ### BC-3267 An approximation mark set on one data path only
 
 - **Class**: a value is marked as approximate ("≈", "about") on the path where the approximation was
@@ -17343,19 +17364,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 468): the legend's Mean (fixed). Checked, not affected: the legend's
   minimum and maximum (the buckets' own extremes, which `m4` folds into each column on every tier).
 
-### BC-3266 The length of a period given as the duration of an event inside it
+### BC-3268 A claim about every item made from the bounded part that was read
 
-- **Class**: a text or a rule takes the length of the episodes, sessions or periods in which an event was seen as the
-  duration of that event, so a short event inside a long period reads, and counts, as the whole period.
-- **Seen in**: item 454 (decision of review 447, B2-01, 2026-12-06): X.nvme summed the length of the disk episodes
-  that carried the `nvme_thermal` tag as the drive's throttling time: a 12-min install with 4 s of throttling read
-  "slowed itself once for 12 min", and that episode alone met the recurrence (one episode of 10 min).
-- **Search**: `rg -n "end.micros_since\(e.start\)|e.end.micros_since" crates/perfy-analyze/src/advice`; for each sum
-  of episode lengths: is the text about the episodes, or about something measured inside them?
-- **Prevention**: the measured duration comes with the item (`WorkloadTelemetry::nvme_throttle`, the drive's own
-  counters); the episodes' length is named as disk activity when no measure exists.
+- **Class**: a read bounded to the newest N items (episodes, sessions, rows) feeds a statement about all of them
+  ("did not rise in 40 episodes", "none of the sessions"), or a decision that needs all of them, while the items
+  past the bound were never read and may say otherwise.
+- **Seen in**: review R472, finding 4 (2026-12-06): X.nvme read the thermal-management counters of the newest 32
+  `nvme_thermal` episodes; with more episodes and none of those 32 rising, the item said the counters "did not
+  rise" in every episode and gave no advice.
+- **Search**: `rg -n "truncate\(|NVME_TEMP_EPISODES|SESSIONS_MAX|\.take\(" crates/perfy-collector/src/workload_cmd.rs
+  crates/perfy-collector/src/advice_cmd.rs`; for each bounded read, find where its result is compared with or
+  worded over the whole list.
+- **Prevention**: a claim over all items needs every item read (`counted.len() == nvme.len()`); otherwise the
+  rule falls back to what is known for all of them, or the text names the items read ("in 32 disk episodes read
+  of 40").
 - **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests`
-  `x_nvme_states_the_drives_own_throttling_time`, `x_nvme_from_the_temperature_alone_is_no_slowdown`.
-- **Instances**: 2026-12-06 (item 454): X.nvme (fixed). Checked, not affected: X.hdd's `smr_cliff` episodes (the
-  text names the slowed writes over the episodes, which is what the tag covers); the episode items' recurrence texts
-  (they speak of episodes).
+  `x_nvme_from_the_temperature_alone_is_no_slowdown`.
+- **Instances**: 2026-12-06 (R472-F4): X.nvme's "did not rise" (fixed). Left: X.nvme's temperature peak, a
+  maximum over the episodes read, is worded "in those episodes"; it can only understate the peak.
