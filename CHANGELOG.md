@@ -3,6 +3,18 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.27 - 2026-12-06
+
+- A monitor that goes to sleep no longer adds a "Display ... removed" and "added" pair to Sessions & events and to
+  Compare's change list: the display's facts are kept while every monitor is off.
+- Compare leaves out a session that spans both of its windows (a game around a change, for example) and says so,
+  instead of counting it on both sides with the same numbers.
+- On an Intel PC with a memory kit whose only profile is AMD's EXPO, Memory profile sets the kit's speed by hand
+  instead of asking for a profile that most Intel boards do not offer.
+- When one hardware sensor bus fails every reading (the motherboard's Super I/O after a driver change, for example),
+  the hardware sensors service stops reading it until the next restart or wake and keeps reading the others, instead
+  of switching between Unavailable and Running every second.
+
 ## 0.3.22 - 2026-12-06
 
 - Sessions & events no longer lists a false "Clock step: a sample time went back by ... h" after waking from sleep,
