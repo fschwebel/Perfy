@@ -2561,6 +2561,103 @@ fn a_render_start_mark_opens_a_render_root_of_the_caller_only() {
     server.stop();
 }
 
+/// A pipe server whose notes go to a writer thread on a new store in `dir`, and that thread's handle.
+fn notes_server(dir: &TestDir) -> (IpcServer, String, perfy_store::writer_thread::WriterHandle) {
+    let db = dir.join("perfy.db");
+    let w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    let clock = Arc::new(ManualClock::new(Timestamp::from_secs(1_791_100_000)));
+    let store = store_thread::spawn(
+        w,
+        clock.clone(),
+        store_thread::Cadence::Every(store_thread::MAINTENANCE_EVERY),
+    )
+    .expect("writer thread");
+    let (server, name) = start(Limits::default(), LiveRing::default(), db);
+    server.set_store(StoreLink {
+        sender: store.sender(),
+        clock,
+        catalogue: perfy_store::catalogue::Revision::default(),
+    });
+    (server, name, store)
+}
+
+/// A stop mark of `perfy run` with the wall time `wall_us`.
+fn stop_mark(wall_us: u64) -> Request {
+    use perfy_wire::ui::{Mark, MarkAction, MarkLabel, RunResult};
+    Request::Mark(Mark {
+        action: MarkAction::Stop,
+        label: MarkLabel::new("build").expect("label"),
+        run: Some(RunResult {
+            wall_us,
+            exit_code: 0,
+            cpu_us: None,
+        }),
+        root: None,
+        workload: None,
+    })
+}
+
+/// R476-B1 (BC-66): a stop mark's wall time sets the span a `Compare` by its label reads, so a run longer than the
+/// longest compare window is refused with `BadRequest` before the quota counts it; a run of 31 days is stored. Every
+/// `u64` was stored before.
+#[test]
+fn a_stop_mark_of_a_run_longer_than_31_days_is_refused() {
+    let dir = TestDir::new("ipc-long-run");
+    let (server, name, _store) = notes_server(&dir);
+    let mut c = client(&name);
+    let refused = [u64::MAX, handlers::MAX_RUN_WALL_US + 1]
+        .map(|wall| c.request(stop_mark(wall), WAIT).map_err(code).err());
+    let stored = c.request(stop_mark(handlers::MAX_RUN_WALL_US), WAIT).ok();
+    assert_eq!(
+        (refused, stored),
+        (
+            [Some(ErrorCode::BadRequest), Some(ErrorCode::BadRequest)],
+            Some(Reply::Ack)
+        )
+    );
+    drop(c);
+    server.stop();
+}
+
+/// R476-B9: a start mark that the writer's queue refuses (here: the writer thread has stopped) is answered
+/// `Unavailable` and opens no run, so no process row is marked `in_run` for a run the store never heard of. The run
+/// table is process-wide; nextest runs each test in a process of its own.
+#[test]
+fn a_start_mark_the_writer_refuses_opens_no_run() {
+    use perfy_wire::ui::{Mark, MarkAction, MarkLabel, RunRoot};
+    let dir = TestDir::new("ipc-refused-root");
+    let (server, name, store) = notes_server(&dir);
+    store.shutdown().expect("writer stopped");
+    let mut c = client(&name);
+    let own = RunRoot {
+        pid: std::process::id(),
+        create_time: perfy_win::selfproc::creation_time(perfy_win::selfproc::current())
+            .expect("own creation time"),
+    };
+    let answer = c
+        .request(
+            Request::Mark(Mark {
+                action: MarkAction::Start,
+                label: MarkLabel::new("build").expect("label"),
+                run: None,
+                root: Some(own),
+                workload: None,
+            }),
+            WAIT,
+        )
+        .map_err(code);
+    assert_eq!(
+        (answer, perfy_collect::runs::roots()),
+        (Err(ErrorCode::Unavailable), Vec::new())
+    );
+    drop(c);
+    server.stop();
+}
+
 /// The connection threads' loop turns so far (item 255).
 fn session_turns(server: &IpcServer) -> u64 {
     server

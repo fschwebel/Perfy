@@ -780,10 +780,17 @@ pub fn annotate(
     )
 }
 
+/// The longest run a stop mark may carry (R476-B1): a `Compare` by label reads a run without its start mark from
+/// `wall_us` before its stop, and a compare window lasts at most 31 days ([`super::advice_wire::MAX_COMPARE_WINDOW_US`]),
+/// so a longer run can never be one of its units, and an unbounded value set the extent of that read.
+pub const MAX_RUN_WALL_US: u64 = 31 * 86_400_000_000;
+
 /// `Mark` (ipc.md §6.2): stored as a `Mark` event at the collector's time, with the caller's SID, the run
 /// result of a `perfy run` stop and the root of the run's process tree (DEC-99 item 4). The root must be the
-/// calling process itself (`client_pid`, from the pipe): a caller cannot name another process's tree. A start
-/// with a root opens the tree for the process provider, which marks its rows `in_run`; the stop closes it.
+/// calling process itself (`client_pid`, from the pipe): a caller cannot name another process's tree, and a run
+/// lasts at most [`MAX_RUN_WALL_US`] (R476-B1: `BadRequest` beyond, before the quota counts it). A start with a root
+/// opens the tree for the process provider, which marks its rows `in_run`; the stop closes it. The tree is opened
+/// only once the mark is queued (R476-B9): a mark that a full writer queue refuses leaves no run open.
 pub fn mark(
     ctx: &super::Context,
     sid: &str,
@@ -798,20 +805,16 @@ pub fn mark(
             "the root of a run must be the calling process".to_owned(),
         ));
     }
-    let store = note_store(ctx, sid)?;
-    if let Some(root) = m.root {
-        // The process provider marks the rows of the tree from the next tick (perfy_collect::runs).
-        let key = (u64::from(root.pid), root.create_time);
-        match m.action {
-            // DEC-172: a start mark of `perfy run --workload render` opens a render run.
-            perfy_wire::ui::MarkAction::Start => perfy_collect::runs::open(
-                key,
-                m.workload == Some(perfy_wire::ui::RunWorkload::Render),
-            ),
-            perfy_wire::ui::MarkAction::Stop => perfy_collect::runs::close(key),
-        }
+    if let Some(r) = m.run
+        && r.wall_us > MAX_RUN_WALL_US
+    {
+        return Err((
+            ErrorCode::BadRequest,
+            "a run lasts at most 31 days".to_owned(),
+        ));
     }
-    queued(store.sender.try_event(perfy_store::event::Event::Mark {
+    let store = note_store(ctx, sid)?;
+    let stored = queued(store.sender.try_event(perfy_store::event::Event::Mark {
         ts: store.clock.now_utc(),
         stop: m.action == perfy_wire::ui::MarkAction::Stop,
         label: m.label.as_str().to_owned(),
@@ -825,7 +828,22 @@ pub fn mark(
             pid: u64::from(r.pid),
             create_time: r.create_time,
         }),
-    }))
+    }));
+    if let Some(root) = m.root {
+        // The process provider marks the rows of the tree from the next tick (perfy_collect::runs).
+        let key = (u64::from(root.pid), root.create_time);
+        match m.action {
+            // DEC-172: a start mark of `perfy run --workload render` opens a render run, once it is queued.
+            perfy_wire::ui::MarkAction::Start if stored.is_ok() => perfy_collect::runs::open(
+                key,
+                m.workload == Some(perfy_wire::ui::RunWorkload::Render),
+            ),
+            perfy_wire::ui::MarkAction::Start => {}
+            // The command has ended whether or not its stop mark is stored: its tree is closed either way.
+            perfy_wire::ui::MarkAction::Stop => perfy_collect::runs::close(key),
+        }
+    }
+    stored
 }
 
 pub(crate) fn internal(e: impl std::fmt::Display) -> Refusal {

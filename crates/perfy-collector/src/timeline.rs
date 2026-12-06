@@ -66,6 +66,7 @@ pub(crate) fn stored_in(
         .collect();
     let mut by_tick: BTreeMap<i64, Vec<(usize, Option<f64>)>> = BTreeMap::new();
     for (k, (_, _, id)) in labels.iter().enumerate() {
+        crate::advice_cmd::checkpoint()?;
         for p in view
             .read_series(*id, from, to)
             .map_err(ctx("labels"))?
@@ -77,21 +78,29 @@ pub(crate) fn stored_in(
                 .push((k, p.usable()));
         }
     }
-    Ok(by_tick
-        .into_iter()
-        .map(|(t, values)| {
-            StoredLabel::from_values(
-                Timestamp::from_micros(t),
-                values.iter().filter_map(|(k, v)| {
-                    labels
-                        .get(*k)
-                        .map(|(metric, entity, _)| (*metric, entity, *v))
-                }),
-            )
-        })
-        .filter(|l| l.state.is_some())
-        .collect())
+    // R476-B1: the conversion of a long range takes as long as its reads, so it stops at the job's interrupt too.
+    let mut out = Vec::new();
+    for (n, (t, values)) in by_tick.into_iter().enumerate() {
+        if n % CONVERT_CHECK_EVERY == 0 {
+            crate::advice_cmd::checkpoint()?;
+        }
+        let l = StoredLabel::from_values(
+            Timestamp::from_micros(t),
+            values.iter().filter_map(|(k, v)| {
+                labels
+                    .get(*k)
+                    .map(|(metric, entity, _)| (*metric, entity, *v))
+            }),
+        );
+        if l.state.is_some() {
+            out.push(l);
+        }
+    }
+    Ok(out)
 }
+
+/// Seconds converted by [`stored_in`] between two checks of the job's interrupt.
+const CONVERT_CHECK_EVERY: usize = 4096;
 
 /// A short, identifier-free label of an entity.
 pub fn entity_label(e: &EntityKey) -> String {

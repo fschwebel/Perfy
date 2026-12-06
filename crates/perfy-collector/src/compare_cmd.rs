@@ -2,7 +2,8 @@
 //! `perfy_analyze::compare` from what the store holds, read-only.
 //!
 //! - Units: with a label, the `perfy run` runs of that label (a stop mark with its result, paired with the
-//!   latest start mark of the same label before it; without one the run starts `wall time` before its stop);
+//!   latest start mark of the same label before it; without one the run starts `wall time` before its stop, but not
+//!   before the day before the window, where start marks are looked for: R476-B1);
 //!   otherwise the workload sessions overlapping the window, of one workload when one is given. A unit whose time
 //!   falls in both windows (a session or a run across the boundary of a change, or in the overlap of two windows)
 //!   cannot tell one side from the other: it is left out of both and named in a "not checked" line (item 453;
@@ -10,7 +11,7 @@
 //! - Per unit: the session's frame rates (GAME), the run's wall and CPU times, the unit length, and the means
 //!   of `cpu.tctl`, the discrete GPU's `gpu.temp` and `cpu.power.package` over the unit; its limiter seconds
 //!   and coverage from the per-second records (labelled seconds over the unit's length) and its classifier
-//!   versions.
+//!   versions. Both are read in 4 h pieces, the job's interrupt checked between two (R476-B1).
 //! - Per side: the workload mix of its units: the labelled seconds per workload of every unit compared (ACTIVE
 //!   seconds with a stored label, from the per-second records read for the limiters), so that the mix check
 //!   compares what is compared. The mix of every labelled second of the window called one Gaming session
@@ -379,8 +380,9 @@ pub fn around(at: Timestamp, days: i64, now: Timestamp) -> [(Timestamp, Timestam
     [(before, at), (at, after)]
 }
 
-/// The series a unit's means are read from.
+/// The series a unit's means are read from, and the catalogue its per-second records are read with.
 struct Sources<'a> {
+    entries: &'a [SeriesEntry],
     cpu_temp: Vec<&'a SeriesEntry>,
     gpu_temp: Vec<&'a SeriesEntry>,
     cpu_power: Vec<&'a SeriesEntry>,
@@ -401,6 +403,7 @@ impl<'a> Sources<'a> {
                 .collect::<Vec<_>>()
         };
         Sources {
+            entries,
             cpu_temp: of("cpu.tctl"),
             gpu_temp: of("gpu.temp")
                 .into_iter()
@@ -417,6 +420,32 @@ impl<'a> Sources<'a> {
     }
 }
 
+/// The span a unit's samples and per-second records are read in (R476-B1): one raw block of 4 h, on the UTC block
+/// grid, so that a unit as long as a compare window holds one piece's points at a time, and the job's interrupt is
+/// checked between two pieces.
+const PIECE_US: i64 = 4 * 3600 * SECOND_US;
+
+/// `[from, to)` in pieces of at most [`PIECE_US`] that end on the UTC block grid; none when `to <= from`.
+fn pieces(from: Timestamp, to: Timestamp) -> impl Iterator<Item = (Timestamp, Timestamp)> {
+    let end = to.micros();
+    let mut a = from.micros();
+    std::iter::from_fn(move || {
+        if a >= end {
+            return None;
+        }
+        let next = a
+            .div_euclid(PIECE_US)
+            .saturating_add(1)
+            .saturating_mul(PIECE_US)
+            .min(end);
+        // A grid step that cannot move (at the end of the time range) ends the pieces there.
+        let b = if next > a { next } else { end };
+        let piece = (Timestamp::from_micros(a), Timestamp::from_micros(b));
+        a = b;
+        Some(piece)
+    })
+}
+
 fn mean_of(
     view: &StoreView,
     series: &[&SeriesEntry],
@@ -425,14 +454,13 @@ fn mean_of(
 ) -> Result<Option<f64>, String> {
     let (mut sum, mut n) = (0.0, 0u64);
     for e in series {
-        for p in view
-            .read_series(e.id, from, to)
-            .map_err(ctx("read"))?
-            .points
-        {
-            if let Some(v) = p.usable().filter(|v| v.is_finite()) {
-                sum += v;
-                n += 1;
+        for (a, b) in pieces(from, to) {
+            crate::advice_cmd::checkpoint()?;
+            for p in view.read_series(e.id, a, b).map_err(ctx("read"))?.points {
+                if let Some(v) = p.usable().filter(|v| v.is_finite()) {
+                    sum += v;
+                    n += 1;
+                }
             }
         }
     }
@@ -459,31 +487,37 @@ fn complete(
     }
     let length = (u.end.micros_since(u.start) / SECOND_US).max(1);
     u.values.push((Metric::Duration, length as f64));
-    let labels = crate::timeline::stored(view, u.start, u.end)?;
     let mut limiters: BTreeMap<String, u64> = BTreeMap::new();
     let mut versions = BTreeSet::new();
-    let mut active = 0u64;
-    for l in &labels {
-        // H4-03: the version of the rules that labelled this second's workload, not the build's raise count.
-        versions.extend(l.version.map(|v| rules_version(v, l.workload, reached)));
-        if l.state.is_none_or(|s| s == State::Idle) {
-            continue;
-        }
-        active += 1;
-        if let Some(w) = l.workload {
-            let n = mix.entry(w.code()).or_default();
-            *n = n.saturating_add(1);
-        }
-        if let Some(d) = l.dominant() {
-            let r = names.resource(d.kind, d.entity.as_str());
-            *limiters
-                .entry(perfy_analyze::advice::workload_rules::resource_text(&r))
-                .or_default() += 1;
+    let (mut active, mut labelled) = (0u64, 0u64);
+    // R476-B1: piece by piece, so that the records of one piece are held at a time.
+    for (a, b) in pieces(u.start, u.end) {
+        crate::advice_cmd::checkpoint()?;
+        let labels = crate::timeline::stored_in(view, sources.entries, a, b)?;
+        labelled = labelled.saturating_add(labels.len() as u64);
+        for l in &labels {
+            // H4-03: the version of the rules that labelled this second's workload, not the build's raise count.
+            versions.extend(l.version.map(|v| rules_version(v, l.workload, reached)));
+            if l.state.is_none_or(|s| s == State::Idle) {
+                continue;
+            }
+            active += 1;
+            if let Some(w) = l.workload {
+                let n = mix.entry(w.code()).or_default();
+                *n = n.saturating_add(1);
+            }
+            if let Some(d) = l.dominant() {
+                let r = names.resource(d.kind, d.entity.as_str());
+                let n = limiters
+                    .entry(perfy_analyze::advice::workload_rules::resource_text(&r))
+                    .or_default();
+                *n = n.saturating_add(1);
+            }
         }
     }
     u.limiters = limiters.into_iter().collect();
     u.seconds = active;
-    u.coverage = Some((labels.len() as f64 / length as f64).min(1.0));
+    u.coverage = Some((labelled as f64 / length as f64).min(1.0));
     u.versions = versions.into_iter().collect();
     Ok(())
 }
@@ -496,12 +530,8 @@ fn runs(
     to: Timestamp,
 ) -> Result<Vec<Unit>, String> {
     // Start marks may precede the window; read a day before it.
-    let events = view
-        .events(
-            Timestamp::from_micros(from.micros().saturating_sub(DAY_US)),
-            to,
-        )
-        .map_err(ctx("events"))?;
+    let lookback = Timestamp::from_micros(from.micros().saturating_sub(DAY_US));
+    let events = view.events(lookback, to).map_err(ctx("events"))?;
     let mut last_start: Option<Timestamp> = None;
     let mut out = Vec::new();
     for e in events {
@@ -528,9 +558,12 @@ fn runs(
             continue;
         }
         let wall = i64::try_from(r.wall_us).unwrap_or(i64::MAX);
-        let start = last_start
-            .filter(|s| *s <= ts)
-            .unwrap_or_else(|| Timestamp::from_micros(ts.micros().saturating_sub(wall)));
+        // R476-B1: a run without its start mark starts its wall time before its stop, but not before the day
+        // before the window, where the start marks are looked for: `wall_us` is the client's value, and it set
+        // the extent of the unit's reads. Its wall time is still the one it reported.
+        let start = last_start.filter(|s| *s <= ts).unwrap_or_else(|| {
+            Timestamp::from_micros(ts.micros().saturating_sub(wall).max(lookback.micros()))
+        });
         last_start = None;
         let mut values = vec![(Metric::WallTime, r.wall_us as f64 / 1e6)];
         if let Some(c) = r.cpu_us {

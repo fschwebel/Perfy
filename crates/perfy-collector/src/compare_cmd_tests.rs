@@ -810,3 +810,99 @@ fn several_units_left_out_are_counted_and_three_named() {
     );
     assert_eq!(left_out_line(&[]), None);
 }
+
+/// R476-B1 (BC-66): a stop mark's wall time is the client's value; a run without its start mark starts at most a day
+/// before the window, where start marks are looked for, whatever wall time it carries (`u64::MAX` here, as an earlier
+/// build stored it). Its unit's reads covered every stored sample before.
+#[test]
+fn a_run_without_its_start_mark_starts_at_most_a_day_before_the_window() {
+    let dir = TestDir::new("compare-long-run");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    let stop = Timestamp::from_secs(T0 + 10 * DAY);
+    w.record(Event::Mark {
+        ts: stop,
+        stop: true,
+        label: "long".to_owned(),
+        sid: "S-1-5-21-1-2-3-1001".to_owned(),
+        run: Some(RunRecord {
+            wall_us: u64::MAX,
+            exit_code: 0,
+            cpu_us: None,
+        }),
+        root: None,
+    });
+    w.stage().expect("stage");
+    drop(w);
+    let view = StoreView::open(&db).expect("view");
+    let window = (
+        Timestamp::from_secs(T0 + 9 * DAY),
+        Timestamp::from_secs(T0 + 11 * DAY),
+    );
+    let units = runs(&view, "long", window.0, window.1).expect("runs");
+    assert_eq!(
+        units.iter().map(|u| (u.start, u.end)).collect::<Vec<_>>(),
+        [(Timestamp::from_secs(T0 + 8 * DAY), stop)]
+    );
+}
+
+/// R476-B1: the pieces of a span cover it once, in order, each within one 4 h block of the UTC grid; an empty span
+/// has none, and a span at the end of the time range ends.
+#[test]
+fn pieces_cover_a_span_once_within_the_block_grid() {
+    let from = Timestamp::from_micros(PIECE_US / 2 + 7);
+    let to = Timestamp::from_micros(3 * PIECE_US + 11);
+    let p: Vec<(Timestamp, Timestamp)> = pieces(from, to).collect();
+    let joined = p.windows(2).all(|w| w[0].1 == w[1].0);
+    let within = p.iter().all(|(a, b)| {
+        a < b && a.micros().div_euclid(PIECE_US) == (b.micros() - 1).div_euclid(PIECE_US)
+    });
+    let edge = pieces(
+        Timestamp::from_micros(i64::MAX - 5),
+        Timestamp::from_micros(i64::MAX),
+    )
+    .count();
+    assert_eq!(
+        (
+            p.first().map(|x| x.0),
+            p.last().map(|x| x.1),
+            p.len(),
+            joined,
+            within,
+            pieces(to, from).count(),
+            edge
+        ),
+        (Some(from), Some(to), 4, true, true, 0, 1)
+    );
+}
+
+/// R476-B1: a unit read in 4 h pieces gets the labelled and ACTIVE seconds of one read over its whole span.
+#[test]
+fn a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts() {
+    let dir = TestDir::new("compare-pieces");
+    let db = store(&dir);
+    let view = StoreView::open(&db).expect("view");
+    let entries = view.series().expect("catalogue");
+    let facts = MachineFacts::default();
+    let names = Names::from_facts(facts.clone(), &entries);
+    let sources = Sources::new(&entries, &facts);
+    // Day 0 at 08:00 to day 1 at 17:00: four builds, across several 4 h blocks.
+    let mut u = unit_over(8 * 3600, DAY + 17 * 3600);
+    let mut mix = BTreeMap::new();
+    complete(&view, (&names, &sources), Reached::ALL, &mut u, &mut mix).expect("complete");
+    let labels = crate::timeline::stored(&view, u.start, u.end).expect("labels");
+    let active = labels
+        .iter()
+        .filter(|l| l.state.is_some_and(|s| s != State::Idle))
+        .count() as u64;
+    let length = (u.end.micros_since(u.start) / SECOND_US) as f64;
+    assert!(active > 0 && pieces(u.start, u.end).count() > 2);
+    assert_eq!(
+        (u.seconds, u.coverage, mix.values().sum::<u64>() <= active),
+        (active, Some((labels.len() as f64 / length).min(1.0)), true)
+    );
+}
