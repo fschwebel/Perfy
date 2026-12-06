@@ -1889,7 +1889,8 @@ Rules per component:
   advice report: that one names the PC's programs (games and tools, with their shares of GPU time), and its redaction
   does not cover program names. The window builds the text on a worker thread from the answers it holds (no request to
   the service, so no wait), redacted, and creates a new file `perfy-hardware-report-<local date>-<hhmmss>.md` in
-  `%USERPROFILE%\Documents` (perfy-win has no known-folder lookup; refused inside Program Files, ProgramData or the
+  the Documents folder Windows knows (`SHGetKnownFolderPath`, also when OneDrive moved it; else
+  `%USERPROFILE%\Documents`; refused inside Program Files, ProgramData or the
   Windows folder), `-2`, `-3`, ... when the name is taken, never overwriting (`perfy_win::outfile::write_new`). It
   refuses while the service is not connected. The line under the button reads "Writing the report", then "Saved to
   Documents\perfy-hardware-report-....md" with "Open the folder" (Explorer with the file selected), or why it was not

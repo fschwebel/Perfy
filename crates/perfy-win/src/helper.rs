@@ -591,6 +591,61 @@ pub fn open_url(url: &str) -> Result<()> {
     }
 }
 
+/// The signed-in user's Documents folder as Windows knows it (`SHGetKnownFolderPath(FOLDERID_Documents)`): where
+/// Explorer's Documents is, also when it was moved (OneDrive's folder backup moves it to `...\OneDrive\Documents`,
+/// and `%USERPROFILE%\Documents` then does not exist; item 447). The window's "Save the report" writes there.
+/// The path is not checked for existence (`KF_FLAG_DONT_VERIFY`): it may name a network share (Folder
+/// Redirection), which the caller checks before touching it (BC-74).
+pub fn documents_folder() -> Result<String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Documents, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    };
+    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: the GUID is a static constant; a null token means the current user; `path` receives a buffer that
+    // the function allocates with the COM allocator (also on failure, possibly null), freed below in every case.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Documents,
+            // Security review of item 447 (F1): no check that the folder exists, which would reach a
+            // Documents folder redirected to a network share before the caller's network-path check.
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut path,
+        )
+    };
+    let text = if hr >= 0 && !path.is_null() {
+        // The longest Windows path, in UTF-16 units: the scan for the NUL never goes past it.
+        const MAX_UNITS: usize = 32_767;
+        let mut len = 0usize;
+        while len < MAX_UNITS {
+            // SAFETY: on success `path` is a NUL-terminated UTF-16 string, and no unit before `len` was its NUL, so
+            // `len` is at or before the NUL: inside the buffer.
+            let at = unsafe { path.add(len) };
+            // SAFETY: `at` points to an initialised unit of that buffer.
+            if unsafe { *at } == 0 {
+                break;
+            }
+            len = len.saturating_add(1);
+        }
+        // SAFETY: the `len` units from `path` were just read: initialised and before the NUL.
+        let units = unsafe { std::slice::from_raw_parts(path, len) };
+        Some(String::from_utf16_lossy(units))
+    } else {
+        None
+    };
+    // SAFETY: `path` came from SHGetKnownFolderPath (or is null, which CoTaskMemFree accepts); freed once.
+    unsafe { CoTaskMemFree(path.cast()) };
+    match text {
+        Some(t) if !t.is_empty() => Ok(t),
+        Some(_) => Err(Error::Unsupported {
+            api: "SHGetKnownFolderPath",
+            what: "an empty Documents path",
+        }),
+        None => Err(Error::hr("SHGetKnownFolderPath", hr)),
+    }
+}
+
 /// The working folder of a program that [`start_program`] creates: with `cwd` `None`, the Windows folder that
 /// `windows` returns (its error stops the start); with `Some`, the folder that holds `exe` (the text of `exe` before
 /// its last separator, a drive root with its separator), which `cwd` must name: the same text but for ASCII case and
@@ -1330,6 +1385,15 @@ pub fn job_membership() -> Result<JobMembership> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// Item 447: the signed-in user's Documents folder as Windows knows it is an existing absolute folder (moved or
+    /// not), the folder "Save the report" writes to.
+    #[test]
+    fn os_the_documents_folder_is_an_existing_absolute_folder() {
+        let dir = documents_folder().expect("a Documents folder");
+        assert!(crate::netpath::classify(&dir).is_ok(), "{dir}");
+        assert!(std::path::Path::new(&dir).is_dir(), "{dir}");
+    }
 
     fn cmd() -> String {
         format!(

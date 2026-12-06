@@ -135,14 +135,17 @@ pub fn save_new(
     ))
 }
 
-/// The user's Documents folder: `%USERPROFILE%\Documents` (perfy-win has no known-folder lookup), refused when it
-/// lies in Program Files, ProgramData or the Windows folder (a window started as a service account) or does not
-/// exist. The Windows folder is the one the system names (`GetSystemWindowsDirectoryW`), not the `SystemRoot`
+/// The user's Documents folder as Windows knows it (`perfy_win::helper::documents_folder`; item 447: it was
+/// `%USERPROFILE%\Documents`, which does not exist once OneDrive's folder backup has moved Documents), else
+/// `%USERPROFILE%\Documents`; refused when it lies in Program Files, ProgramData or the Windows folder (a window
+/// started as a service account) or does not exist. The Windows folder is the one the system names (`GetSystemWindowsDirectoryW`), not the `SystemRoot`
 /// variable (BC-74, N4-PRIV-03). The error names no user folder.
 pub fn documents_dir() -> Result<String, String> {
-    let profile = std::env::var("USERPROFILE")
-        .map_err(|_| "the user folder is not known (USERPROFILE is not set)".to_owned())?;
-    let dir = format!("{}\\Documents", profile.trim_end_matches('\\'));
+    let dir = local_documents(
+        perfy_win::helper::documents_folder().ok(),
+        std::env::var("USERPROFILE").ok(),
+        &|d| perfy_win::netpath::check(d).is_ok(),
+    )?;
     let lower = dir.to_ascii_lowercase();
     let folders = [
         ("ProgramFiles", std::env::var("ProgramFiles").ok()),
@@ -164,6 +167,28 @@ pub fn documents_dir() -> Result<String, String> {
         return Err("there is no Documents folder in the user folder".to_owned());
     }
     Ok(dir)
+}
+
+/// The Documents folder to write to, before it is touched: the one Windows knows when it is a local drive path,
+/// else `<profile>\Documents` when that is local; never a network path (security review of item 447, F1: a
+/// Documents folder redirected to a share was probed before any network-path check, BC-74). `local` is
+/// `netpath::check`. Pure.
+fn local_documents(
+    known: Option<String>,
+    profile: Option<String>,
+    local: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    if let Some(k) = known.filter(|k| local(k)) {
+        return Ok(k);
+    }
+    let profile = profile
+        .ok_or_else(|| "the user folder is not known (USERPROFILE is not set)".to_owned())?;
+    let fallback = format!("{}\\Documents", profile.trim_end_matches('\\'));
+    if local(&fallback) {
+        Ok(fallback)
+    } else {
+        Err("the Documents folder is on the network; Perfy writes the report to a local folder only".to_owned())
+    }
 }
 
 /// What an answer the window has not received yet says in the report.
@@ -305,6 +330,31 @@ pub fn show(app: &mut App, saved: &SavedReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security review of item 447 (F1): the Documents folder Windows knows is used when it is local; one redirected
+    /// to a network share falls back to the profile's Documents when that is local, and is refused otherwise; no
+    /// network path is returned.
+    #[test]
+    fn the_documents_folder_is_never_a_network_path() {
+        let local = |d: &str| !d.starts_with(r"\\") && !d.starts_with("Z:");
+        let docs = |known: Option<&str>, profile: Option<&str>| {
+            local_documents(known.map(str::to_owned), profile.map(str::to_owned), &local)
+        };
+        assert_eq!(
+            docs(Some(r"C:\Users\u\OneDrive\Documents"), Some(r"C:\Users\u")),
+            Ok(r"C:\Users\u\OneDrive\Documents".to_owned())
+        );
+        assert_eq!(
+            docs(Some(r"\\server\users\u\Documents"), Some(r"C:\Users\u\")),
+            Ok(r"C:\Users\u\Documents".to_owned())
+        );
+        assert_eq!(
+            docs(None, Some(r"C:\Users\u")),
+            Ok(r"C:\Users\u\Documents".to_owned())
+        );
+        assert!(docs(Some(r"\\server\users\u\Documents"), Some(r"Z:\u")).is_err());
+        assert!(docs(None, None).is_err());
+    }
 
     /// The name is the local date and time, to the second.
     #[test]
