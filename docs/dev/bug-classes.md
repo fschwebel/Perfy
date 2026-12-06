@@ -9113,6 +9113,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `Ctx::discrete_gpu` (`advice/workload_rules.rs`) should take the card the rollups name as limited on two discrete
     cards; open (N4-ANL-11): `rules::gpu_vendor` with two discrete cards of different vendors (no wrong text found,
     every upscaling step names FSR); the window's `primary_gpu` is another crate's.
+  - 2026-12-06 (item 466): `perfy-analyze` `advice/workload_rules.rs` `display`, `display_max_hz`, `vrr_range` and
+    the GAME items' evidence read `display.0.*`, the primary display, for the display a game ran on: with a 144 Hz
+    primary and the game on a 60 Hz monitor, GAME.display set 144 Hz (fixed: the agent's `session.display.index`,
+    `refresh::GameRate::display`, `display.0` only without an index below `display.count`). Open (row 482): the
+    classifier's `Inventory::display_of` (`inventory.rs`; `mapper.rs` `MachineFacts` reads `display.0.mode` and
+    `display.0.vrr`) for the CAPPED tests' VRR flag and preferred-mode fallback. Search:
+    `rg -n 'display\.0\.|"display\.\{' crates`.
+
 
 ### BC-2641 A summary that counts one set of records and dates it with another
 
@@ -17314,8 +17322,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-agent` `sources::tests`
   `a_volume_whose_read_failed_keeps_its_last_value_and_the_others_theirs`.
 - **Instances**: 2026-12-06 (item 460): the BitLocker read (fixed). Checked, not affected: the PDH providers'
-  counter setup (cpu, disk, memory: fixed system counters, all needed; the page-file counter is row 465);
+  counter setup (cpu, disk, memory: fixed system counters, all needed);
   `power_mode`'s series descriptions (static); the store's row reads (one query each).
+  - 2026-12-06 (item 465): the memory source's page-file counter, added as mandatory: without a page file the
+    whole source was Unavailable (fixed: optional, its series described once a page file was read); test
+    `providers::memory::tests::without_the_paging_file_object_the_other_memory_series_sample`.
+  - 2026-12-06 (item 472): the PawnIO helper's start ended on any bus's detection error, so a bus that kept
+    failing stopped the others at every start and Resume (fixed: the error is that bus's first failed cycle);
+    test `pawnio_helper_tests::a_bus_that_fails_at_the_start_leaves_the_others_reading`.
 
 ### BC-3265 Data dropped at a hand-over without a count
 
@@ -17390,3 +17404,54 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   length of every episode when the read ones were at 0 s (fixed: only the episodes not read count by their
   length; `x_nvme_counts_by_length_only_the_episodes_not_read`). Left: X.nvme's temperature peak, a maximum over
   the episodes read, is worded "in those episodes"; it can only understate the peak.
+
+### BC-3269 A reaction wired to one of two paths that deliver the same event
+
+- **Class**: one host learns of an event from its own OS notification and another from a command or control (the
+  console host's suspend and resume notification, the service's SCM power event), and a reaction is attached to the
+  notification's callback only, so the other host never runs it.
+- **Seen in**: item 462 (review 447, C-01, 2026-12-06): the inventory snapshot at resume was requested in
+  `runtime::start`'s `os_power` callback; the service's `HostCommand::Resume` sent only `RuntimeEvent::Resume`.
+- **Search**: for each notification a host registers (`SuspendResumeNotification`, `DeviceInterfaceNotification`,
+  the agent's session events), list what its callback does and compare it with the command or control arm that
+  delivers the same event on the other host (`host.rs` `HostCommand` arms, `service::command_for`, the broker's
+  `Controls`).
+- **Prevention**: the reaction is reached from the place both paths meet (the host's command arm, the runtime
+  event), or both callbacks call one function.
+- **Regression test**: `perfy-collector` `service::tests::the_service_takes_an_inventory_snapshot_after_a_resume`.
+- **Instances**: 2026-12-06 (item 462): the inventory snapshot at resume (fixed). Checked, not affected: suspend
+  (both paths flush through `send_and_wait`), device changes (registered by both hosts), the broker's resume (the
+  console line and the SCM control both reach `resume`).
+
+### BC-3270 Duplicate reports told apart by the reporter's role or by the size of what they report
+
+- **Class**: several reporters see the same event and the receiver keeps one report by a rule on who reports
+  (only the fast lane) or on what is reported (the same size within the hour): a second reporter in that role (a
+  revived provider's own fast lane) gets through, and a genuine second event of the same size is dropped.
+- **Seen in**: item 464 (review 447, D2-03, 2026-12-06): `Supervisor::time_step` in perfy-collect.
+- **Search**: `rg -n "repeated|last_step|== Lane::Fast|!= Lane::Fast" crates/perfy-collect crates/perfy-collector
+  crates/perfy-store`; for each receiver that drops a report as a repeat, can the role be held twice, and can two
+  genuine events look alike?
+- **Prevention**: identify the event by what it changed (for a clock step, the relation between the wall clock
+  and QPC since the last report), not by who reports it or by its size.
+- **Regression test**: `perfy-collect`
+  `runtime::tests::faults::a_clock_step_seen_by_a_revived_lane_is_reported_once_and_a_second_one_too`.
+- **Instances**: 2026-12-06 (item 464): the wall-clock step (fixed). Checked, not affected: the fast-lane restart
+  (needs members left, which a revived lane of one provider never has), the store writer's per-group step events.
+
+### BC-3271 A fact carried only in a status detail that the relay drops
+
+- **Class**: a child process reports a fact in the detail of a status whose relay keeps only the state (the
+  broker's supervisor relays the PawnIO helper's Running without its detail), so the fact reaches no event, log or
+  window, and shows only through its effects.
+- **Seen in**: item 473 (review R452, F3, 2026-12-06): a bus the PawnIO helper held after its failed cycles showed
+  only as its series turning SOURCE_ERROR; the devices line sent with the hold was neither published nor written.
+- **Search**: `rg -n "detail" crates/perfy-broker/src/broker/supervisor.rs crates/perfy-broker/src/broker/pawnio_helper.rs`;
+  for each status a helper sends with a detail, does the relay keep it, and is the fact written anywhere else?
+- **Prevention**: such a fact gets an event of its own, recognised by an exact bounded shape and within a budget of
+  its own (event 4 for the chip IDs, event 5 `notice::id::BUS_HELD` for a held bus).
+- **Regression test**: `perfy-broker` `supervisor_pawnio_tests`
+  `a_held_bus_line_is_one_event_of_its_own_and_no_state`; `pawnio_helper_tests`
+  `each_held_bus_is_named_once_the_status_bucket_is_full_again`.
+- **Instances**: 2026-12-06 (item 473): the held bus (fixed). Earlier, the same need gave the chip IDs line its
+  event 4 (`supervisor::chip_ids`).
