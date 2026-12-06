@@ -297,13 +297,17 @@ pub fn ac_power(
     else {
         return Ok(None);
     };
+    // Item 447 (BC-3255): a sample stands for its source's period (5 s for `battery`), not one second; counted
+    // as one, every duration was a fifth of the real one and the one-hour minimum was in effect five hours.
+    let per = perfy_model::metrics::slow_period_us(&e.source)
+        .map_or(1, |us| u64::try_from(us / 1_000_000).unwrap_or(1).max(1));
     let mut ac = AcPower::default();
     for (from, to) in days(now) {
         for (_, v) in read(view, e, from, to)? {
             if v == 1.0 {
-                ac.on_ac_seconds = ac.on_ac_seconds.saturating_add(1);
+                ac.on_ac_seconds = ac.on_ac_seconds.saturating_add(per);
             } else if v == 0.0 {
-                ac.on_battery_seconds = ac.on_battery_seconds.saturating_add(1);
+                ac.on_battery_seconds = ac.on_battery_seconds.saturating_add(per);
             }
         }
     }

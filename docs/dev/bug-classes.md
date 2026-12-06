@@ -17129,3 +17129,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   "…" and "−" before the seconds).
 - **Instances**: 2026-12-06 (item 447): `timeline::trace_local` (fixed). Checked, not affected: the other
   character searches of the window and the agent slice at the found character's start.
+
+### BC-3255 A sample of a slow source counted as one second
+
+- **Class**: a duration is computed by counting a series' samples, as if each stood for one second, while the
+  source writes one sample every few seconds (`perfy_model::metrics::SLOW_SOURCES`); every duration is then a
+  fraction of the real one, and any minimum in seconds is in effect several times larger.
+- **Seen in**: item 447 (code review 2026-12-06): D13's power source (`perfy-collector` `advice_cpu::ac_power`)
+  counted the 5 s `power.ac` samples of the `battery` source as seconds: a laptop's 10 h on battery read 2 h, and the
+  one-hour minimum of recorded time was five hours. The test fixture wrote `power.ac` once a second, which hid it.
+- **Search**: `rg -n "saturating_add\(1\)|\+= 1" crates/perfy-collector/src/advice_*.rs crates/perfy-collector/src/workload_cmd.rs`
+  where the loop walks a series' points; check the series' source against `SLOW_SOURCES` (battery, nvme, ata,
+  volume, pdh-tz, ...). Fixtures register a slow source's series in a group of its own period.
+- **Prevention**: weight each sample by its source's period (`metrics::slow_period_us`), or by the time to the next
+  sample capped at the hold time, as `workload_cmd::game_seconds` does.
+- **Regression test**: `perfy-collector` `advice_cpu::tests` `the_power_source_counts_seconds_on_ac_and_on_battery`
+  with `power.ac` in a 5 s group (failed: 60 s on AC and 120 s on battery instead of 300 s and 600 s).
+- **Instances**: 2026-12-06 (item 447): D13's power source (fixed). Checked, not affected: the counters of
+  `advice_cmd` (parked logical processors, memory pressure) read 1 s series.

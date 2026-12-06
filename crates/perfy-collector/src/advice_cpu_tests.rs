@@ -23,6 +23,8 @@ const NOW: i64 = DAY0 + 6 * DAY_S + 12 * H;
 const DISCRETE: &str = r"PCI\VEN_1002&DEV_7550&SUBSYS_1&REV_C0\4&1&0&0";
 const INTEGRATED: &str = r"PCI\VEN_1002&DEV_13C0&SUBSYS_1&REV_C1\4&2&0&0";
 const FAST: GroupId = GroupId(1);
+/// The battery source's group: one sample every 5 s, as `perfy_model::metrics::slow_period_us` gives it.
+const BATTERY: GroupId = GroupId(5);
 
 /// A Ryzen with integrated graphics reserving 2 GiB next to a discrete card, or an Intel i9-13900K without them.
 fn inventory(intel: bool) -> Vec<(&'static str, &'static str)> {
@@ -75,6 +77,8 @@ impl Fixture {
         w.record_inventory(&Snapshot::new(since, items).expect("snapshot"))
             .expect("inventory");
         w.register_group(FAST, "1s", 1_000_000).expect("group");
+        w.register_group(BATTERY, "5s", 5_000_000)
+            .expect("battery group");
         let gl = LABEL_GROUP.id;
         w.register_group(gl, LABEL_GROUP.name, LABEL_GROUP.period_us)
             .expect("label group");
@@ -95,7 +99,7 @@ impl Fixture {
         ]
         .map(|m| reg(m, package.clone(), "pawnio", FAST));
         let ivideo = reg("gpu.util.video_codec", gpu(INTEGRATED), "pdh", FAST);
-        let ac = reg("power.ac", EntityKey::system(), "battery", FAST);
+        let ac = reg("power.ac", EntityKey::system(), "battery", BATTERY);
         Fixture {
             w,
             state,
@@ -121,11 +125,12 @@ impl Fixture {
         self
     }
 
-    /// 249: `seconds` seconds from `start` with `power.ac` at `ac` (1 on AC power, 0 on battery).
+    /// 249: `seconds` seconds from `start` with `power.ac` at `ac` (1 on AC power, 0 on battery), one sample
+    /// every 5 s as the battery source writes it (item 447: the fixture wrote one a second, which hid BC-3255).
     fn power_source(mut self, start: i64, seconds: i64, ac: f64) -> Self {
-        for t in start..start + seconds {
+        for t in (start..start + seconds).step_by(5) {
             let id = self.ac;
-            self.put(FAST, t, &[(id, ac)]);
+            self.put(BATTERY, t, &[(id, ac)]);
         }
         self
     }
