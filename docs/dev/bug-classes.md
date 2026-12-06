@@ -17035,3 +17035,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (failed with the old rule: 0 changes for the return).
 - **Instances**: 2026-12-06 (item 447): the inventory store's indexed-key rule (fixed). Checked, not affected: the
   key-without-index rule (`new_key`, already read against every stored snapshot), the process provider's baselines.
+
+### BC-3252 What a peer holds inferred from local state that another path cleared
+
+- **Class**: a component decides whether to undo something it sent to a peer (withdraw a declaration, release a
+  claim) from its own current state, while another path cleared that state without the undo; the undo is then
+  skipped and the peer keeps the stale grant.
+- **Seen in**: item 447 (code review 2026-12-06): the agent's GPU sources (`perfy-agent` `gpu.rs`, `nvidia.rs`)
+  withdrew their GPU declaration in `close` only when a session was still open; a failed read, a GPU-list change
+  or a resume dropped the session with `open = None`, so when the reopen was refused nothing was withdrawn and the
+  collector kept the GPUs' series as supported, written stale every second, while the source was Unavailable.
+- **Search**: `rg -n "\.take\(\)\.is_some\(\) \|\||= None;" crates --type rust`; for each state that a message to
+  a peer depends on: is there a path that clears it without sending the matching message?
+- **Prevention**: keep a flag of what the peer was told (`gpus_declared`), set where the message is sent and
+  cleared where the undo is sent; decide the undo from that flag.
+- **Regression test**: `perfy-agent` `gpu::tests` and `nvidia::tests`
+  `a_refused_reopen_after_a_dropped_session_withdraws_the_declaration` (the AMD one failed without the flag).
+- **Instances**: 2026-12-06 (item 447): both agent GPU sources (fixed). Checked, not affected: the cooler source
+  (it declares nothing: it sends samples and its status only).

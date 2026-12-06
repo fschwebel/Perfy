@@ -188,6 +188,11 @@ pub struct NvidiaSource {
     status: SourceStatus,
     sent_status: Option<SourceStatus>,
     declared: bool,
+    /// The last declaration sent on this connection names GPUs. A session dropped without [`Self::close`] (a
+    /// failed read, a GPU-list change, a resume) leaves that declaration in force until the reopen; when the
+    /// reopen is refused, `close` must still withdraw it (item 447: the collector kept describing the GPUs'
+    /// series as supported and wrote them stale every second while the source was Unavailable).
+    gpus_declared: bool,
     next_open: Instant,
     next_read: Instant,
     next_audit: Instant,
@@ -214,6 +219,7 @@ impl NvidiaSource {
             },
             sent_status: None,
             declared: false,
+            gpus_declared: false,
             next_open: now,
             next_read: now,
             next_audit: now + AUDIT_EVERY,
@@ -265,9 +271,10 @@ impl NvidiaSource {
     }
 
     fn close(&mut self, out: &mut Vec<AgentMessage>) {
-        if self.open.take().is_some() || !self.declared {
+        if self.open.take().is_some() || self.gpus_declared || !self.declared {
             out.push(AgentMessage::Gpus(Vec::new()));
             self.declared = true;
+            self.gpus_declared = false;
         }
     }
 
@@ -302,6 +309,7 @@ impl NvidiaSource {
                 let (decls, slots) = declare(&gpus);
                 out.push(AgentMessage::Gpus(decls.clone()));
                 self.declared = true;
+                self.gpus_declared = !decls.is_empty();
                 self.status = SourceStatus::Ok;
                 self.next_read = now;
                 self.open = Some(Open {
@@ -381,6 +389,7 @@ impl Source for NvidiaSource {
         {
             out.push(AgentMessage::Gpus(open.decls.clone()));
             self.declared = true;
+            self.gpus_declared = !open.decls.is_empty();
         }
         self.audit_if_due(now, out);
         if self.sent_status.as_ref() != Some(&self.status) {
@@ -423,6 +432,7 @@ impl Source for NvidiaSource {
     fn connected(&mut self) {
         self.sent_status = None;
         self.declared = false;
+        self.gpus_declared = false;
     }
 
     fn configure(&mut self, settings: &Configure) {
@@ -772,6 +782,43 @@ mod tests {
             (out, &source.status, source.next_due(t)),
             (Vec::new(), &status, Some(t + RETRY_REFUSED)),
             "an early poll tries nothing"
+        );
+    }
+
+    /// Item 447: a session dropped after its GPUs were declared (a failed read, a resume) and a reopen that is
+    /// refused withdraws the declaration; before, `close` sent nothing once `open` was gone.
+    #[test]
+    fn a_refused_reopen_after_a_dropped_session_withdraws_the_declaration() {
+        let mut source = NvidiaSource::new(
+            Options {
+                system32: r"C:\nowhere".to_owned(),
+                program_files: None,
+                install_dir: String::new(),
+            },
+            Arc::new(AtomicBool::new(false)),
+            crate::logging::logger(None),
+        );
+        source.configure(&Configure {
+            gpu: true,
+            gpu_interval_ms: 1000,
+        });
+        source.declared = true;
+        source.gpus_declared = true;
+        source.sent_status = Some(SourceStatus::Ok);
+        let now = Instant::now();
+        source.next_open = now;
+        let mut out = Vec::new();
+        source.poll(now, &mut out);
+        assert!(
+            out.contains(&AgentMessage::Gpus(Vec::new())),
+            "the declaration is withdrawn: {out:?}"
+        );
+        let mut again = Vec::new();
+        source.next_open = now;
+        source.poll(now, &mut again);
+        assert!(
+            !again.contains(&AgentMessage::Gpus(Vec::new())),
+            "{again:?}"
         );
     }
 
