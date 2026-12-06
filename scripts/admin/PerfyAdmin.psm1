@@ -6145,10 +6145,11 @@ $script:PerfyDisabledMarks = [ordered]@{
 }
 
 # DEC-154, DEC-176 (3): what the re-enable step of each helper source clears, checks and waits for: the mark, the folder
-# setting and its pinned value, the result step names, and the pinned driver whose state the running judgement reads.
+# setting and its pinned value, the result step names, the pinned driver whose state the running judgement reads, and
+# the role (Get-PerfyHelperRole) of the helper process the broker must then run (R474-F1).
 $script:PerfyHelperReenable = [ordered]@{
-    pawnio = [ordered]@{ mark = 'PawnioDisabled'; dirValue = 'PawnioDir'; dirKey = 'pawnioDir'; dir = $script:PerfyPawnioDir; step = 'pawnio-reenable'; dirStep = 'pawnio-dir'; running = 'pawnio-helper-running'; driver = 'PawnIO'; firstStep = 'msi-upgrade-pawnio' }
-    rmsdk  = [ordered]@{ mark = 'RmsdkDisabled'; dirValue = 'RmsdkDir'; dirKey = 'rmsdkDir'; dir = $script:PerfyRmsdkDir; step = 'rmsdk-reenable'; dirStep = 'rmsdk-dir'; running = 'rmsdk-helper-running'; driver = $script:PerfyRmsdkDriverService; firstStep = 'msi-upgrade' }
+    pawnio = [ordered]@{ mark = 'PawnioDisabled'; dirValue = 'PawnioDir'; dirKey = 'pawnioDir'; dir = $script:PerfyPawnioDir; step = 'pawnio-reenable'; dirStep = 'pawnio-dir'; running = 'pawnio-helper-running'; driver = 'PawnIO'; firstStep = 'msi-upgrade-pawnio'; role = 'PawnioHelper' }
+    rmsdk  = [ordered]@{ mark = 'RmsdkDisabled'; dirValue = 'RmsdkDir'; dirKey = 'rmsdkDir'; dir = $script:PerfyRmsdkDir; step = 'rmsdk-reenable'; dirStep = 'rmsdk-dir'; running = 'rmsdk-helper-running'; driver = $script:PerfyRmsdkDriverService; firstStep = 'msi-upgrade'; role = 'Helper' }
 }
 
 function Get-PerfyDisabledMark {
@@ -6417,8 +6418,14 @@ function Invoke-PerfyHelperReenableStep {
     before, clearedAtUtc, evidence {pawnio, events, waitedSeconds} and after in -Result. -WhatIf deletes
     nothing and waits for nothing (a 'whatif' step records that). ADM-SR-01: a PawnIO stop the broker holds only in
     memory (Get-PerfyUnwrittenHoldProblem over -ReadHold, Get-PerfyBrokerHoldEvent) fails step unwritten-hold before
-    any delete. -ReadState, -ClearMark, -WaitEvidence, -ReadDriver and -ReadHold are the test seams (refused in an
-    elevated session).
+    any delete. R474-F1 (ADM-SR-07, BC-2862): the events are forgeable, so after them the broker's helpers are listed
+    and judged as msi-upgrade does (Invoke-PerfyHelperMitigationCheck under the running PerfyBroker process, steps
+    helper-mitigations-<id>): a helper the events show Running (Get-PerfyHelperExpectation; for PawnIO also when its
+    driver runs and the mark stays absent) must be listed with the source's role (PawnioHelper, Helper), or the
+    running step and helper-mitigations-<role> fail; readings.proven needs that process too (readings.helperListed).
+    -ReadState, -ClearMark, -WaitEvidence, -ReadDriver, -ReadHold, -ReadBroker (the broker's service runtime),
+    -ListHelpers, -ReadMitigation and -HelperSeconds (Invoke-PerfyHelperMitigationCheck's -List, -Mitigation and
+    -Seconds) are the test seams (refused in an elevated session).
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -6429,11 +6436,16 @@ function Invoke-PerfyHelperReenableStep {
         [scriptblock]$ClearMark,
         [scriptblock]$WaitEvidence,
         [scriptblock]$ReadDriver,
-        [scriptblock]$ReadHold
+        [scriptblock]$ReadHold,
+        [scriptblock]$ReadBroker,
+        [scriptblock]$ListHelpers,
+        [scriptblock]$ReadMitigation,
+        [ValidateRange(0, 120)][int]$HelperSeconds = $script:HelperListSeconds
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ReadState', 'ClearMark', 'WaitEvidence', 'ReadDriver', 'ReadHold'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ReadState', 'ClearMark', 'WaitEvidence', 'ReadDriver', 'ReadHold', 'ReadBroker', 'ListHelpers', 'ReadMitigation', 'HelperSeconds'
     if ($null -eq $ReadHold) { $ReadHold = { Get-PerfyBrokerHoldEvent } }
+    if ($null -eq $ReadBroker) { $ReadBroker = { Get-PerfyServiceRuntime -Name 'PerfyBroker' -SettleSeconds 0 } }
     # Review L2: ValidateSet ignores case, the comparisons downstream do not.
     $Source = $Source.ToLowerInvariant()
     $t = $script:PerfyHelperReenable[$Source]
@@ -6487,18 +6499,42 @@ function Invoke-PerfyHelperReenableStep {
     $Result.evidence.events = @($wait.events)
     $Result.evidence.waitedSeconds = [int]$wait.waitedSeconds
     $driver = & $ReadDriver
+    $after = & $ReadState
+    $Result.after = $after
     $problems = @(Get-PerfyHelperRunningProblem -Evidence $evidence -Driver $driver)
     # Review L1: with the driver not running the broker starts no helper; the step says the start is not proven.
     $runningDetail = if ($problems.Count -gt 0) { $problems -join '; ' }
     elseif (-not [bool]$evidence.running) { 'not proven: the ' + [string]$t.driver + ' driver is ' + $(if ([bool]$driver.exists) { [string]$driver.state } else { 'not installed' }) + ', so the broker starts no helper' }
     else { Get-PerfyHelperRunningDetail -Evidence $evidence }
     Add-PerfyStep -Result $Result -Name $t.running -Ok ($problems.Count -eq 0) -Detail $runningDetail
+    # R474-F1 (ADM-SR-07): the events alone are forgeable. The helper they show Running (and for PawnIO the helper its
+    # running driver implies while the mark stays absent, R25b-F01) must be a process of the running broker with the
+    # source's role, listed and judged after the events as in msi-upgrade.
+    $expectation = if ($Source -ceq 'pawnio') {
+        Get-PerfyHelperExpectation -Pawnio $evidence -PawnioConfigured:([string]$after[$t.dirKey] -ceq [string]$t.dir) -PawnioDriver $driver -PawnioDisabled:([bool]$after.disabledPresent)
+    }
+    else { Get-PerfyHelperExpectation -Rmsdk $evidence }
+    $broker = & $ReadBroker
+    $Result.broker = $broker
+    $brokerId = if (($null -ne $broker) -and [bool]$broker['exists']) { [int]$broker['processId'] } else { 0 }
+    $check = @{ Result = $Result; BrokerId = $brokerId; ExpectedRoles = [string[]]@($expectation.Keys); Reason = $expectation }
+    if ($null -ne $ListHelpers) { $check.List = $ListHelpers }
+    if ($null -ne $ReadMitigation) { $check.Mitigation = $ReadMitigation }
+    if ($PSBoundParameters.ContainsKey('HelperSeconds')) { $check.Seconds = $HelperSeconds }
+    Invoke-PerfyHelperMitigationCheck @check
+    $listed = @($Result['helperRoles']) -ccontains [string]$t.role
+    if ($expectation.Contains([string]$t.role) -and -not $listed) {
+        $step = @($Result.steps | Where-Object { [string]$_['name'] -ceq [string]$t.running })[0]
+        $step['ok'] = $false
+        $step['detail'] = [string]$step['detail'] + '; but no ' + [string]$t.role + ' process of the running broker was listed (step helper-mitigations-' + [string]$t.role + '), so the start rests on Application-log events alone, which interactive users can write (ADM-SR-07, R474-F1)'
+    }
     # Integration security review I5: whether a reading is proven, and the newest state when it is not; a Running state
-    # proves one only as confirmed by the wait (integration follow-up review SR-01; a wait without the field, none).
+    # proves one only as confirmed by the wait (integration follow-up review SR-01; a wait without the field, none) and,
+    # R474-F1, with a helper process of the source's role listed under the running broker.
     $confirmed = ($null -ne $wait.PSObject.Properties['confirmed']) -and [bool]$wait.confirmed
     $Result.readings = Get-PerfyReadingsProof -Evidence $evidence -Confirmed:$confirmed
-    $after = & $ReadState
-    $Result.after = $after
+    $Result.readings.helperListed = $listed
+    if (-not $listed) { $Result.readings.proven = $false }
     $afterOk = [bool]$after.keyExists -and (-not [bool]$after.disabledPresent) -and ([string]$after[$t.dirKey] -ceq [string]$t.dir)
     $afterDetail = if ([bool]$after.disabledPresent) { $t.mark + ' is set again: ' + [string]$after.disabledText } else { $t.mark + ' absent; ' + $t.dirValue + '=' + [string]$after[$t.dirKey] }
     Add-PerfyStep -Result $Result -Name 'settings-after' -Ok $afterOk -Detail $afterDetail
@@ -6517,7 +6553,11 @@ function Invoke-PerfyPawnioReenableStep {
         [scriptblock]$ClearMark,
         [scriptblock]$WaitEvidence,
         [scriptblock]$ReadDriver,
-        [scriptblock]$ReadHold
+        [scriptblock]$ReadHold,
+        [scriptblock]$ReadBroker,
+        [scriptblock]$ListHelpers,
+        [scriptblock]$ReadMitigation,
+        [ValidateRange(0, 120)][int]$HelperSeconds = $script:HelperListSeconds
     )
     Invoke-PerfyHelperReenableStep -Source pawnio @PSBoundParameters
 }
@@ -6528,8 +6568,10 @@ function Invoke-PerfyRmsdkReenableStep {
     The rmsdk-reenable step (DEC-176 (3)): Invoke-PerfyHelperReenableStep -Source rmsdk. Clears RmsdkDisabled, the
     broker's admin record of an SDK side effect, and proves the broker then starts its Ryzen Master helper to a
     verified Running (step rmsdk-helper-running, judged against the Ryzen Master driver's state), without a broker
-    restart. Steps: settings-before, rmsdk-reenable, rmsdk-helper-running, settings-after; rmsdk-dir when RmsdkDir is
-    not the pinned folder, unwritten-hold when the broker may hold an SDK stop only in memory (nothing is cleared then).
+    restart. Steps: settings-before, rmsdk-reenable, rmsdk-helper-running, helper-mitigations-<id or role> (R474-F1:
+    the Helper process of the running broker, listed and judged after the events), settings-after; rmsdk-dir when
+    RmsdkDir is not the pinned folder, unwritten-hold when the broker may hold an SDK stop only in memory (nothing is
+    cleared then).
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -6539,7 +6581,11 @@ function Invoke-PerfyRmsdkReenableStep {
         [scriptblock]$ClearMark,
         [scriptblock]$WaitEvidence,
         [scriptblock]$ReadDriver,
-        [scriptblock]$ReadHold
+        [scriptblock]$ReadHold,
+        [scriptblock]$ReadBroker,
+        [scriptblock]$ListHelpers,
+        [scriptblock]$ReadMitigation,
+        [ValidateRange(0, 120)][int]$HelperSeconds = $script:HelperListSeconds
     )
     Invoke-PerfyHelperReenableStep -Source rmsdk @PSBoundParameters
 }

@@ -96,6 +96,11 @@ try {
     Assert-Refused 'Read' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { @() } }
     Assert-Refused 'List' { Add-PerfyLateMarkedHelperProblem -Result ([ordered]@{ steps = (New-Object System.Collections.ArrayList) }) -BrokerId 0 -List { param($Id) $null = $Id; @() } }
     Assert-Refused 'ReadHold' { Invoke-PerfyPawnioReenableStep -Result ([ordered]@{ steps = @() }) -ReadHold { @() } -WhatIf }
+    # R474-F1: the broker and helper reads of the re-enable steps.
+    Assert-Refused 'ReadBroker' { Invoke-PerfyRmsdkReenableStep -Result ([ordered]@{ steps = @() }) -ReadBroker { [ordered]@{ exists = $false } } -WhatIf }
+    Assert-Refused 'ListHelpers' { Invoke-PerfyRmsdkReenableStep -Result ([ordered]@{ steps = @() }) -ListHelpers { param($Id) $null = $Id; @() } -WhatIf }
+    Assert-Refused 'ReadMitigation' { Invoke-PerfyPawnioReenableStep -Result ([ordered]@{ steps = @() }) -ReadMitigation { param($Id) $null = $Id; @{} } -WhatIf }
+    Assert-Refused 'HelperSeconds' { Invoke-PerfyPawnioReenableStep -Result ([ordered]@{ steps = @() }) -HelperSeconds 0 -WhatIf }
     Assert-Refused 'PollMilliseconds' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 10 }
     Assert-Refused 'ConfirmMilliseconds' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -ConfirmMilliseconds 10 }
     Assert-Refused 'ConfirmMilliseconds' { Wait-PerfyHelperEvidence -Source rmsdk -Since ([DateTime]::Now) -TimeoutSeconds 0 -ConfirmMilliseconds 10 }
