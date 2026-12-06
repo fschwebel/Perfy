@@ -660,7 +660,10 @@ no longer end before then, or more than 0.5 s after its time, is dropped and its
 retry makes the same calls under the same mutex and takes its budget like any cycle (BC-350). A timeout that is not
 retried sends a `contended` board sample per group of that bus (the collector writes SOURCE_ERROR) and skips the
 period;
-`WAIT_ABANDONED` detects that bus's device again before reading. Names cannot be injected outside test builds
+`WAIT_ABANDONED` detects that bus's device again before reading. A bus whose device was found absent, or the DIMM
+bus without a hub, is not waited for and sends nothing until the next start or `Resume` detects it again (review
+R476a, R476-A2: it waited every period and sent contended samples for a device that is not there while another tool
+held the mutex). Names cannot be injected outside test builds
 (`BusLocks::injected` is `cfg(test)`; a source scan checks it); tests use `Local\perfy-test-...` names with a
 simulated board (`pawnio_helper_tests.rs`) and never touch a real bus.
 

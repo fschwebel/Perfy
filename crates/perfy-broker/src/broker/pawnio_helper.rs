@@ -42,7 +42,9 @@
 //! 8. reads at most every [`SUPERIO_PERIOD`], [`CPU_PERIOD`] and [`DIMM_PERIOD`], each cycle under its bus mutex
 //!    with a bounded wait ([`LOCK_WAIT`]; after a timeout the cycle is tried once more [`CONTENDED_RETRY`] later
 //!    when that try's wait ends before the bus's next cycle ([`retry_time`]), and a timeout that is not retried
-//!    sends a `contended` sample and skips the period; an abandoned mutex detects that bus's device again), within
+//!    sends a `contended` sample and skips the period; an abandoned mutex detects that bus's device again; a device
+//!    found absent, or the DIMM bus without a hub, waits for no mutex and sends nothing until the next start or
+//!    `Resume`, R476-A2), within
 //!    a call budget ([`MAX_CALLS_PER_SECOND`], a fuse against a loop, checked for each whole sequence before its
 //!    first call: a slot's detection, one EC register, a CPU or DIMM cycle); audits the modules every
 //!    [`AUDIT_EVERY`]; a bus whose cycles fail [`MAX_FAILED_CYCLES`] times in a row is held until the next
@@ -1257,7 +1259,8 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
 
     /// One cycle of `bus` at `now`: detection first when the device is unknown (or the mutex was abandoned). A bus
     /// whose module does not serve this CPU ([`Devices::served`]) is not waited for and makes no call: its device is
-    /// absent with the reason (N3B-F03; the next start or `Resume` forgets it and finds the same).
+    /// absent with the reason (N3B-F03; the next start or `Resume` forgets it and finds the same). Nor is a bus whose
+    /// device was found absent, or the DIMM bus without a hub (R476-A2).
     fn cycle(&mut self, bus: Bus, now: Instant) -> Result<Cycle, CallError> {
         if let Err(why) = self.devices.served(bus) {
             self.devices.absent(bus, why);
@@ -1273,6 +1276,13 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
         // Item 452: a bus held after MAX_FAILED_CYCLES failed cycles in a row is held the same way.
         if self.devices.held(bus) {
             return Ok(Cycle::Refused);
+        }
+        // Review R476a, R476-A2: a device found absent, or DIMMs without a hub, has nothing to read until the next start
+        // or `Resume` forgets it and detects it again under the mutex: no mutex wait, no call and no sample. Before, its
+        // bus waited for the mutex every period, and a wait that timed out sent contended samples for a device that is
+        // not there.
+        if !self.devices.readable(bus) {
+            return Ok(Cycle::Nothing);
         }
         let Hardware {
             exec,

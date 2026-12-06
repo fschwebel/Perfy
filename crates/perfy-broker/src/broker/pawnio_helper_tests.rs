@@ -1439,6 +1439,77 @@ fn a_tctl_of_zeros_alone_keeps_a_record_within_the_heartbeat_then_ends_not_suppo
     assert!(statuses_over_the_burst(&channel.sent).is_empty());
 }
 
+/// Review R476a, R476-A2: a device found absent at the start (no NCT6687, an implausible Tctl) makes its bus wait for
+/// no mutex and send nothing until the next start or `Resume`, so another tool holding that bus's mutex costs no wait
+/// and gives no contended sample for a device that is not there, while the DIMMs keep their period; a `Resume`
+/// detects both again under their mutexes; DIMMs without a hub cost no SMBus wait either. Failed before: the ISA and
+/// PCI buses waited every period (and retried each timed-out wait), sending contended Super I/O and CPU samples, and
+/// the SMBus without a hub was waited for every 5 s.
+#[test]
+fn an_absent_device_waits_for_no_mutex_and_sends_nothing() {
+    let absent = || {
+        let mut hw = hardware();
+        hw.exec.no_chip = true;
+        hw.exec.smn.insert(zen_thermal::TCTL_REGISTER, 0xFFE0_0000);
+        hw
+    };
+    let waits = |hw: &Hardware<Board, FakeLocks>, bus: Bus| {
+        hw.locks.waits.iter().filter(|b| **b == bus).count()
+    };
+    // Every ISA and PCI wait after the start's detections times out, as with another tool holding both mutexes.
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(10.5, Command::Stop);
+    let mut hw = absent();
+    hw.locks.time = Rc::clone(&clock.offset);
+    hw.locks.time_out = (2..60)
+        .flat_map(|n| [(Bus::Isa, n, LOCK_WAIT), (Bus::Pci, n, LOCK_WAIT)])
+        .collect();
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 0), exit::OK);
+    assert_eq!(channel.devices(), "devices io=none ccd=none dimm=51,53");
+    assert_eq!(
+        (waits(&hw, Bus::Isa), waits(&hw, Bus::Pci)),
+        (1, 1),
+        "the start's detections only: {:?}",
+        hw.locks.waits
+    );
+    for group in [
+        BoardGroup::SuperIoTemperature,
+        BoardGroup::SuperIoVoltage,
+        BoardGroup::SuperIoFanSpeed,
+        BoardGroup::SuperIoFanDuty,
+        BoardGroup::CpuTemperature,
+    ] {
+        assert!(channel.boards(group).is_empty(), "{group:?}");
+    }
+    let dimms: Vec<u64> = channel
+        .boards(BoardGroup::DimmTemperature)
+        .iter()
+        .map(|(t, _)| t.as_secs())
+        .collect();
+    assert_eq!(dimms, [5, 10]);
+    // A Resume forgets both devices and detects them again, one wait each.
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(4.5, Command::Resume)
+        .at(6.5, Command::Stop);
+    let mut hw = absent();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 0), exit::OK);
+    assert_eq!((waits(&hw, Bus::Isa), waits(&hw, Bus::Pci)), (2, 2));
+    assert_eq!(
+        devices_lines(&channel.sent),
+        [
+            "devices io=none ccd=none dimm=51,53",
+            "devices io=none ccd=none dimm=51,53"
+        ]
+    );
+    // DIMMs without a hub (`dimm=0`) beside a Super I/O and a CPU that read.
+    let mut hw = hardware();
+    hw.exec.spd.clear();
+    run_for(&mut hw, 10.5);
+    assert_eq!(waits(&hw, Bus::Smbus), 1, "{:?}", hw.locks.waits);
+}
+
 /// Item 452: a failed cycle counts for its own bus only: a bus that fails now and then, with reads between, is
 /// never held.
 #[test]
