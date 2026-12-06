@@ -3,6 +3,27 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.122 - 2026-12-06
+
+- Now's Frames, Storage, Network and Power tiles scale to a top that means something, the display's highest refresh
+  rate (at least 120 Hz) or the highest 1-minute average since the part last changed, written "max 500 W" in the
+  tile's corner and explained when you point at the tile.
+- Changes name each value of a device added or removed ("kind integrated; Resizable BAR off"), and a changed value
+  uses the same names ("Memory JEDEC speed 4800 -> 6000 MT/s").
+- With two monitors, the frame-rate states and the refresh rate advice use the monitor that shows the game, found
+  again after docking or a change of the main display.
+- The graphics card's details are kept when a driver update lists no graphics card for a moment, instead of being
+  recorded as removed and added again.
+- On a PC where PawnIO finds no sensor to read, the hardware sensors service says "not supported" instead of
+  restarting its helper again and again, and it no longer waits for a sensor bus that has no device.
+- The service bounds what one request can read (a Compare run of more than 31 days is refused), keeps its database
+  log and buffers small, and stores a hardware fact that flips all day at most every 3 hours.
+- Setup: Start empty on a first install, a removal that cannot delete the recorded data is refused instead of
+  claiming it, the hardware sensors service's safety stops survive an uninstall, and About names a data folder that
+  setup set aside.
+- An upgrade no longer fails when the stored reader account cannot be looked up, and a standard user is no longer
+  offered a Remove button that always refuses.
+
 ## 0.3.58 - 2026-12-06
 
 - Now's tiles draw their 5-minute chart behind their texts across the whole tile, so the tile's height is the chart's
