@@ -1,8 +1,9 @@
 //! The protocol 7 settings requests (ipc.md §6.2-§6.4; #87, #88): `Settings` reads the host's history and recording
 //! settings, `SetRetention` and `SetRecording` change them through [`crate::settings_control::Control`].
 //!
-//! A change is checked in this order, and a refused one changes nothing and counts nothing: the caller must be a
-//! configured reader (`NotAllowed`, [`crate::settings_control::may_change`]); the host must have connected its
+//! A change is checked in this order, and one refused by these checks changes nothing and counts nothing (a
+//! change that passes them and then fails to save counts against the quota): the caller must be a configured
+//! reader (`NotAllowed`, [`crate::settings_control::may_change`]); the host must have connected its
 //! settings (`Unavailable` while it starts); the caller's quota of changes ([`super::CHANGES_PER_MINUTE`],
 //! [`super::CHANGES_PER_DAY`]; `QuotaExceeded`). Every answer is the `Settings` reply, the state after the change.
 //!

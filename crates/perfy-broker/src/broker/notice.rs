@@ -9,7 +9,8 @@
 //! | [`id::CHIP_IDS`] | Information | `pawnio: Super I/O chip IDs 0x2E=<v> 0x4E=<v>`, when a Super I/O detection (a helper start, a `Resume`, a detection after a refused image or an abandoned bus mutex) reads other words than the last line this broker run wrote (a repeat adds no fact), within a budget of its own of 30 an hour that is silent when used up, so that the text stays the exact line: `<v>` is `0x` and four upper-case hex digits, `none` when no chip answered (0xFFFF or 0x0000), or `-` for a slot not probed; its own id, so that the newest id 1 event of a source stays its state, which the staged checks read |
 //! | [`id::ERROR`] | Error | a side effect, a disabled state that cannot be persisted, a refused start, a helper run ended or limited by a flood |
 //!
-//! State events are limited to [`Budget::PER_HOUR`] per rolling hour, so a flapping helper cannot fill the
+//! State events are limited to [`Budget::PER_HOUR`] per one-hour window (a window opens at its first event, so at
+//! most twice that in any hour across a window's end), so a flapping helper cannot fill the
 //! log; the next event after a suppression says how many were left out. The flood errors of a helper run (its
 //! first dropped sample, a status flood) share that budget (N1r2b-L03): a helper can end a run that way about once a
 //! minute. The statuses a helper sends during a run take a second budget of the same size (item 292 follow-up review
@@ -71,7 +72,7 @@ impl Notices {
     }
 }
 
-/// The rolling-hour budget of the state events.
+/// The budget of the state events per one-hour window, opened at the window's first event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
     window_start: Option<Instant>,

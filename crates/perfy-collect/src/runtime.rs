@@ -189,8 +189,9 @@ pub struct RuntimeConfig {
     /// The hard limit of `on_event()`, `describe()` and restart calls (device re-enumeration), when longer than
     /// the lane's limit.
     pub event_hard_limit_us: i64,
-    /// Restarts of a provider that panicked (each after [`RuntimeConfig::restart_backoff`]); one more panic
-    /// makes it Unavailable for good. 0: never restarted.
+    /// Restarts of a provider that panicked (each after [`RuntimeConfig::restart_backoff`]); once they are used up,
+    /// the provider is Unavailable and tried once more every [`RuntimeConfig::panic_forget_us`] (BC-682). 0: every
+    /// panic waits `panic_forget_us`.
     pub max_provider_restarts: u32,
     /// A panic more than this long after the previous one starts the restart count again.
     pub panic_forget_us: i64,

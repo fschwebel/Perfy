@@ -12,7 +12,8 @@
 //!   Groups without a kept series and frames left without a sample are dropped with their process rows (the
 //!   process rows ride on the 1 s frames, so keep a 1 s series to keep them).
 //!
-//! The output is written as a new trace (format version 2) with the caller's note; the input is read as a stream,
+//! The output is written as a new trace (the current format version, [`crate::trace::FORMAT_VERSION`]) with the
+//! caller's note; the input is read as a stream,
 //! so memory stays bounded by the trace's record caps. `cargo xtask leakcheck` still checks the result before a
 //! commit; the identifiers of this machine must not appear in it.
 
