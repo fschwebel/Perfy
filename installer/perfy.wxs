@@ -770,7 +770,9 @@
               Condition="Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&amp;Core&gt;0 AND &amp;Core&lt;&gt;2) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;2) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;2))" />
       <Custom Action="PerfyRefuseUnreconfiguredChange" After="PerfyRefuseCoreRemoval"
               Condition="Installed AND NOT REMOVE~=&quot;ALL&quot; AND (NOT PERFY_RECONFIGURE=&quot;1&quot; OR REINSTALL) AND (((&amp;FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&amp;FrameTiming=2) AND (!FrameTiming=3)) OR ((&amp;Broker=3) AND NOT (!Broker=3)) OR ((&amp;Broker=2) AND (!Broker=3)))" />
-      <Custom Action="PerfyRefusePurgeWithoutRollback" After="PerfyRefuseUnreconfiguredChange"
+      <!-- 486, R475b-6: after InstallValidate, which may disable rollback itself (too little disk space for the
+           rollback files), and before InstallInitialize, before anything changes. -->
+      <Custom Action="PerfyRefusePurgeWithoutRollback" After="InstallValidate"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE=&quot;1&quot; AND RollbackDisabled" />
       <!-- Configure, features: after MsiConfigureServices, before StartServices. -->
       <Custom Action="PerfyConfigureRollback" After="MsiConfigureServices" Condition="NOT Installed" />

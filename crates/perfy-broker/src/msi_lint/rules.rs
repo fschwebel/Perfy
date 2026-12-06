@@ -900,11 +900,12 @@ pub fn sequences(p: &Package) -> Vec<String> {
         "CostFinalize",
         "PerfyRefuseUnreconfiguredChange",
     );
-    // 486: before anything is validated or changed, so a refused removal changes nothing.
+    // 486: before anything changes, so a refused removal changes nothing; R475b-6: after InstallValidate, which may
+    // disable rollback itself (too little disk space for the rollback files), so that its RollbackDisabled counts.
     between(
         "PerfyRefusePurgeWithoutRollback",
-        "CostFinalize",
         "InstallValidate",
+        "InstallInitialize",
     );
     for (setter, action) in [
         ("SetPerfyReaderFromUi", "SetPerfyConfigure"),
@@ -5013,6 +5014,20 @@ mod tests {
                     let t = p.tables.get_mut("InstallExecuteSequence").unwrap();
                     t.rows
                         .retain(|r| r[0] != s("PerfyRefusePurgeWithoutRollback"));
+                },
+            ),
+            // Regression (R475b-6): before InstallValidate, rollback disabled by InstallValidate was not seen.
+            (
+                "PerfyRefusePurgeWithoutRollback (1005) is not between InstallValidate (1400) and InstallInitialize",
+                |p| {
+                    set_cell(
+                        p,
+                        "InstallExecuteSequence",
+                        "Action",
+                        "PerfyRefusePurgeWithoutRollback",
+                        "Sequence",
+                        Field::Int(1005),
+                    );
                 },
             ),
             ("PerfyRefusePurgeWithoutRollback runs on", |p| {

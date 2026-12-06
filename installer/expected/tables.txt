@@ -421,7 +421,7 @@ row: PerfyFrameTimingOn | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Ins
 row: PerfyFrameTimingOnRollback | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5856
 row: PerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 6598
 row: PerfyRefuseCoreRemoval | Installed AND NOT REMOVE~="ALL" AND (&Core=2) | 1001
-row: PerfyRefusePurgeWithoutRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled | 1005
+row: PerfyRefusePurgeWithoutRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled | 1401
 row: PerfyRefuseStandardUserChange | Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker)) | 1002
 row: PerfyRefuseStandardUserUpgradeChange | Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&Core>0 AND &Core<>2) OR (&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2)) | 1003
 row: PerfyRefuseUnreconfiguredChange | Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (((&FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3)) OR ((&Broker=3) AND NOT (!Broker=3)) OR ((&Broker=2) AND (!Broker=3))) | 1004
