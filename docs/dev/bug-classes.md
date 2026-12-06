@@ -2375,6 +2375,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     296's one line, `limiters::line`: at most six shares, those under 0.5 % left out, neither counted), left the
     page with the scores' chart it stood over (fixed: the view is the lanes item, whose legend counts every share or
     an "Other" share; `ui_history_views` `the_first_view_is_the_lanes_and_the_load_charts_in_both_themes`).
+  - Item 470 2026-12-06 (review 447, A2-02): Bottlenecks' visible period kept three shares per workload
+    and a session's "Limited by" line three limiters, the others neither shown nor counted (fixed: every
+    share above 0 % has its row; the line counts the others, `timeline::limited_by`); `ui_timeline` tests.
 
 ### BC-136 Result shown against the current inputs instead of the inputs of its request
 

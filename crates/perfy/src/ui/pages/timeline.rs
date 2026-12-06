@@ -1001,6 +1001,17 @@ pub fn image_name(name: &str) -> String {
     out
 }
 
+/// "Limited by: GPU 62 %, CPU 13 %, Disk 2 % of the time, and 2 more": the shown `limiters` of a session of `all`
+/// limiters (item 458 (e): the shares are of its time; item 470: the ones past [`MAX_SHARES`] are counted).
+fn limited_by(limiters: &[String], all: usize) -> String {
+    let mut text = format!("Limited by: {} of the time", limiters.join(", "));
+    let more = all.saturating_sub(limiters.len());
+    if more > 0 {
+        text.push_str(&format!(", and {more} more"));
+    }
+    text
+}
+
 /// "cl.exe 27 %, link.exe 3 %".
 fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
     shares
@@ -1162,8 +1173,8 @@ pub fn session_text(
         })
         .collect();
     if !limiters.is_empty() {
-        // Item 458 (e): the shares are of the session's time.
-        parts.push(format!("Limited by: {} of the time", limiters.join(", ")));
+        // Item 458 (e): the shares are of the session's time; item 470: the others are counted, not dropped.
+        parts.push(limited_by(&limiters, s.limiters.len()));
     }
     if !s.top.is_empty() {
         parts.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
@@ -1308,10 +1319,11 @@ pub fn period_block(
         .filter(|(_, seconds, _)| shown(*seconds, total))
         .map(|(w, seconds, keys)| {
             keys.sort_by_key(|k| std::cmp::Reverse(k.1));
+            // Item 470 (review 447, A2-02): one row per share above 0 %, as ui.md says (it kept 3 and dropped the
+            // others without a count).
             let rows = keys
                 .iter()
                 .filter(|(_, s)| shown(*s, *seconds))
-                .take(MAX_SHARES)
                 .map(|((text, resource), s)| PeriodRow {
                     text: format!("{text}{FIELD_SEP}{}", pct(*s, *seconds)),
                     share: *s as f64 / *seconds as f64,
@@ -3135,7 +3147,7 @@ pub fn session_row(
         })
         .collect();
     if !limiters.is_empty() {
-        hover.push(format!("Limited by: {}", limiters.join(", ")));
+        hover.push(limited_by(&limiters, s.limiters.len()));
     }
     if !top_shown && !s.top.is_empty() {
         hover.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
@@ -4415,6 +4427,39 @@ mod tests {
         let block = period_block(&reply(vec![long, short]), &p, &DeviceNames::default());
         assert_eq!(block.workloads[0].rows.len(), 1, "{block:?}");
         assert_eq!(gap_count(&reply(Vec::new())), 1);
+    }
+
+    /// Item 470 (review 447, A2-02): every share above 0 % of a workload has its row; the block kept three and
+    /// dropped the others without a count.
+    #[test]
+    fn the_period_lists_every_share_of_a_workload() {
+        let p = FormatProfile::user_custom();
+        let r = reply(vec![
+            run(0, 40, LabelState::Limited, Some("CPU_ALL")),
+            run(40, 70, LabelState::Limited, Some("CPU_1T")),
+            run(70, 90, LabelState::Limited, Some("MEMORY")),
+            run(90, 100, LabelState::Unconstrained, None),
+        ]);
+        let block = period_block(&r, &p, &DeviceNames::default());
+        assert_eq!(block.workloads[0].rows.len(), 4, "{block:?}");
+    }
+
+    /// Item 470: a session's line names its first limiters and counts the others.
+    #[test]
+    fn the_limited_by_text_counts_the_limiters_it_does_not_name() {
+        let shown = [
+            "GPU 62 %".to_owned(),
+            "CPU 13 %".to_owned(),
+            "Disk 2 %".to_owned(),
+        ];
+        assert_eq!(
+            limited_by(&shown, 5),
+            "Limited by: GPU 62 %, CPU 13 %, Disk 2 % of the time, and 2 more"
+        );
+        assert_eq!(
+            limited_by(&shown, 3),
+            "Limited by: GPU 62 %, CPU 13 %, Disk 2 % of the time"
+        );
     }
 
     #[test]

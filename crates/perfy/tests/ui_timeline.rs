@@ -1748,7 +1748,10 @@ fn the_explain_panel_names_the_gpu_as_its_lane_in_both_themes() {
             &devices,
             true,
         );
-        assert_eq!(row.hover, [format!("Limited by: {GPU} 97\u{a0}%")]);
+        assert_eq!(
+            row.hover,
+            [format!("Limited by: {GPU} 97\u{a0}% of the time")]
+        );
         assert!(
             h.query_all_by_label_contains("Visible period row")
                 .any(|n| n
@@ -2854,7 +2857,7 @@ fn the_rows_keep_the_hidden_fields_in_their_hover_texts() {
     assert_eq!(
         row.hover,
         [
-            "Limited by: CPU (all cores) 97\u{a0}%",
+            "Limited by: CPU (all cores) 97\u{a0}% of the time",
             "Top CPU time: cl.exe 27\u{a0}%"
         ]
     );

@@ -1223,8 +1223,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Visible period (DEC-128): a block under the lanes, each line its own node: the heading "Visible period (<length>)",
   one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
   share ("Limited by GPU · 93 %", "Not limited", "Not limited (idle)", "Capped by vsync") with a small bar, and the
-  closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)". A share that rounds to 0 % is left out. Test:
-  `ui_timeline` `the_visible_period_is_a_block_of_headings_rows_and_a_gap_line_in_both_themes`.
+  closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)". A share that rounds to 0 % is left out; every
+  other share has its row (item 470: three were kept and the others dropped without a count). A session's line
+  and hover text name its three largest limiters and count the others ("Limited by: GPU 62 %, CPU 13 %, Disk 2 %
+  of the time, and 2 more"). Test: `ui_timeline`
+  `the_visible_period_is_a_block_of_headings_rows_and_a_gap_line_in_both_themes`.
 - Bottlenecks colours (DEC-130): the Limited by lane, its strips, the resource lanes and the visible period's bars are
   coloured by resource family, five hues from the chart palette (`palette::Family`): CPU blue (CPU single thread
   the second shade), GPU and VRAM orange (VRAM the second shade), memory and commit bluish green (commit the
