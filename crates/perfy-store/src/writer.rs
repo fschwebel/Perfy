@@ -321,6 +321,8 @@ pub struct Writer {
     proc_stats: ProcStats,
     /// The keys of the stored inventory snapshots, read once (R18-F01).
     inventory_keys: crate::inventory::KeysSeen,
+    /// The pace of flapping inventory facts (decision 491).
+    inventory_pace: crate::inventory::Pace,
     /// Advanced by each registration that added a series or failed (item 258, [`catalogue::Revision`]).
     catalogue: catalogue::Revision,
 }
@@ -351,6 +353,7 @@ impl Writer {
             procs: ProcCatalogue::new(),
             proc_stats: ProcStats::default(),
             inventory_keys: crate::inventory::KeysSeen::new(),
+            inventory_pace: crate::inventory::Pace::new(),
             catalogue: catalogue::Revision::default(),
         }
     }
@@ -1286,24 +1289,35 @@ impl Writer {
         self.catalogue.clone()
     }
 
-    /// Stores an inventory snapshot if its facts changed, with its change events, in a transaction of its
-    /// own ([`crate::inventory::record_with`]; the stored keys are read once per writer, R18-F01).
+    /// Stores an inventory snapshot if its facts changed and it does not wait for the pace of flapping facts, with
+    /// its change events, in a transaction of its own ([`crate::inventory::record_with`]; the stored keys are read
+    /// once per writer, R18-F01; [`crate::inventory::Pace`], decision 491).
     pub fn record_inventory(
         &mut self,
         snapshot: &perfy_model::inventory::Snapshot,
     ) -> Result<crate::inventory::Recorded, WriterError> {
-        crate::inventory::record_with(&mut self.conn, snapshot, &mut self.inventory_keys)
-            .map_err(|e| WriterError::from(e).classify())
+        crate::inventory::record_with(
+            &mut self.conn,
+            snapshot,
+            &mut self.inventory_keys,
+            &mut self.inventory_pace,
+        )
+        .map_err(|e| WriterError::from(e).classify())
     }
 
     /// Stores the facts of some families read again onto the latest stored snapshot, with its change events, in a
-    /// transaction of its own ([`crate::inventory::record_families_with`], N3L-F05).
+    /// transaction of its own ([`crate::inventory::record_families_with`], N3L-F05), at the same pace.
     pub fn record_inventory_families(
         &mut self,
         reading: &crate::inventory::FamiliesReading,
     ) -> Result<crate::inventory::Recorded, WriterError> {
-        crate::inventory::record_families_with(&mut self.conn, reading, &mut self.inventory_keys)
-            .map_err(|e| WriterError::from(e).classify())
+        crate::inventory::record_families_with(
+            &mut self.conn,
+            reading,
+            &mut self.inventory_keys,
+            &mut self.inventory_pace,
+        )
+        .map_err(|e| WriterError::from(e).classify())
     }
 
     /// Stores a batch of the System-log reader (G-01) with its coverage, in a transaction of its own

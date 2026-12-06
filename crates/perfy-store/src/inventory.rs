@@ -261,6 +261,90 @@ pub struct Recorded {
     pub stored: bool,
     /// Change events written (none for the first snapshot).
     pub changes: usize,
+    /// The snapshot differed from the stored one only in flapping facts and was not stored ([`Pace`]).
+    pub held: bool,
+}
+
+/// A key is flapping when its value changed more than this many times within [`FLAP_WINDOW`] (decision 491): the
+/// collector offers a snapshot of the agent's facts at most every 10 minutes per source (`FACTS_INTERVAL`, and the
+/// Advice refresh on a pace of its own), so a fact can change up to about 12 times an hour; a person changes a setting
+/// or plugs a device a few times a day, while more than 4 changes of one key in an hour is a value that alternates (a
+/// display link that drops and comes back, a tampered agent, TM-29).
+pub const FLAP_CHANGES: usize = 4;
+/// The window over which [`FLAP_CHANGES`] are counted.
+pub const FLAP_WINDOW_US: i64 = 3_600_000_000;
+/// While keys flap, a snapshot that differs from the stored one only in their values is stored at most once per this
+/// time (3 h): at most 8 such snapshots a day where a fact changing every 10 minutes stored up to 288 (R476-B2), so the
+/// inventory history, kept forever (DEC-185 RS-2), stays bounded under every history size.
+pub const FLAP_PACE_US: i64 = 3 * FLAP_WINDOW_US;
+
+/// The pace of flapping inventory facts (decision 491), kept by the writer beside [`KeysSeen`], in memory only. It
+/// counts the changes of each key between the snapshots offered to the store (stored or not), by their times. While
+/// a key flaps (more than [`FLAP_CHANGES`] in [`FLAP_WINDOW_US`]), a snapshot that differs from the stored one only in
+/// the values of flapping keys is held when the stored one is less than [`FLAP_PACE_US`] old; a change of any other
+/// key, a key added or removed (a device added or removed among them) or a `*.count` change, and the first snapshot
+/// after the keys settle (at most [`FLAP_CHANGES`] changes in the window again) are stored at once, with the current
+/// value of every fact. A writer start begins with no history.
+#[derive(Debug, Default)]
+pub struct Pace {
+    /// The last snapshot offered, stored or not.
+    offered: Option<Snapshot>,
+    /// Per key, the times of its latest changes, oldest first, at most [`FLAP_CHANGES`] + 1.
+    changes: std::collections::BTreeMap<String, std::collections::VecDeque<i64>>,
+}
+
+impl Pace {
+    pub fn new() -> Pace {
+        Pace::default()
+    }
+
+    /// Counts the keys that changed from the last offered snapshot to `snapshot`, at its time.
+    fn observe(&mut self, snapshot: &Snapshot) {
+        let now = snapshot.taken_at.micros();
+        if let Some(offered) = &self.offered {
+            for c in inventory::diff(offered, snapshot) {
+                let times = self.changes.entry(c.key).or_default();
+                times.push_back(now);
+                while times.len() > FLAP_CHANGES.saturating_add(1) {
+                    times.pop_front();
+                }
+            }
+        }
+        // Keys without a change in the window carry nothing: forgotten, so the map holds the keys that move.
+        self.changes.retain(|_, times| {
+            times
+                .back()
+                .is_some_and(|t| now.saturating_sub(*t) < FLAP_WINDOW_US)
+        });
+        self.offered = Some(snapshot.clone());
+    }
+
+    /// Whether `key` changed more than [`FLAP_CHANGES`] times in the window before `now`.
+    fn flapping(&self, key: &str, now: i64) -> bool {
+        self.changes.get(key).is_some_and(|times| {
+            times.len() > FLAP_CHANGES
+                && times
+                    .front()
+                    .is_some_and(|t| now.saturating_sub(*t) < FLAP_WINDOW_US)
+        })
+    }
+
+    /// Whether `snapshot` waits: it differs from the stored `previous` only in the values of flapping keys (no device
+    /// added or removed), and `previous` is less than [`FLAP_PACE_US`] old.
+    fn holds(&self, previous: &Snapshot, snapshot: &Snapshot) -> bool {
+        let now = snapshot.taken_at.micros();
+        if now.saturating_sub(previous.taken_at.micros()) >= FLAP_PACE_US {
+            return false;
+        }
+        let changes = inventory::diff(previous, snapshot);
+        !changes.is_empty()
+            && changes.iter().all(|c| {
+                c.old.is_some()
+                    && c.new.is_some()
+                    && !c.key.ends_with(".count")
+                    && self.flapping(&c.key, now)
+            })
+    }
 }
 
 /// The keys of every stored snapshot, read from the table once and then kept up to date by the snapshots
@@ -299,9 +383,9 @@ impl KeysSeen {
     }
 }
 
-/// [`record_with`] with keys read from the table for this call only (tests, one-off callers).
+/// [`record_with`] with keys read from the table for this call only and no pace history (tests, one-off callers).
 pub fn record(conn: &mut Connection, snapshot: &Snapshot) -> rusqlite::Result<Recorded> {
-    record_with(conn, snapshot, &mut KeysSeen::new())
+    record_with(conn, snapshot, &mut KeysSeen::new(), &mut Pace::new())
 }
 
 /// Stores `snapshot` if its facts differ from the last stored snapshot, with one `InventoryChange` event per
@@ -311,15 +395,17 @@ pub fn record(conn: &mut Connection, snapshot: &Snapshot) -> rusqlite::Result<Re
 /// LV-02: 0.1.798 adding `battery.count`; `seen` holds the stored keys); a
 /// `not_available.*` placeholder ([`is_placeholder`]), which records why a fact is missing, not a fact; a key of the
 /// untimed families (`inventory::is_untimed`, R430-F04: `usb`, `platform` and `net.virtual_count`, whose changes
-/// would date the user's plugging a device in or starting a VPN or a virtual machine).
+/// would date the user's plugging a device in or starting a VPN or a virtual machine). A snapshot that differs only in
+/// flapping facts waits for its pace (`pace`, decision 491).
 pub fn record_with(
     conn: &mut Connection,
     snapshot: &Snapshot,
     seen: &mut KeysSeen,
+    pace: &mut Pace,
 ) -> rusqlite::Result<Recorded> {
     let tx = conn.transaction()?;
     let previous = latest(&tx)?;
-    store_after(tx, previous, snapshot, seen)
+    store_after(tx, previous, snapshot, (seen, pace))
 }
 
 /// The facts of some families read again, to be stored onto the latest stored snapshot (LC-06, N3L-F05).
@@ -342,6 +428,7 @@ pub fn record_families_with(
     conn: &mut Connection,
     reading: &FamiliesReading,
     seen: &mut KeysSeen,
+    pace: &mut Pace,
 ) -> rusqlite::Result<Recorded> {
     let tx = conn.transaction()?;
     let Some(previous) = latest(&tx)? else {
@@ -355,19 +442,26 @@ pub fn record_families_with(
         reading.reading.items(),
         reading.reading.taken_at,
     );
-    store_after(tx, Some(previous), &merged, seen)
+    store_after(tx, Some(previous), &merged, (seen, pace))
 }
 
 /// The body of [`record_with`]: stores `snapshot` after `previous` (the latest stored, read in `tx`) when its facts
-/// differ, with its change events, and commits.
+/// differ and it does not wait for the pace of flapping facts, with its change events, and commits.
 fn store_after(
     tx: rusqlite::Transaction<'_>,
     previous: Option<Snapshot>,
     snapshot: &Snapshot,
-    seen: &mut KeysSeen,
+    (seen, pace): (&mut KeysSeen, &mut Pace),
 ) -> rusqlite::Result<Recorded> {
+    pace.observe(snapshot);
     if previous.as_ref().is_some_and(|p| p.same_facts(snapshot)) {
         return Ok(Recorded::default());
+    }
+    if previous.as_ref().is_some_and(|p| pace.holds(p, snapshot)) {
+        return Ok(Recorded {
+            held: true,
+            ..Recorded::default()
+        });
     }
     let changes = match previous {
         None => Vec::new(),
@@ -423,6 +517,7 @@ fn store_after(
     Ok(Recorded {
         stored: true,
         changes: changes.len(),
+        held: false,
     })
 }
 
@@ -517,6 +612,127 @@ mod tests {
         assert!(decode(s.taken_at, &swapped).is_err());
         // An item count above the limit is refused before any allocation.
         assert!(decode(s.taken_at, &[1, 0x81, 0x80, 0x01]).is_err());
+    }
+
+    /// A store that is offered snapshots as the writer offers them (one `KeysSeen` and one `Pace`), and the stored
+    /// row count.
+    struct Offers {
+        conn: Connection,
+        seen: KeysSeen,
+        pace: Pace,
+    }
+
+    impl Offers {
+        fn new(dir: &TestDir) -> Offers {
+            Offers {
+                conn: open(&dir.join("perfy.db"), Access::ReadWrite).expect("open"),
+                seen: KeysSeen::new(),
+                pace: Pace::new(),
+            }
+        }
+
+        fn offer(&mut self, minute: i64, items: &[(&str, &str)]) -> Recorded {
+            record_with(
+                &mut self.conn,
+                &snap(60 * minute, items),
+                &mut self.seen,
+                &mut self.pace,
+            )
+            .expect("offer")
+        }
+
+        fn stored(&self) -> u64 {
+            summary(&self.conn).expect("summary").0
+        }
+    }
+
+    /// A display's connection that alternates at `minute` (odd minutes HDMI), beside a fixed fact.
+    fn flipping(minute: i64) -> [(&'static str, &'static str); 3] {
+        [
+            ("cpu.name", "Fixture CPU"),
+            (
+                "display.0.connection",
+                if minute % 2 == 1 {
+                    "hdmi"
+                } else {
+                    "displayport"
+                },
+            ),
+            ("display.count", "1"),
+        ]
+    }
+
+    /// Decision 491 (R476-B2): a display fact that flips every minute for a day stores a bounded number of snapshots:
+    /// the first changes, then one every 3 h while it flaps. Every one of the 1441 was stored before.
+    #[test]
+    fn a_fact_flipping_every_minute_for_a_day_stores_a_bounded_number_of_snapshots() {
+        let dir = TestDir::new("store-inventory-flapping-day");
+        let mut store = Offers::new(&dir);
+        for minute in 0..=24 * 60 {
+            store.offer(minute, &flipping(minute));
+        }
+        let stored = store.stored();
+        assert!(
+            stored <= 1 + FLAP_CHANGES as u64 + 8,
+            "{stored} snapshots stored in a day"
+        );
+    }
+
+    /// Decision 491: while a fact flaps, a snapshot that differs only in it waits, but a change of another fact and a
+    /// device added are stored at once, with the flapping fact's current value. The flapping snapshot was stored before.
+    #[test]
+    fn another_facts_change_during_flapping_is_stored_at_once() {
+        let dir = TestDir::new("store-inventory-flapping-other");
+        let mut store = Offers::new(&dir);
+        for minute in 0..31 {
+            store.offer(minute, &flipping(minute));
+        }
+        // The stored one (minute 4) says DisplayPort: HDMI differs in the flapping fact only.
+        let held = store.offer(31, &flipping(31));
+        let mut changed = flipping(32).to_vec();
+        changed[0] = ("cpu.name", "Another CPU");
+        let other = store.offer(32, &changed);
+        let mut added = flipping(33).to_vec();
+        added[2] = ("display.count", "2");
+        added.push(("display.1.connection", "hdmi"));
+        added.sort_unstable();
+        let device = store.offer(33, &added);
+        assert_eq!(
+            (
+                (held.stored, held.held),
+                other.stored,
+                device.stored,
+                latest(&store.conn).expect("latest"),
+            ),
+            ((false, true), true, true, Some(snap(60 * 33, &added)))
+        );
+    }
+
+    /// Decision 491: a fact that flipped for four hours and then stays is stored once it settles (at most 4 changes in
+    /// the hour again), within the hour after its last change and before the 3 h pace would allow; while it flapped,
+    /// one snapshot every 3 h. Every change was stored before.
+    #[test]
+    fn the_settled_value_is_stored_at_once() {
+        let dir = TestDir::new("store-inventory-flapping-settled");
+        let mut store = Offers::new(&dir);
+        // Even: DisplayPort, which differs from the HDMI stored at minute 185 by the 3 h pace.
+        let last_change = 242;
+        for minute in 0..=last_change {
+            store.offer(minute, &flipping(minute));
+        }
+        let while_flapping = store.stored();
+        let settled_at = (last_change + 1..last_change + 180)
+            .find(|minute| store.offer(*minute, &flipping(last_change)).stored);
+        assert_eq!(
+            (
+                while_flapping <= 1 + FLAP_CHANGES as u64 + 2,
+                settled_at.is_some_and(|m| m - last_change <= 60),
+                latest(&store.conn)
+                    .expect("latest")
+                    .and_then(|s| s.get("display.0.connection").map(str::to_owned)),
+            ),
+            (true, true, Some("displayport".to_owned()))
+        );
     }
 
     /// R476-B2: the identity of the stored snapshots changes when a snapshot is stored and only then (a snapshot
@@ -673,7 +889,8 @@ mod tests {
             ),
         };
         let recorded =
-            record_families_with(&mut conn, &reading, &mut KeysSeen::new()).expect("reading");
+            record_families_with(&mut conn, &reading, &mut KeysSeen::new(), &mut Pace::new())
+                .expect("reading");
         assert_eq!((recorded.stored, recorded.changes), (true, 1));
         let stored = latest(&conn).expect("latest").expect("a snapshot");
         assert_eq!(
@@ -709,10 +926,12 @@ mod tests {
             families: vec!["power"],
             reading: snap(secs, &[("power.plan", "High performance")]),
         };
-        let mut seen = KeysSeen::new();
-        let empty = record_families_with(&mut conn, &reading(15), &mut seen).expect("empty store");
+        let (mut seen, mut pace) = (KeysSeen::new(), Pace::new());
+        let empty = record_families_with(&mut conn, &reading(15), &mut seen, &mut pace)
+            .expect("empty store");
         record(&mut conn, &snap(20, &[("power.plan", "Balanced")])).expect("snapshot");
-        let older = record_families_with(&mut conn, &reading(15), &mut seen).expect("older");
+        let older =
+            record_families_with(&mut conn, &reading(15), &mut seen, &mut pace).expect("older");
         assert_eq!((empty.stored, older.stored), (false, false));
         assert_eq!(
             summary(&conn).expect("summary"),
@@ -743,10 +962,12 @@ mod tests {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
             .expect("writer");
+        // 20 minutes apart: a key that changes more than 4 times an hour would flap (decision 491).
         for t in 0..200 {
-            w.record_inventory(&snap(t, &[("wsl.config", &format!("v{t}"))]))
+            w.record_inventory(&snap(t * 1200, &[("wsl.config", &format!("v{t}"))]))
                 .expect("record");
         }
+        assert_eq!(summary(w.connection()).expect("summary").0, 200);
         DECODED.with(|d| d.set(0));
         let mut keys = vec![("wsl.config".to_owned(), "v199".to_owned())];
         let mut changes = 0;
@@ -755,7 +976,7 @@ mod tests {
             let items: Vec<(&str, &str)> =
                 keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let r = w
-                .record_inventory(&snap(1000 + i as i64, &items))
+                .record_inventory(&snap(240_000 + i as i64, &items))
                 .expect("record");
             assert!(r.stored);
             changes += r.changes;
@@ -775,8 +996,9 @@ mod tests {
             let conn = open(&path, Access::ReadWrite).expect("open");
             let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
                 .expect("writer");
+            // 20 minutes apart, so that the key does not flap (decision 491).
             for t in 0..200 {
-                w.record_inventory(&snap(t, &[("wsl.config", &format!("v{t}"))]))
+                w.record_inventory(&snap(t * 1200, &[("wsl.config", &format!("v{t}"))]))
                     .expect("record");
             }
         }
@@ -785,7 +1007,7 @@ mod tests {
             .expect("writer");
         DECODED.with(|d| d.set(0));
         let r = w
-            .record_inventory(&snap(1000, &[("wsl.config", "changed")]))
+            .record_inventory(&snap(240_000, &[("wsl.config", "changed")]))
             .expect("record");
         assert_eq!((r.stored, r.changes), (true, 1));
         let decoded = DECODED.with(std::cell::Cell::get);
@@ -948,7 +1170,8 @@ mod tests {
             record(&mut conn, &a).expect("record"),
             Recorded {
                 stored: true,
-                changes: 0
+                changes: 0,
+                held: false
             }
         );
         let same = snap(
@@ -968,7 +1191,8 @@ mod tests {
             record(&mut conn, &b).expect("record"),
             Recorded {
                 stored: true,
-                changes: 3
+                changes: 3,
+                held: false
             }
         );
         assert_eq!(latest(&conn).expect("latest"), Some(b.clone()));
@@ -1119,7 +1343,8 @@ mod tests {
             record(&mut conn, &snap(20, &upgraded)).expect("record"),
             Recorded {
                 stored: true,
-                changes: 0
+                changes: 0,
+                held: false
             }
         );
         let mut later = upgraded.to_vec();
@@ -1133,7 +1358,8 @@ mod tests {
             record(&mut conn, &snap(30, &later)).expect("record"),
             Recorded {
                 stored: true,
-                changes: 4
+                changes: 4,
+                held: false
             }
         );
         let keys: Vec<String> =
@@ -1213,7 +1439,8 @@ mod tests {
             record(&mut conn, &snap(20, &plugged)).expect("record"),
             Recorded {
                 stored: true,
-                changes: 0
+                changes: 0,
+                held: false
             },
             "stored, without an event"
         );
@@ -1230,7 +1457,8 @@ mod tests {
             record(&mut conn, &snap(30, &unplugged)).expect("record"),
             Recorded {
                 stored: true,
-                changes: 1
+                changes: 1,
+                held: false
             }
         );
         assert_eq!(change_keys(&conn), ["pagefile.mode: automatic -> custom"]);
@@ -1249,7 +1477,8 @@ mod tests {
             record(&mut conn, &snap(20, &upgraded)).expect("record"),
             Recorded {
                 stored: true,
-                changes: 0
+                changes: 0,
+                held: false
             }
         );
         let mut ups = upgraded;

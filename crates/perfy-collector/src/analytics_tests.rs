@@ -1200,7 +1200,8 @@ fn volume_letters_appear_without_change_events() {
         record(&mut conn, &upgraded).expect("record"),
         Recorded {
             stored: true,
-            changes: 0
+            changes: 0,
+            held: false
         }
     );
     assert_eq!(MachineFacts::from_items(upgraded.items()).disks.len(), 2);
@@ -1212,7 +1213,8 @@ fn volume_letters_appear_without_change_events() {
         record(&mut conn, &stick).expect("record"),
         Recorded {
             stored: true,
-            changes: 1
+            changes: 1,
+            held: false
         }
     );
 }

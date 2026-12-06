@@ -649,9 +649,10 @@ mod tests {
         w.record_inventory(&snap(20, "2", "6000", "off"))
             .expect("expo");
         let minor = wa::MAX_EVENTS + 44;
+        // 20 minutes apart: a fact that changes more than 4 times an hour would flap and wait (decision 491).
         for n in 0..minor {
             let game = if n % 2 == 0 { "on" } else { "off" };
-            w.record_inventory(&snap(100 + n as i64 * 60, "2", "6000", game))
+            w.record_inventory(&snap(100 + n as i64 * 1200, "2", "6000", game))
                 .expect("game mode");
         }
         drop(w);
@@ -678,7 +679,7 @@ mod tests {
             Some(&["bios.version: 1 -> 2", "memory.0.speed: 4800 -> 6000"][..])
         );
         assert!(lines.windows(2).all(|p| p[0].at <= p[1].at), "oldest first");
-        let newest = Timestamp::from_secs(t0 + 100 + (minor as i64 - 1) * 60);
+        let newest = Timestamp::from_secs(t0 + 100 + (minor as i64 - 1) * 1200);
         assert_eq!(lines.last().map(|l| l.at), Some(newest));
     }
 

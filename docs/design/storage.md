@@ -770,9 +770,25 @@ Resolution = max(sensor LSB, analysis step):
   when its facts differ from the latest. Facts that the console session's agent reports (Game Mode, BitLocker,
   `.wslconfig`, the displays, the Game Bar) store at most one snapshot every 10 minutes (`FACTS_INTERVAL`,
   SG3AR-F02), and the Advice refresh's readings at most one more every 10 minutes on a counter of its own, so a fact
-  that flips all day (a tampered agent, TM-29) stores up to 288 snapshots a day beside the inventory thread's own:
+  that flips all day (a tampered agent, TM-29) stored up to 288 snapshots a day beside the inventory thread's own:
   at the 22.7 KB of the bench of §4, about 6.5 MB a day, 2.4 GB a year (R476-B2; not measured on a real store, whose
-  snapshot size depends on its devices). Each also writes its change events (kind 6), kept forever too.
+  snapshot size depends on its devices), each with its change events (kind 6), kept forever too.
+
+  Flapping facts (decision 491, `inventory::Pace`, in the writer, in memory only): a key whose value changed more
+  than 4 times within an hour among the snapshots offered to the writer flaps (the collector offers a facts snapshot
+  at most every 10 minutes per source, so up to about 12 changes an hour; a person's change of a setting or a device
+  comes a few times a day). While it flaps, a snapshot that differs from the stored one only in the values of
+  flapping keys is stored at most once every 3 h, with the then current values; a change of any other key, a key
+  added or removed (a device among them) or a `*.count` change is stored at once and carries the flapping keys'
+  current values; the first snapshot offered once the key settles (at most 4 changes in the hour again, so within
+  an hour of its last change) is stored at once, and the inventory thread offers one at least every hour. What is
+  stored is kept forever (RS-2). A flapping key thus stores at most 8 snapshots a day where it stored 288. Shown
+  late while a fact flaps, by up to 3 h: the `Inventory` reply (Know your PC, the hardware report), the facts Advice,
+  Explain, Compare and a relabel read from the stored snapshots, and the times of its change events; after it
+  settles, by up to an hour and the next offered snapshot. The online classifier sees every snapshot offered
+  (`runtime` `on_inventory`), so the labels it writes are not late. A writer start
+  begins with no history of changes. Tests: `a_fact_flipping_every_minute_for_a_day_stores_a_bounded_number_of_snapshots`,
+  `another_facts_change_during_flapping_is_stored_at_once`, `the_settled_value_is_stored_at_once`.
 
 - History size (#87, DEC-183, DEC-185 RS-1 and RS-2, `retention.rs`): the Settings choices set `JobPolicy`'s
   three tiers (raw days, minute days, history days): 1 day (1, 1, 1), 1 week (7, 7, 7), 1 month (30, 30, 30),
