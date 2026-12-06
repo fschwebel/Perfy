@@ -250,6 +250,29 @@ fn has_real_display(displays: &[ConnectedDisplay]) -> bool {
         .any(|d| d.connection != perfy_wire::agent::DisplayConnection::Virtual)
 }
 
+/// Item 448: whether display items hold a monitor's facts (its `display.<n>.edid`, or the `display.<n>.error`
+/// of its read). A display the agent reports connected whose monitor the system no longer lists (a monitor in
+/// DisplayPort's deep standby leaves Windows' list) has none.
+fn describes_a_monitor(items: &[perfy_model::inventory::Item]) -> bool {
+    items.iter().any(|i| {
+        i.key
+            .strip_prefix("display.")
+            .and_then(|k| k.split_once('.'))
+            .is_some_and(|(n, field)| {
+                !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && (field == "edid" || field == "error")
+            })
+    })
+}
+
+/// Item 448: whether the service's own display family lists at least one display (`display.count` above 0).
+fn lists_a_display(items: &[perfy_model::inventory::Item]) -> bool {
+    items
+        .iter()
+        .any(|i| i.key == "display.count" && i.value != "0")
+}
+
 /// The inventory's view of an agent's display report.
 fn connected_monitors(
     displays: &[ConnectedDisplay],
@@ -272,7 +295,9 @@ fn in_family(key: &str, family: &str) -> bool {
 /// the agent or the collector, an upgrade, before the first sign-in), its families keep these values instead of
 /// falling back to their `not_available.*` placeholders, so the stored inventory does not record
 /// `on -> (absent) -> on` for facts that never changed. Seeded at start from the last stored snapshot; the agent's
-/// next report replaces them.
+/// next report replaces them. Item 448: the display facts also stay while every monitor is off (a desktop is
+/// never without a display; a laptop's lid closed is the same case), so a monitor's standby writes no
+/// `Display ... removed` and `added` pair; a display listed again replaces them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FactsCarry {
     game_mode: Option<Vec<perfy_model::inventory::Item>>,
@@ -280,6 +305,9 @@ pub struct FactsCarry {
     wsl: Option<Vec<perfy_model::inventory::Item>>,
     display: Option<Vec<perfy_model::inventory::Item>>,
     game_bar: Option<Vec<perfy_model::inventory::Item>>,
+    /// Item 448: the service's own display family when it last listed a display, used while the agent's is not
+    /// known and the service lists none.
+    listed_display: Option<Vec<perfy_model::inventory::Item>>,
 }
 
 impl FactsCarry {
@@ -303,17 +331,20 @@ impl FactsCarry {
         });
         // The service's own `display.*` (every monitor it knows) is not the agent's: only a family with the
         // connections the agent reported is carried.
-        let display = family(DISPLAY).filter(|items| {
-            items
-                .iter()
-                .any(|i| i.key.starts_with("display.") && i.key.ends_with(".connection"))
-        });
+        // Item 448: the service's own list is carried as its last listing of a display.
+        let (display, own_display): (Vec<_>, Vec<_>) =
+            family(DISPLAY).into_iter().partition(|items| {
+                items
+                    .iter()
+                    .any(|i| i.key.starts_with("display.") && i.key.ends_with(".connection"))
+            });
         FactsCarry {
             game_mode: family(GAME_MODE),
             bitlocker: family(BITLOCKER),
             wsl,
-            display,
+            display: display.into_iter().next(),
             game_bar: family(GAME_BAR),
+            listed_display: own_display.into_iter().find(|items| lists_a_display(items)),
         }
     }
 
@@ -365,13 +396,15 @@ impl FactsCarry {
             );
         }
         // Item 223: the connected displays, matched to the monitors the system knows (whose EDID the service reads);
-        // when those cannot be read, the service's own family stays.
+        // when those cannot be read, the service's own family stays. Item 448: a report whose displays match no
+        // monitor the system lists (every monitor in standby) says nothing of them: the last facts stay.
         if let Some(displays) = facts.displays.filter(|d| has_real_display(d))
             && let Some(monitors) = known()
             && let Some(items) = perfy_collect::inventory::connected_display_items(
                 &connected_monitors(&displays),
                 &monitors,
             )
+            && (self.display.is_none() || describes_a_monitor(&items))
         {
             self.display = Some(items);
         }
@@ -384,12 +417,26 @@ impl FactsCarry {
             );
         }
         let mut items: Vec<Item> = snapshot.items().to_vec();
+        // Item 448: the service's own list, kept while it lists no display.
+        let own: Vec<Item> = items
+            .iter()
+            .filter(|i| in_family(&i.key, DISPLAY))
+            .cloned()
+            .collect();
+        let lists_none = snapshot.get("display.count") == Some("0");
+        if lists_a_display(&own) {
+            self.listed_display = Some(own);
+        }
+        let display = self
+            .display
+            .as_ref()
+            .or(self.listed_display.as_ref().filter(|_| lists_none));
         for (family, known) in [
-            (GAME_MODE, &self.game_mode),
-            (BITLOCKER, &self.bitlocker),
-            (WSL, &self.wsl),
-            (DISPLAY, &self.display),
-            (GAME_BAR, &self.game_bar),
+            (GAME_MODE, self.game_mode.as_ref()),
+            (BITLOCKER, self.bitlocker.as_ref()),
+            (WSL, self.wsl.as_ref()),
+            (DISPLAY, display),
+            (GAME_BAR, self.game_bar.as_ref()),
         ] {
             if let Some(known) = known {
                 let placeholder = format!("not_available.{family}");

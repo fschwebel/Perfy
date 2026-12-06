@@ -844,6 +844,91 @@ fn the_agents_connected_displays_replace_every_known_monitor() {
     );
 }
 
+/// Item 448: while every monitor is in standby (DisplayPort's deep standby takes it out of Windows' list), the
+/// agent's connected display matches no monitor the system lists, or the service lists none: the last display
+/// facts stay, also after a restart of the collector, so a standby stores no `Display ... removed` and `added` pair;
+/// a display listed again with other facts replaces them.
+#[test]
+fn a_monitor_in_standby_keeps_the_last_display_facts() {
+    use perfy_model::inventory::{Item, Snapshot};
+    use perfy_wire::agent::{ConnectedDisplay, DisplayConnection, MonitorId};
+    let dir = perfy_testkit::TestDir::new("collector-display-standby");
+    let mut conn =
+        perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite).unwrap();
+    let mut record = |s: &Snapshot| perfy_store::inventory::record(&mut conn, s).unwrap();
+    let service = |secs: i64, count: usize| {
+        let mut items = vec![
+            Item::new("cpu.name", "x").unwrap(),
+            Item::new("display.count", &count.to_string()).unwrap(),
+        ];
+        items.extend((0..count).map(|i| Item::new(&format!("display.{i}.edid"), "1.4").unwrap()));
+        Snapshot::new(perfy_model::time::Timestamp::from_secs(secs), items).unwrap()
+    };
+    let id = r"DISPLAY\ABC1234\5&1a2b&0&UID4352";
+    let listed = || {
+        Some(vec![perfy_win::display::Monitor {
+            instance_id: id.to_owned(),
+            edid: Ok(None),
+        }])
+    };
+    let connected = |monitor: Option<&str>, connection| AgentFacts {
+        displays: Some(vec![ConnectedDisplay {
+            monitor: monitor.map(|m| MonitorId::new(&m.to_ascii_uppercase()).unwrap()),
+            connection,
+            primary: true,
+        }]),
+        ..AgentFacts::default()
+    };
+    let port = DisplayConnection::DisplayPort;
+
+    // The agent's path: the display is matched, then its monitor leaves the list or loses its id.
+    let mut carry = FactsCarry::default();
+    let awake = carry.merge_with(service(1, 1), Some(connected(Some(id), port)), listed);
+    assert_eq!(awake.get("display.0.edid"), Some("absent"));
+    assert!(record(&awake).stored);
+    let asleep = carry.merge_with(service(2, 0), Some(connected(Some(id), port)), || {
+        Some(Vec::new())
+    });
+    assert_eq!(asleep.items(), awake.items(), "no monitor listed");
+    let unnamed = carry.merge_with(service(3, 1), Some(connected(None, port)), listed);
+    assert_eq!(
+        unnamed.items(),
+        awake.items(),
+        "a display without its monitor"
+    );
+    assert_eq!(record(&asleep), perfy_store::inventory::Recorded::default());
+
+    // The service's own list, the agent's never known: a listing of no display keeps the last one, also when the
+    // carry comes from the stored snapshot after a restart.
+    let mut own = FactsCarry::default();
+    assert_eq!(own.merge(service(4, 1), None), service(4, 1));
+    assert_eq!(
+        own.merge(service(5, 0), None).items(),
+        service(5, 1).items()
+    );
+    let restarted = || FactsCarry::from_snapshot(&service(6, 1));
+    assert_eq!(
+        restarted().merge(service(7, 0), None).items(),
+        service(7, 1).items()
+    );
+    assert_eq!(restarted().merge(service(8, 2), None), service(8, 2));
+
+    // Another display: its facts replace the last ones and are recorded.
+    let other = r"DISPLAY\DEF5678\5&3c4d&0&UID4353";
+    let replaced = carry.merge_with(
+        service(9, 1),
+        Some(connected(Some(other), DisplayConnection::Hdmi)),
+        || {
+            Some(vec![perfy_win::display::Monitor {
+                instance_id: other.to_owned(),
+                edid: Ok(None),
+            }])
+        },
+    );
+    assert_eq!(replaced.get("display.0.connection"), Some("HDMI"));
+    assert_eq!(record(&replaced).changes, 1);
+}
+
 /// Item 395: the agent's Xbox Game Bar state becomes `game_bar` (`present`, `absent`, `unknown`), a change calls the
 /// listener once, the last state is kept while the agent is away and seeded from a stored snapshot; without the
 /// agent's report the snapshot has no `game_bar` (the service writes none).

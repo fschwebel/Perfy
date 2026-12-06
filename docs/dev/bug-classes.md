@@ -17202,3 +17202,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 447): `inventory::trustee` (fixed). Checked, not affected: the agent's preflight,
   the broker's reader check, the pipe SDDL and `vendor` (both prefixes); the window's built-in Administrator test
   (`S-1-5-21-...-500` only, by definition).
+
+### BC-3261 A device asleep read as a device removed
+
+- **Class**: a listing taken while a device sleeps or settles (a monitor in standby, an adapter during a driver
+  install) lacks the device, and the code that records changes takes the listing as the device's removal, so
+  every standby writes a removal and its return.
+- **Seen in**: item 448 (decision of review 447, 2026-12-06): a monitor in DisplayPort's deep standby leaves
+  Windows' monitor list; the agent still reports its display connected, which then matches no monitor, so the
+  inventory lost the display's EDID facts at each standby (35 removals of each `display.0.*` fact in the live
+  change list; with BC-3251's fix each one also gained a return).
+- **Search**: `rg -n "connected_display_items|has_real_display|\.count\"" crates --type rust`; for each
+  listing that feeds the inventory: what does it return while the device sleeps, and does an empty or unmatched
+  listing replace the last facts?
+- **Prevention**: `FactsCarry::merge_with` keeps the last display facts when no connected display matches a
+  listed monitor, and the service's own list when it lists no display; a display listed again replaces them.
+- **Regression test**: `perfy-collector` `agent_hub::tests` `a_monitor_in_standby_keeps_the_last_display_facts`.
+- **Instances**: 2026-12-06 (item 448): the display family (fixed). Checked: the agent's report of no real
+  display (already kept, item 223); the GPU part during the D3DKMT settle time (kept, section 5.3 of
+  sensors.md); the GPU facts removed once on 2026-11-21 with `gpu.count` unchanged and no `gpu.error`, a
+  different path, not determined (row 471).

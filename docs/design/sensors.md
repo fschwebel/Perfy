@@ -1763,8 +1763,12 @@ reported, "after" the same register image decoded by the corrected table (golden
     `VGA`, `wireless`, `USB` or `other`), kept while the agent is away; before the first report, every monitor the
     system knows (`DISPLAY` enumerator, present or not, which also lists a generic monitor left from Windows setup
     and any monitor connected once). The agent's list is matched against the monitors of the last inventory read
-    (no device read on the Advice path); a monitor connected, disconnected or switched off for longer than the
-    agent's two reads (15 s apart) changes the inventory. EDID from each monitor's `Device Parameters` key: PNP manufacturer and product code, preferred detailed timing,
+    (no device read on the Advice path); a monitor connected or disconnected for longer than the agent's two
+    reads (15 s apart) changes the inventory. A list in which no connected display matches a monitor the system
+    lists, or a service list of no display, keeps the last display facts until a display is listed again
+    (item 448: a monitor in DisplayPort's deep standby leaves Windows' list, which wrote a `Display ... removed`
+    and `added` pair at each standby; a desktop is never without a display, and a laptop's lid closed is the
+    same case). EDID from each monitor's `Device Parameters` key: PNP manufacturer and product code, preferred detailed timing,
     the refresh rates of every detailed timing (base block and CTA-861 extensions), the range limits, and a VRR range
     when a "range limits only" descriptor spans more than 10 Hz (the amdgpu DisplayPort rule); HDMI and DisplayID VRR
     blocks are not parsed *(open)*. The EDID serial fields are never read. `edid` is `absent` for a monitor without
