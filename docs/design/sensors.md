@@ -766,7 +766,20 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   records nothing. A retry takes the
   whole snapshot: the collector injects the snapshot function behind its recording switch (#88), so a retry of
   the GPU part alone needs a reader injected by `perfy-collector` *(open)*. An enumeration that succeeds is
-  stored as it is: a GPU removed or added is a change. The D3DKMT reference of the agent's GPU cross-check
+  stored as it is (a GPU added is a change), unless it lists fewer GPUs than the GPU part read last (item 471,
+  BC-3261: an adapter leaves the list while its driver is replaced; a driver install gave `gpu.count` 1, 0, then 1
+  again 3 s later, every `gpu.0.*` fact recorded as removed and added). The snapshot then carries that part,
+  without `gpu.error`, and is taken again 10 s later (`GPU_FEWER_DELAY`, the gate's first settle time; after the
+  end of a settle time that runs then); the first snapshot that lists the GPUs again ends the episode and records
+  nothing. Bound: 3 retries (`GPU_FEWER_RETRIES`, 30 s) within 60 s of the first snapshot (`GPU_FEWER_WINDOW`);
+  after it the first snapshot that lists fewer GPUs is stored as it is, so a GPU removed is a change recorded
+  that much later. A failed read during this episode carries the kept part as above and neither ends the episode
+  nor restarts its bound; an enumeration that lists fewer GPUs ends an episode of failed reads. When the bound
+  passes with the reads since failed or not made (an external GPU unplugged, then the D3DKMT calls fail), the
+  listing the episode saw last becomes the kept part, so the removal is recorded and the "not read since" text
+  names that listing's time. The kept part lives on the inventory thread only: the first snapshot after a
+  collector start has none, so an enumeration that lists no GPU then is stored as it is. The D3DKMT
+  reference of the agent's GPU cross-check
   (`agent_gpu::d3dkmt_reference`, §5.4)
   enumerates and reads through the gate too: its adapter list is kept only from an enumeration that succeeded (one
   that lists no GPU included); until one does, it answers nothing and asks again at its next call. A read that

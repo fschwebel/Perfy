@@ -2523,10 +2523,11 @@ fn a_gpu_failure_that_outlasts_the_retries_is_recorded_once_until_a_read() {
     );
 }
 
-/// Item 261: an enumeration that succeeds with one GPU fewer is stored as a change, at once or after a settle
+/// Item 261, item 471: an enumeration that succeeds with one GPU fewer is stored as a change once the episode of
+/// fewer GPUs listed reaches its bound (the third retry, 10 s apart), whether it came at once or after a settle
 /// time.
 #[test]
-fn an_enumeration_with_one_gpu_fewer_is_stored_as_a_change() {
+fn an_enumeration_with_one_gpu_fewer_is_stored_as_a_change_after_the_bound() {
     let counts = |settles: Vec<(Duration, Duration)>| {
         let run = simulate_gpu_part(GpuScript {
             settles,
@@ -2536,16 +2537,309 @@ fn an_enumeration_with_one_gpu_fewer_is_stored_as_a_change() {
         });
         run.sunk
             .iter()
-            .map(|(_, s)| s.get("gpu.count").map(str::to_owned))
+            .map(|(at, s)| (at.as_millis(), s.get("gpu.count").map(str::to_owned)))
             .collect::<Vec<_>>()
     };
-    let n = |v: &str| Some(v.to_owned());
+    let n = |at: u128, v: &str| (at, Some(v.to_owned()));
     assert_eq!(
         (
             counts(Vec::new()),
             counts(vec![(Duration::from_secs(100), Duration::from_secs(130))])
         ),
-        (vec![n("2"), n("1")], vec![n("2"), n("2"), n("1")])
+        (
+            vec![
+                n(0, "2"),
+                n(102_000, "2"),
+                n(112_000, "2"),
+                n(122_000, "2"),
+                n(132_000, "1")
+            ],
+            vec![
+                n(0, "2"),
+                n(102_000, "2"),
+                n(130_050, "2"),
+                n(140_050, "2"),
+                n(150_050, "2"),
+                n(160_050, "1")
+            ]
+        )
+    );
+}
+
+/// Item 471, BC-3261: an adapter that leaves the D3DKMT list for a moment (a driver install: `gpu.count` 1, 0,
+/// then 1 again 3 s later in the stored changes) records no change: the snapshot that lists no GPU carries the
+/// GPU part read last, without `gpu.error`, and the next snapshot that lists the GPU ends the episode, whether it
+/// is the retry 10 s later or the snapshot of the device change of its return.
+#[test]
+fn a_gpu_missing_for_a_moment_records_no_change() {
+    let s = Duration::from_secs;
+    let script = |triggers: Vec<Duration>| GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(1), Some(0), Some(1)],
+        triggers,
+        end: s(1_000),
+    };
+    let retried = simulate_gpu_part(script(vec![s(100)]));
+    let returned = simulate_gpu_part(script(vec![s(100), s(103)]));
+    let none = vec![Vec::<String>::new(); 2];
+    assert_eq!(
+        (
+            sunk_summary(&retried),
+            gpu_changes(&retried),
+            sunk_summary(&returned),
+            gpu_changes(&returned)
+        ),
+        (
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_000)
+            ],
+            none.clone(),
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 105_000)
+            ],
+            none
+        )
+    );
+}
+
+/// Item 471: one GPU of two missing for a moment records no change either.
+#[test]
+fn one_gpu_of_two_missing_for_a_moment_records_no_change() {
+    let run = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(2), Some(1), Some(2)],
+        triggers: vec![Duration::from_secs(100)],
+        end: Duration::from_secs(1_000),
+    });
+    assert_eq!(
+        (sunk_summary(&run), gpu_changes(&run)),
+        (
+            vec![
+                gpus("2", "1", 0),
+                gpus("2", "2", 102_000),
+                gpus("2", "3", 112_000)
+            ],
+            vec![Vec::<String>::new(); 2]
+        )
+    );
+}
+
+/// Item 471: a GPU that stays missing is recorded as removed once, by the third retry (30 s after the first
+/// snapshot that listed none), every `gpu.0.*` fact with it; the snapshots after it record nothing more, and the
+/// hourly period resumes.
+#[test]
+fn a_gpu_missing_past_the_bound_is_recorded_once_after_it() {
+    let s = Duration::from_secs;
+    let run = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(1), Some(0)],
+        triggers: vec![s(100)],
+        end: s(4_000),
+    });
+    let mut removed: Vec<String> = run.sunk[0]
+        .1
+        .items()
+        .iter()
+        .filter(|i| i.key.starts_with("gpu."))
+        .map(|i| match i.key.as_str() {
+            "gpu.count" => "gpu.count: Some(\"1\") -> Some(\"0\")".to_owned(),
+            key => format!("{key}: Some({:?}) -> None", i.value),
+        })
+        .collect();
+    removed.sort();
+    let mut changes = gpu_changes(&run);
+    for c in &mut changes {
+        c.sort();
+    }
+    let none = Vec::<String>::new();
+    assert_eq!(
+        (
+            sunk_summary(&run),
+            changes,
+            removed.iter().any(|r| r.starts_with("gpu.0.name:"))
+        ),
+        (
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_000),
+                gpus("1", "4", 122_000),
+                gpus("0", "5", 132_000),
+                gpus("0", "6", 3_732_000)
+            ],
+            vec![none.clone(), none.clone(), none.clone(), removed, none],
+            true
+        )
+    );
+}
+
+/// Item 471: a failed enumeration during an episode of fewer GPUs listed carries the GPU part read last as well,
+/// and neither ends the episode nor restarts its bound: the GPU listed again records nothing; still missing, it is
+/// recorded at the third retry of the episode, as without the failure.
+#[test]
+fn a_failed_read_during_fewer_gpus_keeps_the_episode_and_its_bound() {
+    let run = |last: usize| {
+        simulate_gpu_part(GpuScript {
+            settles: Vec::new(),
+            reads: vec![Some(1), Some(0), None, Some(last)],
+            triggers: vec![Duration::from_secs(100)],
+            end: Duration::from_secs(1_000),
+        })
+    };
+    let back = run(1);
+    let gone = run(0);
+    assert_eq!(
+        (sunk_summary(&back), gpu_changes(&back), sunk_summary(&gone)),
+        (
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_000),
+                gpus("1", "4", 122_050)
+            ],
+            vec![Vec::<String>::new(); 3],
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_000),
+                gpus("1", "4", 122_050),
+                gpus("0", "5", 132_050)
+            ]
+        )
+    );
+}
+
+/// Item 471, review R471-F4: a GPU that leaves the list (an external GPU unplugged) just before the enumerations
+/// start failing is recorded as removed at the bound of the episode of fewer GPUs listed: the listing it saw
+/// becomes the GPU part read last, so the snapshots carry it, and the stale marker of the failed reads that
+/// follows is added to it, not to the part from before the removal.
+#[test]
+fn fewer_gpus_then_failed_reads_record_the_removal_at_the_bound() {
+    let run = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(2), Some(1), None],
+        triggers: vec![Duration::from_secs(100)],
+        end: Duration::from_secs(1_000),
+    });
+    let stale = format!(
+        "{GPU_STALE} 1970-01-01T00:01:40.000Z: {}; the GPU facts are those of that read",
+        perfy_win::Error::Timeout { api: "test" }
+    );
+    assert_eq!(
+        sunk_summary(&run),
+        vec![
+            gpus("2", "1", 0),
+            gpus("2", "2", 102_000),
+            gpus("2", "3", 112_000),
+            gpus("2", "4", 122_050),
+            gpus("1", "5", 132_100),
+            (
+                142_150,
+                Some("1".to_owned()),
+                Some(stale),
+                Some("6".to_owned()),
+                true
+            )
+        ]
+    );
+}
+
+/// Item 471: an enumeration that lists fewer GPUs after a failed one ends the episode of failed reads and starts
+/// one of fewer GPUs listed: the GPU part read last is carried without `gpu.error`, the GPU listed again records
+/// nothing, and a GPU still missing is recorded at the third retry after that enumeration.
+#[test]
+fn fewer_gpus_after_a_failed_read_are_kept_without_the_error() {
+    let run = |reads: Vec<Option<usize>>| {
+        simulate_gpu_part(GpuScript {
+            settles: Vec::new(),
+            reads,
+            triggers: vec![Duration::from_secs(100)],
+            end: Duration::from_secs(1_000),
+        })
+    };
+    let back = run(vec![Some(1), None, Some(0), Some(1)]);
+    let gone = run(vec![Some(1), None, Some(0)]);
+    assert_eq!(
+        (sunk_summary(&back), gpu_changes(&back), sunk_summary(&gone)),
+        (
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_050),
+                gpus("1", "4", 122_050)
+            ],
+            vec![Vec::<String>::new(); 3],
+            vec![
+                gpus("1", "1", 0),
+                gpus("1", "2", 102_000),
+                gpus("1", "3", 112_050),
+                gpus("1", "4", 122_050),
+                gpus("1", "5", 132_050),
+                gpus("0", "6", 142_050)
+            ]
+        )
+    );
+}
+
+/// Item 471, BC-91: the snapshots of an episode of fewer GPUs listed stay bounded. Enumerations that alternate
+/// between no GPU and a failure take six snapshots, the removal recorded at the fifth (the third retry, a failed
+/// read that carries the listing the episode saw: R471-F4), then the hourly period resumes; device changes every
+/// 5 s for 10 minutes take no snapshot beyond their own, and the removal is recorded at the bound of the episode
+/// (60 s).
+#[test]
+fn the_snapshots_of_fewer_gpus_stay_bounded() {
+    let s = Duration::from_secs;
+    let mut alternating = vec![Some(1)];
+    for _ in 0..50 {
+        alternating.extend([Some(0), None]);
+    }
+    let alternating = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: alternating,
+        triggers: vec![s(100)],
+        end: s(7_300),
+    });
+    let storm: Vec<Duration> = (0..=120).map(|k| s(100 + 5 * k)).collect();
+    let storm = simulate_gpu_part(GpuScript {
+        settles: Vec::new(),
+        reads: vec![Some(1), Some(0)],
+        triggers: storm,
+        end: s(1_000),
+    });
+    let first_without = storm
+        .sunk
+        .iter()
+        .find(|(_, s)| s.get("gpu.count") == Some("0"))
+        .map(|(at, _)| at.as_millis());
+    assert_eq!(
+        (
+            alternating.taken,
+            alternating
+                .sunk
+                .iter()
+                .position(|(_, s)| s.get("gpu.count") == Some("0")),
+            storm.taken.len(),
+            first_without
+        ),
+        (
+            vec![
+                ms(0),
+                s(102),
+                s(112),
+                ms(122_050),
+                ms(132_050),
+                ms(142_100),
+                ms(3_742_100),
+                ms(3_752_150)
+            ],
+            Some(4),
+            122,
+            Some(162_000)
+        )
     );
 }
 

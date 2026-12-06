@@ -441,6 +441,25 @@ pub const GPU_RETRY_WINDOW: Duration = Duration::from_secs(300);
 /// a second), which on a GPU whose read is slow every time starts the next settle time.
 pub const GPU_RETRY_MARGIN: Duration = Duration::from_millis(50);
 
+/// The wait before a snapshot is taken again after one whose enumeration listed fewer GPUs than the GPU part read
+/// last (item 471, BC-3261: an adapter leaves the D3DKMT list while its driver is replaced; the stored changes of
+/// a driver install show `gpu.count` 1, 0, then 1 again 3 s later). The gap of that install and the stop and start
+/// of a device whose driver is replaced (seconds) end within one wait, so one retry usually ends the episode; it
+/// is also the gate's first settle time (`gpu_settle::BASE`), so a temperature read that failed when the adapter
+/// left is usually over its settle time by then. A retry that finds a settle time running waits for its end
+/// plus [`GPU_RETRY_MARGIN`].
+pub const GPU_FEWER_DELAY: Duration = Duration::from_secs(10);
+/// Snapshots taken again in an episode of fewer GPUs listed: the one that still lists fewer GPUs at the last is
+/// sunk as it is. Three, [`GPU_FEWER_DELAY`] apart, keep the GPU facts 30 s, ten times the gap observed, and record
+/// a real removal (a GPU disabled or unplugged) 30 s late.
+pub const GPU_FEWER_RETRIES: u32 = 3;
+/// The longest time after the first snapshot of an episode of fewer GPUs listed during which the GPU part read
+/// last is kept: it bounds the retries that wait for settle times and the snapshots that device changes keep
+/// taking. A snapshot that lists fewer GPUs after it is sunk as it is, so a removal is recorded within a minute
+/// whenever the GPU part can be read; when the reads since failed or were not made, the listing the episode saw
+/// last is carried from the bound on (review R471-F4).
+pub const GPU_FEWER_WINDOW: Duration = Duration::from_secs(60);
+
 /// The GPU part through `gate` ([`gpus`]): `read` (the enumeration and the queries of each GPU) is made unless a
 /// settle time runs, and one that fails or takes longer than [`SLOW_INVENTORY`] starts one. A part not read is
 /// `gpu.error` starting with [`GPU_NOT_READ`], with the error when the read failed.
@@ -1858,13 +1877,43 @@ impl Waiter for ChannelWaiter {
     }
 }
 
-/// An episode of snapshots whose GPU part was not read ([`GpuKeep`]).
+/// An episode of snapshots whose GPU part was not read, or that listed fewer GPUs than the GPU part read last
+/// ([`GpuKeep`]).
 #[derive(Clone, Copy, Debug)]
 struct Episode {
     /// When its first snapshot was taken.
     since: Duration,
     /// The retries taken so far.
     retries: u32,
+    /// When its last snapshot or retry was taken: an episode of fewer GPUs listed is retried
+    /// [`GPU_FEWER_DELAY`] after it.
+    tried: Duration,
+}
+
+impl Episode {
+    fn new(now: Duration) -> Episode {
+        Episode {
+            since: now,
+            retries: 0,
+            tried: now,
+        }
+    }
+
+    /// Whether this episode of fewer GPUs listed has reached its bound at `now` ([`GPU_FEWER_RETRIES`],
+    /// [`GPU_FEWER_WINDOW`]).
+    fn fewer_over(&self, now: Duration) -> bool {
+        self.retries >= GPU_FEWER_RETRIES || now >= self.since.saturating_add(GPU_FEWER_WINDOW)
+    }
+}
+
+/// The `gpu` facts of `snapshot` (`gpu.count`, `gpu.error`, `gpu.N.*`).
+fn gpu_family_items(snapshot: &Snapshot) -> Vec<Item> {
+    snapshot
+        .items()
+        .iter()
+        .filter(|i| inventory::in_any_family(&i.key, &GPU_FAMILY))
+        .cloned()
+        .collect()
 }
 
 /// The GPU part on the inventory thread (item 261, BC-784): a snapshot whose GPU part could not be read (a settle
@@ -1881,15 +1930,34 @@ struct Episode {
 ///   `gpu.error` starting with [`GPU_STALE`] (the time of the last read, and why the part was not read since),
 ///   until a snapshot reads the GPU part: an enumeration that keeps failing (a broken driver) is recorded, once,
 ///   with a text that stays the same from one snapshot to the next.
-/// - A snapshot whose enumeration succeeded is sunk as it is: a GPU removed or added is a change.
+/// - A snapshot whose enumeration succeeded is sunk as it is (a GPU added is a change), unless it lists fewer GPUs
+///   than the GPU part read last (item 471, BC-3261: an adapter leaves the list while its driver is replaced). It
+///   then carries that part, without `gpu.error`, and is taken again [`GPU_FEWER_DELAY`] later; the episode ends
+///   at the first snapshot that lists as many GPUs or more, sunk as it is (nothing recorded when its GPU part is
+///   the one carried), or at the bound ([`GPU_FEWER_RETRIES`], [`GPU_FEWER_WINDOW`]), after which the first
+///   snapshot that lists fewer GPUs is sunk as it is: a GPU removed is a change, recorded that much later. A
+///   failed read during this episode is handled as above and neither ends it nor restarts its bound; a snapshot
+///   that lists fewer GPUs ends an episode of failed reads. When the bound passes with the reads since failed or
+///   not made (review R471-F4: an external GPU unplugged, then the D3DKMT calls fail), the listing the episode
+///   saw last becomes the GPU part read last: the snapshots carry it, so the removal is recorded, and a
+///   [`GPU_STALE`] marker names its time.
+/// - The kept part lives on this thread only: after a collector start the first snapshot has none, so an
+///   enumeration that lists no GPU then (a driver being replaced at the start) is recorded as it is.
 #[derive(Debug, Default)]
 struct GpuKeep {
-    /// The `gpu` facts of the last snapshot whose GPU part was read, and when it was taken.
+    /// The `gpu` facts of the last snapshot whose GPU part was read and sunk as it is (or the listing an episode
+    /// of fewer GPUs listed saw last, once its bound passed), and when it was taken.
     last: Option<(Timestamp, Vec<Item>)>,
     /// The snapshot held back.
     held: Option<Snapshot>,
-    /// The episode in progress.
+    /// The episode of failed reads in progress.
     episode: Option<Episode>,
+    /// The episode of fewer GPUs listed than in `last` in progress: it lasts until a snapshot whose GPU part was
+    /// read is sunk as it is, or until its bound passes with no such snapshot ([`GpuKeep::adopt_fewer`]).
+    fewer: Option<Episode>,
+    /// The `gpu` facts of the last snapshot of the episode of fewer GPUs listed that listed fewer GPUs, and when
+    /// it was taken.
+    seen: Option<(Timestamp, Vec<Item>)>,
     /// Why the GPU part of the episode in progress was not read: the error of its last failed enumeration.
     reason: Option<String>,
     /// The `gpu.error` item carried with the kept facts since an episode ended without the GPU part read.
@@ -1903,40 +1971,89 @@ impl GpuKeep {
     /// once.
     fn end_episode(&mut self) {
         self.episode = None;
-        if self.stale.is_some() {
-            return;
+        if self.stale.is_none() {
+            self.stale = self.stale_item();
         }
-        let Some((at, _)) = &self.last else {
-            return;
-        };
+    }
+
+    /// The [`GPU_STALE`] item for the GPU part read last (`None` without one).
+    fn stale_item(&self) -> Option<Item> {
+        let (at, _) = self.last.as_ref()?;
         let at = perfy_model::log::utc_millis(*at);
         let reason = self.reason.as_deref().unwrap_or(GPU_SETTLING);
-        self.stale = Item::new(
+        Item::new(
             "gpu.error",
             &format!("{GPU_STALE} {at}: {reason}; {GPU_KEPT}"),
         )
         .or_else(|_| Item::new("gpu.error", &format!("{GPU_STALE} {at}; {GPU_KEPT}")))
-        .ok();
+        .ok()
     }
 
-    /// A retry of the episode is taken (counted before the snapshot, so one that panics counts too).
-    fn retried(&mut self) {
-        if let Some(episode) = &mut self.episode {
-            episode.retries = episode.retries.saturating_add(1);
+    /// At `now`, past the bound of the episode of fewer GPUs listed with no snapshot whose GPU part was read sunk
+    /// since (the reads failed or were not made: R471-F4), the listing it saw last becomes the GPU part read last,
+    /// so the snapshots carry it and the removal is recorded; a [`GPU_STALE`] marker already carried names its
+    /// time from then on.
+    fn adopt_fewer(&mut self, now: Duration) {
+        if !self.fewer.is_some_and(|f| f.fewer_over(now)) {
+            return;
         }
+        self.fewer = None;
+        if let Some(seen) = self.seen.take() {
+            self.last = Some(seen);
+            if self.stale.is_some() {
+                self.stale = self.stale_item();
+            }
+        }
+    }
+
+    /// A retry of the episodes in progress is taken at `now` (counted before the snapshot, so one that panics
+    /// counts too).
+    fn retried(&mut self, now: Duration) {
+        for episode in [&mut self.episode, &mut self.fewer].into_iter().flatten() {
+            episode.retries = episode.retries.saturating_add(1);
+            episode.tried = now;
+        }
+    }
+
+    /// `snapshot`, whose GPU part was read, taken at `now`, with the GPU part read last in its place when it lists
+    /// fewer GPUs than that part within the bound of the episode of fewer GPUs listed, which it starts if none runs
+    /// (it ends any episode of failed reads). `None`: it is to be sunk as it is.
+    fn keep_fewer(&mut self, snapshot: &Snapshot, now: Duration) -> Option<Snapshot> {
+        let count = |value: Option<&str>| value.and_then(|v| v.parse::<usize>().ok());
+        let (_, part) = self.last.as_ref()?;
+        let before = count(
+            part.iter()
+                .find(|i| i.key == "gpu.count")
+                .map(|i| i.value.as_str()),
+        )?;
+        if count(snapshot.get("gpu.count"))? >= before {
+            return None;
+        }
+        if self.fewer.get_or_insert(Episode::new(now)).fewer_over(now) {
+            return None;
+        }
+        self.held = None;
+        self.episode = None;
+        self.reason = None;
+        self.stale = None;
+        let kept = snapshot.with_families_replaced(&GPU_FAMILY, part, snapshot.taken_at);
+        self.seen = Some((snapshot.taken_at, gpu_family_items(snapshot)));
+        Some(kept)
     }
 
     /// What to sink for `snapshot`, taken at `now`.
     fn pass(&mut self, snapshot: Snapshot, now: Duration) -> Option<Snapshot> {
+        if let Some(fewer) = &mut self.fewer {
+            fewer.tried = now;
+        }
         if !gpu_not_read(&snapshot) {
+            if let Some(kept) = self.keep_fewer(&snapshot, now) {
+                return Some(kept);
+            }
+            self.fewer = None;
+            self.seen = None;
             if snapshot.get("gpu.count").is_some() {
-                let part = snapshot
-                    .items()
-                    .iter()
-                    .filter(|i| inventory::in_any_family(&i.key, &GPU_FAMILY))
-                    .cloned()
-                    .collect();
-                self.last = Some((snapshot.taken_at, part));
+                self.last = Some((snapshot.taken_at, gpu_family_items(&snapshot)));
             }
             self.held = None;
             self.episode = None;
@@ -1951,10 +2068,8 @@ impl GpuKeep {
         {
             self.reason = Some(detail.to_owned());
         }
-        self.episode.get_or_insert(Episode {
-            since: now,
-            retries: 0,
-        });
+        self.adopt_fewer(now);
+        self.episode.get_or_insert(Episode::new(now));
         let bound = self.retry_at(now, None).is_none();
         if bound {
             self.end_episode();
@@ -1976,9 +2091,9 @@ impl GpuKeep {
         }
     }
 
-    /// When the snapshot is due again at `now`, with `left` of a settle time of the D3DKMT calls running: at its
-    /// end plus [`GPU_RETRY_MARGIN`], at the bound of the episode at the latest. `None`: no episode runs, or its
-    /// bound is reached.
+    /// When the snapshot is due again at `now` for the episode of failed reads, with `left` of a settle time of the
+    /// D3DKMT calls running: at its end plus [`GPU_RETRY_MARGIN`], at the bound of the episode at the latest.
+    /// `None`: no episode runs, or its bound is reached.
     fn retry_at(&self, now: Duration, left: Option<Duration>) -> Option<Duration> {
         let episode = self.episode?;
         let end = episode.since.saturating_add(GPU_RETRY_WINDOW);
@@ -1992,22 +2107,46 @@ impl GpuKeep {
         )
     }
 
-    /// The next retry at `now` with `left` of a settle time running ([`GpuKeep::retry_at`]); when there is none
-    /// (the bound is reached), the episode ends and the snapshot held back, if any, is returned to be sunk as it
-    /// is.
+    /// When the snapshot is due again at `now` for the episode of fewer GPUs listed, with `left` of a settle time
+    /// running: [`GPU_FEWER_DELAY`] after its last snapshot or retry, after the end of the settle time plus
+    /// [`GPU_RETRY_MARGIN`] if later, at the bound of the episode at the latest. `None`: no such episode runs, or
+    /// its bound is reached.
+    fn fewer_retry_at(&self, now: Duration, left: Option<Duration>) -> Option<Duration> {
+        let episode = self.fewer?;
+        if episode.fewer_over(now) {
+            return None;
+        }
+        let settled = left.map_or(now, |l| {
+            now.saturating_add(l).saturating_add(GPU_RETRY_MARGIN)
+        });
+        Some(
+            episode
+                .tried
+                .saturating_add(GPU_FEWER_DELAY)
+                .max(settled)
+                .min(episode.since.saturating_add(GPU_FEWER_WINDOW)),
+        )
+    }
+
+    /// The next retry at `now` with `left` of a settle time running, the earlier of the two episodes'
+    /// ([`GpuKeep::retry_at`], [`GpuKeep::fewer_retry_at`]); an episode of fewer GPUs listed past its bound is
+    /// settled first ([`GpuKeep::adopt_fewer`]). When the episode of failed reads has no retry (its bound is
+    /// reached), it ends and the snapshot held back, if any, is returned to be sunk as it is (a snapshot is held
+    /// back only before a GPU part was read, so never during an episode of fewer GPUs listed).
     fn next(
         &mut self,
         now: Duration,
         left: Option<Duration>,
     ) -> (Option<Duration>, Option<Snapshot>) {
-        let at = self.retry_at(now, left);
-        if at.is_some() {
-            return (at, None);
+        self.adopt_fewer(now);
+        let fewer = self.fewer_retry_at(now, left);
+        if let Some(at) = self.retry_at(now, left) {
+            return (Some(fewer.map_or(at, |f| f.min(at))), None);
         }
         if self.episode.is_some() {
             self.end_episode();
         }
-        (None, self.held.take())
+        (fewer, self.held.take())
     }
 }
 
@@ -2055,7 +2194,7 @@ fn run(
                 continue;
             }
             if retry {
-                gpu.retried();
+                gpu.retried(now);
             }
             if let Some(out) = read().and_then(|snapshot| gpu.pass(snapshot, waiter.now())) {
                 deliver(out);
