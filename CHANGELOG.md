@@ -3,6 +3,23 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.22 - 2026-12-06
+
+- Sessions & events no longer lists a false "Clock step: a sample time went back by ... h" after waking from sleep,
+  and the return of a display after a monitor standby is recorded, not only its removal.
+- On a PC with a laptop's power adapter, the power tile names the rest of the PC idle or under load from the laptop's
+  own figures, and Advice counts the time on battery and on AC power in full (it counted a fifth of it).
+- The Perfy agent withdraws its graphics cards' readings when a driver update stops its library, instead of leaving
+  them shown as stale.
+- "Save the report" writes into your Documents folder also when OneDrive has moved it, and `perfy export` deletes
+  its partial file when it fails.
+- Clearer words: counts of one ("1 day", not "1 days"), Compare's "Frame rate, median" and "1 % low", and the same
+  workload names in the Explain panel as everywhere else.
+- Ages of a minute or more read in minutes and seconds, times on ranges of several days carry their date, and About
+  says the history size is not known instead of showing the default while the service has not said it.
+- The check of the machine's program folders (PATH) keeps a Microsoft Entra ID account's identifier out of the stored
+  facts, and the guard against network paths refuses more disguised forms.
+
 ## 0.2.1074 - 2026-11-25
 
 - Now and Measurements: on a processor with two kinds of cores (performance and efficient cores, or full and compact
