@@ -69,7 +69,7 @@ fn sensors_shows_each_source_status_with_its_reason() {
         "This build of Perfy does not include it."
     );
     assert_eq!(value_of(&h, "Sources summary"), "1 of 4 sources Ok");
-    assert!(value_of(&h, "Agent").starts_with("No agent in this session"));
+    assert!(value_of(&h, "Agent").starts_with("No Perfy agent in this session"));
 }
 
 #[test]

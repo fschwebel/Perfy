@@ -126,7 +126,7 @@ fn without_an_agent_the_page_offers_to_start_the_installed_one() {
         let local = FixedLocal::new(facts(AgentOffer::Available));
         let starts = local.starts();
         let mut h = sensors(trace_source().with_status(status(true)), look, local);
-        assert!(value_of(&h, "Agent").starts_with("No agent in this session"));
+        assert!(value_of(&h, "Agent").starts_with("No Perfy agent in this session"));
         click_first_start(&mut h);
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(
@@ -1694,7 +1694,7 @@ fn the_no_agent_state_is_yellow_on_now_and_neutral_on_sensors() {
     for look in [DARK, LIGHT] {
         let local = FixedLocal::new(facts(AgentOffer::Available));
         let mut h = sensors(trace_source().with_status(status(true)), look, local);
-        assert!(value_of(&h, "Agent").starts_with("No agent in this session"));
+        assert!(value_of(&h, "Agent").starts_with("No Perfy agent in this session"));
         assert_eq!(dot_before(&h, "Agent"), None, "the Agent card has no dot");
         open(&mut h, "Now");
         let v = visuals(&h);

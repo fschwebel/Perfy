@@ -895,13 +895,7 @@ fn agent(ui: &mut egui::Ui, app: &mut App) {
             }
             Some(true) => {
                 // DEC-134 (Y-05): neutral here; the warning is the banner of Now, where the Start button is.
-                widgets::named_value(
-                    ui,
-                    "Agent",
-                    "No agent in this session: the GPU sensors (ADLX, ADL, NVML), the cooler, Game Mode and the \
-                     foreground application need perfy-agent.exe",
-                    false,
-                );
+                widgets::named_value(ui, "Agent", crate::ui::pages::now::NO_AGENT, false);
                 // Why the agent cannot be started from this window: `AgentOffer::refusal`, the one wording.
                 match offer {
                     Some(AgentOffer::Available) => start_button(ui, app),

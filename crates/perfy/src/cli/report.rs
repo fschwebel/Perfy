@@ -505,7 +505,7 @@ pub fn render(input: &ReportInput<'_>) -> String {
             w.line(&format!("  - {n}: {st}"));
         }
         if s.no_agent_in_session {
-            w.line("- No agent in the session: Game Mode, foreground, BitLocker and ADLX inputs are missing");
+            w.line(&format!("- {}", crate::ui::pages::now::NO_AGENT));
         }
     } else {
         w.line("- Sources: not read");

@@ -306,8 +306,10 @@ fn waiting_for_samples(ui: &mut egui::Ui, app: &mut App) {
 
 /// The banner of a session without an agent (UIR-18): the cause once, with the Start button of About's Agent card
 /// (`App::start_agent`); cards that miss only agent sources say "Needs the Perfy agent".
-pub const NO_AGENT: &str = "No Perfy agent in this session: GPU sensors, cooler, Game Mode and the foreground \
-                            application are unavailable.";
+/// Item 469 (review 447, A-05): the one wording of a session without the agent, on Now, on Components and in both
+/// reports (they said it three ways, and the advice report named ADLX on an NVIDIA PC).
+pub const NO_AGENT: &str = "No Perfy agent in this session: the GPU sensors, the cooler, the foreground \
+                            application, Game Mode and BitLocker are not read.";
 
 fn no_agent_banner(ui: &mut egui::Ui, app: &mut App) {
     if !app

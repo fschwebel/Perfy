@@ -8142,6 +8142,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Intel-only or NVIDIA PC, with the reason "the Perfy agent is not running in this session" while it ran
     (fixed: `Mapper::unavailable` checks the GPUs' PCI vendor, and the reason is the library's absence
     when the agent runs); test `mapper::tests` `adlx_is_missing_only_on_a_pc_with_an_amd_gpu`.
+  - Item 469 2026-12-06 (review 447, A-05): the advice report's "ADLX inputs are missing" without an
+    agent, on every PC whatever its GPU (fixed: one vendor-neutral wording, `now::NO_AGENT`, in the
+    window and both reports); tests `ui_sensors`, `ui_pages_other`, the `report-replayed-week.md`
+    golden.
 
 ### BC-1505 An inference that names one cause where its evidence allows two
 

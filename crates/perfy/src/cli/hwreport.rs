@@ -703,13 +703,10 @@ fn sources_section(
                     "; its configuration file was rejected, so it uses its defaults or its last good configuration",
                 );
             }
-            if s.no_agent_in_session {
-                service.push_str(
-                    "; no agent in the session: GPU vendor libraries, the cooler, Game Mode and the foreground app \
-                     are not read",
-                );
-            }
             o.line(service);
+            if s.no_agent_in_session {
+                o.line(format!("- {}", crate::ui::pages::now::NO_AGENT));
+            }
         }
         Err(why) => o.line(format!("- Status: not read: {}", md.text(why))),
     }
