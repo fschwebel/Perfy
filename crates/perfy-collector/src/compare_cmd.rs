@@ -2,8 +2,8 @@
 //! `perfy_analyze::compare` from what the store holds, read-only.
 //!
 //! - Units: with a label, the `perfy run` runs of that label (a stop mark with its result, paired with the
-//!   latest start mark of the same label before it; without one the run starts `wall time` before its stop, but not
-//!   before the day before the window, where start marks are looked for: R476-B1);
+//!   latest start mark of the same label before it; without one the run starts `wall time` before its stop, at most
+//!   [`MAX_RUN_WALL_US`] before it: R476-B1, R476b2);
 //!   otherwise the workload sessions overlapping the window, of one workload when one is given. A unit whose time
 //!   falls in both windows (a session or a run across the boundary of a change, or in the overlap of two windows)
 //!   cannot tell one side from the other: it is left out of both and named in a "not checked" line (item 453;
@@ -37,6 +37,11 @@ const SECOND_US: i64 = 1_000_000;
 const DAY_US: i64 = 86_400 * SECOND_US;
 /// Units per side at most (the most recent are kept).
 pub const MAX_UNITS: usize = 500;
+/// The longest run (R476-B1): the pipe refuses a stop mark of a longer one (`ipc::handlers::mark`), and a run without
+/// its start mark starts at most this long before its stop, whatever an earlier build stored. A compare window lasts at
+/// most 31 days (`ipc::advice_wire::MAX_COMPARE_WINDOW_US`), so a longer run can never be one of its units; the client's
+/// value set the extent of the unit's reads, which the 4 h pieces and their interrupt checks now bound.
+pub const MAX_RUN_WALL_US: u64 = 31 * 86_400_000_000;
 
 fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e}")
@@ -530,8 +535,12 @@ fn runs(
     to: Timestamp,
 ) -> Result<Vec<Unit>, String> {
     // Start marks may precede the window; read a day before it.
-    let lookback = Timestamp::from_micros(from.micros().saturating_sub(DAY_US));
-    let events = view.events(lookback, to).map_err(ctx("events"))?;
+    let events = view
+        .events(
+            Timestamp::from_micros(from.micros().saturating_sub(DAY_US)),
+            to,
+        )
+        .map_err(ctx("events"))?;
     let mut last_start: Option<Timestamp> = None;
     let mut out = Vec::new();
     for e in events {
@@ -557,13 +566,14 @@ fn runs(
             last_start = None;
             continue;
         }
-        let wall = i64::try_from(r.wall_us).unwrap_or(i64::MAX);
-        // R476-B1: a run without its start mark starts its wall time before its stop, but not before the day
-        // before the window, where the start marks are looked for: `wall_us` is the client's value, and it set
-        // the extent of the unit's reads. Its wall time is still the one it reported.
-        let start = last_start.filter(|s| *s <= ts).unwrap_or_else(|| {
-            Timestamp::from_micros(ts.micros().saturating_sub(wall).max(lookback.micros()))
-        });
+        // R476-B1, R476b2: a run without its start mark starts its wall time before its stop, at most
+        // MAX_RUN_WALL_US before it: `wall_us` is the client's value (an earlier build stored any), and it set the
+        // extent of the unit's reads. A long legitimate run (72 h) keeps its whole span; its wall time is the one it
+        // reported.
+        let wall = i64::try_from(r.wall_us.min(MAX_RUN_WALL_US)).unwrap_or(i64::MAX);
+        let start = last_start
+            .filter(|s| *s <= ts)
+            .unwrap_or_else(|| Timestamp::from_micros(ts.micros().saturating_sub(wall)));
         last_start = None;
         let mut values = vec![(Metric::WallTime, r.wall_us as f64 / 1e6)];
         if let Some(c) = r.cpu_us {

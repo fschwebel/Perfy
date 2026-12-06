@@ -811,26 +811,28 @@ fn several_units_left_out_are_counted_and_three_named() {
     assert_eq!(left_out_line(&[]), None);
 }
 
-/// R476-B1 (BC-66): a stop mark's wall time is the client's value; a run without its start mark starts at most a day
-/// before the window, where start marks are looked for, whatever wall time it carries (`u64::MAX` here, as an earlier
-/// build stored it). Its unit's reads covered every stored sample before.
-#[test]
-fn a_run_without_its_start_mark_starts_at_most_a_day_before_the_window() {
-    let dir = TestDir::new("compare-long-run");
+/// The units of label `label` in the window `[from, to)` (seconds after T0) of a store whose only event is a stop mark
+/// of that label at `stop` (seconds after T0) with the wall time `wall_us` and no start mark.
+fn run_units_of_one_stop(
+    name: &str,
+    stop: i64,
+    wall_us: u64,
+    (from, to): (i64, i64),
+) -> Vec<(i64, i64)> {
+    let dir = TestDir::new(name);
     let db = dir.join("perfy.db");
     let mut w = Writer::resume(
         open(&db, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     )
     .expect("writer");
-    let stop = Timestamp::from_secs(T0 + 10 * DAY);
     w.record(Event::Mark {
-        ts: stop,
+        ts: Timestamp::from_secs(T0 + stop),
         stop: true,
         label: "long".to_owned(),
         sid: "S-1-5-21-1-2-3-1001".to_owned(),
         run: Some(RunRecord {
-            wall_us: u64::MAX,
+            wall_us,
             exit_code: 0,
             cpu_us: None,
         }),
@@ -839,14 +841,48 @@ fn a_run_without_its_start_mark_starts_at_most_a_day_before_the_window() {
     w.stage().expect("stage");
     drop(w);
     let view = StoreView::open(&db).expect("view");
-    let window = (
-        Timestamp::from_secs(T0 + 9 * DAY),
-        Timestamp::from_secs(T0 + 11 * DAY),
-    );
-    let units = runs(&view, "long", window.0, window.1).expect("runs");
+    runs(
+        &view,
+        "long",
+        Timestamp::from_secs(T0 + from),
+        Timestamp::from_secs(T0 + to),
+    )
+    .expect("runs")
+    .iter()
+    .map(|u| {
+        (
+            u.start.micros() / SECOND_US - T0,
+            u.end.micros() / SECOND_US - T0,
+        )
+    })
+    .collect()
+}
+
+/// R476-B1 (BC-66): a stop mark's wall time is the client's value; a run without its start mark starts at most 31 days
+/// (`MAX_RUN_WALL_US`) before its stop, whatever wall time it carries (`u64::MAX` here, as an earlier build stored it).
+/// Its unit's reads covered every stored sample before.
+#[test]
+fn a_run_without_its_start_mark_starts_at_most_31_days_before_its_stop() {
+    let stop = 40 * DAY;
     assert_eq!(
-        units.iter().map(|u| (u.start, u.end)).collect::<Vec<_>>(),
-        [(Timestamp::from_secs(T0 + 8 * DAY), stop)]
+        run_units_of_one_stop("compare-long-run", stop, u64::MAX, (39 * DAY, 41 * DAY)),
+        [(stop - 31 * DAY, stop)]
+    );
+}
+
+/// R476b2 (review of R476-B1): a 72 h run that ends 2 h into the window keeps its whole span, so its duration, means,
+/// limiters and coverage are those of the run; the clamp to a day before the window cut it to 26 h.
+#[test]
+fn a_72_h_run_without_its_start_mark_keeps_its_whole_span() {
+    let (from, stop) = (10 * DAY, 10 * DAY + 2 * 3600);
+    assert_eq!(
+        run_units_of_one_stop(
+            "compare-72h-run",
+            stop,
+            72 * 3_600_000_000,
+            (from, from + DAY)
+        ),
+        [(stop - 72 * 3600, stop)]
     );
 }
 

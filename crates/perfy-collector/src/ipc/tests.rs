@@ -2753,6 +2753,54 @@ fn a_start_mark_the_writer_refuses_opens_no_run() {
     server.stop();
 }
 
+/// R476b2 (review of R476-B9): a stop mark that is refused (here a run over 31 days) still closes the caller's own
+/// run, whose command has ended; it returned before the close. The run table is process-wide; nextest runs each test
+/// in a process of its own.
+#[test]
+fn a_refused_stop_mark_closes_the_callers_run() {
+    use perfy_wire::ui::{Mark, MarkAction, MarkLabel, RunResult, RunRoot};
+    let dir = TestDir::new("ipc-refused-stop");
+    let (server, name, _store) = notes_server(&dir);
+    let mut c = client(&name);
+    let own = RunRoot {
+        pid: std::process::id(),
+        create_time: perfy_win::selfproc::creation_time(perfy_win::selfproc::current())
+            .expect("own creation time"),
+    };
+    let mark = |action, run| {
+        Request::Mark(Mark {
+            action,
+            label: MarkLabel::new("build").expect("label"),
+            run,
+            root: Some(own),
+            workload: None,
+        })
+    };
+    c.request(mark(MarkAction::Start, None), WAIT)
+        .expect("started");
+    let opened = perfy_collect::runs::roots().len();
+    let refused = c
+        .request(
+            mark(
+                MarkAction::Stop,
+                Some(RunResult {
+                    wall_us: handlers::MAX_RUN_WALL_US + 1,
+                    exit_code: 0,
+                    cpu_us: None,
+                }),
+            ),
+            WAIT,
+        )
+        .map_err(code)
+        .err();
+    assert_eq!(
+        (opened, refused, perfy_collect::runs::roots()),
+        (1, Some(ErrorCode::BadRequest), Vec::new())
+    );
+    drop(c);
+    server.stop();
+}
+
 /// The connection threads' loop turns so far (item 255).
 fn session_turns(server: &IpcServer) -> u64 {
     server

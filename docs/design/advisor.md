@@ -2821,9 +2821,10 @@ A period without recording (#88) therefore shortens the evidence but changes no 
 - `perfy-collector query compare` (`compare_cmd`): `--a <from>/<to> --b <from>/<to>`, or `--around <utc>
   [--days N]` for the two sides of a change event (the days before and after it, the second side ending at "now"
   at the latest); `--workload W` or `--label L`. Runs pair a stop mark carrying a result with the latest start
-  mark of the same label (else the stop minus the wall time, but not before the day before the window, where start
-  marks are looked for: the wall time is the client's value, and it set the extent of the unit's reads, R476-B1;
-  the pipe refuses a stop mark of a run longer than 31 days, ipc.md §6.3). A unit's samples and per-second records
+  mark of the same label (else the stop minus the wall time, at most 31 days before the stop: the wall time is the
+  client's value, and it set the extent of the unit's reads, R476-B1; the pipe refuses a stop mark of a run longer
+  than 31 days, ipc.md §6.3; R476b2: a first clamp to the day before the window cut a 72 h run ending 2 h into the
+  window to 26 h of means, limiters and coverage). A unit's samples and per-second records
   are read in 4 h pieces with the job's interrupt checked between two, so that one piece is held at a time;
   per-unit coverage is labelled seconds over the
   unit's length, and the workload mix is that of the units compared: their ACTIVE labelled seconds per workload,
