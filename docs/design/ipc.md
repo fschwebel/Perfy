@@ -72,7 +72,7 @@ per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sens
   a peer that meets an unknown value refuses it with `DecodeError::UnknownTag` and does not panic (N2 review I-1).
 - Messages are added by the milestone that needs them (§6.3).
 - v1: `proto_version` = 1 (v2 M7b, v3 track W, v4 the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE, v7 history
-  size and stop recording, #87 and #88). `build_id` is 1 to 64 printable ASCII characters without spaces (product
+  size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479). `build_id` is 1 to 64 printable ASCII characters without spaces (product
   version and revision). `client_kind`: 1 UI, 2 CLI, 3 agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4)
   are frozen across protocol versions, so that a mismatch can always be decoded and reported.
 - Since v2 a protocol version only adds tags: the layouts of the earlier messages stay byte for byte (golden frames),
@@ -386,6 +386,31 @@ two configuration changes of §6.2, all answered with `Settings`. Layouts in §6
   query pool as one of the caller's costly store reads. The window asks it with `Settings` and uses it only to leave
   out the shortening question and the pending-deletion notice when nothing stored would be deleted; without it (a
   service of protocol 7, a read that failed) it asks as before.
+v9 (`proto_version` 9, item 479, DEC-251): one read-only request, answered with `Records` (`perfy_wire::records`,
+filled by `perfy-collector` `ipc::records_wire`). Layout in §6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `QueryRecords` | groups (1 to 4) of `component` (u8: 1 drives, 2 network adapters, 3 processor and graphics cards) and `ids` (1 to 16 series ids, strictly increasing); at most 32 ids in all | any client; every id in the catalogue (`UnknownSeries` otherwise, before any read); on the query pool, one of the caller's costly store reads, under the query timeout and its interrupt; reply `Records`, one entry per group in the order asked |
+
+- For each group the service finds when its component last changed: the newest inventory change event at or before
+  its clock whose key is one of the component's facts (`perfy_model::inventory`; the drives: `disk.count`,
+  `disk.<i>.{model,class,bus}`; the network adapters: `net.count`, `net.<i>.{entity,kind,physical,description,
+  speed_max}`; the processor and graphics cards: `cpu.{name,vendor,family,model,stepping}`, `gpu.count`,
+  `gpu.<i>.{device,kind,vram}`), reading the change events newest first, at most 100 000 (`perfy_store::record`; a
+  component not found among them is given the time of the oldest event read). Its record is the minute of
+  `[start, now)` whose sum of the group's minute means is the highest, `start` being the latest of that change, the
+  group's oldest sample and 366 days before the service's clock `now`: the minute buckets of the L1 tier (the stored
+  minute rollups, today's computed from the raw samples), a bucket counting when its samples cover at least 30 s,
+  and only minutes that start at or after `start`. One second of a burst weighs one second of its minute's mean, so
+  it never sets a record. The read goes one day of one series at a time (at most 32 series of 367 days), each step
+  checking the job's interrupt, so its work is bounded whatever the size of the store.
+- Each entry of the reply: `since` (option of the change's time; none when no change of the component is recorded)
+  and `record` (option of `at`, the minute's start, at or after `since`, and `mean`, the sum in the series' SI unit as
+  a finite f32, saturated). No field of the request is a time: the range comes from the service's clock and the store.
+- A window of protocol 9 connected to a service of protocol 2 to 8 (§2.3) gets `Unsupported` for it and keeps the
+  stepped top of its tiles ([ui.md](ui.md), TILE-SCALE).
+
 - The collector serves them since plan step S6 (history-and-recording-plan §2, review §3.3). `Unavailable` comes
   only before the host has read its settings at start, and for a change whose write failed (§6.2).
 - Stop recording (`SetRecording{on: false}`, DEC-184), in this order: the file is written, the stop event is queued,
@@ -453,6 +478,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   | `0x93` | `Settings` reply (v7) | `choice` (u8, 1-7); `pending` (option of `kept` (u8, 1-7, a higher code than `choice`: it keeps more), `not_before`, `at` (timestamps, `not_before ≤ at`), `raw_before`, `minute_before`, `history_before` (options of timestamp, each ≤ `at`)); recording (u8: 1 on, or 2 stopped followed by `since` (timestamp)); `error` (option of text, 1 to 256 B); profile: `raw`, `minute`, `hour`, `rest` bytes per recorded day (options of u64), `overhead_permille` (option of u32), `recording_permille` (option of u32, ≤ 1000), `observed_days` (u32). A reply filled to every cap is a 395 B payload, a request at most 12 B |
   | `0x91` | `AdviceStatus` reply (v5) | `computed_at` (option of timestamp), `running` (bool), `evaluations` (u32), `last` (option of `started` (timestamp), `total_us` (u64), `outcome` (u8 1-4), parts (≤ 32 of name (text ≤ 1024 B) and µs (u64)), `error` (option of text ≤ 1024 B)) |
   | `0x90` | `Sessions` reply (v4) | `from` < `to`, `workload` (option; every session is of it), sessions (≤ 1024, by start) of start ≤ end, workload (1-8), seconds (u32), states (≤ 4 of state u8 and seconds, each state once), limiters (≤ 8 of name and seconds), peaks (≤ 8 of name and score f32 0-1), top images (≤ 3), fps p50 and p1 (options of f32 ≥ 0); sessions left out (u32); events (≤ 512, by time, as `AdviceReply`'s with kinds 1-9, and 10-11 since v7); events left out (u32); notes (≤ 8 texts) |
+  | `0x1A` | `QueryRecords` (v9) | groups (list of 1 to 4) of `component` (u8, 1-3; any other code refused) and `ids` (list of 1 to 16 u32, strictly increasing); at most 32 ids in all |
+  | `0x95` | `Records` reply (v9) | groups (list of at most 4) of `since` (option of timestamp) and `record` (option of `at` (timestamp, at or after `since`) and `mean` (finite f32)). A request at every cap is a payload of at most 180 B, a reply of at most 116 B |
   | `0x81` | `HelloAck` | the server's `proto_version` and `build_id` |
   | `0x82` | `Status` reply | service state (u8: 1 starting, 2 running, 3 stopping), `config_error`, `no_agent_in_session` (bools), sources (list ≤ 256 of source name, `SourceStatus`) |
   | `0x83` | `Diagnostics` reply | `proto_version`, `build_id`, `uptime_us`, `last_stage_commit` (option), `db_bytes`, `wal_bytes`, `quick_check` (1 not run, 2 ok, 3 failed + detail), providers (list ≤ 256 of source, status, samples, CPU µs), process CPU µs, working set, private bytes, stored samples, stored sample bytes (read from the store at most every 10 minutes, N3-CPU-DIAG, by a below-normal thread of its own off the request path, N4-F01-04: a request answers at once with the last totals, and before the first totals of a service start waits for that read instead of answering 0, next step 45, for at most 1 s, then answers 0 with the rest of the reply, N4-COL-05; the read is interrupted after 30 s, N4-DSR-F-03, and one cut short or failed stores no totals, is logged once per run of failures, N4-F01-03, and is retried 1, 2, 4 and 8 minutes later, then every 10 minutes; the service stop interrupts it and starts no other, N4-F01R-02) |
@@ -545,7 +572,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   with the tick of the previous section of each group for the interval); `Processes` answers from memory without
   the pool. `Timeline`, `Explain`, `Health` and `QuerySeriesMeans` run on the query pool; `Explain` holds a per-SID
   slot (`Context::begin_explain`) that the pool job releases when it ends. Costly store reads (`QuerySeries`,
-  `QuerySeriesMeans`, `Timeline`, `Compare`, `Advice`, `Explain`) also take one of 2 job slots per caller SID
+  `QuerySeriesMeans`, `QuerySeriesCoverage`, `Timeline`, `Sessions`, `Compare`, `Advice`, `Explain`, `HistorySpan`,
+  `QueryRecords`) also take one of 2 job slots per caller SID
   (`Limits::jobs_per_caller`, `Context::begin_job`), released when the pool job ends, also after its request timed
   out; a third gets `Unavailable` ("2 store queries of this account are still running; retry later") without
   reaching the pool, so one caller that re-sends a slow request on its 4 connections holds at most 2 of the 4

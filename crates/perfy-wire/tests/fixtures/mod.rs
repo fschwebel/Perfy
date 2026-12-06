@@ -842,8 +842,54 @@ pub fn history_span(rng: &mut Rng) -> perfy_wire::settings::HistorySpan {
     }
 }
 
+/// A valid `QueryRecords` (v9): 1 to 4 groups of 1 to 16 strictly increasing ids, at most 32 ids in all.
+pub fn records_query(rng: &mut Rng) -> perfy_wire::records::RecordsQuery {
+    use perfy_wire::records::{
+        Component, MAX_RECORD_GROUP_IDS, MAX_RECORD_GROUPS, MAX_RECORD_IDS, RecordGroup,
+    };
+    let mut left = MAX_RECORD_IDS;
+    let n = 1 + rng.below(MAX_RECORD_GROUPS as u64) as usize;
+    let mut groups = Vec::new();
+    for _ in 0..n {
+        let mut ids = sorted_ids(rng, MAX_RECORD_GROUP_IDS.min(left));
+        if ids.is_empty() {
+            ids.push(SeriesId(u32v(rng)));
+        }
+        if ids.len() > left {
+            break;
+        }
+        left -= ids.len();
+        groups.push(RecordGroup {
+            component: pick(rng, Component::ALL),
+            ids,
+        });
+    }
+    perfy_wire::records::RecordsQuery { groups }
+}
+
+/// A valid `Records` (v9): each record at or after its group's change.
+pub fn records(rng: &mut Rng) -> perfy_wire::records::Records {
+    use perfy_wire::records::{GroupRecord, MinuteRecord};
+    let n = rng.below(perfy_wire::records::MAX_RECORD_GROUPS as u64 + 1) as usize;
+    let groups = (0..n)
+        .map(|_| {
+            let since = opt(rng, timestamp);
+            let record = opt(rng, |r| MinuteRecord {
+                at: match since {
+                    Some(s) => Timestamp::from_micros(r.range_i64(s.micros(), i64::MAX)),
+                    None => timestamp(r),
+                },
+                mean: f32v(r),
+            });
+            GroupRecord { since, record }
+        })
+        .collect();
+    perfy_wire::records::Records { groups }
+}
+
 pub fn request(rng: &mut Rng) -> Request {
-    match rng.below(25) {
+    match rng.below(26) {
+        25 => Request::QueryRecords(records_query(rng)),
         24 => Request::HistorySpan,
         23 => Request::SetRecording {
             on: rng.chance(0.5),
@@ -1054,7 +1100,8 @@ pub fn envelope(rng: &mut Rng) -> SeriesEnvelope {
 }
 
 pub fn reply(rng: &mut Rng) -> Reply {
-    match rng.below(20) {
+    match rng.below(21) {
+        20 => Reply::Records(records(rng)),
         19 => Reply::HistorySpan(history_span(rng)),
         18 => Reply::Settings(Box::new(settings_reply(rng))),
         17 => Reply::SeriesCoverage(series_coverage(rng)),

@@ -525,6 +525,35 @@ impl StoreView {
         )?)
     }
 
+    /// For each set of inventory fields, the time of its newest change event at or before `at`
+    /// ([`crate::record::last_changes`], DEC-251).
+    pub fn last_changes(
+        &self,
+        sets: &[&[&str]],
+        at: Timestamp,
+    ) -> Result<Vec<Option<Timestamp>>, ViewError> {
+        Ok(crate::record::last_changes(&self.conn, sets, at)?)
+    }
+
+    /// The minute of `[from, to)` whose summed mean of `ids` is the highest ([`crate::record::minute_record`],
+    /// DEC-251).
+    pub fn minute_record(
+        &self,
+        ids: &[SeriesId],
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Option<crate::record::MinuteRecord>, ViewError> {
+        let block = self.block()?;
+        Ok(crate::record::minute_record(
+            &self.conn,
+            Some(block),
+            &self.memo,
+            ids,
+            from,
+            to,
+        )?)
+    }
+
     /// The label series of the store (RELABEL; `None` before the online classifier registered them).
     pub fn label_series(&self) -> Result<Option<crate::relabel::LabelSeries>, ViewError> {
         Ok(crate::relabel::label_series(&self.conn)?)

@@ -464,6 +464,13 @@ fn handle(
         Request::SetRecording { on } => super::settings_wire::set_recording(ctx, sid, on),
         // Protocol 8 (item 219): the oldest data per retention tier, for the window's shortening question.
         Request::HistorySpan => super::settings_wire::history_span(ctx, sid),
+        // Protocol 9 (item 479, DEC-251): the records of Now's tiles, as of the store's clock.
+        Request::QueryRecords(q) => {
+            let (db, shared, now) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block), ctx.now());
+            on_pool_capped(ctx, sid, move || {
+                super::records_wire::records(&db, &shared, &q, now).map(Reply::Records)
+            })
+        }
         Request::Compare(c) => {
             let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
             let log = Arc::clone(&ctx.log);

@@ -185,6 +185,7 @@ fn unexpected(what: &str, reply: &Reply) -> SourceError {
         Reply::SeriesCoverage(_) => "SeriesCoverage",
         Reply::Settings(_) => "Settings",
         Reply::HistorySpan(_) => "HistorySpan",
+        Reply::Records(_) => "Records",
     };
     SourceError::new(ErrorKind::Server, &format!("{name} in reply to {what}"))
 }

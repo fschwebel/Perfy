@@ -9,7 +9,7 @@
 //! - [`advice`]: the advice and Compare documents of the UI pipe (v2, M7b).
 //! - [`processes`], [`timeline`], [`health`]: the process rows, Timeline and Explain documents and the health
 //!   counters of the UI pipe (v3); [`sessions`]: the Sessions document (v4); [`settings`]: the history size and
-//!   recording state (v7).
+//!   recording state (v7); [`records`]: the records of Now's tiles (v9).
 //! - [`agent`]: the message set of the agent pipe (its own protocol 1, M4a), whose handshake reuses the UI `Hello`
 //!   layouts.
 //! - [`broker`]: the fixed-size messages of the broker pipe and of the broker's helpers (M4b).
@@ -40,6 +40,7 @@ pub mod frame;
 pub mod health;
 pub mod model;
 pub mod processes;
+pub mod records;
 pub mod sessions;
 pub mod settings;
 pub mod timeline;

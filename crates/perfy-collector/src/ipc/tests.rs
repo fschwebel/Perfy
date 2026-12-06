@@ -579,6 +579,61 @@ fn os_any_client_reads_the_history_span() {
     }
 }
 
+/// Item 479 (protocol 9): any client asks the records of groups of series over the pipe; a series outside the
+/// catalogue is refused with `UnknownSeries` and the connection stays usable.
+#[test]
+fn os_any_client_asks_the_records_over_the_pipe() {
+    use perfy_wire::records::{Component, RecordGroup, RecordsQuery};
+    let dir = TestDir::new("ipc-records");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    w.register_group(GroupId(1), "1s", 1_000_000)
+        .expect("group");
+    let desc = SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new("net.rx").expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::BytePerSecond,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    };
+    let id = w
+        .register_series(&desc, GroupId(1), Timestamp::from_secs(0))
+        .expect("series");
+    w.stage().expect("stage");
+    drop(w);
+    let name = test_name();
+    let server = IpcServer::start_readers(&name, db, Vec::new()).expect("server");
+    let mut c = client(&name);
+    let ask = |ids: Vec<SeriesId>| {
+        Request::QueryRecords(RecordsQuery {
+            groups: vec![RecordGroup {
+                component: Component::NetworkAdapters,
+                ids,
+            }],
+        })
+    };
+    let refused = c
+        .request(ask(vec![id, SeriesId(id.0 + 1)]), WAIT)
+        .expect_err("an unknown series");
+    assert_eq!(code(refused), ErrorCode::UnknownSeries);
+    match c.request(ask(vec![id]), WAIT).expect("records") {
+        Reply::Records(r) => {
+            assert_eq!(r.groups.len(), 1, "{r:?}");
+            assert_eq!(r.groups[0].record, None, "no sample: {r:?}");
+        }
+        other => panic!("not a Records reply: {other:?}"),
+    }
+    drop(server);
+}
+
 /// ipc.md §6.2 (#87, #88): a caller whose SID is not a configured reader gets `NotAllowed` for both changes and
 /// nothing changes; it may still read the settings.
 #[test]

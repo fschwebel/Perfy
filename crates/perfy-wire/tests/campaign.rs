@@ -15,18 +15,18 @@ use perfy_testkit::rng::Rng;
 use perfy_wire::ui::{ClientMessage, ServerMessage};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-const CLIENT_TAGS: [u8; 25] = [
+const CLIENT_TAGS: [u8; 26] = [
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
-    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A,
 ];
-const SERVER_TAGS: [u8; 23] = [
+const SERVER_TAGS: [u8; 24] = [
     0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90,
-    0x91, 0x92, 0x93, 0x94, 0xC0, 0xC1, 0xFF,
+    0x91, 0x92, 0x93, 0x94, 0x95, 0xC0, 0xC1, 0xFF,
 ];
-/// The protocol 7 and 8 messages (#87, #88, item 219): Settings, SetRetention, SetRecording and HistorySpan
-/// requests; the Settings and HistorySpan replies.
-const CLIENT_V7_TAGS: [u8; 4] = [0x16, 0x17, 0x18, 0x19];
-const SERVER_V7_TAGS: [u8; 2] = [0x93, 0x94];
+/// The protocol 7 to 9 messages (#87, #88, items 219 and 479): Settings, SetRetention, SetRecording, HistorySpan and
+/// QueryRecords requests; the Settings, HistorySpan and Records replies.
+const CLIENT_V7_TAGS: [u8; 5] = [0x16, 0x17, 0x18, 0x19, 0x1A];
+const SERVER_V7_TAGS: [u8; 3] = [0x93, 0x94, 0x95];
 /// The protocol 3 to 6 messages: Processes, Timeline, Explain, Health, QuerySeriesMeans (v3), Sessions (v4),
 /// AdviceStatus (v5) and QuerySeriesCoverage (v6) requests and their replies.
 const CLIENT_V3_TAGS: [u8; 8] = [0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
@@ -357,7 +357,8 @@ fn client_v7_input(rng: &mut Rng) -> Vec<u8> {
     if rng.chance(0.5) {
         random_input(rng, &CLIENT_V7_TAGS)
     } else {
-        let request = match rng.below(4) {
+        let request = match rng.below(5) {
+            4 => perfy_wire::ui::Request::QueryRecords(fixtures::records_query(rng)),
             0 => perfy_wire::ui::Request::Settings,
             1 => perfy_wire::ui::Request::SetRetention {
                 choice: fixtures::choice(rng),
@@ -383,10 +384,10 @@ fn server_v7_input(rng: &mut Rng) -> Vec<u8> {
     } else {
         let valid = ServerMessage::Reply {
             req_id: fixtures::u64v(rng),
-            reply: if rng.chance(0.5) {
-                perfy_wire::ui::Reply::Settings(Box::new(fixtures::settings_reply(rng)))
-            } else {
-                perfy_wire::ui::Reply::HistorySpan(fixtures::history_span(rng))
+            reply: match rng.below(3) {
+                0 => perfy_wire::ui::Reply::Settings(Box::new(fixtures::settings_reply(rng))),
+                1 => perfy_wire::ui::Reply::HistorySpan(fixtures::history_span(rng)),
+                _ => perfy_wire::ui::Reply::Records(fixtures::records(rng)),
             },
         }
         .to_payload()

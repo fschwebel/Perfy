@@ -218,6 +218,53 @@ pub fn is_untimed(key: &str) -> bool {
     UNTIMED_KEYS.contains(&key) || in_any_family(key, &UNTIMED_FAMILIES)
 }
 
+/// The facts that name the drives (DEC-251, item 479): their count and each drive's model, class and bus. A change of
+/// one of them starts the Storage tile's record again; the letters of a drive's volumes and which drive holds Windows
+/// are not the drive. In [`in_fields`]'s form: `#` is a device index.
+pub const DRIVE_FIELDS: [&str; 4] = ["disk.count", "disk.#.model", "disk.#.class", "disk.#.bus"];
+
+/// The facts that name the network adapters (DEC-251): their count and each adapter's interface, kind, hardware flag,
+/// driver description and highest link speed; not the name the user gives an interface (`alias`) nor a read error.
+pub const ADAPTER_FIELDS: [&str; 6] = [
+    "net.count",
+    "net.#.entity",
+    "net.#.kind",
+    "net.#.physical",
+    "net.#.description",
+    "net.#.speed_max",
+];
+
+/// The facts that name the processor and the graphics cards (DEC-251), whose power the Power tile adds up: the
+/// processor's name, vendor, family, model and stepping, the GPU count and each GPU's device, kind and VRAM. Not the
+/// microcode, a driver or a GPU read error.
+pub const PROCESSOR_GPU_FIELDS: [&str; 9] = [
+    "cpu.name",
+    "cpu.vendor",
+    "cpu.family",
+    "cpu.model",
+    "cpu.stepping",
+    "gpu.count",
+    "gpu.#.device",
+    "gpu.#.kind",
+    "gpu.#.vram",
+];
+
+/// Whether `key` is one of `fields`, where a `#` segment of a field stands for a device index (a segment of ASCII
+/// digits): `disk.12.model` is `disk.#.model`, `disk.count` only itself.
+pub fn in_fields(key: &str, fields: &[&str]) -> bool {
+    fields.iter().any(|field| {
+        let (mut k, mut f) = (key.split('.'), field.split('.'));
+        loop {
+            match (k.next(), f.next()) {
+                (None, None) => return true,
+                (Some(a), Some("#")) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) => {}
+                (Some(a), Some(b)) if a == b && b != "#" => {}
+                _ => return false,
+            }
+        }
+    })
+}
+
 /// One difference between two snapshots: a key added (`old` empty), removed (`new` empty) or changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -366,6 +413,38 @@ mod tests {
         );
         let keys: Vec<&str> = new.items().iter().map(|i| i.key.as_str()).collect();
         assert_eq!(keys, ["game_mode", "not_available.bitlocker"]);
+    }
+
+    /// DEC-251: a component's fields match its keys at any device index, and nothing else: not another field of the
+    /// same device, not a key that only starts like one, not an index that is not a number.
+    #[test]
+    fn a_component_field_matches_its_keys_at_every_index() {
+        for key in ["disk.count", "disk.0.model", "disk.12.class", "disk.3.bus"] {
+            assert!(in_fields(key, &DRIVE_FIELDS), "{key}");
+        }
+        for key in [
+            "disk.0.volumes",
+            "disk.0.system",
+            "disk.x.model",
+            "disk..model",
+            "disk.0.model.extra",
+            "disk.0",
+            "disk",
+            "disks.0.model",
+            "net.0.entity",
+            "",
+        ] {
+            assert!(!in_fields(key, &DRIVE_FIELDS), "{key}");
+        }
+        assert!(in_fields("net.1.speed_max", &ADAPTER_FIELDS));
+        assert!(!in_fields("net.1.alias", &ADAPTER_FIELDS));
+        assert!(!in_fields("net.virtual_count", &ADAPTER_FIELDS));
+        assert!(in_fields("gpu.0.device", &PROCESSOR_GPU_FIELDS));
+        assert!(in_fields("cpu.name", &PROCESSOR_GPU_FIELDS));
+        assert!(!in_fields("cpu.microcode", &PROCESSOR_GPU_FIELDS));
+        assert!(!in_fields("gpu.error", &PROCESSOR_GPU_FIELDS));
+        // A literal `#` in a key is no index.
+        assert!(!in_fields("disk.#.model", &DRIVE_FIELDS));
     }
 
     #[test]

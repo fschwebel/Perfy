@@ -1,8 +1,9 @@
 //! Message set of the UI pipe (docs/design/ipc.md §6.3, §6.4), also used by console hosts: v1 (M3a), v2 (M7b:
 //! `Annotate`, `Mark`, `Advice`, `Compare`), v3 (`Processes`, `Timeline`, `Explain`, `Health` and
-//! `QuerySeriesMeans`), v4 (`Sessions`), v5 (`AdviceStatus`), v6 (`QuerySeriesCoverage`) and v7 (`Settings`,
-//! `SetRetention`, `SetRecording`). Each version only adds tags: the layouts of the earlier messages are unchanged,
-//! so a client of protocol 7 decodes every message of a protocol 2 to 6 server.
+//! `QuerySeriesMeans`), v4 (`Sessions`), v5 (`AdviceStatus`), v6 (`QuerySeriesCoverage`), v7 (`Settings`,
+//! `SetRetention`, `SetRecording`), v8 (`HistorySpan`) and v9 (`QueryRecords`). Each version only adds tags: the
+//! layouts of the earlier messages are unchanged, so a client of protocol 9 decodes every message of a protocol 2 to
+//! 8 server.
 //!
 //! A client message is `tag, req_id, body`; a reply is `tag, req_id, body`; a push is `tag, sub_id, body`;
 //! an error is `0xFF, optional req_id, code, detail`. Client tags are `0x01..=0x7F`, server tags
@@ -27,13 +28,14 @@ use std::fmt;
 /// `QuerySeriesMeans` (UIR-23 to UIR-40, UIR-D16); version 4 adds `Sessions` (SESSIONS-PAGE); version 5 adds
 /// `AdviceStatus` (ADVICE-BG); version 6 adds `QuerySeriesCoverage` (POWER-COVERAGE); version 7 adds `Settings`,
 /// `SetRetention` and `SetRecording` (#87, #88: the first requests that change the service's configuration); version 8
-/// adds `HistorySpan` (item 219: the oldest data per retention tier).
-pub const PROTO_VERSION: u32 = 8;
+/// adds `HistorySpan` (item 219: the oldest data per retention tier); version 9 adds `QueryRecords` (item 479, DEC-251:
+/// the highest 1-minute mean of groups of series since their component last changed).
+pub const PROTO_VERSION: u32 = 9;
 
 /// The protocol before [`PROTO_VERSION`]: its messages are a subset of this build's, with the same layouts, so a
 /// client of this build can talk to a server of that protocol by sending a `Hello` of that version (the UI does
 /// when the server states it in its refusal, with the same build id).
-pub const PREVIOUS_PROTO_VERSION: u32 = 7;
+pub const PREVIOUS_PROTO_VERSION: u32 = 8;
 
 /// The oldest protocol a client of this build still speaks after a refusal (every version from it up to
 /// [`PREVIOUS_PROTO_VERSION`] only lacks tags).
@@ -668,6 +670,9 @@ pub enum Request {
     },
     /// The oldest data the store holds per retention tier (v8, item 219); answered with `HistorySpan`. Any client.
     HistorySpan,
+    /// The highest 1-minute mean of each group of series since its component last changed (v9, item 479, DEC-251);
+    /// answered with `Records`. Any client; one of the caller's costly store reads.
+    QueryRecords(crate::records::RecordsQuery),
 }
 
 const TAG_HELLO: u8 = 0x01;
@@ -695,6 +700,7 @@ const TAG_SETTINGS: u8 = 0x16;
 const TAG_SET_RETENTION: u8 = 0x17;
 const TAG_SET_RECORDING: u8 = 0x18;
 const TAG_HISTORY_SPAN: u8 = 0x19;
+const TAG_QUERY_RECORDS: u8 = 0x1A;
 
 const TAG_HELLO_ACK: u8 = 0x81;
 const TAG_STATUS_REPLY: u8 = 0x82;
@@ -716,6 +722,7 @@ const TAG_ADVICE_STATUS_REPLY: u8 = 0x91;
 const TAG_SERIES_COVERAGE: u8 = 0x92;
 const TAG_SETTINGS_REPLY: u8 = 0x93;
 const TAG_HISTORY_SPAN_REPLY: u8 = 0x94;
+const TAG_RECORDS_REPLY: u8 = 0x95;
 const TAG_LIVE_FRAME: u8 = 0xC0;
 const TAG_LAGGED: u8 = 0xC1;
 const TAG_ERROR: u8 = 0xFF;
@@ -755,6 +762,7 @@ impl Wire for ClientMessage {
             Request::SetRetention { .. } => TAG_SET_RETENTION,
             Request::SetRecording { .. } => TAG_SET_RECORDING,
             Request::HistorySpan => TAG_HISTORY_SPAN,
+            Request::QueryRecords(_) => TAG_QUERY_RECORDS,
         };
         w.u8(tag);
         self.req_id.encode(w)?;
@@ -785,6 +793,7 @@ impl Wire for ClientMessage {
             Request::Sessions(s) => s.encode(w),
             Request::SetRetention { choice } => choice.encode(w),
             Request::SetRecording { on } => on.encode(w),
+            Request::QueryRecords(q) => q.encode(w),
         }
     }
 
@@ -833,6 +842,7 @@ impl Wire for ClientMessage {
             TAG_SET_RECORDING => Request::SetRecording {
                 on: bool::decode(r)?,
             },
+            TAG_QUERY_RECORDS => Request::QueryRecords(crate::records::RecordsQuery::decode(r)?),
             other => {
                 return Err(DecodeError::UnknownTag {
                     what: "request tag",
@@ -1490,6 +1500,8 @@ pub enum Reply {
     Settings(Box<crate::settings::SettingsReply>),
     /// v8: reply to `HistorySpan`.
     HistorySpan(crate::settings::HistorySpan),
+    /// v9: reply to `QueryRecords`.
+    Records(crate::records::Records),
 }
 
 /// A subscription push.
@@ -1578,6 +1590,7 @@ impl Wire for ServerMessage {
                     Reply::SeriesCoverage(_) => TAG_SERIES_COVERAGE,
                     Reply::Settings(_) => TAG_SETTINGS_REPLY,
                     Reply::HistorySpan(_) => TAG_HISTORY_SPAN_REPLY,
+                    Reply::Records(_) => TAG_RECORDS_REPLY,
                 };
                 w.u8(tag);
                 req_id.encode(w)?;
@@ -1602,6 +1615,7 @@ impl Wire for ServerMessage {
                     Reply::SeriesCoverage(c) => c.encode(w),
                     Reply::Settings(s) => s.encode(w),
                     Reply::HistorySpan(s) => s.encode(w),
+                    Reply::Records(r) => r.encode(w),
                 }
             }
             ServerMessage::Push { sub_id, push } => {
@@ -1732,6 +1746,10 @@ impl Wire for ServerMessage {
                     Reply::HistorySpan(crate::settings::HistorySpan::decode(r)?),
                     id,
                 )
+            }
+            TAG_RECORDS_REPLY => {
+                let id = u64::decode(r)?;
+                reply(Reply::Records(crate::records::Records::decode(r)?), id)
             }
             TAG_LIVE_FRAME => {
                 let id = u64::decode(r)?;

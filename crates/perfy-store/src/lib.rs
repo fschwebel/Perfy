@@ -39,6 +39,7 @@ pub mod procs;
 pub mod quarantine;
 pub mod query;
 pub mod reader;
+pub mod record;
 pub mod relabel;
 pub mod retention;
 pub mod rmsdk_repair;

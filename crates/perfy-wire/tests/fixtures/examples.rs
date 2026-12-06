@@ -10,6 +10,9 @@ use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_model::time::Timestamp;
 use perfy_model::units::{Resolution, Unit};
 use perfy_wire::advice::*;
+use perfy_wire::records::{
+    Component, GroupRecord, MinuteRecord, RecordGroup, Records, RecordsQuery,
+};
 use perfy_wire::settings::{HistorySpan, MeasuredProfile, PendingChange, Recording, SettingsReply};
 use perfy_wire::ui::*;
 
@@ -179,6 +182,28 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
         ("advice-status", msg(23, Request::AdviceStatus)),
         ("settings", msg(25, Request::Settings)),
         ("history-span", msg(29, Request::HistorySpan)),
+        (
+            "query-records",
+            msg(
+                30,
+                Request::QueryRecords(RecordsQuery {
+                    groups: vec![
+                        RecordGroup {
+                            component: Component::Drives,
+                            ids: vec![SeriesId(12), SeriesId(13)],
+                        },
+                        RecordGroup {
+                            component: Component::NetworkAdapters,
+                            ids: vec![SeriesId(40)],
+                        },
+                        RecordGroup {
+                            component: Component::ProcessorAndGraphics,
+                            ids: vec![SeriesId(2), SeriesId(300)],
+                        },
+                    ],
+                }),
+            ),
+        ),
         (
             "set-retention",
             msg(
@@ -745,6 +770,34 @@ pub fn server() -> Vec<(&'static str, ServerMessage)> {
                         observed_days: 41,
                     },
                 })),
+            ),
+        ),
+        (
+            "records-reply",
+            reply(
+                30,
+                Reply::Records(Records {
+                    groups: vec![
+                        GroupRecord {
+                            since: Some(at(-86_400)),
+                            record: Some(MinuteRecord {
+                                at: at(-3_600),
+                                mean: 2.8e8,
+                            }),
+                        },
+                        GroupRecord {
+                            since: None,
+                            record: Some(MinuteRecord {
+                                at: at(-600),
+                                mean: 1.25e6,
+                            }),
+                        },
+                        GroupRecord {
+                            since: Some(at(-60)),
+                            record: None,
+                        },
+                    ],
+                }),
             ),
         ),
         (

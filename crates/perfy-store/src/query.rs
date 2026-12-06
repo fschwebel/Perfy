@@ -454,7 +454,7 @@ fn live_day(
 
 /// [`query_tier`] with the series' meta and the snapshot's memo.
 #[allow(clippy::too_many_arguments)]
-fn tier_in(
+pub(crate) fn tier_in(
     conn: &Connection,
     open: Option<&OpenBlock>,
     memo: &SnapshotMemo,
