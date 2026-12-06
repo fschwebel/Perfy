@@ -89,6 +89,40 @@ fn a_step_back_into_a_sealed_block_is_dropped_after_a_restart() {
     );
 }
 
+/// Item 447 (BC-3250): a frame stamped just before the PC slept that arrives after the wake, once maintenance has
+/// sealed the hours of the sleep, is refused without a clock step: its tick is after the group's latest one, so
+/// the clock did not go back. A real step back in the same run still records one.
+#[test]
+fn a_late_frame_after_the_seal_of_a_sleep_is_refused_without_a_clock_step() {
+    let dir = TestDir::new("time-late");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    let t0 = BASE + HOUR;
+    for i in 0..=10 {
+        assert!(tick(&mut w, G1, t0 + i * SECOND));
+    }
+    let wake = t0 + 6 * HOUR + 37 * 60 * SECOND;
+    w.seal_due(ts(wake)).expect("maintenance after the wake");
+    assert!(w.block().group_ids().is_empty(), "the sleep's hours sealed");
+    assert!(!tick(&mut w, G1, t0 + 30 * SECOND), "the late frame");
+    assert!(tick(&mut w, G1, wake));
+    w.stage().expect("flush");
+    assert_eq!(events(&w), [], "a late frame is not a clock step");
+    assert_eq!(w.dropped_frames(), 1);
+    // A real step back once the group's ticks are all sealed: measured from its latest tick, not from the mark.
+    w.seal_due(ts(wake + 8 * HOUR)).expect("seal");
+    assert!(w.block().group_ids().is_empty());
+    assert!(!tick(&mut w, G1, wake - 2 * SECOND), "a real step back");
+    w.stage().expect("flush");
+    assert_eq!(
+        events(&w),
+        [Event::TimeStep {
+            ts: ts(wake),
+            group: Some(G1),
+            delta_us: -2 * SECOND,
+        }]
+    );
+}
+
 #[test]
 fn each_group_reports_its_own_step_and_runtime_steps_are_recorded() {
     let dir = TestDir::new("time-groups");

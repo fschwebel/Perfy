@@ -272,6 +272,9 @@ struct GroupMeta {
     span_us: i64,
     /// Every tick before this is sealed.
     sealed_until: Option<Timestamp>,
+    /// The latest tick of the group that passed the time check since the writer opened; `None` after a restart
+    /// until the first one. A refused tick after it is a late frame, not a backward clock step (item 447).
+    last_tick: Option<Timestamp>,
 }
 
 pub struct Writer {
@@ -369,6 +372,7 @@ impl Writer {
             GroupMeta {
                 span_us: block_span_us(period_us),
                 sealed_until,
+                last_tick: None,
             },
         );
         Ok(())
@@ -473,12 +477,20 @@ impl Writer {
         let last = self.block.tick_range(frame.group).map(|(_, last)| last);
         let in_sealed = meta.sealed_until.is_some_and(|s| frame.tick < s);
         let not_after_last = last.is_some_and(|l| frame.tick <= l);
+        // A frame that comes after the group's latest tick but inside a sealed block is late, not stepped
+        // back: a lane's tick taken just before the PC slept arrives after the wake, once maintenance has sealed
+        // the hours of the sleep. It is refused like a step, but recording it as a step put "a sample time went
+        // back by 6 h 03 min" in Sessions & events after most wakes (item 447, BC-3250).
+        let late = !not_after_last && meta.last_tick.is_some_and(|l| frame.tick > l);
         if in_sealed || not_after_last {
             self.refused += 1;
-            if self.stepping.insert(frame.group) {
-                // The stored timeline continues from the last tick (or from the sealed-until mark
-                // when the open block holds none of the group's ticks).
-                let reference = last.or(meta.sealed_until).unwrap_or(frame.tick);
+            if !late && self.stepping.insert(frame.group) {
+                // The stored timeline continues from the last tick (or, when the open block holds none of the
+                // group's ticks, from its latest tick of this run, else from the sealed-until mark).
+                let reference = last
+                    .or(meta.last_tick)
+                    .or(meta.sealed_until)
+                    .unwrap_or(frame.tick);
                 self.pending_events.push(Event::TimeStep {
                     ts: reference,
                     group: Some(frame.group),
@@ -488,6 +500,9 @@ impl Writer {
             return Ok(false);
         }
         self.stepping.remove(&frame.group);
+        if let Some(m) = self.groups.get_mut(&frame.group) {
+            m.last_tick = Some(m.last_tick.map_or(frame.tick, |t| t.max(frame.tick)));
+        }
         // The wait of a failed commit counts from the latest frame, also one that the memory bound dropped.
         self.latest_tick = Some(self.latest_tick.map_or(frame.tick, |t| t.max(frame.tick)));
         if self

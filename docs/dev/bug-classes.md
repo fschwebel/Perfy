@@ -16995,3 +16995,25 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_word_column_knows_every_role_word`; `ui_history_chart`
   `the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes` with a long cause (failed: the text from
   -95 to 1 573 over an overview from 232 to 1 244).
+
+### BC-3250 A refusal recorded under the cause the check usually means
+
+- **Class**: a check refuses an input for more than one reason, and the record it writes (an event, a reason code,
+  a log line) names the reason the check was written for, also when another one applies. The user then reads a
+  cause that did not happen, with a size computed against the wrong reference.
+- **Seen in**: item 447 (code review 2026-12-06, live Sessions & events): the store writer refuses a tick inside a
+  sealed block as a backward clock step. A lane's tick taken just before the PC slept arrives after the wake, once
+  maintenance has sealed the hours of the sleep; the writer recorded "a sample time went back by 6 h 03 min;
+  samples were refused until the clock caught up" (the distance to the sealed-until mark, a block boundary), after
+  6 of the 7 wakes of one week, and once "went back by 0 s".
+- **Search**: `rg -n "refused|dropped|Event::TimeStep|ReasonCode::" crates --type rust` outside tests; for each
+  refusal that writes a cause: can the input be refused for another reason (late, duplicate, out of range, a
+  sealed or closed period), and does the record still hold then?
+- **Prevention**: the writer keeps each group's latest tick (`GroupMeta::last_tick`); a refused tick after it is
+  late and records no step. A step's size is measured from the group's own last tick when the writer knows it.
+- **Regression test**: `perfy-store` `writer::time_tests`
+  `a_late_frame_after_the_seal_of_a_sleep_is_refused_without_a_clock_step` (failed: one `TimeStep` of
+  -2 h 59 min 30 s for the late frame, measured to the 4 h block boundary).
+- **Instances**: 2026-12-06 (item 447): the store writer's group time steps (fixed). Checked, not affected: the
+  runtime's wall-clock step detector (`perfy-collect` `runtime.rs`, compares the wall clock with QPC, not with the
+  store) and the gap causes (`event.rs` counts only forward steps as a gap's clock change).
