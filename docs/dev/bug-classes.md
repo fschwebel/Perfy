@@ -9122,10 +9122,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-12-06 (item 466): `perfy-analyze` `advice/workload_rules.rs` `display`, `display_max_hz`, `vrr_range` and
     the GAME items' evidence read `display.0.*`, the primary display, for the display a game ran on: with a 144 Hz
     primary and the game on a 60 Hz monitor, GAME.display set 144 Hz (fixed: the agent's `session.display.index`,
-    `refresh::GameRate::display`, `display.0` only without an index below `display.count`). Open (row 482): the
-    classifier's `Inventory::display_of` (`inventory.rs`; `mapper.rs` `MachineFacts` reads `display.0.mode` and
-    `display.0.vrr`) for the CAPPED tests' VRR flag and preferred-mode fallback. Search:
-    `rg -n 'display\.0\.|"display\.\{' crates`.
+    `refresh::GameRate::display`, `display.0` only without an index below `display.count`). Fixed by item 482 (the
+    classifier's `Inventory::display_of` reads the second's display; classifier version 20) and item 483 (a monitor
+    no longer listed gets no EDID facts instead of `display.0`'s). Kept: Components names `display.0.name` as its
+    Display row. Search: `rg -n 'display\.0\.|"display\.\{' crates`.
 
 
 ### BC-2641 A summary that counts one set of records and dates it with another
@@ -12577,6 +12577,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     drag), the rename field (`compose::rename_key(index)`, follows the place while a chart is moved during a
     rename), Advice's evidence folds (`("advice-list", section, index, title)`, the place in the answer: a fold left
     open may open on another item after a new answer).
+  - 2026-12-06 (item 483, R466-F1): a session's display index, a position in the display list of its time, was
+    read in today's list (fixed: resolved to `display.N.monitor` of the snapshot in effect at each second,
+    `workload_cmd::ListedMonitors`); test `a_sessions_display_is_the_monitor_at_its_index_when_it_ran`.
 
 ### BC-2956 A finding, its recurrence and its cause counted over different seconds
 
@@ -17272,8 +17275,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-collector` `agent_hub::tests` `a_monitor_in_standby_keeps_the_last_display_facts`.
 - **Instances**: 2026-12-06 (item 448): the display family (fixed). Checked: the agent's report of no real
   display (already kept, item 223); the GPU part during the D3DKMT settle time (kept, section 5.3 of
-  sensors.md); the GPU facts removed once on 2026-11-21 with `gpu.count` unchanged and no `gpu.error`, a
-  different path, not determined (row 471). 2026-12-06 (review R462, F1): a BitLocker volume whose read failed
+  sensors.md); the GPU facts removed once on 2026-11-21: the stored changes show
+  `gpu.count` 1 -> 0 -> 1 within 3 s at a driver install (item 471), a successful D3DKMT enumeration with no
+  adapter, which `GpuKeep` sank as it was (fixed: `GpuKeep::keep_fewer` keeps the last part while fewer GPUs
+  are listed, 3 retries within 60 s, then records the drop; tests
+  `inventory::tests::a_gpu_missing_for_a_moment_records_no_change`,
+  `a_gpu_missing_past_the_bound_is_recorded_once_after_it`). 2026-12-06 (review R462, F1): a BitLocker volume whose read failed
   just after the agent reconnected came as not read and replaced its carried state (fixed: it keeps it).
 
 ### BC-3262 One unit counted on both sides of a comparison
@@ -17479,3 +17486,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 449): the added and removed device lines (fixed), and the changed-field names,
   which were the keys' words ("resizable bar", "locator", "vram"; fixed by the same table). Checked, not affected:
   Components' inventory rows (their own prefixes, "rates", "VRR", "EDID"), the hardware report (one key per line).
+
+### BC-3273 Two facts of one report taken from two reads of a state that can change between them
+
+- **Class**: values sent or stored as one observation come from two separate OS reads; a change between the reads
+  pairs one object's value with another's.
+- **Seen in**: review R466, F2 (2026-12-06): the agent's `ForegroundRefresh` (`refresh_of`) and
+  `ForegroundDisplay` (`connected_showing`) each called `QueryDisplayConfig`.
+- **Search**: `rg -n "active_paths|QueryDisplayConfig|monitor_of" crates`, then any report assembled from two
+  queries of one changing state.
+- **Prevention**: one read yields every fact of the report (`perfy_win::display::showing`, `showing_from`).
+- **Regression test**: `perfy-win` `the_place_and_the_rate_of_one_read_are_those_of_one_display`; `perfy-agent`
+  `the_rate_and_the_index_come_from_one_read`.
+- **Instances**: 2026-12-06 (item 483): the game display's rate and index (fixed).
