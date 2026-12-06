@@ -188,8 +188,14 @@ squatter holding SeImpersonatePrivilege (any service account) would obtain an im
 O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)
 ```
 
-- One reader ACE per configured reader SID. Decision: the user's account only. The reader comes from the admin-only
-  setting written by the MSI (`READER_SID`, [architecture.md](architecture.md) §7.3).
+- One reader ACE per configured reader SID. Decision (DEC-18): the user's account only. The reader comes from the
+  admin-only setting written by the MSI (`READER_SID`, [architecture.md](architecture.md) §7.3), which always sets
+  exactly one (DEC-113 item 4). The service also accepts a list of up to 4 user accounts in that setting
+  (`ReaderSid` as `REG_MULTI_SZ`, architecture.md §4), which only an administrator writes or an upgrade without
+  `READER_SID` keeps. Such readers share everything (R476-B8, 2026-12-06): each reads the others' process rows,
+  foreground history and note texts, changes the history size and stops or restarts recording for all (§6.2), and
+  their connections share each pipe's (§6.5). Refusing more than one reader at start would enforce DEC-18 in the
+  service; it is not done.
 - No INTERACTIVE ACE: INTERACTIVE is in every console, RDP and runas token, and a PC may have several enabled local
   accounts, which would otherwise read each other's process history, presence timeline and serial numbers.
 - The BA ACE does not help the unelevated UI: Administrators is a deny-only group in the user's filtered token.
