@@ -380,6 +380,24 @@ function Get-PerfyStagingFolderState {
     return [ordered]@{ folders = [string[]]@($folders); created = $created; foreign = [string[]]@($foreign) }
 }
 
+function Get-PerfyStagingCleanupTime {
+    <#
+    .SYNOPSIS
+    R474b-4: the time Remove-PerfyOldStaging aged the staging folders from, as recorded in -Result
+    (stagingCleanupUtc), in UTC; now when the cleanup did not record one. The uninstall's machine-state check ages the
+    folders from it, so a folder the cleanup kept because it was younger than 7 days is not judged older once msiexec
+    has run.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.DateTime])]
+    param([AllowNull()]$Result)
+    $at = [DateTime]::MinValue
+    if (($Result -is [System.Collections.IDictionary]) -and $Result.Contains('stagingCleanupUtc') -and [DateTime]::TryParse([string]$Result['stagingCleanupUtc'], [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$at)) {
+        return $at.ToUniversalTime()
+    }
+    return [DateTime]::UtcNow
+}
+
 function Remove-PerfyOldStaging {
     <#
     .SYNOPSIS
@@ -391,7 +409,9 @@ function Remove-PerfyOldStaging {
     be removed is left and the next ones are still removed; the folders left are recorded in Result as the step
     staging-cleanup (not ok, with the reason of each), which the entry scripts leave out of their exit code: a
     housekeeping failure never turns a step that did its work into a failed one (W2S-F05). Without Result they
-    are written as a warning. -Root and -OwnerSid (the owners accepted) are the test seams.
+    are written as a warning. -Root and -OwnerSid (the owners accepted) are the test seams. R474b-4: the time the
+    folders were aged by is recorded in Result as stagingCleanupUtc (ISO 8601), so that the uninstall's machine-state
+    check judges by the same time, not by its own after msiexec.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -403,7 +423,9 @@ function Remove-PerfyOldStaging {
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'OwnerSid'
-    $limit = [DateTime]::UtcNow.AddDays(-$Days)
+    $now = [DateTime]::UtcNow
+    if ($null -ne $Result) { $Result.stagingCleanupUtc = $now.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) }
+    $limit = $now.AddDays(-$Days)
     $left = New-Object System.Collections.ArrayList
     # R474-F8 (BC-2711): a listing that fails is recorded (staging-cleanup), not read as no staging folder.
     $dirs = @()
@@ -4865,7 +4887,8 @@ function Get-PerfyRemovedStateProblem {
     as the cleanup is (stagingCreated; a name without one by its stamp); foreignStagingFolders (a folder with a
     staging name that a standard user can create in ProgramData) is recorded, not judged. R474-F8: a listing that failed
     (readErrors) is a problem. A state read before SG6D-F06 lacks those keys and is judged without them. -Now is the
-    test seam.
+    time the staging folders are aged from: the staging cleanup's own (stagingCleanupUtc, R474b-4) in the uninstall
+    step, so a folder that turns 7 days old during msiexec is not judged; now by default.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -8892,7 +8915,9 @@ function Invoke-PerfyMsiUninstallStep {
     # SG6D-F06: the cached packages the product had before must be gone from disk too.
     $Result.after = Get-PerfyMachineState -KnownPackage @($Result.before.localPackages)
     if ($outcome.ok) {
-        $state = @(Get-PerfyRemovedStateProblem -State $Result.after -Purged:$Purge)
+        # R474b-4: the staging folders are aged from the time the entry script's cleanup aged them, not from now.
+        $agedAt = Get-PerfyStagingCleanupTime -Result $Result
+        $state = @(Get-PerfyRemovedStateProblem -State $Result.after -Purged:$Purge -Now $agedAt)
         Add-PerfyStep -Result $Result -Name 'machine-state' -Ok ($state.Count -eq 0) -Detail ($state -join '; ')
     }
 }
@@ -8936,7 +8961,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
 
 Export-ModuleMember -Function Test-PerfyElevated, Test-PerfySid, Get-PerfyStagingSddl, Get-PerfyKnownFolder, Assert-PerfyStaging,
     Assert-PerfyBundle, Initialize-PerfyResultFolder, Initialize-PerfyResult, Add-PerfyStep, Save-PerfyResult, Get-PerfyUtcStamp, ConvertFrom-PerfyUtcStamp,
-    Remove-PerfyOldStaging, Get-PerfyStagingFolderVerdict, Get-PerfyStagingFolderState, Get-PerfyDaclAce, Get-PerfyDaclWriter, ConvertTo-PerfyNoUserWriteSddl, Compare-PerfyDacl,
+    Remove-PerfyOldStaging, Get-PerfyStagingCleanupTime, Get-PerfyStagingFolderVerdict, Get-PerfyStagingFolderState, Get-PerfyDaclAce, Get-PerfyDaclWriter, ConvertTo-PerfyNoUserWriteSddl, Compare-PerfyDacl,
     Get-PerfyProfileRoot, Assert-PerfyPathAclCandidate, Get-PerfyPathAclChain, Get-PerfyPathAclPlan,
     Get-PerfyPathAclTrustedOwner, Get-PerfyPathAclRefusal, Save-PerfyPathAclBackup, Set-PerfyItemDacl, Invoke-PerfyPathAclFix, Invoke-PerfyPathAclFixStep,
     Read-PerfyPathAclBackup, Restore-PerfyPathAcl, Invoke-PerfyPathAclRestoreStep, Get-PerfyFileId,

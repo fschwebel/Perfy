@@ -545,6 +545,25 @@ try {
     Assert-That (($order -join ',') -ceq 'Remove-PerfyOldStaging,Invoke-PerfyMsiUninstallStep') ('msi-uninstall.ps1 cleans up before the step: ' + ($order -join ','))
     Assert-That (((@($r.steps) | ForEach-Object { [string]$_.name + ':' + [string]$_.ok }) -join ',') -ceq 'machine-state:True') ('an 8-day-old administrator staging folder is removed before machine-state: ' + ($r.steps | ConvertTo-Json -Compress))
     Assert-That ((-not (Test-Path -LiteralPath $eightDays)) -and (Test-Path -LiteralPath $thisRun)) 'the old folder is gone and this run''s is kept'
+    # R474b-4: the check ages the staging folders from the cleanup's own time, which the cleanup records, not from its
+    # own time after msiexec. A folder 1 minute short of 7 days at the cleanup is kept; judged 5 minutes later (an
+    # msiexec run) from its own time it was reported, from the cleanup's time it is not. Before, the cleanup recorded no
+    # time and the uninstall step aged from its own.
+    $almost = Join-Path $orderRoot 'PerfyAdmin-20200103T000000Z-feedface'
+    $null = New-Item -ItemType Directory -Path $almost
+    (Get-Item -LiteralPath $almost).CreationTimeUtc = [DateTime]::UtcNow.AddDays(-7).AddMinutes(1)
+    $r = Initialize-PerfyResult -Name 'msi-uninstall'
+    Remove-PerfyOldStaging -Root $orderRoot -OwnerSid @($me) -Keep $thisRun -Result $r
+    $agedAt = Get-PerfyStagingCleanupTime -Result $r
+    Assert-That ((Test-Path -LiteralPath $almost) -and $r.Contains('stagingCleanupUtc') -and ([Math]::Abs(([DateTime]::UtcNow - $agedAt).TotalSeconds) -lt 60)) ('the cleanup keeps the younger folder and records its time: ' + ($r | ConvertTo-Json -Compress -Depth 3))
+    $read = Get-PerfyStagingFolderState -Root $orderRoot -OwnerSid @($me)
+    $s.stagingFolders = $read.folders; $s.stagingCreated = $read.created; $s.foreignStagingFolders = $read.foreign
+    Assert-That (@(Get-PerfyRemovedStateProblem -State $s -Now $agedAt).Count -eq 0) 'aged from the cleanup''s time, the kept folder is not judged'
+    Assert-That (@(Get-PerfyRemovedStateProblem -State $s -Now $agedAt.AddMinutes(5)).Count -eq 1) 'aged from a time 5 minutes later, it would be'
+    $uninstallText = (Get-Command Invoke-PerfyMsiUninstallStep).ScriptBlock.ToString()
+    Assert-That ($uninstallText.Contains('$agedAt = Get-PerfyStagingCleanupTime -Result $Result') -and $uninstallText.Contains('Get-PerfyRemovedStateProblem -State $Result.after -Purged:$Purge -Now $agedAt')) 'the uninstall step ages the staging folders from the cleanup''s time'
+    $none = Initialize-PerfyResult -Name 'msi-uninstall'
+    Assert-That ([Math]::Abs(([DateTime]::UtcNow - (Get-PerfyStagingCleanupTime -Result $none)).TotalSeconds) -lt 60) 'without a cleanup time, now'
     # R474-F8 (BC-2711): a listing of the machine state that failed is a problem, not an empty folder; a missing folder
     # is an empty one.
     $s.readErrors = [string[]]@('C:\ProgramData: Access is denied.')
