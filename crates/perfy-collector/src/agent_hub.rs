@@ -378,12 +378,21 @@ impl FactsCarry {
             self.game_mode = Some(Item::new(GAME_MODE, value).ok().into_iter().collect());
         }
         if let Some(volumes) = facts.bitlocker {
+            // Review R462 (F1) of item 460: a volume the agent could not read keeps the state carried for it (the
+            // agent's last value is gone after it reconnects), so a passing failure writes no change; without one
+            // it reads "not known".
+            let carried = self.bitlocker.take().unwrap_or_default();
             self.bitlocker = Some(
                 volumes
                     .iter()
                     .filter_map(|v| {
                         let key =
                             format!("{BITLOCKER}.{}", char::from(v.letter.to_ascii_lowercase()));
+                        if v.protection == perfy_wire::agent::Volume::NOT_READ
+                            && let Some(known) = carried.iter().find(|i| i.key == key)
+                        {
+                            return Some(known.clone());
+                        }
                         Item::new(&key, &bitlocker_state(v.protection)).ok()
                     })
                     .collect(),

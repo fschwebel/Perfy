@@ -470,14 +470,20 @@ pub fn missing_what(model: &Model, e: &Expected) -> Option<String> {
 }
 
 /// Whether some series of `domain` from `source` had a valid value within 2.5 of its periods (BC-331: one missed
-/// sample is not an absence; the latest sample alone made the absence line flicker).
+/// sample is not an absence; the latest sample alone made the absence line flicker). The capture's count of
+/// rejected rows is no reading: it is written also in the second after a capture stops (item 461, review R462
+/// F5), which made the Frames card show a capture running for 2.5 s more.
 pub(super) fn delivers(model: &Model, domain: Domain, source: &str) -> bool {
     model
         .series
         .values()
         .filter(|s| s.domain == domain && s.desc.key.source.as_str() == source)
+        .filter(|s| s.metric() != CAPTURE_REJECTED)
         .any(|s| model.recently_valid(s.id))
 }
+
+/// The capture's count of rejected rows, a bookkeeping series ([`delivers`]).
+const CAPTURE_REJECTED: &str = "frame.capture.rejected";
 
 /// The body of the card of `domain`.
 pub(super) fn show(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile, domain: Domain) {
@@ -554,6 +560,7 @@ pub fn capture_ended(model: &Model) -> Option<EndedCapture> {
             .series
             .values()
             .filter(|s| s.domain == Domain::Frames && s.desc.key.source.as_str() == "presentmon")
+            .filter(|s| s.metric() != CAPTURE_REJECTED)
     };
     let at = presentmon()
         .filter_map(|s| model.last_valid_tick(s.id))

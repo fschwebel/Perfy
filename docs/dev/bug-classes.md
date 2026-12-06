@@ -17233,7 +17233,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**: 2026-12-06 (item 448): the display family (fixed). Checked: the agent's report of no real
   display (already kept, item 223); the GPU part during the D3DKMT settle time (kept, section 5.3 of
   sensors.md); the GPU facts removed once on 2026-11-21 with `gpu.count` unchanged and no `gpu.error`, a
-  different path, not determined (row 471).
+  different path, not determined (row 471). 2026-12-06 (review R462, F1): a BitLocker volume whose read failed
+  just after the agent reconnected came as not read and replaced its carried state (fixed: it keeps it).
 
 ### BC-3262 One unit counted on both sides of a comparison
 

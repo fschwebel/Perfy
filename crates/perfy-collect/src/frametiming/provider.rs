@@ -1,7 +1,9 @@
 //! The frame-timing provider (source `presentmon`, entity `sys`, fast lane): once per second it takes the
 //! frames the supervisor collected and writes their reduction (metrics.md, `frame.*`).
 //!
-//! - No target: nothing is written (the classifier sees no frame data, never zero load).
+//! - No target: no reading is written (the classifier sees no frame data, never zero load); only
+//!   `frame.capture.rejected` when rows were dropped in that second (item 461), which neither the classifier nor
+//!   the window takes for a capture.
 //! - A target and a running child: the reduced values of the second, `frame.pid` (the target's process ID, which
 //!   the classifier joins with the process rows of the same second), the child's CPU use and the rows rejected
 //!   in the second. A second without frames writes nothing else of the frames, and `frame.fps` = 0 only once

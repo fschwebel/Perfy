@@ -520,6 +520,36 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
     assert!(partial.get("not_available.bitlocker").is_some());
 }
 
+/// Review R462 (F1) of item 460: after the agent reconnects it has no last value of its own, so a volume whose read
+/// fails comes as not read; the state carried for it stays, and the inventory writes no `on -> not known -> on`.
+#[test]
+fn a_volume_not_read_after_a_reconnection_keeps_its_known_state() {
+    let volumes = |c: u8, d: u8| AgentFacts {
+        bitlocker: Some(vec![
+            Volume {
+                letter: b'C',
+                protection: c,
+            },
+            Volume {
+                letter: b'D',
+                protection: d,
+            },
+        ]),
+        ..AgentFacts::default()
+    };
+    let mut carry = FactsCarry::default();
+    let first = carry.merge(placeholders(1), Some(volumes(1, Volume::NOT_READ)));
+    assert_eq!(
+        (first.get("bitlocker.c"), first.get("bitlocker.d")),
+        (Some("on"), Some("not known"))
+    );
+    let again = carry.merge(placeholders(2), Some(volumes(Volume::NOT_READ, 2)));
+    assert_eq!(
+        (again.get("bitlocker.c"), again.get("bitlocker.d")),
+        (Some("on"), Some("off"))
+    );
+}
+
 #[test]
 fn a_fact_change_calls_the_listener_once() {
     let f = fixture(Some(1));

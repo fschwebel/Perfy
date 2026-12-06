@@ -176,8 +176,6 @@ struct Inner {
 pub const GONE_NOTE_EVERY: u64 = 10;
 
 impl Inner {
-    /// Records that `target` failed the check: it is never started again, and it stops being the desired one.
-    /// The first gone target, then every [`GONE_NOTE_EVERY`]th, is a [`Note::Info`] (PID and session only).
     /// Item 461: drops the rows a previous capture left (never handed over) and counts them, with that capture's rows
     /// over the per-second limit (both were dropped without a count when the next capture started).
     fn discard_pending(&mut self) {
@@ -188,6 +186,8 @@ impl Inner {
         self.totals.overflow = self.totals.overflow.saturating_add(overflow);
     }
 
+    /// Records that `target` failed the check: it is never started again, and it stops being the desired one.
+    /// The first gone target, then every [`GONE_NOTE_EVERY`]th, is a [`Note::Info`] (PID and session only).
     fn mark_gone(&mut self, target: Target) {
         self.totals.targets_gone = self.totals.targets_gone.saturating_add(1);
         let n = self.totals.targets_gone;

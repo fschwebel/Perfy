@@ -1737,11 +1737,16 @@ fn refusal_summary(
         text.push_str(&format!(" | analytics {r}"));
     }
     if let Some(t) = frames
-        && (t.targets_gone > 0 || t.unconfirmed > 0 || t.session_stop_failures > 0)
+        && (t.targets_gone > 0
+            || t.unconfirmed > 0
+            || t.after_stop > 0
+            || t.session_stop_failures > 0)
     {
+        // Review R462 (F6) of item 461: the rows of a capture that stopped are counted here too.
         text.push_str(&format!(
-            " | presentmon {} target(s) gone, {} row(s) unconfirmed, {} session stop(s) failed",
-            t.targets_gone, t.unconfirmed, t.session_stop_failures
+            " | presentmon {} target(s) gone, {} row(s) unconfirmed, {} row(s) after their capture stopped, {} \
+             session stop(s) failed",
+            t.targets_gone, t.unconfirmed, t.after_stop, t.session_stop_failures
         ));
     }
     text
@@ -2264,7 +2269,7 @@ mod refusal_tests {
         };
         assert_eq!(
             refusal_summary(Some(&counters), Some(frames)),
-            " | analytics refused: 1 foreground report(s), 2 frame target(s) | presentmon 3 target(s) gone, 0 row(s) unconfirmed, 1 session stop(s) failed"
+            " | analytics refused: 1 foreground report(s), 2 frame target(s) | presentmon 3 target(s) gone, 0 row(s) unconfirmed, 0 row(s) after their capture stopped, 1 session stop(s) failed"
         );
     }
 
