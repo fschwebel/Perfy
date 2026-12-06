@@ -273,6 +273,56 @@ pub fn validate_reader(sys: &dyn System, sid: &str) -> Result<String, String> {
     Ok(account.display())
 }
 
+/// The reader an upgrade without READER_SID keeps, checked as the collector reads it (R475-F5): the shape, and a SID
+/// that resolves must be a user account (the collector refuses anything else, `service::readers`); a SID that does
+/// not resolve, a failed lookup and a missing profile are warnings, because the collector accepts them (a domain or
+/// Entra account may not resolve while the PC is offline, a deleted account's data stays readable by
+/// administrators). Before, the full [`validate_reader`] ran on it, and an upgrade whose stored reader no longer
+/// resolved failed with 1603 and rolled back, with no other reader to choose in the setup window. Returns the
+/// account for the log, or what could not be checked.
+pub fn check_stored_reader(
+    sys: &dyn System,
+    sid: &str,
+    log: &dyn Fn(&str),
+) -> Result<String, String> {
+    if !valid_reader_shape(sid) {
+        return Err(format!(
+            "the stored reader {sid:?} is not a local, domain or Microsoft Entra user SID (S-1-5-21-... or S-1-12-1-...)"
+        ));
+    }
+    let account = match sys.lookup_sid(sid) {
+        Ok(Some(account)) if account.kind != SID_TYPE_USER => {
+            return Err(format!(
+                "the stored reader {sid} ({}) is not a user account",
+                account.display()
+            ));
+        }
+        Ok(Some(account)) => account.display(),
+        Ok(None) => {
+            log(&format!(
+                "warning: the stored reader {sid} does not resolve to an account; it is kept"
+            ));
+            "an account that does not resolve".to_owned()
+        }
+        Err(e) => {
+            log(&format!(
+                "warning: the stored reader {sid} could not be looked up ({e}); it is kept"
+            ));
+            "an account that could not be looked up".to_owned()
+        }
+    };
+    match sys.has_profile(sid) {
+        Ok(true) => {}
+        Ok(false) => log(&format!(
+            "warning: the stored reader {sid} ({account}) has no profile on this machine; it is kept"
+        )),
+        Err(e) => log(&format!(
+            "warning: the profile of the stored reader {sid} ({account}) could not be checked ({e}); it is kept"
+        )),
+    }
+    Ok(account)
+}
+
 fn same_path(a: &str, b: &str) -> bool {
     a.trim_end_matches('\\')
         .eq_ignore_ascii_case(b.trim_end_matches('\\'))
@@ -316,9 +366,10 @@ const CONFIGURE: &str = "configure";
 /// First install (and the new product of a major upgrade): reader, `HKLM\SOFTWARE\Perfy`, the data tree,
 /// Performance Monitor Users, the collector's failure actions and the read-back of its configuration.
 ///
-/// Reader (DEC-113): an empty READER_SID keeps `ReaderSid` as it is (a list included, its first reader
-/// validated); a non-empty READER_SID sets exactly that one reader as `REG_SZ`, whatever is stored (a stored
-/// `REG_SZ` of exactly that reader is left untouched). A replaced value is journaled whole (type and data), so
+/// Reader (DEC-113): an empty READER_SID keeps `ReaderSid` as it is (a list included, its first reader checked as
+/// the collector reads it, [`check_stored_reader`]); a non-empty READER_SID (the command line, or the setup window's
+/// signed-in user) is fully validated ([`validate_reader`]) and sets exactly that one reader as `REG_SZ`, whatever
+/// is stored (a stored `REG_SZ` of exactly that reader is left untouched). A replaced value is journaled whole (type and data), so
 /// the rollback restores a list of readers as it was (BC-193).
 pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
     let d = data::parse(text, &["root", "install", "reader"])?;
@@ -328,13 +379,16 @@ pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
         Some(value) => first_reader(value)?,
         None => None,
     };
-    let reader = match d.get("reader") {
-        "" => stored.clone().ok_or(
-            "READER_SID is required on first install (it is kept from the installed version on upgrade)",
-        )?,
-        given => given.to_owned(),
+    let (reader, account) = match d.get("reader") {
+        "" => {
+            let reader = stored.clone().ok_or(
+                "READER_SID is required on first install (it is kept from the installed version on upgrade)",
+            )?;
+            let account = check_stored_reader(ctx.sys, &reader, ctx.log)?;
+            (reader, account)
+        }
+        given => (given.to_owned(), validate_reader(ctx.sys, given)?),
     };
-    let account = validate_reader(ctx.sys, &reader)?;
     ctx.log(&format!("reader {reader} is {account}"));
 
     // In the package, WriteRegistryValues has already created the key (the shortcut's KeyPath value), so
@@ -1406,6 +1460,97 @@ mod tests {
             assert!(refused.contains("READER_SID is required"), "{refused}");
             assert_eq!(raw_reader(&c).as_ref(), Some(before), "case {i}");
         }
+    }
+
+    /// Regression (R475-F5): an upgrade without READER_SID keeps a stored reader that has a reader's shape but does
+    /// not resolve (a deleted account, a domain or Entra account offline) or has no profile, as the collector does,
+    /// and logs a warning; before, the full validation failed the upgrade with 1603. A stored reader that resolves to
+    /// something other than a user, or has no reader's shape, is still refused, and so is a READER_SID given on the
+    /// command line (or from the setup window) that does not resolve.
+    #[test]
+    fn an_upgrade_keeps_a_stored_reader_that_does_not_resolve() {
+        for (i, stored) in [OTHER_A, "S-1-5-21-1-2-3-1002"].iter().enumerate() {
+            let s = Scratch::new(&format!("readers-unresolved-{i}"));
+            let sys = Fake::installed();
+            let names = FixedNames(RefCell::new(0));
+            let lines = RefCell::new(Vec::<String>::new());
+            let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+            let c = ctx(&s, &sys, &names, &log);
+            let before = raw(REG_SZ, &format!("{stored}\0"));
+            store_reader(&c, &before);
+            configure(&c, &configure_data(&s, "")).unwrap();
+            assert_eq!(raw_reader(&c).as_ref(), Some(&before), "case {i}");
+            assert!(
+                lines
+                    .borrow()
+                    .iter()
+                    .any(|l| l.starts_with("warning:") && l.contains(stored)),
+                "case {i}: {:?}",
+                lines.borrow()
+            );
+            assert_eq!(
+                tree::classify(&c.root, &c.trust),
+                tree::State::Trusted { missing: vec![] }
+            );
+        }
+        for (i, stored) in ["S-1-5-21-1-2-3-513", "S-1-5-18"].iter().enumerate() {
+            let s = Scratch::new(&format!("readers-unfit-{i}"));
+            let sys = Fake::installed();
+            let names = FixedNames(RefCell::new(0));
+            let log = |_: &str| {};
+            let c = ctx(&s, &sys, &names, &log);
+            store_reader(&c, &raw(REG_SZ, &format!("{stored}\0")));
+            assert!(configure(&c, &configure_data(&s, "")).is_err(), "case {i}");
+            assert_eq!(tree::classify(&c.root, &c.trust), tree::State::Absent);
+        }
+        let s = Scratch::new("readers-given-unresolved");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        store_reader(&c, &raw(REG_SZ, &format!("{READER}\0")));
+        let refused = configure(&c, &configure_data(&s, OTHER_A)).unwrap_err();
+        assert!(refused.contains("does not resolve"), "{refused}");
+    }
+
+    /// R475-F5: the stored reader's lookup or profile check failing (not answering "no") is a warning too.
+    #[test]
+    fn a_failed_lookup_of_the_stored_reader_is_a_warning() {
+        struct Failing;
+        impl System for Failing {
+            fn lookup_sid(&self, _: &str) -> Result<Option<Account>, String> {
+                Err("RPC server unavailable".into())
+            }
+            fn has_profile(&self, _: &str) -> Result<bool, String> {
+                Err("access denied".into())
+            }
+            fn add_member(&self, _: &str, _: &str) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn remove_member(&self, _: &str, _: &str) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn members(&self, _: &str) -> Result<Vec<String>, String> {
+                unreachable!()
+            }
+            fn set_failure_actions(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn read_back(&self, _: &str) -> Result<Option<ServiceSettings>, String> {
+                unreachable!()
+            }
+            fn restart_if_running(&self, _: &str) -> Result<bool, String> {
+                unreachable!()
+            }
+        }
+        let lines = RefCell::new(Vec::<String>::new());
+        let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+        let account = check_stored_reader(&Failing, READER, &log).unwrap();
+        assert!(account.contains("could not be looked up"), "{account}");
+        let lines = lines.borrow();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| l.starts_with("warning:")), "{lines:?}");
+        assert!(validate_reader(&Failing, READER).is_err());
     }
 
     /// Regression (BC-193): an uninstall journals the stored value whole, and its rollback restores it with
