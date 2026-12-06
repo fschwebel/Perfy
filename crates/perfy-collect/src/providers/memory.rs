@@ -8,6 +8,11 @@
 //!
 //! Levels (bytes, lifetime, pagefile usage) are valid from the first sample; the `/sec` counters are rates, so
 //! their first sample after construction or resume is invalid with RESET (bug class BC-02), never zero.
+//!
+//! The page-file counter is optional (item 465): a PC without a page file may have no `Paging File` object (the
+//! counter cannot be added) or no instance of it. `mem.pagefile.usage` is described once a page file was read
+//! (normally at the baseline collection; a page file first read later is described from the next tick on), and
+//! left out until then; every other series samples either way.
 
 use super::{Slots, desc, res, unavailable};
 use crate::provider::{Cadence, FrameWriter, Provider, ProviderError, RuntimeEvent, TickCtx};
@@ -52,9 +57,11 @@ const M_PAGES_INPUT: usize = 10;
 const M_PAGES_OUTPUT: usize = 11;
 const M_REPURPOSED: usize = 12;
 
+/// Optional: see the module documentation.
 const PAGEFILE_COUNTER: &str = "\\Paging File(*)\\% Usage";
 
-/// Series in `describe()` order (`S_*` are their positions).
+/// Series in `describe()` order (`S_*` are their positions). The page file's comes last, so that the description
+/// without it keeps every other position.
 const SERIES: [(&str, Unit, SeriesKind, f64); 14] = [
     ("mem.total", Unit::Byte, SeriesKind::Gauge, res::MEMORY_B),
     (
@@ -81,12 +88,6 @@ const SERIES: [(&str, Unit, SeriesKind, f64); 14] = [
         res::SECOND,
     ),
     (
-        "mem.pagefile.usage",
-        Unit::Ratio,
-        SeriesKind::Gauge,
-        res::RATIO,
-    ),
-    (
         "mem.page_faults",
         Unit::PerSecond,
         SeriesKind::Gauge,
@@ -110,6 +111,12 @@ const SERIES: [(&str, Unit, SeriesKind, f64); 14] = [
         SeriesKind::Gauge,
         res::RATE,
     ),
+    (
+        "mem.pagefile.usage",
+        Unit::Ratio,
+        SeriesKind::Gauge,
+        res::RATIO,
+    ),
 ];
 const S_TOTAL: usize = 0;
 const S_AVAILABLE: usize = 1;
@@ -120,14 +127,16 @@ const S_STANDBY: usize = 5;
 const S_MODIFIED: usize = 6;
 const S_FREE: usize = 7;
 const S_STANDBY_LIFETIME: usize = 8;
-const S_PAGEFILE: usize = 9;
 /// Rate series and the counter each one comes from.
 const RATES: [(usize, usize); 4] = [
-    (10, M_PAGE_FAULTS),
-    (11, M_PAGES_INPUT),
-    (12, M_PAGES_OUTPUT),
-    (13, M_REPURPOSED),
+    (9, M_PAGE_FAULTS),
+    (10, M_PAGES_INPUT),
+    (11, M_PAGES_OUTPUT),
+    (12, M_REPURPOSED),
 ];
+/// The page file's series: the last one.
+const S_PAGEFILE: usize = 13;
+const _: () = assert!(S_PAGEFILE + 1 == SERIES.len());
 
 /// What one tick read; `None` where a reading failed or had an invalid status.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -197,49 +206,102 @@ pub(crate) fn describe_series() -> Result<Vec<SeriesDesc>, ProviderError> {
         .collect()
 }
 
-pub struct MemoryProvider {
-    query: pdh::Query,
-    counters: Vec<pdh::CounterId>,
-    pagefile: pdh::CounterId,
+/// The PDH calls of this provider: [`pdh::Query`] on the machine; the tests answer as a PC without a page file
+/// would.
+pub trait Counters: Send {
+    type Id: Copy + Send;
+    /// `PdhAddEnglishCounterW`.
+    fn add(&mut self, path: &str) -> perfy_win::Result<Self::Id>;
+    /// `PdhCollectQueryData`.
+    fn collect(&mut self) -> perfy_win::Result<()>;
+    /// Every instance of `counter` from the last collection.
+    fn read(&self, counter: Self::Id) -> perfy_win::Result<Vec<pdh::Sample>>;
+}
+
+impl Counters for pdh::Query {
+    type Id = pdh::CounterId;
+
+    fn add(&mut self, path: &str) -> perfy_win::Result<pdh::CounterId> {
+        self.add_english(path)
+    }
+
+    fn collect(&mut self) -> perfy_win::Result<()> {
+        pdh::Query::collect(self)
+    }
+
+    fn read(&self, counter: pdh::CounterId) -> perfy_win::Result<Vec<pdh::Sample>> {
+        self.read_array(counter)
+    }
+}
+
+pub struct MemoryProvider<Q: Counters = pdh::Query> {
+    query: Q,
+    counters: Vec<Q::Id>,
+    /// The page-file counter, when it could be added (item 465).
+    pagefile: Option<Q::Id>,
+    /// Every series, in [`SERIES`] order; the page file's, the last, is described once a page file was read.
     series: Vec<SeriesDesc>,
+    /// A page file was read since construction (a valid value of [`PAGEFILE_COUNTER`]).
+    pagefile_seen: bool,
+    /// The description changed since the lane last asked ([`Provider::description_changed`]).
+    redescribed: bool,
     /// A collection since construction or resume exists, so the next rate values are valid.
     primed: bool,
 }
 
 impl MemoryProvider {
     pub fn new() -> Result<MemoryProvider, ProviderError> {
-        let mut query = pdh::Query::open().map_err(|e| unavailable("PdhOpenQueryW", &e))?;
+        let query = pdh::Query::open().map_err(|e| unavailable("PdhOpenQueryW", &e))?;
+        MemoryProvider::with(query)
+    }
+}
+
+impl<Q: Counters> MemoryProvider<Q> {
+    /// The provider on `query`.
+    pub(crate) fn with(mut query: Q) -> Result<MemoryProvider<Q>, ProviderError> {
         let counters = COUNTERS
             .iter()
-            .map(|(path, _)| query.add_english(path))
+            .map(|(path, _)| query.add(path))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| unavailable("Memory counters", &e))?;
-        let pagefile = query
-            .add_english(PAGEFILE_COUNTER)
-            .map_err(|e| unavailable("Paging File counter", &e))?;
+        // Item 465: optional; a PC without a page file may have no `Paging File` object.
+        let pagefile = query.add(PAGEFILE_COUNTER).ok();
         // Baseline collection (BC-02); the first sample() is still invalid for rates.
         query
             .collect()
             .map_err(|e| unavailable("PdhCollectQueryData", &e))?;
-        Ok(MemoryProvider {
+        let mut p = MemoryProvider {
             query,
             counters,
             pagefile,
             series: describe_series()?,
+            pagefile_seen: false,
+            redescribed: false,
             primed: false,
-        })
+        };
+        p.pagefile_seen = p.pagefile.and_then(|c| p.value(c)).is_some();
+        Ok(p)
+    }
+
+    /// The series described now: every one, or every one but the page file's while no page file was read.
+    fn described(&self) -> &[SeriesDesc] {
+        let n = if self.pagefile_seen {
+            self.series.len()
+        } else {
+            S_PAGEFILE
+        };
+        self.series.get(..n).unwrap_or(&self.series)
+    }
+
+    /// The value of `counter` from the last collection ([`single_value`]).
+    fn value(&self, counter: Q::Id) -> Option<f64> {
+        self.query.read(counter).ok().and_then(|s| single_value(&s))
     }
 
     fn read(&self) -> Readings {
-        let read = |c: &pdh::CounterId| {
-            self.query
-                .read_array(*c)
-                .ok()
-                .and_then(|s| single_value(&s))
-        };
         Readings {
-            counters: std::array::from_fn(|m| self.counters.get(m).and_then(read)),
-            pagefile_percent: read(&self.pagefile),
+            counters: std::array::from_fn(|m| self.counters.get(m).and_then(|c| self.value(*c))),
+            pagefile_percent: self.pagefile.and_then(|c| self.value(c)),
             total: memory::memory_status()
                 .ok()
                 .map(|m| m.total_physical as f64),
@@ -247,13 +309,13 @@ impl MemoryProvider {
     }
 }
 
-impl Provider for MemoryProvider {
+impl<Q: Counters> Provider for MemoryProvider<Q> {
     fn source(&self) -> &str {
         SOURCE
     }
 
     fn describe(&self) -> Vec<SeriesDesc> {
-        self.series.clone()
+        self.described().to_vec()
     }
 
     fn cadence(&self) -> Cadence {
@@ -265,11 +327,21 @@ impl Provider for MemoryProvider {
             .collect()
             .map_err(|e| ProviderError::Transient(e.to_string()))?;
         let readings = self.read();
-        let mut slots = Slots::new(self.series.len());
+        let mut slots = Slots::new(self.described().len());
         derive(&readings, self.primed, &mut slots);
         self.primed = true;
         slots.write(out, SampleFlags::SOURCE_ERROR);
+        // A page file read for the first time (its read at the start failed): described from the next tick on, as
+        // the lane asks before each sample; this tick's values follow the description the lane holds.
+        if !self.pagefile_seen && readings.pagefile_percent.is_some() {
+            self.pagefile_seen = true;
+            self.redescribed = true;
+        }
         Ok(())
+    }
+
+    fn description_changed(&mut self) -> bool {
+        std::mem::take(&mut self.redescribed)
     }
 
     fn on_event(&mut self, event: &RuntimeEvent) {

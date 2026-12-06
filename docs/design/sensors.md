@@ -441,6 +441,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   resume invalid with RESET). NtQSI class 80 is not used yet (PDH gives the same list sizes). This provider does not
   write memory compression: `mem.compressed` (entity `mem`) comes from the process provider's class-5 snapshot
   (§4.2, source `nt-proc`). `sample()` takes about 0.2 ms (measured).
+- The page-file counter is optional (item 465, 2026-12-06): on a PC without a page file the `Paging File` object may
+  be missing (the counter cannot be added) or hold no instance. `mem.pagefile.usage` is described once a page file
+  was read, normally at the provider's baseline collection (a page file first read later is described from the next
+  tick on); until then it is left out and every other memory series samples, where the whole source was Unavailable
+  or the series a source error every second. The inventory's `pagefile.mode` says `none` there. Not measured on a PC
+  without a page file: the provider's tests give each of the three possible answers (no object, no instance, a read
+  error) through its `Counters` trait.
 
 ### 4.2 Processes and threads
 

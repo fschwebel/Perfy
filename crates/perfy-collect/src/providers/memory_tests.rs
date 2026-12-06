@@ -160,6 +160,165 @@ fn series_are_unique_and_on_the_memory_entity() {
     }
 }
 
+// --- a PC without a page file (item 465) ------------------------------------------------------------------------
+
+/// How a PC answers for `\Paging File(*)\% Usage`.
+#[derive(Clone, Copy, Debug)]
+enum PageFile {
+    /// No `Paging File` object: the counter cannot be added.
+    NoObject,
+    /// The counter is added, and no collection holds an instance of it.
+    NoInstance,
+    /// The counter is added, and its read fails for want of an instance.
+    NoInstanceError,
+    /// A page file used at this percentage from the collection with this number on (the first is the provider's
+    /// baseline); the collections before hold no instance of it.
+    UsedFrom(u32, f64),
+}
+
+/// `PDH_CSTATUS_NO_OBJECT` and `PDH_CSTATUS_NO_INSTANCE` (pdh.h).
+const NO_OBJECT: u32 = 0xC000_0BB8;
+const NO_INSTANCE: u32 = 0x8000_07D1;
+
+/// A PC's answers to the provider's PDH calls: every `\Memory` counter reads 1 GiB (a rate counter 1 GiB per
+/// second), the page-file counter as `page` says.
+struct Machine {
+    page: PageFile,
+    paths: Vec<String>,
+    collections: u32,
+}
+
+impl Machine {
+    fn new(page: PageFile) -> Machine {
+        Machine {
+            page,
+            paths: Vec::new(),
+            collections: 0,
+        }
+    }
+}
+
+impl Counters for Machine {
+    type Id = usize;
+
+    fn add(&mut self, path: &str) -> perfy_win::Result<usize> {
+        if path == PAGEFILE_COUNTER && matches!(self.page, PageFile::NoObject) {
+            return Err(perfy_win::Error::pdh("PdhAddEnglishCounterW", NO_OBJECT));
+        }
+        self.paths.push(path.to_owned());
+        Ok(self.paths.len() - 1)
+    }
+
+    fn collect(&mut self) -> perfy_win::Result<()> {
+        self.collections += 1;
+        Ok(())
+    }
+
+    fn read(&self, counter: usize) -> perfy_win::Result<Vec<pdh::Sample>> {
+        if self.paths[counter] != PAGEFILE_COUNTER {
+            return Ok(vec![item("", GIB, 0)]);
+        }
+        match self.page {
+            PageFile::NoObject | PageFile::NoInstance => Ok(Vec::new()),
+            PageFile::NoInstanceError => Err(perfy_win::Error::pdh(
+                "PdhGetFormattedCounterArrayW",
+                NO_INSTANCE,
+            )),
+            PageFile::UsedFrom(n, _) if self.collections < n => Ok(Vec::new()),
+            PageFile::UsedFrom(_, percent) => Ok(vec![
+                item("\\??\\C:\\pagefile.sys", percent, 0),
+                item("_Total", percent, 0),
+            ]),
+        }
+    }
+}
+
+/// The source on a PC without a page file as `page` says: it starts, leaves `mem.pagefile.usage` out, and writes
+/// every other series on each tick, none as a source error.
+fn samples_without_the_page_file(page: PageFile) {
+    let mut p = MemoryProvider::with(Machine::new(page)).expect("the source starts");
+    let described = p.describe();
+    assert!(
+        described
+            .iter()
+            .all(|d| d.key.metric.as_str() != "mem.pagefile.usage"),
+        "{page:?}: the page-file series is described"
+    );
+    assert_eq!(described.len(), SERIES.len() - 1, "{page:?}");
+    for _ in 0..3 {
+        let mut w = FrameWriter::new();
+        assert!(!p.description_changed(), "{page:?}");
+        p.sample(&ctx(), &mut w).expect("sample");
+        assert_eq!(w.entries().len(), described.len(), "{page:?}");
+        let errors: Vec<usize> = w
+            .entries()
+            .iter()
+            .filter(|e| e.2.contains(SampleFlags::SOURCE_ERROR))
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(errors, Vec::<usize>::new(), "{page:?}");
+    }
+}
+
+/// Item 465: a PC without the `Paging File` object starts the source (it was Unavailable as a whole).
+#[test]
+fn without_the_paging_file_object_the_other_memory_series_sample() {
+    samples_without_the_page_file(PageFile::NoObject);
+}
+
+/// Item 465: a PC whose collection holds no page-file instance gets no source error for it every second.
+#[test]
+fn without_a_page_file_instance_the_page_file_series_is_left_out() {
+    samples_without_the_page_file(PageFile::NoInstance);
+}
+
+/// Item 465: as above when the read of the page-file counter fails for want of an instance.
+#[test]
+fn a_page_file_read_failing_for_want_of_an_instance_leaves_the_series_out() {
+    samples_without_the_page_file(PageFile::NoInstanceError);
+}
+
+/// A PC with a page file has `mem.pagefile.usage` from the start.
+#[test]
+fn with_a_page_file_its_usage_is_described_from_the_start() {
+    let mut p = MemoryProvider::with(Machine::new(PageFile::UsedFrom(1, 3.0))).unwrap();
+    assert_eq!(p.describe().len(), SERIES.len());
+    let mut w = FrameWriter::new();
+    p.sample(&ctx(), &mut w).unwrap();
+    assert_eq!(
+        entry(&w, "mem.pagefile.usage"),
+        (Some(0.03), SampleFlags::NONE)
+    );
+}
+
+/// A page file read only after the start (its first read failed): the series is described from the next tick on,
+/// as the lane asks before each sample, and written from then on.
+#[test]
+fn a_page_file_first_read_after_the_start_is_described_from_the_next_tick() {
+    // The baseline is collection 1; the first two samples are collections 2 and 3.
+    let mut p = MemoryProvider::with(Machine::new(PageFile::UsedFrom(3, 5.0))).unwrap();
+    let mut ticks = Vec::new();
+    let mut w = FrameWriter::new();
+    for _ in 0..3 {
+        let changed = p.description_changed();
+        w.clear();
+        p.sample(&ctx(), &mut w).unwrap();
+        ticks.push((changed, p.describe().len(), w.entries().len()));
+    }
+    let all = SERIES.len();
+    assert_eq!(
+        (ticks, entry(&w, "mem.pagefile.usage")),
+        (
+            vec![
+                (false, all - 1, all - 1),
+                (false, all, all - 1),
+                (true, all, all)
+            ],
+            (Some(0.05), SampleFlags::NONE)
+        )
+    );
+}
+
 // --- this PC ----------------------------------------------------------------------------------------------------
 
 #[test]
@@ -167,7 +326,7 @@ fn os_memory_provider_samples_twice_with_consistent_levels() {
     let mut p = MemoryProvider::new().unwrap();
     let mut first = FrameWriter::new();
     p.sample(&ctx(), &mut first).unwrap();
-    assert_eq!(first.entries().len(), SERIES.len());
+    assert_eq!(first.entries().len(), p.describe().len());
     for (s, _) in RATES {
         assert_eq!(
             entry(&first, SERIES[s].0),
@@ -187,7 +346,7 @@ fn os_memory_provider_samples_twice_with_consistent_levels() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     let mut second = FrameWriter::new();
     p.sample(&ctx(), &mut second).unwrap();
-    assert_eq!(second.entries().len(), SERIES.len());
+    assert_eq!(second.entries().len(), p.describe().len());
     for (s, _) in RATES {
         let v = entry(&second, SERIES[s].0)
             .0
