@@ -12,6 +12,12 @@
 //! The holder's process id and UTC start time go to the separate `xtask-check.owner` file (a refused run reads
 //! it to say who holds the lock; the lock file itself cannot be read while it is held).
 //!
+//! Item 489: the PC-wide lock is given in the order the gates arrive. Each gate that waits for it, then holds it,
+//! keeps a ticket in `queue` named by its arrival ([`Ticket`]), held open with share mode 0; a gate tries the
+//! lock only when no earlier ticket is still held, and deletes the ticket of a gate that ended. Before, every
+//! waiting gate polled the lock and the first to poll after a release took it, so a gate could wait an hour while
+//! later gates went first. A gate of an older xtask, which takes no ticket, can still pass the queue.
+//!
 //! R477-F1: `check --tree` also holds `xtask-tree.lock` in the checkout's git folder ([`acquire_tree`]) from before
 //! it refills the gate worktree `<checkout>-gate` until it has written its record, so a second `--tree` of the same
 //! checkout is refused at once instead of refilling the worktree under the running gate.
@@ -33,6 +39,12 @@ const TREE_OWNER_FILE: &str = "xtask-tree.owner";
 
 /// The lock and owner file names of [`acquire`] and [`acquire_machine`].
 const CHECK_FILES: (&str, &str) = (LOCK_FILE, OWNER_FILE);
+
+/// Item 489: the folder of the tickets of the PC-wide lock, in its folder.
+const QUEUE_DIR: &str = "queue";
+
+/// Item 489: the extension of a ticket file.
+const TICKET_EXT: &str = ".ticket";
 
 /// The target directory cargo builds into: `CARGO_TARGET_DIR` when set and not empty (relative to the current
 /// folder, as cargo reads it), else `target` in the checkout. `build.target-dir` in a Cargo configuration file
@@ -56,6 +68,75 @@ fn target_dir_from(variable: Option<std::ffi::OsString>, repo: &Path) -> PathBuf
 pub struct CheckLock {
     _lock: File,
     owner: PathBuf,
+    /// Item 489: the holder's place in the PC-wide queue, left after the lock (declared after it).
+    _ticket: Option<Ticket>,
+}
+
+/// Item 489: a gate's place in the queue of the PC-wide lock: a file named by its arrival (UTC microseconds, the
+/// process id and a counter of the process, so that names sort in arrival order), held open with share mode 0
+/// while the gate waits or holds the lock, deleted when dropped. Nobody can delete a held ticket; the ticket of a
+/// gate that ended (its handle closed by the system) is deleted by the next gate that looks.
+#[derive(Debug)]
+struct Ticket {
+    file: Option<File>,
+    path: PathBuf,
+    name: String,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        // The handle first: a held file cannot be deleted, not even by its own process.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Item 489: takes a ticket in `queue` (created when missing).
+fn take_ticket(queue: &Path) -> Result<Ticket, String> {
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    std::fs::create_dir_all(queue)
+        .map_err(|e| format!("cannot create {}: {e}", queue.display()))?;
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros());
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(
+        "{micros:020}-{:010}-{n:010}{TICKET_EXT}",
+        std::process::id()
+    );
+    let path = queue.join(&name);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    Ok(Ticket {
+        file: Some(file),
+        path,
+        name,
+    })
+}
+
+/// Item 489: how many tickets of `queue` came before `mine` and are still held; the tickets of gates that ended
+/// are deleted on the way. A ticket that cannot be read or deleted for another reason is passed over, so that a
+/// file nobody holds never blocks the queue.
+fn ahead(queue: &Path, mine: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(queue) else {
+        return 0;
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(TICKET_EXT) && n.as_str() < mine)
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter(|name| match std::fs::remove_file(queue.join(name)) {
+            Ok(()) => false,
+            Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION),
+        })
+        .count()
 }
 
 impl Drop for CheckLock {
@@ -130,26 +211,41 @@ pub fn machine_dir() -> Option<PathBuf> {
         .map(|d| PathBuf::from(d).join("Perfy-dev").join("gate"))
 }
 
-/// Takes the PC-wide gate lock in `dir`, waiting while another gate holds it (polled every `poll`); `waiting` is
-/// called once, with the holder's description, when the gate has to wait.
+/// Takes the PC-wide gate lock in `dir`, waiting while another gate holds it or an earlier gate waits for it
+/// (item 489: in the order of arrival, [`Ticket`]; polled every `poll`); `waiting` is called once, with the holder's
+/// description and how many gates are ahead, when the gate has to wait.
 pub fn acquire_machine(
     dir: &Path,
     poll: std::time::Duration,
     mut waiting: impl FnMut(&str),
 ) -> Result<CheckLock, String> {
+    let queue = dir.join(QUEUE_DIR);
+    let ticket = take_ticket(&queue)?;
     let mut told = false;
     loop {
-        match try_acquire(dir, CHECK_FILES) {
-            Ok(lock) => return Ok(lock),
-            Err(NotTaken::Held(owner)) => {
-                if !told {
-                    waiting(&holder(owner.as_deref()));
-                    told = true;
+        let before = ahead(&queue, &ticket.name);
+        let owner = if before == 0 {
+            match try_acquire(dir, CHECK_FILES) {
+                Ok(mut lock) => {
+                    lock._ticket = Some(ticket);
+                    return Ok(lock);
                 }
-                std::thread::sleep(poll);
+                Err(NotTaken::Held(owner)) => owner,
+                Err(NotTaken::Failed(e)) => return Err(e),
             }
-            Err(NotTaken::Failed(e)) => return Err(e),
+        } else {
+            std::fs::read_to_string(dir.join(OWNER_FILE)).ok()
+        };
+        if !told {
+            let who = holder(owner.as_deref());
+            waiting(&match before {
+                0 => who,
+                1 => format!("{who}; 1 gate ahead in the queue"),
+                n => format!("{who}; {n} gates ahead in the queue"),
+            });
+            told = true;
         }
+        std::thread::sleep(poll);
     }
 }
 
@@ -192,7 +288,11 @@ fn try_acquire(dir: &Path, files: (&str, &str)) -> Result<CheckLock, NotTaken> {
     if let Ok(mut file) = File::create(&owner) {
         let _ = write!(file, "pid={}\nstarted={}\n", std::process::id(), now_utc());
     }
-    Ok(CheckLock { _lock: lock, owner })
+    Ok(CheckLock {
+        _lock: lock,
+        owner,
+        _ticket: None,
+    })
 }
 
 #[cfg(test)]
@@ -246,6 +346,58 @@ mod tests {
         assert!(taken);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].starts_with("pid "), "{told:?}");
+    }
+
+    /// Item 489: the PC-wide lock goes to the gates in the order they arrived: the second arrival takes it before
+    /// the third, although the third polls fifty times as often. Before, the first poll after the release won.
+    #[test]
+    fn the_machine_lock_is_given_in_the_order_of_arrival() {
+        let dir = scratch("machine-order");
+        let holder = acquire_machine(&dir, std::time::Duration::from_millis(10), |_| {})
+            .expect("the first gate");
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = |name: &'static str, poll_ms: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (dir, order) = (dir.to_path_buf(), std::sync::Arc::clone(&order));
+            let handle = std::thread::spawn(move || {
+                let lock = acquire_machine(&dir, std::time::Duration::from_millis(poll_ms), |_| {
+                    let _ = tx.send(());
+                });
+                if lock.is_ok() {
+                    order.lock().expect("the order").push(name);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                lock.is_ok()
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the gate says it waits");
+            handle
+        };
+        let second = gate("second", 50);
+        let third = gate("third", 1);
+        drop(holder);
+        assert!(second.join().expect("the second gate ends"));
+        assert!(third.join().expect("the third gate ends"));
+        assert_eq!(*order.lock().expect("the order"), ["second", "third"]);
+    }
+
+    /// Item 489: the ticket of a gate that ended (a file nobody holds) does not hold the queue: it is deleted and
+    /// the lock is taken at once; the gate's own ticket leaves with the lock.
+    #[test]
+    fn a_ticket_left_by_an_ended_gate_does_not_hold_the_queue() {
+        let dir = scratch("machine-stale");
+        let queue = dir.join(QUEUE_DIR);
+        std::fs::create_dir_all(&queue).expect("create the queue");
+        let stale = queue.join(format!("{:020}-{:010}-{:010}{TICKET_EXT}", 0, 1, 0));
+        std::fs::write(&stale, b"").expect("a ticket nobody holds");
+        let mut told = 0;
+        let lock = acquire_machine(&dir, std::time::Duration::from_millis(10), |_| told += 1)
+            .expect("the lock");
+        assert_eq!(told, 0, "no wait");
+        assert!(!stale.exists(), "the ended gate's ticket is deleted");
+        drop(lock);
+        let left = std::fs::read_dir(&queue).expect("the queue").count();
+        assert_eq!(left, 0, "the gate's own ticket left with the lock");
     }
 
     /// R477-F1: a second `--tree` of a checkout is refused at once with the holder; the gate lock of the same

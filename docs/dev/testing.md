@@ -114,7 +114,14 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   checkout (pid N, started <UTC>); wait for it or stop it`; the details come from `xtask-check.owner`. An orphaned
   gate left by a killed shell is therefore found (stop that process) instead of colliding with the next one (DLL
   initialisation failures 0xc0000142 in test processes; BC-2916). Gates in different worktrees do not block each
-  other.
+  other there.
+- One gate runs at a time on the PC (item 234): the gate holds `xtask-check.lock` in `%LOCALAPPDATA%\Perfy-dev\gate`
+  and the others wait, in the order they arrived (item 489): each waiting gate holds a ticket file in `gate\queue`,
+  named by its arrival time, with share mode 0, and tries the lock only when no earlier ticket is still held; the
+  ticket of a gate that ended is deleted by the next gate that looks. The waiting gate prints `check: waiting for
+  the other gate on this PC (pid N, started <UTC>; K gates ahead in the queue)` once. Before, every waiting gate
+  polled the lock every 2 s and the first poll after a release won, so a gate could wait an hour while later gates
+  passed it. A gate of an older xtask (another branch) takes no ticket and can still pass the queue.
 - Build folder limit (item 362, BC-3066): Cargo removes no output it no longer uses, so at its start, under its
   locks, the gate measures `<target>\x86_64-pc-windows-msvc\debug` and, above 80 GB, empties it and builds from
   scratch. xtask's own outputs (every entry named `xtask`, `xtask-*` or `xtask.*`) stay, because `cargo xtask` runs
