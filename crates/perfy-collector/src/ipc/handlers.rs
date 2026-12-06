@@ -576,16 +576,17 @@ pub fn diagnostics(
     })
 }
 
-/// The identity of the store's inventory as a kept reply needs it ([`StoreView::inventory_summary`]): the number of
-/// stored snapshots and the time of the last one. A snapshot row is written once and never changed, so two reads
-/// with the same identity found the same rows.
-type InventoryOf = (u64, Option<Timestamp>);
+/// The identity of the store's inventory as a kept reply needs it ([`StoreView::inventory_identity`]): the id and
+/// time of the newest snapshot row, `None` without one. Snapshot rows are only added, written once and never changed,
+/// so two reads with the same identity found the same rows.
+type InventoryOf = Option<(i64, Timestamp)>;
 
 /// The `Inventory` reply kept for the snapshots the store holds (item 258, P-F12 of the 0.2.4 audit). The window
 /// asks for the inventory every 5 s; each reply fetched the 16 newest snapshot rows, decoded the latest and built
 /// its items again, while a snapshot is stored only when the hardware or a driver changes. A request now reads the
-/// store's inventory identity (one aggregate row) in its view and answers with the kept reply while the identity is
-/// the one that reply was built for. A reply whose last-known names are not final (their read was cut short or
+/// store's inventory identity (the newest row, through the primary key; R476-B2: the count of rows it read walked
+/// the whole table) in its view and answers with the kept reply while the identity is the one that reply was built
+/// for. A reply whose last-known names are not final (their read was cut short or
 /// failed, [`super::last_names`]) is not kept: the next request builds it again, as before.
 ///
 /// BOUND: one reply, at most [`MAX_INVENTORY_ITEMS`] items of a key and at most 1024 bytes of value each.
@@ -624,7 +625,7 @@ pub fn inventory(
     let view = StoreView::open(db).ok()?;
     // The identity and the snapshot are read in the view's one snapshot of the database. An identity that cannot
     // be read keeps nothing and uses nothing kept.
-    let of = view.inventory_summary().ok();
+    let of = view.inventory_identity().ok();
     if let Some(reply) = of.and_then(|of| kept.get(of)) {
         return Some(reply);
     }

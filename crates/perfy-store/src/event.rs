@@ -489,14 +489,28 @@ pub fn load_range(
     Ok(load_range_capped(conn, from, to, MAX_EVENT_ROWS)?.events)
 }
 
+/// Event rows before a time that the reads of the state in force at that time look at, at most (R476-B3): the
+/// disk-full episodes that started before a range and reach into it ([`load_range_capped`]), and the last recording
+/// change at or before a gap ([`last_recording_change_within`]). Both filter on `kind`, which no index holds
+/// (`event_ts` is on `ts` only), so without a bound they walked every older event row, at each `Timeline`,
+/// `Advice`, `Sessions` and series query with a gap; R479 measured 185 ms over 1 476 620 events. The newest rows
+/// before the time are read through `event_ts`, their ids only, then looked up. Bounded by rows, not by time: a
+/// recording stop or a disk-full episode that lasts weeks writes few events (no sample, no inventory reading while
+/// recording is stopped; the notes of the readers are at most 1000 a day per account), so its row is found whatever
+/// its age unless that many events came after it. An index on `(kind, ts)` would need schema v3, which every
+/// earlier build refuses to open (as for R479-F1).
+pub const LOOKBACK_ROWS: usize = 10_000;
+
 /// The statement of [`load_range_capped`] (SOAK-REVIEW-FIX L1, BC-942): the newest `?4` rows of the range (their
-/// ids picked from the `ts` index, so only those rows' payloads are read), every disk-full row from before it
-/// (one per episode; the ones that end before `from` are dropped after decoding), and one row with no id that
+/// ids picked from the `ts` index, so only those rows' payloads are read), the disk-full rows among the newest `?5`
+/// rows before it (one per episode; the ones that end before `from` are dropped after decoding; R476-B3: their ids
+/// picked from the `ts` index, where the filter on `kind` walked every older row), and one row with no id that
 /// carries the count of the range rows, read from the `ts` index alone. A window count (`count(*) OVER ()`)
 /// would materialise every row of the range, payloads included, before the limit.
 const RANGE_CAPPED_SQL: &str = "SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
      (SELECT id FROM event WHERE ts >= ?1 AND ts <= ?2 ORDER BY id DESC LIMIT ?4) \
-     UNION ALL SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE kind = ?3 AND ts < ?1 \
+     UNION ALL SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
+     (SELECT id FROM event WHERE ts < ?1 ORDER BY ts DESC LIMIT ?5) AND kind = ?3 \
      UNION ALL SELECT NULL, NULL, NULL, NULL, count(*) FROM event WHERE ts >= ?1 AND ts <= ?2";
 
 /// One row of [`RANGE_CAPPED_SQL`]: an event (id, ts, kind, payload) or the count row.
@@ -510,15 +524,27 @@ type CappedRow = (
 
 /// [`load_range`] with at most `cap` rows of the range: the newest are read and the older ones counted (one
 /// statement, so the rows and the count come from one snapshot, BC-99). Disk-full episodes from before `from`
-/// that reach into the range are read beside them and are not counted against the cap.
+/// that reach into the range are read beside them, among the [`LOOKBACK_ROWS`] newest rows before it, and are not
+/// counted against the cap.
 pub fn load_range_capped(
     conn: &Connection,
     from: Timestamp,
     to: Timestamp,
     cap: usize,
 ) -> rusqlite::Result<EventRead> {
+    load_range_looking_back(conn, (from, to), cap, LOOKBACK_ROWS)
+}
+
+/// [`load_range_capped`] with the disk-full episodes looked for among the `lookback` newest rows before `from`.
+pub(crate) fn load_range_looking_back(
+    conn: &Connection,
+    (from, to): (Timestamp, Timestamp),
+    cap: usize,
+    lookback: usize,
+) -> rusqlite::Result<EventRead> {
     let mut st = conn.prepare(RANGE_CAPPED_SQL)?;
     let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+    let lookback = i64::try_from(lookback).unwrap_or(i64::MAX);
     let rows = st
         .query_map(
             (
@@ -526,6 +552,7 @@ pub fn load_range_capped(
                 to.micros(),
                 EventKind::DiskFull as i64,
                 limit,
+                lookback,
             ),
             |r| -> rusqlite::Result<CappedRow> {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -636,9 +663,46 @@ pub fn gap_cause(events: &[Event], from: Timestamp, to: Timestamp) -> GapCause {
     GapCause::Unknown
 }
 
+/// The statement of [`last_recording_change_within`]: the recording changes among the newest `?3` rows at or before
+/// `?1`, their ids picked from the `ts` index (R476-B3). The latest is chosen in Rust: an outer `ORDER BY ts` could
+/// make the planner walk the whole index in order instead of looking the few ids up.
+const RECORDING_NEAR_SQL: &str = "SELECT id, ts, coalesce(data, x'') FROM event WHERE id IN \
+     (SELECT id FROM event WHERE ts <= ?1 ORDER BY ts DESC, id DESC LIMIT ?3) AND kind = ?2";
+
+/// [`last_recording_change`] among the `rows` newest event rows at or before `at` (R476-B3, [`LOOKBACK_ROWS`]): the
+/// request paths' read ([`crate::view::StoreView::gap_causes`]); `None` when none of them is a recording change
+/// that decodes. The host's read at its start, which decides whether recording is stopped, keeps the whole walk.
+pub fn last_recording_change_within(
+    conn: &Connection,
+    at: Timestamp,
+    rows: usize,
+) -> rusqlite::Result<Option<Event>> {
+    let mut st = conn.prepare(RECORDING_NEAR_SQL)?;
+    let limit = i64::try_from(rows).unwrap_or(i64::MAX);
+    let mut found = st
+        .query_map(
+            (at.micros(), EventKind::RecordingChange as i64, limit),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    // The later row on equal times, as `last_recording_change` reads them.
+    found.sort_unstable_by_key(|(id, ts, _)| (*ts, *id));
+    Ok(found
+        .into_iter()
+        .rev()
+        .find_map(|(_, ts, data)| Event::decode(ts, EventKind::RecordingChange as i64, &data).ok()))
+}
+
 /// The latest recording change at or before `at` (the later row on equal times), if any: whether recording was
 /// stopped at `at` ([`gap_cause`]). Rows that fail to decode are skipped. Reads the `ts` index backwards from `at`
-/// (events are rare: a few per day).
+/// to the first recording change, every older row when there is none: the host's read at its start; the request
+/// paths read [`last_recording_change_within`].
 pub fn last_recording_change(conn: &Connection, at: Timestamp) -> rusqlite::Result<Option<Event>> {
     let mut st = conn.prepare(
         "SELECT ts, coalesce(data, x'') FROM event WHERE ts <= ?1 AND kind = ?2 ORDER BY ts DESC, id DESC",
@@ -1020,6 +1084,95 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("SCAN event") && !l.contains("INDEX")),
             "{plan:?}"
+        );
+    }
+
+    /// R476-B3 (the class of R479-F1): the reads of the state in force before a range (disk-full episodes, the last
+    /// recording change) pick the newest older rows from the `ts` index alone and look their ids up. They filtered on
+    /// `kind`, which no index holds, and walked every older row through `event_ts` (`USING INDEX event_ts (ts<?)`).
+    #[test]
+    fn the_reads_before_a_range_pick_the_newest_older_rows_from_the_index() {
+        let dir = perfy_testkit::TestDir::new("event-lookback-plan");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let walks = |plan: &[String]| {
+            plan.iter().any(|l| {
+                l.contains("USING INDEX event_ts")
+                    || (l.starts_with("SCAN event") && !l.contains("COVERING"))
+            })
+        };
+        let picks = |plan: &[String], range: &str| {
+            plan.iter()
+                .any(|l| l.contains(&format!("USING COVERING INDEX event_ts ({range})")))
+        };
+        let range = crate::testutil::query_plan(&conn, RANGE_CAPPED_SQL);
+        let recording = crate::testutil::query_plan(&conn, RECORDING_NEAR_SQL);
+        assert_eq!(
+            (
+                picks(&range, "ts<?"),
+                walks(&range),
+                picks(&recording, "ts<?"),
+                walks(&recording)
+            ),
+            (true, false, true, false),
+            "{range:#?} {recording:#?}"
+        );
+    }
+
+    /// R476-B3: a disk-full episode that reaches into the range is read among the newest rows before it, and not
+    /// beyond them.
+    #[test]
+    fn a_disk_full_episode_is_looked_for_among_the_newest_rows_before_the_range() {
+        let dir = perfy_testkit::TestDir::new("event-lookback-full");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let s = Timestamp::from_secs;
+        let full = Event::DiskFull {
+            ts: s(1),
+            until: s(150),
+            dropped_frames: 1,
+        };
+        insert(&conn, &full).expect("insert");
+        for t in 10..15 {
+            insert(&conn, &Event::Suspend { ts: s(t) }).expect("insert");
+        }
+        let read = |lookback| {
+            load_range_looking_back(&conn, (s(100), s(200)), 10, lookback)
+                .expect("read")
+                .events
+        };
+        assert_eq!((read(6), read(5)), (vec![full], Vec::new()));
+    }
+
+    /// R476-B3: the last recording change at or before a time is the one `last_recording_change` reads (the later
+    /// row on equal times) when it is among the newest rows before that time, and none beyond them.
+    #[test]
+    fn the_last_recording_change_is_looked_for_among_the_newest_rows() {
+        let dir = perfy_testkit::TestDir::new("event-lookback-recording");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let s = Timestamp::from_secs;
+        let change = |on| Event::RecordingChange {
+            ts: s(5),
+            on,
+            sid: "S-1-5-21-1-2-3-1001".to_owned(),
+        };
+        insert(&conn, &change(false)).expect("insert");
+        insert(&conn, &change(true)).expect("insert");
+        for t in 10..15 {
+            insert(&conn, &Event::Suspend { ts: s(t) }).expect("insert");
+        }
+        let within = |rows| last_recording_change_within(&conn, s(20), rows).expect("read");
+        assert_eq!(
+            (
+                within(7),
+                within(6),
+                within(5),
+                last_recording_change(&conn, s(20)).expect("read")
+            ),
+            (
+                Some(change(true)),
+                Some(change(true)),
+                None,
+                Some(change(true))
+            )
         );
     }
 

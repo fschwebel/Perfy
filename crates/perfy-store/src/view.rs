@@ -396,9 +396,15 @@ impl StoreView {
         )?)
     }
 
-    /// The number of stored inventory snapshots and the time of the last one.
+    /// The number of stored inventory snapshots and the time of the last one (reads every row; reports).
     pub fn inventory_summary(&self) -> Result<(u64, Option<Timestamp>), ViewError> {
         Ok(crate::inventory::summary(&self.conn)?)
+    }
+
+    /// The identity of the stored inventory snapshots: the id and time of the newest row
+    /// ([`crate::inventory::identity`], R476-B2).
+    pub fn inventory_identity(&self) -> Result<Option<(i64, Timestamp)>, ViewError> {
+        Ok(crate::inventory::identity(&self.conn)?)
     }
 
     /// The events of `[from, to]` ([`event::load_range`]).
@@ -432,7 +438,8 @@ impl StoreView {
     }
 
     /// The cause of each gap ([`event::gap_cause`]), from the events around them and the last recording change
-    /// before the first gap (whether recording was stopped when it began).
+    /// before the first gap (whether recording was stopped when it began), looked for among the
+    /// [`event::LOOKBACK_ROWS`] newest rows before it (R476-B3).
     ///
     /// The events are read once for every range asked so far (P-F14 of the 0.2.4 audit): the series of one
     /// request ask for ranges that differ only by their first and last gap, and each call read the event table
@@ -453,9 +460,11 @@ impl StoreView {
                 #[cfg(test)]
                 self.gap_reads.set(self.gap_reads.get() + 1);
                 let (from, to) = previous.map_or((from, to), |r| (r.from.min(from), r.to.max(to)));
-                let mut events: Vec<Event> = event::last_recording_change(&self.conn, from)?
-                    .into_iter()
-                    .collect();
+                // R476-B3: among the newest rows before the first gap, not every older row.
+                let mut events: Vec<Event> =
+                    event::last_recording_change_within(&self.conn, from, event::LOOKBACK_ROWS)?
+                        .into_iter()
+                        .collect();
                 events.extend(self.events(from, to)?);
                 GapEvents { from, to, events }
             }

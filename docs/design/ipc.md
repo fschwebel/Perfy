@@ -382,8 +382,9 @@ two configuration changes of §6.2, all answered with `Settings`. Layouts in §6
 - Protocol 8 (item 219, DEC-200) adds `HistorySpan` (tag 0x19, no body; any client), answered by `HistorySpan`
   (tag 0x94): the service's clock `now` and, per retention tier, the time of its oldest row as the retention job
   compares it with its cutoff (raw samples and process blocks by block start; minute and hour rollups by UTC day;
-  episodes and sessions by end; events, inventory changes left out, and quarantined rows by time), `None` for an empty
-  tier; every time at or before `now` (a later one is clamped by the service and refused on decode). It is read on the
+  episodes and sessions by end; events, inventory changes left out, and quarantined rows by time; R476-B3: the oldest
+  such event among the 10 000 oldest event rows, else the next row's time, which is earlier, so the window asks),
+  `None` for an empty tier; every time at or before `now` (a later one is clamped by the service and refused on decode). It is read on the
   query pool as one of the caller's costly store reads. The window asks it with `Settings` and uses it only to leave
   out the shortening question and the pending-deletion notice when nothing stored would be deleted; without it (a
   service of protocol 7, a read that failed) it asks as before.
@@ -535,7 +536,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
   and none before the first snapshot or while the store cannot be read: the UI refreshes it every 5 s and an error
   would cost it the connection. The reply is built once for the snapshots the store holds and kept (item 258): a
-  request reads the store's inventory identity (the number of snapshots and the time of the last one) and answers
+  request reads the store's inventory identity (the id and time of the newest snapshot row, through the primary key;
+  R476-B2: the number of snapshots it read before counted every row every 5 s) and answers
   with the kept reply while that identity is the one it was built for, without reading a snapshot row; a reply
   whose last-known names are not final is not kept. Its keys include `gpu.N.name` (the D3DKMT adapter string) and `net.N.entity` with
   `net.N.alias` (the interface alias, user text, escaped) for UIR-23. After the snapshot's items come the last-known

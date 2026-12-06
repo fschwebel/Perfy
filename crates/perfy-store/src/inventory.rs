@@ -143,6 +143,41 @@ pub fn history_newest_with<T>(
     })
 }
 
+/// The statements that choose the rows of a history read by their time (R476-B2): `id` and `ts` only, so that the
+/// scan and the sort of the table, which has no index on `ts` (one would need schema v3, which every earlier build
+/// refuses to open), carry no snapshot blob; the blobs of the rows chosen are then read by id ([`BLOB_SQL`]). They
+/// carried every blob of the table through the scan and its sort, overflow pages included: with a fact that changes
+/// every 10 minutes, 144 snapshots a day, kept forever.
+const BEFORE_SQL: &str =
+    "SELECT id, ts FROM inventory_snapshot WHERE ts < ?1 ORDER BY ts DESC, id DESC LIMIT 16";
+const WITHIN_OLDEST_SQL: &str =
+    "SELECT id, ts FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3";
+const WITHIN_NEWEST_SQL: &str = "SELECT id, ts FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 \
+     ORDER BY ts DESC, id DESC LIMIT ?3";
+/// The blob of one chosen row.
+const BLOB_SQL: &str = "SELECT data FROM inventory_snapshot WHERE id = ?1";
+
+/// The rows `sql` chooses, (id, ts) in its order.
+fn chosen(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut st = conn.prepare(sql)?;
+    st.query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// The snapshot of the chosen row `id` taken at `ts`; `None` when the row is gone or does not decode.
+fn chosen_snapshot(
+    blob: &mut rusqlite::Statement<'_>,
+    (id, ts): (i64, i64),
+) -> rusqlite::Result<Option<Snapshot>> {
+    crate::interrupt::check()?;
+    let data: Option<Vec<u8>> = blob.query_row([id], |r| r.get(0)).optional()?;
+    Ok(data.and_then(|d| decode(Timestamp::from_micros(ts), &d).ok()))
+}
+
 /// The last snapshot taken before `from` that decodes, among the 16 newest rows before it, mapped by `f`; the newer
 /// rows that do not decode are counted in `skipped`.
 fn before_with<T>(
@@ -151,16 +186,12 @@ fn before_with<T>(
     f: &mut impl FnMut(Snapshot) -> T,
     skipped: &mut u32,
 ) -> rusqlite::Result<Option<T>> {
-    // The lower bound is i64::MIN: the snapshots before `from`, newest first.
-    let mut st = conn.prepare(
-        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT 16",
-    )?;
-    let mut rows = st.query((i64::MIN, from.micros()))?;
-    while let Some(row) = rows.next()? {
-        let data: Vec<u8> = row.get(1)?;
-        match decode(Timestamp::from_micros(row.get(0)?), &data) {
-            Ok(s) => return Ok(Some(f(s))),
-            Err(_) => *skipped = skipped.saturating_add(1),
+    let rows = chosen(conn, BEFORE_SQL, [from.micros()])?;
+    let mut blob = conn.prepare(BLOB_SQL)?;
+    for row in rows {
+        match chosen_snapshot(&mut blob, row)? {
+            Some(s) => return Ok(Some(f(s))),
+            None => *skipped = skipped.saturating_add(1),
         }
     }
     Ok(None)
@@ -177,31 +208,40 @@ fn within_with<T>(
     f: &mut impl FnMut(Snapshot) -> T,
     skipped: &mut u32,
 ) -> rusqlite::Result<(Vec<T>, bool)> {
-    let mut st = conn.prepare(if newest {
-        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3"
-    } else {
-        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3"
-    })?;
     // One row more than the limit tells a full read from a read of exactly the limit.
     let limit = i64::try_from(MAX_HISTORY.saturating_add(1)).unwrap_or(i64::MAX);
-    let mut rows = st.query((from.micros(), to.micros(), limit))?;
+    let sql = if newest {
+        WITHIN_NEWEST_SQL
+    } else {
+        WITHIN_OLDEST_SQL
+    };
+    let rows = chosen(conn, sql, (from.micros(), to.micros(), limit))?;
+    let truncated = rows.len() > MAX_HISTORY;
+    let mut blob = conn.prepare(BLOB_SQL)?;
     let mut within = Vec::new();
-    let mut read = 0usize;
-    while let Some(row) = rows.next()? {
-        if read >= MAX_HISTORY {
-            return Ok((within, true));
-        }
-        read = read.saturating_add(1);
-        let data: Vec<u8> = row.get(1)?;
-        match decode(Timestamp::from_micros(row.get(0)?), &data) {
-            Ok(s) => within.push(f(s)),
-            Err(_) => *skipped = skipped.saturating_add(1),
+    for row in rows.into_iter().take(MAX_HISTORY) {
+        match chosen_snapshot(&mut blob, row)? {
+            Some(s) => within.push(f(s)),
+            None => *skipped = skipped.saturating_add(1),
         }
     }
-    Ok((within, false))
+    Ok((within, truncated))
 }
 
-/// The number of stored snapshots and the time of the last one.
+/// The identity of the stored snapshots (R476-B2): the id and time of the newest row, `None` without one. Rows are
+/// only ever added (inventory snapshots are kept forever, storage.md §10) and never changed, so a new identity means
+/// a new snapshot. Reads one row through the primary key, where [`summary`] counts every row: the `Inventory`
+/// request, which the window sends every 5 s, read the count.
+pub fn identity(conn: &Connection) -> rusqlite::Result<Option<(i64, Timestamp)>> {
+    conn.query_row(
+        "SELECT id, ts FROM inventory_snapshot ORDER BY id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, Timestamp::from_micros(r.get(1)?))),
+    )
+    .optional()
+}
+
+/// The number of stored snapshots and the time of the last one (reports; reads every row).
 pub fn summary(conn: &Connection) -> rusqlite::Result<(u64, Option<Timestamp>)> {
     let (n, last): (i64, Option<i64>) = conn.query_row(
         "SELECT count(*), max(ts) FROM inventory_snapshot",
@@ -477,6 +517,133 @@ mod tests {
         assert!(decode(s.taken_at, &swapped).is_err());
         // An item count above the limit is refused before any allocation.
         assert!(decode(s.taken_at, &[1, 0x81, 0x80, 0x01]).is_err());
+    }
+
+    /// R476-B2: the identity of the stored snapshots changes when a snapshot is stored and only then (a snapshot
+    /// with the facts of the latest is not stored); none without a snapshot.
+    #[test]
+    fn the_identity_changes_only_when_a_snapshot_is_stored() {
+        let dir = TestDir::new("store-inventory-identity");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let empty = identity(&conn).expect("identity");
+        record(&mut conn, &snap(10, &[("game_mode", "on")])).expect("first");
+        let first = identity(&conn).expect("identity");
+        record(&mut conn, &snap(20, &[("game_mode", "on")])).expect("same facts");
+        let same = identity(&conn).expect("identity");
+        record(&mut conn, &snap(30, &[("game_mode", "off")])).expect("changed");
+        let changed = identity(&conn).expect("identity");
+        assert_eq!(
+            [empty, first, same, changed],
+            [
+                None,
+                Some((1, Timestamp::from_secs(10))),
+                Some((1, Timestamp::from_secs(10))),
+                Some((2, Timestamp::from_secs(30)))
+            ]
+        );
+    }
+
+    /// R476-B2: the statements that choose the rows of a history read select no blob, so neither the scan of the table
+    /// nor its sort reads a snapshot's overflow pages, and each chosen blob is read through the primary key.
+    #[test]
+    fn a_history_read_chooses_its_rows_without_their_blobs() {
+        let dir = TestDir::new("store-inventory-plan");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let blob = crate::testutil::query_plan(&conn, BLOB_SQL).join("\n");
+        let choosers = [BEFORE_SQL, WITHIN_OLDEST_SQL, WITHIN_NEWEST_SQL];
+        assert_eq!(
+            (
+                choosers.iter().any(|sql| sql.contains("data")),
+                blob.contains("USING INTEGER PRIMARY KEY (rowid=?)")
+            ),
+            (false, true),
+            "{blob}"
+        );
+    }
+
+    /// R476-B2 bench: the history reads and the identity on 2 000 snapshots of about 20 KB (a fact that changes
+    /// every 10 minutes for two weeks), against the former statements, which carried every blob through the scan and
+    /// its sort, and the row count the `Inventory` request read. Numbers only; an optimized build gives the
+    /// meaningful ones (bench_tests.rs).
+    #[test]
+    fn slow_bench_inventory_history_on_two_weeks_of_flapping_facts() {
+        let dir = TestDir::new("store-inventory-bench");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let items: Vec<(String, String)> = (0..400)
+            .map(|i| (format!("bench.{i}.value"), format!("{i:040}")))
+            .collect();
+        let n = 2_000;
+        let tx = conn.transaction().expect("tx");
+        for k in 0..n {
+            let mut these: Vec<(&str, &str)> = items
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            these.push(("game_mode", if k % 2 == 0 { "on" } else { "off" }));
+            these.sort_unstable();
+            let s = snap(600 * k, &these);
+            tx.execute(
+                "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+                (s.taken_at.micros(), encode(&s)),
+            )
+            .expect("row");
+        }
+        tx.commit().expect("commit");
+        let (from, to) = (
+            Timestamp::from_secs(600 * (n - 200)),
+            Timestamp::from_secs(600 * (n - 100)),
+        );
+        let time = |f: &dyn Fn()| {
+            let mut times: Vec<std::time::Duration> = (0..9)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            times[4].as_secs_f64() * 1e3
+        };
+        let former = |sql: &str, params: (i64, i64, i64)| {
+            let mut st = conn.prepare(sql).expect("prepare");
+            let rows: Vec<(i64, Vec<u8>)> = st
+                .query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows");
+            rows.len()
+        };
+        let before_ms = time(&|| {
+            former(
+                "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 \
+                 ORDER BY ts DESC, id DESC LIMIT ?3",
+                (i64::MIN, from.micros(), 16),
+            );
+            former(
+                "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3",
+                (from.micros(), to.micros(), 1001),
+            );
+        });
+        let after_ms = time(&|| {
+            history_with(&conn, from, to, |s| s.taken_at).expect("history");
+        });
+        let summary_ms = time(&|| {
+            summary(&conn).expect("summary");
+        });
+        let identity_ms = time(&|| {
+            identity(&conn).expect("identity");
+        });
+        let size: i64 = conn
+            .query_row(
+                "SELECT length(data) FROM inventory_snapshot LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("size");
+        eprintln!(
+            "R476-B2 bench, {n} snapshots of {size} B: history (100 rows and the one before) {after_ms:.2} ms, \
+             former statements {before_ms:.2} ms; identity {identity_ms:.3} ms, row count {summary_ms:.2} ms"
+        );
     }
 
     /// N3L-F05: a reading of the power family built on an older snapshot is stored onto the latest one: the memory

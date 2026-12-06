@@ -314,6 +314,17 @@ pub fn tier_span(conn: &Connection) -> rusqlite::Result<TierSpan> {
         }
         Ok(out.map(Timestamp::from_micros))
     };
+    let history = oldest(&[
+        "SELECT min(day) FROM rollup WHERE level = 3600",
+        "SELECT min(day) FROM label_rollup WHERE level = 3600",
+        "SELECT min(day) FROM proc_day",
+        "SELECT min(end_ts) FROM episode",
+        "SELECT min(end_ts) FROM workload_session",
+        "SELECT min(end_ts) FROM session",
+        "SELECT min(ts) FROM quarantine",
+    ])?;
+    let event =
+        oldest_history_event(conn, crate::event::LOOKBACK_ROWS)?.map(Timestamp::from_micros);
     Ok(TierSpan {
         raw: oldest(&[
             "SELECT min(block_start) FROM raw_ticks",
@@ -324,17 +335,35 @@ pub fn tier_span(conn: &Connection) -> rusqlite::Result<TierSpan> {
             "SELECT min(day) FROM rollup WHERE level = 60",
             "SELECT min(day) FROM label_rollup WHERE level = 60",
         ])?,
-        history: oldest(&[
-            "SELECT min(day) FROM rollup WHERE level = 3600",
-            "SELECT min(day) FROM label_rollup WHERE level = 3600",
-            "SELECT min(day) FROM proc_day",
-            "SELECT min(end_ts) FROM episode",
-            "SELECT min(end_ts) FROM workload_session",
-            "SELECT min(ts) FROM event WHERE kind <> 6",
-            "SELECT min(end_ts) FROM session",
-            "SELECT min(ts) FROM quarantine",
-        ])?,
+        history: match (history, event) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        },
     })
+}
+
+/// The time of the oldest event other than an inventory change (kind 6), for [`TierSpan::history`], looked for among
+/// the `rows` oldest event rows, picked from the `ts` index alone (R476-B3). The filter on `kind`, which no index
+/// holds, walked every inventory change older than the first other event: they are kept whatever the history size
+/// (RS-2), so under a bounded history every change older than its cutoff. When those rows are all inventory changes,
+/// the time of the next row stands for the answer: no later than the real one, so the tier reads older and the window
+/// asks before a shortening (the safe side of [`TierSpan`]). `None` without such an event.
+fn oldest_history_event(conn: &Connection, rows: usize) -> rusqlite::Result<Option<i64>> {
+    let limit = i64::try_from(rows).unwrap_or(i64::MAX);
+    let found: Option<i64> = conn.query_row(
+        "SELECT min(ts) FROM event WHERE id IN (SELECT id FROM event ORDER BY ts LIMIT ?1) AND kind <> 6",
+        [limit],
+        |r| r.get(0),
+    )?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    let (read, last): (i64, Option<i64>) = conn.query_row(
+        "SELECT count(*), max(ts) FROM (SELECT ts FROM event ORDER BY ts LIMIT ?1)",
+        [limit.saturating_add(1)],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(last.filter(|_| read > limit))
 }
 
 /// [`Efficiency`] and [`HistoryProfile`] of one read: what Diagnostics and the Settings page show.
@@ -549,6 +578,40 @@ mod tests {
         );
         assert_eq!(s.minute, Some(ts(first_day)), "{s:?}");
         assert_eq!(s.history, Some(ts(first_day)), "{s:?}");
+    }
+
+    /// R476-B3: the oldest event of the history tier is looked for among the oldest rows of the `ts` index; when they
+    /// are all inventory changes, the next row's time stands for it (no later than the real one: the safe side), and
+    /// a store of inventory changes only has none. The `kind` filter walked every older inventory change.
+    #[test]
+    fn the_oldest_history_event_is_looked_for_among_the_oldest_rows() {
+        let dir = TestDir::new("stats-oldest-event");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let change = |t: i64| {
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, 6, x'00')",
+                [t],
+            )
+            .expect("an inventory change");
+        };
+        for t in 1..=5 {
+            change(t);
+        }
+        let only_changes = [
+            oldest_history_event(&conn, 3),
+            oldest_history_event(&conn, 10),
+        ]
+        .map(|r| r.expect("read"));
+        crate::event::insert(&conn, &crate::event::Event::Suspend { ts: ts(10) }).expect("event");
+        let with_event = [
+            oldest_history_event(&conn, 3),
+            oldest_history_event(&conn, 10),
+        ]
+        .map(|r| r.expect("read"));
+        assert_eq!(
+            (only_changes, with_event),
+            ([Some(4), None], [Some(4), Some(10)])
+        );
     }
 
     /// Two days of minute samples, rolled up, with events and process aggregates: each tier's bytes per

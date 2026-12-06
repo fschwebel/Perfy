@@ -157,6 +157,15 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   deadline stops is marked cut), and names at most 64 devices (a row that does not decode is skipped; PCI ids must
   be `VVVV:DDDD` hex, an adapter key `net/` and an interface GUID, kept in its canonical lower-case form). The
   `Inventory` reply ([ipc.md](ipc.md) §6.4) and the Explain trace use it.
+  Reads (R476-B2): the table has no index on `ts` (one needs schema v3, which every earlier build refuses to open).
+  A history read (`inventory::history_with`, `history_newest_with`: Compare, Explain, the Advice game displays)
+  chooses its rows by `id` and `ts` only and then reads the blob of each chosen row by id, so the scan of the table
+  and its sort carry no snapshot; they carried every blob, overflow pages included. The `Inventory` request's
+  identity of the stored snapshots is the id and time of the newest row (`inventory::identity`, through the primary
+  key), where it counted every row every 5 s. Measured (release build, 2026-12-06,
+  `slow_bench_inventory_history_on_two_weeks_of_flapping_facts`: 2 000 snapshots of 22.7 KB): a history read of 100
+  rows and the one before them 13.5 ms (37.5 ms with the former statements); the identity 0.003 ms (the count
+  3.9 ms). The scan still visits every row's `ts`; a time bound needs the index.
 - Annotations and marks (M7b.3, `event.rs`, from the pipe requests of [ipc.md](ipc.md) §6.3 v2): kind 7
   `Annotation` (`ts` = its start; payload: end as a zigzag varint, kind code, text ≤ 480 B and the caller's SID
   ≤ 184 B, both length-prefixed) and kind 8 `Mark` (`ts` = arrival; payload: a varint with bit 0 "stop", bit 1 "run
@@ -175,8 +184,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   the last change and the next start does not store it again.
   Gap labels: a gap whose start follows a stop with no later start, or that holds a stop, is "recording stopped"
   (`GapCause::RecordingStopped`), before any other cause; `StoreView::gap_causes` reads the last recording change
-  at or before the first gap (`event::last_recording_change`, the `ts` index read backwards) with the events of the
-  range. Both kinds belong to the history tier (§10): a bounded history deletes them like the other events, except
+  at or before the first gap (`event::last_recording_change_within`, among the 10 000 newest rows before it, R476-B3,
+  §11) with the events of the range. Both kinds belong to the history tier (§10): a bounded history deletes them like the other events, except
   the recording change in force at its cutoff (the latest one before it that decodes), so a stop older than the
   history still labels the gaps of the ongoing stop and is still the host's record of the recording state at start;
   the changes it supersedes go, so at most one older row is kept.
@@ -751,6 +760,14 @@ Resolution = max(sensor LSB, analysis step):
   default), so the collector bounds them at 1000 per caller SID per UTC day besides 10 per minute (SG3a decision
   D3, [ipc.md](ipc.md) §6.2), about 0.7 MB a day per account at most.
 
+  Inventory snapshots are kept whole and forever, whatever the history size (DEC-185 RS-2), and one is stored only
+  when its facts differ from the latest. Facts that the console session's agent reports (Game Mode, BitLocker,
+  `.wslconfig`, the displays, the Game Bar) store at most one snapshot every 10 minutes (`FACTS_INTERVAL`,
+  SG3AR-F02), and the Advice refresh's readings at most one more every 10 minutes on a counter of its own, so a fact
+  that flips all day (a tampered agent, TM-29) stores up to 288 snapshots a day beside the inventory thread's own:
+  at the 22.7 KB of the bench of §4, about 6.5 MB a day, 2.4 GB a year (R476-B2; not measured on a real store, whose
+  snapshot size depends on its devices). Each also writes its change events (kind 6), kept forever too.
+
 - History size (#87, DEC-183, DEC-185 RS-1 and RS-2, `retention.rs`): the Settings choices set `JobPolicy`'s
   three tiers (raw days, minute days, history days): 1 day (1, 1, 1), 1 week (7, 7, 7), 1 month (30, 30, 30),
   1 year (30, 365, 365), 2 years (30, 365, 730), Keep summaries (30, 365, forever; code 6, "All" before
@@ -934,6 +951,20 @@ Resolution = max(sensor LSB, analysis step):
   lie in the range already read reads nothing; another one reads the range that covers both. A cause depends
   only on the events inside its gap, the disk-full episodes that overlap it and the last recording change at or
   before its start, so the wider read changes no cause (`gap_causes_are_read_once_for_the_range_they_cover`).
+  R476-B3 (the class of R479-F1): the disk-full episodes that started before a range read (`event::load_range`,
+  for `Timeline`, `Advice`, `Sessions` and the gap causes) and the last recording change before the first gap
+  (`event::last_recording_change_within`) are looked for among the 10 000 newest event rows before that time
+  (`event::LOOKBACK_ROWS`), picked from the `ts` index alone and then looked up by id. Both filtered on `kind`, which
+  no index holds, and walked every older event row (185 ms over 1.5 million events, R479). A stop of recording or
+  a disk-full episode writes few events while it lasts (no sample and no inventory reading while recording is
+  stopped; the readers' notes are at most 1000 a day per account), so its row is found whatever its age unless
+  10 000 events came after it; beyond, its gaps read "no data". The host's read at its start of whether recording
+  is stopped (`event::last_recording_change`) keeps the whole walk. An index on `(kind, ts)` waits for schema v3
+  (`the_reads_before_a_range_pick_the_newest_older_rows_from_the_index`). The same class in `HistorySpan`
+  (`stats::tier_span`): the oldest event other than an inventory change walked every older inventory change (kept
+  whatever the history size); it is looked for among the 10 000 oldest event rows, and when all of them are
+  inventory changes the next row's time stands for it, no later than the real one, so the window asks before a
+  shortening (`the_oldest_history_event_is_looked_for_among_the_oldest_rows`).
 - Process queries (M1b.23, `proc_query.rs`): `read_procs` returns the stored process ticks of `[from, to)` from
   the sealed blobs (blocks starting up to one day before `from`) and the open block, with the corrupt blobs met
   (a blob that decodes to other tick or row counts than its row's `tick_count` and `row_count` is corrupt too, as
