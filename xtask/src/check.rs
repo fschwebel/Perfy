@@ -362,14 +362,6 @@ pub fn run(args: &[String]) -> bool {
     if options.tree {
         return run_in_gate_tree(&repo, &options);
     }
-    // Item 235: what this gate checks, taken before any step (an edit made meanwhile is not covered).
-    let record = match crate::gatestamp::take(&repo) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("check: cannot record what is checked: {e}");
-            return false;
-        }
-    };
     // Held until the function returns (and by the operating system until the process ends).
     let _lock = match crate::checklock::acquire(&crate::checklock::target_dir(&repo)) {
         Ok(lock) => lock,
@@ -407,7 +399,17 @@ pub fn run(args: &[String]) -> bool {
             return false;
         }
     };
-    let scope = match crate::gatescope::current(&repo, options.full) {
+    // Item 235: what this gate checks, taken once the locks are held (R477-F11: the wait for another gate can last
+    // minutes) and compared again before it is written; the scope is derived from its paths.
+    let record = match crate::gatestamp::take(&repo) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("check: cannot record what is checked: {e}");
+            return false;
+        }
+    };
+    let changed: Vec<String> = record.entries.keys().cloned().collect();
+    let scope = match crate::gatescope::current_of(&repo, options.full, changed) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("check: cannot tell what changed: {e}");
@@ -510,6 +512,14 @@ pub fn run(args: &[String]) -> bool {
             selected.len(),
             skipped.len()
         );
+        // R477-F11: the steps may have checked an edit made while they ran; such a gate records nothing.
+        if let Err(e) = crate::gatestamp::still(&repo, &record) {
+            eprintln!(
+                "check: the checked files changed while the gate ran ({e}); nothing was recorded: run the gate \
+                 again (or use --tree, which checks a copy)"
+            );
+            return false;
+        }
         if let Err(e) = crate::gatestamp::write(&repo, &record) {
             eprintln!("check: the gate passed but its record was not written: {e}");
             return false;
@@ -567,87 +577,116 @@ fn copy_fresh(from: &Path, to: &Path) -> std::io::Result<()> {
         .set_modified(std::time::SystemTime::now())
 }
 
-/// Item 235: the gate in the sibling worktree. The checkout's changes are recorded, the gate worktree is set to the
-/// checkout's `HEAD` (created when missing, its untracked files removed, its ignored `target` kept), the changed
-/// files are copied into it and the deleted ones removed; the gate worktree must then hold exactly the recorded
-/// changes. The gate runs there; when it passes, the record is written for the checkout.
+/// Item 235: the gate in the sibling worktree. The checkout's `--tree` lock is taken (R477-F1: one `--tree` at a
+/// time per checkout, so no second run refills the gate worktree under a running gate), the checkout's changes are
+/// recorded, the gate worktree is set to the checkout's `HEAD` (created when missing, its untracked files removed,
+/// its ignored `target` kept), the changed files are copied into it and the deleted ones removed; the gate worktree
+/// must then hold exactly the recorded changes. The gate runs there; when it passes and the gate worktree still
+/// holds exactly the recorded changes (R477-F1), the record is written for the checkout.
 fn run_in_gate_tree(repo: &Path, options: &Options) -> bool {
-    let result = (|| -> Result<bool, String> {
-        let record = crate::gatestamp::take(repo)?;
-        let tree = gate_tree_of(repo)?;
-        if !tree.join(".git").exists() {
-            println!("check: creating the gate worktree {}", tree.display());
-            git_in(
-                repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--detach",
-                    &tree.to_string_lossy(),
-                    &record.head,
-                ],
-            )?;
-        }
-        git_in(
-            &tree,
-            &["checkout", "--detach", "--force", "--quiet", &record.head],
-        )?;
-        git_in(&tree, &["clean", "-fdq"])?;
-        for (path, id) in &record.entries {
-            let to = tree.join(path);
-            match id {
-                Some(_) => {
-                    if let Some(dir) = to.parent() {
-                        std::fs::create_dir_all(dir)
-                            .map_err(|e| format!("{}: {e}", dir.display()))?;
-                    }
-                    copy_fresh(&repo.join(path), &to).map_err(|e| format!("{path}: {e}"))?;
-                }
-                None => {
-                    if to.is_file() {
-                        std::fs::remove_file(&to).map_err(|e| format!("{path}: {e}"))?;
-                    }
-                }
-            }
-        }
-        let copied = crate::gatestamp::take(&tree)?;
-        if copied != record {
-            return Err(
-                "the gate worktree does not hold exactly the checkout's changes".to_owned(),
-            );
-        }
-        println!(
-            "check: {} change(s) of {} copied to {}; the checkout may be edited meanwhile",
-            record.entries.len(),
-            repo.display(),
-            tree.display()
-        );
-        let mut command = Command::new(env!("CARGO"));
-        command
-            .current_dir(&tree)
-            .env_remove("CARGO_TARGET_DIR")
-            .args(["xtask", "check"]);
-        if options.full {
-            command.arg("--full");
-        }
-        if options.no_cache {
-            command.arg("--no-cache");
-        }
-        let status = crate::gaterun::status_within(&mut command, TREE_GATE_LIMIT)
-            .map_err(|e| format!("cannot run the gate in {}: {e}", tree.display()))?;
-        if status.success() {
-            crate::gatestamp::write(repo, &record)?;
-            println!("check: recorded for {} (gate-stamp)", repo.display());
-        }
-        Ok(status.success())
-    })();
-    match result {
+    match run_in_gate_tree_with(repo, |tree| nested_gate(tree, options)) {
         Ok(passed) => passed,
         Err(e) => {
             eprintln!("check: {e}");
             false
         }
     }
+}
+
+/// The nested gate of `--tree`, in the gate worktree `tree`: whether it passed.
+fn nested_gate(tree: &Path, options: &Options) -> Result<bool, String> {
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(tree)
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["xtask", "check"]);
+    if options.full {
+        command.arg("--full");
+    }
+    if options.no_cache {
+        command.arg("--no-cache");
+    }
+    let status = crate::gaterun::status_within(&mut command, TREE_GATE_LIMIT)
+        .map_err(|e| format!("cannot run the gate in {}: {e}", tree.display()))?;
+    Ok(status.success())
+}
+
+/// [`run_in_gate_tree`] with the nested gate `gate` (the tests pass a stand-in).
+fn run_in_gate_tree_with(
+    repo: &Path,
+    gate: impl FnOnce(&Path) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let tree = gate_tree_of(repo)?;
+    // Held until the record is written (and by the operating system until the process ends).
+    let _tree_lock = crate::checklock::acquire_tree(&crate::gatestamp::git_dir(repo)?)?;
+    let record = crate::gatestamp::take(repo)?;
+    fill_gate_tree(repo, &tree, &record)?;
+    let copied = crate::gatestamp::take(&tree)?;
+    if copied != record {
+        return Err("the gate worktree does not hold exactly the checkout's changes".to_owned());
+    }
+    println!(
+        "check: {} change(s) of {} copied to {}; the checkout may be edited meanwhile",
+        record.entries.len(),
+        repo.display(),
+        tree.display()
+    );
+    if !gate(&tree)? {
+        return Ok(false);
+    }
+    crate::gatestamp::still(&tree, &record).map_err(|e| {
+        format!(
+            "the gate worktree {} changed while its gate ran ({e}); nothing was recorded",
+            tree.display()
+        )
+    })?;
+    crate::gatestamp::write(repo, &record)?;
+    println!("check: recorded for {} (gate-stamp)", repo.display());
+    Ok(true)
+}
+
+/// Sets the gate worktree `tree` to the record's `HEAD` (created when missing, its untracked files removed) and
+/// copies the recorded changes of `repo` into it.
+fn fill_gate_tree(
+    repo: &Path,
+    tree: &Path,
+    record: &crate::gatestamp::Stamp,
+) -> Result<(), String> {
+    if !tree.join(".git").exists() {
+        println!("check: creating the gate worktree {}", tree.display());
+        git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &tree.to_string_lossy(),
+                &record.head,
+            ],
+        )?;
+    }
+    git_in(
+        tree,
+        &["checkout", "--detach", "--force", "--quiet", &record.head],
+    )?;
+    git_in(tree, &["clean", "-fdq"])?;
+    for (path, id) in &record.entries {
+        let to = tree.join(path);
+        match id {
+            Some(_) => {
+                if let Some(dir) = to.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+                copy_fresh(&repo.join(path), &to).map_err(|e| format!("{path}: {e}"))?;
+            }
+            None => {
+                if to.is_file() {
+                    std::fs::remove_file(&to).map_err(|e| format!("{path}: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One line on what this run checks.
@@ -717,6 +756,94 @@ mod tests {
         let same = std::fs::read(&to).expect("read") == std::fs::read(&from).expect("read");
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!((same, dated >= before), (true, true));
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = crate::gitcmd::git(dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A checkout `co` in `scratch` with one commit of `a.txt` ("one") and `a.txt` edited to "two"; its gate
+    /// worktree is `co-gate` beside it.
+    fn checkout(scratch: &Path) -> std::path::PathBuf {
+        let co = scratch.join("co");
+        std::fs::create_dir_all(&co).expect("create");
+        git_ok(&co, &["init", "-q"]);
+        git_ok(&co, &["config", "core.autocrlf", "false"]);
+        std::fs::write(co.join("a.txt"), b"one\n").expect("write");
+        git_ok(&co, &["add", "a.txt"]);
+        git_ok(
+            &co,
+            &[
+                "-c",
+                "user.name=Tree Test",
+                "-c",
+                "user.email=tree-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "one",
+            ],
+        );
+        std::fs::write(co.join("a.txt"), b"two\n").expect("edit");
+        co
+    }
+
+    /// R477-F1: a second `--tree` of the same checkout, started while the first one's gate runs (after more edits),
+    /// is refused before it touches the gate worktree; the first gate keeps checking the content it copied and
+    /// records that content.
+    #[test]
+    fn a_second_tree_run_is_refused_while_the_first_one_runs() {
+        let scratch = crate::scratch::Scratch::at("xtask-tree", "second");
+        let co = checkout(&scratch);
+        let mut second = None;
+        let passed = run_in_gate_tree_with(&co, |tree| {
+            std::fs::write(co.join("a.txt"), b"three\n").expect("edit during the gate");
+            second = Some(run_in_gate_tree_with(&co, |_| Ok(true)));
+            Ok(std::fs::read(tree.join("a.txt")).expect("read") == b"two\n")
+        });
+        assert_eq!(passed, Ok(true));
+        let second = second.expect("the second run was tried");
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|e| e.starts_with("another cargo xtask check --tree of this checkout")),
+            "{second:?}"
+        );
+        let record = crate::gatestamp::parse(
+            &std::fs::read_to_string(crate::gatestamp::path(&co).expect("path")).expect("record"),
+        )
+        .expect("parses");
+        std::fs::write(co.join("a.txt"), b"two\n").expect("back to the checked content");
+        assert_eq!(crate::gatestamp::still(&co, &record), Ok(()));
+    }
+
+    /// R477-F1: when the gate worktree's content changes while its gate runs (a refill by a process that does not
+    /// take the lock, such as an older xtask), the gate's pass is not recorded for the checkout.
+    #[test]
+    fn a_gate_worktree_refilled_during_its_gate_records_nothing() {
+        let scratch = crate::scratch::Scratch::at("xtask-tree", "refilled");
+        let co = checkout(&scratch);
+        let result = run_in_gate_tree_with(&co, |tree| {
+            std::fs::write(tree.join("a.txt"), b"refilled\n").expect("refill");
+            Ok(true)
+        });
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("changed while its gate ran (a.txt changed)")),
+            "{result:?}"
+        );
+        assert!(!crate::gatestamp::path(&co).expect("path").exists());
     }
 
     #[test]

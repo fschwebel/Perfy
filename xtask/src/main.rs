@@ -76,8 +76,9 @@ commands:
              count, leakcheck, licence; the quick steps first, then the steps and tests the changes need
              (--full: every step and test, the full tier included); one gate at a time per target directory
              (a second one is refused at once) and on the PC (a second one waits); --tree checks a copy of the
-             changes in the sibling worktree <checkout>-gate, so the checkout can be edited meanwhile; a
-             passing gate records what it checked (gate-stamp); the PowerShell step is skipped when its
+             changes in the sibling worktree <checkout>-gate, so the checkout can be edited meanwhile (one
+             --tree per checkout at a time); a passing gate records what it checked (gate-stamp), unless
+             the checked files changed while it ran; the PowerShell step is skipped when its
              inputs equal those of a passing run (--no-cache runs it)
   gate-stamp
              gate-stamp --check (the pre-commit hook): fail unless every staged change was checked by the

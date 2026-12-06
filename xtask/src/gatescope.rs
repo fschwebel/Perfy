@@ -415,15 +415,15 @@ pub fn changed_paths(repo: &Path) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-/// The scope of the repository's current changes; `full` checks everything.
-pub fn current(repo: &Path, full: bool) -> Result<Scope, String> {
+/// The scope of the changed paths `changed` of the repository (the paths of the gate's record, R477-F11); `full`
+/// checks everything.
+pub fn current_of(repo: &Path, full: bool, changed: Vec<String>) -> Result<Scope, String> {
     if full {
         return Ok(Scope {
             full: true,
             ..Scope::default()
         });
     }
-    let changed = changed_paths(repo)?;
     let packages = packages(repo)?;
     let (sources, includes) = sources(repo, &packages);
     Ok(scope_of(&changed, &packages, &sources, &includes))

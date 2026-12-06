@@ -64,13 +64,20 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   worktree, an agent) prints `waiting for the other gate on this PC (pid N, started <UTC>)` and starts when the
   first ends, instead of sharing the processors and failing its timing tests.
 - **Record and gate worktree** (235): a passing gate writes `perfy-gate-pass` in the worktree's git folder: the
-  `HEAD` it started from and the blob id of each changed path when it started. The pre-commit hook
+  `HEAD` it started from and the blob id of each changed path. The record is taken once the gate holds its locks
+  (the wait for another gate is not part of the run), the scope is derived from its paths, and it is taken again
+  when the steps have passed: a gate whose checked files changed meanwhile fails with `the checked files changed
+  while the gate ran (...)` and records nothing (R477-F11). The pre-commit hook
   `scripts/dev/git-hooks/pre-commit` (copied to `.git/hooks/` by the user) runs `cargo xtask gate-stamp --check` and
   refuses a commit unless `HEAD` is the record's and every staged change has the recorded content, so an edit made
   during or after the gate needs a new gate (BC-20 made mechanical); a commit of part of the checked changes is
   accepted. `cargo xtask check --tree [--full]` copies the changes into the sibling worktree `<checkout>-gate`
   (created when missing, with its own `target`), checks that it holds exactly them, runs the gate there and
-  records the result for the checkout, which can be edited meanwhile.
+  records the result for the checkout, which can be edited meanwhile. It holds `xtask-tree.lock` in the checkout's
+  git folder from before the copy until the record is written, so a second `--tree` of the same checkout is refused
+  at once (`another cargo xtask check --tree of this checkout is running (pid N, started <UTC>)`) instead of
+  refilling the gate worktree under the running gate, and it records the pass only if the gate worktree still holds
+  exactly the copied changes when its gate ends (R477-F1).
 
 | # | Step | Command or check |
 |---|---|---|

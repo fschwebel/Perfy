@@ -11,6 +11,10 @@
 //! process ends; the operating system releases it when the process dies, so there is no stale lock to clean up.
 //! The holder's process id and UTC start time go to the separate `xtask-check.owner` file (a refused run reads
 //! it to say who holds the lock; the lock file itself cannot be read while it is held).
+//!
+//! R477-F1: `check --tree` also holds `xtask-tree.lock` in the checkout's git folder ([`acquire_tree`]) from before
+//! it refills the gate worktree `<checkout>-gate` until it has written its record, so a second `--tree` of the same
+//! checkout is refused at once instead of refilling the worktree under the running gate.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -22,6 +26,13 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 
 const LOCK_FILE: &str = "xtask-check.lock";
 const OWNER_FILE: &str = "xtask-check.owner";
+
+/// The lock and owner files of `check --tree` (R477-F1), in the checkout's git folder.
+const TREE_LOCK_FILE: &str = "xtask-tree.lock";
+const TREE_OWNER_FILE: &str = "xtask-tree.owner";
+
+/// The lock and owner file names of [`acquire`] and [`acquire_machine`].
+const CHECK_FILES: (&str, &str) = (LOCK_FILE, OWNER_FILE);
 
 /// The target directory cargo builds into: `CARGO_TARGET_DIR` when set and not empty (relative to the current
 /// folder, as cargo reads it), else `target` in the checkout. `build.target-dir` in a Cargo configuration file
@@ -92,9 +103,22 @@ enum NotTaken {
 /// Takes the exclusive gate lock of `dir` (created when missing), or fails at once, without waiting, with a
 /// message naming the holder.
 pub fn acquire(dir: &Path) -> Result<CheckLock, String> {
-    match try_acquire(dir) {
+    match try_acquire(dir, CHECK_FILES) {
         Ok(lock) => Ok(lock),
         Err(NotTaken::Held(owner)) => Err(refusal(owner.as_deref())),
+        Err(NotTaken::Failed(e)) => Err(e),
+    }
+}
+
+/// R477-F1: takes the `check --tree` lock of a checkout in `git_dir` (the checkout's git folder), or fails at once,
+/// without waiting, with a message naming the holder.
+pub fn acquire_tree(git_dir: &Path) -> Result<CheckLock, String> {
+    match try_acquire(git_dir, (TREE_LOCK_FILE, TREE_OWNER_FILE)) {
+        Ok(lock) => Ok(lock),
+        Err(NotTaken::Held(owner)) => Err(format!(
+            "another cargo xtask check --tree of this checkout is running ({}); wait for it or stop it",
+            holder(owner.as_deref())
+        )),
         Err(NotTaken::Failed(e)) => Err(e),
     }
 }
@@ -115,7 +139,7 @@ pub fn acquire_machine(
 ) -> Result<CheckLock, String> {
     let mut told = false;
     loop {
-        match try_acquire(dir) {
+        match try_acquire(dir, CHECK_FILES) {
             Ok(lock) => return Ok(lock),
             Err(NotTaken::Held(owner)) => {
                 if !told {
@@ -138,11 +162,12 @@ fn holder(owner_text: Option<&str>) -> String {
     }
 }
 
-fn try_acquire(dir: &Path) -> Result<CheckLock, NotTaken> {
+/// Takes the lock file `files.0` of `dir` and writes the owner file `files.1`.
+fn try_acquire(dir: &Path, files: (&str, &str)) -> Result<CheckLock, NotTaken> {
     std::fs::create_dir_all(dir)
         .map_err(|e| NotTaken::Failed(format!("cannot create {}: {e}", dir.display())))?;
-    let lock_path = dir.join(LOCK_FILE);
-    let owner = dir.join(OWNER_FILE);
+    let lock_path = dir.join(files.0);
+    let owner = dir.join(files.1);
     let lock = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -221,6 +246,26 @@ mod tests {
         assert!(taken);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].starts_with("pid "), "{told:?}");
+    }
+
+    /// R477-F1: a second `--tree` of a checkout is refused at once with the holder; the gate lock of the same
+    /// folder is another lock.
+    #[test]
+    fn a_second_tree_lock_is_refused_and_the_gate_lock_is_another_one() {
+        let dir = scratch("tree");
+        let first = acquire_tree(&dir).expect("the first tree lock");
+        let error = acquire_tree(&dir).expect_err("the second tree lock is refused");
+        assert!(
+            error.starts_with(&format!(
+                "another cargo xtask check --tree of this checkout is running (pid {},",
+                std::process::id()
+            )),
+            "{error}"
+        );
+        let gate = acquire(&dir);
+        assert!(gate.is_ok(), "{gate:?}");
+        drop((first, gate));
+        assert!(acquire_tree(&dir).is_ok());
     }
 
     #[test]

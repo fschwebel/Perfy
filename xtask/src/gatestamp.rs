@@ -124,9 +124,53 @@ pub fn parse(text: &str) -> Result<Stamp, String> {
     Ok(Stamp { head, entries })
 }
 
+/// The checkout's git folder (one per worktree).
+pub fn git_dir(repo: &Path) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(
+        git(repo, &["rev-parse", "--absolute-git-dir"])?.trim(),
+    ))
+}
+
 /// The record's path in the checkout's git folder.
 pub fn path(repo: &Path) -> Result<PathBuf, String> {
-    Ok(PathBuf::from(git(repo, &["rev-parse", "--absolute-git-dir"])?.trim()).join(FILE))
+    Ok(git_dir(repo)?.join(FILE))
+}
+
+/// What differs between two records: `HEAD`, and each path whose content (or presence) differs, at most 12 named.
+pub fn differences(before: &Stamp, after: &Stamp) -> Vec<String> {
+    let mut out = Vec::new();
+    if before.head != after.head {
+        out.push(format!(
+            "HEAD moved from {} to {}",
+            short(&before.head),
+            short(&after.head)
+        ));
+    }
+    let paths: std::collections::BTreeSet<&String> =
+        before.entries.keys().chain(after.entries.keys()).collect();
+    let changed: Vec<&String> = paths
+        .into_iter()
+        .filter(|p| before.entries.get(*p) != after.entries.get(*p))
+        .collect();
+    for path in changed.iter().take(12) {
+        out.push(format!("{path} changed"));
+    }
+    if changed.len() > 12 {
+        out.push(format!("and {} more", changed.len() - 12));
+    }
+    out
+}
+
+/// R477-F1, R477-F11: `Ok` when `repo` still holds exactly what `record` holds (taken again now), else what
+/// differs: a gate whose checked content changed while it ran does not record it.
+pub fn still(repo: &Path, record: &Stamp) -> Result<(), String> {
+    let now = take(repo)?;
+    let found = differences(record, &now);
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(found.join("; "))
+    }
 }
 
 /// Writes `stamp` as the checkout's record.
@@ -350,5 +394,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(left[0].starts_with("a.txt:"), "{left:?}");
+    }
+
+    /// R477-F11: a record taken again is compared with the one a gate took at its start: an edit, a new file or
+    /// a deleted one made meanwhile is named; an edit reverted before the comparison is not seen.
+    #[test]
+    fn an_edit_made_since_the_record_is_named() {
+        let dir = crate::scratch::Scratch::at("gatestamp", "still");
+        std::fs::create_dir_all(&*dir).expect("create");
+        git_ok(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), b"one\n").expect("write");
+        git_ok(&dir, &["add", "a.txt"]);
+        git_ok(
+            &dir,
+            &[
+                "-c",
+                "user.name=Stamp Test",
+                "-c",
+                "user.email=stamp-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "one",
+            ],
+        );
+        std::fs::write(dir.join("a.txt"), b"two\n").expect("edit");
+        let record = take(&dir).expect("record");
+        assert_eq!(still(&dir, &record), Ok(()));
+        std::fs::write(dir.join("a.txt"), b"three\n").expect("edit again");
+        std::fs::write(dir.join("new.txt"), b"new\n").expect("a new file");
+        let changed = still(&dir, &record);
+        std::fs::write(dir.join("a.txt"), b"two\n").expect("revert");
+        std::fs::remove_file(dir.join("new.txt")).expect("remove");
+        assert_eq!(
+            changed,
+            Err("a.txt changed; new.txt changed".to_owned()),
+            "{changed:?}"
+        );
+        assert_eq!(still(&dir, &record), Ok(()));
     }
 }
