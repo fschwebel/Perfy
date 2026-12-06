@@ -813,11 +813,17 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   SidTypeUser, has a ProfileList entry, and is not S-1-5-18, S-1-5-19, S-1-5-20 or any S-1-5-80-*, S-1-5-90-* or
   S-1-5-96-* SID. The resolved account name is logged. A non-empty READER_SID sets exactly that reader (`ReaderSid` as one
   `REG_SZ`, whatever was stored, a list included; DEC-113); lists survive only upgrades without READER_SID, which
-  keep the stored value as it is (its first non-blank entry, trimmed, is the reader checked). R475-F5 (2026-12-06):
-  that stored reader is checked as the collector reads it (`jobs::check_stored_reader`): the shape, and a SID that
+  keep the stored value as it is (its non-blank entries, trimmed, are the readers checked). R475-F5 (2026-12-06):
+  a stored reader is checked as the collector reads it (`jobs::check_stored_reader`): the shape, and a SID that
   resolves must be a user account; a SID that does not resolve (a deleted account, a domain or Entra account while
   offline), a failed lookup and a missing profile are logged as warnings and the reader is kept. Before, the full
   validation failed such an upgrade with 1603, and the setup window offers no other reader on an upgrade.
+  R475b-1 (2026-12-06): every entry of a kept list is checked so (`jobs::check_stored_readers`: at least one, at most
+  4, none twice, each through `check_stored_reader`), as the collector reads the whole list; and a stored value is
+  kept only from a key whose owner and DACL pass the collector's writer check (owner SYSTEM or Administrators, no
+  other trustee with a write right), read through the same handle as the value before `configure` sets the key's
+  DACL again. A key another trustee could write fails the upgrade before any change and asks for READER_SID, which
+  sets the reader and the key's DACL.
 - `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure. An elevated first install passes all public
   properties to the server anyway; during later maintenance a standard user cannot pass them (the log must show
   "Ignoring disallowed property", MSI-T7). The MSI tooling research proposed `Secure='yes'` for READER_SID; the

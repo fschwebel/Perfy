@@ -12,16 +12,16 @@
     clippy::unwrap_used
 )]
 
-use crate::bytes::{split_multi_sz, wide_until_nul, wide_z};
+use crate::bytes::{AlignedBuf, split_multi_sz, wide_until_nul, wide_z};
 use crate::error::{Error, Result};
 use crate::sddl::SecurityDescriptor;
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_QUERY_VALUE, KEY_WOW64_64KEY,
     REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
+    RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
 };
 /// The string types of [`RawValue::kind`].
 pub use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ};
@@ -29,6 +29,11 @@ pub use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_MORE_DATA: u32 = 234;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+/// `READ_CONTROL`: read the key's owner and DACL.
+const READ_CONTROL: u32 = 0x0002_0000;
+/// Largest key descriptor accepted.
+const MAX_DESCRIPTOR_BYTES: u32 = 64 << 10;
 const MAX_VALUE_BYTES: usize = 64 << 10;
 
 /// The hive of a key.
@@ -350,24 +355,73 @@ pub fn read_strings(hive: Hive, subkey: &str, name: &str) -> Result<Option<Vec<S
 /// The type and data of value `name` of `hive\subkey`, any type, at most 64 KiB; `Ok(None)` when the key or
 /// the value does not exist.
 pub fn read_value(hive: Hive, subkey: &str, name: &str) -> Result<Option<RawValue>> {
+    match open_for(hive, subkey, KEY_QUERY_VALUE)? {
+        Some(key) => query_value(&key, name),
+        None => Ok(None),
+    }
+}
+
+/// A key's owner and DACL with one of its values, read through one handle ([`read_value_and_descriptor`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyValue {
+    /// Self-relative security descriptor (owner and DACL), for `crate::secdesc::parse`.
+    pub descriptor: Vec<u8>,
+    /// The value; `None` when it does not exist.
+    pub value: Option<RawValue>,
+}
+
+/// `hive\subkey` opened once with `KEY_QUERY_VALUE | READ_CONTROL`: its owner and DACL and the value `name`
+/// read through the same handle, so the value belongs to the key whose descriptor was read (R475b-1: a value
+/// is kept only from a key no other trustee could write, the check the collector makes on the key it reads
+/// with `crate::reg::hklm_key_strings`). `Ok(None)` when the key does not exist.
+pub fn read_value_and_descriptor(hive: Hive, subkey: &str, name: &str) -> Result<Option<KeyValue>> {
+    let Some(key) = open_for(hive, subkey, KEY_QUERY_VALUE | READ_CONTROL)? else {
+        return Ok(None);
+    };
+    let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    // SAFETY: a size query: the descriptor pointer is null, `needed` is a valid in/out pointer holding 0, and
+    // the key is open with READ_CONTROL for the call.
+    let code = unsafe { RegGetKeySecurity(key.0, info, std::ptr::null_mut(), &mut needed) };
+    if code != ERROR_INSUFFICIENT_BUFFER || needed == 0 || needed > MAX_DESCRIPTOR_BYTES {
+        return Err(Error::win32("RegGetKeySecurity", code));
+    }
+    let mut buf = AlignedBuf::zeroed(usize::try_from(needed).unwrap_or(0));
+    let mut len = buf.capacity_u32();
+    // SAFETY: `buf` is a writable, 8-byte aligned buffer of `len` bytes that outlives the call; `len` is a
+    // valid in/out pointer; the key is open for the call.
+    let code = unsafe { RegGetKeySecurity(key.0, info, buf.as_mut_ptr(), &mut len) };
+    status("RegGetKeySecurity", code)?;
+    buf.set_len(usize::try_from(len).unwrap_or(0));
+    Ok(Some(KeyValue {
+        descriptor: buf.bytes().to_vec(),
+        value: query_value(&key, name)?,
+    }))
+}
+
+/// `hive\subkey` opened in the 64-bit view with `access`; `Ok(None)` when it does not exist.
+fn open_for(hive: Hive, subkey: &str, access: u32) -> Result<Option<WriteKey>> {
     let wide = wide_z(subkey);
     let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: the predefined hive is valid; `wide` is NUL-terminated; query right only.
+    // SAFETY: the predefined hive is valid; `wide` is NUL-terminated; `key` is writable.
     let code = unsafe {
         RegOpenKeyExW(
             hive.raw(),
             wide.as_ptr(),
             0,
-            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            access | KEY_WOW64_64KEY,
             &mut key,
         )
     };
     match code {
-        ERROR_SUCCESS => {}
-        ERROR_FILE_NOT_FOUND => return Ok(None),
-        other => return Err(Error::win32("RegOpenKeyExW", other)),
+        ERROR_SUCCESS => Ok(Some(WriteKey(key))),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        other => Err(Error::win32("RegOpenKeyExW", other)),
     }
-    let key = WriteKey(key);
+}
+
+/// The type and data of value `name` of an open key, at most 64 KiB; `Ok(None)` when it does not exist.
+fn query_value(key: &WriteKey, name: &str) -> Result<Option<RawValue>> {
     let value = wide_z(name);
     let mut size = 512usize;
     loop {
@@ -481,6 +535,51 @@ mod tests {
         assert!(delete_tree(Hive::CurrentUser, &path).unwrap());
         assert!(!delete_tree(Hive::CurrentUser, &path).unwrap());
         assert!(open_key(Hive::CurrentUser, &path).unwrap().is_none());
+    }
+
+    /// R475b-1: the descriptor read with a value is the key's own (its owner, and a write right granted to a
+    /// foreign trustee shows); a missing key is `None`, a missing value `value: None`.
+    #[test]
+    fn os_a_value_is_read_with_its_keys_owner_and_dacl() {
+        let path = test_key("descriptor");
+        let user = crate::token::process_user_sid().unwrap();
+        let trusted = [user.as_str(), crate::secdesc::SYSTEM];
+        let key = create_key(
+            Hive::CurrentUser,
+            &path,
+            &format!("D:P(A;CI;KA;;;{user})(A;CI;KA;;;S-1-5-18)(A;CI;KR;;;S-1-5-32-545)"),
+        )
+        .unwrap();
+        set_string(&key, "ReaderSid", "S-1-5-21-1-2-3-1001").unwrap();
+        let read = read_value_and_descriptor(Hive::CurrentUser, &path, "ReaderSid")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read.value,
+            read_value(Hive::CurrentUser, &path, "ReaderSid").unwrap()
+        );
+        let parsed = crate::secdesc::parse(&read.descriptor).unwrap();
+        assert_eq!(parsed.owner.as_deref(), Some(user.as_str()));
+        assert!(crate::secdesc::key_writable_only_by(&parsed, &trusted).is_ok());
+        drop(key);
+        let key = create_key(
+            Hive::CurrentUser,
+            &path,
+            &format!("D:P(A;CI;KA;;;{user})(A;CI;KA;;;S-1-5-18)(A;CI;KW;;;S-1-1-0)"),
+        )
+        .unwrap();
+        drop(key);
+        let read = read_value_and_descriptor(Hive::CurrentUser, &path, "Absent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.value, None);
+        let parsed = crate::secdesc::parse(&read.descriptor).unwrap();
+        assert!(crate::secdesc::key_writable_only_by(&parsed, &trusted).is_err());
+        assert!(delete_tree(Hive::CurrentUser, &path).unwrap());
+        assert_eq!(
+            read_value_and_descriptor(Hive::CurrentUser, &path, "ReaderSid").unwrap(),
+            None
+        );
     }
 
     /// A string value is written back with its type and exact bytes: a list with an empty entry inside (which

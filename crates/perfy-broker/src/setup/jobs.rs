@@ -160,13 +160,45 @@ fn journal_take(ctx: &Ctx, action: &str) -> Vec<String> {
 /// 64 KiB that `read_strings` reads back.
 const MAX_READER_BYTES: usize = 2048;
 
+/// The most readers the collector accepts (`perfy_collector::service::MAX_READERS`).
+const MAX_STORED_READERS: usize = 4;
+
+/// `ReaderSid` as stored, with what makes its key unsafe to keep it from ([`stored_reader_value`]).
+struct StoredReader {
+    value: Option<regsetup::RawValue>,
+    /// Why another trustee than `Trust::admins` could have written the value (the key's owner is not one of them,
+    /// or another trustee holds a write right on the key), or its descriptor is malformed; `None` for a key only
+    /// they could write.
+    foreign_writer: Option<String>,
+}
+
 /// `ReaderSid` as stored (`REG_SZ` from the installer, or a `REG_MULTI_SZ` list of up to 4 readers written by
 /// an administrator; architecture.md §4), checked before any change: a string type, at most
-/// [`MAX_READER_BYTES`].
-fn stored_reader_value(ctx: &Ctx) -> Result<Option<regsetup::RawValue>, String> {
-    let Some(value) = regsetup::read_value(ctx.hive, &ctx.perfy_key, READER_VALUE).map_err(err)?
+/// [`MAX_READER_BYTES`]. The key's owner and DACL are read through the same handle and checked as the collector
+/// checks them (`perfy_collector::service::settings_key`, R475b-1), because `configure` sets the key's DACL again
+/// before the collector reads it: a value written while another trustee could write the key would otherwise be
+/// kept and then trusted.
+fn stored_reader_value(ctx: &Ctx) -> Result<StoredReader, String> {
+    let Some(read) =
+        regsetup::read_value_and_descriptor(ctx.hive, &ctx.perfy_key, READER_VALUE).map_err(err)?
     else {
-        return Ok(None);
+        return Ok(StoredReader {
+            value: None,
+            foreign_writer: None,
+        });
+    };
+    let trusted: Vec<&str> = ctx.trust.admins.iter().map(String::as_str).collect();
+    let foreign_writer = match perfy_win::secdesc::parse(&read.descriptor) {
+        None => Some("malformed security descriptor".to_owned()),
+        Some(d) => perfy_win::secdesc::key_writable_only_by(&d, &trusted)
+            .err()
+            .map(|problem| problem.to_string()),
+    };
+    let Some(value) = read.value else {
+        return Ok(StoredReader {
+            value: None,
+            foreign_writer,
+        });
     };
     if !value.is_string() {
         return Err(format!("{READER_VALUE} is not REG_SZ or REG_MULTI_SZ"));
@@ -177,18 +209,54 @@ fn stored_reader_value(ctx: &Ctx) -> Result<Option<regsetup::RawValue>, String> 
             value.data.len()
         ));
     }
-    Ok(Some(value))
+    Ok(StoredReader {
+        value: Some(value),
+        foreign_writer,
+    })
 }
 
-/// The first reader of a stored list, trimmed, blank entries skipped, as the collector reads the list
-/// (`service::readers`): the reader an upgrade without READER_SID keeps.
-fn first_reader(value: &regsetup::RawValue) -> Result<Option<String>, String> {
+/// The readers of a stored list, trimmed, blank entries skipped, as the collector reads the list
+/// (`service::readers`): the readers an upgrade without READER_SID keeps.
+fn stored_readers(value: &regsetup::RawValue) -> Result<Vec<String>, String> {
     Ok(value
         .strings()
         .map_err(err)?
         .into_iter()
         .map(|s| s.trim().to_owned())
-        .find(|s| !s.is_empty()))
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+/// The stored readers an upgrade without READER_SID keeps, refused as the collector would refuse them
+/// (`service::readers`, R475b-1): none, more than [`MAX_STORED_READERS`], one listed twice, and any entry that
+/// [`check_stored_reader`] refuses. Before, only the first entry was checked, so a list whose second entry is a
+/// group was kept and the collector then refused to start. Returns the accounts for the log.
+fn check_stored_readers(
+    sys: &dyn System,
+    readers: &[String],
+    log: &dyn Fn(&str),
+) -> Result<String, String> {
+    if readers.is_empty() {
+        return Err(
+            "READER_SID is required on first install (it is kept from the installed version on upgrade)"
+                .to_owned(),
+        );
+    }
+    if readers.len() > MAX_STORED_READERS {
+        return Err(format!(
+            "the stored {READER_VALUE} lists {} readers, at most {MAX_STORED_READERS}",
+            readers.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut accounts = Vec::new();
+    for sid in readers {
+        if !seen.insert(sid.to_ascii_uppercase()) {
+            return Err(format!("the stored reader {sid} is listed twice"));
+        }
+        accounts.push(format!("{sid} is {}", check_stored_reader(sys, sid, log)?));
+    }
+    Ok(accounts.join(", "))
 }
 
 /// A journal argument holding a value whole, `<type>:<data in hex>`, so a rollback restores a list of readers
@@ -372,8 +440,9 @@ const CONFIGURE: &str = "configure";
 /// First install (and the new product of a major upgrade): reader, `HKLM\SOFTWARE\Perfy`, the data tree,
 /// Performance Monitor Users, the collector's failure actions and the read-back of its configuration.
 ///
-/// Reader (DEC-113): an empty READER_SID keeps `ReaderSid` as it is (a list included, its first reader checked as
-/// the collector reads it, [`check_stored_reader`]); a non-empty READER_SID (the command line, or the setup window's
+/// Reader (DEC-113): an empty READER_SID keeps `ReaderSid` as it is (a list included, every reader checked as the
+/// collector reads it, [`check_stored_readers`]), and only from a key no other trustee could write (R475b-1); a
+/// non-empty READER_SID (the command line, or the setup window's
 /// signed-in user) is fully validated ([`validate_reader`]) and sets exactly that one reader as `REG_SZ`, whatever
 /// is stored (a stored `REG_SZ` of exactly that reader is left untouched). A replaced value is journaled whole (type
 /// and data), so the rollback restores a list of readers as it was (BC-193).
@@ -389,22 +458,33 @@ pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
         "1" => true,
         other => return Err(format!("CustomActionData fresh={other:?}")),
     };
-    let stored_value = stored_reader_value(ctx)?;
-    let stored = match &stored_value {
-        Some(value) => first_reader(value)?,
-        None => None,
-    };
-    let (reader, account) = match d.get("reader") {
+    let StoredReader {
+        value: stored_value,
+        foreign_writer,
+    } = stored_reader_value(ctx)?;
+    let reader = match d.get("reader") {
         "" => {
-            let reader = stored.clone().ok_or(
-                "READER_SID is required on first install (it is kept from the installed version on upgrade)",
-            )?;
-            let account = check_stored_reader(ctx.sys, &reader, ctx.log)?;
-            (reader, account)
+            let readers = match &stored_value {
+                Some(value) => stored_readers(value)?,
+                None => Vec::new(),
+            };
+            if let (Some(why), false) = (&foreign_writer, readers.is_empty()) {
+                return Err(format!(
+                    "the stored {READER_VALUE} is not kept: the key {} could be written by others ({why}); give \
+                     READER_SID to set the reader",
+                    ctx.perfy_key
+                ));
+            }
+            let accounts = check_stored_readers(ctx.sys, &readers, ctx.log)?;
+            ctx.log(&format!("kept the stored readers: {accounts}"));
+            None
         }
-        given => (given.to_owned(), validate_reader(ctx.sys, given)?),
+        given => {
+            let account = validate_reader(ctx.sys, given)?;
+            ctx.log(&format!("reader {given} is {account}"));
+            Some(given)
+        }
     };
-    ctx.log(&format!("reader {reader} is {account}"));
 
     // In the package, WriteRegistryValues has already created the key (the shortcut's KeyPath value), so
     // `existed` is true there and the engine's own rollback removes the key; the rollback twin removes only
@@ -418,24 +498,26 @@ pub fn configure(ctx: &Ctx, text: &str) -> Result<(), String> {
     if !existed {
         journal_append(ctx, CONFIGURE, "key-created")?;
     }
-    let exactly_reader = regsetup::RawValue {
-        kind: regsetup::REG_SZ,
-        data: reader
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .flat_map(u16::to_le_bytes)
-            .collect(),
-    };
-    if !d.get("reader").is_empty() && stored_value.as_ref() != Some(&exactly_reader) {
-        match &stored_value {
-            Some(prev) => journal_append(
-                ctx,
-                CONFIGURE,
-                &format!("reader-prev:{}", encode_value(prev)),
-            )?,
-            None => journal_append(ctx, CONFIGURE, "reader-new")?,
+    if let Some(reader) = reader {
+        let exactly_reader = regsetup::RawValue {
+            kind: regsetup::REG_SZ,
+            data: reader
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        if stored_value.as_ref() != Some(&exactly_reader) {
+            match &stored_value {
+                Some(prev) => journal_append(
+                    ctx,
+                    CONFIGURE,
+                    &format!("reader-prev:{}", encode_value(prev)),
+                )?,
+                None => journal_append(ctx, CONFIGURE, "reader-new")?,
+            }
+            regsetup::set_string(&key, READER_VALUE, reader).map_err(err)?;
         }
-        regsetup::set_string(&key, READER_VALUE, &reader).map_err(err)?;
     }
     drop(key);
 
@@ -782,7 +864,7 @@ const UNCONFIGURE: &str = "unconfigure";
 /// is left empty for RemoveFolders; nothing is journaled, a broker started again by a rollback makes its copy again).
 pub fn unconfigure(ctx: &Ctx, text: &str) -> Result<(), String> {
     data::expect_empty(text)?;
-    let stored = stored_reader_value(ctx)?;
+    let stored = stored_reader_value(ctx)?.value;
     for group in [GROUP_MONITOR, GROUP_LOG] {
         if ctx.sys.remove_member(group, SERVICE_SID)? {
             journal_change(ctx, UNCONFIGURE, &format!("group-removed:{group}"), || {
@@ -1617,6 +1699,76 @@ mod tests {
         store_reader(&c, &raw(REG_SZ, &format!("{READER}\0")));
         let refused = configure(&c, &configure_data(&s, OTHER_A)).unwrap_err();
         assert!(refused.contains("does not resolve"), "{refused}");
+    }
+
+    /// Regression (R475b-1): an upgrade without READER_SID checks every stored reader as the collector reads the
+    /// list, not only the first: a group, a SID without a reader's shape, a reader listed twice and a fifth reader
+    /// are refused before any change. Before, only the first entry was checked and such a list was kept, which the
+    /// collector then refused.
+    #[test]
+    fn an_upgrade_checks_every_stored_reader() {
+        let cases = [
+            format!("{READER}\0S-1-5-21-1-2-3-513\0\0"),
+            format!("{READER}\0S-1-5-18\0\0"),
+            format!("{READER}\0 {READER} \0\0"),
+            format!("{READER}\0{READER_2}\0{OTHER_A}\0{OTHER_B}\0{OTHER_C}\0\0"),
+        ];
+        for (i, list) in cases.iter().enumerate() {
+            let s = Scratch::new(&format!("readers-every-{i}"));
+            let sys = Fake::installed();
+            let names = FixedNames(RefCell::new(0));
+            let log = |_: &str| {};
+            let c = ctx(&s, &sys, &names, &log);
+            let before = raw(REG_MULTI_SZ, list);
+            store_reader(&c, &before);
+            assert!(
+                configure(&c, &configure_data(&s, "")).is_err(),
+                "case {i} was kept"
+            );
+            assert_eq!(raw_reader(&c).as_ref(), Some(&before), "case {i}");
+            assert_eq!(
+                tree::classify(&c.root, &c.trust),
+                tree::State::Absent,
+                "case {i}"
+            );
+        }
+    }
+
+    /// Regression (R475b-1): a stored reader is not kept from a key that another trustee could write (here,
+    /// Everyone holds `KEY_WRITE`): configure without READER_SID fails before any change, its key's DACL included,
+    /// and asks for READER_SID; with READER_SID it sets the reader and the key's DACL again. Before, the stored
+    /// value was kept and `create_key` reset the DACL, so a value planted through the open DACL became trusted.
+    #[test]
+    fn a_stored_reader_is_not_kept_from_a_key_others_could_write() {
+        let s = Scratch::new("readers-foreign-writer");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        let open = format!("{}(A;CI;KW;;;S-1-1-0)", c.key_sddl);
+        let before = raw(REG_SZ, &format!("{READER}\0"));
+        let key = regsetup::create_key(c.hive, &c.perfy_key, &open).unwrap();
+        regsetup::set_value(&key, READER_VALUE, &before).unwrap();
+        drop(key);
+        let trusted: Vec<&str> = c.trust.admins.iter().map(String::as_str).collect();
+        let writable_only_by_admins = || {
+            let read = regsetup::read_value_and_descriptor(c.hive, &c.perfy_key, READER_VALUE)
+                .unwrap()
+                .unwrap();
+            let parsed = perfy_win::secdesc::parse(&read.descriptor).unwrap();
+            perfy_win::secdesc::key_writable_only_by(&parsed, &trusted).is_ok()
+        };
+        let refused = configure(&c, &configure_data(&s, "")).unwrap_err();
+        assert!(
+            refused.contains("could be written by others") && refused.contains("READER_SID"),
+            "{refused}"
+        );
+        assert_eq!(raw_reader(&c).as_ref(), Some(&before));
+        assert!(!writable_only_by_admins());
+        assert_eq!(tree::classify(&c.root, &c.trust), tree::State::Absent);
+        configure(&c, &configure_data(&s, READER)).unwrap();
+        assert_eq!(raw_reader(&c).as_ref(), Some(&before));
+        assert!(writable_only_by_admins());
     }
 
     /// R475-F5: the stored reader's lookup or profile check failing (not answering "no") is a warning too.
