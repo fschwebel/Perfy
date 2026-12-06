@@ -24,6 +24,11 @@
 //!   every second (two cheap calls, no title read: DEC-80); the rate is read at once when either changed and every
 //!   [`REFRESH_EVERY`] otherwise, and every read is sent (none without a foreground window on a display or when a step
 //!   of the read fails), so the service can tell a fresh report from a stale one.
+//! - Foreground display (item 466): with each refresh read, which display shows the foreground window, as its index in
+//!   the inventory's display list ([`display_report`]): the position of that display in the list the `Displays`
+//!   report is made of (`perfy_win::display::connected_showing`, one read of the same list and order), counted among
+//!   the displays that are not virtual, as the inventory lists them (`perfy_wire::agent::inventory_index`); none
+//!   without a foreground window on a display, when the read fails, or on a virtual display or a cloned source.
 //!
 //! Everything is sent again after a reconnection. The agent runs BitLocker as a source of its own ([`Parts`]), so
 //! that a slow shell property store does not hold the foreground and idle values (AGENTS.md §15).
@@ -107,6 +112,22 @@ pub fn refresh_report<T>(
             .and_then(read)
             .map(perfy_win::display::RefreshRate::hz),
     )
+}
+
+/// The report of the display that shows the foreground window at `place` (item 466), read by `read` with the
+/// connected displays: its index in the inventory's display list, from its position in the list the `Displays` report
+/// is made of ([`displays_report`], at most [`MAX_DISPLAYS`] displays) counted among the displays that are not
+/// virtual ([`perfy_wire::agent::inventory_index`]). None without a place, when the read fails or gives no position,
+/// and for a virtual display or one beyond the report.
+pub fn display_report<T>(
+    place: Option<T>,
+    read: impl FnOnce(T) -> perfy_win::Result<(Vec<perfy_win::display::Connected>, Option<usize>)>,
+) -> AgentMessage {
+    AgentMessage::ForegroundDisplay(place.and_then(|p| read(p).ok()).and_then(
+        |(connected, position)| {
+            perfy_wire::agent::inventory_index(&displays_report(&connected), position?)
+        },
+    ))
 }
 
 /// The Xbox Game Bar's state from the count of its packages installed for the user (item 395): installed with at
@@ -557,10 +578,12 @@ impl Source for SessionSource {
         }
         // Item 406: every read is sent, a failed one as no rate, so the service never keeps a rate for a display that
         // changed; a read that hangs sends nothing (the watchdog reports it) and the service lets its rate go stale.
+        // Item 466: the display that shows the window goes with every rate, under the same rules.
         if self.parts.refresh && self.refresh_check.due(now) {
             let place = perfy_win::display::foreground();
             if self.refresh.due(now, place) {
                 out.push(refresh_report(place, perfy_win::display::refresh_of));
+                out.push(display_report(place, perfy_win::display::connected_showing));
             }
         }
     }
@@ -782,36 +805,105 @@ mod tests {
     }
 
     /// Item 406: the refresh source sends one report at its first poll, nothing before its next look, one at least at
-    /// each period (the foreground may also change meanwhile), and one again after a reconnection; it sends nothing
-    /// else.
+    /// each period (the foreground may also change meanwhile), and one again after a reconnection; item 466: each
+    /// rate with the display that shows the window, and nothing else.
     #[test]
     fn os_the_refresh_source_reports_at_start_each_period_and_after_a_reconnection() {
         let mut s = SessionSource::with(Parts::REFRESH);
         let t = Instant::now();
         let mut out = Vec::new();
+        let pairs = |out: &[AgentMessage]| {
+            !out.is_empty()
+                && out.chunks(2).all(|c| {
+                    matches!(
+                        c,
+                        [
+                            AgentMessage::ForegroundRefresh(_),
+                            AgentMessage::ForegroundDisplay(_)
+                        ]
+                    )
+                })
+        };
         s.poll(t, &mut out);
-        assert!(
-            matches!(out.as_slice(), [AgentMessage::ForegroundRefresh(_)]),
-            "{out:?}"
-        );
+        assert!(pairs(&out), "{out:?}");
         out.clear();
         s.poll(t + REFRESH_CHECK_EVERY / 2, &mut out);
         assert!(out.is_empty(), "before the next look: {out:?}");
         for k in 1..=2u32 {
             out.clear();
             s.poll(t + REFRESH_EVERY * k, &mut out);
-            assert!(
-                matches!(out.as_slice(), [AgentMessage::ForegroundRefresh(_)]),
-                "period {k}: {out:?}"
-            );
+            assert!(pairs(&out), "period {k}: {out:?}");
         }
         s.connected();
         out.clear();
         s.poll(t + REFRESH_EVERY * 2 + REFRESH_CHECK_EVERY / 2, &mut out);
-        assert!(
-            matches!(out.as_slice(), [AgentMessage::ForegroundRefresh(_)]),
-            "after a reconnection: {out:?}"
+        assert!(pairs(&out), "after a reconnection: {out:?}");
+    }
+
+    /// Item 466: the display that shows the window is sent as its index in the inventory's list: its position in the
+    /// connected list counted without the virtual displays before it. A virtual display, a position beyond the
+    /// `Displays` report's 16 displays, no position (a cloned source, a source no display has), a failed read and no
+    /// place send no index.
+    #[test]
+    fn the_foreground_display_is_its_index_among_the_displays_the_inventory_lists() {
+        use perfy_win::display::{Connected, Connection};
+        let display = |connection, primary| Connected {
+            instance_id: None,
+            connection,
+            primary,
+        };
+        let list = vec![
+            display(Connection::DisplayPort, true),
+            display(Connection::Virtual, false),
+            display(Connection::Hdmi, false),
+        ];
+        let at = |position: Option<usize>| {
+            let list = list.clone();
+            display_report(Some(7u8), move |_| Ok((list, position)))
+        };
+        assert_eq!(at(Some(0)), AgentMessage::ForegroundDisplay(Some(0)));
+        assert_eq!(
+            at(Some(2)),
+            AgentMessage::ForegroundDisplay(Some(1)),
+            "the virtual display before it is not counted"
         );
+        assert_eq!(
+            at(Some(1)),
+            AgentMessage::ForegroundDisplay(None),
+            "a virtual display"
+        );
+        assert_eq!(at(Some(3)), AgentMessage::ForegroundDisplay(None));
+        assert_eq!(at(None), AgentMessage::ForegroundDisplay(None));
+        let many: Vec<Connected> = (0..20).map(|_| display(Connection::Hdmi, false)).collect();
+        let far = |position| {
+            let many = many.clone();
+            display_report(Some(7u8), move |_| Ok((many, Some(position))))
+        };
+        assert_eq!(far(15), AgentMessage::ForegroundDisplay(Some(15)));
+        assert_eq!(
+            far(16),
+            AgentMessage::ForegroundDisplay(None),
+            "beyond the report"
+        );
+        assert_eq!(
+            display_report(Some(7u8), |_| Err(perfy_win::Error::win32(
+                "QueryDisplayConfig",
+                5
+            ))),
+            AgentMessage::ForegroundDisplay(None)
+        );
+        let mut read = false;
+        assert_eq!(
+            display_report(None::<u8>, |_| {
+                read = true;
+                Ok((Vec::new(), Some(0)))
+            }),
+            AgentMessage::ForegroundDisplay(None)
+        );
+        assert!(!read, "nothing to read without a place");
+        for index in 0..=15 {
+            assert!(far(index).to_payload().is_ok(), "{index}");
+        }
     }
 
     #[test]

@@ -278,6 +278,8 @@ fn os_with_every_optional_source_absent_the_host_serves_the_pipe_and_stores_nati
 
 /// The refresh series of the agent's session values (item 406).
 const REFRESH: &str = "session.display.refresh";
+/// The display index series that comes with it (item 466).
+const INDEX: &str = "session.display.index";
 
 /// An agent hub whose console session is this process's session, as the agents of these tests run here.
 fn console_hub() -> Arc<crate::agent_hub::AgentHub> {
@@ -516,7 +518,8 @@ fn os_seconds_stored_before_the_refresh_series_read_as_not_measured() {
 /// the previous protocol (refused at its `Hello`), an agent that sends no refresh rate, then garbage rates (0, a
 /// negative, below 1 Hz, above 10 000 Hz, 2^32 - 1, the largest double), a plausible rate, and a failed read (no
 /// rate). Throughout, the CPU source stays Ok and stored, the agent's Game Mode keeps being stored, the refresh series
-/// holds a value only for the plausible rate, and each garbage rate is counted as rejected. NaN and the infinities
+/// holds a value only for the plausible rate, and each garbage rate is counted as rejected. Item 466: the display index
+/// series holds no value from an agent that sends none, and the index an agent sends. NaN and the infinities
 /// cannot be encoded (the codec refuses them, `perfy-wire` `the_foreground_refresh_carries_a_finite_rate_or_none`);
 /// the hub's own check of them is `agent_source` `the_refresh_rate_is_written_only_when_plausible_and_the_other_values_go_on`.
 #[test]
@@ -562,6 +565,7 @@ fn os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the
             (modes >= 3 && points >= 3, (modes, points))
         });
         let rate_without = agent_values(&dir, REFRESH, phase_start);
+        let index_without = agent_values(&dir, INDEX, phase_start);
         // Garbage rates, each after a plausible one, end with no rate.
         let garbage_start = format::utc_now();
         for hz in garbage {
@@ -588,6 +592,13 @@ fn os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the
             let values = agent_values(&dir, REFRESH, garbage_start);
             (values.iter().any(|v| (v - 143.86).abs() < 1e-6), values)
         });
+        // Item 466: the display that shows the foreground window is stored as its index.
+        let shown = poll_until(RUN_DEADLINE, || {
+            keep_alive(&mut agent);
+            agent_send(&mut agent, &AgentMessage::ForegroundDisplay(Some(1)));
+            let values = agent_values(&dir, INDEX, garbage_start);
+            (values.contains(&1.0), values)
+        });
         // A failed read (no rate): the series has no value again; Game Mode goes on.
         agent_send(&mut agent, &AgentMessage::ForegroundRefresh(None));
         let failed = format::utc_now();
@@ -604,11 +615,11 @@ fn os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the
             refused,
             registered_after_refusal,
             without,
-            rate_without,
+            (rate_without, index_without),
             rejected,
             modes_after_garbage,
             rate_after_garbage,
-            plausible,
+            (plausible, shown),
             after_failure,
             status,
         )
@@ -618,11 +629,11 @@ fn os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the
         refused,
         registered_after_refusal,
         without,
-        rate_without,
+        (rate_without, index_without),
         rejected,
         modes_after_garbage,
         rate_after_garbage,
-        plausible,
+        (plausible, shown),
         (modes_after_failure, points_after_failure),
         status,
     ) = checks;
@@ -653,6 +664,11 @@ fn os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the
         "game mode samples and refresh points without a rate: {without:?}"
     );
     assert!(rate_without.is_empty(), "{rate_without:?}");
+    assert!(index_without.is_empty(), "{index_without:?}");
+    assert!(
+        !shown.is_empty() && shown.iter().all(|v| *v == 1.0),
+        "{shown:?}"
+    );
     assert_eq!(rejected, garbage.len() as u64, "each garbage rate counted");
     assert!(modes_after_garbage >= 3, "{modes_after_garbage}");
     assert!(rate_after_garbage.is_empty(), "{rate_after_garbage:?}");

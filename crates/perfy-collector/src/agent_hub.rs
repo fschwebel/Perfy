@@ -21,6 +21,9 @@
 //!   inside `perfy_model::metrics::REFRESH_RANGE` (finite, 1 to 10 000 Hz); any other value is dropped and counted as
 //!   rejected, and it ends the previous report, as does a report of no rate: the series has no value until the next
 //!   plausible report. A report older than [`REFRESH_REPORT_MAX_AGE`] is stale (the agent sends every read).
+//! - `ForegroundDisplay` (item 466): the inventory index of the display that shows the foreground window (the decoder
+//!   refuses one above `MAX_DISPLAY_INDEX`); a report of none ends the previous one, and a report older than
+//!   [`REFRESH_REPORT_MAX_AGE`] is stale, as for the refresh rate it comes with.
 
 use perfy_model::identity::EntityKey;
 use perfy_model::status::SourceStatus;
@@ -101,6 +104,8 @@ struct Agent {
     game_bar: Option<GameBar>,
     /// Item 406: when the last `ForegroundRefresh` came and its rate, if plausible.
     refresh: Option<(Instant, Option<f64>)>,
+    /// Item 466: when the last `ForegroundDisplay` came and its display index.
+    display: Option<(Instant, Option<u8>)>,
     /// The latest finite cooler values (M9.9) and the agent QPC of their read.
     cooler: Option<(u64, Vec<CoolerValue>)>,
     cooler_status: Option<SourceStatus>,
@@ -131,6 +136,9 @@ pub struct SessionValues {
     /// Item 406: the refresh rate, Hz, of the display that shows the foreground window: a plausible rate of a report
     /// at most [`REFRESH_REPORT_MAX_AGE`] old, else `None`.
     pub refresh_hz: Option<f64>,
+    /// Item 466: the display that shows the foreground window, as its index in the inventory's display list
+    /// (`display.<index>.*`): the index of a report at most [`REFRESH_REPORT_MAX_AGE`] old, else `None`.
+    pub display_index: Option<u8>,
 }
 
 /// The facts of the active agent, for the inventory (advisor.md: `game_mode`, `bitlocker.<letter>`).
@@ -675,6 +683,7 @@ impl AgentHub {
             displays: None,
             game_bar: None,
             refresh: None,
+            display: None,
             cooler: None,
             cooler_status: None,
             counters: Counters::default(),
@@ -868,6 +877,11 @@ impl AgentHub {
                 }
                 agent.refresh = Some((Instant::now(), kept));
             }
+            // Item 466: an index the decoder accepted (at most MAX_DISPLAY_INDEX); a report of none ends the previous
+            // one. Whether the inventory lists that many displays is the reader's check (the list may change).
+            AgentMessage::ForegroundDisplay(index) => {
+                agent.display = Some((Instant::now(), index));
+            }
             AgentMessage::GpuStatus(status) => agent.gpu_status = Some(status),
             AgentMessage::Cooler(sample) => {
                 let ahead = MAX_QPC_AHEAD.as_secs().saturating_mul(frequency);
@@ -948,6 +962,9 @@ impl AgentHub {
             refresh_hz: a
                 .refresh
                 .and_then(|(at, hz)| fresh_refresh(at.elapsed(), hz)),
+            display_index: a
+                .display
+                .and_then(|(at, index)| fresh_display(at.elapsed(), index)),
         })
     }
 
@@ -1008,6 +1025,12 @@ pub fn interactive(age: Duration, idle_ms: u32) -> Option<bool> {
 /// Item 406: the refresh rate of a report kept `age` ago: `None` when the report is stale or held no plausible rate.
 pub fn fresh_refresh(age: Duration, hz: Option<f64>) -> Option<f64> {
     hz.filter(|_| age <= REFRESH_REPORT_MAX_AGE)
+}
+
+/// Item 466: the display index of a report kept `age` ago, stale as the refresh rate it comes with: `None` when the
+/// report is stale or held no index.
+pub fn fresh_display(age: Duration, index: Option<u8>) -> Option<u8> {
+    index.filter(|_| age <= REFRESH_REPORT_MAX_AGE)
 }
 
 /// What a declaration is judged against: the last D3DKMT enumeration that succeeded and its QPC time, whether its

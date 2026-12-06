@@ -19,9 +19,10 @@
 //! - per UTC day, the highest minute of memory use (commit or in use) outside stress-tool minutes (H1-01);
 //! - per game, the session peaks of its main process's GPU memory, local + non-local (H1-02);
 //! - over the GAME seconds of the UTC days whose rollups hold some (item 408, [`game_seconds`]): per GAME session, the
-//!   refresh rate Windows ran the display at (`session.display.refresh`) and the power source of its seconds; the
-//!   power source of the CAPPED, `ecore_misplaced` and GPU `power` seconds (`power.ac`, written only with a battery);
-//!   per game, the median headroom of its CAPPED seconds.
+//!   refresh rate Windows ran the display at (`session.display.refresh`), the display that showed the game
+//!   (`session.display.index`, item 466) and the power source of its seconds; the power source of the CAPPED,
+//!   `ecore_misplaced` and GPU `power` seconds (`power.ac`, written only with a battery); per game, the median headroom
+//!   of its CAPPED seconds.
 //!
 //! Resources are named without identifiers: GPU vendor and device id, disk model, `Wi-Fi` or `wired` for an
 //! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
@@ -1707,6 +1708,23 @@ fn add_power(split: &mut Option<PowerSplit>, ac: Option<f64>) {
     }
 }
 
+/// Item 466: a stored `session.display.index` value as an index of the inventory's display list: a whole number in
+/// `perfy_model::metrics::DISPLAY_INDEX_RANGE` (0 to 15); any other value (the store keeps what was written) is none.
+fn display_index(v: f64) -> Option<u8> {
+    (perfy_model::metrics::DISPLAY_INDEX_RANGE.contains(v) && v.fract() == 0.0)
+        .then(|| u8::try_from(v as i64).ok())
+        .flatten()
+}
+
+/// Item 466: the display a session's GAME seconds were shown on most, from its seconds per display; a tie goes to the
+/// lower index. `None` without a second.
+fn most_seconds(seconds: &BTreeMap<u8, u64>) -> Option<u8> {
+    seconds
+        .iter()
+        .max_by(|(da, na), (db, nb)| na.cmp(nb).then(db.cmp(da)))
+        .map(|(d, _)| *d)
+}
+
 /// Item 408 (RD-08, G-08, BC-3155): what the GAME seconds of the window read besides the labels and summaries, one UTC
 /// day at a time over the days whose rollups hold GAME seconds (`game_days`), each series read once per day into
 /// buffers used again for the next day (as [`headroom`]): per stored GAME session, the median of
@@ -1714,8 +1732,10 @@ fn add_power(split: &mut Option<PowerSplit>, ac: Option<f64>) {
 /// its GAME seconds by power source (`power.ac`, the newest sample at or before the second within [`POWER_HOLD_US`]);
 /// the CAPPED, `ecore_misplaced` and GPU `power` GAME seconds by power source; per game (the session's
 /// [`SessionSummary::game_image`]; a second outside every stored session, or in one without a game, in the group
-/// without a name), the upper median of `label.headroom` over its CAPPED seconds, as the window's. Without the label
-/// series nothing is read; a missing `session.display.refresh` or `power.ac` series reads as no value.
+/// without a name), the upper median of `label.headroom` over its CAPPED seconds, as the window's. Item 466: per stored
+/// GAME session, also the display that showed the game in most of its GAME seconds with a valid
+/// `session.display.index` ([`display_index`], [`most_seconds`]). Without the label series nothing is read; a missing
+/// `session.display.refresh`, `session.display.index` or `power.ac` series reads as no value.
 pub(crate) fn game_seconds(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -1734,6 +1754,7 @@ pub(crate) fn game_seconds(
     let tags_e = find(entries, "label.tags", sys.as_str());
     let head_e = find(entries, "label.headroom", sys.as_str());
     let refresh_e = find(entries, "session.display.refresh", sys.as_str());
+    let index_e = find(entries, "session.display.index", sys.as_str());
     let power_e = entries
         .iter()
         .find(|e| e.metric == "power.ac" && e.entity == sys.as_str() && e.source == "battery");
@@ -1746,9 +1767,11 @@ pub(crate) fn game_seconds(
         .filter(|s| s.workload == Workload::Game)
         .collect();
     games.sort_by_key(|s| s.start);
-    // Per session (in `games` order): its refresh readings and its power split.
+    // Per session (in `games` order): its refresh readings, its power split and its seconds per display (item 466).
     let mut rates: Vec<Vec<f64>> = vec![Vec::new(); games.len()];
     let mut powers: Vec<Option<PowerSplit>> = vec![None; games.len()];
+    let mut shown: Vec<BTreeMap<u8, u64>> = vec![BTreeMap::new(); games.len()];
+    let mut iv = Vec::new();
     let mut out = GameSeconds::default();
     let mut heads: BTreeMap<Option<String>, Vec<f64>> = BTreeMap::new();
     let (mut wv, mut sv, mut tv, mut hv, mut rv, mut pv) = (
@@ -1778,10 +1801,12 @@ pub(crate) fn game_seconds(
         read(tags_e, a, b, &mut tv)?;
         read(head_e, a, b, &mut hv)?;
         read(refresh_e, a, b, &mut rv)?;
+        read(index_e, a, b, &mut iv)?;
         // The power sample of the day's first seconds can be up to one hold before midnight.
         let before = Timestamp::from_micros(a.micros().saturating_sub(POWER_HOLD_US));
         read(power_e, before, b, &mut pv)?;
         let (mut si, mut ti, mut hi, mut ri, mut pi) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut ii = 0usize;
         for &(t, w) in &wv {
             if w != game {
                 continue;
@@ -1793,6 +1818,7 @@ pub(crate) fn game_seconds(
             let h = value_at(&hv, &mut hi, t).filter(|h| h.is_finite());
             let hz = value_at(&rv, &mut ri, t)
                 .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz));
+            let display = value_at(&iv, &mut ii, t).and_then(display_index);
             let ac = latest_at(&pv, &mut pi, t, POWER_HOLD_US);
             let at = games.partition_point(|s| s.start.micros() <= t);
             let session = at
@@ -1804,6 +1830,10 @@ pub(crate) fn game_seconds(
                 }
                 if let Some(p) = powers.get_mut(i) {
                     add_power(p, ac);
+                }
+                if let (Some(d), Some(m)) = (display, shown.get_mut(i)) {
+                    let n = m.entry(d).or_insert(0);
+                    *n = n.saturating_add(1);
                 }
             }
             let is_capped = state == Some(capped);
@@ -1829,13 +1859,18 @@ pub(crate) fn game_seconds(
         .iter()
         .zip(rates)
         .zip(powers)
-        .filter_map(|((s, r), power)| {
+        .zip(shown)
+        .filter_map(|(((s, r), power), shown)| {
             let refresh_hz = median(r);
-            (refresh_hz.is_some() || power.is_some()).then_some(SessionReadings {
-                start: s.start,
-                refresh_hz,
-                power,
-            })
+            let display = most_seconds(&shown);
+            (refresh_hz.is_some() || power.is_some() || display.is_some()).then_some(
+                SessionReadings {
+                    start: s.start,
+                    refresh_hz,
+                    power,
+                    display,
+                },
+            )
         })
         .collect();
     out.game_headroom = heads

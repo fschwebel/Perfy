@@ -2267,9 +2267,10 @@ fn with_cause_if_any(
         with_cause(item, t, kind, keep);
     }
 }
-/// The display's refresh rate (Hz), resolution and VRR state from the inventory.
-fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
-    let mode = inv.get("display.0.mode");
+/// The refresh rate (Hz), resolution and VRR state of inventory display `n` (`display.<n>.*`; item 466: the display
+/// that showed the game, [`refresh::GameRate::display`]).
+fn display(inv: Inv<'_>, n: usize) -> (Option<f64>, Option<String>, Option<bool>) {
+    let mode = inv.get(&format!("display.{n}.mode"));
     let hz = mode.and_then(|m| {
         m.split_whitespace()
             .nth(1)
@@ -2281,7 +2282,9 @@ fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
         .map(str::to_owned);
     // The collector writes the VRR range (`48-144 Hz`) when the display advertises one, else `not advertised`;
     // the classifier's `MachineFacts` reads it the same way.
-    let vrr = inv.get("display.0.vrr").map(|v| v.trim().ends_with(" Hz"));
+    let vrr = inv
+        .get(&format!("display.{n}.vrr"))
+        .map(|v| v.trim().ends_with(" Hz"));
     (hz, res, vrr)
 }
 
@@ -2290,13 +2293,13 @@ fn plausible_hz(h: f64) -> Option<f64> {
     (h.is_finite() && h > 0.0 && h <= 1000.0).then_some(h)
 }
 
-/// 247 (DEC-204, AR-06): the highest refresh rate the monitor advertises in its EDID: the largest of its detailed
-/// timings (`display.0.refresh_rates`, "60.00, 144.00 Hz") and the upper bound of its VRR range (`display.0.vrr`,
-/// "48-144 Hz"); `None` when neither was read. The vertical range limits are not used: they bound the timings, they
-/// are not a mode.
-fn display_max_hz(inv: Inv<'_>) -> Option<f64> {
+/// 247 (DEC-204, AR-06): the highest refresh rate the monitor of inventory display `n` advertises in its EDID: the
+/// largest of its detailed timings (`display.<n>.refresh_rates`, "60.00, 144.00 Hz") and the upper bound of its VRR
+/// range (`display.<n>.vrr`, "48-144 Hz"); `None` when neither was read. The vertical range limits are not used: they
+/// bound the timings, they are not a mode. Item 466: `n` is the display that showed the game.
+fn display_max_hz(inv: Inv<'_>, n: usize) -> Option<f64> {
     let rates = inv
-        .get("display.0.refresh_rates")
+        .get(&format!("display.{n}.refresh_rates"))
         .into_iter()
         .flat_map(|v| {
             v.trim()
@@ -2305,7 +2308,7 @@ fn display_max_hz(inv: Inv<'_>) -> Option<f64> {
                 .filter_map(|r| r.trim().parse::<f64>().ok().and_then(plausible_hz))
         });
     let vrr = inv
-        .get("display.0.vrr")
+        .get(&format!("display.{n}.vrr"))
         .and_then(|v| v.trim().strip_suffix(" Hz"))
         .and_then(|r| r.split_once('-'))
         .and_then(|(_, hi)| hi.trim().parse::<f64>().ok())
@@ -2313,11 +2316,11 @@ fn display_max_hz(inv: Inv<'_>) -> Option<f64> {
     rates.chain(vrr).reduce(f64::max)
 }
 
-/// 249: the VRR range the monitor advertises (`display.0.vrr`, "48-144 Hz"), as (low, high) Hz; `None` without one or
-/// for a range that is not one (EDID values are external input).
-fn vrr_range(inv: Inv<'_>) -> Option<(f64, f64)> {
+/// 249: the VRR range the monitor of inventory display `n` advertises (`display.<n>.vrr`, "48-144 Hz"), as (low, high)
+/// Hz; `None` without one or for a range that is not one (EDID values are external input).
+fn vrr_range(inv: Inv<'_>, n: usize) -> Option<(f64, f64)> {
     let (lo, hi) = inv
-        .get("display.0.vrr")?
+        .get(&format!("display.{n}.vrr"))?
         .trim()
         .strip_suffix(" Hz")?
         .split_once('-')?;
@@ -2476,8 +2479,9 @@ fn display_near_card_limit(
             )
         },
     ));
+    let gr = refresh::game_rate(ctx);
     if let Some((_, r)) = rate
-        && let Some(e) = r.evidence(refresh::game_rate(ctx).sessions.len())
+        && let Some(e) = r.evidence(gr.sessions.len())
     {
         item.evidence.push(e);
     }
@@ -2494,9 +2498,10 @@ fn display_near_card_limit(
             )
         });
     }
-    let inv = ctx.inv();
-    if let Some(m) = inv.get("display.0.mode") {
-        item.evidence.push(Evidence::inventory("display.0.mode", m));
+    // Item 466: the mode of the display that showed the game.
+    let mode = format!("display.{}.mode", gr.display);
+    if let Some(m) = ctx.inv().get(&mode) {
+        item.evidence.push(Evidence::inventory(&mode, m));
     }
     item.notes.push(
         "Nothing to change: the frame cap and the display already match what the PC can deliver."
@@ -2631,7 +2636,8 @@ fn frame_cap_step(ctx: &Ctx<'_>, gr: &refresh::GameRate<'_>, vrr: bool) -> Optio
     };
     let hz = r.hz;
     let laptop = super::rules::is_laptop(ctx.inv());
-    if let Some(m) = display_max_hz(ctx.inv()).filter(|m| *m >= REFRESH_ABOVE_MODE * hz) {
+    if let Some(m) = display_max_hz(ctx.inv(), gr.display).filter(|m| *m >= REFRESH_ABOVE_MODE * hz)
+    {
         return Some(format!(
             "{} the refresh rate to {m:.0} Hz in Settings, System, Display, Advanced display, where Windows offers \
              that rate at your resolution: {ran}, above the {hz:.0} Hz Windows ran the display at, and the monitor \
@@ -2681,10 +2687,12 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         .iter()
         .find(|(x, _)| *x == w)
         .map(|(_, h)| *h);
-    let (_, res, vrr) = display(inv);
     // RD-08 (item 408, BC-3146): the rate Windows ran the display at, else the monitor's preferred mode, and the
-    // sessions whose frame rates are compared with it (G-08: on a laptop those mostly on mains power).
+    // sessions whose frame rates are compared with it (G-08: on a laptop those mostly on mains power). Item 466: the
+    // facts are those of the display that showed the game (`gr.display`), not always the primary display's.
     let gr = refresh::game_rate(ctx);
+    let shown = gr.display;
+    let (_, res, vrr) = display(inv, shown);
     let hz = gr.rate.map(|r| r.hz);
     let mut display_holds = false;
     if capped >= DISPLAY_CAPPED_SHARE {
@@ -2747,7 +2755,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 };
                 // 247 (DEC-204, AR-06): the monitor's highest advertised refresh, when it is above the rate: the step
                 // is a setting, not a purchase.
-                let edid_max = display_max_hz(inv);
+                let edid_max = display_max_hz(inv, shown);
                 let rates = refresh::rates_sentence(refresh, edid_max);
                 let mut item = TelemetryItem::new(
                     RuleKey::GameDisplay,
@@ -2801,17 +2809,18 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         ),
                     ));
                 }
-                if let Some(m) = inv.get("display.0.mode") {
-                    item.evidence.push(Evidence::inventory("display.0.mode", m));
-                }
-                if let Some(v) = inv.get("display.0.vrr") {
-                    item.evidence.push(Evidence::inventory("display.0.vrr", v));
+                // Item 466: the facts of the display that showed the game.
+                for field in ["mode", "vrr"] {
+                    let key = format!("display.{shown}.{field}");
+                    if let Some(v) = inv.get(&key) {
+                        item.evidence.push(Evidence::inventory(&key, v));
+                    }
                 }
                 let no_gpu =
                     "No GPU purchase is advised: the GPU is not what limits the frame rate.";
-                if let Some(m) = inv.get("display.0.refresh_rates") {
-                    item.evidence
-                        .push(Evidence::inventory("display.0.refresh_rates", m));
+                let rates_key = format!("display.{shown}.refresh_rates");
+                if let Some(m) = inv.get(&rates_key) {
+                    item.evidence.push(Evidence::inventory(&rates_key, m));
                 }
                 let higher = edid_max
                     .zip(refresh)
@@ -3103,7 +3112,7 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let vsync = a.share(a.tag_seconds(Tag::VsyncQuantised));
     // 249: inside a VRR display's range the display follows the frame rate, so a frame time near two refresh
     // periods (72 fps on a 144 Hz display) is not a vsync step: no item. RD-08: the sessions at the rate Windows ran.
-    let in_vrr_range = vrr_range(inv)
+    let in_vrr_range = vrr_range(inv, shown)
         .zip(median_fps(&gr.sessions).map(|(f, _)| f))
         .is_some_and(|((lo, hi), f)| f >= lo && f <= hi);
     if vsync >= VSYNC_SHARE && !in_vrr_range {
@@ -3387,8 +3396,9 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         if let Some(e) = refresh.and_then(|r| r.evidence(sessions.len())) {
             item.evidence.push(e);
         }
-        if let Some(m) = inv.get("display.0.mode") {
-            item.evidence.push(Evidence::inventory("display.0.mode", m));
+        let mode = format!("display.{shown}.mode");
+        if let Some(m) = inv.get(&mode) {
+            item.evidence.push(Evidence::inventory(&mode, m));
         }
         if !games.is_empty() {
             item.evidence.push(ev(
@@ -3486,11 +3496,10 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                          cannot estimate the gain of a faster graphics card."
                             .to_owned(),
                     );
-                    item.missing.push(
+                    item.missing.push(format!(
                         "the sessions' frame rate (frame timing) or the display's refresh rate (agent \
-                         session.display.refresh, inventory display.0.mode)"
-                            .to_owned(),
-                    );
+                         session.display.refresh, inventory display.{shown}.mode)"
+                    ));
                 }
             }
             // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.

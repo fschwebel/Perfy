@@ -1338,7 +1338,16 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   cap steps raise a cap to the running rate ("to 144 Hz, or remove it"; with VRR "to a few frames per second below
   144 Hz"), and without a reading to "the refresh rate Windows runs the display at (Settings, System, Display,
   Advanced display)". After the step is followed, the next sessions read the new rate: no step names the old one
-  (test `after_the_refresh_step_no_step_caps_at_the_old_rate`). **The SPIN-CAP state per game** (BC-3155): the
+  (test `after_the_refresh_step_no_step_caps_at_the_old_rate`). **The display** (item 466): the monitor's facts
+  (preferred mode, advertised rates, VRR range, and their evidence lines) are those of the display that showed the
+  game, not always the primary display's `display.0`: the collector gives each session the inventory index that
+  `session.display.index` held in most of its GAME seconds, and the items read `display.<n>.*` of the session the
+  running rate comes from (without a running rate, of the latest session with an index). Without an index (sessions
+  stored before item 466, no agent), or with one that `display.count` does not reach (a display removed since), they
+  read `display.0` as before. With a monitor of up to 144 Hz as the primary display and the game on a 60 Hz one, no
+  step sets 144 Hz; the other way round, the 144 Hz step comes (tests
+  `the_refresh_step_reads_the_display_that_showed_the_game`, `a_game_on_a_faster_second_display_gets_its_refresh_step`).
+  **The SPIN-CAP state per game** (BC-3155): the
   collector also gives each game's median headroom over its CAPPED seconds (the game of the stored session holding
   the second, `GameHeadroom`), and "the PC is close to its own limit" needs the highest of them to give less than 1.10
   ("in each game the busier of the graphics card and the processor was idle at most about N of each frame"); without
@@ -2567,8 +2576,10 @@ request).
   the disk has NVMe health series), `Wi-Fi` or `wired` for an interface.
 - The GAME seconds (item 408, `workload_cmd::game_seconds`, `WorkloadTelemetry::game_seconds`): one UTC day at a time
   over the days whose rollups hold GAME seconds, the series `label.workload`, `label.state`, `label.tags`,
-  `label.headroom`, `session.display.refresh` and `power.ac` (from 10 s before the day); per stored GAME session the
-  median running refresh rate over its seconds with a value in `REFRESH_RANGE` and its seconds by power source; the
+  `label.headroom`, `session.display.refresh`, `session.display.index` and `power.ac` (from 10 s before the day); per
+  stored GAME session the median running refresh rate over its seconds with a value in `REFRESH_RANGE`, the display
+  index of most of its seconds (a whole number 0-15; a tie to the lower index; item 466) and its seconds by power
+  source; the
   CAPPED, `ecore_misplaced` and `power` GAME seconds by power source; per game the upper median of `label.headroom`
   over its CAPPED seconds. An optional input: a read error leaves it empty (the items then read the preferred mode and
   no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire

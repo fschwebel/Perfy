@@ -1,11 +1,11 @@
-//! Message set v6 of the agent pipe (docs/design/ipc.md §7), also used by console hosts (`--agent-pipe`).
+//! Message set v7 of the agent pipe (docs/design/ipc.md §7), also used by console hosts (`--agent-pipe`).
 //! Version 2 adds the cooler messages (M9.9) and changes the layout of `Foreground`: the foreground process's
 //! PID and CreateTime travel with its image name (M8.18). Version 3 adds `GameListed` (X3D-PLACEMENT, tag 0x2A):
 //! whether Windows lists the foreground process's image as a game; the earlier layouts are unchanged. Version 4 adds
 //! `WslConfig` and `Displays` (items 222, 223), version 5 `GameBar` (item 395, tag 0x2D): whether the Xbox Game Bar is
 //! installed for the agent's user, version 6 `ForegroundRefresh` (item 406, tag 0x2E): the refresh rate Windows runs
-//! the display that shows the foreground window at. An agent and a collector of different versions refuse each other
-//! at the `Hello`.
+//! the display that shows the foreground window at, version 7 `ForegroundDisplay` (item 466, tag 0x2F): which display
+//! of the inventory's list shows it. An agent and a collector of different versions refuse each other at the `Hello`.
 //!
 //! The handshake reuses the frozen layouts of the UI message set (ipc.md §2.3): the agent's first message is
 //! the UI `Hello` (tag 0x01, `req_id`, `Hello` with client kind 3), and the collector answers with the UI
@@ -13,13 +13,12 @@
 //! carry no request id: the agent sends data and the collector answers nothing but `Configure`, `Shutdown` or
 //! an `Error` that ends the connection.
 //!
-//! Agent tags are `0x20..=0x2E` (the cooler messages `0x28` and `0x29` since protocol 2, M9.9, `GameListed`
+//! Agent tags are `0x20..=0x2F` (the cooler messages `0x28` and `0x29` since protocol 2, M9.9, `GameListed`
 //! `0x2A` since protocol 3, `WslConfig` and `Displays` `0x2B` and `0x2C` since protocol 4, `GameBar` `0x2D` since
-//! protocol 5, `ForegroundRefresh` `0x2E` since protocol 6), collector tags
-//! `0xA0..=0xA1`, so a message sent in the wrong direction is
-//! refused as an unknown tag. Everything the agent sends is untrusted input (ipc.md §7.3): the decoders
-//! enforce the caps and the canonical form; the collector also checks the meaning (known GPUs, declared
-//! metrics, physical ranges, rates).
+//! protocol 5, `ForegroundRefresh` `0x2E` since protocol 6, `ForegroundDisplay` `0x2F` since protocol 7),
+//! collector tags `0xA0..=0xA1`, so a message sent in the wrong direction is refused as an unknown tag. Everything
+//! the agent sends is untrusted input (ipc.md §7.3): the decoders enforce the caps and the canonical form; the
+//! collector also checks the meaning (known GPUs, declared metrics, physical ranges, rates).
 //!
 //! GPU metrics are a closed, compiled-in enum ([`AgentMetric`]) mapped to the metric catalogue, so an agent
 //! can never add a free-form metric name. Values travel in SI units (the agent converts ADLX units).
@@ -36,8 +35,8 @@ use std::fmt;
 
 /// Protocol version of the agent pipe in this build; the agent's `Hello` must carry it exactly (2: the cooler
 /// messages, M9.9, and the foreground's PID and CreateTime, M8.18; 3: `GameListed`, X3D-PLACEMENT; 4: `WslConfig` and `Displays`,
-/// item 222; 5: `GameBar`, item 395; 6: `ForegroundRefresh`, item 406).
-pub const PROTO_VERSION: u32 = 6;
+/// item 222; 5: `GameBar`, item 395; 6: `ForegroundRefresh`, item 406; 7: `ForegroundDisplay`, item 466).
+pub const PROTO_VERSION: u32 = 7;
 
 /// Largest payload of an agent message (agent to collector).
 pub const MAX_AGENT_PAYLOAD: usize = 16 * 1024;
@@ -76,8 +75,11 @@ const TAG_WSL_CONFIG: u8 = 0x2B;
 const TAG_DISPLAYS: u8 = 0x2C;
 const TAG_GAME_BAR: u8 = 0x2D;
 const TAG_FOREGROUND_REFRESH: u8 = 0x2E;
+const TAG_FOREGROUND_DISPLAY: u8 = 0x2F;
 /// Most connected displays one `Displays` report lists (item 223).
 pub const MAX_DISPLAYS: usize = 16;
+/// The highest index a `ForegroundDisplay` carries (item 466): that of the last of [`MAX_DISPLAYS`] displays.
+pub const MAX_DISPLAY_INDEX: u8 = 15;
 /// Longest monitor instance id, bytes.
 pub const MAX_MONITOR_ID: usize = 200;
 
@@ -933,6 +935,25 @@ pub enum AgentMessage {
     /// 406): `None` without a foreground window on a display or when the read failed. The agent sends every read. The
     /// codec carries any finite value; the collector keeps only a plausible rate (`agent_hub`).
     ForegroundRefresh(Option<f64>),
+    /// The display that shows the foreground window (protocol 7, item 466), as its index in the inventory's display
+    /// list (`display.<index>.*`, [`inventory_index`]): `None` without a foreground window on a display, when the read
+    /// failed, or when the window is on a virtual display, on a display beyond the `Displays` report's
+    /// [`MAX_DISPLAYS`] or on a source cloned to several displays. The agent sends it with every `ForegroundRefresh`.
+    /// At most [`MAX_DISPLAY_INDEX`]: the codec refuses a higher index.
+    ForegroundDisplay(Option<u8>),
+}
+
+/// The index the inventory gives the display at `position` of a `Displays` report (item 466): its place among the
+/// report's displays that are not virtual, as the collector lists them in the inventory's `display.<n>.*`, which
+/// leaves virtual monitors out (`perfy_collect::inventory::connected_display_items`). `None` for a virtual display or
+/// a position outside the report.
+pub fn inventory_index(displays: &[ConnectedDisplay], position: usize) -> Option<u8> {
+    let real = |d: &&ConnectedDisplay| d.connection != DisplayConnection::Virtual;
+    displays.get(position).filter(real)?;
+    let before = displays.get(..position)?.iter().filter(real).count();
+    u8::try_from(before)
+        .ok()
+        .filter(|i| *i <= MAX_DISPLAY_INDEX)
 }
 
 /// Seconds between heartbeats of an otherwise silent agent; the collector drops a connection silent for
@@ -1020,6 +1041,16 @@ impl Wire for AgentMessage {
                 w.u8(TAG_FOREGROUND_REFRESH);
                 hz.encode(w)
             }
+            AgentMessage::ForegroundDisplay(index) => {
+                if index.is_some_and(|i| i > MAX_DISPLAY_INDEX) {
+                    return Err(EncodeError::TooLarge {
+                        what: "display index",
+                        max: u64::from(MAX_DISPLAY_INDEX),
+                    });
+                }
+                w.u8(TAG_FOREGROUND_DISPLAY);
+                index.encode(w)
+            }
         }
     }
 
@@ -1069,6 +1100,16 @@ impl Wire for AgentMessage {
             TAG_DISPLAYS => AgentMessage::Displays(decode_list(r, "displays", MAX_DISPLAYS)?),
             TAG_GAME_BAR => AgentMessage::GameBar(GameBar::decode(r)?),
             TAG_FOREGROUND_REFRESH => AgentMessage::ForegroundRefresh(Option::decode(r)?),
+            TAG_FOREGROUND_DISPLAY => {
+                let index: Option<u8> = Option::decode(r)?;
+                if index.is_some_and(|i| i > MAX_DISPLAY_INDEX) {
+                    return Err(DecodeError::TooLarge {
+                        what: "display index",
+                        max: u64::from(MAX_DISPLAY_INDEX),
+                    });
+                }
+                AgentMessage::ForegroundDisplay(index)
+            }
             other => {
                 return Err(DecodeError::UnknownTag {
                     what: "agent message tag",

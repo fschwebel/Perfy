@@ -137,6 +137,7 @@ fn running_at(t: &mut WorkloadTelemetry, hz: f64) {
             start: s.start,
             refresh_hz: Some(hz),
             power: None,
+            display: None,
         })
         .collect();
 }
@@ -4566,7 +4567,7 @@ fn the_display_rates_and_the_vrr_range_are_read_with_their_bounds() {
             vec![perfy_model::inventory::Item::new("display.0.vrr", vrr).unwrap()],
         )
         .unwrap();
-        vrr_range(crate::advice::rules::Inv(Some(&snap)))
+        vrr_range(crate::advice::rules::Inv(Some(&snap)), 0)
     };
     assert_eq!(range("48-144 Hz"), Some((48.0, 144.0)));
     assert_eq!(range("60-60 Hz"), None);

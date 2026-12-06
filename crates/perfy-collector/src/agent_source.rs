@@ -11,6 +11,11 @@
 //!   foreground window on a display, a failed read), after a rate the hub refused as implausible, and when its last
 //!   report is older than `agent_hub::REFRESH_REPORT_MAX_AGE`. An agent that never sends it (one whose read always
 //!   fails) leaves only this series without values.
+//! - `session.display.index` (item 466): the display that shows the foreground window, as its index in the
+//!   inventory's display list (`ForegroundDisplay`; 0 is `display.0`); STALE (no value) before the agent's first
+//!   report, when it reports none (no foreground window on a display, a failed read, a virtual display, a cloned
+//!   source) and when its last report is older than `agent_hub::REFRESH_REPORT_MAX_AGE`; an agent of protocol 6 never
+//!   connects to this collector (ipc.md §2.3).
 //!
 //! Only the agent of the active console session counts ([`AgentHub`]). Without one the provider reports
 //! `Absent{NoAgentInSession}`: the runtime writes SOURCE_ERROR samples, marks the source Unavailable with that
@@ -27,11 +32,12 @@ use std::sync::Arc;
 /// The source name of the session series.
 pub const SOURCE: &str = "agent";
 /// The series, in `describe()` order (a new series is appended: the order is each value's index in the frame).
-pub const SERIES: [&str; 4] = [
+pub const SERIES: [&str; 5] = [
     "session.interactive",
     "session.game_mode",
     "session.game_listed",
     "session.display.refresh",
+    "session.display.index",
 ];
 
 /// The `agent` provider.
@@ -85,6 +91,10 @@ impl Provider for SessionProvider {
         match values.refresh_hz {
             Some(hz) => out.put(3, hz),
             None => out.invalid(3, SampleFlags::STALE),
+        }
+        match values.display_index {
+            Some(index) => out.put(4, f64::from(index)),
+            None => out.invalid(4, SampleFlags::STALE),
         }
         Ok(())
     }
@@ -161,7 +171,8 @@ mod tests {
                 (0, None, SampleFlags::STALE),
                 (1, None, SampleFlags::STALE),
                 (2, None, SampleFlags::STALE),
-                (3, None, SampleFlags::STALE)
+                (3, None, SampleFlags::STALE),
+                (4, None, SampleFlags::STALE)
             ]
         );
         h.apply(id, AgentMessage::InputIdle { idle_ms: 1500 })
@@ -170,14 +181,15 @@ mod tests {
         out.clear();
         p.sample(&ctx(), &mut out).unwrap();
         // Item 406: an agent that never reports the refresh rate (one whose read always fails) leaves only that
-        // series without a value.
+        // series without a value; item 466: the same for the display that shows the foreground window.
         assert_eq!(
             out.entries(),
             [
                 (0, Some(1.0), SampleFlags::NONE),
                 (1, Some(0.0), SampleFlags::NONE),
                 (2, None, SampleFlags::STALE),
-                (3, None, SampleFlags::STALE)
+                (3, None, SampleFlags::STALE),
+                (4, None, SampleFlags::STALE)
             ]
         );
         h.apply(id, AgentMessage::InputIdle { idle_ms: 120_000 })
@@ -299,5 +311,50 @@ mod tests {
             sample(&mut p),
             (mode_on, (3, Some(59.94), SampleFlags::NONE))
         );
+    }
+
+    /// Item 466 (fault battery): the display that shows the foreground window is written as its index; a report of
+    /// none leaves the series without a value and the refresh rate, which comes in its own message, keeps being
+    /// written, as do the other session values.
+    #[test]
+    fn the_foreground_display_is_written_as_its_index_and_the_rate_goes_on() {
+        let h = hub(Some(1));
+        let id = h.register(identity(1)).unwrap();
+        let mut p = SessionProvider::new(Arc::clone(&h));
+        h.apply(id, AgentMessage::GameMode(GameMode::On)).unwrap();
+        let sample = |p: &mut SessionProvider| {
+            let mut out = FrameWriter::new();
+            p.sample(&ctx(), &mut out).unwrap();
+            (out.entries()[1], out.entries()[3], out.entries()[4])
+        };
+        let mode_on = (1, Some(1.0), SampleFlags::NONE);
+        let no_rate = (3, None, SampleFlags::STALE);
+        let no_display = (4, None, SampleFlags::STALE);
+        assert_eq!(sample(&mut p), (mode_on, no_rate, no_display));
+        let shown = |index| h.apply(id, AgentMessage::ForegroundDisplay(index)).unwrap();
+        shown(Some(1));
+        assert_eq!(
+            sample(&mut p),
+            (mode_on, no_rate, (4, Some(1.0), SampleFlags::NONE)),
+            "an index without a rate"
+        );
+        h.apply(id, AgentMessage::ForegroundRefresh(Some(60.0)))
+            .unwrap();
+        shown(None);
+        assert_eq!(
+            sample(&mut p),
+            (mode_on, (3, Some(60.0), SampleFlags::NONE), no_display),
+            "a rate without an index"
+        );
+        shown(Some(0));
+        assert_eq!(
+            sample(&mut p),
+            (
+                mode_on,
+                (3, Some(60.0), SampleFlags::NONE),
+                (4, Some(0.0), SampleFlags::NONE)
+            )
+        );
+        assert_eq!(h.counters_of(id).unwrap().rejected, 0);
     }
 }

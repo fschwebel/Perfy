@@ -495,6 +495,14 @@ pub const REFRESH_RANGE: Plausible = Plausible {
     max: MAX_FRAME_FPS,
 };
 
+/// The indices a display can have in the inventory's display list (item 466, `session.display.index`): 0, the primary
+/// display (`display.0`), to 15, as the agent's report lists at most 16 connected displays (`perfy_wire::agent::
+/// MAX_DISPLAYS`). A stored index is a whole number in this range; any other value is no display.
+pub const DISPLAY_INDEX_RANGE: Plausible = Plausible {
+    min: 0.0,
+    max: 15.0,
+};
+
 /// The catalogue, grouped by domain. Append-only once the format is frozen (M2c).
 #[rustfmt::skip]
 pub const METRICS: &[MetricSpec] = &[
@@ -685,6 +693,7 @@ pub const METRICS: &[MetricSpec] = &[
     row("session.game_mode", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("M4a"), "Game Mode setting of the console session's user: 1 on, 0 off"),
     row("session.game_listed", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("X3D-PLACEMENT"), "whether Windows lists the foreground image as a game (GameConfigStore, read by the agent): 1 listed, 0 not listed; no value when unknown"),
     row("session.display.refresh", &[Sys], Unit::Hertz, Gauge, REFRESH, "agent", "agent session", Implemented("REFRESH-ACTIVE"), "refresh rate Windows runs the display that shows the foreground window at (the active mode, read by the agent; not the monitor's EDID timing); no value without a foreground window on a display, when the read failed or gave a rate outside the plausible range, or when the agent's last report is older than 15 s"),
+    row("session.display.index", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("TWO-DISPLAYS"), "the display that shows the foreground window, as its index in the inventory's display list (0 is display.0, the primary display; virtual monitors are not in the list); no value without a foreground window on a display, when the read failed, when the window is on a virtual display or on a source cloned to several displays, or when the agent's last report is older than 15 s"),
     // Per-second labels of the online classifier (analytics.md §11.1, sample group `labels`).
     label("label.state", &[Sys], Unit::Count, State, 1.0, "state of the second: 1 IDLE, 2 LIMITED, 3 UNCONSTRAINED, 4 CAPPED"),
     label("label.workload", &[Sys], Unit::Count, State, 1.0, "workload of an ACTIVE second (analytics.md §4 code)"),
@@ -1017,6 +1026,7 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("session.game_mode", P_BOOL),
     ("session.game_listed", P_BOOL),
     ("session.display.refresh", Some(REFRESH_RANGE)),
+    ("session.display.index", Some(DISPLAY_INDEX_RANGE)),
     ("label.state", P_NONE),
     ("label.workload", P_NONE),
     ("label.reason", P_NONE),
@@ -1704,6 +1714,24 @@ mod tests {
             f64::NEG_INFINITY,
         ] {
             assert!(!REFRESH_RANGE.contains(hz), "{hz}");
+        }
+    }
+
+    /// Item 466: the display that shows the foreground window is a per-second state of the agent, a whole index of the
+    /// inventory's display list from 0 to 15; its plausible range holds no negative, larger or non-finite value.
+    #[test]
+    fn the_display_index_is_a_state_series_of_the_agent_from_0_to_15() {
+        let row = spec("session.display.index", "agent").expect("catalogued");
+        assert_eq!(
+            (row.entities, row.unit, row.kind, row.resolution),
+            (&[Sys][..], Unit::Count, State, 1.0)
+        );
+        assert_eq!(row.plausible(), Some(DISPLAY_INDEX_RANGE));
+        for i in [0.0, 1.0, 15.0] {
+            assert!(DISPLAY_INDEX_RANGE.contains(i), "{i}");
+        }
+        for i in [-1.0, -0.5, 15.5, 16.0, 255.0, f64::NAN, f64::INFINITY] {
+            assert!(!DISPLAY_INDEX_RANGE.contains(i), "{i}");
         }
     }
 }

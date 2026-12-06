@@ -701,10 +701,28 @@ source and asks again (`link::tests::os_a_refusal_by_an_earlier_protocol_collect
 the earlier layouts are unchanged byte for byte. Golden frames `agent-foreground-refresh.hex` and
 `agent-foreground-refresh-none.hex`.
 
+Agent protocol version 7 (item 466): one more agent message, tag 0x2F, `ForegroundDisplay`, an
+option (u8 0 none; 1 followed by a u8 index of at most 15, `MAX_DISPLAY_INDEX`; a higher index is refused in both
+directions): which display shows the foreground window, as its index in the inventory's display list, so that the
+GAME advice reads the facts (`display.<index>.*`) of the display the game ran on, not those of the primary one. The
+agent reads it with each `ForegroundRefresh`, under the same schedule, and sends it right after:
+`perfy_win::display::connected_showing` reads the connected displays (the list and order of `connected()`, from
+which the `Displays` report is made: primary first, one entry per monitor) together with the position in that list of
+the display whose active path has the source of the foreground window's monitor (`MonitorFromWindow`,
+`GetMonitorInfoW`, `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME`); `perfy_wire::agent::inventory_index` turns the
+position into the inventory index: the place among the report's displays that are not virtual, as the collector
+lists them (`connected_display_items` leaves virtual monitors out). None without a foreground window on a display,
+when the read fails, on a virtual display, beyond the report's 16 displays, or when a source cloned to several
+displays shows the window (no single display, as `refresh_of` gives no single rate for clones at different rates).
+Version 6 agents are refused at the `Hello`, and a protocol 7 agent refused by a protocol 6 collector, between an
+upgrade of the files and the service's restart, keeps running, builds no source and asks again (the tests of
+protocol 6, unchanged); the earlier layouts are unchanged byte for byte. Golden frames `agent-foreground-display.hex`
+and `agent-foreground-display-none.hex`.
+
 Server implemented (M4a.1, `perfy-collector/src/ipc/agent_session.rs`, `agent_hub.rs`): the service serves
 `\\.\pipe\Perfy.Agent.v1` next to the UI pipe, with the same descriptor and readers; it accepts only the agent
 client kind, and the UI pipe refuses that kind. A console-host pipe serves both message sets (§1). After the `Hello`
-(the agent protocol of this build, 6 since item 406, and this build's id; an agent of another protocol or build gets
+(the agent protocol of this build, 7 since item 466, and this build's id; an agent of another protocol or build gets
 `ProtocolMismatch` with a detail naming both versions and builds, which the agent logs before it retries, and the
 collector logs the refusal with the agent's session and PID) the agent is registered with its pipe client's session
 id, token user SID and
@@ -756,6 +774,12 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   (R412-F06): the classifier's CAPPED and vsync tests (`Inventory::display_of`, and the quantised override that sets
   a resource's score to 1), hence the state, headroom and dominant resource of that session's GAME seconds, and the
   GAME items and their steps (`advice::workload_refresh`); it changes no inventory fact and triggers no snapshot.
+- `ForegroundDisplay` (item 466) is an index the decoder bounds to 0-15; the hub keeps the last one with the time it
+  came, a report of none ends it, and it is stale after 15 s as the rate it comes with. The `agent` source writes it
+  as `session.display.index`. A tampered agent can make that series name any display of the inventory's list, or
+  none, for its own session's seconds, and so choose which display's inventory facts (preferred mode, advertised
+  rates, VRR range) the GAME items read for its games; the advice checks the index against `display.count` and
+  falls back to `display.0`. It changes no inventory fact and triggers no snapshot.
 - `Status` reports `NoAgentInSession` when the active console session has no agent connection.
 - Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
   D3DKMT hardware GPUs. The declaration is judged against an enumeration through the settle gate of the
@@ -783,8 +807,8 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   IMPL-BOUNDARY collector side, 2026-10-12; cooler values alike); a (GPU, metric) pair twice in one message ends the connection; above 2 values per series and second the
   value is dropped and counted. Only the console session's agent is read by the providers: the `agent` source
   writes `session.interactive` (input within 60 s, from `InputIdle`; a report older than 10 s is STALE),
-  `session.game_mode`, `session.game_listed` and `session.display.refresh` (item 406; STALE without a plausible
-  report of at most 15 s), and reports `Unavailable{NoAgentInSession}` without an agent. The foreground report is kept
+  `session.game_mode`, `session.game_listed`, `session.display.refresh` (item 406; STALE without a plausible
+  report of at most 15 s) and `session.display.index` (item 466; STALE without an index of at most 15 s), and reports `Unavailable{NoAgentInSession}` without an agent. The foreground report is kept
   in memory; the collector's sink takes the row of the reported (PID, CreateTime) in its own process snapshot and
   refuses the report when that row's image name differs, when the row is outside the agent's own session (the
   session of its pipe client), in session 0, or a system process of the session (M8.19) (counted in
@@ -795,7 +819,8 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   foreground PID changes, M8.18) when it changes, checked every second; `GameMode` (`HKCU\Software\Microsoft\GameBar` `AutoGameModeEnabled`, absent = on) every 30 s when it
   changes; `BitLocker` (shell property, fixed volumes) at each connection and every 10 minutes when it changes;
   `ForegroundRefresh` (item 406, source `refresh`) at each change of the foreground window or its monitor, looked at
-  every second, and every 5 s otherwise, every read sent. All are sent again after a reconnection.
+  every second, and every 5 s otherwise, every read sent, each followed by its `ForegroundDisplay` (item 466). All are
+  sent again after a reconnection.
 
 ## 8. Broker pipe `\\.\pipe\Perfy.Broker.v1`
 

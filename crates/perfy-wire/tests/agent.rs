@@ -16,8 +16,9 @@ use perfy_wire::ui::{
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-const AGENT_TAGS: [u8; 16] = [
+const AGENT_TAGS: [u8; 17] = [
     0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E,
+    0x2F,
 ];
 const COLLECTOR_TAGS: [u8; 4] = [0x81, 0xFF, 0xA0, 0xA1];
 
@@ -102,7 +103,11 @@ fn status(rng: &mut Rng) -> SourceStatus {
 }
 
 fn agent_message(rng: &mut Rng) -> AgentMessage {
-    match rng.below(16) {
+    match rng.below(17) {
+        // Item 466: any index the codec carries, or none.
+        16 => AgentMessage::ForegroundDisplay(
+            (rng.below(5) != 0).then(|| rng.below(u64::from(MAX_DISPLAY_INDEX) + 1) as u8),
+        ),
         // Item 406: any finite rate, the absurd ones included (the collector judges them), or none.
         15 => AgentMessage::ForegroundRefresh((rng.below(5) != 0).then(|| {
             let any = value(rng);
@@ -465,8 +470,7 @@ fn the_game_bar_message_takes_three_codes_only() {
 
 /// Item 406 (protocol 6): `ForegroundRefresh` is an option marker, then for a rate its IEEE 754 double (little
 /// endian). Every finite value travels, the absurd ones too (the collector judges them); NaN and the infinities are
-/// refused in both directions, as are another marker, a short or a longer body, and the next tag (0x2F, not in this
-/// protocol).
+/// refused in both directions, as are another marker, a short or a longer body.
 #[test]
 fn the_foreground_refresh_carries_a_finite_rate_or_none() {
     let with = |marker: u8, value: f64| {
@@ -519,10 +523,99 @@ fn the_foreground_refresh_carries_a_finite_rate_or_none() {
         &[0x2E],
         &[0x2E, 0, 0],
         &longer,
-        &[0x2F, 0],
     ] {
         assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
     }
+}
+
+/// Item 466 (protocol 7): `ForegroundDisplay` is an option marker, then for an index one byte, at most
+/// `MAX_DISPLAY_INDEX` (15: the last of the 16 displays a `Displays` report lists). A higher index is refused in both
+/// directions, as are another marker, a short or a longer body, and the next tag (0x30, not in this protocol). The
+/// protocol 6 messages keep their layout: a `ForegroundRefresh` decodes as before.
+#[test]
+fn the_foreground_display_carries_an_index_of_the_display_list_or_none() {
+    assert_eq!(MAX_DISPLAY_INDEX, 15);
+    assert_eq!(usize::from(MAX_DISPLAY_INDEX) + 1, MAX_DISPLAYS);
+    assert_eq!(
+        f64::from(MAX_DISPLAY_INDEX),
+        perfy_model::metrics::DISPLAY_INDEX_RANGE.max
+    );
+    assert_eq!(
+        AgentMessage::from_payload(&[0x2F, 0]),
+        Ok(AgentMessage::ForegroundDisplay(None))
+    );
+    assert_eq!(
+        AgentMessage::ForegroundDisplay(None).to_payload(),
+        Ok(vec![0x2F, 0])
+    );
+    for index in [0, 1, 7, MAX_DISPLAY_INDEX] {
+        let message = AgentMessage::ForegroundDisplay(Some(index));
+        assert_eq!(message.to_payload(), Ok(vec![0x2F, 1, index]), "{index}");
+        assert_eq!(
+            AgentMessage::from_payload(&[0x2F, 1, index]),
+            Ok(message),
+            "{index}"
+        );
+    }
+    for index in [MAX_DISPLAY_INDEX + 1, 0x80, u8::MAX] {
+        assert!(matches!(
+            AgentMessage::ForegroundDisplay(Some(index)).to_payload(),
+            Err(EncodeError::TooLarge { max: 15, .. })
+        ));
+        assert!(matches!(
+            AgentMessage::from_payload(&[0x2F, 1, index]),
+            Err(DecodeError::TooLarge { max: 15, .. })
+        ));
+    }
+    for bad in [
+        &[0x2F][..],
+        &[0x2F, 1],
+        &[0x2F, 2, 0],
+        &[0x2F, 0, 0],
+        &[0x2F, 1, 0, 0],
+        &[0x30, 0],
+    ] {
+        assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
+    }
+    // A protocol 6 report, byte for byte.
+    let mut refresh = vec![0x2E, 1];
+    refresh.extend_from_slice(&144.0f64.to_le_bytes());
+    assert_eq!(
+        AgentMessage::from_payload(&refresh),
+        Ok(AgentMessage::ForegroundRefresh(Some(144.0)))
+    );
+}
+
+/// Item 466: a display's inventory index is its place among the report's displays that are not virtual (the
+/// inventory leaves virtual monitors out); a virtual display and a position outside the report have none.
+#[test]
+fn the_inventory_index_skips_virtual_displays() {
+    let display = |connection, primary| ConnectedDisplay {
+        monitor: None,
+        connection,
+        primary,
+    };
+    let report = [
+        display(DisplayConnection::DisplayPort, true),
+        display(DisplayConnection::Virtual, false),
+        display(DisplayConnection::Hdmi, false),
+        display(DisplayConnection::BuiltIn, false),
+    ];
+    let indices: Vec<Option<u8>> = (0..6).map(|p| inventory_index(&report, p)).collect();
+    assert_eq!(indices, [Some(0), None, Some(1), Some(2), None, None]);
+    assert_eq!(inventory_index(&[], 0), None);
+    // A virtual display first (a streaming tool's monitor made primary): the first real display is still index 0.
+    let report = [
+        display(DisplayConnection::Virtual, true),
+        display(DisplayConnection::Hdmi, false),
+    ];
+    assert_eq!(inventory_index(&report, 1), Some(0));
+    // The last of the 16 displays a report lists is index 15.
+    let full = vec![display(DisplayConnection::DisplayPort, false); MAX_DISPLAYS];
+    assert_eq!(
+        inventory_index(&full, MAX_DISPLAYS - 1),
+        Some(MAX_DISPLAY_INDEX)
+    );
 }
 
 #[test]
@@ -681,6 +774,14 @@ fn agent_examples() -> Vec<(&'static str, AgentMessage)> {
         (
             "foreground-refresh-none",
             AgentMessage::ForegroundRefresh(None),
+        ),
+        (
+            "foreground-display",
+            AgentMessage::ForegroundDisplay(Some(1)),
+        ),
+        (
+            "foreground-display-none",
+            AgentMessage::ForegroundDisplay(None),
         ),
         (
             "gpu-status",

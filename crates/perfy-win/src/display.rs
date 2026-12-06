@@ -6,6 +6,8 @@
 //! than the agent's two reads (sensors.md section 12).
 //! Item 406: the refresh rate Windows runs the display that shows the foreground window at ([`foreground`],
 //! [`refresh_of`], read by the agent): the active mode, where the EDID gives only the monitor's preferred timing.
+//! Item 466: which display of the [`connected`] list shows the foreground window ([`connected_showing`]), so that the
+//! inventory facts of that display, not those of the primary one, describe the display a game ran on.
 //!
 //! The EDID bytes include the monitor's serial number (bytes 12-15 and the 0xFF descriptor): callers parse
 //! only the timing and range fields and never store, log or print the raw bytes.
@@ -232,13 +234,81 @@ fn active_paths() -> Result<(
 /// The displays Windows shows the desktop on now (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), primary first.
 /// Needs the caller's interactive session (a service in session 0 gets `ERROR_ACCESS_DENIED`).
 pub fn connected() -> Result<Vec<Connected>> {
+    Ok(in_list_order(listed_paths()?)
+        .into_iter()
+        .map(|l| l.display)
+        .collect())
+}
+
+/// One entry of the [`connected`] list with the GDI device names (`\\.\DISPLAY1`) of the sources of its display
+/// paths (item 466), so that the display that shows a window is found in that list, in its order. A name that could
+/// not be read is left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    display: Connected,
+    sources: Vec<Vec<u16>>,
+}
+
+/// The [`connected`] list's order: primary first, then Windows' order; one entry per monitor (a cloned desktop lists
+/// a monitor once, and the entry kept holds the source names of the ones left out).
+fn in_list_order(mut entries: Vec<Listed>) -> Vec<Listed> {
+    entries.sort_by_key(|l| !l.display.primary);
+    let mut out: Vec<Listed> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kept = entry.display.instance_id.as_ref().and_then(|id| {
+            out.iter_mut()
+                .find(|k| k.display.instance_id.as_ref() == Some(id))
+        });
+        match kept {
+            Some(kept) => kept.sources.extend(entry.sources),
+            None => out.push(entry),
+        }
+    }
+    out
+}
+
+/// The position in `list` of the display whose paths include one from the source named `device` (item 466); `None`
+/// when no entry has such a path, or when several do (a source cloned to several displays shows the window on each:
+/// no single display to name, as [`rate_of_source`] gives no single rate for clones at different rates).
+fn position_of(device: &[u16], list: &[Listed]) -> Option<usize> {
+    let mut found = None;
+    for (i, entry) in list.iter().enumerate() {
+        if entry.sources.iter().any(|s| same_device(s, device)) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// The displays connected now ([`connected`]'s list and order, from one read) and the position in that list of the
+/// display that shows `shown`'s window (item 466): the window's monitor (`MonitorFromWindow` again, as the window may
+/// have moved since `shown` was taken), that monitor's GDI device name (`GetMonitorInfoW`) and the listed display
+/// whose active path has a source of that name ([`position_of`]). The position is `None` when no display shows the
+/// window now, when the name cannot be read, when no listed display has that source, or when a source cloned to
+/// several displays shows it. Needs the caller's interactive session; reads no window title.
+pub fn connected_showing(shown: Shown) -> Result<(Vec<Connected>, Option<usize>)> {
+    let list = in_list_order(listed_paths()?);
+    let window: windows_sys::Win32::Foundation::HWND =
+        core::ptr::without_provenance_mut(shown.window);
+    let position = monitor_of(window)
+        .and_then(monitor_device)
+        .and_then(|device| position_of(&device, &list));
+    Ok((list.into_iter().map(|l| l.display).collect(), position))
+}
+
+/// The active display paths as entries of the [`connected`] list, in Windows' path order, each with its source's GDI
+/// device name.
+fn listed_paths() -> Result<Vec<Listed>> {
     use windows_sys::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DisplayConfigGetDeviceInfo,
     };
     let (paths, modes) = active_paths()?;
-    let mut out = Vec::with_capacity(paths.len());
+    let mut out: Vec<Listed> = Vec::with_capacity(paths.len());
     for path in &paths {
         // SAFETY: without QDC_VIRTUAL_MODE_AWARE the union holds `modeInfoIdx`.
         let mode_index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
@@ -273,24 +343,16 @@ pub fn connected() -> Result<Vec<Connected>> {
             None
         };
         // A cloned desktop shows one source at 0,0 on several displays: only the first is the primary.
-        let primary = at_origin && !out.iter().any(|c: &Connected| c.primary);
-        out.push(Connected {
-            instance_id,
-            connection: Connection::from_technology(path.targetInfo.outputTechnology),
-            primary,
+        let primary = at_origin && !out.iter().any(|l| l.display.primary);
+        out.push(Listed {
+            display: Connected {
+                instance_id,
+                connection: Connection::from_technology(path.targetInfo.outputTechnology),
+                primary,
+            },
+            sources: source_device(path).into_iter().collect(),
         });
     }
-    // Primary first, then Windows' order; one entry per monitor (a cloned desktop lists a monitor once).
-    out.sort_by_key(|c| !c.primary);
-    let mut seen = Vec::new();
-    out.retain(|c| match &c.instance_id {
-        Some(id) if seen.contains(id) => false,
-        Some(id) => {
-            seen.push(id.clone());
-            true
-        }
-        None => true,
-    });
     Ok(out)
 }
 
@@ -645,6 +707,94 @@ mod tests {
             None,
             "an invalid clone"
         );
+    }
+
+    fn listed(id: Option<&str>, primary: bool, sources: &[&str]) -> Listed {
+        Listed {
+            display: Connected {
+                instance_id: id.map(str::to_owned),
+                connection: Connection::DisplayPort,
+                primary,
+            },
+            sources: sources.iter().map(|s| wide(s)).collect(),
+        }
+    }
+
+    /// Item 466: the list order is the one `connected` always gave (primary first, then Windows' order, one entry per
+    /// monitor), and the entry kept for a monitor listed twice holds the source names of both paths.
+    #[test]
+    fn the_list_puts_the_primary_first_and_keeps_the_sources_of_a_monitor_listed_twice() {
+        let ordered = in_list_order(vec![
+            listed(Some(r"DISPLAY\B\2"), false, &[r"\\.\DISPLAY2"]),
+            listed(None, false, &[r"\\.\DISPLAY3"]),
+            listed(Some(r"DISPLAY\A\1"), true, &[r"\\.\DISPLAY1"]),
+            listed(Some(r"DISPLAY\B\2"), false, &[r"\\.\DISPLAY4"]),
+            listed(None, false, &[]),
+        ]);
+        assert_eq!(
+            ordered,
+            [
+                listed(Some(r"DISPLAY\A\1"), true, &[r"\\.\DISPLAY1"]),
+                listed(
+                    Some(r"DISPLAY\B\2"),
+                    false,
+                    &[r"\\.\DISPLAY2", r"\\.\DISPLAY4"]
+                ),
+                listed(None, false, &[r"\\.\DISPLAY3"]),
+                listed(None, false, &[]),
+            ]
+        );
+    }
+
+    /// Item 466: the display that shows a window is the listed display with a path from the window's source: the
+    /// second one for a window on `\\.\DISPLAY2`, whatever the name's case; none for a source no display has, and
+    /// none for a source cloned to two displays (no single display shows the window).
+    #[test]
+    fn the_window_is_on_the_listed_display_with_its_source_and_on_none_for_clones() {
+        let list = in_list_order(vec![
+            listed(Some(r"DISPLAY\A\1"), true, &[r"\\.\DISPLAY1"]),
+            listed(Some(r"DISPLAY\B\2"), false, &[r"\\.\DISPLAY2"]),
+            listed(Some(r"DISPLAY\C\3"), false, &[r"\\.\DISPLAY3"]),
+            listed(Some(r"DISPLAY\D\4"), false, &[r"\\.\DISPLAY3"]),
+        ]);
+        let at = |device: &str| position_of(&wide(device), &list);
+        assert_eq!(at(r"\\.\DISPLAY1"), Some(0));
+        assert_eq!(at(r"\\.\DISPLAY2"), Some(1));
+        assert_eq!(
+            at(r"\\.\display2"),
+            Some(1),
+            "the name's case does not matter"
+        );
+        assert_eq!(at(r"\\.\DISPLAY9"), None, "no display of that source");
+        assert_eq!(at(r"\\.\DISPLAY"), None);
+        assert_eq!(at(r"\\.\DISPLAY3"), None, "a source cloned to two displays");
+        assert_eq!(position_of(&wide(r"\\.\DISPLAY1"), &[]), None);
+    }
+
+    /// Item 466: valid in an interactive session: the list read with the foreground window's display is a valid
+    /// `connected` list, and the position, when there is one, names an entry of it.
+    #[test]
+    fn os_the_foreground_display_is_an_entry_of_the_connected_list() {
+        let Some(shown) = foreground() else {
+            return;
+        };
+        if let Ok((list, position)) = connected_showing(shown) {
+            assert!(list.iter().skip(1).all(|c| !c.primary), "{list:?}");
+            assert!(
+                position.is_none_or(|p| p < list.len()),
+                "{position:?} of {list:?}"
+            );
+        }
+    }
+
+    /// Item 466: a handle that is no window is on no display: the list is still read, without a position.
+    #[test]
+    fn os_a_handle_that_is_no_window_is_on_no_listed_display() {
+        for window in [0, usize::MAX - 0xFF] {
+            if let Ok((_, position)) = connected_showing(Shown { window, monitor: 0 }) {
+                assert_eq!(position, None, "{window:#x}");
+            }
+        }
     }
 
     /// Item 406: a handle that is no window has no display, so no refresh rate (`MonitorFromWindow` gives NULL).

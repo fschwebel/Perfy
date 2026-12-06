@@ -384,6 +384,8 @@ pub fn state_text(metric: &str, v: f64) -> Option<String> {
         ("session.game_mode", 0) => word("Off"),
         ("session.game_listed", 1) => word("Yes"),
         ("session.game_listed", 0) => word("No"),
+        // Item 466: the inventory's display index, named as the Sensors page names `display.<n>` ("Display 1").
+        ("session.display.index", n @ 0..=15) => Some(format!("Display {}", n.saturating_add(1))),
         ("session.interactive", 1) => word("Input in the last 60\u{a0}s"),
         ("session.interactive", 0) => word("No input for 60 s"),
         ("frame.sync_interval", -1) => word("unknown"),
@@ -1151,6 +1153,17 @@ mod tests {
         assert_eq!(p.quantity(Unit::Count, "session.game_mode", 0.0), "Off");
         assert_eq!(p.quantity(Unit::Count, "session.game_listed", 1.0), "Yes");
         assert_eq!(p.quantity(Unit::Count, "session.game_listed", 0.0), "No");
+        // Item 466: display.0 is the Sensors page's "Display 1"; an index outside the list is no display name.
+        assert_eq!(
+            p.quantity(Unit::Count, "session.display.index", 0.0),
+            "Display 1"
+        );
+        assert_eq!(
+            p.quantity(Unit::Count, "session.display.index", 15.0),
+            "Display 16"
+        );
+        assert_eq!(state_text("session.display.index", 16.0), None);
+        assert_eq!(state_text("session.display.index", -1.0), None);
         assert_eq!(p.quantity(Unit::Count, "frame.sync_interval", 0.0), "off");
         assert_eq!(
             p.quantity(Unit::Count, "frame.sync_interval", 2.0),

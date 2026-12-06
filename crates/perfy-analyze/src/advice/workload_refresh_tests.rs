@@ -148,9 +148,39 @@ fn games(hz: Option<f64>) -> WorkloadTelemetry {
             start: s.start,
             refresh_hz: hz,
             power: None,
+            display: None,
         })
         .collect();
     t
+}
+
+/// `t` with every session's game shown on the inventory display `display` (item 466; `None`: not read).
+fn shown_on(mut t: WorkloadTelemetry, display: Option<u8>) -> WorkloadTelemetry {
+    for r in &mut t.game_seconds.sessions {
+        r.display = display;
+    }
+    t
+}
+
+/// Item 466: two displays, the primary (`display.0`) a monitor that advertises the rates `primary` and `display.1` one
+/// that advertises `second` (inventory values, "60.00, 144.00 Hz"), both preferring 60 Hz, without VRR.
+fn two_displays(primary: &str, second: &str) -> Snapshot {
+    inventory(&[
+        ("display.count", "2"),
+        ("display.0.mode", "2560x1440 60.00 Hz"),
+        ("display.0.refresh_rates", primary),
+        ("display.0.vrr", "not advertised"),
+        ("display.1.mode", "1920x1080 60.00 Hz"),
+        ("display.1.refresh_rates", second),
+        ("display.1.vrr", "not advertised"),
+    ])
+}
+
+/// Whether `item`'s evidence cites the inventory key `key`.
+fn cites(item: &TelemetryItem, key: &str) -> bool {
+    item.evidence
+        .iter()
+        .any(|e| matches!(&e.source, crate::advice::Source::Inventory(k) if k == key))
 }
 
 /// `t` with 2000 of each day's 3600 s CAPPED, the capped seconds at a median `fps` (D-15), the busier of the GPU and
@@ -391,6 +421,117 @@ fn the_vsync_half_rate_cap_is_a_number_on_the_running_rate() {
         "{:?}",
         v.actions
     );
+}
+
+// --- Item 466: the display that showed the game -----------------------------------------------------------------
+
+/// The refresh step GAME.display gives on a display that advertises up to 144 Hz, run at 60 Hz.
+const SET_144: &str = "Set the refresh rate to 144 Hz in Settings, System, Display, Advanced display, where Windows \
+                       offers that rate at your resolution: Windows ran the display at 60 Hz, and the monitor \
+                       advertises up to 144 Hz.";
+
+/// Item 466: a primary display of up to 144 Hz and the game on a second display of 60 Hz, which Windows ran at 60 Hz,
+/// its highest rate: no step sets the refresh rate to 144 Hz, GAME.display says that display ran at its highest rate
+/// and cites its facts, and GAME.cpu1t caps a game at 100 fps at 60 Hz. Before, every GAME item read `display.0` and
+/// said "Set the refresh rate to 144 Hz ... the monitor advertises up to 144 Hz".
+#[test]
+fn the_refresh_step_reads_the_display_that_showed_the_game() {
+    let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
+    let a = run(&shown_on(capped(games(Some(60.0)), 60.0), Some(1)), &inv);
+    for x in actions(&a) {
+        assert!(!x.contains("144 Hz"), "{x}");
+    }
+    let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert!(
+        d.summary
+            .contains("Windows ran the display at 60 Hz, the highest rate the monitor advertises."),
+        "{}",
+        d.summary
+    );
+    assert!(
+        cites(d, "display.1.refresh_rates") && cites(d, "display.1.mode"),
+        "{:?}",
+        d.evidence
+    );
+    assert!(!cites(d, "display.0.refresh_rates"), "{:?}", d.evidence);
+    let a = run(
+        &shown_on(main_thread(games(Some(60.0)), 100.0), Some(1)),
+        &inv,
+    );
+    let c = find(&a, RuleKey::GameCpu1t).expect("GAME.cpu1t");
+    assert!(
+        c.actions
+            .iter()
+            .any(|x| x
+                .starts_with("Cap the frame rate at 60 Hz, the rate Windows ran the display at")),
+        "{:?}",
+        c.actions
+    );
+    for x in actions(&a) {
+        assert!(!x.contains("144 Hz"), "{x}");
+    }
+}
+
+/// Item 466: the reverse case: a primary display of 60 Hz and the game on a second display that advertises up to
+/// 144 Hz, which Windows ran at 60 Hz: GAME.display sets that display's refresh rate to 144 Hz. Before, the primary's
+/// 60 Hz gave no step.
+#[test]
+fn a_game_on_a_faster_second_display_gets_its_refresh_step() {
+    let inv = two_displays("60.00 Hz", "60.00, 144.00 Hz");
+    let a = run(&shown_on(capped(games(Some(60.0)), 60.0), Some(1)), &inv);
+    let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert_eq!(d.actions, [SET_144]);
+    assert!(
+        d.summary
+            .contains("Windows ran the display at 60 Hz, and the monitor advertises up to 144 Hz."),
+        "{}",
+        d.summary
+    );
+    assert!(cites(d, "display.1.refresh_rates"), "{:?}", d.evidence);
+}
+
+/// Item 466: without a reading of the display (sessions stored before the item, no agent), with an index the
+/// inventory's `display.count` does not reach (a display removed since) and without `display.count`, the GAME items
+/// read `display.0`, as before.
+#[test]
+fn without_a_valid_display_index_the_primary_display_is_read() {
+    let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
+    for display in [None, Some(2), Some(15)] {
+        let a = run(&shown_on(capped(games(Some(60.0)), 60.0), display), &inv);
+        let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+        assert_eq!(d.actions, [SET_144], "{display:?}");
+        assert!(cites(d, "display.0.refresh_rates"), "{display:?}");
+    }
+    let no_count = inventory(&[
+        ("display.0.mode", "2560x1440 60.00 Hz"),
+        ("display.0.refresh_rates", "60.00, 144.00 Hz"),
+        ("display.0.vrr", "not advertised"),
+        ("display.1.mode", "1920x1080 60.00 Hz"),
+        ("display.1.refresh_rates", "60.00 Hz"),
+        ("display.1.vrr", "not advertised"),
+    ]);
+    let a = run(
+        &shown_on(capped(games(Some(60.0)), 60.0), Some(1)),
+        &no_count,
+    );
+    let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert_eq!(d.actions, [SET_144]);
+}
+
+/// Item 466: the display is that of the session the running rate comes from, the latest one: older sessions on the
+/// 60 Hz second display do not hide the step of the latest one, on the primary display of up to 144 Hz.
+#[test]
+fn the_display_is_that_of_the_latest_session() {
+    let inv = two_displays("60.00, 144.00 Hz", "60.00 Hz");
+    let mut t = shown_on(capped(games(Some(60.0)), 60.0), Some(1));
+    for r in &mut t.game_seconds.sessions {
+        if r.start == at(0) {
+            r.display = Some(0);
+        }
+    }
+    let a = run(&t, &inv);
+    let d = find(&a, RuleKey::GameDisplay).expect("GAME.display");
+    assert_eq!(d.actions, [SET_144]);
 }
 
 // --- BC-3155: each game's own figures ---------------------------------------------------------------------------

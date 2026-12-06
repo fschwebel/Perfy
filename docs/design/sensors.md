@@ -81,6 +81,7 @@ Values measured on this machine during planning are marked "measured"; anything 
 | Board, fans, DIMMs | PawnIO: LpcIO, AMDFamily17, SmbusPIIX4 | VRM / chipset / system temperatures, 14 voltages, 8 fans, Tctl and per-CCD temperatures, DIMM temperatures (SPD / EXPO data: not in v1, DEC-105 Q3) | admin (PawnIO device), installed PawnIO | 1 Hz *(unverified)*; SPD5118 temperatures 2-5 s | B | M9 |
 | Cooler | the supported AIO cooler's HID interface, passive read only (DEC-105 Q6) | coolant °C, pump and fan rpm and duty | HID access in the user session | 1-2 s | A *(unverified)* | M9 |
 | Display refresh (active) | the foreground window's monitor (`MonitorFromWindow`, `GetMonitorInfoW`), the active display path of that source (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo`) and its `targetInfo.refreshRate` ([ipc.md](ipc.md) §7.2, agent protocol 6) | the refresh rate Windows runs the display that shows the foreground window at, Hz (`session.display.refresh`); the EDID in the inventory gives only the monitor's preferred timing | user session (the service in session 0 is refused) | the window and its monitor looked at every second; read at a change and every 5 s | A | 406 |
+| Display of the foreground window | the same monitor's source name, matched against the sources of the connected displays' paths (`connected()`'s list and order, agent protocol 7) | the index of that display in the inventory's display list, virtual monitors left out (`session.display.index`, 0 is `display.0`), so the GAME advice reads that display's facts | user session | with each refresh read | A | 466 |
 
 No native CPU or motherboard temperature exists on this board: no ACPI thermal zone, `Thermal Zone Information` and
 `Power Meter` have no instances, `MSAcpi_ThermalZoneTemperature` is not supported (measured). CPU temperature therefore
@@ -1789,7 +1790,8 @@ reported, "after" the same register image decoded by the corrected table (golden
     gives `display.<i>.error` and no other key for that monitor (BC-2840). These keys describe the monitor: `mode` is
     its preferred timing, not the mode Windows runs. The rate Windows runs the display that shows the foreground window
     at is the per-second series `session.display.refresh` (item 406, read by the agent; §2 and
-    [ipc.md](ipc.md) §7.2), not an inventory key (BC-3160).
+    [ipc.md](ipc.md) §7.2), not an inventory key (BC-3160); which `display.<i>` shows that window is the per-second
+    series `session.display.index` (item 466), `display.0` being only the primary display.
   - `gpu.count`, `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}`: hardware render adapters (§5.1; compute-only
     adapters such as an NPU are not counted, NPU-EXCLUDE), indexed in the order of their entity keys
     (`inventory::gpu_facts`), dedicated VRAM

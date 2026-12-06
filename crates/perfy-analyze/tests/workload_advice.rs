@@ -1007,6 +1007,13 @@ fn random_game_seconds(rng: &mut Rng, game_starts: &[Timestamp]) -> GameSeconds 
                 start: *start,
                 refresh_hz: random_rate(rng),
                 power: random_split(rng),
+                // Item 466: the display that showed the game, also beyond any inventory's display list.
+                display: match rng.below(5) {
+                    0 => None,
+                    1 => Some(u8::MAX),
+                    2 => Some(15),
+                    n => Some(u8::try_from(n % 2).unwrap_or(0)),
+                },
             });
         }
     }

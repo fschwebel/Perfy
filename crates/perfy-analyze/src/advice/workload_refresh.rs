@@ -6,7 +6,9 @@
 //! The readings come from the collector's scan of the GAME seconds (`perfy-collector` `workload_cmd::game_seconds`),
 //! passed in [`WorkloadTelemetry::game_seconds`]; none of them is stored by the classifier or in a summary, so the scan
 //! reads the raw series of the window (30 days, the raw retention): `session.display.refresh` (item 406), `power.ac`
-//! (LAP-04, written only while a system battery is present) and the label series.
+//! (LAP-04, written only while a system battery is present) and the label series. Item 466: also
+//! `session.display.index`, which display of the inventory showed the game, so that the GAME items read that display's
+//! facts (`display.<n>.*`, [`GameRate::display`]) rather than the primary display's.
 
 use super::*;
 
@@ -40,6 +42,10 @@ pub struct SessionReadings {
     pub refresh_hz: Option<f64>,
     /// G-08: the session's GAME seconds by power source; `None` without a power reading.
     pub power: Option<PowerSplit>,
+    /// Item 466: the display that showed the game in most of the session's GAME seconds with a reading
+    /// (`session.display.index`), as its index in the inventory's display list (`display.<index>.*`); `None` without
+    /// a reading (seconds stored before item 466, no agent, failed reads).
+    pub display: Option<u8>,
 }
 
 /// Seconds on mains power and on battery (`power.ac` 1 and 0).
@@ -80,11 +86,11 @@ pub const SAME_RATE: f64 = 0.01;
 pub(super) enum RateSource {
     /// The rate Windows ran the display at (`session.display.refresh`, item 406).
     Running,
-    /// The monitor's preferred EDID timing (`display.0.mode`): only where the running rate was not read. It is not
-    /// the rate Windows runs, and no text says it is.
+    /// The monitor's preferred EDID timing (`display.<n>.mode` of the display that showed the game, item 466): only
+    /// where the running rate was not read. It is not the rate Windows runs, and no text says it is.
     Preferred,
-    /// The highest rate the monitor advertises (`display.0.refresh_rates`, the top of `display.0.vrr`): an upper bound
-    /// of any rate Windows can run it at.
+    /// The highest rate the monitor advertises (`display.<n>.refresh_rates`, the top of `display.<n>.vrr`): an upper
+    /// bound of any rate Windows can run it at.
     Highest,
 }
 
@@ -159,6 +165,38 @@ pub(super) struct GameRate<'a> {
     /// GAME sessions left out of `sessions`: run at another rate, without a reading while others have one, or mostly
     /// on battery.
     pub left_out: usize,
+    /// Item 466: the inventory display (`display.<n>.*`) whose facts the GAME items read: the display that showed the
+    /// game in the session the running rate comes from ([`game_display`]).
+    pub display: usize,
+}
+
+/// Item 466: the display a session showed its game on, as an index of the inventory's display list, when the
+/// inventory lists that many displays (`display.count`; the list may have changed since the session, and the index is
+/// the agent's report, untrusted).
+fn listed_display(ctx: &Ctx<'_>, index: Option<u8>) -> Option<usize> {
+    let count = ctx.inv().get("display.count").and_then(value::count)?;
+    index
+        .map(usize::from)
+        .filter(|i| u64::try_from(*i).is_ok_and(|i| i < count))
+}
+
+/// Item 466: the inventory display the GAME items read: the display that showed the game in `latest`, the session the
+/// running rate comes from, else in the latest of `candidates` with a reading of the display; `0`, the primary display,
+/// as before the item, when no such session read one or its index names no display the inventory lists.
+fn game_display(
+    ctx: &Ctx<'_>,
+    candidates: &[&SessionSummary],
+    latest: Option<&SessionReadings>,
+) -> usize {
+    let shown = match latest {
+        Some(r) => r.display,
+        None => candidates
+            .iter()
+            .filter_map(|s| Some((s.start, readings_of(ctx, s)?.display?)))
+            .max_by_key(|(start, _)| *start)
+            .map(|(_, d)| d),
+    };
+    listed_display(ctx, shown).unwrap_or(0)
 }
 
 /// The [`SessionReadings`] of a session.
@@ -195,11 +233,16 @@ pub(super) fn game_rate<'a>(ctx: &Ctx<'a>) -> GameRate<'a> {
                 .is_none_or(|p| p.mains >= p.battery)
     };
     let candidates: Vec<&'a SessionSummary> = all.iter().copied().filter(|s| on_mains(s)).collect();
-    let latest = candidates
+    let latest_readings = candidates
         .iter()
-        .filter_map(|s| Some((s.start, plausible_rate(readings_of(ctx, s)?.refresh_hz)?)))
+        .filter_map(|s| {
+            let r = readings_of(ctx, s)?;
+            plausible_rate(r.refresh_hz).map(|_| (s.start, r))
+        })
         .max_by_key(|(start, _)| *start)
-        .map(|(_, hz)| hz);
+        .map(|(_, r)| r);
+    let latest = latest_readings.and_then(|r| plausible_rate(r.refresh_hz));
+    let display = game_display(ctx, &candidates, latest_readings);
     let (rate, sessions) = match latest {
         Some(hz) => (
             Some(Rate {
@@ -217,7 +260,7 @@ pub(super) fn game_rate<'a>(ctx: &Ctx<'a>) -> GameRate<'a> {
                 .collect::<Vec<_>>(),
         ),
         None => (
-            display(ctx.inv()).0.map(|hz| Rate {
+            super::display(ctx.inv(), display).0.map(|hz| Rate {
                 hz,
                 source: RateSource::Preferred,
             }),
@@ -228,6 +271,7 @@ pub(super) fn game_rate<'a>(ctx: &Ctx<'a>) -> GameRate<'a> {
         rate,
         left_out: all.len().saturating_sub(sessions.len()),
         sessions,
+        display,
     }
 }
 
@@ -237,7 +281,7 @@ pub(super) fn game_rate<'a>(ctx: &Ctx<'a>) -> GameRate<'a> {
 pub(super) fn bound_rate(ctx: &Ctx<'_>, gr: &GameRate<'_>) -> Option<Rate> {
     match gr.rate {
         Some(r) if r.running() => Some(r),
-        preferred => display_max_hz(ctx.inv())
+        preferred => display_max_hz(ctx.inv(), gr.display)
             .map(|hz| Rate {
                 hz,
                 source: RateSource::Highest,

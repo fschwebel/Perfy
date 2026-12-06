@@ -3258,7 +3258,8 @@ type GameSecond = (f64, State, Option<f64>, u64, Option<f64>);
 
 /// Item 408: a store of one day with the label series, `session.display.refresh` (1 s) and `power.ac` (5 s, source
 /// `battery`) as the providers write them: `second(t)` gives each second of `[0, 6000)` since `T0`, `power(t)` each
-/// 5 s sample of `[900, 4000)`. `with_agent` and `with_battery` leave the series out.
+/// 5 s sample of `[900, 4000)`. `with_agent` and `with_battery` leave the series out. Item 466: with the agent, also
+/// `session.display.index` (1 s), [`game_seconds_display`].
 fn game_seconds_store(
     dir: &TestDir,
     second: impl Fn(i64) -> GameSecond,
@@ -3293,6 +3294,7 @@ fn game_seconds_store(
     .map(|m| reg(m, "analytics", g1))
     .collect();
     let refresh = with_agent.then(|| reg("session.display.refresh", "agent", g1));
+    let index = with_agent.then(|| reg("session.display.index", "agent", g1));
     let ac = with_battery.then(|| reg("power.ac", "battery", g2));
     let value = |v: Option<f64>| Sample {
         value: v,
@@ -3312,6 +3314,9 @@ fn game_seconds_store(
         ];
         if let Some(id) = refresh {
             samples.push((id, value(hz)));
+        }
+        if let Some(id) = index {
+            samples.push((id, value(game_seconds_display(t))));
         }
         samples.sort_by_key(|(id, _)| *id);
         w.accept(&GroupFrame {
@@ -3366,6 +3371,47 @@ fn game_seconds_fixture(t: i64) -> GameSecond {
     }
 }
 
+/// Item 466's fixture: a.exe shown on `display.1` in 400 of its 600 s and on `display.0` in the other 200; b.exe on
+/// `display.1` over [3000, 3250) and on `display.0` over [3250, 3600), with four garbage values among its `display.1`
+/// seconds (16, 255 and a negative: no display of the list; one second without a value); the seconds outside every
+/// session on `display.1`.
+fn game_seconds_display(t: i64) -> Option<f64> {
+    match t {
+        1000..1400 => Some(1.0),
+        1400..1600 => Some(0.0),
+        3000 => Some(16.0),
+        3001 => Some(255.0),
+        3002 => Some(-1.0),
+        3003 => None,
+        3004..3250 => Some(1.0),
+        3250..3600 => Some(0.0),
+        5000..5060 => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Item 466: the stored display index is a whole index of the list, 0 to 15; the most frequent one of a session wins,
+/// the lower one on a tie.
+#[test]
+fn a_sessions_display_is_the_valid_index_of_most_of_its_seconds() {
+    for (v, index) in [
+        (0.0, Some(0)),
+        (1.0, Some(1)),
+        (15.0, Some(15)),
+        (16.0, None),
+        (255.0, None),
+        (-1.0, None),
+        (0.5, None),
+        (f64::NAN, None),
+        (f64::INFINITY, None),
+    ] {
+        assert_eq!(display_index(v), index, "{v}");
+    }
+    assert_eq!(most_seconds(&BTreeMap::new()), None);
+    assert_eq!(most_seconds(&BTreeMap::from([(0, 200), (1, 400)])), Some(1));
+    assert_eq!(most_seconds(&BTreeMap::from([(2, 300), (1, 300)])), Some(1));
+}
+
 fn game_seconds_power(t: i64) -> f64 {
     match t {
         ..2000 => 0.0,
@@ -3401,6 +3447,7 @@ fn the_game_seconds_give_each_sessions_rate_and_power_source() {
                     mains: 0,
                     battery: 600
                 }),
+                display: Some(1),
             },
             SessionReadings {
                 start: Timestamp::from_secs(T0 + 3000),
@@ -3409,6 +3456,7 @@ fn the_game_seconds_give_each_sessions_rate_and_power_source() {
                     mains: 500,
                     battery: 0
                 }),
+                display: Some(0),
             },
         ]
     );

@@ -618,10 +618,11 @@ fn new_enum_values_take_the_next_codes() {
 /// `WslConfig` and `Displays` messages are new tags, protocol 4 (no release used protocol 4 before both); item 395's
 /// `GameBar` is a new tag after releases of protocol 4, protocol 5; item 406's `ForegroundRefresh` is a new tag,
 /// protocol 6 (every wire change bumps the version, ipc.md §2.3, so that an agent and a collector built on either side
-/// of it refuse each other at the `Hello` with a reply naming both versions).
+/// of it refuse each other at the `Hello` with a reply naming both versions); item 466's `ForegroundDisplay` is a new
+/// tag after releases of protocol 6, protocol 7.
 #[test]
-fn the_agent_protocol_is_6() {
-    assert_eq!(agent::PROTO_VERSION, 6);
+fn the_agent_protocol_is_7() {
+    assert_eq!(agent::PROTO_VERSION, 7);
 }
 
 /// Protocol 7 (previous 6, oldest 2). The service accepts its own version only: a window of protocol 6 is refused

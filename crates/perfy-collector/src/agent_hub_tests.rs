@@ -106,6 +106,7 @@ fn only_the_console_session_agent_counts() {
             game_mode: None,
             game_listed: None,
             refresh_hz: None,
+            display_index: None,
         })
     );
     f.hub.unregister(mine);
@@ -394,6 +395,49 @@ fn only_the_console_agents_refresh_rate_is_used_and_garbage_is_counted_per_agent
     report(mine, 59.94);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.hub.facts().unwrap(), AgentFacts::default());
+}
+
+/// Item 466: the display index of another session's agent is never the console's; the console agent's own report
+/// is, a report of none ends it, an index is stale after 15 s as the rate it comes with, and a report changes no
+/// inventory fact.
+#[test]
+fn only_the_console_agents_display_index_is_used_while_fresh() {
+    let f = fixture(Some(1));
+    let other = f.hub.register(identity(2)).unwrap();
+    let mine = f.hub.register(identity(1)).unwrap();
+    let report = |id, index| {
+        f.hub
+            .apply(id, AgentMessage::ForegroundDisplay(index))
+            .unwrap()
+    };
+    let index = || f.hub.session_values().unwrap().display_index;
+    report(other, Some(2));
+    assert_eq!(index(), None);
+    report(mine, Some(1));
+    report(other, Some(3));
+    assert_eq!(index(), Some(1));
+    report(mine, None);
+    assert_eq!(index(), None, "no display now");
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&calls);
+    f.hub.set_facts_listener(Box::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    report(mine, Some(0));
+    assert_eq!(index(), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.hub.facts().unwrap(), AgentFacts::default());
+    assert_eq!(
+        f.hub.counters_of(mine).unwrap(),
+        Counters::default(),
+        "an index the decoder accepted is no rejection"
+    );
+    assert_eq!(fresh_display(REFRESH_REPORT_MAX_AGE, Some(1)), Some(1));
+    assert_eq!(
+        fresh_display(REFRESH_REPORT_MAX_AGE + Duration::from_millis(1), Some(1)),
+        None
+    );
+    assert_eq!(fresh_display(Duration::ZERO, None), None);
 }
 
 #[test]
@@ -878,6 +922,57 @@ fn the_agents_connected_displays_replace_every_known_monitor() {
             .get("display.count"),
         Some("2")
     );
+}
+
+/// Item 466: the index the agent sends for the display at a position of its `Displays` report
+/// (`perfy_wire::agent::inventory_index`) names that display's facts in the inventory the collector writes from the
+/// same report: `display.<index>.connection` is that display's connection, with a virtual display before it (left out
+/// of the inventory) and with one listed first as the primary.
+#[test]
+fn the_agents_display_index_names_that_displays_inventory_facts() {
+    use perfy_wire::agent::{ConnectedDisplay, DisplayConnection, MonitorId, inventory_index};
+    let display = |n: u8, connection, primary| ConnectedDisplay {
+        monitor: Some(MonitorId::new(&format!("DISPLAY\\ABC1234\\4&1A2B&0&UID{n}")).unwrap()),
+        connection,
+        primary,
+    };
+    for report in [
+        vec![
+            display(1, DisplayConnection::DisplayPort, true),
+            display(2, DisplayConnection::Virtual, false),
+            display(3, DisplayConnection::Hdmi, false),
+            display(4, DisplayConnection::BuiltIn, false),
+        ],
+        vec![
+            display(1, DisplayConnection::Virtual, true),
+            display(2, DisplayConnection::Hdmi, false),
+            display(3, DisplayConnection::DisplayPort, false),
+        ],
+    ] {
+        let items =
+            perfy_collect::inventory::connected_display_items(&connected_monitors(&report), &[])
+                .unwrap();
+        let fact = |key: String| items.iter().find(|i| i.key == key).map(|i| i.value.clone());
+        let mut named = 0;
+        for (position, shown) in report.iter().enumerate() {
+            match inventory_index(&report, position) {
+                Some(index) => {
+                    assert_eq!(
+                        fact(format!("display.{index}.connection")).as_deref(),
+                        Some(shown.connection.inventory_value()),
+                        "{report:?} at {position}"
+                    );
+                    named += 1;
+                }
+                None => assert_eq!(shown.connection, DisplayConnection::Virtual),
+            }
+        }
+        assert_eq!(
+            fact("display.count".to_owned()),
+            Some(named.to_string()),
+            "every listed display is named once"
+        );
+    }
 }
 
 /// Item 448: while every monitor is in standby (DisplayPort's deep standby takes it out of Windows' list), the

@@ -273,8 +273,9 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
     let mut kinds = std::collections::BTreeSet::new();
     let end = Instant::now() + WAIT;
     // Item 223: the displays only where Windows lists them for this session (an interactive desktop). Item 406: the
-    // refresh report always (no rate without a foreground window on a display).
-    let expected = 7 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
+    // refresh report always (no rate without a foreground window on a display). Item 466: the foreground display
+    // with it.
+    let expected = 8 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
     while kinds.len() < expected {
         let left = end.saturating_duration_since(Instant::now());
         match f.next(left).expect("the session reports") {
@@ -315,6 +316,14 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
             Seen::Message(AgentMessage::ForegroundRefresh(hz)) => {
                 assert!(hz.is_none_or(|v| v > 0.0), "{hz:?}");
                 kinds.insert("refresh")
+            }
+            // Item 466: the display that shows the foreground window, an index of the inventory's display list.
+            Seen::Message(AgentMessage::ForegroundDisplay(index)) => {
+                assert!(
+                    index.is_none_or(|i| usize::from(i) < perfy_wire::agent::MAX_DISPLAYS),
+                    "{index:?}"
+                );
+                kinds.insert("foreground display")
             }
             _ => false,
         };
