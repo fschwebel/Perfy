@@ -693,9 +693,10 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
     check box `PERFY_PURGE` for the data). The exit page says what was done. 211c (MSI-T25): for a user who is not an
     administrator (`AdminUser` unset) the intro says that changing components and deleting the data need an
     administrator's approval and points to Change components in Perfy's window (Settings, Installation), and Change
-    components, its two boxes and the data box are disabled; Repair and Remove stay. The engine runs a standard
+    components, its two boxes and the data box are disabled; Repair stays. The engine runs a standard
     user's removal elevated (MSI-T25 of 0.1.982), so the package refuses it, and the same changes from a command
-    line (`PerfyRefuseStandardUserChange`, below).
+    line (`PerfyRefuseStandardUserChange`, below). R475-F9 (2026-12-06): Remove is disabled for that user too, since
+    the package refuses every removal of such a user, and the intro and the refusal message name removing Perfy.
   - User-interface setters (type 51, client-side, after MigrateFeatureStates, before the dialogs; no code):
     `PERFY_SENSORS_FOUND` (the SDK on an AMD CPU, or PawnIO), `PERFY_UI_READER` (`[UserSID]`, see §7.3),
     `PERFY_UI_FRAMETIMING` and `PERFY_UI_SENSORS` (the setup dialog's boxes), `PERFY_UI_CHANGE_FRAMETIMING` and

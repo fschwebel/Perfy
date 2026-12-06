@@ -43,7 +43,7 @@ $Reader = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
 $Controls = @('Setup.TitleInstall', 'Setup.TitleUpgrade', 'Setup.Sensors', 'Setup.SensorsAmd', 'Setup.SensorsPawnio', 'Setup.AmdMissing',
     'Setup.Download', 'Setup.DownloadAddress', 'Setup.ReaderUser', 'Setup.ReaderElevated', 'Setup.ReaderGiven', 'Setup.ReaderUnknown', 'Setup.ReaderUnsupported',
     'Setup.UpgradeText', 'Setup.Install', 'Maintenance.Intro', 'Maintenance.IntroUser', 'Maintenance.FrameTiming', 'Maintenance.Sensors',
-    'Maintenance.Change', 'Maintenance.Purge')
+    'Maintenance.Change', 'Maintenance.Purge', 'Maintenance.Remove')
 $SetterValues = @('PERFY_UI_READER', 'PERFY_UI_SENSORS', 'PERFY_UI_FRAMETIMING', 'PERFY_SENSORS_FOUND')
 
 function Get-DialogCondition([string]$Path) {
@@ -150,7 +150,8 @@ $copy = Join-Path $Work 'sdk-dialog.msi'
 Copy-Item -LiteralPath $Package -Destination $copy -Force
 $conditions = Get-DialogCondition -Path $copy
 if (@($conditions.rows).Count -eq 0) { throw 'the package has no ControlCondition rows for the setup dialogs' }
-if (@($conditions.setters).Count -ne 6) { throw ('the package has ' + @($conditions.setters).Count + ' user-interface setters, not 6') }
+# Seven since item 229 (SetPerfyUiButton, the Upgrade label); the check said six until R475-F9's run.
+if (@($conditions.setters).Count -ne 7) { throw ('the package has ' + @($conditions.setters).Count + ' user-interface setters, not 7') }
 
 # The oracle of this machine.
 $vendor = ''
@@ -231,8 +232,8 @@ Add-Scenario -Name 'major upgrade, double-clicked, Intel' -Flags 1 -Before @{} -
 # Maintenance (Installed set): the maintenance dialog, not the setup dialog. 211c: for an administrator (AdminUser
 # set) every choice is enabled; for a user who is not one, Change components, its boxes and the data deletion are
 # disabled and the intro says how to change components (PerfyRefuseStandardUserChange refuses them anyway).
-$maintAdmin = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'shown'; 'Maintenance.IntroUser' = 'hidden'; 'Maintenance.FrameTiming' = 'enabled'; 'Maintenance.Change' = 'enabled'; 'Maintenance.Purge' = 'enabled' }
-$maintUser = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'hidden'; 'Maintenance.IntroUser' = 'shown'; 'Maintenance.FrameTiming' = 'disabled'; 'Maintenance.Change' = 'disabled'; 'Maintenance.Purge' = 'disabled' }
+$maintAdmin = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'shown'; 'Maintenance.IntroUser' = 'hidden'; 'Maintenance.FrameTiming' = 'enabled'; 'Maintenance.Change' = 'enabled'; 'Maintenance.Purge' = 'enabled'; 'Maintenance.Remove' = 'enabled' }
+$maintUser = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'hidden'; 'Maintenance.IntroUser' = 'shown'; 'Maintenance.FrameTiming' = 'disabled'; 'Maintenance.Change' = 'disabled'; 'Maintenance.Purge' = 'disabled'; 'Maintenance.Remove' = 'disabled' }
 Add-Scenario -Name 'maintenance (Modify), administrator, PawnIO found' -Flags 1 -Before @{} -After (Join-Map @(@{ Installed = '00/00/0000'; AdminUser = '1' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $true))) -Expect (Join-Map @($maintAdmin, @{ 'Maintenance.Sensors' = 'shown, enabled' }))
 Add-Scenario -Name 'maintenance (Modify), administrator, nothing found' -Flags 1 -Before @{} -After (Join-Map @(@{ Installed = '00/00/0000'; AdminUser = '1' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $false))) -Expect (Join-Map @($maintAdmin, @{ 'Maintenance.Sensors' = 'hidden, enabled' }))
 Add-Scenario -Name 'maintenance (Modify), standard user, PawnIO found' -Flags 1 -Before @{} -After (Join-Map @(@{ Installed = '00/00/0000'; AdminUser = '' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $true))) -Expect (Join-Map @($maintUser, @{ 'Maintenance.Sensors' = 'shown, disabled' }))

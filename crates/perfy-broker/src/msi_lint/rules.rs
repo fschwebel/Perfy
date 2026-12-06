@@ -85,8 +85,9 @@ pub const FORBIDDEN_TABLES: [&str; 22] = [
 /// 211: the maintenance dialog's Change sets it).
 pub const UNRECONFIGURED_CHANGE_MESSAGE: &str = "Perfy's components change only through Modify for Perfy in Settings > Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair.";
 
-/// The message of the error action that refuses a standard user's component change or data deletion (211c).
-pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval.";
+/// The message of the error action that refuses a standard user's component change, removal or data deletion
+/// (211c; the removal named since R475-F9).
+pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval.";
 
 /// A custom action as authored: name, type, source, target.
 pub struct Action {
@@ -1746,7 +1747,8 @@ pub fn control_conditions() -> BTreeSet<String> {
     let m = MAINTENANCE_DIALOG;
     pair(&mut out, m, "Intro", show, "AdminUser", "NOT AdminUser");
     pair(&mut out, m, "IntroUser", show, "NOT AdminUser", "AdminUser");
-    for control in ["FrameTiming", "Sensors", "Change", "Purge"] {
+    // R475-F9: Remove too, which the package refuses for that user as well.
+    for control in ["FrameTiming", "Sensors", "Change", "Purge", "Remove"] {
         pair(
             &mut out,
             m,
@@ -4903,6 +4905,15 @@ mod tests {
                     let t = p.tables.get_mut("ControlCondition").unwrap();
                     t.rows
                         .retain(|r| !(r[0] == s(MAINTENANCE_DIALOG) && r[1] == s("Change")));
+                },
+            ),
+            // R475-F9: Remove offered to that user, whose removal the package always refuses.
+            (
+                "ControlCondition: missing PerfyMaintenanceDlg | Remove | Disable | NOT AdminUser",
+                |p| {
+                    let t = p.tables.get_mut("ControlCondition").unwrap();
+                    t.rows
+                        .retain(|r| !(r[0] == s(MAINTENANCE_DIALOG) && r[1] == s("Remove")));
                 },
             ),
         ];

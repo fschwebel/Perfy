@@ -309,8 +309,8 @@
       concerned (UPGRADINGPRODUCTCODE).
     -->
     <!-- 214c (the review of 214b, H1): see PerfyRefuseStandardUserUpgradeChange in the execute sequence. -->
-    <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
-    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
     <CustomAction Id="PerfyRefuseUnreconfiguredChange" Error="Perfy's components change only through Modify for Perfy in Settings &gt; Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair." />
 
     <?ifdef PerfyTestVariant ?>
@@ -477,10 +477,11 @@
                  ShowCondition="AdminUser" HideCondition="NOT AdminUser"
                  Text="Perfy is installed. Each choice asks Windows for administrator approval." />
         <!-- 211c: a user who is not an administrator can repair here; the rest is refused by the package
-             (PerfyRefuseStandardUserChange), so it is disabled, with the way that works. -->
+             (PerfyRefuseStandardUserChange), so it is disabled, with the way that works. R475-F9: Remove too
+             (the package refuses that user's removal as well, MSI-T25). -->
         <Control Id="IntroUser" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
                  ShowCondition="NOT AdminUser" HideCondition="AdminUser"
-                 Text="Changing components and deleting the recorded data need administrator approval: open Perfy, go to Settings and click Change components there." />
+                 Text="Changing components, removing Perfy and deleting the data need administrator approval: open Perfy, go to Settings and click Change components." />
         <Control Id="FrameTiming" Type="CheckBox" X="15" Y="68" Width="340" Height="14" Property="PERFY_UI_CHANGE_FRAMETIMING" CheckBoxValue="1"
                  DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
                  Text="&amp;Frame timing: frames per second in games, with PresentMon (included)" />
@@ -509,7 +510,8 @@
         <Control Id="Purge" Type="CheckBox" X="15" Y="182" Width="340" Height="14" Property="PERFY_PURGE" CheckBoxValue="1"
                  DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
                  Text="Also &amp;delete Perfy's recorded data and settings (C:\ProgramData\Perfy)" />
-        <Control Id="Remove" Type="PushButton" X="15" Y="200" Width="110" Height="17" Text="Re&amp;move Perfy">
+        <Control Id="Remove" Type="PushButton" X="15" Y="200" Width="110" Height="17" Text="Re&amp;move Perfy"
+                 DisableCondition="NOT AdminUser" EnableCondition="AdminUser">
           <Publish Event="Remove" Value="ALL" Order="1" />
           <Publish Property="PERFY_UI_ACTION" Value="remove" Order="2" />
           <Publish Event="EndDialog" Value="Return" Order="3" />

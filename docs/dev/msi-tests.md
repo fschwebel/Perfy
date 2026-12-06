@@ -311,6 +311,13 @@ first-install rows run without MigrateFeatureStates (a real first install migrat
 | maintenance (Modify), nothing found | hidden | shown | hidden | shown | shown | hidden | hidden | hidden | hidden | hidden | hidden | hidden | hidden | hidden | hidden | shown | enabled | hidden |  | 1 |
 | this machine, double-clicked (Perfy installed: True) | shown | hidden | hidden | shown | shown | shown | shown | hidden | hidden | hidden | hidden | hidden | hidden | hidden | hidden | shown | enabled | shown |  | 1 |
 
+R475-F9 run, 2026-12-06, on a development package of the R475 fixes (0.3.61, built from the working tree before
+their commits), non-elevated, in Windows PowerShell 5.1 and PowerShell 7 (identical output): 19 scenarios as
+expected, every dialog NoAction at UI level none; the maintenance page's Remove (`Maintenance.Remove`, evaluated
+since this run) is enabled for an administrator and disabled for a standard user. The script expected six
+user-interface setters and stopped at the start; the package has seven since item 229 (`SetPerfyUiButton`), and the
+check now says seven.
+
 ## 7. Standard-user and Windows Sandbox cases (SG6D-F07, DEC-148 items 2 and 4)
 
 Written for SG6 on 2026-10-16, reviewed (PROGRESS item 95; fixes 44bba282..15dabfe7); not run yet. Each staged step

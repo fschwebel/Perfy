@@ -223,11 +223,12 @@ Modify opens "Change, repair or remove Perfy"; each choice asks Windows for admi
 | **Remove Perfy** | removes Perfy as `msi-uninstall` below; with **Also delete Perfy's recorded data and settings** checked, also `C:\ProgramData\Perfy` and the `C:\ProgramData\Perfy.quarantine-*` folders that hold Perfy's own data (as `msi-uninstall-purge`) | the per-user files below |
 
 For an account that is not an administrator, Windows runs this page without asking for approval; Change
-components and the data box are then disabled, and the page says to use **Change components** in Perfy's window
-instead: Settings, Installation, **Change components** asks for an administrator's approval (an administrator's name
-and password on a standard account) and opens the same page with every choice. The package refuses a feature change,
-`PERFY_RECONFIGURE` or `PERFY_PURGE` from a command line of such an account too (211c, MSI-T25); Repair stays
-available.
+components, Remove Perfy and the data box are then disabled (Remove since R475-F9), and the page says to use
+**Change components** in Perfy's window instead: Settings, Installation, **Change components** asks for an
+administrator's approval (an administrator's name and password on a standard account) and opens the same page with
+every choice. The package refuses a feature change, a removal, `PERFY_RECONFIGURE` or `PERFY_PURGE` from a command
+line of such an account too (211c, 214, MSI-T25); Uninstall in Settings runs the same `msiexec /x` and is refused
+for such an account the same way. Repair stays available.
 
 Uninstall in Settings removes Perfy and keeps `C:\ProgramData\Perfy`; the last page of Remove says so. To delete the
 data afterwards, delete that folder from an administrator window, or use Modify, Remove with the box checked instead.
