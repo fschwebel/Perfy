@@ -269,11 +269,23 @@ fn two_board_samples(rx: &std::sync::mpsc::Receiver<Item>, within: Duration) {
     }
 }
 
+/// The events written from the verified start's on.
+fn from_the_verified_start(infos: &[String]) -> Vec<String> {
+    let start = infos
+        .iter()
+        .position(|t| t.starts_with("pawnio: Running after a passed side-effect check"))
+        .unwrap_or_else(|| panic!("no verified start in {infos:?}"));
+    infos[start..].to_vec()
+}
+
 /// Item 473 (R452-F3): the helper's line that names a held bus (a `Running` status sent while it samples) is written
 /// as the event `pawnio: the <bus> is held after ...` of its own id (5), with the bus's devices and the error the line
-/// carries, not as a state event and not published: the published status stays the start's `Running` without a
-/// detail. A line equal to the last one written adds no event, a line of another bus does, and a line of another
-/// shape (nothing after the mark) is a plain `Running` status.
+/// carries, and it is swallowed, not relayed: sent while the source is Unavailable, it leaves it Unavailable (no
+/// `pawnio: Running` state event between). A line equal to the last one written adds no event and a line of another
+/// bus does. Review of items 472 and 473, R-4: a held-shaped line with nothing after the mark or with a code is not
+/// one: it is relayed as a plain `Running` (each writes the state event `pawnio: Running` after the Unavailable before
+/// it) and writes no held-bus event (a reason on a `Running` status cannot cross the wire: that guard is tested
+/// directly, `a_held_bus_line_is_taken_only_from_pawnio_without_a_reason_or_code`).
 #[test]
 fn a_held_bus_line_is_one_event_of_its_own_and_no_state() {
     let (s, hub, infos) = start("held");
@@ -283,20 +295,27 @@ fn a_held_bus_line_is_one_event_of_its_own_and_no_state() {
     s.stop();
     let infos = infos.lock().unwrap();
     let after = "is held after 5 failed cycles in a row, until the next start or resume";
+    let written = from_the_verified_start(&infos);
     assert_eq!(
-        infos
-            .iter()
-            .filter(|t| t.contains("held"))
-            .cloned()
-            .collect::<Vec<String>>(),
+        written.get(..7).unwrap_or_else(|| panic!("{written:?}")),
         [
+            "pawnio: Running after a passed side-effect check (fake)".to_owned(),
+            "pawnio: Unavailable (Transient): before the lines".to_owned(),
             format!(
                 "#5 pawnio: the ISA bus (Super I/O) {after}: ReadConfigWord(ChipId) failed: HRESULT 0x8007001F"
             ),
             format!(
                 "#5 pawnio: the SMBus (DIMM temperatures) {after}: SmbusIdentity failed: HRESULT 0x8007001F"
             ),
+            "pawnio: Running".to_owned(),
+            "pawnio: Unavailable (Transient): a line with a code next".to_owned(),
+            "pawnio: Running".to_owned(),
         ],
+        "{infos:?}"
+    );
+    assert_eq!(
+        infos.iter().filter(|t| t.starts_with("#5 ")).count(),
+        2,
         "{infos:?}"
     );
     assert_eq!(
@@ -304,11 +323,71 @@ fn a_held_bus_line_is_one_event_of_its_own_and_no_state() {
         Some((State::Running, String::new())),
         "no held-bus text is published as the status"
     );
-    assert!(
+}
+
+/// Review of items 472 and 473, R-1: a `Resume` ends the helper's holds, so the same bus held again with the same
+/// error after it is a new fact and writes a second event (the line is compared with the last one written since the
+/// helper last started or was told to `Resume`). Failed before the fix: the last line was kept for the broker's run,
+/// and the hold after the `Resume` wrote nothing.
+#[test]
+fn the_same_hold_after_a_resume_writes_a_second_event() {
+    let (s, _hub, infos) = start("held-resume");
+    let held = || {
         infos
+            .lock()
+            .unwrap()
             .iter()
-            .any(|t| t.starts_with("pawnio: Running after a passed side-effect check")),
-        "the verified start's event stays: {infos:?}"
+            .filter(|t| t.starts_with("#5 "))
+            .cloned()
+            .collect::<Vec<String>>()
+    };
+    wait_until("the first held-bus event", || held().len() == 1);
+    s.resume();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held().len() < 2 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let events = held();
+    s.stop();
+    assert_eq!(events.len(), 2, "{:?}", infos.lock().unwrap());
+    assert_eq!(
+        events.first(),
+        events.get(1),
+        "the same line, written again"
+    );
+}
+
+/// Review of items 472 and 473, R-4: a held-shaped line from the Ryzen Master helper's source is not one: it is
+/// relayed as a plain `Running` (the state event `rmsdk: Running` after the Unavailable before it) and writes no
+/// held-bus event.
+#[test]
+fn a_held_shaped_line_of_the_rmsdk_source_writes_no_event() {
+    let hub = Arc::new(Hub::default());
+    let infos = Arc::new(Mutex::new(Vec::new()));
+    let machine = PawnioMachine {
+        store: MemoryStore::default(),
+        infos: Arc::clone(&infos),
+        source: Source::Rmsdk,
+    };
+    // The Ryzen Master supervisor appends its own arguments (item 304); after `--` libtest takes them as filters.
+    let mut launch = launch("held-rmsdk");
+    launch.args.push("--".to_owned());
+    let s = Supervisor::start(Box::new(machine), launch, Arc::clone(&hub), FAST, true).unwrap();
+    wait_until("the status after the line", || {
+        hub.current(Source::Rmsdk)
+            .is_some_and(|st| st.detail == "after the line")
+    });
+    s.stop();
+    let infos = infos.lock().unwrap();
+    assert!(!infos.iter().any(|t| t.starts_with("#5 ")), "{infos:?}");
+    let before = infos
+        .iter()
+        .position(|t| t == "rmsdk: Unavailable (Transient): before the line")
+        .unwrap_or_else(|| panic!("{infos:?}"));
+    assert_eq!(
+        infos.get(before + 1).map(String::as_str),
+        Some("rmsdk: Running"),
+        "relayed as a plain Running: {infos:?}"
     );
 }
 
@@ -604,20 +683,30 @@ fn fake_pawnio_helper() {
             send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
             send(&mut channel, &mut seq, Source::Pawnio, st(State::Running));
             std::thread::sleep(Duration::from_millis(400));
-            let lines: Vec<String> = if mode == "held-many" {
+            let failed = |detail: &str| {
+                Status::new(State::Unavailable, Some(ReasonCode::Transient), 0, detail)
+            };
+            let running = |line: &str| Status::new(State::Running, None, 0, line);
+            let statuses: Vec<Status> = if mode == "held-many" {
                 (0..40)
-                    .map(|i| format!("ISA bus held: error {i}"))
+                    .map(|i| running(&format!("ISA bus held: error {i}")))
                     .collect()
             } else {
                 let isa = "ISA bus held: ReadConfigWord(ChipId) failed: HRESULT 0x8007001F";
                 let smbus = "SMBus held: SmbusIdentity failed: HRESULT 0x8007001F";
-                // The same line twice, another bus's, then a line with nothing after the mark.
-                [isa, isa, smbus, "ISA bus held: "]
-                    .map(str::to_owned)
-                    .to_vec()
+                // While Unavailable: the same line twice and another bus's (swallowed), then lines that are not one
+                // (relayed as Running): nothing after the mark, a code.
+                vec![
+                    failed("before the lines"),
+                    running(isa),
+                    running(isa),
+                    running(smbus),
+                    running("ISA bus held: "),
+                    failed("a line with a code next"),
+                    Status::new(State::Running, None, 7, "PCI bus held: with a code"),
+                ]
             };
-            for line in lines {
-                let status = Status::new(State::Running, None, 0, &line);
+            for status in statuses {
                 send(&mut channel, &mut seq, Source::Pawnio, Body::Status(status));
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -632,6 +721,69 @@ fn fake_pawnio_helper() {
                     perfy_win::helper::Poll::Empty => {}
                 }
                 std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "held-resume" => {
+            // As pawnio_helper's start, then the same held-bus line after the start and after each Resume.
+            let line = "ISA bus held: ReadConfigWord(ChipId) failed: HRESULT 0x8007001F";
+            let start = |channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64| {
+                for detail in [
+                    "detecting the devices",
+                    "devices io=D592@0A20 ccd=2 dimm=51,53",
+                ] {
+                    let b = Body::Status(Status::new(State::Starting, None, 0, detail));
+                    send(channel, seq, Source::Pawnio, b);
+                }
+                send(channel, seq, Source::Pawnio, st(State::Running));
+                std::thread::sleep(Duration::from_millis(400));
+                let held = Body::Status(Status::new(State::Running, None, 0, line));
+                send(channel, seq, Source::Pawnio, held);
+            };
+            start(&mut channel, &mut seq);
+            let end = Instant::now() + Duration::from_secs(60);
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                let b = BoardSample::new(BoardGroup::CpuTemperature, &[Some(48.5)]);
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Source::Pawnio,
+                    Body::Board(Box::new(b)),
+                );
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command => match Command::decode(&command).unwrap() {
+                        Command::Resume => start(&mut channel, &mut seq),
+                        Command::Stop => return,
+                    },
+                    perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "held-rmsdk" => {
+            let rm =
+                |state, reason, detail: &str| Body::Status(Status::new(state, reason, 0, detail));
+            send(&mut channel, &mut seq, Source::Rmsdk, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Rmsdk, st(State::Running));
+            std::thread::sleep(Duration::from_millis(400));
+            let transient = Some(ReasonCode::Transient);
+            for body in [
+                rm(State::Unavailable, transient, "before the line"),
+                rm(State::Running, None, "ISA bus held: simulated module error"),
+                rm(State::Unavailable, transient, "after the line"),
+            ] {
+                send(&mut channel, &mut seq, Source::Rmsdk, body);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let mut command = [0u8; COMMAND_LEN];
+            let end = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < end {
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command | perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         "crash" => std::process::exit(9),

@@ -903,7 +903,9 @@ struct Run {
     chip_line: String,
     /// The budget of the held-bus events ([`Run::bus_held`], item 473), apart from the others.
     held_budget: Budget,
-    /// The last held-bus line written as an event (empty: none yet), kept across helper runs.
+    /// The last held-bus line written as an event since the helper last started or was told to `Resume` (empty: none
+    /// yet). A start or `Resume` ends the helper's holds, so a hold after it is a new fact (review of items 472 and
+    /// 473, R-1).
     held_line: String,
     /// The next helper start settles first, after what (DEC-103: no start was attempted by this process yet; RS-3:
     /// a resume while idle).
@@ -1405,10 +1407,11 @@ impl Run {
     /// ([`super::pawnio_helper::held_bus`]: the bus and the error of its last failed cycle) is not a state: the source
     /// stays as it is (Running while the other buses read) and nothing is published. It is written as the event
     /// `pawnio: the <bus> is held after ...` ([`super::pawnio_helper::held_event`]) of its own id, within its own
-    /// budget (30 an hour, silent when used up, as the chip IDs'), when the line differs from the last one this broker
-    /// run wrote: the same bus held again with the same error after a `Resume` adds no fact. Before, the helper's
-    /// `Running` at a hold was relayed without its detail and nothing named the bus. Returns whether the status was
-    /// one.
+    /// budget (30 an hour, silent when used up, as the chip IDs'), when the line differs from the last one written
+    /// since the helper last started or was told to `Resume` ([`Run::held_line`]): those end its holds, so the same
+    /// bus held again with the same error after one is written again (review of items 472 and 473, R-1), while a
+    /// repeat within one helper run is not. Before, the helper's `Running` at a hold was relayed without its detail
+    /// and nothing named the bus. Returns whether the status was one.
     fn bus_held(&mut self, status: &Status) -> bool {
         if self.source != Source::Pawnio || status.reason.is_some() || status.code != 0 {
             return false;
@@ -1496,6 +1499,8 @@ impl Run {
         };
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        // R-1 (review of items 472 and 473): a new helper holds no bus yet.
+        self.held_line.clear();
         let reading = self.read_records(records, generation);
         let mut child = Child {
             helper,
@@ -1758,6 +1763,8 @@ impl Run {
                                         None,
                                     );
                                 }
+                                // R-1: the helper's `Resume` ends its holds.
+                                self.held_line.clear();
                                 // Review SR-R2-03: the next step counts from here, so the snapshot and the event
                                 // writes before this deadline are not added to it again ([`after_step`]).
                                 let armed = Instant::now();

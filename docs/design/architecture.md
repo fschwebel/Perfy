@@ -1347,7 +1347,8 @@ event 3 an error; event 4, since item 429 (HRS-5), is the PawnIO helper's Super 
 IDs 0x2E=<v> 0x4E=<v>`, when a Super I/O detection reads other words than the last line written (30 an hour, silent past it), in an id of its own so that the newest event 1 of a source stays
 its state; event 5, since item 473, names a bus the PawnIO helper holds after its failed cycles and the error of the
 last one, `pawnio: the <bus> is held after 5 failed cycles in a row, until the next start or resume: <error>`, when
-that line differs from the last one written (30 an hour, silent past it), in an id of its own for the same reason and
+that line differs from the last one written since the helper last started or was told to `Resume` (30 an
+hour, silent past it), in an id of its own for the same reason and
 so that the newest event 4 stays the chip IDs line). Step `helper-running` fails when the pinned driver runs and no verified start was written within
 60 s, when the helper holds any privilege but SeChangeNotifyPrivilege (SG3b-03), or when the newest rmsdk state after
 the verified start is not Running (SG5-F10; each source's evidence reads only its own `<source>: ` events, which
@@ -1413,7 +1414,11 @@ equal to that folder and no `PawnioDisabled`, the PawnIO driver's state is recor
 mitigations are checked against its own launch set, chosen by its command line (`--helper rmsdk`: the helper set;
 `--helper pawnio`: that set plus the dynamic-code prohibition and the Win32k disable; SG5-F11), and step
 `pawnio-helper-running` fails when the PawnIO driver runs and no `pawnio: Running after a passed side-effect check`
-event with SeChangeNotifyPrivilege only was written within 60 s, or a later PawnIO state is not Running.
+event with SeChangeNotifyPrivilege only was written within 60 s, or a later PawnIO state is not Running, or
+an event 5 newer than that start names a bus the helper holds (item 473, review R-2: since item 472 a bus
+that fails at every start no longer keeps the helper from Running); the wait keeps a newest PawnIO Running
+state for 25 s before it ends (`$script:PawnioHoldMilliseconds`: a DIMM bus that fails at the start is held
+about 20 s later), so the step takes up to 25 s more when the PawnIO helper runs.
 
 Still needed before the bootstrap is printed: the MSI-T cases of §7.8 that are plan lines in
 [../dev/msi-tests.md](../dev/msi-tests.md), the engine truth table (SG2-23), the SG2 sign-off, and the expected duration

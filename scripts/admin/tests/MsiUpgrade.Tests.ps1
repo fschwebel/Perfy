@@ -841,6 +841,41 @@ try {
     $script:cPolls = 0
     $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Pawnio -PollMilliseconds 20 -ContendedSeconds 3 -ConfirmMilliseconds 0 -Read { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 3) { @($pContended, $pRunning, $cAdmitted, $cRunning) } else { @($pBack, $pContended, $pRunning, $cAdmitted, $cRunning) } }
     Assert-That (($script:cPolls -eq 3) -and (@(Get-PerfyHelperRunningProblem -Evidence $w.pawnio -Driver $cDriverOn).Count -eq 0) -and (@($w.contendedSeen) -contains 'pawnio')) 'a contended pawnio state followed by Running passes'
+    # Item 473, review R-2: since item 472 a bus that fails at every start no longer keeps the PawnIO helper from
+    # Running; the broker names its hold in an event 5, which the check reports when it is newer than the newest
+    # verified start (events newest first). An older one (before a Resume's verified start), another source's, or the
+    # text in another event id is not a hold of this start.
+    $pHeld = & $ev 5 'pawnio: the ISA bus (Super I/O) is held after 5 failed cycles in a row, until the next start or resume: ReadConfigWord(ChipId) failed: HRESULT 0x8007001F'
+    $he = Get-PerfyRmsdkEvidence -Events @($pHeld, $pBack, $pRunning, $cAdmitted, $cRunning) -Source pawnio
+    $found = (Get-PerfyHelperRunningProblem -Evidence $he -Driver $cDriverOn) -join '; '
+    Assert-That (($he.held.Count -eq 1) -and $he.state.StartsWith('pawnio: Running') -and $found.Contains('the pawnio helper holds a bus after the verified start: pawnio: the ISA bus (Super I/O) is held')) ('a hold after the verified start fails while the state is Running: ' + $found)
+    $two = Get-PerfyRmsdkEvidence -Events @($pHeld, (& $ev 5 'pawnio: the SMBus (DIMM temperatures) is held after 5 failed cycles in a row, until the next start or resume: x'), $pRunning) -Source pawnio
+    Assert-That (((Get-PerfyHelperRunningProblem -Evidence $two -Driver $cDriverOn) -join '; ').Contains('(and 1 more)')) 'two holds are counted'
+    $older = Get-PerfyRmsdkEvidence -Events @($pRunning, $pHeld, $pRunning) -Source pawnio
+    Assert-That (($older.held.Count -eq 0) -and (@(Get-PerfyHelperRunningProblem -Evidence $older -Driver $cDriverOn).Count -eq 0)) 'a hold older than the newest verified start is not this start''s'
+    $otherSource = Get-PerfyRmsdkEvidence -Events @((& $ev 5 'rmsdk: the ISA bus (Super I/O) is held after 5 failed cycles in a row, until the next start or resume: x'), $pRunning) -Source pawnio
+    $otherId = Get-PerfyRmsdkEvidence -Events @((& $ev 4 ([string]$pHeld.text)), $pRunning) -Source pawnio
+    Assert-That (($otherSource.held.Count -eq 0) -and ($otherId.held.Count -eq 0)) 'only the source''s own events 5 are holds'
+    Assert-That ((Get-PerfyRmsdkEvidence -Events @($pHeld, $cRunning)).held.Count -eq 0) 'the rmsdk evidence has no PawnIO hold'
+    # The waits keep a newest PawnIO Running for the hold window ($script:PawnioHoldMilliseconds, 25 s; 300 ms here),
+    # so that the event 5, written seconds after the verified start, is read; with -ConfirmMilliseconds 0 the wait
+    # ends at the first poll and does not see it (the wait before review R-2).
+    $module = Get-Module PerfyAdmin
+    $holdWas = & $module { $script:PawnioHoldMilliseconds }
+    & $module { $script:PawnioHoldMilliseconds = 300 }
+    try {
+        $lateHold = { param($Since) $null = $Since; $script:cPolls++; if ($script:cPolls -lt 2) { @($pRunning, $cAdmitted, $cRunning) } else { @($pHeld, $pRunning, $cAdmitted, $cRunning) } }
+        $script:cPolls = 0
+        $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Pawnio -PollMilliseconds 20 -Read $lateHold
+        Assert-That (($w.pawnio.held.Count -eq 1) -and (((Get-PerfyHelperRunningProblem -Evidence $w.pawnio -Driver $cDriverOn) -join ';').Contains('holds a bus'))) ('the upgrade''s wait reads a hold written after the verified start: polls ' + $script:cPolls)
+        $script:cPolls = 0
+        $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Pawnio -PollMilliseconds 20 -ConfirmMilliseconds 0 -Read $lateHold
+        Assert-That (($script:cPolls -eq 1) -and ($w.pawnio.held.Count -eq 0)) ('without the hold window the wait ends before the hold: polls ' + $script:cPolls)
+        $script:cPolls = 0
+        $w = Wait-PerfyHelperEvidence -Source pawnio -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 20 -Read $lateHold
+        Assert-That ([bool]$w.confirmed -and ($w.pawnio.held.Count -eq 1)) ('the re-enable step''s wait reads a hold written after the verified start: polls ' + $script:cPolls)
+    }
+    finally { & $module { param($v) $script:PawnioHoldMilliseconds = $v } $holdWas }
 
     # --- DEC-121: the collector's start record replaces the fixed 20 s settle of the upgrade --------------------------------
     $startedLogs = Join-Path $work 'started-logs'

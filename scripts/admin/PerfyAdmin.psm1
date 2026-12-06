@@ -5732,9 +5732,11 @@ function Get-PerfyRmsdkEvidence {
     The broker's review evidence (SG3B-F05, Q4 option B) from its events (Get-PerfyBrokerEvent, newest first) for
     one helper source (-Source rmsdk, the default, or pawnio, SG5-F11): running (an event 1 "<source>: Running
     after a passed side-effect check (...)"), the helper's evidence of the newest one (modules, privileges), state
-    (the text of the newest event 1 of that source: its last state; the two sources' events interleave) and
-    admitted (an event 2 "broker: client admitted (...)"). Evidence only: Perfy never reads its state from the
-    log (AR8).
+    (the text of the newest event 1 of that source: its last state; the two sources' events interleave),
+    admitted (an event 2 "broker: client admitted (...)") and held (item 473, review R-2: the texts of the events 5
+    "<source>: the <bus> is held after ..." newer than the newest verified start, newest first, at most 10: a bus the
+    PawnIO helper holds after its failed cycles while the source stays Running). Evidence only: Perfy never reads its
+    state from the log (AR8).
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
@@ -5742,9 +5744,13 @@ function Get-PerfyRmsdkEvidence {
         [AllowEmptyCollection()][object[]]$Events = @(),
         [ValidateSet('rmsdk', 'pawnio')][string]$Source = 'rmsdk'
     )
-    $out = [ordered]@{ source = $Source; running = $false; modules = $null; privileges = ''; state = ''; admitted = $false }
+    $out = [ordered]@{ source = $Source; running = $false; modules = $null; privileges = ''; state = ''; admitted = $false; held = New-Object System.Collections.ArrayList }
     foreach ($e in @($Events)) {
         $text = [string]$e.text
+        # Newest first: an event 5 before the newest verified start was found is newer than it.
+        if (([int]$e.id -eq 5) -and (-not $out.running) -and ($out.held.Count -lt 10) -and $text.StartsWith($Source + ': ', [System.StringComparison]::Ordinal)) {
+            $null = $out.held.Add($text)
+        }
         if (([int]$e.id -eq 1) -and $text.StartsWith($Source + ': ', [System.StringComparison]::Ordinal)) {
             if ($out.state -eq '') { $out.state = $text }
             # The supervisor may append the foreign changes it ignored (BC-2512) and how many earlier state events its budget left out (SG5-F10).
@@ -5771,7 +5777,10 @@ function Get-PerfyHelperRunningProblem {
     except an outside read failure (Test-PerfyEvidenceOutside, HELPER-OUTSIDE) and the records of zeros of the rmsdk
     helper (Test-PerfyEvidenceUnfilled, item 292): the helper started, passed its check and retries, and the state
     is recorded with a note that says what it proves (Get-PerfyHelperRunningDetail). With the driver not running
-    the broker reports DriverNotRunning and starts no helper: no problem, the state is recorded.
+    the broker reports DriverNotRunning and starts no helper: no problem, the state is recorded. Item 473, review
+    R-2: a bus the PawnIO helper holds after the verified start (an event 5 in held) is a problem too, the source
+    staying Running: since item 472 a bus that fails at every start no longer keeps the helper from Running, and the
+    hold is the only trace of it besides its earlier Unavailable states.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -5791,6 +5800,11 @@ function Get-PerfyHelperRunningProblem {
     }
     if ($Evidence.running -and -not ([string]$Evidence.state).StartsWith($source + ': Running', [System.StringComparison]::Ordinal) -and -not (Test-PerfyEvidenceOutside -Evidence $Evidence) -and -not (Test-PerfyEvidenceUnfilled -Evidence $Evidence)) {
         $null = $out.Add('the newest ' + $source + ' state after the verified start is not Running: ' + [string]$Evidence.state)
+    }
+    $held = @(if ($Evidence.Contains('held')) { $Evidence.held | Where-Object { $null -ne $_ } })
+    if ($Evidence.running -and ($held.Count -gt 0)) {
+        $more = if ($held.Count -gt 1) { ' (and ' + ($held.Count - 1).ToString([System.Globalization.CultureInfo]::InvariantCulture) + ' more)' } else { '' }
+        $null = $out.Add('the ' + $source + ' helper holds a bus after the verified start: ' + [string]$held[0] + $more)
     }
     return [string[]]@($out)
 }
@@ -5951,6 +5965,13 @@ function Test-PerfyEvidenceContended {
     return ([string]$Evidence.state).StartsWith($source + ': Unavailable (Contended)', [System.StringComparison]::Ordinal)
 }
 
+# Item 473, review R-2: how long the PawnIO helper's newest Running state must last before a wait ends, so that a bus
+# held after the start is read. A bus whose detection fails at the start is held at its fourth failed cycle after it
+# (MAX_FAILED_CYCLES 5, the start's failure included): the CPU after 4 s, the Super I/O after 8 s, the DIMMs after
+# 20 s (periods 1, 2 and 5 s), and the helper's line that names it follows a quiet second later (RESUME_QUIET), which
+# the broker writes as event 5; 25 s leaves a margin.
+$script:PawnioHoldMilliseconds = 25000
+
 function Wait-PerfyBrokerEvidence {
     <#
     .SYNOPSIS
@@ -5968,7 +5989,9 @@ function Wait-PerfyBrokerEvidence {
     rmsdk state that is a Running one ends the wait only once it was the newest at every poll for -ConfirmMilliseconds
     (2000: two read periods of the helper, whose MIN_PERIOD is 1 s); the wait polls again then, past its timeout too,
     and confirmed says whether it was (Get-PerfyReadingsProof -Confirmed). A record refused meanwhile is the newest
-    state at that poll.
+    state at that poll. Item 473, review R-2: with -Pawnio, a newest PawnIO Running state also ends the wait only
+    once it lasted the helper's hold window ($script:PawnioHoldMilliseconds, 25 s, or -ConfirmMilliseconds when it
+    is passed), past the timeout too, so that the event 5 of a bus held after the start is among the events read.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -5990,10 +6013,17 @@ function Wait-PerfyBrokerEvidence {
     $zerosSeen = $false
     $runningSince = $null
     $confirmed = $false
+    $pawnioSince = $null
+    $pawnioConfirm = if ($PSBoundParameters.ContainsKey('ConfirmMilliseconds')) { $ConfirmMilliseconds } else { $script:PawnioHoldMilliseconds }
     do {
         $events = @(if ($null -ne $Read) { & $Read $Since } else { Get-PerfyBrokerEvent -Since $Since })
         $evidence = Get-PerfyRmsdkEvidence -Events $events
         if ($Pawnio) { $pawnioEvidence = Get-PerfyRmsdkEvidence -Events $events -Source pawnio }
+        # Item 473, review R-2: a newest PawnIO Running state lasts the hold window before the wait ends.
+        $pawnioRunning = $Pawnio -and [bool]$pawnioEvidence.running -and ([string]$pawnioEvidence.state).StartsWith('pawnio: Running', [System.StringComparison]::Ordinal)
+        if (-not $pawnioRunning) { $pawnioSince = $null }
+        elseif ($null -eq $pawnioSince) { $pawnioSince = $sw.Elapsed.TotalMilliseconds }
+        $pawnioHolding = $pawnioRunning -and (($sw.Elapsed.TotalMilliseconds - $pawnioSince) -lt $pawnioConfirm)
         $rmsdkContended = Test-PerfyEvidenceContended -Evidence $evidence
         $pawnioContended = $Pawnio -and (Test-PerfyEvidenceContended -Evidence $pawnioEvidence)
         $zeros = Test-PerfyEvidenceUnfilled -Evidence $evidence
@@ -6008,13 +6038,17 @@ function Wait-PerfyBrokerEvidence {
         elseif ($null -eq $runningSince) { $runningSince = $sw.Elapsed.TotalMilliseconds }
         $confirmed = $running -and (($sw.Elapsed.TotalMilliseconds - $runningSince) -ge $ConfirmMilliseconds)
         $stop = (-not $contended) -and $evidence.running -and $evidence.admitted -and ((-not $Pawnio) -or $pawnioEvidence.running)
-        if ($stop -and ($confirmed -or -not $running)) { break }
-        $confirming = $stop -and $running
+        if ($stop -and ($confirmed -or -not $running) -and -not $pawnioHolding) { break }
+        $confirming = $stop -and ($running -or $pawnioHolding)
         if ((-not $confirming) -and ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds)) {
             if ((-not $contended) -or ($sw.Elapsed.TotalSeconds -ge ($contendedSince + $ContendedSeconds))) { break }
         }
         # DEC-121: one Application-log read takes about 0.2 s, so a 1 s poll ends the wait within 1 s of the events.
-        $pause = if ($confirming) { [Math]::Max(1, [int][Math]::Ceiling($runningSince + $ConfirmMilliseconds - $sw.Elapsed.TotalMilliseconds)) } else { $PollMilliseconds }
+        # While confirming, the next poll comes when the first pending window (rmsdk's, PawnIO's) ends.
+        $left = New-Object System.Collections.ArrayList
+        if ($running -and -not $confirmed) { $null = $left.Add($runningSince + $ConfirmMilliseconds - $sw.Elapsed.TotalMilliseconds) }
+        if ($pawnioHolding) { $null = $left.Add($pawnioSince + $pawnioConfirm - $sw.Elapsed.TotalMilliseconds) }
+        $pause = if ($confirming -and ($left.Count -gt 0)) { [Math]::Max(1, [int][Math]::Ceiling(($left | Measure-Object -Minimum).Minimum)) } else { $PollMilliseconds }
         Start-Sleep -Milliseconds $pause
     } while ($true)
     return [pscustomobject]@{ events = $events; evidence = $evidence; pawnio = $pawnioEvidence; waitedSeconds = [int]$sw.Elapsed.TotalSeconds; contendedSeen = [string[]]@($seen); zerosSeen = $zerosSeen; confirmed = $confirmed }
@@ -6263,7 +6297,10 @@ function Wait-PerfyHelperEvidence {
     proves. Integration follow-up review SR-01: a newest Running state ends the wait only once it was the newest at
     every poll for -ConfirmMilliseconds (2000: two read periods of the rmsdk helper, which reports Running before its
     first read; the PawnIO helper reports it after its first detection cycle, so there the confirmation only takes
-    two seconds), past the timeout too; confirmed says whether it was (Get-PerfyReadingsProof -Confirmed).
+    two seconds), past the timeout too; confirmed says whether it was (Get-PerfyReadingsProof -Confirmed). Item 473,
+    review R-2: for the PawnIO helper the newest Running state must last its hold window instead
+    ($script:PawnioHoldMilliseconds, 25 s, unless -ConfirmMilliseconds is passed), so that the event 5 of a bus that
+    fails at every start, held about 4 to 21 s after the start, is among the events read.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -6279,6 +6316,8 @@ function Wait-PerfyHelperEvidence {
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds', 'ConfirmMilliseconds'
     # Review L2: ValidateSet ignores case, the comparisons downstream do not.
     $Source = $Source.ToLowerInvariant()
+    # Item 473, review R-2: the PawnIO helper's Running lasts its hold window, so that a bus held after the start is read.
+    $confirm = if (($Source -ceq 'pawnio') -and -not $PSBoundParameters.ContainsKey('ConfirmMilliseconds')) { $script:PawnioHoldMilliseconds } else { $ConfirmMilliseconds }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $runningSince = $null
     $confirmed = $false
@@ -6288,10 +6327,10 @@ function Wait-PerfyHelperEvidence {
         $running = [bool]$evidence.running -and ([string]$evidence.state).StartsWith($Source + ': Running', [System.StringComparison]::Ordinal)
         if (-not $running) { $runningSince = $null }
         elseif ($null -eq $runningSince) { $runningSince = $sw.Elapsed.TotalMilliseconds }
-        $confirmed = $running -and (($sw.Elapsed.TotalMilliseconds - $runningSince) -ge $ConfirmMilliseconds)
+        $confirmed = $running -and (($sw.Elapsed.TotalMilliseconds - $runningSince) -ge $confirm)
         if ($confirmed) { break }
         if ((-not $running) -and ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds)) { break }
-        $pause = if ($running) { [Math]::Max(1, [int][Math]::Ceiling($runningSince + $ConfirmMilliseconds - $sw.Elapsed.TotalMilliseconds)) } else { $PollMilliseconds }
+        $pause = if ($running) { [Math]::Max(1, [int][Math]::Ceiling($runningSince + $confirm - $sw.Elapsed.TotalMilliseconds)) } else { $PollMilliseconds }
         Start-Sleep -Milliseconds $pause
     } while ($true)
     $out = [ordered]@{ events = $events }

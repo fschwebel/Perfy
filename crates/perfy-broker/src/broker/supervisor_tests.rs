@@ -620,6 +620,41 @@ fn test_run(machine: &FakeMachine) -> Run {
     }
 }
 
+/// Review of items 472 and 473, R-4: the guards of `Run::bus_held`, called directly (the wire refuses a `Running`
+/// status with a reason, so a helper cannot send one): a held-bus line is one only from the PawnIO source, without a
+/// reason and with code 0; any other status of that shape is not taken (the loop relays it as a plain `Running`) and
+/// writes no event.
+#[test]
+fn a_held_bus_line_is_taken_only_from_pawnio_without_a_reason_or_code() {
+    let line = "ISA bus held: simulated module error";
+    let machine = FakeMachine::default();
+    let mut rmsdk = test_run(&machine);
+    assert!(!rmsdk.bus_held(&Status::new(State::Running, None, 0, line)));
+    let mut pawnio = test_run(&machine);
+    pawnio.source = Source::Pawnio;
+    let with_reason = Status {
+        state: State::Running,
+        reason: Some(ReasonCode::Transient),
+        code: 0,
+        detail: line.to_owned(),
+    };
+    assert!(!pawnio.bus_held(&with_reason));
+    assert!(!pawnio.bus_held(&Status::new(State::Running, None, 7, line)));
+    assert!(
+        machine.lock().infos.is_empty(),
+        "{:?}",
+        machine.lock().infos
+    );
+    assert!(pawnio.bus_held(&Status::new(State::Running, None, 0, line)));
+    assert_eq!(
+        machine.lock().infos,
+        [
+            "#5 pawnio: the ISA bus (Super I/O) is held after 5 failed cycles in a row, until the next start or \
+             resume: simulated module error"
+        ]
+    );
+}
+
 /// N1r2b-L02: drops spread over a long run (one a second for an hour, the noise of supervisor stalls) never end
 /// it; only a sustained flood does.
 #[test]

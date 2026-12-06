@@ -142,6 +142,10 @@ pub const TCTL_UNFILLED_LIMIT: u32 = 30;
 /// again; a bus that still fails at its detection there counts that as its first failed cycle while the others
 /// read (item 472, R452-F6), so it is held again after this many failures in a row.
 pub const MAX_FAILED_CYCLES: u32 = 5;
+// Review of items 472 and 473, R-5: `start` ignores what `Devices::fail` returns, because a start's failed detection,
+// one failure after the counts are cleared, never holds a bus. That holds only while the limit is at least 2: at 1,
+// the start would hold the bus (its device absent) without the loop's handling of a hold, such as its held-bus line.
+const _: () = assert!(MAX_FAILED_CYCLES >= 2);
 /// Module audit while sampling (SG3A-F06).
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
 /// How often the helper looks for a command while it waits.
