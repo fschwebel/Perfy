@@ -306,7 +306,7 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
 | `C:\ProgramData\Perfy\` | `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<Perfy SID>)` (service: read and traverse on the root only); owner: the creating token's default, SYSTEM or Administrators, both accepted | installer custom action, never MSI tables |
 | `C:\ProgramData\Perfy\data\`, `…\logs\` | `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<Perfy SID>)` (modify, without WRITE_DAC or WRITE_OWNER; no read ACE of the root); owner as the root | same |
 | `C:\ProgramData\Perfy\config.toml` | `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;<Perfy SID>)` (service: read); owner SYSTEM or Administrators | same |
-| `HKLM\SOFTWARE\Perfy` | write: SYSTEM and Administrators only *(exact key layout fixed at M3b)* | custom action: READER_SID, RMSDK_DIR, PAWNIO_DIR; subkey `Setup` holds the rollback journal |
+| `HKLM\SOFTWARE\Perfy` | write: SYSTEM and Administrators only *(exact key layout fixed at M3b)* | custom action: READER_SID, RMSDK_DIR, PAWNIO_DIR; subkey `Setup` holds the rollback journal; the broker writes `RmsdkDisabled` and `PawnioDisabled` (its safety stops), which a real uninstall keeps since 484 (R475-F4): its commit deletes every other value and subkey, and the key only when neither mark is there |
 | `C:\ProgramData\PerfyAdmin-<UTC>-<random>` | `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | staged admin bootstrap (§7.7) |
 
 `<Perfy SID>` is the service SID of §3.1. The SQLite database and its WAL live in `data\` ([storage.md](storage.md)),

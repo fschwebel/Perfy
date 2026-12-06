@@ -446,6 +446,17 @@ try {
     }
     Assert-That (@(Get-PerfyRemovedStateProblem -State $removed).Count -eq 0) 'an uninstall keeping data passes'
     Assert-That (@(Get-PerfyRemovedStateProblem -State $removed -Purged).Count -eq 1) 'a data root left after a purge is reported'
+    # 484 (R475-F4): a key holding only the broker's safety marks is what a real uninstall leaves; anything
+    # else in it is a leftover.
+    $removed.perfyKey = [ordered]@{ values = [string[]]@('RmsdkDisabled', 'PawnioDisabled'); subkeys = [string[]]@() }
+    Assert-That (@(Get-PerfyRemovedStateProblem -State $removed).Count -eq 0) 'a key holding only the safety marks passes'
+    $removed.perfyKey = [ordered]@{ values = [string[]]@('RmsdkDisabled', 'ReaderSid'); subkeys = [string[]]@() }
+    Assert-That ((@(Get-PerfyRemovedStateProblem -State $removed) -join ';') -ceq 'HKLM\SOFTWARE\Perfy remains') 'another value beside a mark is reported'
+    $removed.perfyKey = [ordered]@{ values = [string[]]@('PawnioDisabled'); subkeys = [string[]]@('Setup') }
+    Assert-That ((@(Get-PerfyRemovedStateProblem -State $removed) -join ';') -ceq 'HKLM\SOFTWARE\Perfy remains') 'a journal left beside a mark is reported'
+    $removed.perfyKey = [ordered]@{ values = [string[]]@(); subkeys = [string[]]@() }
+    Assert-That ((@(Get-PerfyRemovedStateProblem -State $removed) -join ';') -ceq 'HKLM\SOFTWARE\Perfy remains') 'an empty key is reported'
+    $removed.perfyKey = $null
     $removed.memberships['S-1-5-32-558'] = & $member $true
     $removed.runValue = 'x'
     Assert-That (@(Get-PerfyRemovedStateProblem -State $removed).Count -eq 2) 'a left membership and Run value are reported'

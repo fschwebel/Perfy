@@ -44,6 +44,10 @@ pub const RMSDK_DIR: &str = r"C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin"
 /// The broker's PawnIO folder setting in `HKLM\SOFTWARE\Perfy` (`broker/settings.rs` reads it through the checked
 /// key handle; `REG_SZ`), written by `PerfyBrokerOn` from the property `PAWNIO_DIR` (M9.12, DEC-105).
 pub const PAWNIO_DIR_VALUE: &str = "PawnioDir";
+/// The broker's safety marks (`broker::settings::RMSDK_DISABLED_VALUE` and `PAWNIO_DISABLED_VALUE`): kept "until an
+/// administrator deletes the value", by a feature removal and, since 484 (R475-F4), by a real uninstall, which
+/// deletes every other value and subkey of [`PERFY_KEY`] and the key only when no mark remains.
+pub const SAFETY_MARKS: [&str; 2] = ["RmsdkDisabled", "PawnioDisabled"];
 /// The only value `PAWNIO_DIR` may have: the folder where the user installed PawnIO 2.2.0, as pinned in
 /// `perfy-broker` `broker::pins` and recorded in docs/security/dependencies.md §11.2. Unlike `RMSDK_DIR` the
 /// property is optional: without it the broker runs without PawnIO.

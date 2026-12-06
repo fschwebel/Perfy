@@ -871,15 +871,52 @@ fn purge_quarantines(ctx: &Ctx) {
     }
 }
 
-/// Commit: clears the journal; after a real uninstall (`remove=1`) deletes `HKLM\SOFTWARE\Perfy`.
+/// Commit: clears the journal; after a real uninstall (`remove=1`) deletes `HKLM\SOFTWARE\Perfy`, except the
+/// broker's safety marks ([`remove_key_keeping_marks`]).
 pub fn commit(ctx: &Ctx, text: &str) -> Result<(), String> {
     let d = data::parse(text, &["remove"])?;
-    let result = match d.get("remove") {
-        "1" => regsetup::delete_tree(ctx.hive, &ctx.perfy_key).map(|_| ()),
-        "0" => regsetup::delete_tree(ctx.hive, &ctx.setup_key()).map(|_| ()),
-        other => return Err(format!("CustomActionData remove={other:?}")),
+    match d.get("remove") {
+        "1" => remove_key_keeping_marks(ctx),
+        "0" => regsetup::delete_tree(ctx.hive, &ctx.setup_key())
+            .map(|_| ())
+            .map_err(err),
+        other => Err(format!("CustomActionData remove={other:?}")),
+    }
+}
+
+/// 484 (R475-F4, decided 2026-12-06): `RmsdkDisabled` and `PawnioDisabled` ([`plan::SAFETY_MARKS`]) record that the
+/// broker stopped a source after a side effect, and stay "until an administrator deletes the value"; a feature
+/// removal keeps them, and an uninstall followed by a reinstall cleared them, so the source ran again without an
+/// administrator's action. Without a mark the whole key goes, as before; with one, every other value and every
+/// subkey (the `Setup` journal) are deleted and the key stays with its marks and its admin-only descriptor.
+fn remove_key_keeping_marks(ctx: &Ctx) -> Result<(), String> {
+    let Some(key) = regsetup::open_key(ctx.hive, &ctx.perfy_key).map_err(err)? else {
+        return Ok(());
     };
-    result.map_err(err)
+    let names = regsetup::value_names(&key).map_err(err)?;
+    let kept: Vec<&String> = names
+        .iter()
+        .filter(|n| plan::SAFETY_MARKS.iter().any(|m| n.eq_ignore_ascii_case(m)))
+        .collect();
+    if kept.is_empty() {
+        drop(key);
+        return regsetup::delete_tree(ctx.hive, &ctx.perfy_key)
+            .map(|_| ())
+            .map_err(err);
+    }
+    for name in names.iter().filter(|n| !kept.contains(n)) {
+        regsetup::delete_value(&key, name).map_err(err)?;
+    }
+    for sub in regsetup::subkey_names(&key).map_err(err)? {
+        regsetup::delete_tree(ctx.hive, &format!("{}\\{sub}", ctx.perfy_key)).map_err(err)?;
+    }
+    let kept: Vec<&str> = kept.iter().map(|n| n.as_str()).collect();
+    ctx.log(&format!(
+        "kept HKLM\\{} with {} only: the broker's safety marks stay until an administrator deletes them",
+        ctx.perfy_key,
+        kept.join(" and ")
+    ));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2487,6 +2524,81 @@ mod tests {
         let log = |_: &str| {};
         let c = ctx(&s, &sys, &names, &log);
         assert!(unconfigure(&c, "").unwrap_err().contains(ADMINISTRATORS));
+    }
+
+    /// Regression (484, R475-F4): a real uninstall keeps the broker's safety marks (`RmsdkDisabled`,
+    /// `PawnioDisabled`) and deletes every other value and the `Setup` journal; a reinstall finds the marks. Before,
+    /// the commit deleted the whole key, so the stopped source ran again after a reinstall. Without a mark the key
+    /// goes as before.
+    #[test]
+    fn a_real_uninstall_keeps_the_safety_marks_and_nothing_else() {
+        for marks in [
+            &["RmsdkDisabled"][..],
+            &["RmsdkDisabled", "PawnioDisabled"][..],
+            &[][..],
+        ] {
+            let s = Scratch::new("uninstall-marks");
+            let sys = Fake::installed();
+            let names = FixedNames(RefCell::new(0));
+            let log = |_: &str| {};
+            let c = ctx(&s, &sys, &names, &log);
+            configure(&c, &configure_data(&s, READER)).unwrap();
+            broker_on(&c, &format!("v=1;rmsdk={SDK};pawnio={PAWNIO}")).unwrap();
+            commit(&c, "v=1;remove=0").unwrap();
+            let key = regsetup::open_key(c.hive, &c.perfy_key).unwrap().unwrap();
+            for mark in marks {
+                regsetup::set_string(&key, mark, "the SDK changed a service").unwrap();
+            }
+            regsetup::set_string(&key, "LeftByAnotherVersion", "x").unwrap();
+            drop(key);
+            unconfigure(&c, "").unwrap();
+            commit(&c, "v=1;remove=1").unwrap();
+            if marks.is_empty() {
+                assert!(regsetup::open_key(c.hive, &c.perfy_key).unwrap().is_none());
+                continue;
+            }
+            let mut want: Vec<String> = marks.iter().map(|m| (*m).to_owned()).collect();
+            want.sort();
+            let mut got = key_contents(&c);
+            got.sort();
+            assert_eq!(got, want, "{marks:?}");
+            // The next install keeps them.
+            configure(&c, &configure_data(&s, READER)).unwrap();
+            commit(&c, "v=1;remove=0").unwrap();
+            for mark in marks {
+                assert!(
+                    regsetup::read_strings(c.hive, &c.perfy_key, mark)
+                        .unwrap()
+                        .is_some(),
+                    "{mark}"
+                );
+            }
+        }
+    }
+
+    /// The marks are the broker's own value names.
+    #[test]
+    fn the_safety_marks_are_the_brokers_values() {
+        let settings = include_str!("../broker/settings.rs");
+        for (constant, name) in [
+            ("RMSDK_DISABLED_VALUE", plan::SAFETY_MARKS[0]),
+            ("PAWNIO_DISABLED_VALUE", plan::SAFETY_MARKS[1]),
+        ] {
+            let line = format!("pub const {constant}: &str = \"{name}\";");
+            assert!(settings.contains(&line), "{line}");
+        }
+    }
+
+    /// 484: the staged removal checks (`Get-PerfyRemovedStateProblem`) accept a key holding exactly these marks.
+    #[test]
+    fn the_safety_marks_are_kept_by_the_admin_checks() {
+        let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+        let line = format!(
+            "$script:PerfySafetyMarks = @('{}', '{}')",
+            plan::SAFETY_MARKS[0],
+            plan::SAFETY_MARKS[1]
+        );
+        assert!(module.contains(&line), "{line}");
     }
 
     /// Regression (R475-F8): the uninstall's custom actions remove the broker's helper copy and a temporary file of

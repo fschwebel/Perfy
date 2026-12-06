@@ -185,6 +185,86 @@ pub fn delete_value(key: &WriteKey, name: &str) -> Result<bool> {
     }
 }
 
+/// Most names [`value_names`] and [`subkey_names`] return: Perfy's key holds a handful; more is refused.
+pub const MAX_NAMES: u32 = 1024;
+/// The longest value name the registry stores, in UTF-16 units (16383, with room for the NUL).
+const VALUE_NAME_UNITS: usize = 16_384;
+/// The longest key name the registry stores, in UTF-16 units (255, with room for the NUL).
+const KEY_NAME_UNITS: usize = 256;
+/// `ERROR_NO_MORE_ITEMS`.
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// The names of the values of `key`, the default value as an empty name (R475-F4: what a real uninstall deletes
+/// while it keeps the broker's safety marks). More than [`MAX_NAMES`] is an error.
+pub fn value_names(key: &WriteKey) -> Result<Vec<String>> {
+    enum_names(VALUE_NAME_UNITS, "RegEnumValueW", |index, buf, len| {
+        // SAFETY: the key is open; `buf` is writable for `*len` units; type and data are not asked for.
+        unsafe {
+            windows_sys::Win32::System::Registry::RegEnumValueW(
+                key.0,
+                index,
+                buf,
+                len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    })
+}
+
+/// The names of the subkeys of `key`. More than [`MAX_NAMES`] is an error.
+pub fn subkey_names(key: &WriteKey) -> Result<Vec<String>> {
+    enum_names(KEY_NAME_UNITS, "RegEnumKeyExW", |index, buf, len| {
+        // SAFETY: the key is open; `buf` is writable for `*len` units; class and time are not asked for.
+        unsafe {
+            windows_sys::Win32::System::Registry::RegEnumKeyExW(
+                key.0,
+                index,
+                buf,
+                len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    })
+}
+
+/// Calls `call(index, buffer, units)` for index 0, 1, ... until `ERROR_NO_MORE_ITEMS`; each success gives the
+/// name of `units` UTF-16 units the call wrote into the buffer.
+fn enum_names(
+    units: usize,
+    api: &'static str,
+    call: impl Fn(u32, *mut u16, *mut u32) -> u32,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u16; units];
+    for index in 0..=MAX_NAMES {
+        let mut len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        match call(index, buf.as_mut_ptr(), &mut len) {
+            ERROR_SUCCESS => {}
+            ERROR_NO_MORE_ITEMS => return Ok(out),
+            other => return Err(Error::win32(api, other)),
+        }
+        if index == MAX_NAMES {
+            break;
+        }
+        let written = usize::try_from(len).unwrap_or(usize::MAX);
+        let name = buf.get(..written).ok_or(Error::Malformed {
+            api,
+            what: "a name longer than its buffer",
+        })?;
+        out.push(String::from_utf16_lossy(name));
+    }
+    Err(Error::Malformed {
+        api,
+        what: "more names than a Perfy key holds",
+    })
+}
+
 /// Deletes `hive\subkey` with every subkey and value; `Ok(false)` when it did not exist.
 pub fn delete_tree(hive: Hive, subkey: &str) -> Result<bool> {
     let Some(parent_path) = subkey.rsplit_once('\\') else {
@@ -338,6 +418,37 @@ mod tests {
             "Software\\perfy-test-{label}-{}-{nanos}",
             std::process::id()
         )
+    }
+
+    /// R475-F4: the value and subkey names of a key, the default value as an empty name, a long name whole; an
+    /// empty key gives none.
+    #[test]
+    fn os_value_and_subkey_names_are_enumerated() {
+        let path = test_key("names");
+        let user = crate::token::process_user_sid().unwrap();
+        let sddl = format!("D:P(A;CI;KA;;;{user})(A;CI;KA;;;S-1-5-18)");
+        let key = create_key(Hive::CurrentUser, &path, &sddl).unwrap();
+        assert!(value_names(&key).unwrap().is_empty());
+        assert!(subkey_names(&key).unwrap().is_empty());
+        let long = "V".repeat(300);
+        for name in ["RmsdkDisabled", "", long.as_str(), "Caf\u{e9}"] {
+            set_string(&key, name, "x").unwrap();
+        }
+        let sub = create_key(Hive::CurrentUser, &format!("{path}\\Setup"), &sddl).unwrap();
+        drop(sub);
+        let mut values = value_names(&key).unwrap();
+        values.sort();
+        let mut want = vec![
+            String::new(),
+            "Caf\u{e9}".to_owned(),
+            "RmsdkDisabled".to_owned(),
+            long.clone(),
+        ];
+        want.sort();
+        assert_eq!(values, want);
+        assert_eq!(subkey_names(&key).unwrap(), ["Setup"]);
+        drop(key);
+        assert!(delete_tree(Hive::CurrentUser, &path).unwrap());
     }
 
     #[test]

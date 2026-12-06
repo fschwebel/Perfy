@@ -238,8 +238,13 @@ bootstrap into an elevated `pwsh -NoProfile` window:
 
 | Step | Removes | Keeps |
 |---|---|---|
-| `cargo xtask stage msi-uninstall` | the services, group memberships, `HKLM\SOFTWARE\Perfy`, the Run value, the event sources, `C:\Program Files\Perfy` | `C:\ProgramData\Perfy` (data, logs, configuration) |
+| `cargo xtask stage msi-uninstall` | the services, group memberships, `HKLM\SOFTWARE\Perfy` (but see below), the Run value, the event sources, `C:\Program Files\Perfy` | `C:\ProgramData\Perfy` (data, logs, configuration) |
 | `cargo xtask stage msi-uninstall-purge` | the same and `C:\ProgramData\Perfy` | nothing of the machine-wide install |
+
+Every removal (Settings, Modify's Remove, both steps) keeps the hardware sensors service's safety stops (484):
+when the service stopped the SDK or PawnIO source after a side effect (`RmsdkDisabled`, `PawnioDisabled` in
+`HKLM\SOFTWARE\Perfy`), the key stays with those values only, so a reinstall does not run that source again until an
+administrator deletes the value (§4). Without a stop the key is removed.
 
 Both steps keep the per-user files: the window's preferences `%APPDATA%\Perfy\ui.toml` and the agent's logs in
 `%LOCALAPPDATA%\Perfy\logs`. Delete them by hand if needed. The Ryzen Master SDK and PawnIO are separate products;

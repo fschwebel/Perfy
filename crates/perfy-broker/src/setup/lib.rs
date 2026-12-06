@@ -13,7 +13,7 @@
 //! | `PerfyBrokerOff` / `...Rollback` | deferred / rollback | `RmsdkDir` and `PawnioDir` removed (admin feature change); the helper-image leftovers removed (R475-F8) |
 //! | `PerfyUnconfigure` / `...Rollback` | deferred / rollback | memberships and reader removed; the helper-image leftovers removed (R475-F8) |
 //! | `PerfyPurge` | commit | trusted data tree and trusted quarantine folders deleted (`PERFY_PURGE=1`); a tree kept fails it (R475-F2) |
-//! | `PerfyCommit` | commit | journal cleared; key deleted after a real uninstall |
+//! | `PerfyCommit` | commit | journal cleared; key deleted after a real uninstall, except the broker's safety marks (484) |
 //!
 //! Code rules (SG2-33, SG2-34): the only input is `CustomActionData` (bounded and parsed strictly, `data`)
 //! and the run mode, which must be the one the export is written for; no environment variable, current

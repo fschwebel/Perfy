@@ -3725,6 +3725,9 @@ $script:PerfyAgentStartArguments = '--supervise --replace'
 $script:PerfyEventSourceKey = 'SYSTEM\CurrentControlSet\Services\EventLog\Application\Perfy'
 $script:PerfyRunKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $script:PerfyKey = 'SOFTWARE\Perfy'
+# 484 (R475-F4): the broker's safety marks, which a real uninstall keeps in HKLM\SOFTWARE\Perfy (perfy-broker
+# setup::plan::SAFETY_MARKS, tied by its test the_safety_marks_are_kept_by_the_admin_checks).
+$script:PerfySafetyMarks = @('RmsdkDisabled', 'PawnioDisabled')
 # The design strings (setup/plan.rs SERVICE_SDDL and key_sddl, perfy_model::datatree); MsiStep.Tests.ps1 pins
 # them to the same literals as the Rust tests (BC-72).
 $script:PerfyServiceDacl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;S-1-5-18)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;S-1-5-32-544)(A;;CCLCLORC;;;S-1-5-4)(A;;CCLCLORC;;;S-1-5-6)'
@@ -4853,7 +4856,8 @@ function Get-PerfyRemovedStateProblem {
     <#
     .SYNOPSIS
     Problems of a machine state after an uninstall (SG2-53, MSI-T12/T13, SG6-06): no Perfy service, no membership of
-    the service SID, no HKLM\SOFTWARE\Perfy (reader setting and setup journal included), Run value, event source
+    the service SID, no HKLM\SOFTWARE\Perfy (reader setting and setup journal included; 484: a key holding only
+    the broker's safety marks RmsdkDisabled or PawnioDisabled is the uninstall's design), Run value, event source
     (Perfy or PerfyBroker), install folder or product; no Exploit-protection entry of a Perfy image, Perfy. pipe,
     Perfy_PM ETW session, Add/Remove Programs entry, registered or left cached package, or staging folder older than
     the 7 days a staged run keeps them (SG6D-F06); the data root kept, or gone after a purge. R474-F2: the staging
@@ -4875,7 +4879,13 @@ function Get-PerfyRemovedStateProblem {
     foreach ($g in $State.memberships.Keys) {
         if ([bool]$State.memberships[$g].member) { $null = $out.Add('the service SID is still a member of ' + $g) }
     }
-    if ($null -ne $State.perfyKey) { $null = $out.Add('HKLM\SOFTWARE\Perfy remains') }
+    if ($null -ne $State.perfyKey) {
+        $values = @($State.perfyKey['values'])
+        $others = @($values | Where-Object { $script:PerfySafetyMarks -notcontains $_ })
+        if (($values.Count -eq 0) -or ($others.Count -ne 0) -or (@($State.perfyKey['subkeys']).Count -ne 0)) {
+            $null = $out.Add('HKLM\SOFTWARE\Perfy remains')
+        }
+    }
     if ($null -ne $State.runValue) { $null = $out.Add('the Run value remains') }
     if ($null -ne $State.eventSource) { $null = $out.Add('the event source remains') }
     if ($State.Contains('brokerEventSource') -and ($null -ne $State.brokerEventSource)) { $null = $out.Add('the PerfyBroker event source remains') }
