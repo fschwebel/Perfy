@@ -4404,6 +4404,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `cards::tests::shown_and_other_processes_add_up_to_the_process_count`.
 - **Instances**:
   - 2026-10-09: the Now process table (fixed).
+  - 2026-12-06 (item 455, review 447 B2-02): X.gpucooling divided the seconds of the GPU `thermal` tag, set at
+    the temperature limit busy or not, by the GPU's busy seconds: "100 % of the 1.0 h it was busy", "3.0 h of
+    1.0 h" (fixed: of the workloads' time; `the_limit_time_is_a_share_of_the_activity_not_of_the_busy_time`).
 
 ### BC-390 Classifier codes and Debug forms in text written for users
 

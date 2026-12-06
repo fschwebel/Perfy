@@ -1811,9 +1811,11 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   specification (AMD's statement on the RX 5700 series, as reported by Tom's Hardware and PC Gamer in 2019; source S25
   of the coverage catalogue), and NVIDIA's driver keeps the GPU below its maximum operating temperature by lowering
   its clocks (SW Thermal Slowdown, NVML API Reference, `nvmlClocksEventReasons`, R550, read 2026-11-23). So the
-  `thermal` tag on ≥ 20 % [P] (`GPU_COOLING_SHARE`) of the busy time gives an information item, "Graphics card at its
-  temperature limit": "The graphics card ran at its temperature limit in 50 % of the 3.3 h it was busy (by workload:
-  gaming 100 %): at the limit it runs at the clock its cooling allows, which is how it is designed to work.", the
+  `thermal` tag on ≥ 20 % [P] (`GPU_COOLING_SHARE`) of the workloads' time gives an information item, "Graphics card at
+  its temperature limit": "The graphics card ran at its temperature limit in 42 % of 4.0 h of activity (by workload:
+  gaming 100 %): at the limit it runs at the clock its cooling allows, which is how it is designed to work." (item
+  455: of the workloads' time, since the tag is set at the limit whether the card is busy or not; the share was of the
+  busy time, which a capped game's limit time could exceed), the
   vendor's statement as a note, its confidence the label class with 3 days of 10 min, else Low. The hotspot 30 °C
   [P] (`tags::GPU_HOT_GAP_C`) or more above the edge temperature at the limit (`gpu_hot_gap`) is stated, not judged:
   no card maker gives a limit for that difference (an AMD employee's forum reply on the RX 7900 XTX reports, quoted by

@@ -110,6 +110,32 @@ fn gaming(n: i64, card: &str, tags: &[(Tag, u64)]) -> WorkloadTelemetry {
 
 // --- G-05: the graphics card's cooling ---------------------------------------------------------------------------
 
+/// Item 455 (review 447, B2-02): a card at its limit while not fully busy (a capped game runs it hot below full load)
+/// has more limit seconds than busy seconds; the share is of the workloads' time, so it stays at or below 100 % and
+/// the evidence never reads "3.3 h of 1.1 h".
+#[test]
+fn the_limit_time_is_a_share_of_the_activity_not_of_the_busy_time() {
+    let inv = card_inventory(AMD_CARD);
+    let days: Vec<DayAggregate> = (0..4)
+        .map(|d| gpu_day(Workload::Game, d, AMD_CARD, 1000, &[(Tag::Thermal, 3000)]))
+        .collect();
+    let a = run(&telemetry(days), Some(&inv));
+    let i = find(&a, RuleKey::CrossGpuCooling).expect("X.gpucooling");
+    assert!(
+        i.summary.starts_with(
+            "The graphics card ran at its temperature limit in 83 % of 4.0 h of activity"
+        ),
+        "{}",
+        i.summary
+    );
+    assert!(
+        i.evidence.iter().any(|e| e.value
+            == "at its temperature limit 3.3 h of 4.0 h of activity, the card busy for 1.1 h"),
+        "{:?}",
+        i.evidence
+    );
+}
+
 /// G-05 (S25): a card at its temperature limit is designed behaviour: information with the vendor's statement, no
 /// step. AMD states that a 110 °C junction temperature is within specification, so no text calls it a fault.
 #[test]
@@ -122,7 +148,7 @@ fn a_card_at_its_temperature_limit_is_information_with_the_vendors_statement() {
     assert_eq!(i.title(), "Graphics card at its temperature limit");
     assert!(
         i.summary.starts_with(
-            "The graphics card ran at its temperature limit in 50 % of the 3.3 h it was busy (by workload: gaming \
+            "The graphics card ran at its temperature limit in 42 % of 4.0 h of activity (by workload: gaming \
              100 %): at the limit it runs at the clock its cooling allows, which is how it is designed to work."
         ),
         "{}",

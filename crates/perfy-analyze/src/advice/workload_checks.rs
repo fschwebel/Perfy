@@ -38,8 +38,8 @@
 
 use super::*;
 
-/// X.gpucooling: the card's temperature-limit time from which the information item is given, a share of the time the
-/// card was busy (X.cooling's [`THERMAL_SHARE`] for the processor) [P].
+/// X.gpucooling: the card's temperature-limit time from which the information item is given, a share of the workloads'
+/// time (X.cooling's [`THERMAL_SHARE`] for the processor; item 455: of the busy time before) [P].
 pub const GPU_COOLING_SHARE: f64 = THERMAL_SHARE;
 /// X.gpucooling: the seconds of a fault (HW Thermal Slowdown, a stopped fan at the temperature limit) over the window,
 /// and per day on [`GPU_FAULT_DAYS`] days for advice, X.vrm's thresholds for a signal that no design explains [P].
@@ -100,7 +100,7 @@ fn busiest_vendor(
 
 /// G-05: the graphics card's cooling. A fan stopped at the temperature limit, or HW Thermal Slowdown, on
 /// [`GPU_FAULT_SECONDS`] or more gives advice with a card maker's steps (an early signal below [`GPU_FAULT_DAYS`] days
-/// of [`GPU_FAULT_DAY_SECONDS`]); otherwise the temperature-limit time from [`GPU_COOLING_SHARE`] of the busy time is
+/// of [`GPU_FAULT_DAY_SECONDS`]); otherwise the temperature-limit time from [`GPU_COOLING_SHARE`] of the workloads' time is
 /// information.
 pub(super) fn gpu_cooling(
     ctx: &Ctx<'_>,
@@ -116,25 +116,25 @@ pub(super) fn gpu_cooling(
     let gap = total(aggs, |a| a.tag_seconds(Tag::GpuHotGap));
     let fan_fault = fan >= GPU_FAULT_SECONDS;
     let hw_fault = hw >= GPU_FAULT_SECONDS;
-    let share = if busy == 0 {
+    // Item 455 (review 447, B2-02): the `thermal` tag is set at the limit whether the card is busy or not (a capped
+    // game runs it hot below full load), so its seconds can exceed the busy ones ("100 % of the 1.0 h it was busy",
+    // "3.0 h of 1.0 h"); the share is of the workloads' time, which holds them.
+    let time = total(aggs, |a| a.seconds);
+    let share = if time == 0 {
         0.0
     } else {
-        (thermal as f64 / busy as f64).min(1.0)
+        (thermal as f64 / time as f64).min(1.0)
     };
-    let at_limit = busy > 0 && thermal > 0 && share >= GPU_COOLING_SHARE;
+    let at_limit = time > 0 && thermal > 0 && share >= GPU_COOLING_SHARE;
     if !(fan_fault || hw_fault || at_limit) {
         return;
     }
     let laptop = super::super::rules::is_laptop(ctx.inv());
     let vendor = busiest_vendor(ctx, aggs);
     let fault = fan_fault || hw_fault;
-    // The share of the item: of the busy time (of the workloads' time without a busy reading), the larger of the fault
-    // seconds and the temperature-limit seconds.
-    let base = if busy > 0 {
-        busy
-    } else {
-        total(aggs, |a| a.seconds)
-    };
+    // The share of the item: of the workloads' time (item 455), the larger of the fault seconds and the
+    // temperature-limit seconds.
+    let base = time;
     let item_share = if base == 0 {
         0.0
     } else {
@@ -169,10 +169,10 @@ pub(super) fn gpu_cooling(
         )
     } else {
         format!(
-            "The graphics card ran at its temperature limit in {} of the {} it was busy{during}: at the limit it runs \
-             at the clock its cooling allows, which is how it is designed to work.",
+            "The graphics card ran at its temperature limit in {} of {} of activity{during}: at the limit it runs at \
+             the clock its cooling allows, which is how it is designed to work.",
             words::pct(share),
-            words::duration(busy)
+            words::duration(time)
         )
     };
     let mut item = TelemetryItem::new(RuleKey::CrossGpuCooling, None, item_share, summary);
@@ -184,8 +184,9 @@ pub(super) fn gpu_cooling(
     item.evidence.push(ev(
         "label.tags",
         format!(
-            "at its temperature limit {} of {} with the card busy",
+            "at its temperature limit {} of {} of activity, the card busy for {}",
             words::duration(thermal),
+            words::duration(time),
             words::duration(busy)
         ),
     ));
