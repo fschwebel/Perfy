@@ -17227,3 +17227,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   display (already kept, item 223); the GPU part during the D3DKMT settle time (kept, section 5.3 of
   sensors.md); the GPU facts removed once on 2026-11-21 with `gpu.count` unchanged and no `gpu.error`, a
   different path, not determined (row 471).
+
+### BC-3262 One unit counted on both sides of a comparison
+
+- **Class**: two sets are each filled by an overlap query ("the units that overlap this window"), so an item that
+  overlaps both windows belongs to both sets, and a comparison of the two sets compares that item with itself.
+- **Seen in**: item 453 (decision of review 447, C2-02, 2026-12-06): Compare took the workload sessions
+  overlapping each window, so a session across the boundary of a change, or in the overlap of two windows, was a
+  unit of both sides with the same numbers (a 3 h game around an annotation compared with itself).
+- **Search**: `rg -n "overlapping|overlaps" crates --type rust` where two windows or two periods are compared or
+  summed: can one item fall in both, and is it then counted twice?
+- **Prevention**: `compare_cmd::compare` leaves a unit whose time falls in both windows (`in_both`) out of both
+  sides and names it in a "not checked" line (`left_out_line`); runs, assigned by their stop mark, follow the
+  same rule when they start before the boundary.
+- **Regression test**: `perfy-collector` `compare_cmd::tests`
+  `a_unit_across_the_boundary_is_left_out_of_both_sides`, `several_units_left_out_are_counted_and_three_named`.
+- **Instances**: 2026-12-06 (item 453): `compare_cmd::compare` (fixed). Checked, not affected: the other readers
+  of the sessions (the timeline, the Sessions page, Advice's workload window) each read one window and compare
+  no two.

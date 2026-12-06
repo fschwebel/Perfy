@@ -3,7 +3,10 @@
 //!
 //! - Units: with a label, the `perfy run` runs of that label (a stop mark with its result, paired with the
 //!   latest start mark of the same label before it; without one the run starts `wall time` before its stop);
-//!   otherwise the workload sessions overlapping the window, of one workload when one is given.
+//!   otherwise the workload sessions overlapping the window, of one workload when one is given. A unit whose time
+//!   falls in both windows (a session or a run across the boundary of a change, or in the overlap of two windows)
+//!   cannot tell one side from the other: it is left out of both and named in a "not checked" line (item 453;
+//!   it was a unit of both sides with the same numbers, so a long game around a change compared with itself).
 //! - Per unit: the session's frame rates (GAME), the run's wall and CPU times, the unit length, and the means
 //!   of `cpu.tctl`, the discrete GPU's `gpu.temp` and `cpu.power.package` over the unit; its limiter seconds
 //!   and coverage from the per-second records (labelled seconds over the unit's length) and its classifier
@@ -600,6 +603,57 @@ fn units(
     Ok(units)
 }
 
+/// Item 453 (review 447, C2-02): whether `u`'s time falls in both windows.
+fn in_both(u: &Unit, a: (Timestamp, Timestamp), b: (Timestamp, Timestamp)) -> bool {
+    let overlaps = |(from, to): (Timestamp, Timestamp)| u.start < to && u.end > from;
+    overlaps(a) && overlaps(b)
+}
+
+/// Item 453: the "not checked" line that names the units left out of both sides (`None` without one): "the
+/// Gaming session of 3.0 h that spans both windows, left out of both sides", or for several "2 sessions that
+/// span both windows (Gaming 3.0 h, Compiling 5 min), left out of both sides" (at most three named).
+fn left_out_line(units: &[Unit]) -> Option<String> {
+    const NAMED: usize = 3;
+    let first = units.first()?;
+    let runs = first.label.is_some();
+    let span = |u: &Unit| {
+        perfy_analyze::advice::words::duration(
+            u64::try_from(u.end.micros().saturating_sub(u.start.micros()) / SECOND_US).unwrap_or(0),
+        )
+    };
+    let name = |u: &Unit| match u.workload {
+        Some(w) if !runs => format!(
+            "{} {}",
+            perfy_analyze::advice::words::workload_name(w),
+            span(u)
+        ),
+        _ => span(u),
+    };
+    if let [one] = units {
+        let what = match one.workload {
+            Some(w) if !runs => {
+                format!("{} session", perfy_analyze::advice::words::workload_name(w))
+            }
+            _ if runs => "run".to_owned(),
+            _ => "session".to_owned(),
+        };
+        return Some(format!(
+            "the {what} of {} that spans both windows, left out of both sides",
+            span(one)
+        ));
+    }
+    let mut named: Vec<String> = units.iter().take(NAMED).map(name).collect();
+    if units.len() > NAMED {
+        named.push(format!("and {} more", units.len() - NAMED));
+    }
+    Some(format!(
+        "{} {} that span both windows ({}), left out of both sides",
+        units.len(),
+        if runs { "runs" } else { "sessions" },
+        named.join(", ")
+    ))
+}
+
 fn side(
     view: &StoreView,
     labels: (&Names, &Sources<'_>),
@@ -649,7 +703,19 @@ pub fn compare(
         .unwrap_or_default();
     let label_names = Names::from_facts(facts.clone(), &entries);
     let sources = Sources::new(&entries, &facts);
-    let (ua, ub) = (units(view, a, filter)?, units(view, b, filter)?);
+    let (mut ua, mut ub) = (units(view, a, filter)?, units(view, b, filter)?);
+    // Item 453: a unit in both windows is left out of both, before the means and the workload mix.
+    let mut spanning: Vec<Unit> = Vec::new();
+    for u in ua.iter().chain(&ub).filter(|u| in_both(u, a, b)) {
+        if !spanning.iter().any(|s| {
+            (s.start, s.end, s.workload, &s.label) == (u.start, u.end, u.workload, &u.label)
+        }) {
+            spanning.push(u.clone());
+        }
+    }
+    spanning.sort_by_key(|u| u.start);
+    ua.retain(|u| !in_both(u, a, b));
+    ub.retain(|u| !in_both(u, a, b));
     // Item 308: one verdict for both sides, so that two units labelled by one version keep one rules version.
     let (reached, history_read) =
         reached_read(view, &ua.iter().chain(&ub).collect::<Vec<_>>(), log);
@@ -660,7 +726,9 @@ pub fn compare(
     let labels = (&label_names, &sources);
     let sa = side(view, labels, reached, (names.0, a), ua)?;
     let sb = side(view, labels, reached, (names.1, b), ub)?;
-    Ok(compare::compare(&sa, &sb, &filter.text()))
+    let mut comparison = compare::compare(&sa, &sb, &filter.text());
+    comparison.not_checked.extend(left_out_line(&spanning));
+    Ok(comparison)
 }
 
 #[cfg(test)]

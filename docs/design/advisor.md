@@ -2781,6 +2781,12 @@ A period without recording (#88) therefore shortens the evidence but changes no 
   unit's length, and the workload mix is that of the units compared: their ACTIVE labelled seconds per workload,
   from the per-second records (LE-05; the mix of every labelled second of the window, from the L1 label rollups,
   called a Gaming session against a Compiling session comparable when both windows were mostly general use).
+  A unit whose time falls in both windows (a session or a run across the boundary of a change, or in the
+  overlap of two windows) cannot tell one side from the other: it is left out of both sides, before the means
+  and the workload mix, and named in a "not checked" line: "the Gaming session of 3.0 h that spans both
+  windows, left out of both sides", or "2 sessions that span both windows (Gaming 3.0 h, Compiling 5 min), left
+  out of both sides", at most three named (item 453, 2026-12-06: it was a unit of both sides with the same
+  numbers, so a long game around a change compared with itself). The comparability verdict is not changed.
 - Tests: unit tests (a clear speed-up gives an interval below zero, identical sides an interval around zero, one
   unit no interval, determinism, each not-comparable reason, limiter shares, escaping); a replayed store of eight
   F2 builds with run marks whose wall time drops after day 2 (`compare_cmd_tests.rs`, golden

@@ -215,15 +215,21 @@ fn the_mix_of_one_workload_units_is_comparable() {
         workload: Some(Workload::Build),
         label: None,
     };
+    // Item 453: two windows of builds that do not overlap (one window against itself leaves every unit out).
+    let four_days = TestDir::new("compare-unit-mix-builds");
     let c = compare(
-        &view,
-        day(1),
-        day(1),
+        &StoreView::open(&store(&four_days)).expect("view"),
+        (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 2 * DAY)),
+        (
+            Timestamp::from_secs(T0 + 2 * DAY),
+            Timestamp::from_secs(T0 + 4 * DAY),
+        ),
         &builds,
         ("A", "B"),
         &crate::logging::null(),
     )
     .expect("compare");
+    assert_eq!((c.a.units, c.b.units), (4, 4));
     assert!(
         !c.warnings
             .iter()
@@ -734,4 +740,73 @@ fn the_workload_filter_is_named_as_the_window_names_it() {
     assert_eq!(filter(Workload::Game).text(), "Gaming sessions");
     assert_eq!(filter(Workload::Build).text(), "Compiling sessions");
     assert_eq!(filter(Workload::Ai).text(), "Local AI sessions");
+}
+
+/// Item 453 (review 447, C2-02): a unit whose time falls in both windows, here the build of day 2 at 10:00 with the
+/// boundary in its middle, is left out of both sides and named once; it was a unit of both sides with the same
+/// numbers, so it compared with itself. The run around that build is left out the same way.
+#[test]
+fn a_unit_across_the_boundary_is_left_out_of_both_sides() {
+    let dir = TestDir::new("compare-straddle");
+    let view = StoreView::open(&store(&dir)).expect("view");
+    let at = Timestamp::from_secs(T0 + 2 * DAY + 10 * 3600 + 180);
+    let (a, b) = (
+        (Timestamp::from_secs(T0), at),
+        (at, Timestamp::from_secs(T0 + 4 * DAY)),
+    );
+    let spanning = |c: &Comparison| -> Vec<String> {
+        c.not_checked
+            .iter()
+            .filter(|n| n.contains("both windows"))
+            .cloned()
+            .collect()
+    };
+    for (filter, line) in [
+        (
+            Filter {
+                workload: Some(Workload::Build),
+                label: None,
+            },
+            "the Compiling session of 5 min that spans both windows, left out of both sides",
+        ),
+        (
+            Filter {
+                workload: None,
+                label: Some("build".to_owned()),
+            },
+            "the run of 5 min that spans both windows, left out of both sides",
+        ),
+    ] {
+        let c =
+            compare(&view, a, b, &filter, ("A", "B"), &crate::logging::null()).expect("compare");
+        assert_eq!((c.a.units, c.b.units), (4, 3), "{}", filter.text());
+        assert_eq!(spanning(&c), [line], "{}", filter.text());
+    }
+    // Windows that do not touch leave every unit on its side.
+    let c = compare(
+        &view,
+        (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 2 * DAY)),
+        b,
+        &Filter::default(),
+        ("A", "B"),
+        &crate::logging::null(),
+    )
+    .expect("compare");
+    assert!(spanning(&c).is_empty(), "{:?}", c.not_checked);
+}
+
+/// Item 453: several units left out are counted, and at most three are named.
+#[test]
+fn several_units_left_out_are_counted_and_three_named() {
+    let units: Vec<Unit> = (0..5)
+        .map(|i| unit_over(i * 3600, i * 3600 + 300 + i * 60))
+        .collect();
+    assert_eq!(
+        left_out_line(&units).as_deref(),
+        Some(
+            "5 sessions that span both windows (Compiling 5 min, Compiling 6 min, Compiling 7 min, and 2 more), left \
+             out of both sides"
+        )
+    );
+    assert_eq!(left_out_line(&[]), None);
 }
