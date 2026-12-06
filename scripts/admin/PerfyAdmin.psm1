@@ -2944,6 +2944,73 @@ function Invoke-PerfyRmProbeStep {
     }
 }
 
+function Get-PerfyProfileFolder {
+    <#
+    .SYNOPSIS
+    R474-F4: the folders under which a path names an account: {root: the profiles folder (ProfileList
+    ProfilesDirectory, expanded; %SystemDrive%\Users when it cannot be read), profiles: every ProfileImagePath of
+    ProfileList (expanded) and the session's own profile}. HKLM, 64-bit view, read-only; a profile key that cannot be
+    read is left out (the profiles folder still covers the profiles below it).
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    $root = ''
+    $profiles = New-Object System.Collections.ArrayList
+    $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $key = $lm.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList')
+    if ($null -ne $key) {
+        try {
+            $root = [string]$key.GetValue('ProfilesDirectory', '')
+            foreach ($sub in @($key.GetSubKeyNames())) {
+                try {
+                    $profileKey = $key.OpenSubKey($sub)
+                    if ($null -eq $profileKey) { continue }
+                    try {
+                        $value = [string]$profileKey.GetValue('ProfileImagePath', '')
+                        if ($value -ne '') { $null = $profiles.Add($value) }
+                    }
+                    finally { $profileKey.Dispose() }
+                }
+                catch { continue }
+            }
+        }
+        finally { $key.Dispose() }
+    }
+    if ($root -eq '') { $root = [System.Environment]::GetEnvironmentVariable('SystemDrive') + '\Users' }
+    $own = [Environment]::GetFolderPath('UserProfile')
+    if ($own -ne '') { $null = $profiles.Add($own) }
+    return [pscustomobject]@{ root = $root; profiles = [string[]]@($profiles) }
+}
+
+function ConvertTo-PerfyRedactedProfilePath {
+    <#
+    .SYNOPSIS
+    R474-F4 (AGENTS.md section 8): -Path with the profile it lies in written %USERPROFILE%: under one of -ProfilePath
+    (an account's profile folder, the longest first) that folder is replaced; under -ProfilesDirectory (C:\Users) the
+    folder below it, which bears the account's name, is replaced too. Letter case is ignored; any other path is
+    returned as it is. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowEmptyString()][string]$Path = '',
+        [AllowEmptyCollection()][AllowNull()][string[]]$ProfilePath = @(),
+        [AllowEmptyString()][string]$ProfilesDirectory = ''
+    )
+    $ignoreCase = [System.StringComparison]::OrdinalIgnoreCase
+    foreach ($p in @(@($ProfilePath) | Where-Object { -not [string]::IsNullOrEmpty($_) } | ForEach-Object { ([string]$_).TrimEnd('\') } | Sort-Object -Property Length -Descending)) {
+        if (($p.Length -gt 3) -and $Path.StartsWith($p + '\', $ignoreCase)) { return '%USERPROFILE%' + $Path.Substring($p.Length) }
+    }
+    $root = $ProfilesDirectory.TrimEnd('\')
+    if (($root.Length -gt 3) -and $Path.StartsWith($root + '\', $ignoreCase)) {
+        $rest = $Path.Substring($root.Length + 1)
+        $cut = $rest.IndexOf('\')
+        return '%USERPROFILE%' + $(if ($cut -lt 0) { '' } else { $rest.Substring($cut) })
+    }
+    return $Path
+}
+
 function Get-PerfySdkClient {
     <#
     .SYNOPSIS
@@ -2951,8 +3018,9 @@ function Get-PerfySdkClient {
     an AMD folder. Returns {clients, unreadable}: clients holds one {process, pid, module, version} per module
     found, sorted by process name, pid and module; unreadable counts the processes whose module list could not be
     read (protected, or ended meanwhile). Only the module paths are read for every process; the version only for
-    a matching module (review L5), and a path under the user profile is recorded with %USERPROFILE%. Nothing else
-    of the process list is kept. Read-only.
+    a matching module (review L5), and a path under any account's profile (R474-F4: the profiles folder and every
+    profile path of ProfileList, Get-PerfyProfileFolder; not only the elevated session's own) is recorded with
+    %USERPROFILE% (ConvertTo-PerfyRedactedProfilePath). Nothing else of the process list is kept. Read-only.
     .DESCRIPTION
     -Read (a stand-in returning {name, id, modules} objects, modules $null when unreadable, else {path, version}
     objects) is for the non-elevated tests only.
@@ -2978,7 +3046,9 @@ function Get-PerfySdkClient {
                 }
             })
     }
-    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    # R474-F4: every profile, not only the session's own: under Administrator protection the elevated session runs as a
+    # separate account, so the reader's profile (and any other account's) is not [Environment]'s UserProfile.
+    $profiles = Get-PerfyProfileFolder
     $clients = New-Object System.Collections.ArrayList
     $unreadable = 0
     foreach ($p in $processes) {
@@ -2986,9 +3056,7 @@ function Get-PerfySdkClient {
         foreach ($m in @($p.modules)) {
             $path = [string]$m.path
             if ($path -match $pattern) {
-                if ($userProfile -and $path.StartsWith($userProfile + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $path = '%USERPROFILE%' + $path.Substring($userProfile.Length)
-                }
+                $path = ConvertTo-PerfyRedactedProfilePath -Path $path -ProfilePath $profiles.profiles -ProfilesDirectory $profiles.root
                 $null = $clients.Add([pscustomobject]@{ process = [string]$p.name; pid = [int]$p.id; module = $path; version = [string]$m.version })
             }
         }
@@ -8794,7 +8862,7 @@ Export-ModuleMember -Function Test-PerfyElevated, Test-PerfySid, Get-PerfyStagin
     Get-PerfyVolumeSerial, Get-PerfyChainIdentity, Assert-PerfyChainIdentity, Open-PerfyPathHold, Assert-PerfyHost,
     New-PerfyProtectedFolder,
     Get-PerfyServiceSid, Get-PerfyReaderName, Get-PerfyFolderProblem, Move-PerfyQuarantine, Restore-PerfyQuarantine, Get-PerfyQuarantineRestoreAction, Initialize-PerfyProbeFolder, Remove-PerfyCreatedFolder, Copy-PerfyFileNew, Install-PerfyProbeImage, ConvertTo-PerfyCommandLine, Get-PerfyServiceConfig, Test-PerfyProbeServiceConfig, New-PerfyProbeService, Wait-PerfyServiceStopped, Remove-PerfyProbeService, Get-PerfyGroupMemberSid, Get-PerfyGroupMemberSidCim, Get-PerfyAccountName, Test-PerfyGroupMember, ConvertTo-PerfyAdsiSidPath, Set-PerfyGroupMember, Invoke-PerfyCleanup, Get-PerfyFolderCleanupAction, Get-PerfyLeftFolder, Invoke-PerfyProbeFolderCleanup, Get-PerfyTaskDefinition, Wait-PerfyTaskRun, Get-PerfyStagedProcessList, Stop-PerfyListedProcess, Stop-PerfyStagedProcess, Invoke-PerfyStagedTask, Test-PerfyStagedTaskRecord, Get-PerfyTaskStopReason, Invoke-PerfyProbeServiceStep,
-    Test-PerfyRmProbePin, Test-PerfyRmProbeVariant, Get-PerfyRmProbeResultFile, Get-PerfyRmProbePinBlock, Assert-PerfyPathAclHeld, Invoke-PerfyBatchPart, Get-PerfyRmProbeArgument, Invoke-PerfyRmProbeStep, Get-PerfySdkClient, Format-PerfySdkClient, Invoke-PerfyRmsdkDiagStep, Stop-PerfyServiceBounded, Start-PerfyServiceBounded,
+    Test-PerfyRmProbePin, Test-PerfyRmProbeVariant, Get-PerfyRmProbeResultFile, Get-PerfyRmProbePinBlock, Assert-PerfyPathAclHeld, Invoke-PerfyBatchPart, Get-PerfyRmProbeArgument, Invoke-PerfyRmProbeStep, Get-PerfyProfileFolder, ConvertTo-PerfyRedactedProfilePath, Get-PerfySdkClient, Format-PerfySdkClient, Invoke-PerfyRmsdkDiagStep, Stop-PerfyServiceBounded, Start-PerfyServiceBounded,
     Get-PerfyLibtestName, Select-PerfyElevatedTestName, Stop-PerfyProcessTree, Invoke-PerfyProcess, Get-PerfyElevatedTestEnvironment, Assert-PerfyElevatedTestPayload, Invoke-PerfyElevatedTestStep,
     Test-PerfyWkstaConfig, Get-PerfyWkstaDiagArgument, Invoke-PerfyWkstaSystemStep, Get-PerfyWkstaEnvironment, Invoke-PerfyWkstaAdminStep
 # --- DD2 (DEC-96, M8.8): the user's own Performance Log Users membership ----------------------------------------

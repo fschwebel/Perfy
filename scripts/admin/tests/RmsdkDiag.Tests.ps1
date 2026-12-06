@@ -45,6 +45,32 @@ $fake = {
 $profileDll = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\AMD\Tool\Platform.dll'
 $fromProfile = Get-PerfySdkClient -Read { @([pscustomobject]@{ name = 'Tool'; id = 7; modules = @([pscustomobject]@{ path = $profileDll; version = '1.0' }) }) }.GetNewClosure()
 Assert-That (@($fromProfile.clients)[0].module -ceq '%USERPROFILE%\AppData\Local\AMD\Tool\Platform.dll') ('a profile path is redacted: ' + @($fromProfile.clients)[0].module)
+# R474-F4: under Administrator protection the elevated session is another account, so a path under the reader's (or
+# any other account's) profile must be redacted too. A path under the profiles folder of this machine's ProfileList
+# (C:\Users) for an account that is not this session's, through the same -Read seam. Before, only the session's own
+# profile was redacted and this path kept the account's name.
+$profileList = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList')
+$profilesFolder = [string]$profileList.GetValue('ProfilesDirectory', '')
+$profileList.Dispose()
+$otherDll = Join-Path $profilesFolder ('perfy-test-other-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '\Downloads\AMD\SDK\bin\Device.dll')
+$fromOther = Get-PerfySdkClient -Read { @([pscustomobject]@{ name = 'Other'; id = 8; modules = @([pscustomobject]@{ path = $otherDll; version = '1.0' }) }) }.GetNewClosure()
+Assert-That (($profilesFolder -ne '') -and (@($fromOther.clients)[0].module -ceq '%USERPROFILE%\Downloads\AMD\SDK\bin\Device.dll')) ('another account''s profile path is redacted: ' + @($fromOther.clients)[0].module)
+# The rule itself: a profile outside the profiles folder (a ProfileImagePath elsewhere), letter case, the longest
+# profile first, and paths outside every profile kept.
+$redact = { param($p) ConvertTo-PerfyRedactedProfilePath -Path $p -ProfilePath @('D:\Profiles\someone', 'C:\Users\x', 'C:\Users\x.y') -ProfilesDirectory 'C:\Users' }
+foreach ($c in @(
+        @('d:\profiles\SOMEONE\AMD\Device.dll', '%USERPROFILE%\AMD\Device.dll'),
+        @('C:\Users\x.y\AMD\Platform.dll', '%USERPROFILE%\AMD\Platform.dll'),
+        @('C:\Users\unlisted\AppData\AMD\Device.dll', '%USERPROFILE%\AppData\AMD\Device.dll'),
+        @('C:\Program Files\AMD\RyzenMasterSDK\bin\Device.dll', 'C:\Program Files\AMD\RyzenMasterSDK\bin\Device.dll'),
+        @('D:\Profiles\someoneelse\AMD\Device.dll', 'D:\Profiles\someoneelse\AMD\Device.dll'),
+        @('C:\UsersX\AMD\Device.dll', 'C:\UsersX\AMD\Device.dll'))) {
+    $got = & $redact $c[0]
+    Assert-That ($got -ceq $c[1]) ('redaction of ' + $c[0] + ': ' + $got)
+}
+$folders = Get-PerfyProfileFolder
+Assert-That ($folders.root -ceq $profilesFolder) ('the profiles folder is read from ProfileList: ' + $folders.root)
+Assert-That (@($folders.profiles) -contains [Environment]::GetFolderPath('UserProfile')) 'the session''s own profile is among the profiles'
 $clients = Get-PerfySdkClient -Read $fake
 $clientsOf = { Get-PerfySdkClient -Read $fake }.GetNewClosure()
 $names = @($clients.clients | ForEach-Object { $_.process + ':' + $_.pid }) -join ','
