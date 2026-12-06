@@ -582,7 +582,10 @@ product, read once the privileges are removed (`GetSystemFirmwareTable('RSMB')`:
 the type 2 product string only, neither sent nor logged; item 309, ING-04 and security review: the MSI 800-series
 table on those boards, the chip's own inputs elsewhere, the inputs both share when the product cannot be read,
 sensors.md §10.1; the same register page and the same calls, so the allow-list is unchanged; a Tctl register of
-zeros leaves the CPU unknown and detected again, at most 30 times in a row, L3); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
+zeros leaves the CPU unknown and detected again, at most 30 times in a row, L3; a module call that fails at a bus's
+detection, not fatal, is that bus's first failed cycle and the start goes on with its device unknown, sending no
+status for it, unless no other bus nor the IntelMSR lane is left to read, when the start fails with that error as
+before, item 472, R452-F6); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
 are not sent (N3B-F06); a second module audit; `Starting` with the devices
 (`devices io=D592@<base> ccd=<n> dimm=<addresses>`, `ccd=unchecked` for a CPU whose CCD layout is not checked and
 which is read for Tctl only (item 342), then ` msr=<cores>` on `GenuineIntel`, with `!<mask>` when an
@@ -591,8 +594,10 @@ host prints this line, M9.17), then `Running` with the evidence of the rmsdk hel
 (`modules=<n>; privileges=SeChangeNotifyPrivilege`). With load's status the first start sends four statuses, the
 supervisor's whole status burst, and a `Resume` three; a status added to the start needs a burst check first
 (N3F-F01, BC-2650). Then cycles: Super I/O every 2 s, CPU every 1 s, DIMMs every
-5 s; a module audit every 10 minutes; `Resume` detects every device again; `Stop` or a closed broker end: audit,
-executors closed, exit.
+5 s; a bus whose cycles fail 5 times in a row (its failed detection at a start or `Resume` included) is held until the
+next start or `Resume`, with no call and no mutex wait, while the others read, and the helper ends when nothing is
+left to read (items 452 and 472); a module audit every 10 minutes; `Resume` detects every device again; `Stop` or a
+closed broker end: audit, executors closed, exit.
 
 Compile-time call allow-list (`broker/pawnio_calls.rs`): a `Call` value is the only thing that reaches
 `pawnio_execute`; 14 variants over 11 module functions, inputs from checked types, each naming the bus whose mutex

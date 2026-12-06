@@ -23,7 +23,12 @@
 //!    SMBus on another vendor than `AuthenticAMD`, SMN outside families 17h-1Ah) is never waited for and its
 //!    device is absent with the reason ([`Devices::served`], N3B-F03); audits the modules again, sends the
 //!    devices line and reports `Running` with its evidence (the detection's values are not sent; each bus's next
-//!    cycle is one period later).
+//!    cycle is one period later). A module call that fails at a bus's detection (a non-fatal error) is that bus's
+//!    first failed cycle (item 472, R452-F6): the start goes on with no status for it, the devices line names the
+//!    device `?`, and the loop's next cycle of the bus detects it again, so that a bus that keeps failing is held
+//!    after [`MAX_FAILED_CYCLES`] failed cycles in a row (step 8) while the others read. A fatal error, or failed
+//!    detections that leave no other bus nor the IntelMSR lane to read, still end the start with `Unavailable`
+//!    (`NotSupported`) and the first error, and the supervisor's backoff applies.
 //!    With load's status, the first start sends four statuses, the supervisor's whole status burst, and a `Resume`
 //!    three (N3F-F01), the first of them [`RESUME_QUIET`] after the helper's last status (N4-BRK-03). The chip ID
 //!    words the Super I/O detection read ([`ChipIds`], HRS-5) follow as one more `Running` status, sent once
@@ -40,7 +45,8 @@
 //!    [`AUDIT_EVERY`]; a bus whose cycles fail [`MAX_FAILED_CYCLES`] times in a row is held until the next
 //!    start or `Resume` while the other buses keep reading (item 452), and the helper ends when nothing is
 //!    left to read;
-//! 9. on `Resume` detects every device again, once the running budget second has ended and [`RESUME_QUIET`] has
+//! 9. on `Resume` detects every device again as in step 7 (holds and counts of failed cycles end; a detection that
+//!    fails is a bus's first failed cycle), once the running budget second has ended and [`RESUME_QUIET`] has
 //!    passed since the helper's last status; on `Stop` or a closed broker end: audit, close the executors, exit.
 //!
 //! On a `GenuineIntel` CPU an IntelMSR lane ([`super::intel_msr`]) reads seven MSRs every [`intel_msr::MSR_PERIOD`]
@@ -129,8 +135,9 @@ pub const TCTL_UNFILLED_LIMIT: u32 = 30;
 /// values each period, while the other buses keep reading (item 452, review 447 E-01: one counter served every
 /// bus, so a bus failing every cycle beside one that worked never ended the helper, and the source turned
 /// Unavailable and Running again every second). The helper exits when no bus nor lane is left to read, and
-/// after as many failed cycles of the IntelMSR lane. A start or `Resume` ends the holds (a bus that still fails
-/// at its detection then ends the start, as before: row 472).
+/// after as many failed cycles of the IntelMSR lane. A start or `Resume` ends the holds and starts the counts
+/// again; a bus that still fails at its detection there counts that as its first failed cycle while the others
+/// read (item 472, R452-F6), so it is held again after this many failures in a row.
 pub const MAX_FAILED_CYCLES: u32 = 5;
 /// Module audit while sampling (SG3A-F06).
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
@@ -550,6 +557,14 @@ impl Devices {
         self.failed_cycles
             .iter()
             .any(|n| *n > 0 && *n < MAX_FAILED_CYCLES)
+    }
+
+    /// Item 472: whether `bus` has no failed cycle in its count (at a start, which clears the counts first: its
+    /// detection did not fail).
+    fn clean(&self, bus: Bus) -> bool {
+        self.failed_cycles
+            .get(bus_slot(bus))
+            .is_some_and(|n| *n == 0)
     }
 
     /// Item 452: a cycle of `bus` that read its device; its count of failed cycles starts again.
@@ -1095,11 +1110,23 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
     /// Item 452: whether a bus or the IntelMSR lane is left to read; without one the helper exits (the supervisor's
     /// backoff applies), as it did after five failed cycles of any bus.
     fn reads_anything(&self) -> bool {
-        Bus::ALL.into_iter().any(|b| self.devices.readable(b))
-            || self
-                .intel
-                .as_ref()
-                .is_some_and(|l| matches!(l.device, Device::Present(_)))
+        Bus::ALL.into_iter().any(|b| self.devices.readable(b)) || self.lane_reads()
+    }
+
+    /// Item 472: at a start, whether a bus whose detection did not fail ([`Devices::clean`]) or the IntelMSR lane is
+    /// left to read; without one the start fails as before.
+    fn reads_another(&self) -> bool {
+        Bus::ALL
+            .into_iter()
+            .any(|b| self.devices.readable(b) && self.devices.clean(b))
+            || self.lane_reads()
+    }
+
+    /// Whether the IntelMSR lane has a device to read.
+    fn lane_reads(&self) -> bool {
+        self.intel
+            .as_ref()
+            .is_some_and(|l| matches!(l.device, Device::Present(_)))
     }
 
     /// The devices line: the buses' devices, then the IntelMSR lane's part when there is a lane.
@@ -1303,7 +1330,8 @@ pub fn run<E: Exec, L: Locks, C: Channel, K: Clock>(
     code
 }
 
-/// Detects every device (each under its bus mutex) and reports `Running`, or the failure.
+/// Detects every device (each under its bus mutex) and reports `Running`, or the failure: a fatal error, a failed
+/// audit, or failed detections with nothing else left to read (item 472).
 fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
     hw: &mut Hardware<E, L>,
     audit: &mut impl Audit,
@@ -1321,6 +1349,8 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
     out.clock.sleep(hw.budget.left(now).max(quiet));
     out.status(State::Starting, None, 0, &hw.devices.detecting_detail())?;
     hw.devices.clear_failures();
+    // Item 472 (R452-F6): the first non-fatal detection error of this start.
+    let mut failed: Option<CallError> = None;
     for bus in Bus::ALL {
         hw.devices.forget(bus);
         // A first read under the mutex detects the device; its values are not sent before Running.
@@ -1336,14 +1366,27 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
         }
         // A refused Super I/O image (`Cycle::Refused`, item 309 security review M1) is not an error of the start: the
         // device stays unknown (`io=?` on the devices line) and the loop's first Super I/O cycle detects it again.
-        if let Err(e) = detected {
-            out.status(
-                State::Unavailable,
-                Some(ReasonCode::NotSupported),
-                e.code,
-                &e.detail,
-            )?;
-            return Ok(Err(exit::FAILED));
+        match detected {
+            Err(e) if e.fatal => {
+                out.status(
+                    State::Unavailable,
+                    Some(ReasonCode::NotSupported),
+                    e.code,
+                    &e.detail,
+                )?;
+                return Ok(Err(exit::FAILED));
+            }
+            // Item 472 (R452-F6): a module call that fails at this detection ends neither the start nor the other
+            // buses (before, it ended the helper, so a bus that still failed at a Resume, or at each restart by the
+            // supervisor, stopped the buses that read). It is the bus's first failed cycle: its device stays as the
+            // failed cycle left it (unknown, `?`, after a failed detection), the loop's next cycle of the bus tries
+            // again one period later, and a bus that keeps failing is held after MAX_FAILED_CYCLES failed cycles in
+            // a row, this one included, as in the loop. The start sends no status for it (the burst, BC-2650).
+            Err(e) => {
+                hw.devices.fail(bus, &e.detail);
+                failed.get_or_insert(e);
+            }
+            Ok(_) => {}
         }
     }
     if let Some(lane) = hw.intel.as_mut() {
@@ -1355,6 +1398,19 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
     // and named by bit 7 of the devices line's mask, N3F-F04); one stops the start as a failed bus detection does.
     if let Err(e) = hw.msr_cycle(out.clock.now(), out.clock)
         && e.fatal
+    {
+        out.status(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            e.code,
+            &e.detail,
+        )?;
+        return Ok(Err(exit::FAILED));
+    }
+    // Item 472: a start that leaves nothing to read but buses whose detection failed ends as before, with the first
+    // such error (the supervisor's backoff applies); a start without a failed detection is not judged here.
+    if let Some(e) = failed
+        && !hw.reads_another()
     {
         out.status(
             State::Unavailable,

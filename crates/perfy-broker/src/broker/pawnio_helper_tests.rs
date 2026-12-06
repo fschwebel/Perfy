@@ -1309,6 +1309,123 @@ fn failed_cycles_are_counted_per_bus_and_in_a_row() {
     assert!(hw.devices.fail(Bus::Isa, "error"), "the fifth in a row");
 }
 
+/// The `devices` lines a run sent, in order.
+fn devices_lines(sent: &[(Duration, Record)]) -> Vec<String> {
+    sent.iter()
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) if s.detail.starts_with("devices ") => Some(s.detail.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The times of the statuses of a run that the supervisor's `StatusBucket` refuses, load's status taken first.
+fn statuses_over_the_burst(sent: &[(Duration, Record)]) -> Vec<Duration> {
+    use crate::broker::supervisor::StatusBucket;
+    let t0 = Instant::now();
+    let mut bucket = StatusBucket::new(t0);
+    assert!(bucket.take(t0), "load's status");
+    sent.iter()
+        .filter(|(_, r)| matches!(r.body, Body::Status(_)))
+        .filter(|(t, _)| !bucket.take(t0 + *t))
+        .map(|(t, _)| *t)
+        .collect()
+}
+
+/// Item 472 (R452-F6): the Super I/O's module call fails at the start's detection and at every cycle, beside a CPU
+/// and DIMMs that read. The start goes on: its devices line names the Super I/O `?` and Running follows. The failed
+/// detection counts as the bus's first failed cycle, so the cycles at 2, 4 and 6 s send Unavailable and the one at
+/// 8 s, the fifth failure in a row, holds the bus: no call and no ISA mutex wait after it, its groups sent without
+/// values each period. The CPU and the DIMMs are read from their first cycles, and every status fits the
+/// supervisor's status bucket. Failed before: the start's detection ended the helper (exit FAILED, no sample), and
+/// each restart by the supervisor failed the same way, the CPU and the DIMMs with it.
+#[test]
+fn a_bus_that_fails_at_the_start_leaves_the_others_reading() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(20.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.time = Rc::clone(&clock.offset);
+    hw.exec.fail_buses = vec![(Bus::Isa, Duration::ZERO, Duration::MAX)];
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 1), exit::OK);
+    assert_eq!(
+        devices_lines(&channel.sent),
+        [
+            "devices io=? ccd=2 dimm=51,53",
+            "devices io=none ccd=2 dimm=51,53"
+        ],
+        "the start, the hold"
+    );
+    let limit = usize::try_from(MAX_FAILED_CYCLES).unwrap();
+    assert_eq!(unavailable(&channel.sent).len(), limit - 2, "2, 4 and 6 s");
+    let held_at = Duration::from_secs(8);
+    let isa_calls_while_held = hw
+        .exec
+        .calls
+        .iter()
+        .zip(&hw.exec.times)
+        .filter(|((c, _), t)| c.bus() == Some(Bus::Isa) && **t > held_at)
+        .count();
+    assert_eq!(isa_calls_while_held, 0, "no Super I/O call while held");
+    let isa_waits = hw.locks.waits.iter().filter(|b| **b == Bus::Isa).count();
+    assert_eq!(isa_waits, limit, "the start's detection and four cycles");
+    let temps = sent_boards(&channel.sent, BoardGroup::SuperIoTemperature);
+    assert_eq!(
+        temps.len(),
+        7,
+        "one period every 2 s from 8 s to 20 s: {temps:?}"
+    );
+    assert!(temps.iter().all(refused), "{temps:?}");
+    let cpu = sent_boards(&channel.sent, BoardGroup::CpuTemperature);
+    assert!(
+        cpu.len() >= 19 && cpu.iter().all(|s| s.get(0) == Some(45.0)),
+        "{cpu:?}"
+    );
+    let dimms = sent_boards(&channel.sent, BoardGroup::DimmTemperature);
+    assert!(
+        dimms.len() >= 4 && dimms.iter().all(|s| s.get(1) == Some(25.5)),
+        "{dimms:?}"
+    );
+    let refused = statuses_over_the_burst(&channel.sent);
+    assert!(refused.is_empty(), "statuses over the burst at {refused:?}");
+}
+
+/// Item 472 (R452-F6) at a `Resume` (a wake from sleep): the Super I/O fails from 1 s on, is held after its five
+/// failed cycles (10 s), and still fails at the `Resume`'s detection (21 s). The `Resume` goes on with the CPU and the
+/// DIMMs, which keep sending their groups, and the Super I/O is held again after four more failed cycles. Failed
+/// before: the `Resume`'s detection ended the helper (exit FAILED, nothing sent after it).
+#[test]
+fn a_bus_that_still_fails_at_a_resume_leaves_the_others_reading() {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(21.0, Command::Resume)
+        .at(40.5, Command::Stop);
+    let mut hw = hardware();
+    hw.exec.time = Rc::clone(&clock.offset);
+    hw.exec.fail_buses = vec![(Bus::Isa, Duration::from_secs(1), Duration::MAX)];
+    let mut audit = CountAudit::default();
+    assert_eq!(run(&mut hw, &mut audit, &mut channel, &clock, 1), exit::OK);
+    assert_eq!(
+        devices_lines(&channel.sent),
+        [
+            "devices io=D592@0A20 ccd=2 dimm=51,53",
+            "devices io=none ccd=2 dimm=51,53",
+            "devices io=? ccd=2 dimm=51,53",
+            "devices io=none ccd=2 dimm=51,53",
+        ],
+        "the start, the hold, the Resume's detection, the hold after it"
+    );
+    let limit = usize::try_from(MAX_FAILED_CYCLES).unwrap();
+    let isa_waits = hw.locks.waits.iter().filter(|b| **b == Bus::Isa).count();
+    assert_eq!(isa_waits, 1 + limit + 1 + (limit - 1));
+    let cpu_after_resume = sent_boards(&channel.sent, BoardGroup::CpuTemperature)
+        .len()
+        .saturating_sub(20);
+    assert!(cpu_after_resume >= 18, "{cpu_after_resume}");
+    let refused = statuses_over_the_burst(&channel.sent);
+    assert!(refused.is_empty(), "statuses over the burst at {refused:?}");
+}
+
 /// Item 309 security review L1 and N1: a refusal that lasts detects the chip again at each of
 /// `SUPERIO_REFUSAL_LIMIT` cycles (30 s), then holds the Super I/O: no detection, no read and no ISA mutex wait
 /// until the next `Resume`, which detects it again, while its groups are still sent without values each period, so
@@ -2099,8 +2216,10 @@ fn a_tctl_that_keeps_reading_0_is_detected_a_bounded_number_of_times() {
     );
 }
 
-/// Module errors from a start's first call on end the helper at that start's detection, with no sample sent (the
-/// loop's case, each bus held after its own failed cycles: `every_bus_failing_ends_the_helper_once_each_is_held`).
+/// Module errors from a start's first call on: every bus fails its detection, so nothing is left to read and the start
+/// ends the helper, with one Unavailable status (`NotSupported`, the first bus's error) and no sample sent (item 472:
+/// one bus that fails beside others that detect no longer ends it; the loop's case, each bus held after its own
+/// failed cycles: `every_bus_failing_ends_the_helper_once_each_is_held`).
 #[test]
 fn repeated_call_errors_end_the_helper() {
     let mut hw = hardware();
@@ -2112,11 +2231,20 @@ fn repeated_call_errors_end_the_helper() {
         !sent.iter().any(|(_, r)| matches!(&r.body, Body::Board(_))),
         "ended at the start"
     );
-    let unavailable = sent
+    let unavailable: Vec<(Option<ReasonCode>, String)> = sent
         .iter()
-        .filter(|(_, r)| matches!(&r.body, Body::Status(s) if s.state == State::Unavailable))
-        .count();
-    assert!(unavailable >= 1);
+        .filter_map(|(_, r)| match &r.body {
+            Body::Status(s) if s.state == State::Unavailable => Some((s.reason, s.detail.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unavailable,
+        [(
+            Some(ReasonCode::NotSupported),
+            "simulated module error".to_owned()
+        )]
+    );
 }
 
 /// The call budget is a fuse: a sequence that would exceed it is refused whole; unused calls are given back.
@@ -2719,6 +2847,52 @@ fn a_failing_or_garbage_msr_module_leaves_the_other_buses_working() {
     }
 }
 
+/// Item 472 on an Intel PC, whose only bus is the Super I/O: with the IntelMSR lane, a Super I/O that fails at the
+/// start leaves the lane to read, so the start goes on (`io=?`), the lane's groups come every second and the Super I/O
+/// is held at its fourth cycle (8 s); without the lane nothing else is left to read, and the start fails as before
+/// (Unavailable with `NotSupported`, exit FAILED, no sample). Failed before: both starts failed.
+#[test]
+fn a_super_io_that_fails_at_the_start_leaves_the_intel_lane_reading() {
+    let mut hw = intel_hardware(idle_msr);
+    hw.exec.board.fail_buses = vec![(Bus::Isa, Duration::ZERO, Duration::MAX)];
+    let (code, log) = run_intel(&mut hw, 10.5);
+    assert_eq!(code, exit::OK);
+    assert_eq!(log.devices, "devices io=? ccd=none dimm=none msr=2");
+    assert_eq!(log.of(BoardGroup::IntelPackage).len(), 10);
+    let superio = log.of(BoardGroup::SuperIoTemperature);
+    assert!(
+        superio.len() == 2 && superio.iter().all(|(_, s)| refused(s)),
+        "held at 8 s, its groups without values at 8 and 10 s: {superio:?}"
+    );
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock).at(10.5, Command::Stop);
+    let held = Rc::new(Cell::new(None));
+    let mut hw = Hardware::new(
+        Board::new(Rc::clone(&held)),
+        FakeLocks::new(held),
+        Devices::new("GenuineIntel", (6, 0xB7), &nct6687::MSI),
+    );
+    hw.exec.fail_buses = vec![(Bus::Isa, Duration::ZERO, Duration::MAX)];
+    let mut audit = CountAudit::default();
+    assert_eq!(
+        run(&mut hw, &mut audit, &mut channel, &clock, 0),
+        exit::FAILED
+    );
+    assert_eq!(
+        channel.states(),
+        [
+            (State::Starting, None),
+            (State::Unavailable, Some(ReasonCode::NotSupported))
+        ]
+    );
+    assert!(
+        !channel
+            .sent
+            .iter()
+            .any(|(_, r)| matches!(r.body, Body::Board(_)))
+    );
+}
+
 /// A module without one MSR (a model lacking 0x64F): the devices line names it in its mask (`!40`, bit 6, N3F-F01),
 /// the other MSRs keep their values every second and the helper stays Running (N3B-F06).
 #[test]
@@ -2946,6 +3120,14 @@ fn the_start_fits_the_supervisors_status_burst() {
         );
     };
     check("AMD", &start_statuses(&mut hardware()));
+    // Item 472: a Super I/O that fails at the start and at the Resume (and at the cycle before it) adds no status to
+    // either.
+    let mut failing = hardware();
+    failing.exec.fail_buses = vec![(Bus::Isa, Duration::ZERO, Duration::MAX)];
+    check("AMD, Super I/O failing", &start_statuses(&mut failing));
+    let mut failing = intel_hardware(idle_msr);
+    failing.exec.board.fail_buses = vec![(Bus::Isa, Duration::ZERO, Duration::MAX)];
+    check("Intel, Super I/O failing", &start_statuses(&mut failing));
     for (name, msr) in [
         (
             "Intel, idle",
@@ -3703,18 +3885,33 @@ fn each_detection_after_a_refused_image_gives_a_chip_ids_line_and_no_cycle_gives
     );
 }
 
-/// A detection whose chip ID read fails ends the start (as before), says no chip IDs, and still leaves the
-/// configuration mode: the line is never made of a value that was not read.
+/// A detection whose chip ID read fails says no chip IDs and still leaves the configuration mode: the line is never
+/// made of a value that was not read. Since item 472 a failure at the start's detection no longer ends the start when
+/// other buses detect: the Super I/O's first cycle (2 s) detects it again, and that detection, which read the ID,
+/// gives the line. Before item 472 the start ended the helper here (exit FAILED) and the Super I/O was read again
+/// only by the supervisor's restart.
 #[test]
 fn a_failed_chip_id_read_gives_no_chip_ids_line_and_leaves_the_configuration_mode() {
     let mut hw = hardware();
     hw.exec.fail_at = vec![Call::ReadConfigWord(ConfigWord::ChipId)];
     let (code, sent) = run_for(&mut hw, 5.0);
-    assert_eq!(code, exit::FAILED);
-    assert!(chip_lines(&sent).is_empty());
+    assert_eq!(code, exit::OK);
+    let failed = [
+        Call::SelectSlot(Slot::First),
+        Call::ConfigKey(Slot::First, Key::Enter),
+        Call::ConfigKey(Slot::First, Key::Enter),
+        Call::ReadConfigWord(ConfigWord::ChipId),
+        Call::ConfigKey(Slot::First, Key::Exit),
+    ];
     assert_eq!(
-        detection_calls(&hw.exec).last(),
-        Some(&Call::ConfigKey(Slot::First, Key::Exit))
+        detection_calls(&hw.exec),
+        [failed.to_vec(), slot_probe(Slot::First, true)].concat(),
+        "the failed detection left the configuration mode, then the first cycle's"
+    );
+    assert_eq!(
+        chip_lines(&sent),
+        [(2000, "Super I/O chip IDs 0x2E=0xD592 0x4E=-".to_owned())],
+        "only the detection that read the ID gives a line"
     );
 }
 
