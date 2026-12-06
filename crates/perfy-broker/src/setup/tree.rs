@@ -14,7 +14,8 @@
 //! before it happens, so the rollback undoes exactly this transaction's steps ([`undo`]).
 //!
 //! [`purge`] deletes a trusted tree only (Rust `remove_dir_all`, which removes junctions and links without
-//! following them); an untrusted or unreadable root is kept and reported. The purge job applies it to the root and
+//! following them), after renaming it aside so that a deletion failing partway never leaves a partial tree at the
+//! root (R475b-4); an untrusted or unreadable root is kept and reported. The purge job applies it to the root and
 //! then to every quarantine folder next to it ([`quarantine_folders`], R475-F2, R475b-2), each classified as a root
 //! of its own.
 //!
@@ -370,7 +371,7 @@ pub fn set_aside(
 
 /// Undoes one journaled tree step (the journal is read in reverse order by the caller). Never fails the
 /// rollback: what cannot be undone safely is left and reported.
-pub fn undo(root: &Path, trust: &Trust, step: &str, log: &dyn Fn(&str)) {
+pub fn undo(root: &Path, trust: &Trust, names: &dyn Names, step: &str, log: &dyn Fn(&str)) {
     let Ok(root_text) = text(root) else {
         return;
     };
@@ -394,9 +395,12 @@ pub fn undo(root: &Path, trust: &Trust, step: &str, log: &dyn Fn(&str)) {
             Err(e) => log(&format!("rollback keeps {}: {e}", path.display())),
         }
     } else if step == ROOT_CREATED {
-        match purge(root, trust) {
-            Ok(true) => log(&format!("rollback removed {root_text}")),
-            Ok(false) => {}
+        match purge(root, trust, names) {
+            Ok(Purged::Deleted) => log(&format!("rollback removed {root_text}")),
+            Ok(Purged::Leftover { name, why }) => log(&format!(
+                "rollback removed {root_text}; part of it could not be deleted ({why}) and is kept as {name}"
+            )),
+            Ok(Purged::Absent) => {}
             Err(e) => log(&format!("rollback keeps {root_text}: {e}")),
         }
     } else if let Some(name) = step.strip_prefix(&format!("{ROOT_QUARANTINED}:")) {
@@ -417,14 +421,61 @@ pub fn undo(root: &Path, trust: &Trust, step: &str, log: &dyn Fn(&str)) {
     }
 }
 
-/// Deletes the tree when it is trusted: `Ok(true)` deleted, `Ok(false)` absent, `Err` kept (with why).
-pub fn purge(root: &Path, trust: &Trust) -> Result<bool, String> {
+/// What [`purge`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Purged {
+    /// There was no tree.
+    Absent,
+    /// The tree was deleted.
+    Deleted,
+    /// The tree was renamed aside, and its deletion failed partway: what is left is kept under `name`, a quarantine
+    /// folder next to the root that the next purge examines.
+    Leftover { name: String, why: String },
+}
+
+/// Deletes the tree at `root` when it is trusted; `Err` when it is kept whole (with why).
+///
+/// R475b-4: the trusted tree is first renamed aside, under a quarantine name next to it, through a handle that
+/// follows no link: that rename fails with nothing deleted (a file in the tree in use, for instance), and only
+/// then is the renamed tree deleted. A deletion that fails partway leaves the rest under that name
+/// ([`Purged::Leftover`]) and the root absent. Before, `remove_dir_all` ran on the root itself: a failure partway
+/// failed the commit with the root partly deleted, and the rollback then restored Perfy over a tree that the
+/// collector refuses.
+pub fn purge(root: &Path, trust: &Trust, names: &dyn Names) -> Result<Purged, String> {
     match classify(root, trust) {
+        State::Absent => Ok(Purged::Absent),
+        State::Untrusted(why) => Err(format!("not deleted: {why}")),
+        State::Trusted { .. } => {
+            let root_text = text(root)?;
+            let parent = root
+                .parent()
+                .ok_or_else(|| format!("{root_text} has no parent"))?;
+            let name = quarantine_name(&names.utc_stamp(), &names.random_hex16());
+            let aside = parent.join(&name);
+            fsobj::rename_no_follow(root_text, text(&aside)?).map_err(|e| {
+                format!("{root_text} could not be renamed aside for its deletion: {e}")
+            })?;
+            match std::fs::remove_dir_all(&aside) {
+                Ok(()) => Ok(Purged::Deleted),
+                Err(e) => Ok(Purged::Leftover {
+                    name,
+                    why: e.to_string(),
+                }),
+            }
+        }
+    }
+}
+
+/// Deletes the quarantine folder `folder` in place when it passes the tree's checks: `Ok(true)` deleted, `Ok(false)`
+/// absent, `Err` kept (with why). It already has a quarantine name, so a deletion that fails partway leaves the rest
+/// under that name, for the next purge.
+pub fn purge_in_place(folder: &Path, trust: &Trust) -> Result<bool, String> {
+    match classify(folder, trust) {
         State::Absent => Ok(false),
         State::Untrusted(why) => Err(format!("not deleted: {why}")),
-        State::Trusted { .. } => std::fs::remove_dir_all(root)
+        State::Trusted { .. } => std::fs::remove_dir_all(folder)
             .map(|()| true)
-            .map_err(|e| format!("{}: {e}", root.display())),
+            .map_err(|e| format!("{}: {e}", folder.display())),
     }
 }
 

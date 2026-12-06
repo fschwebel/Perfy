@@ -569,7 +569,7 @@ pub fn configure_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
         } else if step == "key-created" {
             delete_key = true;
         } else {
-            tree::undo(&ctx.root, &ctx.trust, step, ctx.log);
+            tree::undo(&ctx.root, &ctx.trust, ctx.names, step, ctx.log);
         }
     }
     if delete_key && let Err(e) = regsetup::delete_tree(ctx.hive, &ctx.perfy_key) {
@@ -915,18 +915,25 @@ pub fn unconfigure_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
 /// it that pass the same checks (an earlier install's quarantine of Perfy's own tree); any other is kept and named
 /// in the log.
 ///
-/// R475-F2: a data tree that is not deleted (not Perfy's, so never entered, or a deletion that failed) fails the
-/// action, and the log says the data was not deleted. Before, the action logged it and succeeded, so the removal
+/// R475-F2: a data tree that is not deleted (not Perfy's, so never entered, or one that could not be renamed aside
+/// for its deletion, R475b-4) fails the action, and the log says the data was not deleted. Before, the action logged it and succeeded, so the removal
 /// ended with success and the exit page said that the data was deleted. Windows Installer documents that a failed
 /// commit action starts the rollback of the transaction, so Perfy stays installed; the quarantine folders are left
 /// untouched in that case. A kept quarantine folder does not fail the action: it is not Perfy's by the checks, or
-/// could not be deleted, and is named in the log.
+/// could not be deleted, and is named in the log. Once the tree is renamed aside, a deletion that fails partway
+/// does not fail the action either: the root is gone, and what is left keeps its quarantine name, named in a
+/// warning and examined again by the quarantine part of this purge and by the next one ([`tree::purge`]).
 pub fn purge(ctx: &Ctx, text: &str) -> Result<(), String> {
     let d = data::parse(text, &["root"])?;
     check_paths(ctx, &d, &["root"])?;
-    match tree::purge(&ctx.root, &ctx.trust) {
-        Ok(true) => ctx.log(&format!("purged {}", ctx.root.display())),
-        Ok(false) => ctx.log(&format!("{} does not exist", ctx.root.display())),
+    match tree::purge(&ctx.root, &ctx.trust, ctx.names) {
+        Ok(tree::Purged::Deleted) => ctx.log(&format!("purged {}", ctx.root.display())),
+        Ok(tree::Purged::Leftover { name, why }) => ctx.log(&format!(
+            "warning: purged {}, but part of it could not be deleted ({why}); the rest is kept as {name} next to it, \
+             which the next purge with deletion examines again and an administrator can delete",
+            ctx.root.display()
+        )),
+        Ok(tree::Purged::Absent) => ctx.log(&format!("{} does not exist", ctx.root.display())),
         Err(why) => {
             return Err(format!(
                 "Perfy's recorded data in {} was not deleted ({why}); the removal fails so that it does not end as \
@@ -956,7 +963,7 @@ fn purge_quarantines(ctx: &Ctx) {
     };
     let mut kept = 0usize;
     for folder in folders {
-        match tree::purge(&folder, &ctx.trust) {
+        match tree::purge_in_place(&folder, &ctx.trust) {
             Ok(true) => ctx.log(&format!("purged {}", folder.display())),
             Ok(false) => {}
             Err(why) => {
@@ -2134,12 +2141,13 @@ mod tests {
         std::fs::remove_dir(c.root.join("data")).unwrap();
         std::fs::remove_dir_all(&c.root).unwrap();
 
-        // 2. The root itself is a junction: the junction is renamed, its target untouched.
+        // 2. The root itself is a junction: the junction is renamed, its target untouched. (The second name went to
+        // the rollback's purge, which renames the fresh tree aside before deleting it.)
         junction(&c.root, &outside);
         configure(&c, &configure_data(&s, READER)).unwrap();
         let q2 = s.dir.join(tree::quarantine_name(
             "20261004T120000Z",
-            "0000000000000002",
+            "0000000000000003",
         ));
         assert!(
             perfy_win::fsobj::inspect(q2.to_str().unwrap())
@@ -2715,6 +2723,98 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.starts_with("kept 54 more quarantine folder(s)")),
+            "{lines:?}"
+        );
+    }
+
+    /// Regression (R475b-4): a purge whose tree cannot be renamed aside (a file in it is open without delete
+    /// sharing) deletes nothing and fails, so the rollback restores Perfy over its whole tree. Before, `remove_dir_all`
+    /// ran on the root and deleted what it reached before the open file, then failed with the tree partly deleted.
+    #[test]
+    fn a_purge_that_cannot_rename_the_tree_aside_deletes_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let s = Scratch::new("purge-in-use");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let log = |_: &str| {};
+        let c = ctx(&s, &sys, &names, &log);
+        configure(&c, &configure_data(&s, READER)).unwrap();
+        let config = c.root.join(tree::CONFIG_FILE);
+        assert!(config.exists());
+        std::fs::write(c.root.join("logs").join("a.log"), b"log").unwrap();
+        let db = c.root.join("data").join("perfy.db");
+        std::fs::write(&db, b"db").unwrap();
+        // FILE_SHARE_READ only: no delete sharing.
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&db)
+            .unwrap();
+        let e = purge(&c, &format!("v=1;root={}", s.root().display())).unwrap_err();
+        assert!(e.contains("was not deleted"), "{e}");
+        drop(open);
+        assert!(config.exists(), "config.toml was deleted");
+        assert_eq!(
+            std::fs::read(c.root.join("logs").join("a.log")).unwrap(),
+            b"log"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), b"db");
+        assert_eq!(
+            tree::classify(&c.root, &c.trust),
+            tree::State::Trusted { missing: vec![] }
+        );
+    }
+
+    /// Regression (R475b-4): once the tree is renamed aside, a deletion that fails partway (a file inside that the
+    /// account may not delete) leaves the root absent and the rest under the quarantine name, named in a warning,
+    /// and the purge succeeds. Before, the purge failed with the root partly deleted.
+    #[test]
+    fn a_purge_that_fails_partway_keeps_the_rest_under_a_quarantine_name() {
+        let s = Scratch::new("purge-partway");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let lines = RefCell::new(Vec::<String>::new());
+        let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+        let c = ctx(&s, &sys, &names, &log);
+        configure(&c, &configure_data(&s, READER)).unwrap();
+        let user = perfy_win::token::process_user_sid().unwrap();
+        // The account may not delete `stuck`: no DELETE on it, and FILE_DELETE_CHILD (0x40) denied on its folder.
+        let stuck_dir = c.root.join("data").join("x");
+        let mut sd = perfy_win::sddl::SecurityDescriptor::from_sddl(&format!(
+            "D:P(D;;0x40;;;{user})(A;;FA;;;{user})"
+        ))
+        .unwrap();
+        perfy_win::fsobj::create_dir(stuck_dir.to_str().unwrap(), &mut sd).unwrap();
+        let mut sd =
+            perfy_win::sddl::SecurityDescriptor::from_sddl(&format!("D:P(A;;FR;;;{user})"))
+                .unwrap();
+        perfy_win::fsobj::create_file(stuck_dir.join("stuck").to_str().unwrap(), &mut sd, b"s")
+            .unwrap();
+        let result = purge(&c, &format!("v=1;root={}", s.root().display()));
+        let leftovers: Vec<PathBuf> = tree::quarantine_folders(&c.root).unwrap().collect();
+        let reset = std::process::Command::new(
+            std::path::Path::new(&std::env::var("SystemRoot").unwrap())
+                .join(r"System32\icacls.exe"),
+        )
+        .args([s.dir.to_str().unwrap(), "/reset", "/t", "/c", "/q"])
+        .output()
+        .unwrap();
+        assert!(reset.status.success(), "{reset:?}");
+        result.unwrap();
+        assert_eq!(tree::classify(&c.root, &c.trust), tree::State::Absent);
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        assert!(leftovers[0].join("data").join("x").join("stuck").exists());
+        let name = leftovers[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let lines = lines.borrow();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("warning: purged ") && l.contains(&name)),
             "{lines:?}"
         );
     }

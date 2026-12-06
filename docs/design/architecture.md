@@ -362,7 +362,12 @@ Creation rules (installer custom action, §7.4):
   R475-F2 (2026-12-06): a tree kept (not Perfy's, or a deletion that failed) fails the commit action `PerfyPurge`, and
   its log line says the data was not deleted; Windows Installer documents that a failed commit action starts the
   rollback, so the removal ends with 1603 and Perfy stays installed, instead of a success whose exit page says that
-  the data was deleted (measured in the Sandbox, MSI-T13). The purge then deletes the `Perfy.quarantine-<UTC>-<hex>` folders next to the root that pass
+  the data was deleted (measured in the Sandbox, MSI-T13). R475b-4 (2026-12-06): the trusted root is first renamed
+  aside under a quarantine name through a handle that follows no link, which fails with nothing deleted (a file in
+  use, for instance); only the renamed tree is deleted, and a deletion that fails partway leaves the root absent and
+  the rest under that name, named in a warning, for the next purge (before, the commit failed with the root partly
+  deleted, and the rollback restored Perfy over a tree the collector refuses). The rollback of a created root deletes
+  it the same way. The purge then deletes the `Perfy.quarantine-<UTC>-<hex>` folders next to the root that pass
   the same checks, each classified as a root of its own (R475b-2: every one, read while the folder is listed; the
   64 lowest names before, which 64 folders stamped 1970, creatable by anyone, filled); any other is kept and named in
   the log (the first 16, the rest counted), and does not fail the action. The collector's start warning and About
