@@ -33,6 +33,7 @@ fn facts(agent: AgentOffer) -> LocalFacts {
         nvml: NvmlState::Read("32.0.15.6094".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::NotExposed),
         hw: Default::default(),
+        set_aside: Vec::new(),
     }
 }
 
@@ -266,6 +267,7 @@ fn refused_missing_and_exposed_states_are_named() {
         nvml: NvmlState::Refused("version resource \u{202e}cut\u{7}".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::Exposed),
         hw: Default::default(),
+        set_aside: Vec::new(),
     });
     let mut h = components(trace_source(), DARK, local);
     tall(&mut h);
@@ -1488,6 +1490,32 @@ fn each_collector_fact_is_stated_once_in_both_themes() {
         );
         let window = value_of(&h, "Health window");
         assert!(!window.contains("defaults"), "{window}");
+    }
+}
+
+/// 487 (R475-F3): a data tree that setup set aside (its permissions were not exactly Perfy's at an upgrade) is named
+/// on About's Perfy health card, so its history is not lost from view without a word; without one there is no such
+/// line.
+#[test]
+fn a_data_tree_set_aside_by_setup_is_named_in_both_themes() {
+    let aside = r"C:\ProgramData\Perfy.quarantine-20261206T120000Z-0123456789abcdef".to_owned();
+    for look in [DARK, LIGHT] {
+        let with = FixedLocal::new(LocalFacts {
+            set_aside: vec![aside.clone()],
+            ..facts(AgentOffer::Available)
+        });
+        let mut h = sensors(trace_source(), look, with);
+        h.run();
+        let line = value_of(&h, "Health data set aside");
+        assert!(line.contains(&aside), "{line}");
+        assert!(line.contains("An administrator can delete it"), "{line}");
+        let mut h = sensors(
+            trace_source(),
+            look,
+            FixedLocal::new(facts(AgentOffer::Available)),
+        );
+        h.run();
+        assert!(!has_value(&h, "Health data set aside"));
     }
 }
 

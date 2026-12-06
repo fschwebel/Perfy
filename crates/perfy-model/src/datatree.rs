@@ -42,9 +42,79 @@ pub fn dacl(entry: Entry, admins: &[String], service: &str) -> String {
     format!("D:P{admins}{service_ace}")
 }
 
+/// The start of the name the installer gives a data tree it sets aside (`Perfy.quarantine-<UTC>-<16 hex>`, next to
+/// the root in `C:\ProgramData`): a tree that is not exactly Perfy's at an install or upgrade (architecture.md §4).
+pub const QUARANTINE_PREFIX: &str = "Perfy.quarantine-";
+
+/// Whether `name` is exactly a quarantine name: [`QUARANTINE_PREFIX`], a UTC stamp `yyyymmddThhmmssZ`, `-` and 16
+/// lower-case hexadecimal digits. One definition for the installer, which makes and purges them, and the collector
+/// and the window, which name them (487, R475-F3).
+pub fn is_quarantine_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(QUARANTINE_PREFIX) else {
+        return false;
+    };
+    rest.len() == 16 + 1 + 16
+        && rest.bytes().enumerate().all(|(i, c)| match i {
+            8 => c == b'T',
+            15 => c == b'Z',
+            16 => c == b'-',
+            0..=14 => c.is_ascii_digit(),
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+        })
+}
+
+/// The quarantine names among `names`, sorted, at most `max`, and how many more there were.
+pub fn quarantine_names(
+    names: impl IntoIterator<Item = String>,
+    max: usize,
+) -> (Vec<String>, usize) {
+    let mut found: Vec<String> = names
+        .into_iter()
+        .filter(|n| is_quarantine_name(n))
+        .collect();
+    found.sort();
+    let more = found.len().saturating_sub(max);
+    found.truncate(max);
+    (found, more)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_names_are_exactly_the_installers() {
+        assert!(is_quarantine_name(
+            "Perfy.quarantine-20261204T120000Z-0123456789abcdef"
+        ));
+        for bad in [
+            "Perfy",
+            "Perfy.quarantine-",
+            "Perfy.quarantine-20261204T120000Z-0123456789ABCDEF",
+            "Perfy.quarantine-20261204T120000Z-0123456789abcde",
+            "Perfy.quarantine-20261204X120000Z-0123456789abcdef",
+            "perfy.quarantine-20261204T120000Z-0123456789abcdef",
+        ] {
+            assert!(!is_quarantine_name(bad), "{bad}");
+        }
+        let (found, more) = quarantine_names(
+            [
+                "Perfy",
+                "Perfy.quarantine-20261205T120000Z-00000000000000bb",
+                "Perfy.quarantine-20261204T120000Z-00000000000000aa",
+                "Perfy.quarantine-old",
+            ]
+            .map(str::to_owned),
+            1,
+        );
+        assert_eq!(
+            (found, more),
+            (
+                vec!["Perfy.quarantine-20261204T120000Z-00000000000000aa".to_owned()],
+                1
+            )
+        );
+    }
 
     /// The three DACLs with the production SIDs, as the design states them (architecture.md §4). Both the
     /// custom action and the collector build their descriptors through [`dacl`], so this pins both.

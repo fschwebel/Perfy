@@ -160,6 +160,39 @@ pub fn verify(paths: &ServicePaths, trust: &Trust) -> Result<VerifiedTree, Strin
     Ok(VerifiedTree { _folders: folders })
 }
 
+/// Most set-aside trees the start warning names; the others are counted.
+pub const MAX_SET_ASIDE_NAMED: usize = 8;
+
+/// 487 (R475-F3): the warning the service logs at start when the installer has set a data tree aside next to its
+/// root (`Perfy.quarantine-<UTC>-<hex>`, a tree that was not exactly Perfy's at an install or upgrade, so the
+/// history in it is not in this store); `None` when there is none or the folder cannot be listed. Only the parent
+/// folder's names are read; nothing inside a set-aside tree is opened.
+pub fn set_aside_warning(paths: &ServicePaths) -> Option<String> {
+    let parent = paths.root.parent()?;
+    let names = std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned));
+    let (found, more) = datatree::quarantine_names(names, MAX_SET_ASIDE_NAMED);
+    if found.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = found
+        .iter()
+        .map(|n| parent.join(n).display().to_string())
+        .collect();
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "recorded data set aside by setup, not in this store: {}{more}; setup moves a data folder aside when its \
+         permissions are not exactly Perfy's; an administrator can delete it once it is no longer needed",
+        listed.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +350,27 @@ mod tests {
         junction(&paths2.data(), &elsewhere);
         let e = verify(&paths2, &trust2).expect_err("junction data");
         assert!(e.contains("reparse point"), "{e}");
+    }
+
+    /// 487 (R475-F3): the start warning names the trees setup set aside next to the root, in name order, and
+    /// counts those past the limit; other names are not read as such, and without one there is no warning.
+    #[test]
+    fn the_start_warning_names_the_trees_setup_set_aside() {
+        let dir = TestDir::new("pd-set-aside");
+        let paths = ServicePaths {
+            root: dir.join("Perfy"),
+        };
+        std::fs::create_dir(&paths.root).expect("root");
+        std::fs::create_dir(dir.join("Perfy.quarantine-old")).expect("other");
+        assert_eq!(set_aside_warning(&paths), None);
+        for i in 0..(MAX_SET_ASIDE_NAMED + 2) {
+            let name = format!("Perfy.quarantine-20261204T1200{i:02}Z-00000000000000aa");
+            std::fs::create_dir(dir.join(&name)).expect("set aside");
+        }
+        let warning = set_aside_warning(&paths).expect("a warning");
+        let first = dir.join("Perfy.quarantine-20261204T120000Z-00000000000000aa");
+        assert!(warning.contains(&first.display().to_string()), "{warning}");
+        assert!(warning.contains(" and 2 more;"), "{warning}");
+        assert!(!warning.contains("quarantine-old"), "{warning}");
     }
 }

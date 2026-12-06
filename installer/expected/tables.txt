@@ -102,7 +102,7 @@ row: PerfyExitDlg | DoneOther | Text | 15 | 50 | 340 | 40 | 131074 |  | Windows 
 row: PerfyExitDlg | DoneRemoved | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was removed. Its recorded data and settings stay in C:\\ProgramData\\Perfy; an administrator can delete that folder. |  | 
 row: PerfyExitDlg | DoneRemovedAll | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was removed, with its recorded data and settings. |  | 
 row: PerfyExitDlg | DoneRepaired | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy's files and services were restored. |  | 
-row: PerfyExitDlg | DoneUpgraded | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was upgraded. Its components, reader account, settings and data were kept. |  | 
+row: PerfyExitDlg | DoneUpgraded | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was upgraded; its components, reader account and settings were kept. If the permissions of its data folder had been changed, setup moved that folder aside as C:\\ProgramData\\Perfy.quarantine-(date)-(code); About in Perfy names it. |  | 
 row: PerfyExitDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
 row: PerfyExitDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup completed |  | 
 row: PerfyExitDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
@@ -150,7 +150,7 @@ row: PerfySetupDlg | SensorsPawnio | Text | 30 | 125 | 325 | 12 | 131074 |  | Fo
 row: PerfySetupDlg | TitleInstall | Text | 15 | 10 | 340 | 18 | 131074 |  | {\\PerfyTitleFont}Install Perfy |  | 
 row: PerfySetupDlg | TitleUpgrade | Text | 15 | 10 | 340 | 18 | 131074 |  | {\\PerfyTitleFont}Upgrade Perfy |  | 
 row: PerfySetupDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
-row: PerfySetupDlg | UpgradeText | Text | 15 | 196 | 340 | 36 | 131074 |  | Upgrade keeps Perfy's reader account, settings and data, and the components checked above. Windows asks for administrator approval. |  | 
+row: PerfySetupDlg | UpgradeText | Text | 15 | 196 | 340 | 36 | 131074 |  | Upgrade keeps Perfy's reader account, settings and data (a data folder whose permissions were changed is moved aside), and the components checked above. Windows asks for administrator approval. |  | 
 row: PerfyUserExitDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
 row: PerfyUserExitDlg | Cancelled | Text | 15 | 50 | 340 | 40 | 131075 |  | Nothing was changed on this computer. |  | 
 row: PerfyUserExitDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 

@@ -446,7 +446,7 @@
              TM-84). -->
         <Control Id="UpgradeText" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
                  ShowCondition="WIX_UPGRADE_DETECTED" HideCondition="NOT WIX_UPGRADE_DETECTED"
-                 Text="Upgrade keeps Perfy's reader account, settings and data, and the components checked above. Windows asks for administrator approval." />
+                 Text="Upgrade keeps Perfy's reader account, settings and data (a data folder whose permissions were changed is moved aside), and the components checked above. Windows asks for administrator approval." />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <!-- Install (DEC-194): enabled for the signed-in user's account, for a reader given by an elevated command line,
              or for an upgrade; never by a vendor or optional-component condition. It publishes the choices of the two
@@ -554,7 +554,7 @@
                  Text="Perfy is installed. Open Perfy from the Start menu; its agent starts at your next sign-in, or with Start Perfy agent in the window." />
         <Control Id="DoneUpgraded" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
                  ShowCondition="NOT Installed AND WIX_UPGRADE_DETECTED" HideCondition="Installed OR NOT WIX_UPGRADE_DETECTED"
-                 Text="Perfy was upgraded. Its components, reader account, settings and data were kept." />
+                 Text="Perfy was upgraded; its components, reader account and settings were kept. If the permissions of its data folder had been changed, setup moved that folder aside as C:\ProgramData\Perfy.quarantine-(date)-(code); About in Perfy names it." />
         <Control Id="DoneChanged" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
                  ShowCondition="Installed AND PERFY_UI_ACTION=&quot;change&quot;" HideCondition="NOT Installed OR NOT PERFY_UI_ACTION=&quot;change&quot;"
                  Text="Perfy's components were changed." />

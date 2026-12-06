@@ -206,6 +206,27 @@ pub fn counter_lines(
     out
 }
 
+/// 487 (R475-F3): the line that names the data trees setup set aside (`LocalFacts::set_aside`, full paths), `None`
+/// when there is none. Setup moves the data folder aside, untouched, when its permissions are not exactly Perfy's
+/// at an install or upgrade, and the service starts with an empty store, so the history in it would otherwise be
+/// lost from view without a word.
+pub fn set_aside_text(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let (subject, it) = if paths.len() == 1 {
+        ("It holds", "it")
+    } else {
+        ("They hold", "them")
+    };
+    Some(format!(
+        "Recorded data set aside by setup: {}. {subject} history that Perfy does not show: setup moved the data \
+         folder aside because its permissions had been changed. An administrator can delete {it} when that history \
+         is no longer needed.",
+        paths.join(", ")
+    ))
+}
+
 /// The Perfy health card (one call from `sensors::about_cards`).
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let older = match &app.model.connection {
@@ -269,6 +290,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 widgets::named_value(ui, "Health counters", "Waiting for the counters", false);
             }
         }
+        if let Some(text) = app
+            .local_facts
+            .as_ref()
+            .and_then(|f| set_aside_text(&f.set_aside))
+        {
+            widgets::named_value(ui, "Health data set aside", &text, false);
+        }
         if let Some(Ok(a)) = &app.model.advice_status {
             let line = advice_line(a, &p, app.clock.now_utc());
             widgets::named_value(ui, "Health advice", &line, false);
@@ -321,5 +349,43 @@ mod tests {
             line.starts_with("Advice evaluation: last took 4.2 s (slowest part: memory (D4), 2.1 s); result computed 3"),
             "{line}"
         );
+    }
+
+    /// 487: one set-aside tree is "it", several "them", none gives no line.
+    #[test]
+    fn the_set_aside_line_names_each_tree() {
+        assert_eq!(set_aside_text(&[]), None);
+        let one = set_aside_text(&[r"C:\ProgramData\Perfy.quarantine-a".to_owned()]).unwrap();
+        assert!(
+            one.starts_with(
+                r"Recorded data set aside by setup: C:\ProgramData\Perfy.quarantine-a. It holds"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.ends_with("delete it when that history is no longer needed."),
+            "{one}"
+        );
+        let two = set_aside_text(&["a".to_owned(), "b".to_owned()]).unwrap();
+        assert!(two.contains(": a, b. They hold"), "{two}");
+        assert!(two.contains("delete them"), "{two}");
+    }
+
+    /// 487: the window lists only the names setup gives, next to the data folder.
+    #[test]
+    fn the_window_lists_the_trees_setup_set_aside() {
+        let dir = std::env::temp_dir().join(format!("perfy-ui-set-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Perfy")).unwrap();
+        std::fs::create_dir(dir.join("Perfy.quarantine-old")).unwrap();
+        assert!(crate::ui::local::set_aside_in(&dir).is_empty());
+        let name = "Perfy.quarantine-20261206T120000Z-0123456789abcdef";
+        std::fs::create_dir(dir.join(name)).unwrap();
+        assert_eq!(
+            crate::ui::local::set_aside_in(&dir),
+            [dir.join(name).display().to_string()]
+        );
+        assert!(crate::ui::local::set_aside_in(&dir.join("absent")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

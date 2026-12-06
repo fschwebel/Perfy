@@ -328,11 +328,21 @@ Creation rules (installer custom action, §7.4):
   full control. The owner keeps implicit READ_CONTROL and WRITE_DAC, and a DACL change never affects handles opened
   earlier. Windows Installer tables (Directory, CreateFolder, MsiLockPermissionsEx) would reuse such a folder, so they
   never author it.
-- If the root exists with an owner other than SYSTEM or Administrators, any non-admin write, WRITE_DAC, WRITE_OWNER or
-  DELETE ACE, or a reparse point, the custom action renames it `Perfy.quarantine-<UTC>-<16 random hex>` through a
-  `DELETE` handle, without taking ownership and without touching its contents (§7.10 choice 2), and creates a fresh
-  tree. It never enumerates, re-ACLs or deletes inside untrusted content. Retry rule of the MSI security research,
-  adopted: `ERROR_ALREADY_EXISTS` after quarantine means quarantine again, at most 3 times, then fail the install.
+- If the root exists and is not exactly as the custom action creates it, the custom action renames it
+  `Perfy.quarantine-<UTC>-<16 random hex>` through a `DELETE` handle, without taking ownership and without touching
+  its contents (§7.10 choice 2), and creates a fresh tree. The rule is exact (`setup::tree::classify`, the same as the
+  collector's start check below; aligned with the code for 487, R475-F3): the root, `data` and `logs` must each be a
+  plain folder at its own final path (no reparse point), owned by SYSTEM or Administrators, with a protected DACL
+  whose entries equal the design's (any added entry, a read-only one included, or a DACL that lost its protected
+  flag is a difference); `config.toml`, when present, a plain file with one link, owned by SYSTEM or Administrators,
+  writable by no one else. It never enumerates, re-ACLs or deletes inside untrusted content. Retry rule of the MSI
+  security research, adopted: `ERROR_ALREADY_EXISTS` after quarantine means quarantine again, at most 3 times, then
+  fail the install. 487 (decided 2026-12-06, option A): the exact rule stays, and a quarantine is no longer silent:
+  the upgrade's last page says that a data folder whose permissions were changed was moved aside, with the name
+  pattern (the client cannot know whether the server did it), the service logs each `Perfy.quarantine-*` folder next
+  to its root at every start (`programdata::set_aside_warning`), and the window names them on About's Perfy health
+  card (`local::set_aside_in`, `health::set_aside_text`; `C:\ProgramData` is listable by any user, and nothing inside
+  is opened).
 - At start the collector only verifies: owner SYSTEM or Administrators, the protected DACL above, no reparse point,
   `config.toml` owned by SYSTEM or Administrators with no non-admin write. A folder mismatch makes it refuse to start
   (event `UnsafeDirectoryAcl`); a `config.toml` mismatch makes it ignore the file (compiled defaults and `ConfigError`).

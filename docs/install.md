@@ -279,6 +279,12 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
   `Perfy PerfyPurge: failed:` line names the reason. Remove Perfy without the data box, then have an administrator
   check that folder. A `C:\ProgramData\Perfy.quarantine-*` folder that is not Perfy's is kept by a removal that
   succeeds, and named in the log (`kept ...`).
+- About (Perfy health) says "Recorded data set aside by setup: C:\ProgramData\Perfy.quarantine-..." (487): an
+  install or upgrade found `C:\ProgramData\Perfy` not exactly as Perfy creates it (for example an account added to
+  the permissions of `data`), moved it aside untouched and started with an empty history, as the upgrade's last page
+  warns; the service log names it at each start. The history stays in that folder, which only administrators can
+  open; delete it from an administrator window when it is no longer needed (a removal with the data box deletes it
+  too when it is exactly Perfy's).
 - An uninstall ends with "Perfy setup stopped" (exit code 1603) and Perfy stays installed when the service account
   `NT SERVICE\Perfy` (`S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743`) is a member of the
   Administrators group (R475-F12). Perfy never adds it there (only to Performance Monitor Users and, with Frame

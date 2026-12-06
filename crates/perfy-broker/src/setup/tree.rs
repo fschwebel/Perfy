@@ -245,35 +245,17 @@ fn create_entry(root: &Path, entry: &str, trust: &Trust) -> Result<(), String> {
     }
 }
 
-/// The start of every quarantine name.
-const QUARANTINE_PREFIX: &str = "Perfy.quarantine-";
-
-/// The quarantine name for `stamp` (UTC `yyyymmddThhmmssZ`) and `random` (16 hex digits).
+/// The quarantine name for `stamp` (UTC `yyyymmddThhmmssZ`) and `random` (16 hex digits); the name rule is
+/// `perfy_model::datatree::is_quarantine_name`, one definition with the collector and the window (487).
 pub fn quarantine_name(stamp: &str, random: &str) -> String {
-    format!("{QUARANTINE_PREFIX}{stamp}-{random}")
-}
-
-/// Whether `name` is exactly a name [`quarantine_name`] gives: the prefix, a UTC stamp `yyyymmddThhmmssZ` and 16
-/// lower-case hexadecimal digits.
-pub fn is_quarantine_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(QUARANTINE_PREFIX) else {
-        return false;
-    };
-    rest.len() == 16 + 1 + 16
-        && rest.bytes().enumerate().all(|(i, c)| match i {
-            8 => c == b'T',
-            15 => c == b'Z',
-            16 => c == b'-',
-            0..=14 => c.is_ascii_digit(),
-            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
-        })
+    format!("{}{stamp}-{random}", datatree::QUARANTINE_PREFIX)
 }
 
 /// Most quarantine folders a purge examines: anyone may create folders in `C:\ProgramData`, so the count is
 /// bounded; the others are kept and counted in the log.
 pub const MAX_QUARANTINE_FOLDERS: usize = 64;
 
-/// The quarantine folders next to `root` (the names [`is_quarantine_name`] accepts, at most
+/// The quarantine folders next to `root` (the names `datatree::is_quarantine_name` accepts, at most
 /// [`MAX_QUARANTINE_FOLDERS`], in name order) and how many more were left out. Nothing is opened but the parent
 /// folder's listing: each one is classified as a root of its own before anything is deleted ([`purge`]).
 pub fn quarantine_folders(root: &Path) -> Result<(Vec<PathBuf>, usize), String> {
@@ -281,14 +263,12 @@ pub fn quarantine_folders(root: &Path) -> Result<(Vec<PathBuf>, usize), String> 
         .parent()
         .ok_or_else(|| format!("{} has no parent", root.display()))?;
     let entries = std::fs::read_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .filter(|n| is_quarantine_name(n))
-        .collect();
-    names.sort();
-    let more = names.len().saturating_sub(MAX_QUARANTINE_FOLDERS);
-    names.truncate(MAX_QUARANTINE_FOLDERS);
+    let (names, more) = datatree::quarantine_names(
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned)),
+        MAX_QUARANTINE_FOLDERS,
+    );
     Ok((names.into_iter().map(|n| parent.join(n)).collect(), more))
 }
 

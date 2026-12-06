@@ -408,6 +408,11 @@ fn production(
         for line in &skipped {
             log.warn("provider", line);
         }
+        // 487 (R475-F3): a data tree setup set aside (Perfy.quarantine-*) is named at each start, so the history
+        // it holds is not lost silently; the window names it too (About, Perfy health).
+        if let Some(line) = programdata::set_aside_warning(&paths) {
+            log.warn("data", &line);
+        }
         serve(
             &layout,
             &service_args(&paths, Source::Native),

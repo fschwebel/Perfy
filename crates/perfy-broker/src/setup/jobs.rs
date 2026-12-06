@@ -2496,10 +2496,9 @@ mod tests {
 
     #[test]
     fn quarantine_names_are_exactly_the_ones_the_install_gives() {
-        assert!(tree::is_quarantine_name(&tree::quarantine_name(
-            "20261204T120000Z",
-            "0123456789abcdef"
-        )));
+        assert!(perfy_model::datatree::is_quarantine_name(
+            &tree::quarantine_name("20261204T120000Z", "0123456789abcdef")
+        ));
         for bad in [
             "Perfy",
             "Perfy.quarantine-",
@@ -2511,7 +2510,7 @@ mod tests {
             "perfy.quarantine-20261204T120000Z-0123456789abcdef",
             "Perfy.quarantine-20261204T120000Z_0123456789abcdef",
         ] {
-            assert!(!tree::is_quarantine_name(bad), "{bad}");
+            assert!(!perfy_model::datatree::is_quarantine_name(bad), "{bad}");
         }
     }
 
