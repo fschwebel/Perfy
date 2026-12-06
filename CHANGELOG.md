@@ -3,6 +3,26 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.58 - 2026-12-06
+
+- Now's tiles draw their 5-minute chart behind their texts across the whole tile, so the tile's height is the chart's
+  scale (a load's 100 % is the top of the tile), and the tiles take less room.
+- Clearer wordings across the window: "Not limited (idle)" in the legends, "No workload", frame caps in frames per
+  second, "All 6 components of this PC are supported", Compare's 95 % confidence intervals, and more.
+- Advice gives an NVMe drive's own throttling time, read from its thermal-management counters, instead of the length
+  of the disk activity around it: a few seconds of throttling during a long install are no longer advice.
+- Advice's graphics card cooling item gives the time at the card's limit as a share of the workloads' time, and a
+  stress test on a PC that does not read the CPU temperature no longer counts as lost all-core clock speed.
+- Bottlenecks' visible period lists every limiter's share, a session's line counts the limiters it does not name,
+  and Measurements marks a mean as approximate on long ranges too.
+- A session without the Perfy agent is described the same way everywhere, and Explain names AMD's graphics library
+  as missing only on a PC with an AMD graphics card.
+- The installed service reads the hardware inventory again after waking from sleep, records a clock change once, and
+  keeps its memory readings on a PC without a page file.
+- The hardware sensors service keeps reading the other sensor buses when one fails at its start or after waking, and
+  writes an event that names a bus it stops reading.
+- With two monitors, the refresh rate advice uses the monitor that shows the game, not the main one.
+
 ## 0.3.35 - 2026-12-06
 
 - The optional component that reads the board and CPU sensors is called the hardware sensors service everywhere: on
