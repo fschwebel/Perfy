@@ -890,14 +890,17 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         crate::pawnio::FILES.len()
     );
 
+    // R475-F1: the commit and the state of the build inputs at the start, compared with the end's before the record
+    // is written.
+    let before = crate::msirecord::Provenance::read(&repo)?;
     let version = match options.version {
         Some(v) => v,
         None => dev_version_in(&repo, env!("CARGO_PKG_VERSION"))?,
     };
-    let stamp = Stamp::new(&version, &crate::msirecord::head(&repo)?)?;
+    let stamp = Stamp::new(&version, &before.commit)?;
     step(&format!(
-        "2/7 release build in a fresh target folder, stamped {} ({})",
-        stamp.version, stamp.commit
+        "2/7 release build in a fresh target folder, stamped {} ({}), build inputs {}",
+        stamp.version, stamp.commit, before.tree
     ));
     let release = build(
         &repo,
@@ -1103,6 +1106,22 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             leaks.join("\n  ")
         ));
     }
+    // R475-F1: the record names the commit and the tree state only when both are the start's (the binaries carry the
+    // start's commit). A blessed build rewrites the golden tables, so its tree may change; its record is never staged
+    // (`lint: blessed`), and the change is only reported.
+    let after = crate::msirecord::Provenance::read(&repo)?;
+    let changed = crate::msirecord::provenance_problems(&before, &after, &stamp.commit);
+    if !changed.is_empty() {
+        if !options.bless {
+            return Err(format!(
+                "no lint record is written: the package is not bound to one commit and tree state:\n  {}",
+                changed.join("\n  ")
+            ));
+        }
+        for problem in &changed {
+            println!("msi: blessed build: {problem}");
+        }
+    }
     let golden = std::fs::read(repo.join("installer").join("expected").join("tables.txt"))
         .map_err(|e| e.to_string())?;
     let name = package
@@ -1112,8 +1131,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let mut pairs: Vec<(String, String)> = vec![
         ("package".into(), name.clone()),
         ("sha256".into(), sha.clone()),
-        ("commit".into(), crate::msirecord::head(&repo)?),
-        ("tree".into(), crate::msirecord::tree_state(&repo)?.into()),
+        ("commit".into(), after.commit.clone()),
+        ("tree".into(), after.tree.into()),
         ("changelog".into(), changelog),
         (
             "lint".into(),

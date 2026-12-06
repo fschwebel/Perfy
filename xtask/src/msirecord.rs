@@ -1,6 +1,7 @@
 //! The lint record that binds a built package to its audit (D-F01, C1-F05). `cargo xtask msi` writes
 //! `target\msi\<package>.lint.json` after the lint passed: the package SHA-256 (read before and after the lint,
-//! and equal), the commit and whether the build inputs were clean, the lint result (`ok`, or `blessed` when the
+//! and equal), the commit and whether the build inputs were clean (both read before the build and again after the
+//! lint, and equal: R475-F1), the lint result (`ok`, or `blessed` when the
 //! golden was rewritten), the golden's SHA-256, the VC runtime pin, the broker's build features (`rmsdk`, M4b.7),
 //! the bundled PresentMon release and SHA-256 (M8) and the SHA-256 of every payload file. `cargo xtask stage`
 //! accepts a `.msi` payload only when such a record exists for that exact file, from the current commit, with a
@@ -12,16 +13,79 @@
 
 use std::path::{Path, PathBuf};
 
-/// The paths whose changes affect the package; a build with any of them modified is recorded as dirty.
-pub const BUILD_INPUTS: [&str; 7] = [
+/// The paths whose changes affect the package; a build with any of them modified is recorded as dirty: the sources
+/// and the build tools (`crates`, `xtask`, `installer` with its golden tables and third-party texts, the Cargo and
+/// toolchain files) and, since R475-F1, what the build compiles in or binds from outside them: `assets` (the fonts and
+/// the window icon compiled into `perfy.exe`, the icon resource linked into `perfy.exe` and `perfy-agent.exe`,
+/// `perfy.ico` bound into the package), `CHANGELOG.md` (About) and `LICENSE` (the licence page). The test
+/// `every_file_the_package_is_built_from_is_a_build_input` scans the sources for such inputs.
+pub const BUILD_INPUTS: [&str; 10] = [
     "crates",
     "xtask",
     "installer",
+    "assets",
     "Cargo.toml",
     "Cargo.lock",
     ".cargo",
     "rust-toolchain.toml",
+    "CHANGELOG.md",
+    "LICENSE",
 ];
+
+/// Whether the repository-relative `path` (`/` or `\` separated) is one of [`BUILD_INPUTS`] or inside one (the tests'
+/// statement of what the list covers).
+#[cfg(test)]
+pub fn covers(path: &str) -> bool {
+    let first = path
+        .trim_start_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    BUILD_INPUTS.contains(&first)
+}
+
+/// The commit and the state of the build inputs, read before the build and again when the record is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    pub commit: String,
+    pub tree: &'static str,
+}
+
+impl Provenance {
+    pub fn read(repo: &Path) -> Result<Provenance, String> {
+        Ok(Provenance {
+            commit: head(repo)?,
+            tree: tree_state(repo)?,
+        })
+    }
+}
+
+/// Why no lint record may be written for a build (empty: it may). R475-F1: the record's commit and tree state were
+/// read only after the build, so a commit made by another session during the build (or a change of the build
+/// inputs) gave a record of `commit: <new>`, `tree: clean` for a package built from neither; `stamped` is the short
+/// commit stamped into the binaries, which must be the start's.
+pub fn provenance_problems(before: &Provenance, after: &Provenance, stamped: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if before.commit != after.commit {
+        out.push(format!(
+            "HEAD moved during the build, from {} to {}",
+            before.commit, after.commit
+        ));
+    }
+    if before.tree != after.tree {
+        out.push(format!(
+            "the build inputs were {} at the start and are {} now",
+            before.tree, after.tree
+        ));
+    }
+    if stamped.is_empty() || !before.commit.starts_with(stamped) {
+        out.push(format!(
+            "the binaries are stamped with commit {stamped:?}, not with {}",
+            before.commit
+        ));
+    }
+    out
+}
 
 /// `target\msi\<file name>.lint.json`.
 pub fn path_for(repo: &Path, package_file_name: &str) -> PathBuf {
@@ -296,5 +360,271 @@ mod tests {
                 "{what} was accepted"
             );
         }
+    }
+
+    fn provenance(commit: &str, tree: &'static str) -> Provenance {
+        Provenance {
+            commit: commit.to_owned(),
+            tree,
+        }
+    }
+
+    /// Regression (R475-F1): a record is written only when the commit and the tree state at the end are the start's
+    /// and the binaries carry the start's commit; a commit made during the build, a tree that became clean (the
+    /// changes committed or reverted) or dirty, or another stamp refuses it.
+    #[test]
+    fn the_record_needs_the_starts_commit_and_tree_state() {
+        let start = provenance(HEAD, "clean");
+        assert!(provenance_problems(&start, &start, &HEAD[..7]).is_empty());
+        let dirty = provenance(HEAD, "dirty");
+        assert!(provenance_problems(&dirty, &dirty, &HEAD[..7]).is_empty());
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        for (what, before, after, stamped) in [
+            (
+                "a commit during the build",
+                &dirty,
+                provenance(other, "clean"),
+                &HEAD[..7],
+            ),
+            (
+                "a commit, tree clean throughout",
+                &start,
+                provenance(other, "clean"),
+                &HEAD[..7],
+            ),
+            (
+                "changes reverted during the build",
+                &dirty,
+                provenance(HEAD, "clean"),
+                &HEAD[..7],
+            ),
+            (
+                "a change during the build",
+                &start,
+                provenance(HEAD, "dirty"),
+                &HEAD[..7],
+            ),
+            (
+                "another stamp",
+                &start,
+                provenance(HEAD, "clean"),
+                &other[..7],
+            ),
+            ("no stamp", &start, provenance(HEAD, "clean"), ""),
+        ] {
+            assert!(
+                !provenance_problems(before, &after, stamped).is_empty(),
+                "{what} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_inputs_cover_their_folders_and_files_only() {
+        for path in [
+            "assets/fonts/Inter-Regular.subset.ttf",
+            r"assets\icon\perfy.ico",
+            "CHANGELOG.md",
+            "LICENSE",
+            "crates/perfy/src/main.rs",
+            "installer/third-party/PresentMon-LICENSE.txt",
+            ".cargo/config.toml",
+        ] {
+            assert!(covers(path), "{path}");
+        }
+        for path in [
+            "docs/install.md",
+            "README.md",
+            "LICENSE.txt",
+            "assets2/x",
+            "scripts/admin/PerfyAdmin.psm1",
+        ] {
+            assert!(!covers(path), "{path}");
+        }
+    }
+
+    /// `source` without its column-0 `#[cfg(test)]` items (a test module up to its closing brace, a `mod x;`, or any
+    /// other item up to its `;` or closing brace). Indented test items stay: an input they name is then counted, never
+    /// missed.
+    fn without_test_items(source: &str) -> String {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].trim_end() != "#[cfg(test)]" {
+                out.push_str(lines[i]);
+                out.push('\n');
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].starts_with("#[") {
+                j += 1;
+            }
+            let item = lines.get(j).map_or("", |l| l.trim_end());
+            i = if item.ends_with(';') {
+                j + 1
+            } else {
+                (j..lines.len())
+                    .find(|&k| lines[k].trim_end() == "}" || lines[k].trim_end() == "};")
+                    .map_or(lines.len(), |k| k + 1)
+            };
+        }
+        out
+    }
+
+    /// The literal paths of `include_str!` and `include_bytes!` in `code`.
+    fn included_paths(code: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for macro_name in ["include_str!(", "include_bytes!("] {
+            let mut rest = code;
+            while let Some(at) = rest.find(macro_name) {
+                rest = &rest[at + macro_name.len()..];
+                let arg = rest.trim_start();
+                if let Some(lit) = arg.strip_prefix('"')
+                    && let Some(end) = lit.find('"')
+                {
+                    out.push(lit[..end].to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// `relative` resolved against `dir`, as a repository-relative path with `/` (`None`: outside the repository).
+    fn repo_relative(repo: &Path, dir: &Path, relative: &str) -> Option<String> {
+        let mut parts: Vec<String> = dir
+            .strip_prefix(repo)
+            .ok()?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        for part in relative.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                p => parts.push(p.to_owned()),
+            }
+        }
+        Some(parts.join("/"))
+    }
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" && name != "target" {
+                    rust_files(&path, out);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Regression (R475-F1): every file the crates compile in (`include_str!`, `include_bytes!` outside test items),
+    /// every file a build script reads (`rerun-if-changed`, a `../` path) and every file `cargo xtask msi` binds from
+    /// outside the release folder is inside [`BUILD_INPUTS`], so a change to it makes the record dirty. Before, the
+    /// fonts, the icons, `CHANGELOG.md` and `LICENSE` were outside the list.
+    #[test]
+    fn every_file_the_package_is_built_from_is_a_build_input() {
+        let repo = crate::repo_root();
+        let mut files = Vec::new();
+        rust_files(&repo.join("crates"), &mut files);
+        let mut checked = 0;
+        let mut outside = Vec::new();
+        for file in &files {
+            let source = std::fs::read_to_string(file).expect("read");
+            let dir = file.parent().expect("parent");
+            let mut paths: Vec<String> = included_paths(&without_test_items(&source));
+            if file.file_name().is_some_and(|n| n == "build.rs") {
+                for line in source.lines() {
+                    if let Some(p) = line.split("rerun-if-changed=").nth(1)
+                        && !p.contains('{')
+                    {
+                        paths.push(p.trim_end_matches(['"', ')', ';']).to_owned());
+                    }
+                    for quoted in line.split('"').skip(1).step_by(2) {
+                        if quoted.starts_with("../") {
+                            paths.push(quoted.to_owned());
+                        }
+                    }
+                }
+            }
+            for p in paths {
+                match repo_relative(&repo, dir, &p) {
+                    Some(r) if covers(&r) => checked += 1,
+                    other => outside.push(format!("{}: {p} ({other:?})", file.display())),
+                }
+            }
+        }
+        for bound in [
+            "assets/icon/perfy.ico".to_owned(),
+            crate::presentmon::LICENCE_PATH.to_owned(),
+        ] {
+            if covers(&bound) {
+                checked += 1;
+            } else {
+                outside.push(format!("bound by cargo xtask msi: {bound}"));
+            }
+        }
+        assert!(
+            outside.is_empty(),
+            "outside BUILD_INPUTS:\n{}",
+            outside.join("\n")
+        );
+        assert!(
+            checked >= 10,
+            "only {checked} inputs found: the scan missed them"
+        );
+    }
+
+    /// Regression (R475-F1): an untracked file under `assets\` or a changed `CHANGELOG.md` makes the build inputs
+    /// dirty (they were outside the pathspec), a changed document does not.
+    #[test]
+    fn a_change_to_an_asset_or_the_changelog_makes_the_tree_dirty() {
+        let dir = std::env::temp_dir().join(format!("perfy-msirecord-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).expect("create");
+        std::fs::create_dir_all(dir.join("docs")).expect("create");
+        let git = |args: &[&str]| {
+            let out = crate::gitcmd::git(&dir)
+                .args([
+                    "-c",
+                    "user.name=Record Test",
+                    "-c",
+                    "user.email=record-test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "{args:?}");
+        };
+        for (name, text) in [
+            ("assets/icon.txt", "1"),
+            ("CHANGELOG.md", "1"),
+            ("docs/a.md", "1"),
+        ] {
+            std::fs::write(dir.join(name), text).expect("write");
+        }
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "c0"]);
+        assert_eq!(tree_state(&dir).unwrap(), "clean");
+        std::fs::write(dir.join("docs/a.md"), "2").expect("write");
+        assert_eq!(tree_state(&dir).unwrap(), "clean", "a document");
+        std::fs::write(dir.join("assets/new.ttf"), "x").expect("write");
+        assert_eq!(tree_state(&dir).unwrap(), "dirty", "an untracked asset");
+        std::fs::remove_file(dir.join("assets/new.ttf")).expect("remove");
+        std::fs::write(dir.join("CHANGELOG.md"), "2").expect("write");
+        assert_eq!(tree_state(&dir).unwrap(), "dirty", "the changelog");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

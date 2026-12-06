@@ -1207,7 +1207,11 @@ writes `target\msi\<package>.lint.json` (package, SHA-256, commit, `clean` or `d
 `ok` or `blessed`, the golden's SHA-256, the VC runtime pin, `broker_features: rmsdk` (M4b.7), the SHA-256 of
 every payload file). `cargo xtask stage`
 refuses an `.msi` payload (by name or compound-file signature) without such a record for that exact file, from the
-current commit, with a clean tree and `lint: ok`; the `--payload` hash must match as before.
+current commit, with a clean tree and `lint: ok`; the `--payload` hash must match as before. R475-F1 (2026-12-06):
+the commit and the tree state are read before the build and again at step 7, and no record is written when either
+changed (a commit by another session during the build) or the binaries carry another commit (a blessed build only
+reports it); the build inputs (`msirecord::BUILD_INPUTS`) include `assets\`, `CHANGELOG.md` and `LICENSE`, which the
+window compiles in and the package binds, and a test scans the sources for any other such input.
 
 VC runtime: DEC-86's prerequisite (a pinned `vcruntime140.dll` version, its System32 file search and launch
 condition) was removed by DEC-186; the executables carry the VC runtime. The Windows 11 check
