@@ -393,7 +393,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   7. Poll at most once per second (AMD guidance, to avoid loading the SMU); re-initialise after resume
      (`EnablePowerMonitorFromResume` if the public SDK exposes it *(unverified)*). Each `GetCPUParameters` runs while
      `Global\Access_PCI` is held (DEC-107 D3 B, SG5-F06; 100 ms wait, a timeout skips the sample and retries after
-     250 ms; security-architecture.md §6).
+     250 ms; security-architecture.md §6). A skip that the retry recovers sends no status; `Contended` goes out
+     from the second skip in a row (item 495: with a board vendor's service holding the mutex about every 2.5 s,
+     the helper sent about 2 900 status records an hour). Each retried sample comes 250 ms late, since calls stay
+     a full second apart: on the development PC 534 samples in 10 minutes instead of 600, the collector carrying
+     the latest one between them.
 - Implemented (M4b): the helper (`perfy-broker --helper rmsdk`, security-architecture.md §4), the broker's supervision
   and pipe (ipc.md §8-§9), and the collector's broker client (`perfy-collector/src/broker_client.rs`): source
   `rmsdk` on `cpu/pkg0`, series `cpu.tctl`, `cpu.ppt`, `cpu.ppt.limit`, `cpu.tdc`, `cpu.tdc.limit`, `cpu.edc`,

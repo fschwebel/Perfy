@@ -22,8 +22,9 @@
 //!    with other tools), each call while that mutex is held ([`PciLock`], DEC-107 D3 B, SG5-F06: it serialises the
 //!    SDK's SMN accesses with the PawnIO helper's and other tools'; a wait longer than [`LOCK_WAIT`] skips the
 //!    sample and retries after [`CONTENDED_RETRY`]; while samples are skipped the helper sends an `Unavailable`
-//!    status with reason `Contended` and the skipped count at the first skip and then once per [`MIN_PERIOD`],
-//!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record, judged by the
+//!    status with reason `Contended` and the skipped count at the second skip in a row (a skip that the retry
+//!    recovers sends nothing, item 495) and then once per [`MIN_PERIOD`], and `Running` at the next sample,
+//!    CR-R11-F01/F02), and sends each sample as a fixed-layout record, judged by the
 //!    record judgement that the store's repair applies too ([`judge`], `perfy_model::rmsdk::judge`, item 301): a
 //!    record with a limit below 1 beside readings is a failed read (#152); a record of zeros, or one with a limit
 //!    above its ceiling, a value outside its range, a single limit below 0 other than the PPT limit or a reading of 0
@@ -325,9 +326,11 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
     let mut next_read = out.clock.now();
     let mut next_audit = out.clock.now() + AUDIT_EVERY;
     let mut failures = 0u32;
-    // CR-R11-F01: samples skipped on a held PCI mutex, in total and in the current run of skips; the next
-    // `Contended` status of that run.
+    // CR-R11-F01: samples skipped on a held PCI mutex, in total and in the current run of skips (attempts in a row
+    // that found the mutex held, item 495); whether a `Contended` status went out since the last sample, and the
+    // next one of that run.
     let mut skipped = 0u64;
+    let mut run_skips = 0u32;
     let mut contended = false;
     let mut next_contended_status = out.clock.now();
     // Item 292 (review L1) and item 301: when the current run of skipped records (records of zeros, records with a
@@ -387,7 +390,12 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         }
         // At most one call per MIN_PERIOD: the next one is due a full period after this one started.
         next_read = now + MIN_PERIOD;
-        let read = match lock.with_pci(|| sdk.read()) {
+        let attempt = lock.with_pci(|| sdk.read());
+        if attempt.is_ok() {
+            // The mutex was taken: a run of skips ends, whatever the read gave.
+            run_skips = 0;
+        }
+        let read = match attempt {
             Ok(Ok(record)) => {
                 match judged(record, &mut learner, now.saturating_duration_since(origin)) {
                     Ok(sample) => Ok(sample),
@@ -466,11 +474,16 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
             }
             Ok(Err(e)) => Err(e),
             Err(why) => {
-                // Another tool held the PCI mutex: no SDK call was made; the sample is skipped. The status keeps
-                // the broker's heartbeat (3 s) satisfied while the hold lasts, so a long hold is shown as
-                // `Contended` instead of a hung helper and a crash loop (CR-R11-F01).
+                // Another tool held the PCI mutex: no SDK call was made; the sample is skipped and tried again after
+                // CONTENDED_RETRY. Item 495 (BC-351): a skip that the retry recovers is a sample a quarter of a
+                // second late, not a change of state, so the first skip of a run sends nothing; from the second in a
+                // row (the retry found the mutex held too, the PawnIO helper's rule, BC-350) a `Contended` status
+                // goes out, then once per period while the run lasts. It keeps the broker's heartbeat (3 s)
+                // satisfied while a long hold lasts, so the hold is shown as `Contended` instead of a hung helper
+                // and a crash loop (CR-R11-F01); its count covers every skip.
                 skipped = skipped.saturating_add(1);
-                if !contended || now >= next_contended_status {
+                run_skips = run_skips.saturating_add(1);
+                if run_skips >= 2 && (!contended || now >= next_contended_status) {
                     out.status(
                         State::Unavailable,
                         Some(ReasonCode::Contended),
@@ -478,8 +491,8 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                         &contended_detail(&why, skipped),
                     )?;
                     next_contended_status = now + MIN_PERIOD;
+                    contended = true;
                 }
-                contended = true;
                 next_read = now + CONTENDED_RETRY;
                 continue;
             }
@@ -1288,14 +1301,14 @@ mod tests {
         });
         rx.recv().unwrap();
         let clock = FakeClock::new();
-        let mut channel = FakeChannel::new(&clock).at(1.1, Command::Stop);
+        let mut channel = FakeChannel::new(&clock).at(1.3, Command::Stop);
         let mut sdk = FakeSdk::default();
         let mut pci = PciMutex::injected(&name);
         assert_eq!(run(&mut sdk, &mut channel, &clock, &mut pci), exit::OK);
         assert_eq!(sdk.read_calls, 0);
         assert!(channel.sample_times().is_empty());
-        // CR-R11-F01: Contended at the first skip and again a period later (attempts at 0, 0.25, 0.5, 0.75 and
-        // 1.0 s, virtual time).
+        // CR-R11-F01, item 495: Contended at the second skip in a row and again a period later (attempts at 0,
+        // 0.25, 0.5, 0.75, 1.0 and 1.25 s, virtual time).
         let contended = (State::Unavailable, Some(ReasonCode::Contended));
         assert_eq!(
             channel.states(),
@@ -1318,7 +1331,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(detail.starts_with("5 skipped, "), "{detail}");
+        assert!(detail.starts_with("6 skipped, "), "{detail}");
         done_tx.send(()).unwrap();
         holder.join().unwrap();
 
@@ -1333,8 +1346,8 @@ mod tests {
     /// CR-R11-F01/F02 (BC-245): another tool holds the PCI mutex for 5 s. Before the fix the helper sent nothing
     /// while it skipped samples, so the broker's heartbeat (3 s) killed it as hung, and the skipped count went
     /// to a standard error that a detached helper does not have. Now a `Contended` status with the count goes
-    /// out at the first skip and then once per period, no gap between records reaches the heartbeat, and the
-    /// first sample after the hold is announced by `Running`.
+    /// out at the second skip in a row (item 495) and then once per period, no gap between records reaches the
+    /// heartbeat, and the first sample after the hold is announced by `Running`.
     #[test]
     fn a_pci_mutex_held_for_5_s_is_reported_as_contended_within_the_heartbeat() {
         let clock = FakeClock::new();
@@ -1390,6 +1403,26 @@ mod tests {
             channel.sent[running_again + 1].1.body,
             Body::Sample(_)
         ));
+    }
+
+    /// Item 495 (BC-351): another tool holds the PCI mutex for the first attempt only, and the retry 250 ms later
+    /// takes it. Before the fix that skip sent `Unavailable{Contended}` and the sample `Running`: with a board
+    /// vendor's service holding the mutex about every 2.5 s, about 2 900 status records an hour went to the broker
+    /// and its state events. A skip the retry recovers is now a late sample, with no status.
+    #[test]
+    fn a_skip_that_its_retry_recovers_sends_no_status() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(3.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        let mut lock = HeldUntil {
+            clock: &clock,
+            until: Duration::from_millis(50),
+        };
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut lock), exit::OK);
+        assert_eq!(
+            channel.states(),
+            [(State::Starting, None), (State::Running, None)]
+        );
     }
 
     /// The count comes first, so it survives the cut to DETAIL_LEN characters.

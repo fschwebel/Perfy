@@ -36,7 +36,8 @@
 //! values as the store keeps them (`rmsdk_stored`: the assembler then takes the DEC-125 flag on the stored value, which
 //! the repair of the stored records relies on, DEC-217), once per sample: the next ticks write nothing while the
 //! sample is within [`MAX_AGE`] (one second and 0.8 s), and STALE after it (item 309, ING-12, DEC-223). A
-//! `Contended` status (the helper skipped a sample on a held PCI mutex and retries 250 ms later) carries the latest
+//! `Contended` status (the helper found the PCI mutex held at two attempts in a row and retries every 250 ms; a
+//! skip that the next attempt recovers sends no status, item 495) carries the latest
 //! sample the same way while it is within [`MAX_AGE`] (no sample at those ticks; it was written again flagged
 //! ESTIMATED); then the source is `Absent{Contended}` (BC-351).
 

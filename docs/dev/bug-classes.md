@@ -4366,11 +4366,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a status that only reports a skipped sample (`Unavailable{Contended}`) keeps the latest sample;
   the provider carries it while it is within `MAX_AGE`, and reports the source Absent with the reason once it is
   older. Since item 309 (DEC-223, BC-3047) the carried sample is not written again (it was, flagged ESTIMATED): the
-  ticks of the carry have no sample, and the window keeps showing the reading.
+  ticks of the carry have no sample, and the window keeps showing the reading. The producer sends such a status
+  only when the skip lasts: the rmsdk helper from the second skip in a row (item 495), the PawnIO helper for a
+  retry that timed out too (BC-350); a skip that the retry recovers is a late sample, not a change of state.
 - **Regression test**: `perfy-collector`
-  `broker_client::tests::a_contended_status_carries_the_fresh_sample_without_writing_it_again`.
+  `broker_client::tests::a_contended_status_carries_the_fresh_sample_without_writing_it_again`; `perfy-broker`
+  `rmsdk_helper::tests::a_skip_that_its_retry_recovers_sends_no_status` (failed before: `Contended`, then
+  `Running`, for one skip).
 - **Instances**:
   - 2026-10-10: `broker_client` `pump` and `BrokerClient::sample` (fixed).
+  - Item 495, 2026-12-07: `rmsdk_helper` `run` still sent `Unavailable{Contended}` and then `Running` for each
+    skip its retry recovered: on the development PC about 1 460 an hour since 2026-10-06, so about 2 900 status
+    records an hour to the broker, whose state events kept 15 an hour and counted the rest as left out (fixed).
+    The class search found no other producer: the PawnIO helper's cycles and module load retry before they
+    report.
 
 ### BC-330 A representative entity or source chosen by catalogue order
 

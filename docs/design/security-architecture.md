@@ -542,8 +542,9 @@ Module details are in [sensors.md](sensors.md) §10.
 - The rmsdk helper holds `Global\Access_PCI` around each `GetCPUParameters` (DEC-107 D3 B, SG5-F06): it opens the
   existing mutex after the SDK files are loaded (a missing one stops it with `NotPresent`); a wait longer than
   100 ms skips the sample, and the next attempt follows after 250 ms. While samples are skipped the helper sends an
-  `Unavailable` status with reason `Contended` and the skipped count at the first skip and then once per second, so
-  the broker's 3 s heartbeat holds and the state event carries the count; the next sample is preceded by `Running`
+  `Unavailable` status with reason `Contended` and the skipped count at the second skip in a row (a skip that the
+  next attempt recovers is a late sample and sends nothing, item 495) and then once per second, so the broker's 3 s
+  heartbeat holds and the state event carries the count; the next sample is preceded by `Running`
   (CR-R11-F01/F02: the helper is detached and has no standard handles). The SDK's initialisation is not under the
   mutex.
 - At start the broker creates any missing `Global\Access_{ISABUS.HTP.Method,SMBUS.HTP.Method,PCI}` when PawnIO is
