@@ -12,7 +12,25 @@
 //! [`super::pins::PAWNIO_DIR`]), the only value the installer writes (SG5-F15): the broker does not rely on the
 //! installer's check.
 
+use perfy_model::config::{Config, Vendor, VendorMode};
 use perfy_win::regsetup::Hive;
+
+/// The service's configuration file (architecture.md §4), which the collector reads too; the broker reads its
+/// switches `[vendors] rmsdk` and `pawnio` (item 499, [`vendor_switch`]).
+pub const CONFIG_FILE: &str = r"C:\ProgramData\Perfy\config.toml";
+
+/// The switch of `vendor` in the configuration file `path`, read only when `trusted` alone may change the file
+/// ([`perfy_win::fsobj::read_trusted`], the collector's check, TM-42): [`VendorMode::Auto`] when the file does not
+/// exist; an error naming the file when it is refused or rejected (a rejected one with the line and column).
+pub fn vendor_switch(path: &str, trusted: &[&str], vendor: Vendor) -> Result<VendorMode, String> {
+    let max = perfy_model::toml_subset::MAX_INPUT_BYTES;
+    let Some(bytes) = perfy_win::fsobj::read_trusted(path, trusted, max)? else {
+        return Ok(VendorMode::Auto);
+    };
+    Config::parse(&bytes)
+        .map(|config| config.vendors.mode(vendor))
+        .map_err(|e| format!("{path}: {e}"))
+}
 
 /// The admin-only settings key.
 pub const SETTINGS_KEY: &str = r"SOFTWARE\Perfy";
@@ -354,6 +372,73 @@ mod tests {
             Ok(Some(dir)) => assert!(dir.eq_ignore_ascii_case(super::super::pins::RMSDK_DIR)),
             Err(e) => assert!(e.contains(r"HKLM\SOFTWARE\Perfy"), "{e}"),
         }
+    }
+
+    /// Item 499: a source's switch comes only from a `config.toml` that only the trusted accounts may change (the
+    /// collector's check, TM-42; the test user, not elevated, stands in for Administrators): a missing file is
+    /// `auto`, the other vendor's switch does not count, and a file another trustee may write, owned by someone else,
+    /// linked under the name or rejected is an error that names the file.
+    #[test]
+    fn a_vendor_switch_comes_only_from_an_admin_only_config_file() {
+        let token = perfy_win::process::token_dump().unwrap();
+        assert!(
+            !token.elevated,
+            "the test user stands in for Administrators"
+        );
+        let me = token.user;
+        let trusted = [perfy_win::secdesc::SYSTEM, me.as_str()];
+        let dir = perfy_testkit::TestDir::new("broker-vendor-switch");
+        let admin_only = format!("O:{me}D:P(A;;FA;;;S-1-5-18)(A;;FA;;;{me})");
+        let create = |name: &str, sddl: &str, text: &str| {
+            let path = dir.join(name).to_str().unwrap().to_owned();
+            let mut sd = perfy_win::sddl::SecurityDescriptor::from_sddl(sddl).unwrap();
+            perfy_win::fsobj::create_file(&path, &mut sd, text.as_bytes()).unwrap();
+            path
+        };
+        let read = |path: &str, vendor| vendor_switch(path, &trusted, vendor);
+        let missing = dir.join("absent.toml").to_str().unwrap().to_owned();
+        assert_eq!(read(&missing, Vendor::PawnIo), Ok(VendorMode::Auto));
+        const OFF: &str = "config_version = 1\n[vendors]\npawnio = \"off\"\n";
+        let off = create("off.toml", &admin_only, OFF);
+        assert_eq!(read(&off, Vendor::PawnIo), Ok(VendorMode::Off));
+        assert_eq!(read(&off, Vendor::RyzenMasterSdk), Ok(VendorMode::Auto));
+        let defaults = create("defaults.toml", &admin_only, "config_version = 1\n");
+        assert_eq!(read(&defaults, Vendor::PawnIo), Ok(VendorMode::Auto));
+
+        let e = vendor_switch(
+            &off,
+            &[
+                perfy_win::secdesc::SYSTEM,
+                perfy_win::secdesc::ADMINISTRATORS,
+            ],
+            Vendor::PawnIo,
+        )
+        .unwrap_err();
+        assert!(e.starts_with(&off) && e.contains("not admin-only"), "{e}");
+        let writable = create(
+            "writable.toml",
+            &format!("{admin_only}(A;;0x00000002;;;S-1-5-11)"),
+            OFF,
+        );
+        let e = read(&writable, Vendor::PawnIo).unwrap_err();
+        assert!(
+            e.contains("not admin-only (S-1-5-11 has write rights"),
+            "{e}"
+        );
+        let linked = dir.join("linked.toml");
+        std::fs::hard_link(&off, &linked).unwrap();
+        let e = read(linked.to_str().unwrap(), Vendor::PawnIo).unwrap_err();
+        assert!(e.contains("2 links"), "{e}");
+        let rejected = create(
+            "rejected.toml",
+            &admin_only,
+            "config_version = 1\n[vendors]\npawnio = \"no\"\n",
+        );
+        let e = read(&rejected, Vendor::PawnIo).unwrap_err();
+        assert!(
+            e.starts_with(&rejected) && e.contains("line 3, column 1"),
+            "{e}"
+        );
     }
 
     #[test]

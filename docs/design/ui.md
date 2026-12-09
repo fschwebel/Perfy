@@ -1757,7 +1757,7 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   Perfy cannot tell whether PawnIO made the change. The line "What changed" below names the change; it often
   comes from another program, such as a vendor utility that installs its own driver when it starts. Your hardware is fine. To turn
   PawnIO back on, open Terminal as administrator, paste the command below and press Enter. Perfy will read PawnIO's
-  sensors again within a minute." (item 496: the check cannot tell who made a change), the command `reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f` (`RmsdkDisabled` for
+  sensors again within two minutes." (item 496: the check cannot tell who made a change; two minutes, review R499-3: the broker's 60 s recheck, then, after a boot, the first start's settle phase), the command `reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f` (`RmsdkDisabled` for
   the Ryzen Master SDK; none for a source without a known mark) with "Copy the command" and "To open Terminal as
   administrator, right-click the Start button and choose Terminal (Admin).", then the broker's detail verbatim in weak text ("What changed: ...", item 497: the changes the broker's check
   found, without the reason code, with "..." at the end when the wire's 64 characters cut them,

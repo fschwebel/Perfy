@@ -1394,6 +1394,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     field.
   - SG4-F13 2026-10-05: `[vendors] presentmon = "off"` was read at service start only; now a switch applied at start
     and on every reload. The console host's `--frame-target` does not read the setting.
+  - Item 499 2026-12-09: `[vendors] pawnio` and `rmsdk` were parsed, written by the installer and documented as
+    turning their source off, but nothing read them: the broker started both whatever they said. The broker now reads
+    them (DEC-260). Search: every key of `perfy_model::config` has a reader outside `perfy-model`
+    (`rg -n 'vendors\.(mode|adlx|presentmon|pawnio|rmsdk)|log\.level|\.analytics' crates --type rust`); all do since
+    this fix. Regression tests: `perfy-broker` `supervisor::tests::a_source_turned_off_in_the_configuration_starts_no_helper_until_turned_back_on`,
+    `turning_the_switch_off_stops_a_running_helper`.
 
 ### BC-69 Success reported before the checks that can refuse
 

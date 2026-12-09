@@ -2176,13 +2176,22 @@ mod tests {
         );
         let s = assess(&input);
         assert_eq!(state(&s, Component::Board), State::Off);
-        assert_eq!(
-            text_of(&s, "board.chip"),
-            format!(
-                "Temperatures, voltages and fans: off. {}",
-                source_names::source_reason_sentence("pawnio", ReasonCode::DisabledByConfig)
-            )
+        let turned_off = format!(
+            "Temperatures, voltages and fans: off. {}",
+            source_names::source_reason_sentence("pawnio", ReasonCode::DisabledByConfig)
         );
+        assert_eq!(text_of(&s, "board.chip"), turned_off);
+        // Item 499: as the collector reports the broker's switch (`broker_client::absent_reason`).
+        input.statuses.as_mut().expect("statuses").insert(
+            "pawnio".to_owned(),
+            SourceStatus::Unavailable {
+                reason: ReasonCode::DisabledByConfig,
+                detail: "[vendors] pawnio = \"off\" in config.toml".to_owned(),
+            },
+        );
+        let s = assess(&input);
+        assert_eq!(state(&s, Component::Board), State::Off);
+        assert_eq!(text_of(&s, "board.chip"), turned_off);
     }
 
     #[test]

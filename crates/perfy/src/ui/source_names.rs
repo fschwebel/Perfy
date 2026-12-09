@@ -230,22 +230,42 @@ fn capitalised(text: &str) -> String {
     }
 }
 
+/// How to open the service's settings file: Notepad's Open box lists text files only, so the path is pasted as the
+/// file name (item 499).
+fn open_config() -> String {
+    format!(
+        "open Notepad as administrator, choose File > Open, paste {CONFIG_FILE} as the file name and press Enter"
+    )
+}
+
 /// The sentence of a source turned off in the service's settings (item 496, W-09: "turned off in config.toml" said
-/// neither where the file is nor which setting). On the service only `[vendors] adlx = "off"` reports
-/// `DisabledByConfig` (it switches both GPU vendors of the agent, `perfy-collector` `agent_hub::configure_for`);
-/// `presentmon = "off"` stops frame capture without this reason, and `rmsdk` and `pawnio` are read by nothing
-/// yet (item 499). The service reads the file at its start.
+/// neither where the file is nor which setting), with what to do and what will follow, in the future tense. On the
+/// service `[vendors] adlx = "off"` reports `DisabledByConfig` (it switches both GPU vendors of the agent,
+/// `perfy-collector` `agent_hub::configure_for`), read when the service starts; `rmsdk` and `pawnio` are read by the
+/// hardware sensors service every minute, and a start after a boot first waits for the services to settle, so the
+/// sentence says two minutes (item 499, review R499-3); `presentmon = "off"` stops frame capture without this
+/// reason.
 fn turned_off_sentence(id: &str) -> String {
+    let open = open_config();
+    let vendor = |key: &str, name: &str| {
+        format!(
+            "It is turned off in Perfy's service settings: the file {CONFIG_FILE} sets {key} to \"off\". To turn \
+             {name} back on, {open}, replace \"off\" with \"auto\" on the {key} line and save the file. Perfy will \
+             read {name}'s sensors again within two minutes."
+        )
+    };
     match id {
         "adlx" | "adl" | "nvml" => format!(
             "It is turned off in Perfy's service settings: the file {CONFIG_FILE} sets adlx to \"off\", which turns \
-             off the readings of AMD and NVIDIA graphics cards. To turn them back on, open Notepad as \
-             administrator, open that file, replace \"off\" with \"auto\" on the adlx line, save it and restart \
-             Windows."
+             off the readings of AMD and NVIDIA graphics cards. To turn them back on, {open}, replace \"off\" with \
+             \"auto\" on the adlx line, save the file and restart Windows. Perfy will read the graphics cards again \
+             after the restart."
         ),
+        "pawnio" => vendor("pawnio", "PawnIO"),
+        "rmsdk" => vendor("rmsdk", "the Ryzen Master SDK"),
         _ => format!(
-            "It is turned off in Perfy's service settings, the file {CONFIG_FILE}; changing it needs administrator \
-             rights, and Perfy reads it again when Windows restarts."
+            "It is turned off in Perfy's service settings, the file {CONFIG_FILE}. Changing it needs administrator \
+             rights; Perfy will read it again when Windows restarts."
         ),
     }
 }
@@ -845,7 +865,7 @@ mod tests {
     #[test]
     fn a_vendor_reason_names_the_component_and_the_action() {
         use ReasonCode::*;
-        let cases: [(&str, ReasonCode, &str, &str); 9] = [
+        let cases: [(&str, ReasonCode, &str, &str); 11] = [
             (
                 "nvml",
                 VersionNotAllowListed,
@@ -899,6 +919,19 @@ mod tests {
                 DisabledByConfig,
                 CONFIG_FILE,
                 "replace \"off\" with \"auto\" on the adlx line",
+            ),
+            // Item 499: the hardware sensors service reads its two switches every minute.
+            (
+                "pawnio",
+                DisabledByConfig,
+                "sets pawnio to \"off\"",
+                "on the pawnio line and save the file. Perfy will read PawnIO's sensors again within two minutes.",
+            ),
+            (
+                "rmsdk",
+                DisabledByConfig,
+                "sets rmsdk to \"off\"",
+                "Perfy will read the Ryzen Master SDK's sensors again within two minutes.",
             ),
         ];
         for (id, reason, starts, action) in cases {

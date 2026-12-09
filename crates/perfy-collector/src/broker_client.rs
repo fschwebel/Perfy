@@ -741,7 +741,8 @@ fn is_contended(st: &Status) -> bool {
 /// stop is not recorded instead of showing the command that deletes the mark. Any other code of the stop, 0 or one
 /// this build does not name, is the recorded stop (`UnexpectedSideEffect`); the code is never used as a number.
 /// A `StopNotRecorded` the broker sends itself (or republishes from a helper) is `Transient`
-/// ([`ReasonCode::received`], L-1): only this mapping makes it.
+/// ([`ReasonCode::received`], L-1): only this mapping makes it. `DisabledByConfig` counts only with `Disabled`, the
+/// state the broker publishes it with (item 499, review R499-6); on `Unavailable` it is a helper's, and `Transient`.
 pub fn absent_reason(st: &Status) -> ReasonCode {
     match (st.state, st.reason) {
         (State::Disabled, Some(ReasonCode::UnexpectedSideEffect))
@@ -749,6 +750,10 @@ pub fn absent_reason(st: &Status) -> ReasonCode {
         {
             ReasonCode::StopNotRecorded
         }
+        // Item 499 (review R499-6): the broker publishes its switch only as `Disabled`; the reason on an `Unavailable`
+        // status comes from a helper's relayed status, and the window would tell an administrator to edit a file
+        // that holds `auto`.
+        (State::Unavailable, Some(ReasonCode::DisabledByConfig)) => ReasonCode::Transient,
         (_, Some(reason)) => reason.received(),
         (_, None) => ReasonCode::Transient,
     }

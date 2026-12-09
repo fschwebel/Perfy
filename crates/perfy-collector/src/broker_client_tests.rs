@@ -1317,6 +1317,17 @@ fn the_unwritten_mark_code_alone_makes_a_stop_not_recorded() {
         absent_reason(&st(State::Unavailable, None, CODE_MARK_NOT_WRITTEN)),
         ReasonCode::Transient
     );
+    // Item 499: a source the switch in config.toml turned off keeps the broker's reason, which the window words; the
+    // reason on a helper's relayed status (Unavailable) is Transient (review R499-6).
+    let by_config = Some(ReasonCode::DisabledByConfig);
+    assert_eq!(
+        absent_reason(&st(State::Disabled, by_config, 0)),
+        ReasonCode::DisabledByConfig
+    );
+    assert_eq!(
+        absent_reason(&st(State::Unavailable, by_config, 0)),
+        ReasonCode::Transient
+    );
     // L-1 (security review of #120): StopNotRecorded is derived here only. Sent by the broker itself, or by a
     // helper whose status the broker republishes, it is Transient, with or without the code.
     let not_recorded = Some(ReasonCode::StopNotRecorded);

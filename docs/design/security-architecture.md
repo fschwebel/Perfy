@@ -254,6 +254,19 @@ Runtime order:
    SeChangeNotifyPrivilege, before any vendor code. M0b runs `rm_probe` from a SYSTEM task with the same stripping, so
    it measures the production privilege set.
 3. The SDK folder comes from the admin-only `RMSDK_DIR` setting written at install, never from environment variables.
+   The switch `[vendors] rmsdk` (`pawnio` for the PawnIO helper) of `C:\ProgramData\Perfy\config.toml` turns the
+   source off (item 499, DEC-260): the broker reads it with the collector's check (TM-42: no reparse point, one link,
+   owner and writers SYSTEM or Administrators only, read through the checked handle), on a thread of its own waited
+   for at most 1 s (review R499-1: the collector's service may read the file, so it could hold it open or take an
+   oplock), in the gates after a recorded safety stop, which stays in view, again once the services settled right
+   before the spawn (R499-2), and every 60 s while the helper runs. `off` publishes `Disabled{DisabledByConfig}`,
+   starts no helper and stops a running one as an idle stop does (`Stop`, then the job closed; a helper still in its
+   start window takes the side-effect comparison). No helper starts before a read succeeded in the broker process (a
+   missing file reads as `auto`): until then the source is `Unavailable{Transient}` with the error. After one, a
+   refused or rejected read keeps the switch read last, with the error in the status detail when the switch is
+   `off` (R499-4). Each new error is an error event. A standard user can neither turn a source on nor off; the
+   collector's service can keep a source from starting while it holds the file, never start one. A wait between runs
+   (a backoff, a crash loop's wait, a hold) is not shortened: no helper runs during it.
 4. **Driver pre-flight** (read-only SCM query): the SDK driver service recorded at M0b for the allow-listed SDK build
    must exist, be RUNNING, and have an ImagePath in an admin-only folder whose file SHA-256 is allow-listed. Otherwise
    the helper reports `DriverNotRunning` and never initialises the SDK. Perfy never installs or starts a driver; DD1

@@ -3,7 +3,14 @@
 //!
 //! 1. Gates, each re-checked every [`Timings::recheck`] while it holds: built without feature `rmsdk`
 //!    (`BuiltWithoutFeature`, never retried); disabled after a side effect (`Disabled{UnexpectedSideEffect}`,
-//!    until an administrator deletes `RmsdkDisabled`; an unreadable state counts as disabled); no SDK folder
+//!    until an administrator deletes `RmsdkDisabled`; an unreadable state counts as disabled); the source turned
+//!    off in `config.toml` (`Disabled{DisabledByConfig}`, item 499, [`Run::switch_gate`]: `[vendors] rmsdk` or
+//!    `pawnio`, read only from a file that only SYSTEM and Administrators may change, with a bounded wait
+//!    ([`Machine::switch`]); no helper starts before a read succeeded in the broker process (`Unavailable{Transient}`,
+//!    review R499-1), and a later refused or rejected read keeps the switch read last; each new error is an error
+//!    event; read again once the services settled, right before the spawn (R499-2), and every [`Timings::recheck`]
+//!    while a helper runs, whose stop is then an idle stop's, step 8; a wait between runs, a backoff, a crash loop's
+//!    wait or a hold, ends first, with no helper running); no SDK folder
 //!    configured (`NotPresent`) or a settings key that is not admin-only (`UnsafeDirectoryAcl`); the driver
 //!    pre-flight (`DriverNotRunning`: the pinned driver service must exist, be RUNNING and have the pinned image;
 //!    Perfy never starts it).
@@ -109,6 +116,7 @@ use super::effects::{Snapshot, compare, side_effects};
 use super::hub::{Audience, Hub};
 use super::notice::Budget;
 use super::settings::{DisabledStore, disabled_text};
+use perfy_model::config::VendorMode;
 use perfy_model::rmsdk::{Dropped, Evidence, Learner, Reported, Verdict};
 use perfy_model::status::ReasonCode;
 use perfy_win::helper::{CommandWriter, Helper, Job, JobLimits, RecordReader};
@@ -202,6 +210,12 @@ pub trait Machine: Send {
     fn sdk_dir(&mut self) -> Result<Option<String>, String>;
     /// The driver pre-flight: `Err(why)` is `DriverNotRunning`.
     fn preflight(&mut self) -> Result<(), String>;
+    /// The source's switch in the service's configuration file (item 499: `[vendors] rmsdk` or `pawnio`,
+    /// [`super::settings::vendor_switch`]): `Auto` when there is no file; an error when the file is refused or
+    /// rejected, or when its read does not end within a bounded wait (review R499-1: another process can hold the
+    /// file; the supervisor's thread is never held by it). Required, with no default, so that no machine leaves an
+    /// administrator's `off` unread.
+    fn switch(&mut self) -> Result<VendorMode, String>;
     /// A snapshot of the services ([`Snapshot::take`] in production).
     fn snapshot(&mut self) -> Snapshot;
     /// Where the disabled state is kept.
@@ -441,6 +455,8 @@ enum Outcome {
     /// Stopped because no subscriber listened (RS-3); not a failure.
     Idle,
     Disabled,
+    /// Stopped because `config.toml` turned the source off (item 499); not a failure.
+    TurnedOff,
     Failed {
         /// The reason the helper reported last, if any.
         reason: Option<ReasonCode>,
@@ -452,6 +468,17 @@ enum Outcome {
         /// review M1).
         refused: Option<Refused>,
     },
+}
+
+/// What the switch of `config.toml` lets a source do (item 499, [`Run::switch_gate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchGate {
+    /// `auto`: the source may start and run.
+    On,
+    /// `off`: no helper starts, a running one is stopped.
+    Off,
+    /// No read of the file succeeded in this broker process yet: no helper starts (review R499-1).
+    NotRead,
 }
 
 /// When a status is written as a state event (SG3B-F05), always within a budget.
@@ -874,6 +901,8 @@ impl Supervisor {
                     learner: Learner::new(timings.evidence, Reported::NONE, Reported::NONE),
                     origin: Instant::now(),
                     published: false,
+                    switch: None,
+                    switch_error: String::new(),
                 };
                 run.main(with_feature);
             })
@@ -959,6 +988,14 @@ struct Run {
     origin: Instant,
     /// Whether the current or last run published a sample (item 306 follow-up review I2).
     published: bool,
+    /// Item 499: the source's switch in `config.toml` as last read from an accepted file (a missing file is `auto`);
+    /// `None` until one is: no helper starts before a read of the file succeeded in this broker process (review R499-1:
+    /// a file held open by another process must not start a source an administrator turned off). A refused or
+    /// rejected read later keeps it ([`Run::switch_gate`]).
+    switch: Option<VendorMode>,
+    /// The error of the last refused or rejected read of that file, written as an event (empty: none since the
+    /// last accepted read).
+    switch_error: String,
 }
 
 /// A running helper: the job (dropping it kills the helper), the process and the command pipe.
@@ -1099,6 +1136,68 @@ impl Run {
         now.saturating_duration_since(due) > self.timings.heartbeat
     }
 
+    /// Item 499: what the switch of `config.toml`, read now ([`Machine::switch`]), lets the source do. A refused or
+    /// rejected read keeps the switch read last ([`Run::switch`]); before any read succeeded it holds the source. Each
+    /// new error text is an error event, within the state events' budget.
+    fn switch_gate(&mut self) -> SwitchGate {
+        match self.machine.switch() {
+            Ok(mode) => {
+                self.switch = Some(mode);
+                self.switch_error.clear();
+            }
+            Err(e) if e != self.switch_error => {
+                let name = self.source.name();
+                let text = match self.switch {
+                    Some(mode) => format!(
+                        "{name}: config.toml is ignored and the switch stays \"{}\": {e}",
+                        mode.as_str()
+                    ),
+                    None => format!(
+                        "{name}: config.toml is not read, so no helper starts until it is: {e}"
+                    ),
+                };
+                self.budgeted_error(&text);
+                self.switch_error = e;
+            }
+            Err(_) => {}
+        }
+        match self.switch {
+            Some(VendorMode::Auto) => SwitchGate::On,
+            Some(VendorMode::Off) => SwitchGate::Off,
+            None => SwitchGate::NotRead,
+        }
+    }
+
+    /// Publishes the status of a source the switch holds ([`Run::switch_gate`]): `Disabled{DisabledByConfig}` when it
+    /// is `off` (review R499-4: with the error of the last read when the file is ignored now, so that an edit that
+    /// was rejected shows), `Unavailable{Transient}` while no read succeeded. The detail holds the error without the
+    /// file's path ([`DETAIL_LEN`] bytes); the error event has it in full.
+    fn publish_switch(&mut self, gate: SwitchGate) {
+        let name = self.source.name();
+        let error = self
+            .switch_error
+            .split_once("config.toml: ")
+            .map_or(self.switch_error.as_str(), |(_, why)| why);
+        let (state, reason, detail) = match gate {
+            SwitchGate::Off if error.is_empty() => (
+                State::Disabled,
+                ReasonCode::DisabledByConfig,
+                format!("[vendors] {name} = \"off\" in config.toml"),
+            ),
+            SwitchGate::Off => (
+                State::Disabled,
+                ReasonCode::DisabledByConfig,
+                format!("{name} = \"off\" kept; config.toml: {error}"),
+            ),
+            SwitchGate::NotRead | SwitchGate::On => (
+                State::Unavailable,
+                ReasonCode::Transient,
+                format!("config.toml not read yet: {error}"),
+            ),
+        };
+        self.publish(state, Some(reason), 0, &detail);
+    }
+
     /// RS-3: whether a subscriber was seen within [`Timings::idle_after`] (the hub looked at now).
     fn wanted(&mut self) -> bool {
         self.listening
@@ -1184,6 +1283,16 @@ impl Run {
                     continue;
                 }
             }
+            // Item 499: an administrator's `off` holds the source after a recorded safety stop, which stays in view
+            // (a side effect of a run the switch ended is one), and before the folder, the pre-flight and a start.
+            let gate = self.switch_gate();
+            if gate != SwitchGate::On {
+                self.publish_switch(gate);
+                if self.idle(self.timings.recheck) {
+                    return;
+                }
+                continue;
+            }
             let dir = match self.machine.sdk_dir() {
                 Ok(Some(dir)) => dir,
                 gate => {
@@ -1254,7 +1363,8 @@ impl Run {
             }
             let (wait, status) = match outcome {
                 Outcome::Stopped => return,
-                Outcome::Disabled => continue,
+                // The gates again: a safety stop, or the switch turned off (item 499).
+                Outcome::Disabled | Outcome::TurnedOff => continue,
                 // Straight to the wait: the gates are checked when a subscriber comes.
                 Outcome::Idle => {
                     if self.wait_for_listener() {
@@ -1505,6 +1615,12 @@ impl Run {
     fn run_helper(&mut self, sdk_dir: &str) -> Outcome {
         let reference = match self.settle.take() {
             Some(after) => match self.settle_before_start(after) {
+                // Review R499-2: the switch again once the services settled (10 to 30 s at the first start), right
+                // before the spawn; a start it holds back settles again when it comes.
+                Some(_) if self.switch_gate() != SwitchGate::On => {
+                    self.settle.get_or_insert(after);
+                    return Outcome::TurnedOff;
+                }
                 Some(reference) => reference,
                 None => return Outcome::Stopped,
             },
@@ -1728,6 +1844,8 @@ impl Run {
         let mut statuses = StatusBucket::new(Instant::now());
         // RS-3: when the hub's subscribers are looked at next.
         let mut next_look = Instant::now();
+        // Item 499: when `config.toml` is read next (the gates read it right before the start).
+        let mut next_switch = Instant::now() + self.timings.recheck;
         // The previous look at the clock (item 292 security review F2).
         let mut last_look = Instant::now();
         loop {
@@ -1745,6 +1863,14 @@ impl Run {
                     // As at the broker's stop; `before` is left in place for the comparison of a start window.
                     self.stop_child(child);
                     return Outcome::Idle;
+                }
+            }
+            if now >= next_switch {
+                next_switch = now + self.timings.recheck;
+                if self.switch_gate() != SwitchGate::On {
+                    // As an idle stop; the gate publishes the status.
+                    self.stop_child(child);
+                    return Outcome::TurnedOff;
                 }
             }
             let overdue = if now >= deadline {
@@ -1827,7 +1953,8 @@ impl Run {
                     }
                     None => deadline,
                 }
-                .min(next_look);
+                .min(next_look)
+                .min(next_switch);
                 match self
                     .events
                     .recv_timeout(wake.saturating_duration_since(now))

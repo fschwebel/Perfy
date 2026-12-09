@@ -81,12 +81,29 @@ impl Script {
     }
 }
 
+/// Item 499: the switch read from `config.toml` (`None`: `auto`) and how often it was read; apart from the script,
+/// whose lock the tests of a held supervisor hold at its event writes, while the run reads the switch every recheck.
+#[derive(Default)]
+struct Switch {
+    mode: Option<Result<VendorMode, String>>,
+    reads: u32,
+}
+
 #[derive(Clone, Default)]
-struct FakeMachine(Arc<Mutex<Script>>);
+struct FakeMachine(Arc<Mutex<Script>>, Arc<Mutex<Switch>>);
 
 impl FakeMachine {
     fn lock(&self) -> MutexGuard<'_, Script> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn switch(&self) -> MutexGuard<'_, Switch> {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Item 499: what the next reads of the switch give.
+    fn set_switch(&self, mode: Result<VendorMode, String>) {
+        self.switch().mode = Some(mode);
     }
 }
 
@@ -126,6 +143,11 @@ impl Machine for Machined {
         let mut s = self.shared.lock();
         s.preflights += 1;
         s.preflight.clone().unwrap_or(Ok(()))
+    }
+    fn switch(&mut self) -> Result<VendorMode, String> {
+        let mut s = self.shared.switch();
+        s.reads += 1;
+        s.mode.clone().unwrap_or(Ok(VendorMode::Auto))
     }
     fn snapshot(&mut self) -> Snapshot {
         let (snapshot, hold) = {
@@ -619,6 +641,8 @@ fn test_run(machine: &FakeMachine) -> Run {
         learner: Learner::new(FAST.evidence, Reported::NONE, Reported::NONE),
         origin: Instant::now(),
         published: false,
+        switch: None,
+        switch_error: String::new(),
     }
 }
 
@@ -1058,6 +1082,214 @@ fn gates_hold_the_helper_back() {
             "{infos:?}"
         );
     }
+}
+
+/// Item 499: the detail of a source turned off in `config.toml`.
+const RMSDK_OFF: &str = "[vendors] rmsdk = \"off\" in config.toml";
+
+/// Item 499: `[vendors] rmsdk = "off"` holds the source `Disabled{DisabledByConfig}`: no folder, pre-flight or
+/// snapshot is read and no helper starts, the switch is read again every recheck, the hold is one state event and no
+/// safety stop; turned back to `auto`, the source starts.
+#[test]
+fn a_source_turned_off_in_the_configuration_starts_no_helper_until_turned_back_on() {
+    let machine = FakeMachine::default();
+    machine.set_switch(Ok(VendorMode::Off));
+    let (s, hub) = start("ok", &machine);
+    let st = wait_for(
+        &hub,
+        "turned off",
+        is(State::Disabled, Some(ReasonCode::DisabledByConfig)),
+    );
+    assert_eq!(st.detail, RMSDK_OFF);
+    std::thread::sleep(FAST.recheck * 4);
+    {
+        let reads = machine.switch().reads;
+        assert!(reads >= 3, "read again: {reads}");
+        let m = machine.lock();
+        assert_eq!((m.preflights, m.snapshots_taken), (0, 0), "no helper");
+        assert!(m.store.0.is_none() && m.events.is_empty(), "{:?}", m.events);
+        assert_eq!(
+            m.infos,
+            [format!("rmsdk: Disabled (DisabledByConfig): {RMSDK_OFF}")]
+        );
+    }
+    machine.set_switch(Ok(VendorMode::Auto));
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+}
+
+/// Item 499: a running helper is stopped as at an idle stop (`Stop`, orderly) within a recheck of the switch turning
+/// `off`, the source is `Disabled{DisabledByConfig}`, and no helper starts again while it stays off.
+#[test]
+fn turning_the_switch_off_stops_a_running_helper() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    machine.set_switch(Ok(VendorMode::Off));
+    let st = wait_for(&hub, "turned off", |st| st.state != State::Running);
+    assert_eq!(
+        (st.state, st.reason, st.detail.as_str()),
+        (
+            State::Disabled,
+            Some(ReasonCode::DisabledByConfig),
+            RMSDK_OFF
+        )
+    );
+    std::thread::sleep(FAST.recheck * 4);
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.preflights, 1, "not started again");
+    assert!(m.store.0.is_none() && m.events.is_empty(), "{:?}", m.events);
+}
+
+/// Item 499, SG3B-F01: turned off while the helper is still in its start window (no `Running` yet), the stop compares
+/// the services as every other end of the window: a side effect disables the source as a safety stop.
+#[test]
+fn turning_the_switch_off_in_the_start_window_takes_the_side_effect_check() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("OffDrv");
+    // The init timeout is past the wait of `wait_for`: only the switch ends the window in time.
+    let timings = Timings {
+        init_timeout: Duration::from_secs(60),
+        stop_wait: Duration::from_millis(200),
+        ..FAST
+    };
+    let (s, hub) = start_with("silent", &machine, timings);
+    // The spawn, not the settle phase before it, whose end reads the switch too (R499-2).
+    wait_for(&hub, "spawned", |st| st.detail == "fake");
+    machine.set_switch(Ok(VendorMode::Off));
+    // The recorded stop stays in view: its gate comes before the switch's.
+    assert_disabled_once(&machine, &hub, "OffDrv");
+    s.stop();
+}
+
+/// Item 499: a recorded safety stop stays in view while the switch is `off` (its gate comes first, so that the window
+/// shows the stop and its remedy); with the stop cleared, the switch holds the source.
+#[test]
+fn a_recorded_safety_stop_shows_before_the_switch() {
+    let machine = FakeMachine::default();
+    machine.lock().store = MemoryStore(Some("UnexpectedSideEffect: earlier".to_owned()));
+    machine.set_switch(Ok(VendorMode::Off));
+    let (s, hub) = start("ok", &machine);
+    wait_for(
+        &hub,
+        "the stop",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    machine.lock().store = MemoryStore(None);
+    wait_for(
+        &hub,
+        "turned off",
+        is(State::Disabled, Some(ReasonCode::DisabledByConfig)),
+    );
+    s.stop();
+    assert_eq!(machine.lock().preflights, 0);
+}
+
+/// Item 499 (review R499-1, R499-4): no helper starts before a read of `config.toml` succeeded in the broker process
+/// (`Unavailable{Transient}` with the error); after one, a refused or rejected read keeps the switch read last: an
+/// `off` stays off with the error in its detail, an `auto` keeps the helper running. Each new error is one error
+/// event, not one per read.
+#[test]
+fn a_rejected_configuration_keeps_the_last_switch_read() {
+    const REJECTED: &str =
+        r#"C:\ProgramData\Perfy\config.toml: line 3, column 1: `rmsdk` must be "auto" or "off""#;
+    let machine = FakeMachine::default();
+    machine.set_switch(Err(REJECTED.to_owned()));
+    let (s, hub) = start("ok", &machine);
+    let st = wait_for(
+        &hub,
+        "not read",
+        is(State::Unavailable, Some(ReasonCode::Transient)),
+    );
+    // The detail drops the path and is cut at the wire's DETAIL_LEN; the event has the error in full.
+    let full = "config.toml not read yet: line 3, column 1: `rmsdk` must be \"auto\" or \"off\"";
+    assert!(
+        st.detail.len() > 50 && full.starts_with(&st.detail),
+        "{}",
+        st.detail
+    );
+    std::thread::sleep(FAST.recheck * 4);
+    {
+        let m = machine.lock();
+        assert_eq!((m.preflights, m.snapshots_taken), (0, 0), "no helper");
+        assert_eq!(
+            m.events,
+            [format!(
+                "rmsdk: config.toml is not read, so no helper starts until it is: {REJECTED}"
+            )]
+        );
+    }
+    machine.set_switch(Ok(VendorMode::Off));
+    wait_for(&hub, "turned off", |st| {
+        st.reason == Some(ReasonCode::DisabledByConfig) && st.detail == RMSDK_OFF
+    });
+    machine.set_switch(Err(REJECTED.to_owned()));
+    let st = wait_for(&hub, "the error shown", |st| st.detail != RMSDK_OFF);
+    assert_eq!(
+        (st.state, st.reason),
+        (State::Disabled, Some(ReasonCode::DisabledByConfig)),
+        "still off"
+    );
+    assert!(
+        st.detail
+            .starts_with("rmsdk = \"off\" kept; config.toml: line 3, column 1: "),
+        "{}",
+        st.detail
+    );
+    machine.set_switch(Ok(VendorMode::Auto));
+    wait_for(&hub, "running", is(State::Running, None));
+    machine.set_switch(Err(REJECTED.to_owned()));
+    std::thread::sleep(FAST.recheck * 4);
+    assert_eq!(
+        hub.current(Source::Rmsdk),
+        Some(Status::new(State::Running, None, 0, "")),
+        "still running"
+    );
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.preflights, 1, "started once");
+    assert_eq!(m.events.len(), 3, "{:?}", m.events);
+    for (event, kept) in m.events[1..].iter().zip(["off", "auto"]) {
+        assert_eq!(
+            *event,
+            format!("rmsdk: config.toml is ignored and the switch stays \"{kept}\": {REJECTED}")
+        );
+    }
+}
+
+/// Item 499 (review R499-2): the switch is read again once the services settled, right before the spawn, so an `off`
+/// written during the first start's settle phase (10 to 30 s in production) starts no helper; the start that comes
+/// once it is `auto` again settles again.
+#[test]
+fn an_off_written_while_the_first_start_settles_starts_no_helper() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        first_quiet: Duration::from_millis(600),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    let (first, rx) = hub.subscribe();
+    wait_for(&hub, "settling", |st| {
+        st.detail.starts_with("waiting for the services to settle")
+    });
+    machine.set_switch(Ok(VendorMode::Off));
+    wait_for(
+        &hub,
+        "turned off",
+        is(State::Disabled, Some(ReasonCode::DisabledByConfig)),
+    );
+    let seen = statuses(&rx, first);
+    assert!(
+        !seen.iter().any(|st| st.detail == "starting the helper"),
+        "{seen:?}"
+    );
+    machine.set_switch(Ok(VendorMode::Auto));
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    let settles = m.infos.iter().filter(|i| i.contains("settled")).count();
+    assert_eq!(settles, 2, "{:?}", m.infos);
 }
 
 /// A helper that sends nothing is stopped at the init timeout; one that sends a malformed record or a

@@ -44,6 +44,9 @@ impl Machine for PawnioMachine {
     fn preflight(&mut self) -> Result<(), String> {
         Ok(())
     }
+    fn switch(&mut self) -> Result<VendorMode, String> {
+        Ok(VendorMode::Auto)
+    }
     fn snapshot(&mut self) -> Snapshot {
         Snapshot::empty()
     }

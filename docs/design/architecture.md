@@ -382,7 +382,11 @@ Configuration and logs:
   line and column). `config_version = 1`; unknown keys rejected; compiled defaults, so a missing file is valid;
   last-good configuration kept on a failed reload (SERVICE_CONTROL_PARAMCHANGE). Sections `[collect]`, `[storage]`,
   `[vendors]` (`rmsdk` / `adlx` / `presentmon` / `pawnio` = `auto` | `off`), `[analytics]`, `[ipc]`, `[log]`. No pipe
-  request changes the configuration.
+  request changes the configuration. The collector applies `adlx` (the agent's `Configure.gpu`) and `presentmon`
+  (frame timing); the broker reads `rmsdk` and `pawnio` itself (item 499, DEC-260), with the collector's admin-only
+  check (`perfy_win::fsobj::read_trusted`), before each helper start and every minute while a helper runs: `off`
+  holds the source `Disabled{DisabledByConfig}` and stops a running helper; no helper starts before a read succeeded
+  (security-architecture.md §4).
 - Implemented in M1a.6: `perfy_model::toml_subset` (grammar, limits and canonical writer in its module documentation)
   and `perfy_model::config`. `config_version` is required and must be 1; the `[vendors]` keys default to `auto`;
   `[log] level` (M3a.9) is `error`, `warn`, `info` (default) or `debug`; `[analytics]` (M8.15) holds the app→workload

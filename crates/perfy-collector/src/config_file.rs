@@ -14,9 +14,10 @@
 //!   following reparse points, with one link and the expected final path (`perfy_win::fsobj::open_file`), its
 //!   owner must be SYSTEM or Administrators and no other trustee may hold a write right
 //!   (`perfy_win::secdesc::writable_only_by`); the bytes are then read through the same handle, so the checked
-//!   file is the parsed one. A file that fails the check is rejected like a malformed one: compiled defaults and
-//!   `ConfigError` at start, the last good configuration and `ConfigError` on a reload (PARAMCHANGE). The
-//!   console host's file is read with [`Access::Plain`].
+//!   file is the parsed one (`perfy_win::fsobj::read_trusted`, which the broker uses for the same file, item 499).
+//!   A file that fails the check is rejected like a malformed one: compiled defaults and `ConfigError` at start,
+//!   the last good configuration and `ConfigError` on a reload (PARAMCHANGE). The console host's file is read with
+//!   [`Access::Plain`].
 
 use perfy_model::config::Config;
 use perfy_model::toml_subset::MAX_INPUT_BYTES;
@@ -89,21 +90,11 @@ pub fn read_with(path: &Path, access: &Access) -> Result<Option<Config>, String>
     let text = path
         .to_str()
         .ok_or_else(|| format!("{shown}: the path is not valid Unicode"))?;
-    let Some(mut file) =
-        perfy_win::fsobj::open_file(text).map_err(|e| format!("{shown}: refused: {e}"))?
-    else {
+    let trusted: Vec<&str> = trusted.iter().map(String::as_str).collect();
+    // The broker reads the same file with the same check (item 499).
+    let Some(bytes) = perfy_win::fsobj::read_trusted(text, &trusted, MAX_INPUT_BYTES)? else {
         return Ok(None);
     };
-    let got = file
-        .descriptor()
-        .map_err(|e| format!("{shown}: refused: {e}"))?;
-    let trusted: Vec<&str> = trusted.iter().map(String::as_str).collect();
-    perfy_win::secdesc::writable_only_by(&got.descriptor, &trusted, false)
-        .map_err(|e| format!("{shown}: not admin-only ({e}); the file is ignored"))?;
-    let bytes = file
-        .read_limited(MAX_INPUT_BYTES)
-        .map_err(|e| format!("{shown}: cannot be read: {e}"))?
-        .ok_or_else(|| format!("{shown}: larger than {} KiB", MAX_INPUT_BYTES / 1024))?;
     Config::parse(&bytes)
         .map(Some)
         .map_err(|e| format!("{shown}: {e}"))

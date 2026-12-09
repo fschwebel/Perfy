@@ -10,6 +10,7 @@
 //! | SDK folder | `RmsdkDir` of the admin-only `HKLM\SOFTWARE\Perfy` | `--rmsdk-dir` (development only), else not configured |
 //! | PawnIO folder (M9.6) | `PawnioDir` of the same key | `--pawnio-dir` (development only), else not configured |
 //! | disabled state | `RmsdkDisabled`, `PawnioDisabled` in the same key | in memory |
+//! | switches `[vendors] rmsdk`, `pawnio` (item 499) | `C:\ProgramData\Perfy\config.toml`, admin-only | none: never turned off |
 //! | bus mutexes (M9.6) | created when PawnIO is configured | the same |
 //! | events ([`super::notice`]) | the `PerfyBroker` event source, if the installer registered it, and standard error | standard error |
 //! | resume | `SERVICE_CONTROL_POWEREVENT` `PBT_APMRESUMEAUTOMATIC` | the line `resume` on standard input |
@@ -27,6 +28,7 @@ use super::server::{Server, ServerConfig};
 use super::settings::{DisabledStore, MemoryStore, RegistryStore};
 use super::supervisor::{Launch, Machine, Supervisor, Timings};
 use perfy_model::accounts::{COLLECTOR_SERVICE_SID, SYSTEM_SID};
+use perfy_model::config::{Vendor, VendorMode};
 use perfy_wire::broker::{PIPE_NAME, SERVICE_NAME, Source, Status, pipe_sddl};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,12 +79,93 @@ pub fn driver_preflight(service: &str, sha256: &[u8; 32]) -> Result<(), String> 
     Ok(())
 }
 
+/// The `[vendors]` switch of a helper source (item 499).
+fn vendor_of(source: Source) -> Vendor {
+    match source {
+        Source::Pawnio => Vendor::PawnIo,
+        Source::Rmsdk | Source::Broker => Vendor::RyzenMasterSdk,
+    }
+}
+
 /// The machine of a real broker, for one helper source (`rmsdk` or `pawnio`).
 pub struct RealMachine {
     pub source: Source,
     pub sdk: SdkSource,
     pub store: Box<dyn DisabledStore>,
     pub notices: Notices,
+    /// Item 499: the configuration file with the source's switch (the service: [`SwitchFile::production`]); `None`:
+    /// no file, the source is never turned off by one (the console host).
+    pub config: Option<SwitchFile>,
+}
+
+/// Item 499 (review R499-1): the longest wait of the supervisor for a read of `config.toml`. The read takes
+/// milliseconds; another process that holds the file (the collector's service account may read it, and so may open it
+/// without sharing or take an oplock) must not hold the supervisor, whose thread also watches the helper.
+pub const SWITCH_READ_WAIT: Duration = Duration::from_secs(1);
+
+/// What reads a source's switch from a configuration file.
+type SwitchRead = fn(&'static str, Vendor) -> Result<VendorMode, String>;
+
+/// The configuration file of a service's machine, read on a thread of its own ([`SwitchFile::read`]).
+pub struct SwitchFile {
+    path: &'static str,
+    read: SwitchRead,
+    /// A read that did not end within its wait: the next call waits for it instead of starting another.
+    pending: Option<std::sync::mpsc::Receiver<Result<VendorMode, String>>>,
+}
+
+impl SwitchFile {
+    /// `C:\ProgramData\Perfy\config.toml`, read only when SYSTEM and Administrators alone may change it.
+    pub fn production() -> SwitchFile {
+        SwitchFile {
+            path: super::settings::CONFIG_FILE,
+            read: read_admin_only,
+            pending: None,
+        }
+    }
+
+    /// The switch of `vendor`, from a read on a thread of its own, waited for at most `wait`: a read that takes longer
+    /// is an error, and the next call waits for that same read (one thread at most is held by a held file).
+    fn switch(&mut self, vendor: Vendor, wait: Duration) -> Result<VendorMode, String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let path = self.path;
+        let rx = match self.pending.take() {
+            Some(rx) => rx,
+            None => {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let read = self.read;
+                std::thread::Builder::new()
+                    .name("perfy-config-read".to_owned())
+                    .spawn(move || {
+                        let _ = tx.send(read(path, vendor));
+                    })
+                    .map_err(|e| format!("{path}: the read cannot start: {e}"))?;
+                rx
+            }
+        };
+        match rx.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending = Some(rx);
+                Err(format!(
+                    "{path}: the read did not end within {} ms; another process may hold the file",
+                    wait.as_millis()
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(format!("{path}: the read ended without a result"))
+            }
+        }
+    }
+}
+
+/// The production read of a switch: the file only when SYSTEM and Administrators alone may change it (TM-42).
+fn read_admin_only(path: &'static str, vendor: Vendor) -> Result<VendorMode, String> {
+    let trusted = [
+        perfy_win::secdesc::SYSTEM,
+        perfy_win::secdesc::ADMINISTRATORS,
+    ];
+    super::settings::vendor_switch(path, &trusted, vendor)
 }
 
 impl RealMachine {
@@ -106,6 +189,13 @@ impl Machine for RealMachine {
     fn preflight(&mut self) -> Result<(), String> {
         let (service, sha256) = self.driver();
         driver_preflight(service, sha256)
+    }
+    fn switch(&mut self) -> Result<VendorMode, String> {
+        let vendor = vendor_of(self.source);
+        match &mut self.config {
+            Some(file) => file.switch(vendor, SWITCH_READ_WAIT),
+            None => Ok(VendorMode::Auto),
+        }
     }
     fn snapshot(&mut self) -> Snapshot {
         // DEC-176: services whose image is in the SDK's or PawnIO's folder are related to the helper; the pinned
@@ -469,12 +559,14 @@ pub fn console(args: &[String]) -> u8 {
         sdk: SdkSource::Fixed(parsed.rmsdk_dir.clone()),
         store: Box::new(MemoryStore::default()),
         notices: Notices::log(None),
+        config: None,
     };
     let pawnio = RealMachine {
         source: Source::Pawnio,
         sdk: SdkSource::Fixed(parsed.pawnio_dir.clone()),
         store: Box::new(MemoryStore::default()),
         notices: Notices::log(None),
+        config: None,
     };
     let broker = match Broker::start(pipe, machine, pawnio, Timings::PRODUCTION, None) {
         Ok(b) => b,
@@ -715,6 +807,22 @@ impl perfy_win::service::ControlHandler for Controls {
     }
 }
 
+/// The service's machine of a helper source: its folder and stop from the admin-only settings key, its switch from
+/// `config.toml` (item 499; review R499-5: tested, so that the service cannot leave the file unread).
+fn service_machine(source: Source, notices: Notices) -> RealMachine {
+    let store = match source {
+        Source::Pawnio => RegistryStore::production_of(super::settings::PAWNIO_DISABLED_VALUE),
+        Source::Rmsdk | Source::Broker => RegistryStore::production(),
+    };
+    RealMachine {
+        source,
+        sdk: SdkSource::Settings,
+        store: Box::new(store),
+        notices,
+        config: Some(SwitchFile::production()),
+    }
+}
+
 fn production(
     core: &perfy_win::service::Core,
     resumes: &std::sync::mpsc::Receiver<()>,
@@ -757,12 +865,7 @@ fn production(
     };
     let notices =
         Notices::log(perfy_win::eventlog::EventSource::open(EVENT_SOURCE, &message_file).ok());
-    let machine = RealMachine {
-        source: Source::Rmsdk,
-        sdk: SdkSource::Settings,
-        store: Box::new(RegistryStore::production()),
-        notices: notices.clone(),
-    };
+    let machine = service_machine(Source::Rmsdk, notices.clone());
     // Item 217: the helpers run from a copy of this image, so that Windows Installer never finds a helper on a
     // file it replaces; without the copy they run from this image, as before (reported, the sensors unaffected).
     let helper_image = match super::helper_image::production() {
@@ -775,14 +878,7 @@ fn production(
             None
         }
     };
-    let pawnio = RealMachine {
-        source: Source::Pawnio,
-        sdk: SdkSource::Settings,
-        store: Box::new(RegistryStore::production_of(
-            super::settings::PAWNIO_DISABLED_VALUE,
-        )),
-        notices,
-    };
+    let pawnio = service_machine(Source::Pawnio, notices);
     let broker = match Broker::start(pipe, machine, pawnio, Timings::PRODUCTION, helper_image) {
         Ok(b) => b,
         Err(e) => return refuse(exit::FAILED, e),
@@ -844,6 +940,87 @@ pub fn service(unmitigated: Option<String>) -> i32 {
 mod tests {
     use super::*;
 
+    /// Item 499: each source reads its own switch; the service's machine reads its file only when SYSTEM and
+    /// Administrators alone may change it (a file of the test user is refused), and the console host's, which has
+    /// none, is never turned off.
+    #[test]
+    fn the_service_reads_its_switch_from_an_admin_only_file_only() {
+        assert_eq!(vendor_of(Source::Pawnio), Vendor::PawnIo);
+        assert_eq!(vendor_of(Source::Rmsdk), Vendor::RyzenMasterSdk);
+        let me = perfy_win::token::process_user_sid().unwrap();
+        let dir = perfy_testkit::TestDir::new("broker-host-switch");
+        let path = dir.join("config.toml").to_str().unwrap().to_owned();
+        let mut sd =
+            perfy_win::sddl::SecurityDescriptor::from_sddl(&format!("O:{me}D:P(A;;FA;;;{me})"))
+                .unwrap();
+        perfy_win::fsobj::create_file(
+            &path,
+            &mut sd,
+            b"config_version = 1\n[vendors]\npawnio = \"off\"\n",
+        )
+        .unwrap();
+        let machine = |config| RealMachine {
+            source: Source::Pawnio,
+            sdk: SdkSource::Fixed(None),
+            store: Box::new(MemoryStore::default()),
+            notices: Notices::log(None),
+            config,
+        };
+        let file = SwitchFile {
+            path: Box::leak(path.into_boxed_str()),
+            ..SwitchFile::production()
+        };
+        let e = machine(Some(file)).switch().unwrap_err();
+        assert!(e.contains("not admin-only"), "{e}");
+        assert_eq!(machine(None).switch(), Ok(VendorMode::Auto));
+        // Review R499-5: both machines of the service read the production file.
+        for source in [Source::Rmsdk, Source::Pawnio] {
+            let m = service_machine(source, Notices::log(None));
+            let file = m.config.as_ref().expect("the service reads config.toml");
+            assert_eq!(file.path, super::super::settings::CONFIG_FILE, "{source:?}");
+            let production: SwitchRead = read_admin_only;
+            assert!(std::ptr::fn_addr_eq(file.read, production), "{source:?}");
+        }
+    }
+
+    /// Review R499-1: a read that another process holds (an open without sharing, an oplock) costs the supervisor at
+    /// most the wait: the call is an error, the next call waits for the same read instead of starting another, and
+    /// the read's result counts once it ends.
+    #[test]
+    fn a_held_read_of_the_switch_costs_at_most_its_wait() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static READS: AtomicU32 = AtomicU32::new(0);
+        fn slow(_: &'static str, _: Vendor) -> Result<VendorMode, String> {
+            READS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(VendorMode::Off)
+        }
+        let mut file = SwitchFile {
+            path: "held.toml",
+            read: slow,
+            pending: None,
+        };
+        let wait = Duration::from_millis(200);
+        let t0 = Instant::now();
+        let e = file.switch(Vendor::PawnIo, wait).unwrap_err();
+        assert!(e.contains("did not end within 200 ms"), "{e}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(file.switch(Vendor::PawnIo, wait).is_err());
+        assert_eq!(
+            file.switch(Vendor::PawnIo, Duration::from_secs(10)),
+            Ok(VendorMode::Off)
+        );
+        assert_eq!(
+            READS.load(Ordering::SeqCst),
+            1,
+            "one read for the three calls"
+        );
+    }
+
     /// Item 497 (review finding 1): the stop's detail holds the changes only, so the console line marks a stop whose
     /// registry value is not written by its code; the written stop has no mark.
     #[test]
@@ -882,6 +1059,7 @@ mod tests {
             notices: Notices::from_fn(move |kind, id, text| {
                 sink.lock().unwrap().push((kind, id, text.to_owned()));
             }),
+            config: None,
         };
         machine.chip_ids_event("pawnio: Super I/O chip IDs 0x2E=0xD802 0x4E=none");
         machine.info_event("pawnio: Running after a passed side-effect check (modules=1)");
@@ -917,6 +1095,7 @@ mod tests {
             notices: Notices::from_fn(move |kind, id, text| {
                 sink.lock().unwrap().push((kind, id, text.to_owned()));
             }),
+            config: None,
         };
         let text = "pawnio: the ISA bus (Super I/O) is held after 5 failed cycles in a row, until the next \
                     start or resume: simulated module error";

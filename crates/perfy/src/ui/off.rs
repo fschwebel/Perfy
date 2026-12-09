@@ -147,8 +147,8 @@ pub fn stop_explanation(id: &str) -> String {
     format!(
         "{}. The line \"{WHAT_CHANGED}\" below names the change; it often comes from another program, such as a vendor \
          utility that installs its own driver when it starts. Your hardware is fine. To turn {short} back on, open Terminal as \
-         administrator, paste the command below and press Enter. Perfy will read {short}'s sensors again within a \
-         minute.",
+         administrator, paste the command below and press Enter. Perfy will read {short}'s sensors again within two \
+         minutes.",
         stop_cause(id)
     )
 }
@@ -491,7 +491,7 @@ mod tests {
              starting, and Perfy cannot tell whether PawnIO made the change. The line \"What changed\" below names \
              the change; it often comes from another program, such as a vendor utility that installs its own driver when it \
              starts. Your hardware is fine. To turn PawnIO back on, open Terminal as administrator, paste the \
-             command below and press Enter. Perfy will read PawnIO's sensors again within a minute."
+             command below and press Enter. Perfy will read PawnIO's sensors again within two minutes."
         );
         assert!(
             stop_explanation("rmsdk")
@@ -500,11 +500,16 @@ mod tests {
         assert!(
             stop_explanation("future").starts_with("Perfy turned future off as a precaution: ")
         );
+        // "Within two minutes" (review R499-3): the broker's recheck, then, when no helper started since the broker
+        // started (a stop or a switch from before a boot), the first start's settle phase, at most its cap, and the
+        // helper's start.
         let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
-        assert!(
-            supervisor.contains("recheck: Duration::from_secs(60)"),
-            "\"within a minute\" is the broker's recheck"
-        );
+        for timing in [
+            "recheck: Duration::from_secs(60)",
+            "settle_cap: Duration::from_secs(30)",
+        ] {
+            assert!(supervisor.contains(timing), "{timing}");
+        }
     }
 
     /// Item 496 (W-01, W-03, W-04): no text about a stop uses the internal words the audit found, or blames the

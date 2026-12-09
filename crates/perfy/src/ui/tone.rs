@@ -295,28 +295,39 @@ mod tests {
     /// reason only with its `Disabled` state (the collector forwards every non-running broker state as
     /// Unavailable). This pins that inference to the broker's source: every publish of the reason in the
     /// supervisor names `State::Disabled` just before it, and the wire documents the pair. A broker change that
-    /// used the reason for a passing state fails here, so the window's wording would be revisited.
+    /// used the reason for a passing state fails here, so the window's wording would be revisited. Item 499: the
+    /// switch in `config.toml` (`DisabledByConfig`) is published the same way.
     #[test]
     fn the_broker_publishes_its_safety_stop_only_as_disabled() {
         let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
         let lines: Vec<&str> = supervisor.lines().collect();
-        let mut publishes = 0;
-        for (i, line) in lines.iter().enumerate() {
-            if !line.contains("Some(ReasonCode::UnexpectedSideEffect)") {
-                continue;
+        // The safety stop is published as `Some(reason)`; the switch's status as a (state, reason, detail) tuple.
+        for (published, at_least) in [
+            ("Some(ReasonCode::UnexpectedSideEffect)", 2),
+            ("ReasonCode::DisabledByConfig,", 2),
+        ] {
+            let reason = published;
+            let mut publishes = 0;
+            for (i, line) in lines.iter().enumerate() {
+                if !line.contains(published) {
+                    continue;
+                }
+                publishes += 1;
+                let before = lines.get(i.saturating_sub(2)..i).unwrap_or_default();
+                assert!(
+                    before.iter().any(|l| l.trim() == "State::Disabled,"),
+                    "supervisor.rs line {}: {reason} published without State::Disabled",
+                    i + 1
+                );
             }
-            publishes += 1;
-            let before = lines.get(i.saturating_sub(2)..i).unwrap_or_default();
             assert!(
-                before.iter().any(|l| l.trim() == "State::Disabled,"),
-                "supervisor.rs line {}: UnexpectedSideEffect published without State::Disabled",
-                i + 1
+                publishes >= at_least,
+                "{reason}: {publishes} publishes found"
             );
         }
-        assert!(publishes >= 2, "{publishes} publishes found");
         let wire = include_str!("../../../perfy-wire/src/broker.rs");
         assert!(wire.contains(
-            "/// The source is switched off until an administrator re-enables it (`UnexpectedSideEffect`)."
+            "/// The source is switched off until an administrator re-enables it: a safety stop (`UnexpectedSideEffect`) or\n    /// the source's switch in `config.toml` (`DisabledByConfig`, item 499)."
         ));
     }
 

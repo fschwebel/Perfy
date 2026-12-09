@@ -202,7 +202,8 @@ pub enum State {
     Running,
     /// The source cannot run now (the reason says why); the broker retries.
     Unavailable,
-    /// The source is switched off until an administrator re-enables it (`UnexpectedSideEffect`).
+    /// The source is switched off until an administrator re-enables it: a safety stop (`UnexpectedSideEffect`) or
+    /// the source's switch in `config.toml` (`DisabledByConfig`, item 499).
     Disabled,
 }
 

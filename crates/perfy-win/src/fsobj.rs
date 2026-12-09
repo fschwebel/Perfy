@@ -172,6 +172,25 @@ pub fn open_file(path: &str) -> Result<Option<Object>, Refusal> {
     }))
 }
 
+/// Reads the file `path` when only `trusted` may change it (TM-42): opened by [`open_file`], owned by one of
+/// `trusted` with no other trustee holding a write right ([`secdesc::writable_only_by`]), at most `max` bytes, all
+/// through the checked handle, so that the checked file is the one read. `Ok(None)` when it does not exist; an error
+/// names the path. The service's `config.toml`, which the collector and the broker read (item 499).
+pub fn read_trusted(path: &str, trusted: &[&str], max: usize) -> Result<Option<Vec<u8>>, String> {
+    let Some(mut file) = open_file(path).map_err(|e| format!("{path}: refused: {e}"))? else {
+        return Ok(None);
+    };
+    let got = file
+        .descriptor()
+        .map_err(|e| format!("{path}: refused: {e}"))?;
+    secdesc::writable_only_by(&got.descriptor, trusted, false)
+        .map_err(|e| format!("{path}: not admin-only ({e}); the file is ignored"))?;
+    file.read_limited(max)
+        .map_err(|e| format!("{path}: cannot be read: {e}"))?
+        .ok_or_else(|| format!("{path}: larger than {} KiB", max / 1024))
+        .map(Some)
+}
+
 /// Holds the plain file `path` for the time another opener uses it by name (TM-41, next step 31): opened
 /// without following a reparse point and checked on the handle as [`open_file`] does, for reading (an open
 /// for attributes only would not take part in the sharing checks, measured: the name could still be renamed),
