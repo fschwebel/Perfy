@@ -1,0 +1,7 @@
+# Packages published as GitHub releases, oldest first, one version per line; each has its CHANGELOG.md entry.
+# A version is added only once its GitHub release is confirmed as published: a package that is built, staged or
+# installed is not published. The notes of the next GitHub release cover every CHANGELOG.md entry newer than the
+# last version below (publishing.md, "Releasing a package", step 5).
+0.2.1070
+0.2.1074
+0.3.135

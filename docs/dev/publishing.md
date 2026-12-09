@@ -148,7 +148,7 @@ The command needs a clean working tree, like section 3, and never pushes or cont
 
 ## Releasing a package
 
-A release is two commits around a staged upgrade (PROGRESS row 92):
+A release is two commits around a staged upgrade (PROGRESS row 92), then its publication on GitHub and a third commit:
 
 1. "Prepare": a CHANGELOG.md entry `## 0.<m>.<n> - <date>`, where `<m>` is the number of months since 2026-09 (UTC;
    item 226: November 2026 is 0.2) and `<n>` the number of commits of that UTC month reachable from the packaged
@@ -166,3 +166,10 @@ A release is two commits around a staged upgrade (PROGRESS row 92):
    the user pastes into an elevated `pwsh -NoProfile`; the result is
    `C:\ProgramData\PerfyAdmin-<UTC>-<hex>\results\msi-upgrade-pawnio-*.result.json` (exitCode, steps).
 4. "Register": `docs/dev/releases.tsv` and row 92; gate, commit.
+5. "Publish": the user publishes the package as a GitHub release through the web interface (no `gh` command). Its
+   notes, given in a fenced code block, cover every CHANGELOG.md entry newer than the last version of
+   [github-releases.txt](github-releases.txt), not only the package's own entry: one short list (0.3.135's: at most
+   10 bullets, after a "Before you upgrade" line when the upgrade changes behaviour), a change replaced by a later one
+   given in its final form, then the package's SHA-256. The version is added to that file, with row 92, only once the
+   release is confirmed as published; a package that is built, staged or installed is not published, and a package
+   never published is covered by the next one's notes.
