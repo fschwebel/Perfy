@@ -3,6 +3,22 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.135 - 2026-12-09
+
+- After a boot, the hardware sensors service starts PawnIO and the Ryzen Master SDK once Windows has installed no
+  driver for 10 seconds, so a vendor utility that installs its own driver at startup no longer makes Perfy turn PawnIO
+  off as a precaution. Those sensors appear about 10 seconds later.
+- `pawnio = "off"` and `rmsdk = "off"` in `C:\ProgramData\Perfy\config.toml` now turn those sensors off within two
+  minutes, without a restart; before, these two settings were ignored. If you set one of them earlier, those sensors
+  stop after this upgrade.
+- The window's messages are in plain words: a source stopped as a precaution says what changed, that the hardware
+  is fine, the command to paste in Terminal as administrator and when the sensors will be back; a source turned off in
+  the settings file names the file, the line and how to open it.
+- Texts that come straight from Perfy's services or from vendor software are labelled "Technical detail", and a
+  missing Microsoft Visual C++ runtime is shown as a problem to fix, with the fix.
+- The Ryzen Master SDK's readings no longer show "busy" each time another tool briefly holds the PCI bus: a sample
+  read again 250 ms later is only late.
+
 ## 0.3.122 - 2026-12-06
 
 - Now's Frames, Storage, Network and Power tiles scale to a top that means something, the display's highest refresh
