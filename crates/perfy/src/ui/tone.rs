@@ -42,13 +42,12 @@ impl Tone {
 
 /// The reasons for which a source is absent as expected: no agent in the session, no device, not configured, not
 /// installed or not built. Nothing failed; the card says so in one plain line.
-pub const EXPECTED_REASONS: [ReasonCode; 8] = [
+pub const EXPECTED_REASONS: [ReasonCode; 7] = [
     ReasonCode::NoAgentInSession,
     ReasonCode::NotPresent,
     ReasonCode::NotSupported,
     ReasonCode::NeedsUserSession,
     ReasonCode::NoUserLoggedOn,
-    ReasonCode::VendorRuntimeMissing,
     ReasonCode::DisabledByConfig,
     ReasonCode::BuiltWithoutFeature,
 ];
@@ -85,9 +84,12 @@ pub fn reason_standing(reason: ReasonCode) -> Standing {
             Standing::Off
         }
         NotPresent | NotSupported | NeedsUserSession | NoUserLoggedOn | NoAgentInSession
-        | VendorRuntimeMissing | BuiltWithoutFeature => Standing::NotHere,
+        | BuiltWithoutFeature => Standing::NotHere,
         Contended | Transient | Hung | Panicked | PartRestarting => Standing::Passing,
+        // BC-3291: a Visual C++ runtime file missing from System32 (`perfy_win::vendor::Refusal::RuntimeMissing`)
+        // is a fault to fix, not the vendor's software being absent, which is `NotPresent`.
         NeedsElevation
+        | VendorRuntimeMissing
         | VersionNotAllowListed
         | SignatureInvalid
         | HashNotAllowListed
@@ -265,6 +267,7 @@ mod tests {
             ReasonCode::CrashLoop,
             ReasonCode::SignatureInvalid,
             ReasonCode::ExposedToNonAdmins,
+            ReasonCode::VendorRuntimeMissing,
         ] {
             assert_eq!(reason_tone(r), Tone::Failure, "{r:?}");
         }

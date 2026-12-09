@@ -17830,5 +17830,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `ui::source_names::tests::the_safety_stop_reason_blames_no_one`,
   `ui::source_names::tests::the_part_restart_texts_say_the_hourly_retry`.
 - **Instances**:
-  - item 496, 2026-12-09: the three above. Open: `ui::tone` files `VendorRuntimeMissing` among the expected absences
-    (NotHere, "normal on this computer"), the same misreading.
+  - b19a29d3 2026-12-09: the three above.
+  - item 496, 2026-12-09: `ui::tone` filed `VendorRuntimeMissing` among the expected absences (NotHere, "normal on
+    this computer", a weak line); it is a Fault since (`ui::tone::tests::every_reason_code_has_one_standing`), and
+    ui.md's tables follow.

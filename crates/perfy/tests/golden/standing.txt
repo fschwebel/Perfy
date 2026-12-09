@@ -4,7 +4,7 @@
  4 NeedsUserSession: NotHere, Weak
  5 NoUserLoggedOn: NotHere, Weak
  6 NoAgentInSession: NotHere, Weak
- 7 VendorRuntimeMissing: NotHere, Weak
+ 7 VendorRuntimeMissing: Fault, Failure
  8 VersionNotAllowListed: Fault, Failure
  9 SignatureInvalid: Fault, Failure
 10 HashNotAllowListed: Fault, Failure
