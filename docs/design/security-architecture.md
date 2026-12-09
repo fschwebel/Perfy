@@ -339,7 +339,8 @@ driver state changes, last-write times, failed snapshots); any difference kills 
 `RmsdkDisabled`, an event-log error and `Disabled{UnexpectedSideEffect}`; samples are forwarded only after the
 check passed. A mark that cannot be written holds the stop in the broker's memory, with the status code
 `CODE_MARK_NOT_WRITTEN` (0 once written; the window then shows no `reg` command, DEC-173, [ipc.md](ipc.md) §8), a
-status detail that starts "`RmsdkDisabled` not written" (`PawnioDisabled` for PawnIO) and an event-log error, and the
+status detail that holds the changes, as for a written stop (item 497: the changes only, "..." at the end when the
+wire cuts them; the event-log error names the value), and the
 broker writes the mark again at every recheck until it holds (OFF-EDGE, BC-2862). The in-memory hold lasts until the broker restarts: at its stop
 the broker writes the mark once more, and an error event says so when that write fails too, so a new broker
 process would find no mark and start the helper again (ADM-SR-01). The staged `msi-upgrade` and

@@ -1754,15 +1754,17 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
 - A source switched off (DEC-166, `ui::off`): its status word is "Off". A safety stop (the broker switched PawnIO
   or the Ryzen Master SDK off after a side effect, `UnexpectedSideEffect`) has the attention dot and, under the row,
   "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was starting, and
-  Perfy cannot tell whether PawnIO made the change. The technical detail below names the change; it often comes from another
-  program, such as a vendor utility that installs its own driver when it starts. Your hardware is fine. To turn
+  Perfy cannot tell whether PawnIO made the change. The line "What changed" below names the change; it often
+  comes from another program, such as a vendor utility that installs its own driver when it starts. Your hardware is fine. To turn
   PawnIO back on, open Terminal as administrator, paste the command below and press Enter. Perfy will read PawnIO's
   sensors again within a minute." (item 496: the check cannot tell who made a change), the command `reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f` (`RmsdkDisabled` for
   the Ryzen Master SDK; none for a source without a known mark) with "Copy the command" and "To open Terminal as
-  administrator, right-click the Start button and choose Terminal (Admin).", then the broker's detail verbatim in weak text ("Technical detail: ...", item 498). The window
+  administrator, right-click the Start button and choose Terminal (Admin).", then the broker's detail verbatim in weak text ("What changed: ...", item 497: the changes the broker's check
+  found, without the reason code, with "..." at the end when the wire's 64 characters cut them,
+  `perfy-broker` `supervisor::stop_detail`). The window
   gains no privilege: deleting the value is enough, the broker reads it again every 60 s. While the broker cannot
   write the mark (OFF-EDGE, #120, DEC-173), it publishes the stop with the code `CODE_MARK_NOT_WRITTEN` (its detail
-  starts "PawnioDisabled not written"), the collector reports the reason `StopNotRecorded`, and the row shows no
+  holds the changes, as for a written stop, item 497), the collector reports the reason `StopNotRecorded`, and the row shows no
   command, no copy button and no "To open Terminal ..." line (the delete would find nothing). It reads "Perfy
   turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was starting, and Perfy
   cannot tell whether PawnIO made the change. Your hardware is fine. Perfy has not yet saved this decision in the

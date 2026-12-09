@@ -590,10 +590,23 @@ impl ConsoleFeed {
     }
 }
 
-/// The console line of status `s` of `source`.
+/// The console line of status `s` of `source`; a safety stop whose mark is not written says so, since its detail
+/// holds the changes only (item 497).
 fn status_line(source: Source, s: &Status) -> String {
     let reason = s.reason.map(|r| format!(" ({r:?})")).unwrap_or_default();
-    format!("{}: {:?}{reason} {}", source.name(), s.state, s.detail)
+    let unwritten = if s.code == perfy_wire::broker::CODE_MARK_NOT_WRITTEN
+        && s.reason == Some(perfy_model::status::ReasonCode::UnexpectedSideEffect)
+    {
+        " [mark not written]"
+    } else {
+        ""
+    };
+    format!(
+        "{}: {:?}{reason}{unwritten} {}",
+        source.name(),
+        s.state,
+        s.detail
+    )
 }
 
 /// How often the console host prints one board sample per group.
@@ -830,6 +843,30 @@ pub fn service(unmitigated: Option<String>) -> i32 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Item 497 (review finding 1): the stop's detail holds the changes only, so the console line marks a stop whose
+    /// registry value is not written by its code; the written stop has no mark.
+    #[test]
+    fn the_console_line_marks_a_stop_not_written() {
+        use perfy_model::status::ReasonCode;
+        use perfy_wire::broker::{CODE_MARK_NOT_WRITTEN, State};
+        let stop = |code| {
+            Status::new(
+                State::Disabled,
+                Some(ReasonCode::UnexpectedSideEffect),
+                code,
+                "new service X",
+            )
+        };
+        assert_eq!(
+            status_line(Source::Pawnio, &stop(CODE_MARK_NOT_WRITTEN)),
+            "pawnio: Disabled (UnexpectedSideEffect) [mark not written] new service X"
+        );
+        assert_eq!(
+            status_line(Source::Pawnio, &stop(0)),
+            "pawnio: Disabled (UnexpectedSideEffect) new service X"
+        );
+    }
 
     /// HRS-5: the chip IDs event is an Information event of its own id (4), never of the state events' id (1),
     /// whose newest text per source the staged checks read as the source's state; the state event keeps its id.

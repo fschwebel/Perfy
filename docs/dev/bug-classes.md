@@ -2402,6 +2402,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - Item 470 2026-12-06 (review 447, A2-02): Bottlenecks' visible period kept three shares per workload
     and a session's "Limited by" line three limiters, the others neither shown nor counted (fixed: every
     share above 0 % has its row; the line counts the others, `timeline::limited_by`); `ui_timeline` tests.
+  - Item 497 2026-12-09 (UI wording audit W-02): the broker's safety-stop detail, "UnexpectedSideEffect: <n>
+    side effect(s): <changes>", was cut to the wire's 64 characters, so the changed service's name ended
+    mid-word with no mark (fixed: the broker sends the changes only, with "..." at the end when cut,
+    `supervisor::stop_detail`; the window labels them "What changed"); `supervisor::tests::
+    a_stop_detail_is_the_changes_with_a_marked_cut`.
 
 ### BC-136 Result shown against the current inputs instead of the inputs of its request
 

@@ -1959,14 +1959,18 @@ fn a_mark_that_cannot_be_written_is_said_and_written_again_at_the_recheck() {
     }
     let (s, hub) = start("ok", &machine);
     let first = wait_for(&hub, "unwritten", |st| {
-        st.state == State::Disabled && st.detail.starts_with("RmsdkDisabled not written: ")
+        st.state == State::Disabled && st.code == perfy_wire::broker::CODE_MARK_NOT_WRITTEN
     });
     assert_eq!(first.reason, Some(ReasonCode::UnexpectedSideEffect));
-    assert!(first.detail.contains("UnexpectedSideEffect"), "{first:?}");
+    // Item 497: the detail is the changes, without the stored text's head.
+    assert!(first.detail.starts_with("new service EvilDrv"), "{first:?}");
     let written = wait_for(&hub, "written", |st| {
-        st.state == State::Disabled && st.detail.contains("new service EvilDrv")
+        st.state == State::Disabled && st.code == 0 && st.detail.contains("new service EvilDrv")
     });
-    assert!(!written.detail.contains("not written"), "{written:?}");
+    assert!(
+        !written.detail.contains("UnexpectedSideEffect"),
+        "{written:?}"
+    );
     std::thread::sleep(FAST.recheck * 3);
     s.stop();
     let m = machine.lock();
@@ -2002,9 +2006,9 @@ fn an_unwritten_stop_carries_its_code_and_the_written_one_zero() {
         ),
         "{first:?}"
     );
-    assert!(first.detail.starts_with("RmsdkDisabled not written: "));
+    assert!(first.detail.starts_with("new service EvilDrv"), "{first:?}");
     let written = wait_for(&hub, "written", |st| {
-        st.state == State::Disabled && !st.detail.contains("not written")
+        st.state == State::Disabled && st.code == 0
     });
     assert_eq!(
         (written.reason, written.code),
@@ -2040,7 +2044,7 @@ fn a_stop_while_the_mark_is_unwritten_writes_it_once_more() {
     };
     let (s, hub) = start_with("ok", &machine, timings);
     wait_for(&hub, "unwritten", |st| {
-        st.state == State::Disabled && st.detail.starts_with("RmsdkDisabled not written: ")
+        st.state == State::Disabled && st.code == perfy_wire::broker::CODE_MARK_NOT_WRITTEN
     });
     machine.lock().failing_writes = 0;
     s.stop();
@@ -2070,7 +2074,7 @@ fn a_stop_whose_last_write_fails_says_the_hold_ends() {
     };
     let (s, hub) = start_with("ok", &machine, timings);
     wait_for(&hub, "unwritten", |st| {
-        st.state == State::Disabled && st.detail.starts_with("RmsdkDisabled not written: ")
+        st.state == State::Disabled && st.code == perfy_wire::broker::CODE_MARK_NOT_WRITTEN
     });
     s.stop();
     let m = machine.lock();
@@ -4026,5 +4030,47 @@ fn fake_helper() {
     // The misbehaving modes then stay silent until they are stopped.
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Item 497 (W-02): a stop's status detail holds the changes only, without the stored text's head (also in a value
+/// an earlier broker wrote), and a list that does not fit the wire's detail ends with "..." instead of a name cut
+/// without a mark; a detail of another form is kept.
+#[test]
+fn a_stop_detail_is_the_changes_with_a_marked_cut() {
+    let one = disabled_text(&["new service VendorSataModeReader".to_owned()]);
+    assert!(
+        one.starts_with("UnexpectedSideEffect: 1 side effect(s): "),
+        "{one}"
+    );
+    assert_eq!(stop_detail(&one), "new service VendorSataModeReader");
+    let many = disabled_text(&[
+        "new service VendorSataModeReader".to_owned(),
+        "new service key VendorSataModeReader".to_owned(),
+    ]);
+    let cut = stop_detail(&many);
+    assert_eq!(cut.chars().count(), DETAIL_LEN, "{cut}");
+    assert!(
+        cut.starts_with("new service VendorSataModeReader; new service key")
+            && cut.ends_with("..."),
+        "{cut}"
+    );
+    assert_eq!(
+        Status::new(
+            State::Disabled,
+            Some(ReasonCode::UnexpectedSideEffect),
+            0,
+            &cut
+        )
+        .detail,
+        cut,
+        "the wire keeps it whole"
+    );
+    for kept in [
+        "not known: the stored stop cannot be read: access denied",
+        "UnexpectedSideEffect: x side effect(s): y",
+        "",
+    ] {
+        assert_eq!(stop_detail(kept), kept);
     }
 }

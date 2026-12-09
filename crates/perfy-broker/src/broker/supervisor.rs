@@ -1131,7 +1131,7 @@ impl Run {
                         State::Disabled,
                         Some(ReasonCode::UnexpectedSideEffect),
                         0,
-                        &why,
+                        &stop_detail(&why),
                     );
                     if self.idle(self.timings.recheck) {
                         return;
@@ -1139,11 +1139,13 @@ impl Run {
                     continue;
                 }
                 Err(e) => {
+                    // The window labels a stop's detail "What changed" (item 497): this one says that it is not
+                    // known.
                     self.publish(
                         State::Disabled,
                         Some(ReasonCode::UnexpectedSideEffect),
                         0,
-                        &format!("the disabled state cannot be read: {e}"),
+                        &format!("not known: the stored stop cannot be read: {e}"),
                     );
                     if self.idle(self.timings.recheck) {
                         return;
@@ -2088,8 +2090,8 @@ impl Run {
     /// persisted is not held by waiting for another stop.
     ///
     /// OFF-EDGE (#120, BC-2862): a mark that cannot be written is held in memory, published with the code
-    /// [`CODE_MARK_NOT_WRITTEN`] and a detail that says it is not written (the window then shows no command: the
-    /// delete would find nothing; DEC-173), and written again at every recheck; once it is written the stop is the
+    /// [`CODE_MARK_NOT_WRITTEN`] (the window then shows no command: the delete would find nothing; DEC-173; the
+    /// detail holds the changes, as for a written stop, item 497), and written again at every recheck; once it is written the stop is the
     /// recorded one, published with code 0, which the administrator's delete ends. The held stop lasts until the
     /// broker process ends: at a stop request the mark is written once more (ADM-SR-01), with the recorded event if
     /// it holds and an error event that names the end of the hold if not.
@@ -2103,13 +2105,14 @@ impl Run {
                  and the broker writes HKLM\\SOFTWARE\\Perfy {value} again at every recheck. {text}"
             ));
             // Keep it for this process at least: the in-memory fallback of the store's caller. The code tells the
-            // collector, and through it the window, that the mark is not written (DEC-173); the detail says it in
-            // words for the event log and the console host.
+            // collector, and through it the window, that the mark is not written (DEC-173); the error event above
+            // says it in words, and the console host's line marks it (`host::status_line`). Item 497: the detail
+            // holds the changes, as for a written stop.
             self.publish(
                 State::Disabled,
                 Some(ReasonCode::UnexpectedSideEffect),
                 CODE_MARK_NOT_WRITTEN,
-                &unwritten_detail(value, &text),
+                &stop_detail(&text),
             );
             if stopping {
                 return Outcome::Stopped;
@@ -2137,26 +2140,47 @@ impl Run {
             State::Disabled,
             Some(ReasonCode::UnexpectedSideEffect),
             0,
-            &text,
+            &stop_detail(&text),
         );
         Outcome::Disabled
     }
 
     /// The error event of a stop whose mark is written: the source stays off until an administrator deletes it.
+    /// The check compares the services and drivers around the helper's start and cannot tell who made a change
+    /// (item 496, W-03: on 2026-11-28 another program's driver service did), so the event does not say the vendor
+    /// component made it.
     fn recorded_event(&mut self, text: &str) {
         let name = self.source.name();
         let (vendor, _, value) = names(self.source);
         self.machine.error_event(&format!(
-            "{name}: {vendor} changed the service configuration; the helper was stopped and the source \
-             disabled until an administrator deletes HKLM\\SOFTWARE\\Perfy {value}. {text}"
+            "{name}: Windows' services or drivers changed while the {vendor} helper started (the change may come \
+             from another program); the helper was stopped and the source disabled until an administrator deletes \
+             HKLM\\SOFTWARE\\Perfy {value}. {text}"
         ));
     }
 }
 
-/// The status detail of a stop whose mark `value` could not be written (OFF-EDGE, BC-2862): it starts with
-/// "<value> not written", so the detail the window shows verbatim says that the mark is not there yet.
-fn unwritten_detail(value: &str, text: &str) -> String {
-    format!("{value} not written: {text}")
+/// The status detail of a safety stop (item 497, W-02): the changes only, without the head "UnexpectedSideEffect:
+/// <n> side effect(s): " of the stored text ([`disabled_text`], also in a value an earlier broker wrote), and, when
+/// they do not fit the wire's [`DETAIL_LEN`], cut with "..." at the end, so that the window shows a cut name as cut.
+/// The stored text and the stop's error event keep the whole list; the state event after a restart has this cut
+/// detail.
+fn stop_detail(text: &str) -> String {
+    const CUT: &str = "...";
+    let changes = text
+        .strip_prefix("UnexpectedSideEffect: ")
+        .and_then(|rest| rest.split_once(" side effect(s): "))
+        .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(text, |(_, changes)| changes);
+    if changes.chars().count() <= DETAIL_LEN {
+        return changes.to_owned();
+    }
+    let mut cut: String = changes
+        .chars()
+        .take(DETAIL_LEN.saturating_sub(CUT.len()))
+        .collect();
+    cut.push_str(CUT);
+    cut
 }
 
 /// The foreign changes of a passed side-effect check, for its event line (BC-2512): empty when there are

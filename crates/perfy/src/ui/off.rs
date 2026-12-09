@@ -64,6 +64,11 @@ pub const RUN_AS_ADMIN: &str = "To open Terminal as administrator, right-click t
 /// The line after a copy of the command.
 pub const COPIED: &str = "Copied the command to the clipboard.";
 
+/// The label of a safety stop's detail line (item 497, W-02): the broker sends the changes its check found, without
+/// the reason code and with "..." at the end when the wire's 64 characters cut them (`perfy-broker` `supervisor`
+/// `stop_detail`).
+pub const WHAT_CHANGED: &str = "What changed";
+
 /// Now's button that opens Components at what Perfy reads through the source (DEC-212).
 pub const HOW_TO: &str = "How to turn it back on";
 
@@ -140,7 +145,7 @@ pub fn stop_cause(id: &str) -> String {
 pub fn stop_explanation(id: &str) -> String {
     let short = short(id);
     format!(
-        "{}. The technical detail below names the change; it often comes from another program, such as a vendor \
+        "{}. The line \"{WHAT_CHANGED}\" below names the change; it often comes from another program, such as a vendor \
          utility that installs its own driver when it starts. Your hardware is fine. To turn {short} back on, open Terminal as \
          administrator, paste the command below and press Enter. Perfy will read {short}'s sensors again within a \
          minute.",
@@ -483,8 +488,8 @@ mod tests {
         assert_eq!(
             stop_explanation("pawnio"),
             "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was \
-             starting, and Perfy cannot tell whether PawnIO made the change. The technical detail below names the \
-             change; it often comes from another program, such as a vendor utility that installs its own driver when it \
+             starting, and Perfy cannot tell whether PawnIO made the change. The line \"What changed\" below names \
+             the change; it often comes from another program, such as a vendor utility that installs its own driver when it \
              starts. Your hardware is fine. To turn PawnIO back on, open Terminal as administrator, paste the \
              command below and press Enter. Perfy will read PawnIO's sensors again within a minute."
         );

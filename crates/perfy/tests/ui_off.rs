@@ -19,7 +19,7 @@ use perfy_replay::trace::Trace;
 use perfy_wire::ui::{InventoryItem, InventoryKey, InventorySnapshot, SourceEntry, StatusReply};
 
 /// The broker's detail of the live case (2026-11-02).
-const DETAIL: &str = "UnexpectedSideEffect: 1 side effect(s): service P9RdrService_x changed type";
+const DETAIL: &str = "service P9RdrService_x changed type";
 
 /// The reference desktop's facts (Ryzen 9 9950X3D, RX 9070, DDR5, MSI MS-7E49 board).
 const THIS_MACHINE: [(&str, &str); 14] = [
@@ -155,7 +155,7 @@ fn the_sources_row_reads_off_with_the_command_and_its_copy_button_in_both_themes
         assert!(h.query_by_label(off::RUN_AS_ADMIN).is_some());
         assert_eq!(
             value_of(&h, "pawnio detail"),
-            format!("Technical detail: {DETAIL}")
+            format!("What changed: {DETAIL}")
         );
         assert_eq!(
             text_colour(&h, "pawnio detail"),
@@ -168,8 +168,9 @@ fn the_sources_row_reads_off_with_the_command_and_its_copy_button_in_both_themes
     }
 }
 
-/// The broker's detail while it cannot write the mark (`supervisor::unwritten_detail`, cut to 64 characters).
-const UNWRITTEN_DETAIL: &str = "PawnioDisabled not written: UnexpectedSideEffect: 1 side effect(";
+/// The broker's detail while it cannot write the mark: the changes, as for a written stop (`supervisor::stop_detail`,
+/// item 497), here a list cut with its mark.
+const UNWRITTEN_DETAIL: &str = "new service VendorSataModeReader; new service key VendorSata...";
 
 /// The same stop while the broker cannot write `PawnioDisabled` (OFF-EDGE, #120): the collector reports the broker's
 /// `CODE_MARK_NOT_WRITTEN` as `StopNotRecorded` (DEC-173).
@@ -204,7 +205,7 @@ fn a_stop_not_recorded_shows_no_command_and_says_what_ends_it_in_both_themes() {
         assert!(values_with(&h, "reg.exe").is_empty());
         assert_eq!(
             value_of(&h, "pawnio detail"),
-            format!("Technical detail: {UNWRITTEN_DETAIL}")
+            format!("What changed: {UNWRITTEN_DETAIL}")
         );
         assert!(values_with(&h, "source error").is_empty());
     }

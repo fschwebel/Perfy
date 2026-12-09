@@ -135,7 +135,8 @@ pub(crate) fn off_lines(ui: &mut egui::Ui, prefix: &str, id: &str, status: &Sour
     }
     let detail = off::detail(status);
     if !detail.is_empty() {
-        let text = format!("{}: {detail}", crate::ui::source_names::TECHNICAL_DETAIL);
+        // Item 497 (W-02): the broker sends the changes only, "..." at the end when cut.
+        let text = format!("{}: {detail}", crate::ui::off::WHAT_CHANGED);
         named_label(
             ui,
             &format!("{prefix} detail"),
