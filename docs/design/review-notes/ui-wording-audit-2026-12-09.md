@@ -9,6 +9,14 @@ by this audit.
 
 As of: 2026-12-09 (main at 9ad7e76e; installed build 0.3.122)
 
+Status: rewrites applied on 2026-12-09 (items 496, 497 and 498: b19a29d3, 02102f78, a78fbbbf, c9acf4d4 and
+86b35950). Differences from the proposals below: W-01 ends in the future tense ("Perfy will read PawnIO's
+sensors again within a minute") and points to the line "What changed"; W-07 found a third wrong statement
+(`VendorRuntimeMissing` is a Visual C++ runtime file missing from System32, not the vendor's software, BC-3291);
+W-09 names the one switch the service reports (`[vendors] adlx`; `pawnio` and `rmsdk` are read by nothing, item
+499); W-14 found that the agent is part of Perfy's core feature, so a missing `perfy-agent.exe` is repaired, not
+added; W-16 keeps the series names in the advice Details' inputs (a technical list).
+
 ## 1. Scope and method
 
 - Every string literal of `crates/perfy/src` outside tests with at least four words and 25 characters (1,110), read
