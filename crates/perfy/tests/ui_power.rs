@@ -417,7 +417,8 @@ fn a_missing_graphics_card_power_gives_no_estimate_and_names_the_card() {
         assert_eq!(value_of(&h, TILE), perfy::ui::pages::now::POWER_NO_ESTIMATE);
         assert_eq!(
             value_of(&h, &tile_line("Reason")),
-            "The board power of AMD Radeon RX 9070 is not read (it needs the Perfy agent and the vendor's library)"
+            "The board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or NVIDIA \
+             graphics driver; About, Sources shows their state)"
         );
         assert!(!has_value(&h, &tile_line("CPU")));
         assert!(!has_value(&h, &tile_line("Energy today")));
@@ -1375,8 +1376,8 @@ fn an_opened_session_without_the_card_power_names_it() {
     let energy = value_of(&h, "Session 1 energy");
     assert_eq!(
         energy,
-        "Energy (estimated): none for this session: the board power of AMD Radeon RX 9070 is not read (it \
-         needs the Perfy agent and the vendor's library)"
+        "Energy (estimated): none for this session: the board power of AMD Radeon RX 9070 is not read (the \
+         Perfy agent reads it through the AMD or NVIDIA graphics driver; About, Sources shows their state)"
     );
 }
 

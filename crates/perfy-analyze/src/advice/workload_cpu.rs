@@ -733,8 +733,8 @@ pub(super) fn cross_power(
         item.evidence.push(ev(
             "label.tags",
             format!(
-                "at the temperature limit on the same days in up to {} of the time at a power limit (the label \
-                 rollups do not pair the two per second)",
+                "at the temperature limit on the same days in up to {} of the time at a power limit (Perfy's hourly \
+                 summaries do not tell whether both happened in the same second)",
                 words::duration(thermal_too)
             ),
         ));

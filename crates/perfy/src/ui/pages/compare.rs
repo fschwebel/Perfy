@@ -675,7 +675,7 @@ pub fn change(p: &FormatProfile, m: &MetricLine, unit: &str) -> String {
 
 /// What a "not comparable" result means and what to do (UIF-42).
 pub const NOT_COMPARABLE_ADVICE: &str = "Differences may come from these causes rather than from the change. \
-     Choose windows where they match, for example both after an upgrade, or recompute offline.";
+     Choose windows where they match, for example both after an upgrade.";
 
 /// The text of an anchor in the combo box: "Change: <text>, <date>"; an annotation reads "Note: <text>, <date>" and a
 /// run "Run: <label>: took ..., <date>" as on the Advice page (BC-3132, [`glossary::event_line`]).

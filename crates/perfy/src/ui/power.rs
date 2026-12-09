@@ -19,7 +19,9 @@ pub const ESTIMATED: &str = "estimated";
 
 /// The note of an energy derived from minute or hour columns without their sample counts (a service of protocol 3
 /// to 5): each column then counts as covered except for its gaps, which over-counts partly filled buckets.
-pub const APPROXIMATE: &str = "approximate until the Perfy service restarts";
+/// Such a service is an older one still running after an upgrade of the window (item 496, W-14: the text said
+/// neither why nor whether to restart).
+pub const APPROXIMATE: &str = "approximate: restart the computer to finish the Perfy upgrade";
 
 /// One graphics card of the estimate.
 #[derive(Debug, Clone, PartialEq)]
@@ -463,7 +465,8 @@ pub fn missing_reason(missing: Missing, s: &Sources) -> String {
         Missing::NoValue(Input::Cpu) => "the CPU power has no value".to_owned(),
         Missing::NoValue(Input::Gpu(i)) => match s.cards.get(i).and_then(|c| c.power) {
             None => format!(
-                "the board power of {} is not read (it needs the Perfy agent and the vendor's library)",
+                "the board power of {} is not read (the Perfy agent reads it through the AMD or NVIDIA graphics \
+                 driver; About, Sources shows their state)",
                 card(i)
             ),
             Some(_) => format!("the board power of {} has no value", card(i)),

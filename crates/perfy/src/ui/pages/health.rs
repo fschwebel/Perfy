@@ -154,7 +154,10 @@ pub fn counter_lines(
     let store = if h.disk_full {
         "Writes failed: the disk is full, samples are kept in memory".to_owned()
     } else if h.store_error {
-        "Writes failed: the writer reported an error (see the service log)".to_owned()
+        // Item 496 (W-13): the log's place, which only administrators can open, rather than "see the service log".
+        "Writes failed: Perfy's service could not save readings; the cause is in its log, in \
+         C:\\ProgramData\\Perfy\\logs, which an administrator can open"
+            .to_owned()
     } else {
         "Writes Ok".to_owned()
     };
@@ -226,8 +229,8 @@ pub fn set_aside_text(found: &crate::ui::local::SetAside) -> Option<String> {
     };
     Some(format!(
         "Recorded data set aside by setup: {}{more}. {subject} history that Perfy does not show: setup moved the \
-         data folder aside because its permissions had been changed. An administrator can delete {it} when that \
-         history is no longer needed.",
+         data folder aside because its permissions had been changed. To free the space once you no longer need \
+         that history, delete {it} in File Explorer; Windows asks for administrator approval.",
         found.paths.join(", ")
     ))
 }
@@ -309,7 +312,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         // The sentence itself is the Sources card's (`sensors::CONFIG_REJECTED`, LUI-48). The window's dropped live
         // frames are the Diagnostics card's, on the same page since DEC-212 (one statement per page).
         let config = match &*app.model.status {
-            Some(s) if s.config_error => "config.toml rejected (see Configuration below)",
+            Some(s) if s.config_error => {
+                "Service settings file rejected (the Sources card below says what the service does)"
+            }
             Some(_) => "Configuration Ok",
             None => "Configuration not known yet",
         };
@@ -375,7 +380,7 @@ mod tests {
             "{one}"
         );
         assert!(
-            one.ends_with("delete it when that history is no longer needed."),
+            one.ends_with("delete it in File Explorer; Windows asks for administrator approval."),
             "{one}"
         );
         let two = set_aside_text(&set_aside(&["a", "b"], 0)).unwrap();

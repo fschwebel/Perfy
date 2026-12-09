@@ -1794,21 +1794,24 @@ fn an_agent_that_ends_at_start_says_why() {
     for (code, says) in [
         (
             perfy::ui::local::AGENT_EXIT_REFUSED,
-            "The agent started as process 4321 refused to run as this account (elevated, or not Perfy's reader \
-             account); see About",
+            "The agent started as process 4321 refused to run: it runs only for the account that installed Perfy, \
+             and never as administrator. Open Perfy from the Start menu, signed in with that account; the row \
+             Perfy agent of About, Sources says its state",
         ),
         (
             3,
-            "The agent started as process 4321 ended with code 3 before the service listed it; see About",
+            "The agent started as process 4321 ended with code 3 before the service listed it; the row Perfy \
+             agent of About, Sources says its state",
         ),
         (
             1,
-            "The agent started as process 4321 ended with code 1 before the service listed it; see About",
+            "The agent started as process 4321 ended with code 1 before the service listed it; the row Perfy \
+             agent of About, Sources says its state",
         ),
         (
             0xC000_0005,
-            "The agent started as process 4321 ended with code 0xC0000005 before the service listed it; see \
-             About",
+            "The agent started as process 4321 ended with code 0xC0000005 before the service listed it; the row \
+             Perfy agent of About, Sources says its state",
         ),
     ] {
         let (mut h, clock, exit, _push) = started_agent();

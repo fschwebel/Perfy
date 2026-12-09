@@ -4197,7 +4197,8 @@ pub fn d8(inv: Inv<'_>) -> Item {
                 let check = match g.note(&parent_key) {
                     Some(acl) => parent_verdict(acl),
                     None => ParentVerdict::NotChecked(
-                        "the ACL of its parent folder is not in the inventory (an older collector)"
+                        "the permissions of its parent folder are not in the inventory (not read by this version \
+                         of Perfy's service)"
                             .to_owned(),
                     ),
                 };

@@ -76,8 +76,11 @@ impl AgentOffer {
     pub fn refusal(&self) -> Option<String> {
         match self {
             AgentOffer::Available => None,
+            // Item 496 (W-14): the agent is part of Perfy's core feature (installer/perfy.wxs), so a missing one is
+            // a damaged installation, which the setup's Repair restores.
             AgentOffer::NotInstalled => Some(format!(
-                "perfy-agent.exe is not installed in {INSTALL_DIR} (the installer's Agent feature)"
+                "perfy-agent.exe is missing from {INSTALL_DIR}; to restore it, {}",
+                crate::ui::source_names::REPAIR_PERFY
             )),
             AgentOffer::Elevated => Some(
                 "this window runs as administrator and the agent never runs elevated: open Perfy from a standard \
@@ -967,11 +970,7 @@ mod tests {
     fn each_refusal_is_a_sentence_without_the_variant_name() {
         assert_eq!(AgentOffer::Available.refusal(), None);
         for (offer, name, cause) in [
-            (
-                AgentOffer::NotInstalled,
-                "NotInstalled",
-                "is not installed in",
-            ),
+            (AgentOffer::NotInstalled, "NotInstalled", "is missing from"),
             (AgentOffer::Elevated, "Elevated", "runs as administrator"),
             (
                 AgentOffer::BuiltinAdministrator,

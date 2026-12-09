@@ -120,10 +120,9 @@ impl SourceError {
     pub fn headline(&self) -> &'static str {
         match self.kind {
             ErrorKind::NotRunning => "Service not running",
-            ErrorKind::Refused => "Connection refused: the pipe server is not the Perfy service",
-            ErrorKind::Denied => {
-                "Access denied: this account is not a Perfy reader, or another account holds the pipe name"
-            }
+            // Item 496 (W-10, W-11): no "pipe", "pipe server" or "reader", which the window never explains.
+            ErrorKind::Refused => "Connection refused: another program poses as the Perfy service",
+            ErrorKind::Denied => "Access denied: this account cannot read Perfy's data",
             ErrorKind::ProtocolMismatch => {
                 "Protocol mismatch between this window and the Perfy service"
             }
@@ -208,8 +207,13 @@ impl SourceError {
             };
         }
         match (self.kind, self.os_code) {
+            // README, "Privacy": the service accepts the account that installed Perfy and administrators. A program
+            // of another account that took the service's connection name first is refused the same way (SG3A-F01).
             (ErrorKind::Denied, _) | (_, Some(ERROR_ACCESS_DENIED)) => {
-                "Access denied: this account is not a Perfy reader, or another program holds the pipe name."
+                "Perfy's service lets only the account that installed Perfy, and administrators, read its data, and \
+                 this window runs as another account. Sign in with the account that installed Perfy to see the data. \
+                 If you are signed in with that account, another program may have taken the name Perfy uses to \
+                 reach its service: restart the computer."
                     .to_owned()
             }
             (_, Some(ERROR_PIPE_BUSY)) => {
@@ -228,7 +232,10 @@ impl SourceError {
                 "The Perfy service cannot be reached (Windows error {code}). Perfy tries again by itself."
             ),
             (ErrorKind::Refused, _) => {
-                "The program serving the Perfy pipe is not the Perfy service; nothing was sent to it.".to_owned()
+                "Another program uses the name Perfy uses to reach its service, so Perfy did not connect, to protect \
+                 your data; nothing was sent to it. Restart the computer; if this message comes back, a program on \
+                 this computer poses as Perfy's service."
+                    .to_owned()
             }
             (ErrorKind::Timeout, _) if self.attempts > 0 => format!(
                 "The Perfy service is busy: it did not answer this request {} times in a row. Ask again later.",
@@ -278,7 +285,7 @@ impl SourceError {
                 "Perfy is not allowed to read its service"
             }
             (ErrorKind::ProtocolMismatch, _) => "This window and the Perfy service do not match",
-            (ErrorKind::Refused, _) => "Perfy refused the program serving its pipe",
+            (ErrorKind::Refused, _) => "Perfy refused a program posing as its service",
             (_, Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)) => "The Perfy service stopped",
             _ if self.service_stopped() => "The Perfy service is not running",
             _ => "Perfy cannot reach its service",
@@ -1069,7 +1076,11 @@ mod tests {
         assert!(os(231).cause().starts_with("The Perfy service is busy"));
         let denied = os(5);
         assert_eq!(denied.kind, ErrorKind::Denied);
-        assert!(denied.cause().starts_with("Access denied"));
+        assert!(
+            denied
+                .cause()
+                .starts_with("Perfy's service lets only the account that installed Perfy")
+        );
         // A broken pipe while reading arrives as a connection error.
         let read = SourceError::from(ClientError::Conn(perfy_ipc::conn::ConnError::Os(
             perfy_win::Error::win32("ReadFile", 109),
@@ -1146,7 +1157,7 @@ mod tests {
             ),
             (
                 SourceError::new(ErrorKind::Refused, "x"),
-                "Perfy refused the program serving its pipe",
+                "Perfy refused a program posing as its service",
                 "service unreachable",
             ),
             (

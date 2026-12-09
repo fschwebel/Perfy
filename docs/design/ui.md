@@ -265,10 +265,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (BC-766). The CPU card keeps its own "Max" column. Tests: `ui_cards`, `ui_now`
   `the_15_minute_range_is_one_column_headed_by_its_span`, `now_sections_follow_the_priority_order`.
 - A source switched off (DEC-166, `ui::off`, BC-2750): one notice per safety stop under the Hardware support line,
-  with the attention dot: "Board sensors are off: Perfy switched PawnIO off after a safety check. CCD, DIMM and
-  board temperatures, voltages and fans are not read." (what is lost follows the series the catalogue holds;
-  "Ryzen Master SDK readings are off: ..." for the SDK; "... after a safety check and could not record the stop
-  yet." while the broker cannot write its mark, `StopNotRecorded`, DEC-173, §3.8), "How to turn it back on"
+  with the attention dot: "Board sensors are off: Perfy turned PawnIO off as a precaution, because Windows'
+  drivers and services changed while PawnIO was starting. CCD, DIMM and board temperatures, voltages and fans are
+  not read until you turn it back on." (what is lost follows the series the catalogue holds; "Ryzen Master SDK
+  readings are off: ..." for the SDK; "...; Perfy has not yet saved this decision. ... are not read for now." while
+  the broker cannot write its mark, `StopNotRecorded`, DEC-173, §3.8; item 496), "How to turn it back on"
   ("Details" for a stop not recorded, which nothing can turn back on yet; review of #120 I-1) (Components with the
   rows of the components read through the source open, at What Perfy reads of its home component, §3.6) and "Dismiss", stored as `off.<source>.<reason code>` in
   `ui.toml` `[support] dismissed` and forgotten once the source is no longer off for that reason, so a later stop
@@ -650,9 +651,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (`tests/common/shape.rs`, a sleep and a cursor), `ui_history_views`
   `the_first_chart_starts_under_one_status_line_on_wide_and_narrow_pages`; `readout::tests`.
 - A charted source that is off (DEC-166, `ui::off::history_lines`): one weak line for the page, under the status
-  line, whatever the number of its series: "Board sensors (PawnIO) are off: their series have no data since Perfy
-  switched PawnIO off." (for a source turned off in the configuration, "... while they are turned off in the
-  configuration."). The legend keeps "no data" per series; the wire has no gap reason for it.
+  line, whatever the number of its series: "Board sensors (PawnIO) are off: there are no readings since Perfy
+  turned PawnIO off." (for a source turned off in the configuration, "... no readings while they are turned off in
+  Perfy's service settings (About, Sources says where)."; item 496). The legend keeps "no data" per series; the wire has no gap reason for it.
 - The "Thermal zones" default chart (DEC-202) is built only while no CPU temperature is collected; Now's Board
   card shows the zones on the same rule.
 - Default charts take one source per quantity, the one Now shows (UIR-21: `sources::QUANTITIES`, the first fresh
@@ -844,8 +845,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   points as they are, under it otherwise and without its Min and Mean columns on a narrow page (BC-305), gives At
   cursor, Min, Mean (the energy over the covered time, N6 F5) and Max in whole watts in cells of fixed width
   (BC-600), a dash without a value; nodes "Measurements Wall power (estimated) mean" (`power::cell`). Under it
-  stand "Energy over the range: 3.21 kWh, about 0.99 EUR (estimated, covers 6 h 10 min)" (with "approximate until
-  the Perfy service restarts" when it applies), "No estimate for 5 min of it: <the missing input>", "Left out for 5
+  stand "Energy over the range: 3.21 kWh, about 0.99 EUR (estimated, covers 6 h 10 min)" (with "approximate:
+  restart the computer to finish the Perfy upgrade" when it applies), "No estimate for 5 min of it: <the missing input>", "Left out for 5
   min of it: <the processor>" (#185), "No estimate in this range" when no column has an estimate, "Assumed power
   supply: 750 W 80 PLUS Gold." with the link "Choose your power supply in Settings" (item 220), the chart's gap line
   (the estimate's gaps with the page's, drawn only where it differs from the status line's count, as every chart's;
@@ -882,8 +883,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Each column also counts at most the time the samples of those inputs cover, count x period of the input with the
   fewest (POWER-COVERAGE, `QuerySeriesCoverage` of protocol 6, sent instead of `QuerySeriesMeans` on protocol 6):
   a minute or hour bucket with one sample is no gap, so without it a partly filled bucket counted whole. Over a
-  service of protocol 3 to 5 the window asks `QuerySeriesMeans` and adds "approximate until the Perfy service
-  restarts" to an energy from minute or hour columns, on Measurements, Now and Sessions. The series charts and their
+  service of protocol 3 to 5 the window asks `QuerySeriesMeans` and adds "approximate: restart the computer to
+  finish the Perfy upgrade" to an energy from minute or hour columns, on Measurements, Now and Sessions. The series charts and their
   queries are untouched.
 - A chart of PPT, TDC, EDC, Tctl or Intel's package temperature also draws the limit of the same entity (PPT, TDC
   and EDC limits; the HTC limit for Tctl, TjMax for the package temperature, CP2-11) as a dashed line in the
@@ -1730,9 +1731,9 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   Diagnostics card's). Over
   protocol 2 the counters give way to the "older service" sentence. Database growth per day and the gaps of the last
   7 days by cause are not shown yet.
-- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Relabel after a classifier upgrade: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("relabelling the stored data" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest waits for newer data to be sealed (within 4 h)", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
+- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Updating the stored seconds to the new workload rules: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("in progress" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest is updated within 4 h, once its block of data is closed", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
 - A source listed as Ok without any series in the catalogue delivers nothing: warning dot and the reason line
-  "Listed as Ok, but it delivers nothing: the catalogue has no series of this source." (BC-481, LA-01).
+  "Listed as working, but Perfy has stored no reading from it." (BC-481, LA-01; item 496).
 - The sources summary (`sensors::sources_summary`, DEC-167) counts a source whose device this computer does not
   have apart (`support::no_device`: Unavailable with `NotPresent` from the AIO cooler's source, `nvme`, `ata`, `wlan` or
   `battery`, the sources the Hardware support card reads as "None", or from `nvml`, `adlx`, `adl` (the library
@@ -1752,22 +1753,24 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   id and the power plan's GUID only in the hover text (the GUID under the plan's name).
 - A source switched off (DEC-166, `ui::off`): its status word is "Off". A safety stop (the broker switched PawnIO
   or the Ryzen Master SDK off after a side effect, `UnexpectedSideEffect`) has the attention dot and, under the row,
-  "Perfy switched PawnIO off: while its helper started, Windows reported a change it could not rule out as caused
-  by PawnIO. Nothing is wrong with the hardware. To use it again, an administrator removes the mark; Perfy resumes
-  within a minute.", the command `reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f` (`RmsdkDisabled` for
-  the Ryzen Master SDK; none for a source without a known mark) with "Copy the command" and "Run it in a terminal
-  opened with Run as administrator.", then the broker's detail verbatim in weak text ("Detail: ..."). The window
+  "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was starting, and
+  Perfy cannot tell whether PawnIO made the change. The detail below names the change; it often comes from another
+  program, such as a vendor utility that installs its own driver when it starts. Your hardware is fine. To turn
+  PawnIO back on, open Terminal as administrator, paste the command below and press Enter. Perfy will read PawnIO's
+  sensors again within a minute." (item 496: the check cannot tell who made a change), the command `reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f` (`RmsdkDisabled` for
+  the Ryzen Master SDK; none for a source without a known mark) with "Copy the command" and "To open Terminal as
+  administrator, right-click the Start button and choose Terminal (Admin).", then the broker's detail verbatim in weak text ("Detail: ..."). The window
   gains no privilege: deleting the value is enough, the broker reads it again every 60 s. While the broker cannot
   write the mark (OFF-EDGE, #120, DEC-173), it publishes the stop with the code `CODE_MARK_NOT_WRITTEN` (its detail
   starts "PawnioDisabled not written"), the collector reports the reason `StopNotRecorded`, and the row shows no
-  command, no copy button and no "Run it ..." line (the delete would find nothing). It reads "Perfy switched PawnIO
-  off: while its helper started, Windows reported a change it could not rule out as caused by PawnIO. Nothing is
-  wrong with the hardware. The stop could not be recorded yet, so there is no command to run: Perfy tries to record
-  it again about every minute, and the command that turns it back on appears here once it is recorded." (the last
-  clause only for a source with a known mark), then "If Perfy still cannot record the stop when the Perfy broker
-  service stops (for example when Windows restarts), the stop ends and Perfy tries PawnIO again when the service
-  starts." (ADM-SR-01: the broker writes the mark once more at its stop), then the detail. Now's notice ends its first
-  sentence "... after a safety check and could not record the stop yet."; the Hardware support card, the cards'
+  command, no copy button and no "To open Terminal ..." line (the delete would find nothing). It reads "Perfy
+  turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was starting, and Perfy
+  cannot tell whether PawnIO made the change. Your hardware is fine. Perfy has not yet saved this decision in the
+  registry, so there is nothing to undo yet: it tries again every minute, and the command that turns PawnIO back on
+  will appear here once the decision is saved." (the last clause only for a source with a known mark), then "If the
+  decision is still not saved when Perfy's hardware sensors service stops, for example when Windows restarts, Perfy
+  will try PawnIO again when the service starts." (ADM-SR-01: the broker writes the mark once more at its stop), then
+  the detail. Now's notice ends its first sentence "...; Perfy has not yet saved this decision."; the Hardware support card, the cards'
   short lines and Measurements read it as the recorded stop. Once the mark is written the broker publishes code 0
   and the row shows the command; a code this build does not name is read as 0. A source turned off in
   the configuration reads "Off" with a weak dot and its reason. The other status words follow the standing (§4):
@@ -1840,7 +1843,7 @@ Source classes, from the merged status:
 | refused or failing | `VendorRuntimeMissing` (a Visual C++ runtime file missing from System32, BC-3291), `VersionNotAllowListed`, `SignatureInvalid`, `HashNotAllowListed`, `UnsafeDirectoryAcl`, `ExposedToNonAdmins`, `CrashLoop`, `NotSupported`, `OsBuildNotAllowed`, `BuiltWithoutFeature`; `NotPresent` of any other source | a limitation with the reason's sentence for the source (`source_names::source_reason_sentence`, item 496: the component and the action) |
 | passing | `NoAgentInSession`, `NoUserLoggedOn`, `NeedsElevation`, `NeedsUserSession`, `Hung`, `Panicked`, `Contended`, `Transient`, `PartRestarting` | a weak "not read now" line, no limitation |
 | not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, the AIO cooler's, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
-| off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources).", or "...: off. It is turned off in the service's configuration."), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report, which "Copy the report" copies, prints the same, and the report's Sources table says "off: ..." with the detail |
+| off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy turned PawnIO off as a precaution; About, Sources says why and how to turn it back on.", or "...: off. " followed by the source's sentence, which names `C:\ProgramData\Perfy\config.toml` and the setting, item 496), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report, which "Copy the report" copies, prints the same, and the report's Sources table says "off: ..." with the detail |
 
 The agent's GPU sources (`adlx`, `adl`, `nvml`) carry the agent's one merged GPU status, whose detail has a part per
 vendor ("adlx: Hung: ...; nvml: SignatureInvalid: ...", item 309). Each source shows and is judged by its own state
@@ -2027,8 +2030,8 @@ the licence, the changelog, the connection, the diagnostics and the installation
     with "Yes, stop recording" and Cancel; or "Stopped since <date time>" with the attention dot and "Turn recording
     on", sent at once. After a start that the service confirms, the window starts the agent (RS-5, DEC-189) on the
     installed service only, whether or not the agent starts at sign-in.
-  - The reply's settings file error, sanitized, with the attention dot (node `Settings file problem`): "... Until the
-    settings are saved again it records, and keeps at least the history its last saved choice keeps." (206b: the
+  - The reply's settings file error, sanitized, with the attention dot (node `Settings file problem`): "... Until you
+    save these settings again, Perfy keeps recording and keeps at least the history of the last saved choice." (206b: the
     service keeps the longest choice its store recorded; the first change saved after it shows as a pending
     shortening from that choice, with Undo); a refused change in the error colour under the card ("Recording was not stopped: ..."). The controls are disabled while a
     change waits for its answer.
@@ -2577,7 +2580,7 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   - the banner spans the content width on a filled deep red (`widgets::alert_fill`) with white text, at least
     4.5:1 in both themes (unit test): a heading that names the state ("The Perfy service is not running" when
     nothing serves the pipe or the pipe broke; "Perfy cannot reach its service", "Perfy is not allowed to read its
-    service", "This window and the Perfy service do not match" or "Perfy refused the program serving its pipe"
+    service", "This window and the Perfy service do not match" or "Perfy refused a program posing as its service"
     otherwise), the cause and what to do without repeating the heading, the countdown, "Reconnect now" (red on
     white) and the raw text under a collapsed "Details";
   - the top bar shows a red "Service stopped" badge beside the title ("Service unreachable" for the other causes)

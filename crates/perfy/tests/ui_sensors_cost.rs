@@ -347,7 +347,7 @@ fn the_cost_card_names_the_relabel_while_it_runs() {
         set_relabel(&mut h, 40.0);
         let line = value_of(&h, RELABEL_NAME);
         let expected = format!(
-            "Of which up to {}\u{a0}ms/s for the relabel after a classifier upgrade",
+            "Of which up to {}\u{a0}ms/s for updating the stored seconds to the new workload rules after an upgrade",
             styled(look, "40.0")
         );
         assert_eq!((idle, line.starts_with(&expected)), (false, true), "{line}");
@@ -510,8 +510,8 @@ fn the_relabel_line_gives_the_share_done_and_the_time_left_in_both_themes() {
         let h = relabel_card(look, 49.3, Progress::running());
         let line = relabel_line(&h).unwrap_or_default();
         let expected = format!(
-            "Relabel after a classifier upgrade: 62\u{a0}% of the stored data done, about 40\u{a0}min left at the \
-             recent pace, not counting pauses; up to {}\u{a0}ms/s (mean, ",
+            "Updating the stored seconds to the new workload rules: 62\u{a0}% of the stored data done, about \
+             40\u{a0}min left at the recent pace, not counting pauses; up to {}\u{a0}ms/s (mean, ",
             styled(look, "49.3")
         );
         assert!(line.starts_with(&expected), "{line}");
@@ -542,8 +542,8 @@ fn the_relabel_line_says_why_it_pauses_in_both_themes() {
             assert_eq!(
                 line,
                 format!(
-                    "Relabel after a classifier upgrade: 62\u{a0}% of the stored data done, about 40\u{a0}min left \
-                     at the recent pace, not counting pauses{pause}."
+                    "Updating the stored seconds to the new workload rules: 62\u{a0}% of the stored data done, about \
+                     40\u{a0}min left at the recent pace, not counting pauses{pause}."
                 ),
                 "code {code}"
             );
@@ -556,8 +556,8 @@ fn the_relabel_line_says_why_it_pauses_in_both_themes() {
         };
         assert_eq!(
             relabel_line(&relabel_card(look, 0.0, waiting)).unwrap_or_default(),
-            "Relabel after a classifier upgrade: 99\u{a0}% of the stored data done; the rest waits for newer data to \
-             be sealed (within 4\u{a0}h)."
+            "Updating the stored seconds to the new workload rules: 99\u{a0}% of the stored data done; the rest is \
+             updated within 4\u{a0}h, once its block of data is closed."
         );
     }
 }
@@ -581,7 +581,8 @@ fn the_relabel_line_without_an_estimate_and_once_done() {
         assert_eq!(
             (line, relabel_line(&relabel_card(look, 40.0, done))),
             (
-                "Relabel after a classifier upgrade: 62\u{a0}% of the stored data done, time left not known yet."
+                "Updating the stored seconds to the new workload rules: 62\u{a0}% of the stored data done, time left \
+                 not known yet."
                     .to_owned(),
                 None
             )
@@ -613,7 +614,7 @@ fn absurd_relabel_values_render_as_not_known_in_both_themes() {
         };
         assert_eq!(
             relabel_line(&relabel_card(look, 0.0, absurd)).unwrap_or_default(),
-            "Relabel after a classifier upgrade: relabelling the stored data, time left not known yet."
+            "Updating the stored seconds to the new workload rules: in progress, time left not known yet."
         );
         let beyond = Progress {
             done: Some(-5.0),
@@ -622,7 +623,7 @@ fn absurd_relabel_values_render_as_not_known_in_both_themes() {
         };
         assert_eq!(
             relabel_line(&relabel_card(look, 0.0, beyond)).unwrap_or_default(),
-            "Relabel after a classifier upgrade: relabelling the stored data, time left not known yet."
+            "Updating the stored seconds to the new workload rules: in progress, time left not known yet."
         );
     }
 }

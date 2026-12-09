@@ -177,7 +177,9 @@ fn the_agent_is_not_offered_when_missing_elevated_or_already_running() {
         (
             AgentOffer::NotInstalled,
             true,
-            Some(r"perfy-agent.exe is not installed in C:\Program Files\Perfy"),
+            Some(
+                r"perfy-agent.exe is missing from C:\Program Files\Perfy; to restore it, repair Perfy",
+            ),
         ),
         (
             AgentOffer::Elevated,
@@ -212,7 +214,9 @@ fn the_amd_runtime_trust_and_pawnio_lines_show_the_local_checks() {
         );
         let adl = value_of(&h, "atiadlxx.dll trust");
         assert!(
-            adl.starts_with("32.0.31100.1000, accepted by its signer and version window but not an audited build"),
+            adl.starts_with(
+                "32.0.31100.1000, a version Perfy accepts but has not checked file by file"
+            ),
             "{adl}"
         );
         assert_eq!(
@@ -277,7 +281,7 @@ fn refused_missing_and_exposed_states_are_named() {
     );
     assert_eq!(
         value_of(&h, "atiadlxx.dll trust"),
-        "refused (version 31.0.1.1 is not allow-listed): the agent's AMD sources stay off"
+        "refused (version 31.0.1.1 is not allow-listed): Perfy does not use it, so its AMD graphics card readings stay off"
     );
     assert!(value_of(&h, "PawnIO device").starts_with("open to this non-administrator account"));
     // HR-5: a refused nvml.dll in the error colour, its reason escaped.
@@ -306,7 +310,7 @@ fn the_nvml_line_names_its_version_or_its_absence_in_both_themes() {
         tall(&mut h);
         assert_eq!(
             value_of(&h, "nvml.dll version"),
-            "32.0.15.6094; the agent checks its signer and version before it loads it"
+            "32.0.15.6094; the Perfy agent checks its publisher and version before it uses it"
         );
         assert_eq!(
             text_colour(&h, "nvml.dll version"),
@@ -1511,7 +1515,7 @@ fn a_data_tree_set_aside_by_setup_is_named_in_both_themes() {
         h.run();
         let line = value_of(&h, "Health data set aside");
         assert!(line.contains(&format!("{aside} and 2 more.")), "{line}");
-        assert!(line.contains("An administrator can delete them"), "{line}");
+        assert!(line.contains("delete them in File Explorer"), "{line}");
         let mut h = sensors(
             trace_source(),
             look,

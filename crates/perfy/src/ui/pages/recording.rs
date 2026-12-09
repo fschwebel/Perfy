@@ -854,8 +854,8 @@ fn served(ui: &mut egui::Ui, app: &mut App, reply: &SettingsReply) {
     }
     if let Some(error) = &reply.error {
         let text = format!(
-            "The service reports a problem with its settings file: {}. Until the settings are saved again it \
-             records, and keeps at least the history its last saved choice keeps.",
+            "The service reports a problem with its settings file: {}. Until you save these settings again, \
+             Perfy keeps recording and keeps at least the history of the last saved choice.",
             perfy_model::sanitize::text(error, perfy_model::sanitize::MAX_DETAIL)
                 .trim_end_matches('.')
         );

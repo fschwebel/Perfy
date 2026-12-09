@@ -195,8 +195,8 @@ pub const RELABEL_SHOWN_MS_PER_S: f64 = 0.05;
 /// over `span` (`now::ring_span`: "15 min", or "since 08:05:12" in a window that holds less, LD-03).
 pub fn relabel_text(p: &crate::ui::format::FormatProfile, ms: f64, span: &str) -> String {
     format!(
-        "Of which up to {} for the relabel after a classifier upgrade (mean, {span}): it relabels the stored seconds \
-         in the background and stops once they follow the current rules.",
+        "Of which up to {} for updating the stored seconds to the new workload rules after an upgrade (mean, \
+         {span}): this runs in the background and stops once every stored second follows the current rules.",
         crate::ui::format::with_unit(&p.number(ms, 1), "ms/s")
     )
 }
@@ -304,9 +304,10 @@ pub fn relabel_progress_text(
     span: &str,
 ) -> String {
     use perfy_model::relabel::RelabelPause;
-    let mut text = String::from("Relabel after a classifier upgrade: ");
+    // Item 496 (W-12): "relabel" and "classifier" are internal words.
+    let mut text = String::from("Updating the stored seconds to the new workload rules: ");
     text.push_str(&r.done_percent.map_or_else(
-        || "relabelling the stored data".to_owned(),
+        || "in progress".to_owned(),
         |pct| {
             format!(
                 "{} of the stored data done",
@@ -324,7 +325,7 @@ pub fn relabel_progress_text(
         RelabelPause::Battery => Some("paused while the PC runs on battery"),
         RelabelPause::DiskFull => Some("paused: the store's disk is full"),
         RelabelPause::Waiting => {
-            Some("the rest waits for newer data to be sealed (within 4\u{a0}h)")
+            Some("the rest is updated within 4\u{a0}h, once its block of data is closed")
         }
     };
     // Waiting for a seal, the pace says nothing about when the rest is done.
@@ -631,13 +632,13 @@ fn collector_cost(ui: &mut egui::Ui, app: &App) {
 pub fn runtime_text(state: &RuntimeState) -> String {
     match state {
         RuntimeState::Audited(v) => format!("{v}, an audited build"),
+        // Item 496 (W-12): no "signer and version window", "audited build" or bare "agent".
         RuntimeState::Unaudited(v) => format!(
-            "{v}, accepted by its signer and version window but not an audited build: the agent loads it and \
-             logs the difference"
+            "{v}, a version Perfy accepts but has not checked file by file: Perfy uses it and notes it in its log"
         ),
         RuntimeState::Missing => "not installed (no AMD display driver)".to_owned(),
         RuntimeState::Refused(why) => format!(
-            "refused ({}): the agent's AMD sources stay off",
+            "refused ({}): Perfy does not use it, so its AMD graphics card readings stay off",
             perfy_model::sanitize::text(why, perfy_model::sanitize::MAX_DETAIL)
         ),
     }
@@ -648,11 +649,11 @@ pub fn runtime_text(state: &RuntimeState) -> String {
 pub fn nvml_text(state: &NvmlState) -> String {
     match state {
         NvmlState::Read(v) => {
-            format!("{v}; the agent checks its signer and version before it loads it")
+            format!("{v}; the Perfy agent checks its publisher and version before it uses it")
         }
         NvmlState::Missing => "not installed (no NVIDIA display driver)".to_owned(),
         NvmlState::Refused(why) => format!(
-            "not read ({}): the agent refuses it too",
+            "not read ({}): the Perfy agent does not use it either",
             perfy_model::sanitize::text(why, perfy_model::sanitize::MAX_DETAIL)
         ),
     }
@@ -661,8 +662,9 @@ pub fn nvml_text(state: &NvmlState) -> String {
 /// The text of a privileged window's PawnIO line (BC-2401): the device always opens for SYSTEM and administrators,
 /// so it is not opened. "As a standard user" covers what a standard window cannot (UAC off, the built-in
 /// Administrator, N3-SG5R-05).
-pub const PAWNIO_NOT_CHECKED: &str = "not checked: this window runs as administrator, which the device always \
-     admits; open Perfy from a standard window, or as a standard user, to check it";
+pub const PAWNIO_NOT_CHECKED: &str = "not checked: PawnIO always lets administrators in, and this window runs as \
+     administrator, so the check needs a window opened without administrator rights: open Perfy from the Start \
+     menu, or sign in as a standard user";
 
 /// The PawnIO exposure line.
 pub fn pawnio_text(check: &PawnioCheck) -> String {
@@ -698,16 +700,18 @@ pub fn pawnio_text(check: &PawnioCheck) -> String {
 /// The one sentence for a rejected `config.toml` (LUI-48, BC-322): a rejected reload keeps the previous
 /// configuration, a start with a rejected file runs on the defaults (`perfy-collector` `host`); the status flag does
 /// not say which, so the sentence names both.
-pub const CONFIG_REJECTED: &str = "config.toml was rejected: the service keeps its previous configuration, or \
-     the defaults when it started with this file";
+pub const CONFIG_REJECTED: &str = "Perfy's service settings file, C:\\ProgramData\\Perfy\\config.toml, has an \
+     error, so the service does not use it: it keeps the settings it had, or the defaults if it started with this \
+     file. The service's log, in C:\\ProgramData\\Perfy\\logs, says what is wrong; an administrator can correct the \
+     file in Notepad opened as administrator, then restart Windows";
 
 /// The heading of the sources table's count column (LA-12).
 pub const READS: &str = "Reads";
 
 /// What the count column counts (LA-12): the collector's successful calls of the source, one per tick, whether or not
 /// they brought a value; it was headed "Samples" and read as values delivered.
-pub const READS_HOVER: &str = "Successful reads of the source since the service started, one per tick; a read can \
-     bring no value (Now shows how old each value is)";
+pub const READS_HOVER: &str = "Successful reads of the source since the service started, one per reading \
+     interval; a read can bring no value (Now shows how old each value is)";
 
 /// The text shown while the local checks run.
 pub const CHECKING: &str = "Checking";
@@ -1051,8 +1055,7 @@ pub fn reason_line(
 
 /// The reason line of a source the service lists as Ok but that has no series in the catalogue (LA-01, BC-461):
 /// it delivers nothing although its status says it works.
-pub const OK_WITHOUT_SERIES: &str =
-    "Listed as Ok, but it delivers nothing: the catalogue has no series of this source.";
+pub const OK_WITHOUT_SERIES: &str = "Listed as working, but Perfy has stored no reading from it.";
 
 /// The wait of the collector's detail for a hung source ("sample() did not return within 2000 ms", perfy-collect
 /// `runtime`), as "2 s" (or "1500 ms"); `None` for another detail.
@@ -1309,7 +1312,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
         let feeds_value = |ui: &mut egui::Ui, id: &str, known: &source_names::SourceName| {
             let list = metrics
                 .get(id)
-                .map_or_else(|| "no series in the catalogue".to_owned(), |m| m.join(", "));
+                .map_or_else(|| "no readings stored yet".to_owned(), |m| m.join(", "));
             let feeds = if known.feeds.is_empty() {
                 list.clone()
             } else {

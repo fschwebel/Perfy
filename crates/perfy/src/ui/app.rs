@@ -255,20 +255,23 @@ pub fn agent_exit_note(pid: u32, code: u32) -> String {
              service does not list it, and it did not close. End perfy-agent.exe in Task Manager (Details), or sign \
              out and in again."
             .to_owned(),
+        // Item 496 (W-10, W-13): the account's rule in words, and the place in full.
         AGENT_EXIT_REFUSED => format!(
-            "The agent started as process {pid} refused to run as this account (elevated, or not Perfy's reader \
-             account); see About"
+            "The agent started as process {pid} refused to run: it runs only for the account that installed Perfy, \
+             and never as administrator. Open Perfy from the Start menu, signed in with that account; {AGENT_ROW}"
         ),
         0..=255 => format!(
-            "The agent started as process {pid} ended with code {code} before the service listed it; see \
-             About"
+            "The agent started as process {pid} ended with code {code} before the service listed it; {AGENT_ROW}"
         ),
         _ => format!(
-            "The agent started as process {pid} ended with code 0x{code:08X} before the service listed it; see \
-             About"
+            "The agent started as process {pid} ended with code 0x{code:08X} before the service listed it; \
+             {AGENT_ROW}"
         ),
     }
 }
+
+/// Where the agent notes send the reader (item 496, W-13: "see About" did not say where on About).
+pub const AGENT_ROW: &str = "the row Perfy agent of About, Sources says its state";
 
 /// The agent note while another agent, which a `--replace` start left because it is starting, has yet to be listed
 /// by the service (review L3 of item 207).
@@ -1961,7 +1964,7 @@ impl App {
             self.agent_note = Some(match self.pending_agent_exit.take() {
                 Some(code) => agent_exit_note(pid, code),
                 None => format!(
-                    "The agent started as process {pid} is not listed by the service after {}; see About",
+                    "The agent started as process {pid} is not listed by the service after {}; {AGENT_ROW}",
                     crate::ui::format::with_unit(
                         &(AGENT_START_WAIT_US / 1_000_000).to_string(),
                         "s"

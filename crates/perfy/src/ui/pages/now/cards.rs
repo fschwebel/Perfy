@@ -213,7 +213,7 @@ pub fn source_reason(model: &Model, source: &str, st: &SourceStatus) -> String {
 
 /// The phrase of an agent's GPU source that the agent's merged status, which no vendor runs in, gives no part of: its
 /// vendor is off in the agent's configuration or has not reported yet ([`source_reason`]).
-pub const NOT_IN_AGENT_STATUS: &str = "off or not reported by the agent";
+pub const NOT_IN_AGENT_STATUS: &str = "turned off, or not reported yet by the Perfy agent";
 
 /// What a value or a source of a shared hardware bus reads while another tool holds the bus.
 pub const BUS_BUSY: &str = "bus busy (another monitoring tool)";

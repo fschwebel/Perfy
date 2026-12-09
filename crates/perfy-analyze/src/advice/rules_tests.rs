@@ -4578,7 +4578,10 @@ fn d8_does_not_check_missing_folders_without_a_parent_or_from_older_snapshots() 
             Some(("", "no existing parent folder")),
             "no parent folder exists",
         ),
-        (None, "the ACL of its parent folder is not in the inventory"),
+        (
+            None,
+            "the permissions of its parent folder are not in the inventory",
+        ),
     ] {
         let s = match parent {
             Some((_, acl)) => snap(&[
