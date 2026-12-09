@@ -56,13 +56,13 @@ fn sensors_shows_each_source_status_with_its_reason() {
     assert_eq!(value_of(&h, "nvme status"), "Degraded");
     assert_eq!(
         value_of(&h, "nvme reason"),
-        "A read failed once; Perfy retries it. Detail: one read timed out"
+        "A read failed once; Perfy retries it. Technical detail: one read timed out"
     );
     assert_eq!(value_of(&h, "emi status"), "Failed");
     assert_eq!(
         value_of(&h, "emi reason"),
         "The driver it needs is not running, and Perfy never starts a driver itself; restarting Windows usually \
-         starts it. Detail: the energy meter driver is stopped"
+         starts it. Technical detail: the energy meter driver is stopped"
     );
     assert_eq!(value_of(&h, "rmsdk status"), "Off");
     assert_eq!(

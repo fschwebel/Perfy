@@ -147,7 +147,7 @@ All pages read through one trait, so the same UI code runs against production an
 - The window renders whatever it gets (AGENTS.md section 15, BC-760 to BC-765). Every time of an answer or a push is
   brought within +-2^60 µs of the epoch before a page sees it (`ui::sane`, at `App::poll`), so that the pages'
   arithmetic with seconds, days and ranges cannot overflow. A page that panics while it draws is caught at its
-  boundary (`ui::guard`): a notice "<page> could not be drawn" with the bounded message and "Try again now" takes its
+  boundary (`ui::guard`): a notice "<page> could not be drawn" with the bounded message (labelled "Technical detail:", item 498) and "Try again now" takes its
   place, the other pages, the side bar and the top line keep working, and the page is drawn again after a back-off of
   1 s doubling to 30 s. A hang or a runaway allocation cannot be caught, so loops and lists sized by data are bounded
   where they are built (plot values within 1e30, at most 400 value marks, at most 100 000 bins per run). Tests:
@@ -1754,12 +1754,12 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
 - A source switched off (DEC-166, `ui::off`): its status word is "Off". A safety stop (the broker switched PawnIO
   or the Ryzen Master SDK off after a side effect, `UnexpectedSideEffect`) has the attention dot and, under the row,
   "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was starting, and
-  Perfy cannot tell whether PawnIO made the change. The detail below names the change; it often comes from another
+  Perfy cannot tell whether PawnIO made the change. The technical detail below names the change; it often comes from another
   program, such as a vendor utility that installs its own driver when it starts. Your hardware is fine. To turn
   PawnIO back on, open Terminal as administrator, paste the command below and press Enter. Perfy will read PawnIO's
   sensors again within a minute." (item 496: the check cannot tell who made a change), the command `reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f` (`RmsdkDisabled` for
   the Ryzen Master SDK; none for a source without a known mark) with "Copy the command" and "To open Terminal as
-  administrator, right-click the Start button and choose Terminal (Admin).", then the broker's detail verbatim in weak text ("Detail: ..."). The window
+  administrator, right-click the Start button and choose Terminal (Admin).", then the broker's detail verbatim in weak text ("Technical detail: ...", item 498). The window
   gains no privilege: deleting the value is enough, the broker reads it again every 60 s. While the broker cannot
   write the mark (OFF-EDGE, #120, DEC-173), it publishes the stop with the code `CODE_MARK_NOT_WRITTEN` (its detail
   starts "PawnioDisabled not written"), the collector reports the reason `StopNotRecorded`, and the row shows no

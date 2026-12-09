@@ -135,7 +135,7 @@ pub(crate) fn off_lines(ui: &mut egui::Ui, prefix: &str, id: &str, status: &Sour
     }
     let detail = off::detail(status);
     if !detail.is_empty() {
-        let text = format!("Detail: {detail}");
+        let text = format!("{}: {detail}", crate::ui::source_names::TECHNICAL_DETAIL);
         named_label(
             ui,
             &format!("{prefix} detail"),

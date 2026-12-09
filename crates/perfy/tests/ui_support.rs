@@ -353,7 +353,7 @@ fn the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes() {
         let h = on_about(cloud_t4(), look);
         assert_eq!(
             value_of(&h, "presentmon reason"),
-            "PresentMon, the Frame timing component of Perfy's setup, is not installed. Detail: PresentMon is \
+            "PresentMon, the Frame timing component of Perfy's setup, is not installed. Technical detail: PresentMon is \
              not installed"
         );
     }
@@ -804,7 +804,7 @@ fn a_gpu_status_of_another_form_is_shown_as_received_in_both_themes() {
         }
         assert_eq!(
             value_of(&h, "adlx reason"),
-            "It stopped responding; Perfy retries it. Detail: the agent's status of another form"
+            "It stopped responding; Perfy retries it. Technical detail: the agent's status of another form"
         );
     }
 }

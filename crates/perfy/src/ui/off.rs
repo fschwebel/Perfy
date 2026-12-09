@@ -140,8 +140,8 @@ pub fn stop_cause(id: &str) -> String {
 pub fn stop_explanation(id: &str) -> String {
     let short = short(id);
     format!(
-        "{}. The detail below names the change; it often comes from another program, such as a vendor utility that \
-         installs its own driver when it starts. Your hardware is fine. To turn {short} back on, open Terminal as \
+        "{}. The technical detail below names the change; it often comes from another program, such as a vendor \
+         utility that installs its own driver when it starts. Your hardware is fine. To turn {short} back on, open Terminal as \
          administrator, paste the command below and press Enter. Perfy will read {short}'s sensors again within a \
          minute.",
         stop_cause(id)
@@ -483,8 +483,8 @@ mod tests {
         assert_eq!(
             stop_explanation("pawnio"),
             "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was \
-             starting, and Perfy cannot tell whether PawnIO made the change. The detail below names the change; it \
-             often comes from another program, such as a vendor utility that installs its own driver when it \
+             starting, and Perfy cannot tell whether PawnIO made the change. The technical detail below names the \
+             change; it often comes from another program, such as a vendor utility that installs its own driver when it \
              starts. Your hardware is fine. To turn PawnIO back on, open Terminal as administrator, paste the \
              command below and press Enter. Perfy will read PawnIO's sensors again within a minute."
         );

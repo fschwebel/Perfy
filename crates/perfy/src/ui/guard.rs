@@ -192,7 +192,8 @@ fn notice_of(
         "Perfy is trying again.".to_owned()
     };
     let summary = format!(
-        "{title} could not be drawn. {rest} {again} Detail: {}",
+        "{title} could not be drawn. {rest} {again} {}: {}",
+        crate::ui::source_names::TECHNICAL_DETAIL,
         fault.message
     );
     let mut pressed = false;
@@ -203,7 +204,14 @@ fn notice_of(
         });
         ui.label(rest);
         ui.label(RichText::new(again).weak());
-        ui.label(RichText::new(format!("Detail: {}", fault.message)).weak());
+        ui.label(
+            RichText::new(format!(
+                "{}: {}",
+                crate::ui::source_names::TECHNICAL_DETAIL,
+                fault.message
+            ))
+            .weak(),
+        );
         if ui.button("Try again now").clicked() {
             pressed = true;
         }

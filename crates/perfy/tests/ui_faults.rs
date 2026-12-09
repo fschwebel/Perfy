@@ -71,7 +71,8 @@ fn a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working() {
     assert!(
         notice.contains("Advice could not be drawn")
             && notice.contains("The other pages keep working")
-            && notice.contains("the Advice page broke"),
+            // Item 498: the panic's message is labelled as data for a bug report.
+            && notice.contains("Technical detail: the Advice page broke"),
         "{notice}"
     );
     assert_eq!(failures_of(&h, Page::Advice), Some(1));

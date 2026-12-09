@@ -153,7 +153,10 @@ fn the_sources_row_reads_off_with_the_command_and_its_copy_button_in_both_themes
             r#"reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f"#
         );
         assert!(h.query_by_label(off::RUN_AS_ADMIN).is_some());
-        assert_eq!(value_of(&h, "pawnio detail"), format!("Detail: {DETAIL}"));
+        assert_eq!(
+            value_of(&h, "pawnio detail"),
+            format!("Technical detail: {DETAIL}")
+        );
         assert_eq!(
             text_colour(&h, "pawnio detail"),
             Tone::Weak.colour_in(&visuals(&h))
@@ -201,7 +204,7 @@ fn a_stop_not_recorded_shows_no_command_and_says_what_ends_it_in_both_themes() {
         assert!(values_with(&h, "reg.exe").is_empty());
         assert_eq!(
             value_of(&h, "pawnio detail"),
-            format!("Detail: {UNWRITTEN_DETAIL}")
+            format!("Technical detail: {UNWRITTEN_DETAIL}")
         );
         assert!(values_with(&h, "source error").is_empty());
     }

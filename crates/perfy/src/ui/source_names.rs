@@ -707,13 +707,17 @@ fn part_sentence(
     })
 }
 
+/// The label of a raw detail from the service, a vendor library or a page fault (item 498, W-15): such a detail is
+/// shown verbatim, so the label says it is data for a bug report rather than a message to act on.
+pub const TECHNICAL_DETAIL: &str = "Technical detail";
+
 /// A reason sentence followed by the raw detail of the source, labelled so that it reads as data for a bug report
-/// rather than as a message; the sentence alone when there is no detail.
+/// rather than as a message ([`TECHNICAL_DETAIL`]); the sentence alone when there is no detail.
 pub fn with_detail(sentence: &str, detail: &str) -> String {
     if detail.is_empty() {
         sentence.to_owned()
     } else {
-        format!("{sentence} Detail: {detail}")
+        format!("{sentence} {TECHNICAL_DETAIL}: {detail}")
     }
 }
 
