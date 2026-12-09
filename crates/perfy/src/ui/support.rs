@@ -501,23 +501,17 @@ pub const RMSDK_MISSING: &str =
     "The AMD Ryzen Master Monitoring SDK is not installed; installing it adds this.";
 pub const PRESENTMON_MISSING: &str = "PresentMon, the Frame timing component of Perfy's setup, is not \
                                       installed; Modify for Perfy in Settings > Apps adds it.";
-pub const AMD_DRIVER_MISSING: &str =
-    "The AMD graphics driver is not installed; installing it adds this.";
-pub const NVIDIA_DRIVER_MISSING: &str =
-    "The NVIDIA graphics driver's NVML library is not installed; installing the driver adds this.";
 pub const NO_ENERGY_METER: &str = "Windows has no energy meter for this CPU.";
 pub const LIBRARY_FINDS_NO_GPU: &str = "Its library finds no GPU of this vendor.";
-/// The sentence of a source turned off in the service's configuration (the Sources table names the file).
-pub const TURNED_OFF: &str = "It is turned off in the service's configuration.";
-
-/// Why `source` is not read for `reason`, and whether it is a passing state or no such device.
+/// Why `source` is not read for `reason`, and whether it is a passing state or no such device. The sentences are
+/// About's (`source_names::source_reason_sentence`, item 496) unless an optional part is not installed.
 fn classify(source: &str, reason: ReasonCode) -> Got {
     use ReasonCode::*;
     // #153: the SDK's reads failing names the likely cause seen on 2026-11-06 (#148).
     if source == "rmsdk" && matches!(reason, Transient | CrashLoop) {
         let text = format!(
             "{} {RMSDK_AMD_CLIENT}",
-            source_names::reason_sentence(reason)
+            source_names::source_reason_sentence(source, reason)
         );
         return if PASSING.contains(&reason) {
             Got::NotNow(text)
@@ -526,25 +520,24 @@ fn classify(source: &str, reason: ReasonCode) -> Got {
         };
     }
     if PASSING.contains(&reason) {
-        return Got::NotNow(source_names::reason_sentence(reason).to_owned());
+        return Got::NotNow(source_names::source_reason_sentence(source, reason));
     }
     // A listed Kraken that has sent no status report (`perfy_agent::cooler`): not an error, nothing to install.
     if source == "kraken" && reason == NotSupported {
         return Got::NotNow(KRAKEN_SILENT.to_owned());
     }
+    // Item 496: `VendorRuntimeMissing` is a Visual C++ runtime file missing from System32, not the vendor's software
+    // (`perfy_win::vendor::Refusal::RuntimeMissing`); it has About's sentence, which says so.
     let text = match (source, reason) {
         (s, NotPresent) if DEVICE_SOURCES.contains(&s) => return Got::Absent,
         ("pawnio", BrokerNotRunning) => BROKER_FOR_PAWNIO,
         ("rmsdk", BrokerNotRunning) => BROKER_FOR_RMSDK,
-        ("pawnio", NotPresent | DriverNotRunning | VendorRuntimeMissing) => PAWNIO_MISSING,
-        ("rmsdk", NotPresent | DriverNotRunning | VendorRuntimeMissing) => RMSDK_MISSING,
+        ("pawnio", NotPresent | DriverNotRunning) => PAWNIO_MISSING,
+        ("rmsdk", NotPresent | DriverNotRunning) => RMSDK_MISSING,
         ("presentmon", NotPresent) => PRESENTMON_MISSING,
-        ("adlx" | "adl", VendorRuntimeMissing) => AMD_DRIVER_MISSING,
-        ("nvml", VendorRuntimeMissing) => NVIDIA_DRIVER_MISSING,
         ("adlx" | "adl" | "nvml", NotPresent) => LIBRARY_FINDS_NO_GPU,
         ("emi", NotPresent) => NO_ENERGY_METER,
-        (_, DisabledByConfig) => TURNED_OFF,
-        (_, r) => source_names::reason_sentence(r),
+        (_, r) => return Got::Missing(source_names::source_reason_sentence(source, r)),
     };
     Got::Missing(text.to_owned())
 }
@@ -558,7 +551,7 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
         // T4-UI: the cause of a missing entry from what is known; "this version of the service" only otherwise.
         return match source_names::unlisted(source, input.no_agent_in_session) {
             source_names::Unlisted::NoAgent => {
-                Got::NotNow(source_names::reason_sentence(ReasonCode::NoAgentInSession).to_owned())
+                Got::NotNow(source_names::reason_sentence(ReasonCode::NoAgentInSession))
             }
             source_names::Unlisted::BrokerNotInstalled if source == "rmsdk" => {
                 Got::Missing(BROKER_MISSING_FOR_RMSDK.to_owned())
@@ -716,7 +709,7 @@ impl<'a> Builder<'a> {
                 sample: None,
             } => {
                 self.delivered = true;
-                let why = source_names::reason_sentence(*reason);
+                let why = source_names::source_reason_sentence(source, *reason);
                 if PASSING.contains(reason) {
                     self.line(
                         item.key,
@@ -759,11 +752,16 @@ impl<'a> Builder<'a> {
             // DEC-166: the cause once, under the component the source mainly reads; elsewhere in short.
             Got::Off { stop } => {
                 let text = match (home(source).is_none_or(|c| c == self.component), stop) {
+                    // Item 496 (W-13): the place said in full, About's Sources table, which has the command.
                     (true, true) => format!(
-                        "{what}: off. Perfy switched {} off after a safety check (see Sources).",
+                        "{what}: off. Perfy turned {} off as a precaution; About, Sources says why and how to turn \
+                         it back on.",
                         crate::ui::off::short(source)
                     ),
-                    (true, false) => format!("{what}: off. {TURNED_OFF}"),
+                    (true, false) => format!(
+                        "{what}: off. {}",
+                        source_names::source_reason_sentence(source, ReasonCode::DisabledByConfig)
+                    ),
                     (false, _) => format!("{what}: {}.", crate::ui::off::short_state(source)),
                 };
                 self.line(item.key, LineKind::Off, text);
@@ -2148,7 +2146,7 @@ mod tests {
         assert_eq!(state(&s, Component::Memory), State::Supported);
         assert_eq!(
             text_of(&s, "board.chip"),
-            "Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources)."
+            "Temperatures, voltages and fans: off. Perfy turned PawnIO off as a precaution; About, Sources says why and how to turn it back on."
         );
         assert_eq!(
             text_of(&s, "cpu.ccd"),
@@ -2180,7 +2178,10 @@ mod tests {
         assert_eq!(state(&s, Component::Board), State::Off);
         assert_eq!(
             text_of(&s, "board.chip"),
-            format!("Temperatures, voltages and fans: off. {TURNED_OFF}")
+            format!(
+                "Temperatures, voltages and fans: off. {}",
+                source_names::source_reason_sentence("pawnio", ReasonCode::DisabledByConfig)
+            )
         );
     }
 
@@ -2436,10 +2437,7 @@ mod tests {
         let mut input = this_machine();
         let st = input.statuses.as_mut().expect("statuses");
         st.insert("pawnio".to_owned(), unavailable(ReasonCode::NotPresent));
-        st.insert(
-            "rmsdk".to_owned(),
-            unavailable(ReasonCode::VendorRuntimeMissing),
-        );
+        st.insert("rmsdk".to_owned(), unavailable(ReasonCode::NotPresent));
         let s = assess(&input);
         assert_eq!(
             text_of(&s, "cpu.rmsdk"),
@@ -2459,6 +2457,30 @@ mod tests {
         );
         for c in [Component::Cpu, Component::Memory, Component::Board] {
             assert_eq!(state(&s, c), State::Partial, "{c:?}");
+        }
+    }
+
+    /// Item 496: `VendorRuntimeMissing` is a Visual C++ runtime file missing from System32
+    /// (`perfy_win::vendor::Refusal::RuntimeMissing`), not the vendor's software: the line says which file to
+    /// install, never that the SDK or the graphics driver is not installed.
+    #[test]
+    fn a_missing_runtime_file_is_not_called_a_missing_driver_or_sdk() {
+        for (source, key) in [("rmsdk", "cpu.rmsdk"), ("nvml", "gpu.nvml")] {
+            let mut input = if source == "nvml" {
+                intel_without_broker()
+            } else {
+                this_machine()
+            };
+            input.statuses.as_mut().expect("statuses").insert(
+                source.to_owned(),
+                unavailable(ReasonCode::VendorRuntimeMissing),
+            );
+            let text = text_of(&assess(&input), key);
+            assert!(
+                text.contains("Microsoft Visual C++ runtime file")
+                    && !text.contains("is not installed"),
+                "{text}"
+            );
         }
     }
 
@@ -2608,7 +2630,7 @@ mod tests {
             text_of(&s, "gpu.nvml"),
             format!(
                 "Load, temperature, clocks, power, fan, VRAM and PCIe traffic: partly read. {}",
-                source_names::reason_sentence(ReasonCode::SignatureInvalid)
+                source_names::source_reason_sentence("nvml", ReasonCode::SignatureInvalid)
             )
         );
         input.statuses.as_mut().expect("statuses").insert(
@@ -2616,7 +2638,12 @@ mod tests {
             unavailable(ReasonCode::VendorRuntimeMissing),
         );
         let s = assess(&input);
-        assert!(text_of(&s, "gpu.nvml").ends_with(NVIDIA_DRIVER_MISSING));
+        assert!(
+            text_of(&s, "gpu.nvml").ends_with(&source_names::source_reason_sentence(
+                "nvml",
+                ReasonCode::VendorRuntimeMissing
+            ))
+        );
         assert_eq!(keys(&s, Component::Gpu), ["gpu.nvml"]);
     }
 
@@ -2651,7 +2678,7 @@ mod tests {
             text_of(&s, "gpu.nvml"),
             format!(
                 "Load, temperature, clocks, power, fan, VRAM and PCIe traffic: not read. {}",
-                source_names::reason_sentence(ReasonCode::SignatureInvalid)
+                source_names::source_reason_sentence("nvml", ReasonCode::SignatureInvalid)
             )
         );
         let mut input = this_machine();

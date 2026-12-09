@@ -98,7 +98,8 @@ impl ReasonCode {
         }
     }
 
-    /// Short English explanation shown by `doctor` and the UI.
+    /// Short English explanation for the logs, `doctor` and the hardware report; the window has its own words
+    /// (`perfy` `ui::source_names`, item 496).
     pub const fn describe(self) -> &'static str {
         match self {
             ReasonCode::NotPresent => "the device or data source is not present",
@@ -109,7 +110,9 @@ impl ReasonCode {
             }
             ReasonCode::NoUserLoggedOn => "no user is logged on",
             ReasonCode::NoAgentInSession => "the Perfy agent is not running in this session",
-            ReasonCode::VendorRuntimeMissing => "the vendor runtime is not installed",
+            ReasonCode::VendorRuntimeMissing => {
+                "a Visual C++ runtime file it needs is missing from System32"
+            }
             ReasonCode::VersionNotAllowListed => {
                 "the vendor component version is not on the allow-list"
             }
@@ -118,10 +121,12 @@ impl ReasonCode {
             }
             ReasonCode::HashNotAllowListed => "the vendor component hash is not on the allow-list",
             ReasonCode::UnsafeDirectoryAcl => {
-                "a folder on the path is writable by non-administrators"
+                "its file or a folder above it is not admin-only, or a foreign module was loaded with it"
             }
             ReasonCode::DriverNotRunning => "the required driver is not running",
-            ReasonCode::UnexpectedSideEffect => "the vendor component changed system configuration",
+            ReasonCode::UnexpectedSideEffect => {
+                "drivers or services changed while it started; turned off as a precaution"
+            }
             ReasonCode::BrokerNotRunning => "the Perfy broker service is not running",
             ReasonCode::DisabledByConfig => "disabled in the configuration",
             ReasonCode::BuiltWithoutFeature => "this build does not include the feature",
@@ -133,10 +138,10 @@ impl ReasonCode {
             ReasonCode::Transient => "a temporary error occurred",
             ReasonCode::ExposedToNonAdmins => "the driver is accessible to non-administrators",
             ReasonCode::PartRestarting => {
-                "a part of the collector keeps failing; it is retried about every 20 minutes"
+                "a part of the collector keeps failing; it is retried when the oldest of its failures is an hour old"
             }
             ReasonCode::StopNotRecorded => {
-                "the vendor component changed system configuration; the stop is not recorded yet"
+                "drivers or services changed while it started; turned off as a precaution, not saved yet"
             }
             ReasonCode::RecordingStopped => "recording is stopped in Settings",
         }

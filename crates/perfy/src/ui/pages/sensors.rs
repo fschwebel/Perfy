@@ -1046,11 +1046,7 @@ pub fn reason_line(
         ));
     }
     let sentence = source_names::source_reason_sentence(id, reason);
-    Some(if detail.is_empty() {
-        sentence.to_owned()
-    } else {
-        format!("{sentence} Detail: {detail}")
-    })
+    Some(source_names::with_detail(&sentence, &detail))
 }
 
 /// The reason line of a source the service lists as Ok but that has no series in the catalogue (LA-01, BC-461):

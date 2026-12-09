@@ -548,11 +548,9 @@ fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() 
                 .any(|l| l.contains("not checked at the vendor page")),
             "{cpu:?}"
         );
-        assert!(
-            lines(&h, Component::Gpu)
-                .iter()
-                .any(|l| l.contains("NVIDIA graphics driver's NVML library is not installed"))
-        );
+        assert!(lines(&h, Component::Gpu).iter().any(|l| {
+            l.contains("The NVIDIA graphics driver needs a Microsoft Visual C++ runtime file")
+        }));
         assert!(
             lines(&h, Component::Memory)
                 .iter()
@@ -820,7 +818,13 @@ fn a_gpu_status_of_another_form_is_shown_as_received_in_both_themes() {
 #[test]
 fn a_gpu_vendor_switched_off_reads_off_in_both_themes() {
     const OFF: &str = "adlx: DisabledByConfig: ";
-    const CONFIG: &str = "It is turned off in config.toml.";
+    let config =
+        perfy::ui::source_names::source_reason_sentence("adlx", ReasonCode::DisabledByConfig);
+    assert!(
+        config.contains(r#"C:\ProgramData\Perfy\config.toml sets adlx to "off""#),
+        "{config}"
+    );
+    let config = config.as_str();
     let amd_off = || degraded_gpu(ReasonCode::DisabledByConfig, OFF, true);
     for look in [DARK, LIGHT] {
         // Now: the state of each ADLX value names its source off.
@@ -839,7 +843,7 @@ fn a_gpu_vendor_switched_off_reads_off_in_both_themes() {
         let v = visuals(&h);
         for id in ["adlx", "adl"] {
             assert_eq!(value_of(&h, &format!("{id} status")), "Off", "{id}");
-            assert_eq!(value_of(&h, &format!("{id} reason")), CONFIG, "{id}");
+            assert_eq!(value_of(&h, &format!("{id} reason")), config, "{id}");
             assert_eq!(
                 dot_before(&h, &format!("{id} status")),
                 Some(Tone::Weak.colour_in(&v)),
@@ -853,17 +857,16 @@ fn a_gpu_vendor_switched_off_reads_off_in_both_themes() {
         }
         let lines = lines(&h, Component::Gpu);
         assert!(
-            lines.contains(
-                &"Temperatures, clocks, power, fan and VRAM: off. It is turned off in the service's configuration."
-                    .to_owned()
-            ),
+            lines.contains(&format!(
+                "Temperatures, clocks, power, fan and VRAM: off. {config}"
+            )),
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("not read.")), "{lines:?}");
         let both = format!("{FROZEN}; nvml: DisabledByConfig: ");
         let h = on_about(degraded_gpu(ReasonCode::Hung, &both, true), look);
         assert_eq!(value_of(&h, "nvml status"), "Off");
-        assert!(value_of(&h, "nvml reason").starts_with(CONFIG));
+        assert!(value_of(&h, "nvml reason").starts_with(config));
         assert_eq!(value_of(&h, "adlx status"), "Degraded");
         assert_eq!(value_of(&h, "adl status"), "Ok");
     }

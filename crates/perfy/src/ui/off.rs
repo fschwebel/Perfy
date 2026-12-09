@@ -57,8 +57,9 @@ fn known(id: &str) -> Option<&'static Known> {
 /// The text of the button that copies the command.
 pub const COPY_COMMAND: &str = "Copy the command";
 
-/// The line under the command.
-pub const RUN_AS_ADMIN: &str = "Run it in a terminal opened with Run as administrator.";
+/// The line beside "Copy the command": how to open the terminal the explanation names (item 496, W-01).
+pub const RUN_AS_ADMIN: &str = "To open Terminal as administrator, right-click the Start button and choose Terminal \
+                                (Admin).";
 
 /// The line after a copy of the command.
 pub const COPIED: &str = "Copied the command to the clipboard.";
@@ -122,30 +123,48 @@ pub fn command(id: &str) -> Option<String> {
     value_name(id).map(|v| format!("reg.exe delete \"HKLM\\SOFTWARE\\Perfy\" /v {v} /f"))
 }
 
-/// The explanation of a safety stop on the source's rows of About's Sources table and Components.
+/// Why a safety stop happened, shared by every text that explains it (item 496, W-01, W-03): the broker's check
+/// compares Windows' services and drivers before and after the helper starts and cannot tell who made a change, so
+/// the text never says the component made it (on 2026-11-28 another program's driver service did).
+pub fn stop_cause(id: &str) -> String {
+    let short = short(id);
+    format!(
+        "Perfy turned {short} off as a precaution: Windows' drivers and services changed while {short} was \
+         starting, and Perfy cannot tell whether {short} made the change"
+    )
+}
+
+/// The explanation of a safety stop on the source's rows of About's Sources table and Components: the cause, where
+/// the change is named, that the hardware is fine, and the remedy, which is the command shown below it (item 496,
+/// W-01: "an administrator removes the mark" named neither the actor's method nor the mark).
 pub fn stop_explanation(id: &str) -> String {
     let short = short(id);
     format!(
-        "Perfy switched {short} off: while its helper started, Windows reported a change it could not rule out as \
-         caused by {short}. Nothing is wrong with the hardware. To use it again, an administrator removes the mark; \
-         Perfy resumes within a minute."
+        "{}. The detail below names the change; it often comes from another program, such as a vendor utility that \
+         installs its own driver when it starts. Your hardware is fine. To turn {short} back on, open Terminal as \
+         administrator, paste the command below and press Enter. Perfy will read {short}'s sensors again within a \
+         minute.",
+        stop_cause(id)
     )
 }
 
 /// The explanation of a safety stop the broker could not record (DEC-173, `StopNotRecorded`), instead of
-/// [`stop_explanation`] and the command: its mark is not written, so there is nothing to delete; the broker writes
-/// it again at every recheck (60 s), and once it holds the status is the recorded stop and the command shows.
+/// [`stop_explanation`] and the command: its mark (the registry value) is not written, so there is nothing to
+/// delete; the broker writes it again at every recheck (60 s), and once it holds the status is the recorded stop and
+/// the command shows (item 496, W-04: "record the stop" did not say what is recorded or where).
 pub fn not_recorded_explanation(id: &str) -> String {
     let short = short(id);
     let then = if command(id).is_some() {
-        ", and the command that turns it back on appears here once it is recorded"
+        format!(
+            ", and the command that turns {short} back on will appear here once the decision is saved"
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
-        "Perfy switched {short} off: while its helper started, Windows reported a change it could not rule out as \
-         caused by {short}. Nothing is wrong with the hardware. The stop could not be recorded yet, so there is no \
-         command to run: Perfy tries to record it again about every minute{then}."
+        "{}. Your hardware is fine. Perfy has not yet saved this decision in the registry, so there is nothing to \
+         undo yet: it tries again every minute{then}.",
+        stop_cause(id)
     )
 }
 
@@ -154,8 +173,8 @@ pub fn not_recorded_explanation(id: &str) -> String {
 /// starts the helper again.
 pub fn not_recorded_end(id: &str) -> String {
     format!(
-        "If Perfy still cannot record the stop when Perfy's hardware sensors service stops (for example when Windows \
-         restarts), the stop ends and Perfy tries {} again when the service starts.",
+        "If the decision is still not saved when Perfy's hardware sensors service stops, for example when Windows \
+         restarts, Perfy will try {} again when the service starts.",
         short(id)
     )
 }
@@ -214,24 +233,29 @@ pub fn lost(model: &Model, id: &str) -> String {
     }
 }
 
-/// Now's notice of a safety stop: "Board sensors are off: Perfy switched PawnIO off after a safety check. CCD, DIMM
-/// and board temperatures, voltages and fans are not read."; for a stop the broker could not record (DEC-173) the
-/// first sentence ends "... after a safety check and could not record the stop yet."
+/// Now's notice of a safety stop (item 496, W-17: it said neither what changed nor that the user acts): "Board
+/// sensors are off: Perfy turned PawnIO off as a precaution, because Windows' drivers and services changed while
+/// PawnIO was starting. CCD, DIMM and board temperatures, voltages and fans are not read until you turn it back
+/// on."; for a stop the broker could not record (DEC-173), which no command undoes yet, the first sentence adds that
+/// the decision is not saved and the second ends "are not read for now."
 pub fn notice_text(model: &Model, id: &str, status: &SourceStatus) -> String {
     let short = short(id);
     let lost = lost(model, id);
-    let unrecorded = if tone::stop_not_recorded(status) {
-        " and could not record the stop yet"
+    let (unrecorded, until) = if tone::stop_not_recorded(status) {
+        ("; Perfy has not yet saved this decision", "for now")
     } else {
-        ""
+        ("", "until you turn it back on")
     };
+    let why = format!(
+        "as a precaution, because Windows' drivers and services changed while {short} was starting{unrecorded}"
+    );
     match known(id) {
         Some(k) => format!(
-            "{} are off: Perfy switched {short} off after a safety check{unrecorded}. {lost} are not read.",
+            "{} are off: Perfy turned {short} off {why}. {lost} are not read {until}.",
             k.title
         ),
         None => format!(
-            "{} is off: Perfy switched it off after a safety check{unrecorded}. {lost} are not read.",
+            "{} is off: Perfy turned it off {why}. {lost} are not read {until}.",
             source_names::display_name(id)
         ),
     }
@@ -264,25 +288,26 @@ pub fn short_sentence(id: &str) -> String {
     format!("{}.", capitalised(&short_state(id)))
 }
 
-/// Measurements' line about an off source whose series are charted: "Board sensors (PawnIO) are off: their series
-/// have no data since Perfy switched PawnIO off."; for a source turned off in the configuration, "... while it is
-/// turned off in the configuration."
+/// Measurements' line about an off source whose series are charted: "Board sensors (PawnIO) are off: there are no
+/// readings since Perfy turned PawnIO off."; for a source turned off in the service's settings, "... no readings
+/// while it is turned off in Perfy's service settings (About, Sources says where)." (item 496, W-09, W-14).
 pub fn history_text(id: &str, status: &SourceStatus) -> String {
     let name = source_names::display_name(id);
     let plural = known(id).is_some_and(|k| k.name_plural);
-    let (is, its, it) = if plural {
-        ("are", "their", "they are")
+    let (is, it) = if plural {
+        ("are", "they are")
     } else {
-        ("is", "its", "it is")
+        ("is", "it is")
     };
     if tone::safety_stop(status) {
         format!(
-            "{name} {is} off: {its} series have no data since Perfy switched {} off.",
+            "{name} {is} off: there are no readings since Perfy turned {} off.",
             short(id)
         )
     } else {
         format!(
-            "{name} {is} off: {its} series have no data while {it} turned off in the configuration."
+            "{name} {is} off: there are no readings while {it} turned off in Perfy's service settings (About, \
+             Sources says where)."
         )
     }
 }
@@ -373,7 +398,10 @@ pub fn now_notices(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     if ui
                         .button(open_label)
-                        .on_hover_text("Opens Components at what Perfy reads through this source")
+                        .on_hover_text(
+                            "Opens Components at the readings that come through this source, with what \
+                             to do",
+                        )
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();
@@ -447,42 +475,107 @@ mod tests {
         assert_eq!(command(""), None);
     }
 
+    /// Item 496 (W-01): the explanation says what changed and that Perfy cannot tell who made the change, that the
+    /// hardware is fine, who acts and how (the command below, in Terminal as administrator), and what follows, in
+    /// the future tense.
     #[test]
-    fn the_explanation_names_the_source_and_says_nothing_is_wrong() {
+    fn the_explanation_names_the_cause_the_remedy_and_what_follows() {
         assert_eq!(
             stop_explanation("pawnio"),
-            "Perfy switched PawnIO off: while its helper started, Windows reported a change it could not rule out \
-             as caused by PawnIO. Nothing is wrong with the hardware. To use it again, an administrator removes the \
-             mark; Perfy resumes within a minute."
+            "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was \
+             starting, and Perfy cannot tell whether PawnIO made the change. The detail below names the change; it \
+             often comes from another program, such as a vendor utility that installs its own driver when it \
+             starts. Your hardware is fine. To turn PawnIO back on, open Terminal as administrator, paste the \
+             command below and press Enter. Perfy will read PawnIO's sensors again within a minute."
         );
-        assert!(stop_explanation("rmsdk").starts_with("Perfy switched the Ryzen Master SDK off: "));
-        assert!(stop_explanation("future").starts_with("Perfy switched future off: "));
+        assert!(
+            stop_explanation("rmsdk")
+                .starts_with("Perfy turned the Ryzen Master SDK off as a precaution: ")
+        );
+        assert!(
+            stop_explanation("future").starts_with("Perfy turned future off as a precaution: ")
+        );
+        let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
+        assert!(
+            supervisor.contains("recheck: Duration::from_secs(60)"),
+            "\"within a minute\" is the broker's recheck"
+        );
     }
 
-    /// DEC-173 (OFF-EDGE, #120): a stop the broker could not record says so, that Perfy tries again about every
-    /// minute (the broker's recheck, 60 s) and what ends it (ADM-SR-01), and promises the command only for a source
-    /// with a known mark.
+    /// Item 496 (W-01, W-03, W-04): no text about a stop uses the internal words the audit found, or blames the
+    /// component for the change.
+    #[test]
+    fn the_stop_texts_use_no_internal_word_and_blame_no_one() {
+        let model = Model::default();
+        let stop = SourceStatus::Unavailable {
+            reason: ReasonCode::UnexpectedSideEffect,
+            detail: String::new(),
+        };
+        for id in ["pawnio", "rmsdk"] {
+            for text in [
+                stop_explanation(id),
+                not_recorded_explanation(id),
+                not_recorded_end(id),
+                notice_text(&model, id, &stop),
+            ] {
+                for word in ["helper", "mark", "record", "rule out", "changed the system"] {
+                    assert!(!text.contains(word), "{word}: {text}");
+                }
+            }
+        }
+    }
+
+    /// DEC-173 (OFF-EDGE, #120): a stop the broker could not record says so, that Perfy tries again every minute
+    /// (the broker's recheck, 60 s) and what ends it (ADM-SR-01), and promises the command only for a source with a
+    /// known registry value.
     #[test]
     fn a_stop_not_recorded_says_why_there_is_no_command_and_what_ends_it() {
         assert_eq!(
             not_recorded_explanation("pawnio"),
-            "Perfy switched PawnIO off: while its helper started, Windows reported a change it could not rule out \
-             as caused by PawnIO. Nothing is wrong with the hardware. The stop could not be recorded yet, so there \
-             is no command to run: Perfy tries to record it again about every minute, and the command that turns \
-             it back on appears here once it is recorded."
+            "Perfy turned PawnIO off as a precaution: Windows' drivers and services changed while PawnIO was \
+             starting, and Perfy cannot tell whether PawnIO made the change. Your hardware is fine. Perfy has not \
+             yet saved this decision in the registry, so there is nothing to undo yet: it tries again every minute, \
+             and the command that turns PawnIO back on will appear here once the decision is saved."
         );
         assert_eq!(
             not_recorded_end("rmsdk"),
-            "If Perfy still cannot record the stop when Perfy's hardware sensors service stops (for example when Windows \
-             restarts), the stop ends and Perfy tries the Ryzen Master SDK again when the service starts."
+            "If the decision is still not saved when Perfy's hardware sensors service stops, for example when \
+             Windows restarts, Perfy will try the Ryzen Master SDK again when the service starts."
         );
         assert!(
             !not_recorded_explanation("future").contains("command that turns"),
             "{}",
             not_recorded_explanation("future")
         );
-        let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
-        assert!(supervisor.contains("recheck: Duration::from_secs(60)"));
+    }
+
+    /// Item 496 (W-17): Now's notice says why and that the user turns it back on; a stop not recorded says the
+    /// decision is not saved and promises no remedy.
+    #[test]
+    fn the_notice_says_why_and_who_turns_it_back_on() {
+        let model = Model::default();
+        let stop = SourceStatus::Unavailable {
+            reason: ReasonCode::UnexpectedSideEffect,
+            detail: String::new(),
+        };
+        let unrecorded = SourceStatus::Unavailable {
+            reason: ReasonCode::StopNotRecorded,
+            detail: String::new(),
+        };
+        assert_eq!(
+            notice_text(&model, "pawnio", &stop),
+            format!(
+                "Board sensors are off: Perfy turned PawnIO off as a precaution, because Windows' drivers and \
+                 services changed while PawnIO was starting. {} are not read until you turn it back on.",
+                lost(&model, "pawnio")
+            )
+        );
+        let text = notice_text(&model, "pawnio", &unrecorded);
+        assert!(
+            text.contains("; Perfy has not yet saved this decision.")
+                && text.ends_with(" for now."),
+            "{text}"
+        );
     }
 
     #[test]
@@ -522,7 +615,7 @@ mod tests {
         );
         assert_eq!(
             history_text("pawnio", &stop),
-            "Board sensors (PawnIO) are off: their series have no data since Perfy switched PawnIO off."
+            "Board sensors (PawnIO) are off: there are no readings since Perfy turned PawnIO off."
         );
     }
 
@@ -586,7 +679,8 @@ mod tests {
             .expect("an off source");
         assert_eq!(
             history_text("adlx", &status),
-            "AMD GPU (ADLX) is off: its series have no data while it is turned off in the configuration."
+            "AMD GPU (ADLX) is off: there are no readings while it is turned off in Perfy's service settings \
+             (About, Sources says where)."
         );
     }
 }

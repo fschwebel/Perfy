@@ -578,15 +578,18 @@ pub fn problems(text: &str) -> Vec<String> {
             out.push(format!("rule id {w}"));
         }
         // Inventory key templates and series names (gpu.0.kind, mem.commit, label.role.gpu). TC-N2 (item 410,
-        // BC-3170): the consoles and Control Panel applets the user types (services.msc, ncpa.cpl) are file names.
+        // BC-3170): the consoles and Control Panel applets the user types (services.msc, ncpa.cpl) are file names,
+        // and so is the service settings file the window names (config.toml, item 496).
         if w.contains('.')
             && w.chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
             && w.split('.').count() >= 2
             && w.split('.').all(|p| !p.is_empty())
-            && ![".exe", ".ps1", ".dll", ".sys", ".msi", ".msc", ".cpl"]
-                .iter()
-                .any(|x| w.ends_with(x))
+            && ![
+                ".exe", ".ps1", ".dll", ".sys", ".msi", ".msc", ".cpl", ".toml",
+            ]
+            .iter()
+            .any(|x| w.ends_with(x))
             && !w
                 .split('.')
                 .next()
@@ -845,6 +848,7 @@ mod tests {
             "Set the amd3dvcacheSvc service to Automatic in Services (services.msc), then start it.",
             "Open the network connections (ncpa.cpl) and the Device Manager (devmgmt.msc).",
             "The largest value is the max (the highest reading).",
+            r"It is turned off in Perfy's service settings, the file C:\ProgramData\Perfy\config.toml.",
         ] {
             assert_eq!(problems(good), Vec::<String>::new(), "{good}");
         }

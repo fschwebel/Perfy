@@ -10057,7 +10057,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: the window's sentences about what Perfy does next (`rg -ni "gave up|gives up|stopped (re)?trying|stopped
   restarting|no longer retr|not retried|never retried|retries it" crates/perfy/src crates/perfy-model/src
   crates/perfy-analyze/src`) against their supervisors. True as worded: Hung, Panicked, Contended, Transient,
-  PartRestarting ("about every 20 minutes", `exits`), except where a source reports another state with one of
+  PartRestarting (once the first failure is an hour old, `exits`; `describe` said "about every 20 minutes" until
+  item 496), except where a source reports another state with one of
   these codes: the agent's AMD source's frozen sample (Degraded `Hung`, item 309; `source_names::GpuSample`). Also
   every reason code a source uses for a state its generic sentence does not describe
   (`rg -n "ReasonCode::" crates/perfy-agent/src crates/perfy-collector/src` against `reason_sentence`).
@@ -17806,3 +17807,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 Existing classes with new instances: BC-new-5 (R475b-1, a31abacb: the stored list's other entries were not read
 as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the 64 lowest quarantine names, About named
 8 without a count; fixed with a bounded set of the newest names and a purge that classifies every name).
+
+### BC-3291 A reason code worded from its name instead of from what produces it
+
+- **Class**: a sentence, a phrase or a standing for a source's reason code says what the code's name suggests, not
+  what the code means where it is produced, so the window states a cause or a remedy that is false for the cases
+  that occur.
+- **Seen in**: item 496, 2026-12-09 (UI wording audit W-03, W-05): `VendorRuntimeMissing` was worded "The vendor
+  runtime is not installed (for AMD sources: the AMD display driver)", and the Hardware support lines said the AMD
+  or NVIDIA graphics driver, PawnIO or the Ryzen Master SDK was not installed, while the vendor loader gives it for
+  a Visual C++ runtime file missing from System32 (`perfy_win::vendor::Refusal::RuntimeMissing`; a missing vendor
+  library is `NotPresent`); `UnexpectedSideEffect` said "The vendor component changed the system configuration"
+  while the broker's check cannot tell who made a change (another program's driver service did on 2026-11-28);
+  `PartRestarting` said "retried about every 20 minutes" in `describe` and "a few times about once an hour" in the
+  window, while the collector retries a part once its first failure is an hour old.
+- **Search**: for each reason code, its producers (`rg -n "ReasonCode::<Code>" crates --glob '!crates/perfy/**'`,
+  and the `RefusalClass` mappings) against its words in `ui::source_names` (`source_reason_sentence`,
+  `reason_short`), `ui::support::classify`, `ui::tone` and `ReasonCode::describe`.
+- **Prevention**: the window's words for a reason come from one function per source and reason, whose comments cite
+  the producer; tests read the producers' constants where a text states a pace.
+- **Regression test**: perfy `ui::support::tests::a_missing_runtime_file_is_not_called_a_missing_driver_or_sdk`,
+  `ui::source_names::tests::the_safety_stop_reason_blames_no_one`,
+  `ui::source_names::tests::the_part_restart_texts_say_the_hourly_retry`.
+- **Instances**:
+  - item 496, 2026-12-09: the three above. Open: `ui::tone` files `VendorRuntimeMissing` among the expected absences
+    (NotHere, "normal on this computer"), the same misreading.

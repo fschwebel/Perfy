@@ -20,7 +20,7 @@ Summary: 7 of the 8 components of this PC supported; off: Board sensors; not on 
 - Memory: Supported (2 modules, DDR5)
   - DIMM temperatures: not read while PawnIO is off.
 - Board sensors: Off (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
-  - Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check \(see Sources\).
+  - Temperatures, voltages and fans: off. Perfy turned PawnIO off as a precaution; About, Sources says why and how to turn it back on.
   - Super I/O chip IDs the hardware sensors service read: not checked
 - Cooler: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB, WDC WD80EAAZ-00BXBB0)
@@ -51,7 +51,7 @@ Summary: 7 of the 8 components of this PC supported; off: Board sensors; not on 
 | adlx | AMD GPU \(ADLX\) | ok | 12013 | gpu.temp (1) |
 | adl | AMD GPU \(ADL\) | ok | 12014 | gpu.util.memory (1) |
 | rmsdk | Ryzen Master SDK | ok | 12015 | cpu.ppt (1), cpu.tctl (1) |
-| pawnio | Board sensors \(PawnIO\) | off: the vendor component changed system configuration \(UnexpectedSideEffect: 1 side effect\(s\): service P9RdrService\_x changed type\) (code 13) | 12016 | board.fan.speed (1), board.temp (1), cpu.tctl (1), cpu.temp.ccd (1), mem.dimm.temp (1) |
+| pawnio | Board sensors \(PawnIO\) | off: drivers or services changed while it started; turned off as a precaution \(UnexpectedSideEffect: 1 side effect\(s\): service P9RdrService\_x changed type\) (code 13) | 12016 | board.fan.speed (1), board.temp (1), cpu.tctl (1), cpu.temp.ccd (1), mem.dimm.temp (1) |
 | presentmon | Frame timing \(PresentMon\) | ok | 12017 | frame.fps (1) |
 | nvml | NVIDIA GPU \(NVML\) | not used: no NVIDIA GPU | 0 | none |
 | battery | Battery | unavailable: the device or data source is not present (code 1) | 0 | none |

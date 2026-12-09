@@ -192,16 +192,9 @@ fn a_stop_not_recorded_shows_no_command_and_says_what_ends_it_in_both_themes() {
         );
         assert_eq!(
             value_of(&h, "pawnio reason"),
-            "Perfy switched PawnIO off: while its helper started, Windows reported a change it could not rule out \
-             as caused by PawnIO. Nothing is wrong with the hardware. The stop could not be recorded yet, so there \
-             is no command to run: Perfy tries to record it again about every minute, and the command that turns \
-             it back on appears here once it is recorded."
+            off::not_recorded_explanation("pawnio")
         );
-        assert_eq!(
-            value_of(&h, "pawnio end"),
-            "If Perfy still cannot record the stop when Perfy's hardware sensors service stops (for example when Windows \
-             restarts), the stop ends and Perfy tries PawnIO again when the service starts."
-        );
+        assert_eq!(value_of(&h, "pawnio end"), off::not_recorded_end("pawnio"));
         assert!(!has_value(&h, "pawnio command"));
         assert!(h.query_by_label(off::COPY_COMMAND).is_none());
         assert!(h.query_by_label(off::RUN_AS_ADMIN).is_none());
@@ -226,8 +219,9 @@ fn the_now_notice_of_a_stop_not_recorded_says_so_in_both_themes() {
         let name = off::notice_name("pawnio");
         assert_eq!(
             value_of(&h, &name),
-            "Board sensors are off: Perfy switched PawnIO off after a safety check and could not record the stop \
-             yet. CCD, DIMM and board temperatures, voltages and fans are not read."
+            "Board sensors are off: Perfy turned PawnIO off as a precaution, because Windows' drivers and \
+             services changed while PawnIO was starting; Perfy has not yet saved this decision. CCD, DIMM and \
+             board temperatures, voltages and fans are not read for now."
         );
         assert_eq!(
             dot_before(&h, &name),
@@ -277,7 +271,7 @@ fn the_command_comes_with_the_recorded_stop_only() {
     open(&mut h, "About");
     tall(&mut h);
     assert!(!has_value(&h, "rmsdk command"));
-    assert!(value_of(&h, "rmsdk end").contains("Perfy tries the Ryzen Master SDK again"));
+    assert!(value_of(&h, "rmsdk end").contains("Perfy will try the Ryzen Master SDK again"));
 }
 
 #[test]
@@ -288,8 +282,9 @@ fn the_now_page_has_one_off_notice_and_no_source_error_in_both_themes() {
         let name = off::notice_name("pawnio");
         assert_eq!(
             value_of(&h, &name),
-            "Board sensors are off: Perfy switched PawnIO off after a safety check. CCD, DIMM and board \
-             temperatures, voltages and fans are not read."
+            "Board sensors are off: Perfy turned PawnIO off as a precaution, because Windows' drivers and \
+             services changed while PawnIO was starting. CCD, DIMM and board temperatures, voltages and fans are \
+             not read until you turn it back on."
         );
         assert_eq!(
             dot_before(&h, &name),
@@ -437,14 +432,14 @@ fn the_hardware_support_card_reads_off_not_partial_in_both_themes() {
         let summary = value_of(&h, SUMMARY);
         assert!(!summary.contains("partial"), "{summary}");
         assert!(summary.contains("off: BIOS and board"), "{summary}");
-        assert!(value_of(&h, &line_name(Component::Board, 0)).contains("safety check"));
+        assert!(value_of(&h, &line_name(Component::Board, 0)).contains("as a precaution"));
         assert_eq!(
             values_with(&h, "CCD temperatures: not read while PawnIO is off.").len(),
             1
         );
         // The off line under the row, weak: an Off component draws no attention (DEC-212).
         let reason = perfy::ui::pages::components::limitation_name("BIOS and board");
-        assert!(value_of(&h, &reason).contains("safety check"));
+        assert!(value_of(&h, &reason).contains("as a precaution"));
         assert_eq!(text_colour(&h, &reason), Tone::Weak.colour_in(&visuals(&h)));
     }
 }
@@ -453,7 +448,7 @@ fn the_hardware_support_card_reads_off_not_partial_in_both_themes() {
 fn measurements_say_once_that_the_source_is_off() {
     let mut h = source_harness(off_source(stop()), DARK);
     open(&mut h, "Measurements");
-    let lines = values_with(&h, "are off: their series have no data");
+    let lines = values_with(&h, "are off: there are no readings");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(
         text_colour(&h, &off::history_name("pawnio")),
@@ -603,6 +598,6 @@ fn the_ryzen_master_sdk_notice_names_it() {
         DARK,
     );
     assert!(value_of(&h, &off::notice_name("rmsdk")).starts_with(
-        "Ryzen Master SDK readings are off: Perfy switched the Ryzen Master SDK off after a safety check."
+        "Ryzen Master SDK readings are off: Perfy turned the Ryzen Master SDK off as a precaution, because "
     ));
 }

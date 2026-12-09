@@ -132,12 +132,12 @@ pub const HOST_PARTS: [SourceName; 2] = [
     s(
         "host-runtime",
         "Collector runtime",
-        "Every sampled sensor: the collector runs without its sampling",
+        "Every sampled sensor: while this part is down, Perfy reads no sensor",
     ),
     s(
         "host-store",
         "Collector store",
-        "Measurements: the collector stores nothing while it runs without its store",
+        "Measurements: while this part is down, Perfy saves no reading",
     ),
 ];
 
@@ -198,25 +198,202 @@ pub fn unlisted(id: &str, no_agent_in_session: bool) -> Unlisted {
     }
 }
 
-/// The reason sentence of `reason` for the source `id` ([`reason_sentence`]), where a source gives the reason a
-/// narrower meaning: `NotPresent` from PresentMon means that the Frame timing feature is not installed (T4-UI; the
-/// Sources table said "The device or data source is not present on this computer.").
-pub fn source_reason_sentence(id: &str, reason: ReasonCode) -> &'static str {
+/// The service's settings file (architecture.md §4, install.md): the installer writes it with every `[vendors]`
+/// switch on `auto`; only administrators can change it.
+pub const CONFIG_FILE: &str = r"C:\ProgramData\Perfy\config.toml";
+
+/// How to repair Perfy's own files (install.md §6): Repair restores the files the setup installed.
+pub const REPAIR_PERFY: &str = "repair Perfy: in Settings > Apps > Installed apps, open the menu beside Perfy, \
+                                choose Modify, then Repair";
+
+/// The software a vendor source loads, as the reason sentences name it (item 496, W-07: "the vendor component" named
+/// none): the AMD and NVIDIA sources load their graphics driver's library, PresentMon is installed by Perfy's setup;
+/// "this component" without a source, else the source's display name.
+fn component(id: &str) -> String {
+    match id {
+        "pawnio" => "PawnIO".to_owned(),
+        "rmsdk" => "AMD's Ryzen Master Monitoring SDK".to_owned(),
+        "adlx" | "adl" => "the AMD graphics driver".to_owned(),
+        "nvml" => "the NVIDIA graphics driver".to_owned(),
+        "presentmon" => "PresentMon".to_owned(),
+        "" => "this component".to_owned(),
+        other => display_name(other),
+    }
+}
+
+/// `text` with its first letter upper case.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The sentence of a source turned off in the service's settings (item 496, W-09: "turned off in config.toml" said
+/// neither where the file is nor which setting). On the service only `[vendors] adlx = "off"` reports
+/// `DisabledByConfig` (it switches both GPU vendors of the agent, `perfy-collector` `agent_hub::configure_for`);
+/// `presentmon = "off"` stops frame capture without this reason, and `rmsdk` and `pawnio` are read by nothing
+/// yet (item 499). The service reads the file at its start.
+fn turned_off_sentence(id: &str) -> String {
+    match id {
+        "adlx" | "adl" | "nvml" => format!(
+            "It is turned off in Perfy's service settings: the file {CONFIG_FILE} sets adlx to \"off\", which turns \
+             off the readings of AMD and NVIDIA graphics cards. To turn them back on, open Notepad as \
+             administrator, open that file, replace \"off\" with \"auto\" on the adlx line, save it and restart \
+             Windows."
+        ),
+        _ => format!(
+            "It is turned off in Perfy's service settings, the file {CONFIG_FILE}; changing it needs administrator \
+             rights, and Perfy reads it again when Windows restarts."
+        ),
+    }
+}
+
+/// The reason sentence of `reason` for the source `id`, with what to do when there is something to do; never the
+/// Rust variant name. The one sentence of each state, for every page (item 496): About's Sources table, Components
+/// and the Hardware support lines. A vendor component's reason names the component and the action (W-07); a source
+/// gives some reasons a narrower meaning: `NotPresent` from PresentMon means that the Frame timing feature is not
+/// installed (T4-UI). The reasons a vendor file's check gives (`perfy_win::vendor::Refusal::class`):
+/// `VendorRuntimeMissing` is a Visual C++ runtime file missing from System32 (a missing vendor library is
+/// `NotPresent`); `UnsafeDirectoryAcl` is a file or folder that is not admin-only, a reparse point or hard link, or
+/// a foreign module loaded with the vendor's; `VersionNotAllowListed` includes the end of the signer window.
+pub fn source_reason_sentence(id: &str, reason: ReasonCode) -> String {
+    use ReasonCode::*;
+    let c = component(id);
+    let cap = capitalised(&c);
+    // The files Perfy's setup installs: a changed one is repaired by the setup.
+    let own = id == "presentmon";
     match (id, reason) {
-        ("presentmon", ReasonCode::NotPresent) => {
-            "PresentMon, the Frame timing component of Perfy's setup, is not installed."
+        ("presentmon", NotPresent) => {
+            "PresentMon, the Frame timing component of Perfy's setup, is not installed.".to_owned()
         }
         // Item 211: setup configures the Ryzen Master SDK's folder on an AMD CPU only; elsewhere the source has
         // nothing to read.
-        ("rmsdk", ReasonCode::NotPresent) => {
-            "Not configured: AMD's Ryzen Master Monitoring SDK reads AMD CPUs only, and setup configures it on an AMD CPU."
+        ("rmsdk", NotPresent) => {
+            "Not configured: AMD's Ryzen Master Monitoring SDK reads AMD CPUs only, and setup configures it on an AMD \
+             CPU."
+                .to_owned()
         }
         // #181: the development console host started without `--frame-target`.
-        ("presentmon", ReasonCode::DisabledByConfig) => {
-            "This collector captures frames only for a process given with --frame-target."
+        ("presentmon", DisabledByConfig) => {
+            "This collector captures frames only for a process given with --frame-target.".to_owned()
         }
-        _ => reason_sentence(reason),
+        (_, DisabledByConfig) => turned_off_sentence(id),
+        (_, VendorRuntimeMissing) => format!(
+            "{cap} needs a Microsoft Visual C++ runtime file that is missing from Windows' System32 folder; the \
+             detail names it. Install the current Microsoft Visual C++ Redistributable for x64, then restart Windows."
+        ),
+        // `pawnio_helper`: Perfy's own modules, checked against their pins.
+        ("pawnio", HashNotAllowListed) => format!(
+            "Perfy's PawnIO modules are not the files Perfy installed, so Perfy does not use them. To fix it, \
+             {REPAIR_PERFY}."
+        ),
+        (_, VersionNotAllowListed | SignatureInvalid | HashNotAllowListed) if own => format!(
+            "{cap} is not the file Perfy installed, so Perfy does not use it. To fix it, {REPAIR_PERFY}."
+        ),
+        (_, VersionNotAllowListed) => format!(
+            "{cap} is a version this release of Perfy does not accept; the detail gives the version found. Update \
+             {c}; if it is already up to date, update Perfy."
+        ),
+        (_, SignatureInvalid) => format!(
+            "{cap} is not signed by its publisher as Perfy expects, so Perfy does not use it. Reinstall {c} from its \
+             publisher's website."
+        ),
+        (_, HashNotAllowListed) => format!(
+            "This build of {c} is not one Perfy has checked, so Perfy does not use it. Update {c}; if it is already \
+             up to date, update Perfy."
+        ),
+        (_, UnsafeDirectoryAcl) => format!(
+            "Perfy does not use {c}, to protect this computer: its file or a folder above it can be changed without \
+             administrator rights, or another program's file was loaded with it. The detail names the file: \
+             reinstall {c} in its default folder, or close the program that file belongs to."
+        ),
+        ("pawnio" | "rmsdk", DriverNotRunning) => format!(
+            "The driver of {c} is not running, and Perfy never starts a driver itself. Restart Windows; if the \
+             driver is still stopped, reinstall {c}."
+        ),
+        (_, UnexpectedSideEffect) => format!(
+            "{}, so Perfy turned it off as a precaution.",
+            change_sentence(id)
+        ),
+        // DEC-173: the broker writes the registry value again at every recheck (60 s).
+        (_, StopNotRecorded) => format!(
+            "{}, so Perfy turned it off as a precaution; Perfy has not yet saved this decision and tries again every \
+             minute.",
+            change_sentence(id)
+        ),
+        (_, r) => generic_sentence(r).to_owned(),
     }
+}
+
+/// "Windows' drivers and services changed while PawnIO was starting, and Perfy cannot tell whether PawnIO made the
+/// change" (item 496, W-03: the check cannot tell who made a change, so no text says the component made it).
+fn change_sentence(id: &str) -> String {
+    let short = crate::ui::off::short(id);
+    let short = if id.is_empty() {
+        "it".to_owned()
+    } else {
+        short
+    };
+    format!(
+        "Windows' drivers and services changed while {short} was starting, and Perfy cannot tell whether {short} \
+         made the change"
+    )
+}
+
+/// The reason sentence of `reason` without a source ([`source_reason_sentence`] for "this component").
+pub fn reason_sentence(reason: ReasonCode) -> String {
+    source_reason_sentence("", reason)
+}
+
+/// The short phrase of `reason` for the source `id`, after "<source>: " on Now's cards (item 496, W-06: the cards
+/// fell back to `ReasonCode::describe`, the logs' developer text). Every reason is listed, so a new reason gets its
+/// words here; About's Sources table has the full sentence ([`source_reason_sentence`]).
+pub fn reason_short(id: &str, reason: ReasonCode) -> String {
+    use ReasonCode::*;
+    let c = component(id);
+    let text = match reason {
+        NotPresent => "not present on this computer",
+        NotSupported => "not supported by the hardware or its driver",
+        NeedsElevation => "needs administrator rights",
+        NeedsUserSession => "needs a signed-in user",
+        NoUserLoggedOn => "no user signed in",
+        NoAgentInSession => "the Perfy agent is not running in this session",
+        VendorRuntimeMissing => {
+            "a Visual C++ runtime file is missing: install the Visual C++ Redistributable"
+        }
+        VersionNotAllowListed if id == "presentmon" => "not the file Perfy installed: repair Perfy",
+        VersionNotAllowListed => return format!("version of {c} not accepted: update it"),
+        SignatureInvalid if id == "presentmon" => "not the file Perfy installed: repair Perfy",
+        SignatureInvalid => return format!("{c} not signed as expected: reinstall it"),
+        HashNotAllowListed if id == "pawnio" => "Perfy's PawnIO modules changed: repair Perfy",
+        HashNotAllowListed if id == "presentmon" => "not the file Perfy installed: repair Perfy",
+        HashNotAllowListed => {
+            return format!("this build of {c} is not one Perfy has checked: update it");
+        }
+        UnsafeDirectoryAcl => {
+            return format!("{c} not used, to protect this computer (About, Sources says why)");
+        }
+        DriverNotRunning if id == "pawnio" => "PawnIO driver not running",
+        DriverNotRunning => "its driver is not running",
+        UnexpectedSideEffect | StopNotRecorded => return crate::ui::off::short_state(id),
+        BrokerNotRunning => "hardware sensors service not running",
+        DisabledByConfig => "turned off in Perfy's service settings",
+        BuiltWithoutFeature => "not part of this build",
+        OsBuildNotAllowed => "not read on this Windows build",
+        Hung => "stopped responding; Perfy retries it",
+        Panicked => "failed; Perfy retries it",
+        CrashLoop => "keeps failing; Perfy tries it again every 10 minutes",
+        Contended => "another monitoring tool held the hardware bus; Perfy retries it",
+        Transient => "a read failed; Perfy retries it",
+        ExposedToNonAdmins => {
+            "PawnIO is open to non-administrators: reinstall it without that option"
+        }
+        PartRestarting => "keeps failing; Perfy tries it again within the hour",
+        RecordingStopped => "recording is stopped in Settings",
+    };
+    text.to_owned()
 }
 
 /// The agent's GPU vendors, as its merged GPU status names them (`perfy_agent::gpus::Vendor`): `adlx` for the AMD
@@ -526,13 +703,18 @@ fn part_sentence(
 ) -> Option<String> {
     Some(match (part.gpu_sample(), part.reason?) {
         (Some((state, at)), _) => gpu_sample_sentence(state, at.and_then(gpu_words).as_deref()),
-        (None, r) if part.text.is_empty() => source_reason_sentence(part.vendor, r).to_owned(),
-        (None, r) => format!(
-            "{} ({}).",
-            source_reason_sentence(part.vendor, r).trim_end_matches('.'),
-            part.text
-        ),
+        (None, r) => with_detail(&source_reason_sentence(part.vendor, r), part.text),
     })
+}
+
+/// A reason sentence followed by the raw detail of the source, labelled so that it reads as data for a bug report
+/// rather than as a message; the sentence alone when there is no detail.
+pub fn with_detail(sentence: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        sentence.to_owned()
+    } else {
+        format!("{sentence} Detail: {detail}")
+    }
 }
 
 /// The reason line of the agent's GPU source `id` whose status detail is the agent's merged one ([`vendor_parts`]);
@@ -561,8 +743,9 @@ pub fn gpu_reason_line(
     Some(own.join(" "))
 }
 
-/// One sentence for a reason code, with what to do when there is something to do; never the Rust variant name.
-pub fn reason_sentence(reason: ReasonCode) -> &'static str {
+/// The sentence of a reason that does not depend on the source ([`source_reason_sentence`] words the others with
+/// the source's component; their texts here are its fallbacks and never name a component they do not know).
+fn generic_sentence(reason: ReasonCode) -> &'static str {
     match reason {
         ReasonCode::NotPresent => "The device or data source is not present on this computer.",
         ReasonCode::NotSupported => "The hardware or its driver does not support this measurement.",
@@ -575,45 +758,59 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
         ReasonCode::NoUserLoggedOn => "No user is signed in.",
         ReasonCode::NoAgentInSession => "The Perfy agent is not running in this session.",
         ReasonCode::VendorRuntimeMissing => {
-            "The vendor runtime is not installed (for AMD sources: the AMD display driver)."
+            "A Microsoft Visual C++ runtime file it needs is missing from Windows' System32 folder: install the \
+             current Microsoft Visual C++ Redistributable for x64, then restart Windows."
         }
         ReasonCode::VersionNotAllowListed => {
-            "The vendor component's version is not one Perfy accepts."
+            "It is a version this release of Perfy does not accept: update it; if it is already up to date, update \
+             Perfy."
         }
         ReasonCode::SignatureInvalid => {
-            "The vendor component's signature is invalid or not the expected signer's."
+            "It is not signed by its publisher as Perfy expects, so Perfy does not use it: reinstall it."
         }
-        ReasonCode::HashNotAllowListed => "The vendor component is not a build Perfy accepts.",
+        ReasonCode::HashNotAllowListed => {
+            "This build is not one Perfy has checked, so Perfy does not use it: update it; if it is already up to \
+             date, update Perfy."
+        }
         ReasonCode::UnsafeDirectoryAcl => {
-            "A folder on its path can be changed by non-administrators, so Perfy does not load it."
+            "Perfy does not use it, to protect this computer: its file or a folder above it can be changed without \
+             administrator rights, or another program's file was loaded with it."
         }
-        ReasonCode::DriverNotRunning => "The driver it needs is not running.",
+        ReasonCode::DriverNotRunning => {
+            "The driver it needs is not running, and Perfy never starts a driver itself; restarting Windows usually \
+             starts it."
+        }
         ReasonCode::UnexpectedSideEffect => {
-            "The vendor component changed the system configuration, so Perfy stopped using it."
+            "Windows' drivers and services changed while it was starting, so Perfy turned it off as a precaution."
         }
-        // DEC-173: the broker writes the mark again at every recheck (60 s).
         ReasonCode::StopNotRecorded => {
-            "The vendor component changed the system configuration, so Perfy stopped using it; the stop is not \
-             recorded yet and Perfy tries again about every minute."
+            "Windows' drivers and services changed while it was starting, so Perfy turned it off as a precaution; \
+             Perfy has not yet saved this decision and tries again every minute."
         }
         ReasonCode::BrokerNotRunning => {
             "Perfy's hardware sensors service is not running: start \"Perfy hardware sensors\" in Services."
         }
-        ReasonCode::DisabledByConfig => "It is turned off in config.toml.",
+        ReasonCode::DisabledByConfig => "It is turned off in Perfy's service settings.",
         ReasonCode::BuiltWithoutFeature => "This build of Perfy does not include it.",
-        ReasonCode::OsBuildNotAllowed => "This Windows build is not one Perfy accepts for it.",
+        ReasonCode::OsBuildNotAllowed => {
+            "This release of Perfy reads it only on the Windows builds it was checked on, and this build is not one \
+             of them; a later release may read it."
+        }
         ReasonCode::Hung => "It stopped responding; Perfy retries it.",
         ReasonCode::Panicked => "It failed unexpectedly; Perfy retries it.",
         // BC-2751, #150: the broker and the frame-timing supervisor keep restarting it every `crash_loop_retry` (10
         // minutes). "Failing": a helper that ends with an error, a vendor library's for example, has not crashed.
-        ReasonCode::CrashLoop => "Its helper keeps failing; Perfy restarts it every 10 minutes.",
-        ReasonCode::Contended => "Another tool held the hardware bus; Perfy retries it.",
+        ReasonCode::CrashLoop => "It keeps failing; Perfy tries it again every 10 minutes.",
+        ReasonCode::Contended => "Another monitoring tool held the hardware bus; Perfy retries it.",
         ReasonCode::Transient => "A read failed once; Perfy retries it.",
         ReasonCode::ExposedToNonAdmins => {
             "PawnIO is open to non-administrators: reinstall it without that option."
         }
+        // W-05: the collector retries a part when the oldest of its exits leaves the last hour (`perfy-collector`
+        // `exits::action`, D30, DEC-136).
         ReasonCode::PartRestarting => {
-            "A part of the collector keeps failing; it is retried a few times about once an hour."
+            "It keeps failing, so Perfy's service runs without it; Perfy tries it again when the first of these \
+             failures is an hour old."
         }
         // #88, DEC-184: the card that turns it on again is Settings' History and recording.
         ReasonCode::RecordingStopped => {
@@ -634,13 +831,127 @@ mod tests {
         let sentence = source_reason_sentence("rmsdk", ReasonCode::NotPresent);
         assert!(sentence.contains("AMD CPUs only"), "{sentence}");
         assert_eq!(
-            source_reason_sentence("rmsdk", ReasonCode::DriverNotRunning),
-            reason_sentence(ReasonCode::DriverNotRunning)
-        );
-        assert_eq!(
             source_reason_sentence("pawnio", ReasonCode::NotPresent),
             reason_sentence(ReasonCode::NotPresent)
         );
+    }
+
+    /// Item 496 (W-07): a vendor component's reason names the component and what to do; Perfy's own files are
+    /// repaired by the setup.
+    #[test]
+    fn a_vendor_reason_names_the_component_and_the_action() {
+        use ReasonCode::*;
+        let cases: [(&str, ReasonCode, &str, &str); 9] = [
+            (
+                "nvml",
+                VersionNotAllowListed,
+                "The NVIDIA graphics driver is a version",
+                "Update the NVIDIA",
+            ),
+            (
+                "adlx",
+                SignatureInvalid,
+                "The AMD graphics driver is not signed",
+                "Reinstall the AMD",
+            ),
+            (
+                "rmsdk",
+                HashNotAllowListed,
+                "This build of AMD's Ryzen Master Monitoring SDK",
+                "Update AMD's",
+            ),
+            (
+                "rmsdk",
+                UnsafeDirectoryAcl,
+                "Perfy does not use AMD's Ryzen Master",
+                "reinstall AMD's",
+            ),
+            (
+                "pawnio",
+                DriverNotRunning,
+                "The driver of PawnIO is not running",
+                "reinstall PawnIO",
+            ),
+            (
+                "pawnio",
+                HashNotAllowListed,
+                "Perfy's PawnIO modules are not the files",
+                REPAIR_PERFY,
+            ),
+            (
+                "presentmon",
+                HashNotAllowListed,
+                "PresentMon is not the file Perfy installed",
+                REPAIR_PERFY,
+            ),
+            (
+                "adl",
+                VendorRuntimeMissing,
+                "The AMD graphics driver needs a Microsoft Visual C++",
+                "Redistributable",
+            ),
+            (
+                "nvml",
+                DisabledByConfig,
+                CONFIG_FILE,
+                "replace \"off\" with \"auto\" on the adlx line",
+            ),
+        ];
+        for (id, reason, starts, action) in cases {
+            let text = source_reason_sentence(id, reason);
+            assert!(
+                text.contains(starts) && text.contains(action),
+                "{id} {reason:?}: {text}"
+            );
+            assert!(!text.contains("vendor component"), "{text}");
+        }
+    }
+
+    /// Item 496 (W-03): the stop's reason says the drivers and services changed, never that the component made the
+    /// change, which the check cannot know.
+    #[test]
+    fn the_safety_stop_reason_blames_no_one() {
+        for r in [
+            ReasonCode::UnexpectedSideEffect,
+            ReasonCode::StopNotRecorded,
+        ] {
+            let text = source_reason_sentence("pawnio", r);
+            assert!(
+                text.starts_with("Windows' drivers and services changed while PawnIO was starting, and Perfy cannot tell"),
+                "{text}"
+            );
+            assert!(!text.contains("changed the system"), "{text}");
+        }
+    }
+
+    /// Item 496 (W-05): the part-restart sentence says the collector's retry rule (`perfy-collector` `exits`: a part
+    /// is retried when the oldest of its exits leaves the last hour), and the card's phrase agrees with it.
+    #[test]
+    fn the_part_restart_texts_say_the_hourly_retry() {
+        let text = reason_sentence(ReasonCode::PartRestarting);
+        assert!(
+            text.contains("when the first of these failures is an hour old"),
+            "{text}"
+        );
+        assert!(reason_short("host-store", ReasonCode::PartRestarting).contains("within the hour"));
+        let exits = include_str!("../../../perfy-collector/src/exits.rs");
+        assert!(
+            exits.contains("Duration::from_secs(3600)") || exits.contains("3_600"),
+            "the hour of `exits`"
+        );
+    }
+
+    /// Item 496 (W-06): every reason has a card phrase of its own, without the internal words of the logs' developer
+    /// texts (`ReasonCode::describe`).
+    #[test]
+    fn every_reason_has_a_card_phrase_without_internal_words() {
+        for &r in ReasonCode::all() {
+            let phrase = reason_short("pawnio", r);
+            assert!(!phrase.is_empty(), "{r:?}");
+            for word in ["allow-list", "broker", "helper", "hash", "collector"] {
+                assert!(!phrase.contains(word), "{r:?}: {phrase}");
+            }
+        }
     }
 
     /// #181: the development console host without `--frame-target` lists `presentmon` as DisabledByConfig; the
@@ -704,7 +1015,7 @@ mod tests {
     #[test]
     fn the_crash_loop_sentence_says_perfy_keeps_restarting() {
         let text = reason_sentence(ReasonCode::CrashLoop);
-        assert!(text.contains("restarts it every 10 minutes"), "{text}");
+        assert!(text.contains("tries it again every 10 minutes"), "{text}");
         assert!(
             !text.contains("crash"),
             "a helper that fails has not crashed: {text}"
@@ -721,12 +1032,23 @@ mod tests {
             let Some(r) = ReasonCode::from_code(code) else {
                 continue;
             };
-            let text = reason_sentence(r);
-            assert!(
-                text.ends_with('.') && text.starts_with(|c: char| c.is_ascii_uppercase()),
-                "{text}"
-            );
-            assert!(!text.contains(&format!("{r:?}")), "{text}");
+            for id in [
+                "",
+                "pawnio",
+                "rmsdk",
+                "adlx",
+                "nvml",
+                "presentmon",
+                "emi",
+                "future",
+            ] {
+                let text = source_reason_sentence(id, r);
+                assert!(
+                    text.ends_with('.') && text.starts_with(|c: char| c.is_ascii_uppercase()),
+                    "{id}: {text}"
+                );
+                assert!(!text.contains(&format!("{r:?}")), "{text}");
+            }
         }
     }
 
@@ -832,8 +1154,11 @@ mod tests {
         );
         assert_eq!(line("adl", FROZEN), format!("AMD GPU (ADLX): {NAMED}"));
         assert_eq!(line("nvml", FROZEN), format!("AMD GPU (ADLX): {NAMED}"));
-        let refused =
-            "The vendor component's signature is invalid or not the expected signer's (signer).";
+        let refused = with_detail(
+            &source_reason_sentence("nvml", ReasonCode::SignatureInvalid),
+            "signer",
+        );
+        let refused = refused.as_str();
         assert_eq!(
             line("nvml", &format!("{FROZEN}; nvml: SignatureInvalid: signer")),
             format!("{refused} AMD GPU (ADLX): {NAMED}")
@@ -960,7 +1285,10 @@ mod tests {
         assert!(
             gpu_reason_line("nvml", &detail, &none)
                 .expect("a line")
-                .starts_with("It is turned off in config.toml. AMD GPU (ADLX): ")
+                .starts_with(&format!(
+                    "{} AMD GPU (ADLX): ",
+                    source_reason_sentence("nvml", ReasonCode::DisabledByConfig)
+                ))
         );
         let words = own_words("nvml", &merged).expect("words");
         assert_eq!(

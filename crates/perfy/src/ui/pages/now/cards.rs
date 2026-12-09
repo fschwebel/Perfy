@@ -174,7 +174,6 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
     let pawnio = source == "pawnio";
     let text = match reason {
         None => "no reading yet",
-        Some(ReasonCode::BrokerNotRunning) => "hardware sensors service not running",
         Some(ReasonCode::NoAgentInSession) => NEEDS_AGENT,
         Some(ReasonCode::NotPresent) if pawnio => "PawnIO not configured",
         Some(ReasonCode::NotPresent) if source == "kraken" => "no NZXT Kraken found",
@@ -182,16 +181,10 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
         Some(ReasonCode::NotSupported) if source == "kraken" => KRAKEN_NO_REPORT,
         // T4-UI: PresentMon's NotPresent is the Frame timing feature not installed, not a missing device.
         Some(ReasonCode::NotPresent) if source == "presentmon" => "not installed",
-        Some(ReasonCode::DriverNotRunning) if pawnio => "PawnIO driver not running",
-        Some(ReasonCode::ExposedToNonAdmins) => {
-            "PawnIO is open to non-administrators: reinstall it without that option"
-        }
         // #181: the development console host started without `--frame-target`.
         Some(ReasonCode::DisabledByConfig) if source == "presentmon" => "no --frame-target given",
-        Some(ReasonCode::DisabledByConfig) => "disabled in config.toml",
-        Some(ReasonCode::BuiltWithoutFeature) => "not part of this build",
-        Some(ReasonCode::VendorRuntimeMissing) => "vendor runtime not installed",
-        Some(r) => r.describe(),
+        // Item 496 (W-06): every other reason in the cards' words, never the logs' `ReasonCode::describe`.
+        Some(r) => return crate::ui::source_names::reason_short(source, r),
     };
     text.to_owned()
 }

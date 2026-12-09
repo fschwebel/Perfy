@@ -1646,8 +1646,14 @@ fn a_refused_nvidia_source_shows_its_own_state_and_an_amd_only_machine_is_not_fl
         tall(&mut h);
         assert_eq!(value_of(&h, "nvml status"), "Failed");
         // Item 309 (BC-390): the agent's detail without the reason's code name.
-        let refused =
-            "The vendor component's signature is invalid or not the expected signer's (signer).";
+        let refused = perfy::ui::source_names::with_detail(
+            &perfy::ui::source_names::source_reason_sentence("nvml", ReasonCode::SignatureInvalid),
+            "signer",
+        );
+        assert!(
+            refused.starts_with("The NVIDIA graphics driver is not signed"),
+            "{refused}"
+        );
         assert_eq!(value_of(&h, "nvml reason"), refused);
         assert_eq!(value_of(&h, "adlx status"), "Ok");
         assert_eq!(
@@ -1765,8 +1771,9 @@ fn a_restarting_collector_part_is_a_warning_notice() {
         let v = visuals(&h);
         let notice = value_of(&h, "host-store notice");
         assert!(
-            notice.starts_with("Collector store: A part of the collector keeps failing")
-                && notice.contains("Measurements: the collector stores nothing"),
+            notice.starts_with(
+                "Collector store: It keeps failing, so Perfy's service runs without it"
+            ) && notice.contains("Measurements: while this part is down, Perfy saves no reading"),
             "{notice}"
         );
         assert_eq!(
