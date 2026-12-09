@@ -383,7 +383,12 @@ and longer when late snapshots start the phase again (up to about 120 s, see the
 
 First start (DEC-103, SG3B-F03): at boot the broker starts while devices still enumerate and drivers start, so before
 the first helper start of the broker process the services settle under the same rule (the same timings and cap; the
-same Information event, worded "after the broker started"); the last settle snapshot is the reference of the start
+same Information event, worded "after the broker started"), and the phase ends only once the services have also been
+unchanged for `Timings::first_quiet`, 10 s (DEC-259, item 446): programs that start with Windows install their own
+drivers for some seconds after the broker starts, and one such transient kernel driver, installed 90 ms after a
+reference taken from two equal snapshots 1 s apart, stopped PawnIO twice. Measured on the development PC over 60 days of
+boots, the two-snapshot rule ended the phase after 1.0 to 11.3 s, so the phase now lasts about 10 to 20 s and stays
+under the 30 s cap; board sensors start reading that much later after a boot. The last settle snapshot is the reference of the start
 window, then the helper starts, and its `Running` is compared with that reference; a change after the reference is a
 side effect (a foreign disappearance excepted, DEC-154). No helper runs while the services settle, so no sample exists; the status is `Starting`, and a stop
 ends the phase without starting the helper. A resume while settling starts the phase again. The rule applies once per
@@ -410,9 +415,13 @@ end for the side-effect check: the reference is still the last snapshot before t
 SDK makes stays outside it, and a reference taken while devices still change can cost a false stop, never a missed
 side effect. Not detected: a sleep during the helper's `Init`, whose `Resume` comes before the first `Running` and is
 dropped, and a sleep of any length in a phase whose restarts were used up without a `Resume` event (its snapshots are
-then compared as any other); each can cost a false stop only (residuals, TM-20). The Ryzen Master series starts about
-one interval (1 s) later when nothing changes, up to 30 s later while drivers keep changing, and up to about 120 s
-later when late snapshots also start the phase again. A sleep of the PC is not silence: a step of the supervisor's loop longer than twice its look interval (1 s;
+then compared as any other); a driver that another program installs while the helper starts, more than the quiet
+period (10 s) after the last change the first start's phase saw (DEC-259); and, on a PC with Fast Startup, a power-on
+that resumes the broker instead of starting it, whose phase keeps the two-snapshot rule of a resume (not seen: a vendor utility's boot-time driver was installed 24 to 35 s after a cold
+start each time, most often within seconds of a broker start). Each can cost a false stop only (residuals, TM-20). The Ryzen
+Master and board series start about one interval (1 s) later after a resume when nothing changes, at least the quiet
+period (10 s) later at the first start, up to 30 s later while drivers keep changing, and up to about 120 s later
+when late snapshots also start the phase again. A sleep of the PC is not silence: a step of the supervisor's loop longer than twice its look interval (1 s;
 a sleep, which `Instant` counts, or a supervisor held that long) moves the helper's deadline forward by the whole
 step, so the helper keeps at least its 3 s heartbeat of awake time after the wake and is not killed as `Hung` there
 (item 292 security review F2; integration follow-up review SR-03: only a step longer than the heartbeat moved it

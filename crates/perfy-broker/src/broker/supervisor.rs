@@ -8,8 +8,10 @@
 //!    pre-flight (`DriverNotRunning`: the pinned driver service must exist, be RUNNING and have the pinned image;
 //!    Perfy never starts it).
 //! 2. A service snapshot, then the helper ([`Launch`]). At the first helper start of the broker process the
-//!    services settle first, under the rule of step 5 (DEC-103: at boot devices still enumerate); the last
-//!    settle snapshot is the reference. Later starts (restarts after a failure) snapshot right before the spawn.
+//!    services settle first, under the rule of step 5 (DEC-103: at boot devices still enumerate), and must also
+//!    stay unchanged for [`Timings::first_quiet`] (DEC-259, item 446: programs that start with Windows install
+//!    drivers for some seconds); the last settle snapshot is the reference. Later starts (restarts after a failure)
+//!    snapshot right before the spawn.
 //!    The Ryzen Master helper gets the fields its CPU reported to this broker process (`--reported <bits>`, item
 //!    304, [`Run::reported`]). The helper runs in a job (kill on close, one process, 256 MiB, die on
 //!    unhandled exception, CPU cap), the helper mitigation set and the restricted child-process policy at
@@ -147,6 +149,12 @@ pub struct Timings {
     /// After a resume and before the first start: the longest settle phase; the last snapshot is then the
     /// reference whatever it shows.
     pub settle_cap: Duration,
+    /// Before the first helper start of the broker process (DEC-103, DEC-259): how long the services must stay
+    /// unchanged before the settle phase ends. At boot, programs that start with Windows install drivers and
+    /// services for some seconds after the broker starts (item 446: a vendor utility's transient kernel driver
+    /// installed 90 ms after a reference taken from two equal snapshots 1 s apart). Zero: two consecutive equal
+    /// snapshots end the phase, the rule after a resume.
+    pub first_quiet: Duration,
     /// RS-3: how long the hub may have no subscriber before the helper is stopped (and not started).
     pub idle_after: Duration,
     /// RS-3: how often the hub's subscribers are looked at.
@@ -170,6 +178,7 @@ impl Timings {
         stable_run: Duration::from_secs(60),
         settle_interval: Duration::from_secs(1),
         settle_cap: Duration::from_secs(30),
+        first_quiet: Duration::from_secs(10),
         idle_after: Duration::from_secs(60),
         listener_check: Duration::from_secs(1),
         evidence: Evidence::PRODUCTION,
@@ -474,7 +483,7 @@ const SETTLE_CHANGES_KEPT: usize = 20;
 
 /// Most times one settle phase starts again for a late snapshot ([`Run::settle_step`], review SR-R2-01); a `Resume`
 /// event gives the phase this many again. One sleep of the PC needs one, and its `Resume` event follows. Beyond them
-/// a late snapshot is compared as any other, so the phase ends on two equal snapshots or at its cap: with snapshots
+/// a late snapshot is compared as any other, so the phase ends on its rule ([`Settle`]) or at its cap: with snapshots
 /// that are all slower than the heartbeat (a loaded or failing service manager), the restarts would otherwise go on
 /// for ever, the source would stay `Starting`, and a run's phase would never take its events (its `Stop` included).
 /// Each restart starts the cap again, so without a `Resume` a phase lasts at most about this many caps plus one, and
@@ -562,13 +571,20 @@ impl Listening {
 
 /// The settle phase after a resume (DEC-91, SG3B-F03) and before the first helper start of the broker process
 /// (DEC-103): the services are snapshotted every [`Timings::settle_interval`] until two consecutive snapshots are
-/// equal under the side-effect rules ([`side_effects`] is empty) or [`Timings::settle_cap`] has passed; the last
-/// snapshot is the reference of the window. The differences seen meanwhile (Plug and Play enumeration at boot or
-/// re-enumeration after the wake, drivers starting) are logged, not treated as side effects: the SDK has not been
+/// equal under the side-effect rules ([`side_effects`] is empty) and the services have been unchanged for the
+/// phase's quiet period (zero after a resume, [`Timings::first_quiet`] at the first start, DEC-259), or until
+/// [`Timings::settle_cap`] has passed; the last snapshot is the reference of the window. The differences seen
+/// meanwhile (Plug and Play enumeration at boot or re-enumeration after the wake, drivers starting, programs that
+/// start with Windows installing their own drivers) are logged, not treated as side effects: the SDK has not been
 /// initialised (or re-initialised) yet.
 #[derive(Debug)]
 struct Settle {
     started: Instant,
+    /// How long the services must stay unchanged ([`Timings::first_quiet`] or zero).
+    quiet: Duration,
+    /// When the services last changed: the snapshot that first showed the current state (the phase's start while
+    /// they have not changed).
+    since: Instant,
     last: Snapshot,
     snapshots: u32,
     changes: Vec<String>,
@@ -587,8 +603,10 @@ struct Settled {
     /// From the first snapshot to the reference.
     took: Duration,
     snapshots: u32,
-    /// The cap was reached before two consecutive snapshots were equal.
+    /// The cap was reached before the phase's end condition held.
     capped: bool,
+    /// [`Settle::quiet`].
+    quiet: Duration,
     changes: Vec<String>,
     more: usize,
     /// [`Settle::restarts`].
@@ -603,9 +621,11 @@ enum SettleStep {
 }
 
 impl Settle {
-    fn new(now: Instant, first: Snapshot) -> Settle {
+    fn new(now: Instant, first: Snapshot, quiet: Duration) -> Settle {
         Settle {
             started: now,
+            quiet,
+            since: now,
             last: first,
             snapshots: 1,
             changes: Vec::new(),
@@ -631,13 +651,18 @@ impl Settle {
                 self.more = self.more.saturating_add(1);
             }
         }
+        if !stable {
+            self.since = now;
+        }
+        let quiet = stable && now.saturating_duration_since(self.since) >= self.quiet;
         let took = now.saturating_duration_since(self.started);
-        if stable || took >= cap {
+        if quiet || took >= cap {
             return SettleStep::Done(Settled {
                 reference: next,
                 took,
                 snapshots: self.snapshots,
-                capped: !stable,
+                capped: !quiet,
+                quiet: self.quiet,
                 changes: self.changes,
                 more: self.more,
                 restarts: self.restarts,
@@ -652,10 +677,16 @@ impl Settled {
     /// The log line of the settle phase (an Information state event) of the source `name`; `after`: what it
     /// followed ([`AFTER_RESUME`], [`AFTER_BROKER_START`], [`AFTER_IDLE_RESUME`] or [`AFTER_HOLD`]).
     fn text(&self, name: &str, after: &str) -> String {
-        let how = if self.capped {
-            "the cap was reached before two consecutive snapshots were equal"
-        } else {
-            "two consecutive snapshots were equal"
+        let quiet = self.quiet.as_secs_f64();
+        let how = match (self.capped, self.quiet.is_zero()) {
+            (true, true) => {
+                "the cap was reached before two consecutive snapshots were equal".to_owned()
+            }
+            (true, false) => {
+                format!("the cap was reached before the services were unchanged for {quiet:.1} s")
+            }
+            (false, true) => "two consecutive snapshots were equal".to_owned(),
+            (false, false) => format!("the services were unchanged for {quiet:.1} s"),
         };
         let restarts = match self.restarts {
             0 => String::new(),
@@ -1544,11 +1575,14 @@ impl Run {
     /// SR-R2-01): read before it, a snapshot slower than the interval and the heartbeat together made the next one
     /// late, and the phase started again at every step. This snapshot has no due time to be late against, and needs
     /// none: after a sleep during it the phase is as a restart in [`Self::settle_step`] leaves it (this snapshot first,
-    /// the cap counted from after it); only the restart count does not show it.
-    fn settle_begin(&mut self) -> (Settle, Instant) {
+    /// the cap counted from after it); only the restart count does not show it. `quiet`: [`Settle::quiet`].
+    fn settle_begin(&mut self, quiet: Duration) -> (Settle, Instant) {
         let first = self.machine.snapshot();
         let now = self.machine.now();
-        (Settle::new(now, first), now + self.timings.settle_interval)
+        (
+            Settle::new(now, first, quiet),
+            now + self.timings.settle_interval,
+        )
     }
 
     /// One step of a settle phase whose next snapshot was due at `due` (on [`Machine::now`]): the step, and when the
@@ -1581,7 +1615,7 @@ impl Run {
         }
         let restarted = Settle {
             restarts,
-            ..Settle::new(now, snapshot)
+            ..Settle::new(now, snapshot, settle.quiet)
         };
         (SettleStep::Wait(restarted), next)
     }
@@ -1589,13 +1623,20 @@ impl Run {
     /// The settle phase before the first helper start of the broker process (DEC-103; `after`:
     /// [`AFTER_BROKER_START`]) and before the first start after a resume while idle (RS-3, DEC-91;
     /// [`AFTER_IDLE_RESUME`]): at boot or after a wake devices still enumerate and drivers start, so the reference
-    /// snapshot of the start window is taken under the resume rule ([`Settle`]). No helper runs meanwhile, so no
-    /// sample exists; the status is `Starting`. A resume while settling starts the phase again (as in
-    /// [`Run::supervise`]), and so does a snapshot completed a heartbeat later than due ([`Self::settle_step`]: a
-    /// sleep of the PC during the phase), a bounded number of times. Returns the reference, or `None` on a stop.
+    /// snapshot of the start window is taken under the resume rule ([`Settle`]); the first start also waits until
+    /// the services have been unchanged for [`Timings::first_quiet`] (DEC-259, item 446: at boot, programs that start
+    /// with Windows install drivers for some seconds). No helper runs meanwhile, so no sample exists; the status is
+    /// `Starting`. A resume while settling starts the phase again (as in [`Run::supervise`]), and so does a snapshot
+    /// completed a heartbeat later than due ([`Self::settle_step`]: a sleep of the PC during the phase), a bounded
+    /// number of times. Returns the reference, or `None` on a stop.
     fn settle_before_start(&mut self, after: &'static str) -> Option<Snapshot> {
         self.publish(State::Starting, None, 0, &settling_detail(after));
-        let (mut settle, mut next) = self.settle_begin();
+        let quiet = if after == AFTER_BROKER_START {
+            self.timings.first_quiet
+        } else {
+            Duration::ZERO
+        };
+        let (mut settle, mut next) = self.settle_begin(quiet);
         loop {
             match self
                 .events
@@ -1605,7 +1646,7 @@ impl Run {
                     return None;
                 }
                 Ok(Event::Control(Control::Resume)) => {
-                    (settle, next) = self.settle_begin();
+                    (settle, next) = self.settle_begin(quiet);
                     continue;
                 }
                 // No helper of this process exists yet.
@@ -1813,7 +1854,7 @@ impl Run {
                     }
                     // DEC-91: settle first (a resume while settling starts the phase again); the helper keeps
                     // running on its previous initialisation and its samples are not forwarded meanwhile.
-                    *settling = Some(self.settle_begin());
+                    *settling = Some(self.settle_begin(Duration::ZERO));
                     self.publish(
                         State::Starting,
                         None,

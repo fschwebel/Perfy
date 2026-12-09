@@ -483,8 +483,10 @@ mod tests {
                 &pipe,
                 "--pawnio-dir",
                 r"C:\Program Files\PawnIO",
+                // The console broker uses the production timings: its first start waits for 10 s of unchanged
+                // services, up to the 30 s cap (DEC-259), before the helper prints its devices line.
                 "--duration-s",
-                "20",
+                "60",
             ])
             .current_dir(staging())
             .output()

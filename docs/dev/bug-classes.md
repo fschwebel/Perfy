@@ -10964,7 +10964,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `settle_phases_whose_snapshots_all_complete_late_end_after_their_restarts`,
   `a_snapshot_slower_than_the_settle_interval_does_not_start_the_phase_again`,
   `a_sleep_during_a_snapshot_of_the_settle_phase_before_a_start_starts_it_again`,
-  `a_sleep_during_a_snapshot_of_a_runs_settle_phase_starts_it_again`.
+  `a_sleep_during_a_snapshot_of_a_runs_settle_phase_starts_it_again`,
+  `a_driver_installed_just_after_two_equal_snapshots_at_the_first_start_is_not_a_side_effect`,
+  `a_change_during_the_quiet_period_starts_it_again`,
+  `a_late_snapshot_in_the_first_starts_phase_keeps_its_quiet_period`,
+  `a_resume_while_settling_at_the_first_start_keeps_its_quiet_period`,
+  `a_start_after_a_resume_during_a_backoff_settles_without_the_quiet_period`.
 - **Instances**:
   - 2026-11-05: `broker::effects::compare` (fixed, DEC-176). Earlier partial fixes: BC-2512, BC-2731.
   - 2026-11-17 (item 292 security review F1): the supervisor's start after a resume that no running helper took (a
@@ -11004,6 +11009,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     start a phase or a wait again (`Run::woke` and the `Resume` handlers set a flag or start the phase once per
     event) and its other due times (`idle_resumable`, `wait_for_listener`, `next_look`; the rmsdk helper's
     `next_read` and `next_audit`): each is read after the work it follows, or with no slow call before the wait.
+  - 2026-11-28 and 2026-12-09 (item 446): the settle phase before the broker's first helper start ended on two
+    equal snapshots 1 s apart while programs that start with Windows were still installing drivers; a vendor
+    utility's transient kernel driver, installed 90 ms after the reference, fell in PawnIO's start window and
+    disabled it (a new kernel driver always disables, the threat). Fixed (DEC-259): the first start's phase also
+    waits until the services have been unchanged for `Timings::first_quiet` (10 s), within the 30 s cap.
+    Searched: the other settle phases (after a resume, a resume while idle, a day held) keep the two-snapshot
+    rule for a short data gap after a wake; the restarts after a failure snapshot right before the spawn (no
+    settle phase, security-architecture.md §4). Residual (review R446-6): with Fast Startup, a power-on resumes
+    the broker instead of starting it, so its phase keeps the resume rule; every installation of the driver
+    that was seen came 24 to 35 s after a cold start, and none near a resume.
 
 ### BC-2907 A diagnostic run in another configuration than the code it diagnoses
 

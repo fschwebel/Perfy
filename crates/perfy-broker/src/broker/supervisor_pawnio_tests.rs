@@ -21,6 +21,8 @@ const FAST: Timings = Timings {
     stable_run: Duration::from_secs(60),
     settle_interval: Duration::from_millis(50),
     settle_cap: Duration::from_secs(2),
+    // DEC-259: two equal snapshots end the first start's phase too, as before; the quiet tests set their own.
+    first_quiet: Duration::ZERO,
     // RS-3: an hour, so that only the idle tests idle.
     idle_after: Duration::from_secs(3600),
     listener_check: Duration::from_millis(50),

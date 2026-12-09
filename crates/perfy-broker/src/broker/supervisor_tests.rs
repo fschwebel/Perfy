@@ -20,6 +20,8 @@ const FAST: Timings = Timings {
     stable_run: Duration::from_secs(60),
     settle_interval: Duration::from_millis(50),
     settle_cap: Duration::from_secs(2),
+    // DEC-259: two equal snapshots end the first start's phase too, as before; the quiet tests set their own.
+    first_quiet: Duration::ZERO,
     // RS-3: an hour, so that only the idle tests idle.
     idle_after: Duration::from_secs(3600),
     listener_check: Duration::from_millis(50),
@@ -1723,6 +1725,157 @@ fn a_change_after_the_first_start_reference_is_a_side_effect() {
     );
 }
 
+/// DEC-259, item 446: the same machine as [`a_change_after_the_first_start_reference_is_a_side_effect`] (a driver
+/// installed right after two equal snapshots, gone again soon after), with the production rule of a quiet period:
+/// the driver comes while the services settle, so it is logged and is no side effect; the helper runs.
+#[test]
+fn a_driver_installed_just_after_two_equal_snapshots_at_the_first_start_is_not_a_side_effect() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = vec![
+        Snapshot::empty(),
+        Snapshot::empty(),
+        with_driver("TransientDrv"),
+    ];
+    let timings = Timings {
+        first_quiet: Duration::from_millis(300),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    let line = first_start_settled(&machine).expect("a settle event");
+    let m = machine.lock();
+    assert!(m.store.0.is_none(), "not disabled: {:?}", m.store.0);
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    assert!(
+        line.contains("the services were unchanged for 0.3 s)")
+            && line.contains("changes while settling (not side effects): new service TransientDrv"),
+        "{line}"
+    );
+}
+
+/// DEC-259: the first start waits until the services were unchanged for its quiet period; a resume afterwards still
+/// settles on two equal snapshots (the data gap after a wake stays short).
+#[test]
+fn the_first_start_waits_for_its_quiet_period_and_a_resume_does_not() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_interval: Duration::from_millis(100),
+        first_quiet: Duration::from_millis(400),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    let line = first_start_settled(&machine).expect("a settle event");
+    assert!(
+        line.contains("the services were unchanged for 0.4 s)"),
+        "{line}"
+    );
+    let took = settle_seconds(&line);
+    assert!((0.4..1.5).contains(&took), "the quiet period: {line}");
+    s.resume();
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    wait_for(&hub, "running again", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    let resumed: Vec<&String> = m
+        .infos
+        .iter()
+        .filter(|i| i.contains("settled") && i.contains("after a resume"))
+        .collect();
+    assert_eq!(resumed.len(), 1, "{:?}", m.infos);
+    assert!(
+        resumed[0].contains("(2 snapshots; two consecutive snapshots were equal)"),
+        "{resumed:?}"
+    );
+}
+
+/// DEC-259 (review R446-1): a late snapshot that starts the first start's phase again (a sleep of the PC, as in
+/// [`a_sleep_during_the_settle_phase_before_a_start_starts_it_again`]) keeps the phase's quiet period.
+#[test]
+fn a_late_snapshot_in_the_first_starts_phase_keeps_its_quiet_period() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        m.snapshots = vec![Snapshot::empty(), with_driver("Waking")];
+        // The phase reads the clock for its start, then for the wait of its second snapshot.
+        m.sleep_at_read(2, Duration::from_secs(5));
+    }
+    let timings = Timings {
+        first_quiet: Duration::from_millis(300),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    let line = settle_line(&machine, "the broker started");
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    assert!(
+        line.contains(
+            "the services were unchanged for 0.3 s; started again once after a late snapshot)"
+        ),
+        "{line}"
+    );
+}
+
+/// DEC-259 (review R446-1): a resume while the services settle at the first start starts the phase again with the
+/// same quiet period; the start stays the broker's first, not one after a resume.
+#[test]
+fn a_resume_while_settling_at_the_first_start_keeps_its_quiet_period() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_cap: Duration::from_secs(10),
+        first_quiet: Duration::from_millis(1500),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    // The phase lasts at least the quiet period from here, so the resume comes while it runs.
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    s.resume();
+    let line = settle_line(&machine, "the broker started");
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    assert!(
+        line.contains("the services were unchanged for 1.5 s)"),
+        "{line}"
+    );
+    assert!(
+        !settled_after_a_resume(&machine),
+        "{:?}",
+        machine.lock().infos
+    );
+}
+
+/// DEC-259 (review R446-1): a start that settles after a resume (here one during a backoff wait, as in
+/// [`a_resume_during_a_backoff_wait_makes_the_next_start_settle`]) keeps the resume rule, two equal snapshots,
+/// whatever the first start's quiet period.
+#[test]
+fn a_start_after_a_resume_during_a_backoff_settles_without_the_quiet_period() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        backoff_base: Duration::from_secs(2),
+        backoff_max: Duration::from_secs(2),
+        crash_loop_after: 100,
+        first_quiet: Duration::from_millis(300),
+        ..FAST
+    };
+    let (s, hub) = start_with("crash", &machine, timings);
+    wait_for(&hub, "the first crash", |st| {
+        st.detail == "the helper exited with code 0x9"
+    });
+    s.resume();
+    let line = settle_line(&machine, "a resume");
+    s.stop();
+    assert!(
+        line.contains("(2 snapshots; two consecutive snapshots were equal)"),
+        "{line}"
+    );
+    let first = settle_line(&machine, "the broker started");
+    assert!(
+        first.contains("the services were unchanged for 0.3 s)"),
+        "{first}"
+    );
+}
+
 /// DEC-103: only the first start settles; a restart after a crash takes its snapshot right before the spawn, so a
 /// change between it and the one after the restart is a side effect (security-architecture.md §4).
 #[test]
@@ -1783,7 +1936,7 @@ fn a_stop_while_settling_at_the_first_start_starts_no_helper() {
 #[test]
 fn a_settle_phase_with_stable_services_ends_at_the_second_snapshot() {
     let t0 = Instant::now();
-    let step = Settle::new(t0, Snapshot::empty()).observe(
+    let step = Settle::new(t0, Snapshot::empty(), Duration::ZERO).observe(
         t0 + Duration::from_secs(1),
         Snapshot::empty(),
         Duration::from_secs(30),
@@ -1803,7 +1956,7 @@ fn a_settle_phase_with_stable_services_ends_at_the_second_snapshot() {
 fn a_settle_phase_waits_for_two_equal_snapshots_after_a_change() {
     let t0 = Instant::now();
     let cap = Duration::from_secs(30);
-    let step = Settle::new(t0, Snapshot::empty()).observe(
+    let step = Settle::new(t0, Snapshot::empty(), Duration::ZERO).observe(
         t0 + Duration::from_secs(1),
         with_driver("PnpDrv"),
         cap,
@@ -1828,7 +1981,7 @@ fn a_settle_phase_waits_for_two_equal_snapshots_after_a_change() {
 fn a_settle_phase_ends_at_the_cap_with_the_last_snapshot() {
     let t0 = Instant::now();
     let cap = Duration::from_secs(30);
-    let mut settle = Settle::new(t0, Snapshot::empty());
+    let mut settle = Settle::new(t0, Snapshot::empty(), Duration::ZERO);
     for i in 1..30u64 {
         let snap = if i % 2 == 1 {
             with_driver("FlapDrv")
@@ -1861,6 +2014,108 @@ fn a_settle_phase_ends_at_the_cap_with_the_last_snapshot() {
             .contains("the cap was reached"),
         "{}",
         done.text("rmsdk", AFTER_RESUME)
+    );
+}
+
+/// DEC-259: with a quiet period, equal snapshots end the phase only once the services have been unchanged that long.
+#[test]
+fn a_settle_phase_with_a_quiet_period_ends_once_the_services_were_unchanged_that_long() {
+    let t0 = Instant::now();
+    let (cap, quiet) = (Duration::from_secs(30), Duration::from_secs(10));
+    let mut settle = Settle::new(t0, Snapshot::empty(), quiet);
+    for i in 1..10u64 {
+        match settle.observe(t0 + Duration::from_secs(i), Snapshot::empty(), cap) {
+            SettleStep::Wait(next) => settle = next,
+            SettleStep::Done(done) => panic!("ended before the quiet period at {i} s: {done:?}"),
+        }
+    }
+    let step = settle.observe(t0 + Duration::from_secs(10), Snapshot::empty(), cap);
+    let SettleStep::Done(done) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        (done.took, done.snapshots, done.capped),
+        (Duration::from_secs(10), 11, false)
+    );
+    assert!(
+        done.text("pawnio", AFTER_BROKER_START)
+            .contains("(11 snapshots; the services were unchanged for 10.0 s)"),
+        "{}",
+        done.text("pawnio", AFTER_BROKER_START)
+    );
+}
+
+/// DEC-259, item 446: a driver installed after two equal snapshots (a vendor utility's transient driver at boot)
+/// starts the quiet period again, and so does its removal; both are logged, and the phase ends a quiet period after
+/// the last change.
+#[test]
+fn a_change_during_the_quiet_period_starts_it_again() {
+    let t0 = Instant::now();
+    let (cap, quiet) = (Duration::from_secs(30), Duration::from_secs(10));
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut settle = Settle::new(t0, Snapshot::empty(), quiet);
+    for (s, snap) in [
+        (1, Snapshot::empty()),
+        (2, with_driver("TransientDrv")),
+        (3, Snapshot::empty()),
+    ] {
+        match settle.observe(at(s), snap, cap) {
+            SettleStep::Wait(next) => settle = next,
+            SettleStep::Done(done) => panic!("ended at {s} s: {done:?}"),
+        }
+    }
+    for s in 4..13u64 {
+        match settle.observe(at(s), Snapshot::empty(), cap) {
+            SettleStep::Wait(next) => settle = next,
+            SettleStep::Done(done) => panic!("ended {} s after the last change: {done:?}", s - 3),
+        }
+    }
+    let step = settle.observe(at(13), Snapshot::empty(), cap);
+    let SettleStep::Done(done) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        (done.took, done.capped, done.changes.len()),
+        (Duration::from_secs(13), false, 2),
+        "{:?}",
+        done.changes
+    );
+    assert_eq!(done.changes[0], "new service TransientDrv");
+}
+
+/// DEC-259: services that change more often than the quiet period (here every 5 s) still end the phase at the cap;
+/// the log line names the quiet period it waited for.
+#[test]
+fn a_settle_phase_with_a_quiet_period_still_ends_at_the_cap() {
+    let t0 = Instant::now();
+    let (cap, quiet) = (Duration::from_secs(30), Duration::from_secs(10));
+    let at = |s: u64| {
+        if (s / 5) % 2 == 1 {
+            with_driver("EveryFiveSeconds")
+        } else {
+            Snapshot::empty()
+        }
+    };
+    let mut settle = Settle::new(t0, at(0), quiet);
+    for i in 1..30u64 {
+        match settle.observe(t0 + Duration::from_secs(i), at(i), cap) {
+            SettleStep::Wait(next) => settle = next,
+            SettleStep::Done(done) => panic!("ended before the cap at {i} s: {done:?}"),
+        }
+    }
+    let step = settle.observe(t0 + Duration::from_secs(30), at(30), cap);
+    let SettleStep::Done(done) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        (done.took, done.snapshots, done.capped),
+        (Duration::from_secs(30), 31, true)
+    );
+    assert!(
+        done.text("pawnio", AFTER_BROKER_START)
+            .contains("the cap was reached before the services were unchanged for 10.0 s"),
+        "{}",
+        done.text("pawnio", AFTER_BROKER_START)
     );
 }
 
