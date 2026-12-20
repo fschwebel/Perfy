@@ -8,10 +8,56 @@
 //!   model carry a revision that changes with every change, whoever makes it ([`Tracked`]);
 //! - in debug builds, so in every test, a kept value is compared with a fresh one each time it is used: a key that
 //!   misses an input fails the test that changes that input, instead of showing the value of before.
+//!
+//! A test that counts the builds of a value leaves out those of that comparison, which release builds do not make
+//! (`comparing`, in test builds).
 
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+thread_local! {
+    /// The debug builds' comparisons running on this thread, one inside another when a value is made from another
+    /// kept value ([`comparing`]).
+    static COMPARING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread is computing the fresh value that debug builds compare with a kept one ([`Kept::get`]): a
+/// build that release builds do not make, which a test that counts the builds of a value leaves out (test seam, item
+/// 515).
+#[cfg(test)]
+pub fn comparing() -> bool {
+    COMPARING.with(|depth| depth.get() > 0)
+}
+
+/// What marks the thread as [`comparing`] from its creation to its drop, a panic of the comparison included.
+#[cfg(all(test, debug_assertions))]
+struct Comparing;
+
+#[cfg(all(test, debug_assertions))]
+impl Comparing {
+    fn enter() -> Comparing {
+        COMPARING.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Comparing
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+impl Drop for Comparing {
+    fn drop(&mut self) {
+        COMPARING.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// `make()`, run for the debug builds' comparison of a kept value with a fresh one ([`Kept::get`]); tests see it as
+/// `comparing`.
+#[cfg(debug_assertions)]
+fn fresh<V>(make: impl FnOnce() -> V) -> V {
+    #[cfg(test)]
+    let _comparing = Comparing::enter();
+    make()
+}
 
 /// The next revision of any [`Tracked`] value of the process: no two changes share one, in one value or in two.
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -132,7 +178,7 @@ impl<K: PartialEq, V: Clone + PartialEq> Kept<K, V> {
         if let Some(kept) = kept {
             #[cfg(debug_assertions)]
             assert!(
-                kept == make(),
+                kept == fresh(make),
                 "BC-2976: a kept {} differs from a fresh one, so its key misses an input",
                 std::any::type_name::<V>()
             );
@@ -216,6 +262,30 @@ mod tests {
         assert_eq!(kept.get(0, || input.get()), 10);
         input.set(11);
         kept.get(0, || input.get());
+    }
+
+    /// Test seam (item 515): the fresh value made for the debug builds' comparison is told from a build, also while a
+    /// value made from another kept value is compared, and no longer after a comparison that panicked.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_debug_comparison_is_told_from_a_build() {
+        let inner = Kept::<u32, u32>::default();
+        let outer = Kept::<u32, u32>::default();
+        let seen = RefCell::new(Vec::new());
+        let make = || {
+            let value = inner.get(1, || 5) + 1;
+            seen.borrow_mut().push(comparing());
+            value
+        };
+        assert_eq!(outer.get(1, make), 6, "a build");
+        assert_eq!(outer.get(1, make), 6, "a use, compared");
+        assert_eq!(*seen.borrow(), [false, true]);
+        assert!(!comparing(), "after the comparison");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.get(1, || -> u32 { panic!("a comparison that panics") })
+        }));
+        assert!(panicked.is_err());
+        assert!(!comparing(), "after a comparison that panicked");
     }
 
     #[test]

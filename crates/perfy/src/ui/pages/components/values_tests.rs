@@ -1,6 +1,9 @@
 //! Item 515: Components reads its key values from the tiles of Now's kept strip (`now::KeptStrip`), once per pass: a
 //! pass without new data builds no tile, a second of data builds them again, and every values line is the one that
 //! tiles built afresh from the live model give, also while Now is paused and draws the values held at the click.
+//!
+//! The tests count the builds of the tiles (`now::tile_builds`) as a release build makes them: the fresh strip that
+//! debug builds, so every test, compute at each use of the kept one to compare them (`ui::kept`) is left out.
 
 use super::*;
 use crate::ui::app::{App, AppConfig, Page};
@@ -148,36 +151,31 @@ impl Window {
     }
 }
 
-/// A pass without new data (the pointer, a tooltip, a second repaint) reads the tiles kept by the pass before: no tile
-/// is built, and the rows show what tiles built afresh show. Before item 515 each row with live values built the six
-/// tiles at each pass, and Components kept none.
+/// A pass without new data (the pointer, a tooltip, a second repaint) builds no tile: the rows read the tiles kept by
+/// the pass before and show what tiles built afresh show. Before item 515 each row with live values built the six
+/// tiles at each pass (eight rows here, so 160 builds in these 20 passes).
 #[test]
 fn a_pass_without_new_data_builds_no_tile() {
     let mut w = Window::new();
-    let first = w.kept();
     w.assert_as_fresh();
-    w.h.run_steps(20);
-    assert!(Arc::ptr_eq(&first, &w.kept()), "a pass built the tiles");
+    let built = now::tile_builds(|| w.h.run_steps(20));
+    assert_eq!(built, 0, "tiles built in 20 passes without new data");
     w.assert_as_fresh();
 }
 
-/// A second of data builds the tiles again, once, and the rows show its values.
+/// A second of data builds the tiles again, once for all the rows, and the rows show its values; the passes after it
+/// build none.
 #[test]
 fn a_second_of_data_builds_the_tiles_again() {
     let mut w = Window::new();
-    let first = w.kept();
     let before = w.assert_as_fresh();
     w.second();
-    w.h.run_steps(1);
-    let built = w.kept();
-    assert!(
-        !Arc::ptr_eq(&first, &built),
-        "the second of data built the tiles"
-    );
+    let built = now::tile_builds(|| w.h.run_steps(1));
+    assert_eq!(built, 1, "tiles built in the pass of the new second");
     let after = w.assert_as_fresh();
     assert_ne!(before, after, "the values of the new second");
-    w.h.run_steps(10);
-    assert!(Arc::ptr_eq(&built, &w.kept()), "and kept them");
+    let again = now::tile_builds(|| w.h.run_steps(10));
+    assert_eq!(again, 0, "tiles built in the 10 passes after it");
 }
 
 /// While Now is paused, Now draws the tiles of the model it holds and Components those of the live model: each page

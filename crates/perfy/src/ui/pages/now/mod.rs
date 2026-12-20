@@ -41,6 +41,8 @@ pub use power_tile::{
     OPEN_HISTORY as POWER_OPEN_HISTORY, OPEN_SETTINGS as POWER_OPEN_SETTINGS, TITLE as POWER_TITLE,
     tile as power_summary,
 };
+#[cfg(test)]
+pub(crate) use strip::tile_builds;
 pub use strip::{
     KeptStrip, StorageValue, Strip, TWO_ROWS_BELOW, dedicated_vram, drive_rate, followed_drive,
     ghz, gpu_item, pci_id, primary_gpu, tiles, transfer_latency,

@@ -40,8 +40,29 @@ pub(super) fn scroll_pending(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Domain>(scroll_target()).is_some())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The builds of the six tiles ([`tiles`]) on this thread, those of the debug builds' comparison of a kept strip
+    /// with a fresh one left out ([`tile_builds`]).
+    static BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The builds of the six tiles ([`tiles`]) that `run` makes on this thread, as a release build makes them: the fresh
+/// strip that debug builds compute at each use of a kept one to compare them is left out (`ui::kept::comparing`).
+/// Test seam (item 515): Components builds no tile on a pass without new data.
+#[cfg(test)]
+pub(crate) fn tile_builds(run: impl FnOnce()) -> u64 {
+    let before = BUILDS.with(std::cell::Cell::get);
+    run();
+    BUILDS.with(std::cell::Cell::get).saturating_sub(before)
+}
+
 /// The six tiles and the card each one leads to.
 pub fn tiles(model: &Model, profile: &FormatProfile) -> Vec<(Domain, Tile)> {
+    #[cfg(test)]
+    if !crate::ui::kept::comparing() {
+        BUILDS.with(|n| n.set(n.get().saturating_add(1)));
+    }
     let mut all = vec![
         (Domain::Cpu, cpu(model, profile)),
         (Domain::Gpu, gpu(model, profile)),

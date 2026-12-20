@@ -95,8 +95,11 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   median of 10 interleaved runs under other builds' load, 2026-12-20): a pass of Components with nothing new to show
   1.69 to 0.53 ms through the test harness and 1.58 to 0.45 ms as the window draws it, the first pass of a second of
   data 1.81 to 0.95 ms and 1.69 to 0.84 ms; Now's passes do not change. Tests:
-  `ui::pages::components::values::tests`. In debug builds, so in every test, a kept value is computed again at each
-  use and compared: a key that misses an input fails a test instead of showing the value of before (BC-2976).
+  `ui::pages::components::values::tests`, which count the builds of the tiles (`now::tile_builds`): none in 20 passes
+  without new data, one in the pass of a new second. In debug builds, so in every test, a kept value is computed
+  again at each use and compared: a key that misses an input fails a test instead of showing the value of before
+  (BC-2976). A test that counts the builds of a value leaves out those of that comparison (`kept::comparing`), which
+  release builds do not make.
 
 ### 1.1 Single instance (2026-10-09)
 
