@@ -391,16 +391,24 @@ pub fn check_at(at: Timestamp) -> Result<(), Refusal> {
     }
 }
 
-/// The `Advice` reply as of `at`.
+/// The `Advice` reply as of `at`. With `memo`, the Advice worker's memo of sealed process blocks and the service's
+/// clock at the start of the run, the blocks it kept from earlier evaluations are not read again (item 503): the reply
+/// is that of an evaluation without it, except after a kept block was damaged in place under the same identity, which
+/// the memo then answers as it read it ([`crate::advice_cmd::evaluate_kept`]).
 pub fn advice(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     at: Timestamp,
     refresh: Option<&dyn crate::advice_cmd::Refresh>,
+    memo: Option<(&Arc<crate::advice_memo::StressMemo>, Timestamp)>,
 ) -> Result<AdviceReply, Refusal> {
     check_at(at)?;
     let view = open_shared(db, shared)?;
-    let e = crate::advice_cmd::evaluate_fresh(&view, at, refresh).map_err(internal)?;
+    let e = match memo {
+        Some((memo, now)) => crate::advice_cmd::evaluate_kept(&view, at, refresh, memo, now),
+        None => crate::advice_cmd::evaluate_fresh(&view, at, refresh),
+    }
+    .map_err(internal)?;
     reply(&view, &e.day0, &e.workload, &e.inputs, at)
 }
 

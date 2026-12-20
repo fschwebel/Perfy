@@ -775,10 +775,12 @@ impl IpcServer {
         let weak = Arc::downgrade(&ctx);
         let jobs = move || {
             let ctx = weak.upgrade()?;
+            let now = ctx.now();
             Some(advice_bg::Job {
                 db: ctx.db_path.clone(),
                 shared: Arc::clone(&ctx.open_block),
-                at: ctx.now(),
+                at: now,
+                now,
                 refresh: ctx.refresh.get().cloned(),
             })
         };

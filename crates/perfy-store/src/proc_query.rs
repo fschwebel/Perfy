@@ -115,6 +115,65 @@ pub fn for_each_sealed(
     Ok(())
 }
 
+/// What tells a stored process block from another without reading its blob: its row id, start, counts and blob
+/// length (SQLite reads the length from the record header, not from the blob's pages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcBlockId {
+    pub id: i64,
+    pub block_start: i64,
+    pub tick_count: i64,
+    pub row_count: i64,
+    pub bytes: i64,
+}
+
+/// The sealed process blocks of `group` that [`for_each_sealed`] decodes for `[from, to)` (the same rows: test
+/// `sealed_blocks_names_the_blocks_a_read_decodes`), by their identity, in block order, without decoding any.
+///
+/// Item 503: a reader that keeps what it computed from a sealed block uses it again only while the block's identity
+/// is unchanged (storage.md §11). A sealed block is written once (`seal::insert_procs` leaves an existing row as it
+/// is) and deleted by retention or the quarantine; the format rewrite of an upgrade (`migrate::reencode`) writes the
+/// same values again, usually at another length. A pass that rewrites a process block with other values must give it
+/// a new row id.
+pub fn sealed_blocks(
+    conn: &Connection,
+    group: GroupId,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Vec<ProcBlockId>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    crate::interrupt::check()?;
+    let lower_4h = from.micros().saturating_sub(BLOCK_4H_US);
+    let lower_day = from.micros().saturating_sub(BLOCK_DAY_US);
+    let mut st = conn.prepare(
+        "SELECT b.id, b.block_start, b.tick_count, b.row_count, length(b.data) FROM proc_block b \
+         LEFT JOIN sample_group g ON g.id = b.sample_group \
+         WHERE b.sample_group = ?5 AND b.block_start > ?1 AND b.block_start < ?2 \
+         AND b.block_start > (CASE WHEN g.period_us IS NOT NULL AND g.period_us <= ?3 THEN ?4 ELSE ?1 END) \
+         ORDER BY b.block_start",
+    )?;
+    let rows = st.query_map(
+        (
+            lower_day,
+            to.micros(),
+            DAILY_ABOVE_PERIOD_US,
+            lower_4h,
+            i64::from(group.0),
+        ),
+        |r| {
+            Ok(ProcBlockId {
+                id: r.get(0)?,
+                block_start: r.get(1)?,
+                tick_count: r.get(2)?,
+                row_count: r.get(3)?,
+                bytes: r.get(4)?,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
 /// Whether decoded `ticks` hold exactly `tick_count` ticks and `row_count` rows.
 fn counts_match(ticks: &[ProcTick], tick_count: i64, row_count: i64) -> bool {
     let rows = ticks
@@ -463,6 +522,83 @@ mod tests {
         let mut got: Vec<i64> = read.corrupt.iter().map(|c| c.ts.micros() - BASE).collect();
         got.sort_unstable();
         assert_eq!(got, vec![DAY, DAY + 8 * HOUR], "{:?}", read.corrupt);
+    }
+
+    /// Item 503: `sealed_blocks` names exactly the blocks of its group that a read of the same range decodes, with
+    /// their stored counts and blob lengths, for a 4 h group, a daily group and a group without its `sample_group`
+    /// row (read with the widest span). Every block is made corrupt, so a read reports each block it decoded.
+    #[test]
+    fn sealed_blocks_names_the_blocks_a_read_decodes() {
+        const G2: GroupId = GroupId(2);
+        let dir = TestDir::new("proc-sealed-blocks");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
+        // One tick per hour over three days and an hour: 4 h blocks of group 1, daily blocks of group 2.
+        for h in 0..73 {
+            let tick = BASE + h * HOUR;
+            for group in [G1, G2] {
+                let s = series[&group][0];
+                let f = frame(group, tick, &[(s, Some(1.0), SampleFlags::NONE)]);
+                w.accept_with_processes(&f, Some(&proc_section(group, tick, &rows)))
+                    .expect("accept");
+            }
+        }
+        w.connection()
+            .execute("UPDATE proc_block SET tick_count = tick_count + 1", [])
+            .expect("update");
+        let compare = |w: &crate::writer::Writer, rng: &mut perfy_testkit::Rng| {
+            let conn = w.connection();
+            let from = BASE + rng.range_i64(-DAY / SECOND, 3 * DAY / SECOND) * SECOND;
+            let to = from + rng.range_i64(0, 2 * DAY / SECOND) * SECOND;
+            let read = read_procs(conn, None, ts(from), ts(to)).map_err(|e| e.to_string())?;
+            let decoded: BTreeSet<i64> = read.corrupt.iter().map(|c| c.id).collect();
+            for group in [G1, G2] {
+                let named =
+                    sealed_blocks(conn, group, ts(from), ts(to)).map_err(|e| e.to_string())?;
+                let stored: Vec<ProcBlockId> = named
+                    .iter()
+                    .map(|b| {
+                        conn.query_row(
+                            "SELECT id, block_start, tick_count, row_count, length(data) FROM proc_block \
+                             WHERE id = ?1 AND sample_group = ?2",
+                            (b.id, i64::from(group.0)),
+                            |r| {
+                                Ok(ProcBlockId {
+                                    id: r.get(0)?,
+                                    block_start: r.get(1)?,
+                                    tick_count: r.get(2)?,
+                                    row_count: r.get(3)?,
+                                    bytes: r.get(4)?,
+                                })
+                            },
+                        )
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?;
+                let of_group: BTreeSet<i64> = {
+                    let mut st = conn
+                        .prepare("SELECT id FROM proc_block WHERE sample_group = ?1")
+                        .map_err(|e| e.to_string())?;
+                    st.query_map([i64::from(group.0)], |r| r.get(0))
+                        .map_err(|e| e.to_string())?
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                let want: BTreeSet<i64> = decoded.intersection(&of_group).copied().collect();
+                let got: BTreeSet<i64> = named.iter().map(|b| b.id).collect();
+                if got != want || stored != named {
+                    return Err(format!(
+                        "{group:?} [{from}, {to}): named {named:?}, decoded {want:?}, stored {stored:?}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check("proc-sealed-blocks", 64, |rng, _| compare(&w, rng));
+        w.connection()
+            .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM sample_group WHERE id = 1;")
+            .expect("delete the group row");
+        check("proc-sealed-blocks-no-group", 32, |rng, _| compare(&w, rng));
     }
 
     /// BOUND-FOLLOW (BC-975): a group without a `sample_group` row is read with the widest span (one day), so

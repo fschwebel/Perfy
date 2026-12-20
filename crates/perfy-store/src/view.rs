@@ -537,6 +537,17 @@ impl StoreView {
         Ok(proc_query::instances_at(&self.conn, pid, at)?)
     }
 
+    /// The identities of the sealed process blocks of `group` that a read of `[from, to)` decodes, without decoding
+    /// them ([`proc_query::sealed_blocks`]).
+    pub fn proc_blocks(
+        &self,
+        group: perfy_model::frame::GroupId,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<proc_query::ProcBlockId>, ViewError> {
+        Ok(proc_query::sealed_blocks(&self.conn, group, from, to)?)
+    }
+
     /// The stored process rows over `[from, to)` ([`proc_query::read_procs`]).
     pub fn read_procs(&self, from: Timestamp, to: Timestamp) -> Result<ProcRead, ViewError> {
         let block = self.block()?;

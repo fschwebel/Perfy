@@ -387,6 +387,48 @@ impl SecondSet {
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// The members among the `n` seconds from `from`, as bits: bit `k % 64` of word `k / 64` is the second
+    /// `from + k`. No trailing zero word, so that the bits of two sets are equal when their members there are (item
+    /// 503: the key of a kept block, `advice_memo::BlockKey`).
+    pub(crate) fn members_in(&self, from: i64, n: u64) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        let end = from.saturating_add(i64::try_from(n).unwrap_or(i64::MAX));
+        // The set's words from the one that holds `from` (the first word when `from` lies before the set).
+        let skip = usize::try_from(from.saturating_sub(self.from).div_euclid(64)).unwrap_or(0);
+        for (w, word) in self.bits.iter().enumerate().skip(skip) {
+            let base = i64::try_from(w)
+                .ok()
+                .and_then(|w| w.checked_mul(64))
+                .and_then(|o| self.from.checked_add(o));
+            let Some(base) = base.filter(|b| *b < end) else {
+                break;
+            };
+            let mut x = *word;
+            while x != 0 {
+                let bit = x.trailing_zeros();
+                x &= x.wrapping_sub(1);
+                let Some(k) = base
+                    .checked_add(i64::from(bit))
+                    .filter(|s| *s < end)
+                    .and_then(|s| s.checked_sub(from))
+                    .and_then(|k| u64::try_from(k).ok())
+                else {
+                    continue;
+                };
+                let Ok(i) = usize::try_from(k / 64) else {
+                    continue;
+                };
+                if out.len() <= i {
+                    out.resize(i.saturating_add(1), 0);
+                }
+                if let Some(slot) = out.get_mut(i) {
+                    *slot |= 1u64 << (k % 64);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// D4's commit holders of one hour (DEC-206): over the wanted seconds of the hour with process rows and no stress
@@ -449,7 +491,16 @@ impl Holders for NoHolders {
 /// The stress-tool seconds of the UTC hour `hour` from the stored process rows.
 #[cfg(test)]
 fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
-    stress_hours(view, hour, 1, None).map(|(mut v, _)| v.pop().unwrap_or_default())
+    stress_hours(view, hour, 1, None).map(|mut r| r.hours.pop().unwrap_or_default())
+}
+
+/// One read of process rows by [`stress_hours`].
+struct ProcHours {
+    /// Per UTC hour: its stress-tool seconds and D4's commit holders.
+    hours: Vec<HourRows>,
+    holders: Vec<HourHolders>,
+    /// Every stored block of the range decoded (item 503: only such a read is kept across evaluations).
+    whole: bool,
 }
 
 /// The stress-tool seconds of the `n` UTC hours from `first`, one entry per hour, from one read of the process rows;
@@ -461,18 +512,25 @@ fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
 /// [`crate::recompute::proc_seconds`] (test `stress_hours_match_the_holder_of_each_second`). The holders follow the
 /// same rule: each instance's image is sanitised and lowered once, into an index, and each wanted second sums its
 /// rows per index in one reused list, so a second allocates nothing.
+///
+/// Item 503: only the analysed group's rows count, and only their instances are read, so that the result of a range
+/// depends on that group's stored rows alone (the instances of another group's rows took part in the order of the
+/// image indices, which breaks ties between holders of equal bytes) and the Advice worker can keep it while the
+/// group's stored blocks are unchanged (`advice_memo`).
 fn stress_hours(
     view: &StoreView,
     first: i64,
     n: i64,
     want: Option<&SecondSet>,
-) -> Result<(Vec<HourRows>, Vec<HourHolders>), String> {
+) -> Result<ProcHours, String> {
     let from = Timestamp::from_micros(first.saturating_mul(HOUR_US));
     let to = Timestamp::from_micros(first.saturating_add(n).saturating_mul(HOUR_US));
     let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
+    let whole = procs.corrupt.is_empty();
     let ids = procs
         .ticks
         .iter()
+        .filter(|(g, _)| *g == crate::analytics::ANALYSED_GROUP)
         .flat_map(|(_, t)| t.rows.iter().map(|r| r.instance));
     let known = view.instances(ids).map_err(ctx("process instances"))?;
     // The instances of a stress tool, with a valid PID as `proc_seconds` keeps them.
@@ -489,7 +547,11 @@ fn stress_hours(
     let mut seconds: Vec<u64> = vec![0; n_hours];
     let want = want.filter(|w| !w.is_empty());
     if tools.is_empty() && want.is_none() {
-        return Ok((out, (0..n).map(|_| HourHolders::default()).collect()));
+        return Ok(ProcHours {
+            hours: out,
+            holders: (0..n).map(|_| HourHolders::default()).collect(),
+            whole,
+        });
     }
     // DEC-206, BC-1110: each image once (sanitised, at most 64 bytes, then lowered as the key), each instance with a
     // valid, non-zero PID mapped to its image's index.
@@ -597,12 +659,16 @@ fn stress_hours(
             h
         })
         .collect();
-    Ok((out, holders))
+    Ok(ProcHours {
+        hours: out,
+        holders,
+        whole,
+    })
 }
 
 /// Hours of process rows read at once by [`StressHours`]: the 4 h block of a 1 Hz group, which one read decodes whole
 /// anyway (about 140 ms per block at opt-level 0).
-const STRESS_BLOCK_HOURS: i64 = 4;
+pub(crate) const STRESS_BLOCK_HOURS: i64 = 4;
 
 /// Process-row block reads of one Advice evaluation, at most (BOUND-FOLLOW, next step 45) [P]: the three readers of
 /// [`StressHours`] share it, so an evaluation decodes at most 48 four-hour blocks (about 140 ms each at opt-level 0)
@@ -618,9 +684,13 @@ pub const STRESS_BLOCKS_MAX: usize = 48;
 /// of its 4 h block, and the evaluation reads at most its budget of blocks ([`STRESS_BLOCKS_MAX`], failed reads
 /// included): an hour asked for after that is not checked, and each reader keeps its own bound of hours too. An
 /// interrupted read is not kept.
+///
+/// Item 503: with the Advice worker's memo ([`StressHours::with_memo`], [`crate::advice_memo`]), a sealed block
+/// whose results the memo kept for the same stored rows and wanted seconds is taken from it instead of being read;
+/// it counts as a block read, so the evaluation is that of one without the memo.
 pub(crate) struct StressHours {
     hours: std::cell::RefCell<HashMap<i64, Result<std::rc::Rc<HourRows>, String>>>,
-    /// Block reads made, failed ones included.
+    /// Block reads made, failed ones and those the memo answered included.
     blocks: std::cell::Cell<usize>,
     /// The hours asked for after the budget was spent.
     refused: std::cell::RefCell<std::collections::BTreeSet<i64>>,
@@ -628,9 +698,29 @@ pub(crate) struct StressHours {
     /// DEC-206: D4's high-commit seconds, whose holders each block read keeps, and those holders per hour read.
     want: std::cell::RefCell<Option<std::rc::Rc<SecondSet>>>,
     holders: std::cell::RefCell<HashMap<i64, HourHolders>>,
+    /// Item 503: the Advice worker's memo of sealed blocks (`None`: every block is read).
+    memo: Option<std::sync::Arc<crate::advice_memo::StressMemo>>,
+    /// The analysed group's sealed-until mark in the evaluation's snapshot (µs), read once for the memo.
+    sealed: std::cell::OnceCell<Option<i64>>,
+    /// Blocks read from the store (not from the memo, not failed by the fault battery).
+    #[cfg(test)]
+    decoded: std::cell::Cell<usize>,
     /// The fault battery: the read of the block that holds this hour fails.
     #[cfg(test)]
     failing: Option<i64>,
+    /// The fault battery: this interrupt is raised just before the read of the block that holds the hour.
+    #[cfg(test)]
+    interrupting: Option<(i64, std::sync::Arc<perfy_store::interrupt::Interrupt>)>,
+    /// The fault battery: this interrupt is raised after the whole read of the block that holds the hour, before the
+    /// memo would keep it.
+    #[cfg(test)]
+    interrupting_after: Option<(i64, std::sync::Arc<perfy_store::interrupt::Interrupt>)>,
+}
+
+/// The fault battery: whether the block from the UTC hour `first` holds the hour `h`.
+#[cfg(test)]
+fn holds(h: i64, first: i64) -> bool {
+    h.div_euclid(STRESS_BLOCK_HOURS) == first.div_euclid(STRESS_BLOCK_HOURS)
 }
 
 impl Holders for StressHours {
@@ -659,14 +749,37 @@ impl StressHours {
             budget,
             want: std::cell::RefCell::default(),
             holders: std::cell::RefCell::default(),
+            memo: None,
+            sealed: std::cell::OnceCell::new(),
+            #[cfg(test)]
+            decoded: std::cell::Cell::new(0),
             #[cfg(test)]
             failing: None,
+            #[cfg(test)]
+            interrupting: None,
+            #[cfg(test)]
+            interrupting_after: None,
         }
     }
 
-    /// Block reads made so far, failed ones included.
+    /// The cache of one evaluation of the Advice worker: [`STRESS_BLOCKS_MAX`] block reads, sealed blocks taken from
+    /// `memo` when it kept them, and the sealed blocks read whole kept in it (item 503).
+    pub(crate) fn with_memo(memo: std::sync::Arc<crate::advice_memo::StressMemo>) -> StressHours {
+        StressHours {
+            memo: Some(memo),
+            ..StressHours::default()
+        }
+    }
+
+    /// Block reads made so far, failed ones and those the memo answered included.
     pub(crate) fn blocks(&self) -> usize {
         self.blocks.get()
+    }
+
+    /// Blocks read from the store so far (item 503: the others came from the memo or failed by the fault battery).
+    #[cfg(test)]
+    pub(crate) fn decoded(&self) -> usize {
+        self.decoded.get()
     }
 
     /// Hours asked for after the budget was spent: not checked.
@@ -693,14 +806,7 @@ impl StressHours {
             .div_euclid(STRESS_BLOCK_HOURS)
             .saturating_mul(STRESS_BLOCK_HOURS);
         let want = self.want.borrow().clone();
-        let read = stress_hours(view, first, STRESS_BLOCK_HOURS, want.as_deref());
-        #[cfg(test)]
-        let read = match self.failing {
-            Some(h) if h.div_euclid(STRESS_BLOCK_HOURS) == hour.div_euclid(STRESS_BLOCK_HOURS) => {
-                Err("process rows: injected fault".to_owned())
-            }
-            _ => read,
-        };
+        let read = self.block(view, first, want.as_deref());
         if let Err(e) = &read
             && perfy_store::interrupt::interrupted()
         {
@@ -730,10 +836,129 @@ impl StressHours {
             .map(Some)
     }
 
+    /// The per-hour results of the 4 h block from the UTC hour `first`: those the memo kept for the same stored rows
+    /// and wanted seconds, else a read of the store, which the memo keeps when the block is sealed and the read whole
+    /// and not interrupted (item 503).
+    fn block(
+        &self,
+        view: &StoreView,
+        first: i64,
+        want: Option<&SecondSet>,
+    ) -> Result<(Vec<HourRows>, Vec<HourHolders>), String> {
+        #[cfg(test)]
+        {
+            if self.failing.is_some_and(|h| holds(h, first)) {
+                return Err("process rows: injected fault".to_owned());
+            }
+            if let Some((_, interrupt)) =
+                self.interrupting.as_ref().filter(|(h, _)| holds(*h, first))
+            {
+                interrupt.interrupt();
+            }
+        }
+        let memo = self
+            .memo
+            .as_ref()
+            .and_then(|memo| Some((memo, self.key(view, first, want)?)));
+        if let Some((memo, key)) = &memo
+            && let Some(kept) = memo.get(first, key)
+        {
+            return Ok(kept);
+        }
+        #[cfg(test)]
+        self.decoded.set(self.decoded.get().saturating_add(1));
+        let read = stress_hours(view, first, STRESS_BLOCK_HOURS, want)?;
+        #[cfg(test)]
+        if let Some((_, interrupt)) = self
+            .interrupting_after
+            .as_ref()
+            .filter(|(h, _)| holds(*h, first))
+        {
+            interrupt.interrupt();
+        }
+        // A read is kept only when every stored block of its range decoded. An interrupt that arrives after a whole
+        // read (the deadline passed or the service stops, between two statements) ends the evaluation: its read is
+        // complete, but nothing more is kept, so that the interrupted evaluation spends no time on it.
+        if let Some((memo, key)) = memo
+            && read.whole
+            && !perfy_store::interrupt::interrupted()
+        {
+            memo.keep(first, key, &read.hours, &read.holders);
+        }
+        Ok((read.hours, read.holders))
+    }
+
+    /// What the memo keeps the block from the UTC hour `first` for: the analysed group's stored blocks of its range,
+    /// by identity, and its wanted seconds. `None` (read, not kept) when the block's hours do not all lie before the
+    /// group's sealed-until mark in this snapshot (the open block or the stage rows may still hold some of its rows),
+    /// or when the identities did not read.
+    fn key(
+        &self,
+        view: &StoreView,
+        first: i64,
+        want: Option<&SecondSet>,
+    ) -> Option<crate::advice_memo::BlockKey> {
+        let from = first.checked_mul(HOUR_US)?;
+        let to = first
+            .checked_add(STRESS_BLOCK_HOURS)?
+            .checked_mul(HOUR_US)?;
+        let sealed = *self.sealed.get_or_init(|| {
+            view.sealed_until(crate::analytics::ANALYSED_GROUP)
+                .ok()
+                .flatten()
+                .map(Timestamp::micros)
+        });
+        if !sealed.is_some_and(|s| to <= s) {
+            return None;
+        }
+        let rows = view
+            .proc_blocks(
+                crate::analytics::ANALYSED_GROUP,
+                Timestamp::from_micros(from),
+                Timestamp::from_micros(to),
+            )
+            .ok()?;
+        let seconds = u64::try_from(STRESS_BLOCK_HOURS.checked_mul(3600)?).ok()?;
+        let start = first.checked_mul(3600)?;
+        let wanted = want.map_or_else(Vec::new, |w| w.members_in(start, seconds));
+        Some(crate::advice_memo::BlockKey { rows, wanted })
+    }
+
+    /// The same cache with a budget of `budget` block reads.
+    #[cfg(test)]
+    pub(crate) fn with_budget_of(mut self, budget: usize) -> StressHours {
+        self.budget = budget;
+        self
+    }
+
     /// The fault battery: makes the read of the block that holds `hour` fail.
     #[cfg(test)]
     pub(crate) fn failing_at(mut self, hour: i64) -> StressHours {
         self.failing = Some(hour);
+        self
+    }
+
+    /// The fault battery: raises `interrupt` just before the read of the block that holds `hour` (the evaluation runs
+    /// inside its scope, `perfy_store::interrupt::scope`), so that the read is interrupted.
+    #[cfg(test)]
+    pub(crate) fn interrupting_at(
+        mut self,
+        hour: i64,
+        interrupt: std::sync::Arc<perfy_store::interrupt::Interrupt>,
+    ) -> StressHours {
+        self.interrupting = Some((hour, interrupt));
+        self
+    }
+
+    /// The fault battery: raises `interrupt` after the whole read of the block that holds `hour`, before the memo
+    /// would keep it (the evaluation runs inside its scope): the read stands, nothing is kept.
+    #[cfg(test)]
+    pub(crate) fn interrupting_after_read_at(
+        mut self,
+        hour: i64,
+        interrupt: std::sync::Arc<perfy_store::interrupt::Interrupt>,
+    ) -> StressHours {
+        self.interrupting_after = Some((hour, interrupt));
         self
     }
 }
@@ -822,7 +1047,7 @@ impl<F: FnMut(i64) -> Result<Option<HourRows>, String>> StressSeconds<F> {
 
 /// D4's memory summary and what its stress-tool check covered.
 #[derive(Debug, Default, PartialEq)]
-struct MemoryRead {
+pub(crate) struct MemoryRead {
     summary: Option<MemorySummary>,
     /// Hours of process rows read for the stress-tool check.
     stress_hours: usize,
@@ -1183,6 +1408,27 @@ pub(crate) fn memory_read(
 ) -> Result<Option<MemorySummary>, String> {
     let entries = view.series().map_err(ctx("catalogue"))?;
     memory(view, &entries, now, hours).map(|m| m.summary)
+}
+
+/// What an evaluation reads through its shared stress-tool hours, in the evaluation's order: D4's memory read, then
+/// the telemetry and its notes (item 503: the tests compare them with and without the memo, besides the evaluation).
+#[cfg(test)]
+pub(crate) fn stress_inputs(
+    view: &StoreView,
+    now: Timestamp,
+    hours: &StressHours,
+) -> Result<
+    (
+        MemoryRead,
+        WorkloadTelemetry,
+        crate::workload_cmd::ReadNotes,
+    ),
+    String,
+> {
+    let entries = view.series().map_err(ctx("catalogue"))?;
+    let memory = memory(view, &entries, now, hours)?;
+    let (telemetry, notes) = crate::workload_cmd::telemetry_read(view, now, hours)?;
+    Ok((memory, telemetry, notes))
 }
 
 /// Seconds at most this far apart are consecutive for D4's runs (a missed sample does not split a run).
@@ -1984,6 +2230,7 @@ fn net_episode_days(t: &WorkloadTelemetry, tag: Tag) -> EpisodeDays {
 }
 
 /// The day-0 and telemetry advice of the store as of `now`, with a paragraph naming the inputs read.
+#[derive(Debug, PartialEq)]
 pub struct Evaluation {
     pub day0: Advice,
     pub workload: WorkloadAdvice,
@@ -2105,6 +2352,30 @@ pub fn evaluate_fresh(
     refresh: Option<&dyn Refresh>,
 ) -> Result<Evaluation, String> {
     evaluate_bounded(view, now, refresh, &StressHours::default())
+}
+
+/// [`evaluate_fresh`] as of `at` with the Advice worker's memo of sealed process blocks (item 503,
+/// [`crate::advice_memo`]): the blocks it kept from earlier evaluations are not read again, and the result is that of
+/// [`evaluate_fresh`], except after a kept block was damaged in place under the same identity, which the memo then
+/// answers as it read it (until retention deletes the block, the cut below or the byte bound drops it, or the service
+/// restarts). First the blocks older than any evaluation reads are dropped: those before
+/// [`crate::advice_memo::first_hour_read`] of the earlier of `at` and `now`, the service's clock at the start of the
+/// run, so that an evaluation as of a time ahead does not empty the memo of the blocks the next evaluation as of now
+/// reads.
+pub fn evaluate_kept(
+    view: &StoreView,
+    at: Timestamp,
+    refresh: Option<&dyn Refresh>,
+    memo: &std::sync::Arc<crate::advice_memo::StressMemo>,
+    now: Timestamp,
+) -> Result<Evaluation, String> {
+    memo.forget_before(crate::advice_memo::first_hour_read(at.min(now)));
+    evaluate_bounded(
+        view,
+        at,
+        refresh,
+        &StressHours::with_memo(std::sync::Arc::clone(memo)),
+    )
 }
 
 /// [`evaluate_fresh`] with the evaluation's shared stress-tool hours and their bound of block reads (the tests pass
@@ -4248,7 +4519,7 @@ mod tests {
         w.stage().expect("stage");
         let view = StoreView::open(&dir.join("perfy.db")).expect("view");
         let first = T0.div_euclid(3600);
-        let (got, _) = stress_hours(&view, first, 4, None).expect("read");
+        let got = stress_hours(&view, first, 4, None).expect("read").hours;
         let from = Timestamp::from_secs(T0);
         let to = Timestamp::from_secs(T0 + 4 * 3600);
         let mut want: Vec<HourRows> = (0..4).map(|_| HourRows::new()).collect();
@@ -4264,6 +4535,92 @@ mod tests {
         let seconds: usize = got.iter().map(HashMap::len).sum();
         assert_eq!(seconds, 3 * 3600 * 4 / 7 + 1, "the seconds with a tool");
         assert_eq!(got, want);
+    }
+
+    /// Item 503: the holders of a range depend on the analysed group's rows only. Two images hold the same bytes and
+    /// tie for the third holder of each second; another group's rows name an instance of the second one before the
+    /// analysed group's rows do. With or without that group, the same image wins the tie (before, every instance of
+    /// the range took part in the order of the image indices that breaks it).
+    #[test]
+    fn stress_hours_depend_on_the_analysed_groups_rows_only() {
+        use perfy_model::frame::{GroupFrame, GroupId};
+        use perfy_model::process::{
+            Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
+        };
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        // 2026-10-03T08:00:00Z: a 4 h block boundary.
+        const T0: i64 = 1_791_014_400;
+        let row = |pid: u64, image: &str, mib: u64| ProcessRow {
+            pid,
+            create_time: pid as i64,
+            parent_pid: 4,
+            image: std::sync::Arc::from(image),
+            cpu_time: Some(156_250),
+            working_set: mib << 20,
+            private_bytes: mib << 20,
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
+            threads: 4,
+            max_thread_busy: None,
+            busiest_thread_id: None,
+            saturated_threads: 0,
+            gpu: None,
+            session: None,
+            in_run: false,
+            run_render: false,
+        };
+        let holders = |name: &str, other: bool| -> Vec<String> {
+            let dir = perfy_testkit::TestDir::new(name);
+            let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+            let mut w = Writer::new(conn, StagePolicy::default());
+            let (g, o) = (crate::analytics::ANALYSED_GROUP, GroupId(2));
+            w.register_group(g, "fast", 1_000_000).expect("group");
+            w.register_group(o, "2s", 2_000_000).expect("group");
+            let section = |group: GroupId, t: i64, rows: Vec<ProcessRow>| ProcessSection {
+                group,
+                tick: Timestamp::from_secs(t),
+                activity: Activity::Unknown,
+                data: ProcessTick {
+                    rows,
+                    other: OtherBucket::default(),
+                    foreground: None,
+                },
+            };
+            let frame = |group: GroupId, t: i64| GroupFrame {
+                group,
+                tick: Timestamp::from_secs(t),
+                samples: Vec::new(),
+            };
+            for i in 0..600i64 {
+                let t = T0 + i;
+                if other && i % 2 == 0 {
+                    let rows = vec![row(50, "bbb.exe", 64)];
+                    w.accept_with_processes(&frame(o, t), Some(&section(o, t, rows)))
+                        .expect("accept");
+                }
+                let rows = vec![
+                    row(10, "big.exe", 4096),
+                    row(11, "mid.exe", 2048),
+                    row(12, "aaa.exe", 64),
+                    row(13, "bbb.exe", 64),
+                ];
+                w.accept_with_processes(&frame(g, t), Some(&section(g, t, rows)))
+                    .expect("accept");
+            }
+            w.stage().expect("stage");
+            let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+            let mut want = SecondSet::new(T0, T0 + 4 * 3600);
+            for i in 0..600 {
+                want.insert(T0 + i);
+            }
+            let read = stress_hours(&view, T0.div_euclid(3600), 4, Some(&want)).expect("read");
+            read.holders[0].images.keys().cloned().collect()
+        };
+        assert_eq!(
+            holders("advice-cmd-holders-other-group", true),
+            holders("advice-cmd-holders-alone", false)
+        );
     }
 
     /// A store whose process rows hold prime95.exe at the first second of each hour of `hours` (from the UTC hour of
@@ -4551,6 +4908,41 @@ mod tests {
         s.insert(1_500);
         assert!(!s.is_empty() && s.contains(1_500) && !s.contains(1_501));
         assert_eq!(s.len, 1);
+    }
+
+    /// Item 503: `members_in` gives the members of a range as bits, as a test of each second does, without trailing
+    /// zero words, for ranges inside, across and outside the set's window.
+    #[test]
+    fn members_in_gives_the_members_of_a_range_as_bits() {
+        perfy_testkit::check("advice-second-set-members-in", 256, |rng, _| {
+            let from = 1_791_000_000 + rng.range_i64(0, 1000);
+            let mut set = SecondSet::new(from, from + rng.range_i64(0, 7 * 86_400));
+            for _ in 0..rng.range_i64(0, 200) {
+                set.insert(from + rng.range_i64(-100, 7 * 86_400));
+            }
+            // Runs, so that whole words are set too.
+            let run = from + rng.range_i64(0, 7 * 86_400);
+            for s in run..run + rng.range_i64(0, 500) {
+                set.insert(s);
+            }
+            let start = from + rng.range_i64(-20_000, 7 * 86_400);
+            let n = rng.range_i64(0, 20_000) as u64;
+            let mut want: Vec<u64> = vec![0; (n as usize).div_ceil(64)];
+            for k in 0..n {
+                if set.contains(start + k as i64) {
+                    want[(k / 64) as usize] |= 1 << (k % 64);
+                }
+            }
+            while want.last() == Some(&0) {
+                want.pop();
+            }
+            let got = set.members_in(start, n);
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("[{start}, +{n}): {got:?} against {want:?}"))
+            }
+        });
     }
 
     /// L1 (245): an hour keeps its [`HOLDER_IMAGES_MAX`] largest images, ties by name; the rest fold into "other".

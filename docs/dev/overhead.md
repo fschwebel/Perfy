@@ -6,7 +6,8 @@ below 100 MB per process. The section numbers below are cited by code comments a
 
 Status: v1, revised 2026-12-20. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
 service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 (item 505); no later overhead run is recorded.
+section 4.5, benched again on 2026-12-20 (item 505), and the Advice evaluation's of §8.5 and §8.6 (2026-11-15 and
+2026-12-20); no later overhead run is recorded.
 
 | Subject | Current figure | Section |
 |---|---|---|
@@ -16,7 +17,7 @@ section 4.5, benched again on 2026-12-20 (item 505); no later overhead run is re
 | Frame capture at 60-500 fps | 0.9-1.7 ms/s (7.1-11.5 ms/s before) | 5 |
 | GPU process memory counters | +0.35 ms/s | 6 |
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
-| Advice evaluation on a 14-day store | 2.1-2.2 s (8.7 s before ADVICE-BG and ADVICE-PARTS) | 8 |
+| Advice evaluation on a 14-day store | 2.1-2.2 s (8.7 s before ADVICE-BG and ADVICE-PARTS); the worker's later evaluations 1.34-1.36 s with its memo of sealed process blocks against 2.14-2.66 s without it, release, on a loaded PC | 8, 8.6 |
 | X.cooling cool-start read of 100 runs | 0.05 s (0.14-0.15 s before) | 8.4 |
 
 ## 1. Method
@@ -484,3 +485,59 @@ priority, so its parts include waiting for a processor); its reads are already b
 | none (holder work turned off for the measurement) | 3.9 |
 | an image name lowered per row, a new map per second (35cf9016) | 6.7 |
 | one key per instance, a reused list per second (BC-1110) | 5.0 |
+
+### 8.6 Memo of sealed process blocks (item 503, 2026-12-20)
+
+- Change: the Advice worker keeps, across its evaluations, the per-hour results of each sealed 4 h process block
+  that an evaluation read whole (stress-tool seconds and D4's holders), used again while the block's stored
+  identity and D4's wanted seconds of it are unchanged (advisor.md §12.5a, `advice_memo`). Before, each evaluation
+  decoded again the sealed blocks the previous one had read (F3 of the
+  [performance hunt](../design/review-notes/performance-hunt-2026-12-20.md)).
+- Store: the store of §8.4 (`advice_measure_tests::build`), every process block before the evaluation's 4 h block
+  sealed.
+- Test profile (the workspace at opt-level 1, its dependencies at 3, debug assertions on; item 500):
+  `slow_bench_the_advice_memo_on_the_14_day_store` (`cargo nextest run -p perfy-collector --profile slow`, run
+  alone) evaluates the store ending 2026-10-14 00:00 UTC four times on one view, in this order: fresh, first with
+  a new memo, second with the same memo, fresh again. It asserts that both evaluations with the memo equal the fresh
+  one and that the second reads no block from the store.
+
+| Evaluation | Block reads (from the store) | Total (s) | memory (D4) | memory need (H1-01) | cross scan | Other parts |
+|---|---:|---:|---:|---:|---:|---:|
+| fresh | 28 (28) | 1.99 | 0.44 | 0.25 | 0.93 | 0.37 |
+| first with the memo | 28 (28) | 1.93 | 0.48 | 0.24 | 0.89 | 0.32 |
+| second with the memo | 28 (0) | 0.99 | 0.04 | 0.03 | 0.60 | 0.32 |
+| fresh again | 28 (28) | 1.82 | 0.48 | 0.20 | 0.83 | 0.31 |
+
+- The memo held 34 KiB for the 28 blocks; one sealed block read alone (`recompute::proc_seconds` over one second)
+  took 27 ms. Private bytes gained at most (`advice_measure_tests::peak_private_bytes`, a lower bound): fresh +81
+  MiB, first with the memo +80 MiB, second +11 MiB, fresh again +16 MiB; after the first evaluation the process
+  reuses the heap it grew, so these figures do not compare the reads.
+- Release console hosts (§8.1 method), the base commit 64586510 and the change, each on its own copy of one store
+  written up to the measurement time (`PERFY_ADVICE_MEASURE_DIR`), run in turn (base, change, base, change: two
+  rounds). Each host's worker evaluated three times, requested with a debug `perfy report --pipe`: first without
+  a time, then twice as of now, 12 s apart. The first evaluation of a process costs 0.5 to 0.8 s more than the
+  later ones (review of item 503), so the comparison is of the second and third. Other tracks were building on the
+  development PC meanwhile and the worker's thread runs below normal priority, so every time is higher than on an
+  idle PC; the parts are from the service log:
+
+| Host, round | Evaluation | Total (s) | memory (D4) | memory need (H1-01) | cross scan | GAME seconds | Other parts |
+|---|---|---:|---:|---:|---:|---:|---:|
+| base, 1 | second | 2.14 | 0.56 | 0.25 | 0.92 | 0.18 | 0.23 |
+| base, 1 | third | 2.43 | 0.63 | 0.26 | 1.05 | 0.18 | 0.31 |
+| change, 1 | second | 1.36 | 0.06 | 0.02 | 0.79 | 0.19 | 0.30 |
+| change, 1 | third | 1.36 | 0.06 | 0.02 | 0.79 | 0.19 | 0.30 |
+| base, 2 | second | 2.66 | 0.72 | 0.33 | 1.06 | 0.24 | 0.31 |
+| base, 2 | third | 2.66 | 0.68 | 0.30 | 1.12 | 0.22 | 0.34 |
+| change, 2 | second | 1.34 | 0.06 | 0.02 | 0.77 | 0.18 | 0.31 |
+| change, 2 | third | 1.35 | 0.07 | 0.02 | 0.79 | 0.19 | 0.28 |
+
+- Later evaluations: 2.14 to 2.66 s without the memo (mean 2.47 s), 1.34 to 1.36 s with it (mean 1.35 s), 1.8
+  times faster. The first evaluations took 2.83 and 3.04 s (base) and 2.96 and 3.19 s (the change, the memo empty).
+  The review's own release run (one host of the change, the memo emptied by a request as of 60 days ahead before
+  each evaluation without it, a loaded PC) gave 2.17 to 2.42 s without the memo against 0.88 to 1.28 s with it; an
+  earlier run of one host of the change gave 0.78 and 0.79 s for its later evaluations.
+- What the later evaluations still decode (the change, release): the cross scan's label series, clocks and
+  temperature limits of the blocks it scans (0.77 to 0.79 s), the GAME seconds of the sessions (0.18 to 0.19 s),
+  the other parts (the game VRAM peaks, the label rollups, the cool-start clock and the CPU telemetry: 0.28 to
+  0.31 s together), D4's memory series per UTC day with the process block of its peak holder (0.06 to 0.07 s) and
+  H1-01's minute envelopes (0.02 s).

@@ -934,6 +934,14 @@ Resolution = max(sensor LSB, analysis step):
   `views_with_the_cache_of_sealed_days_answer_like_views_without_it` (random frames, seals, a daily job, a label
   chunk rewritten in place, chunk and ticks rows moved to quarantine; it fails without the label rule and
   without either row count).
+  The Advice worker's memo of sealed process blocks (item 503, advisor.md §12.5a) checks `proc_block` rows by
+  identity too: row id, block start, tick and row counts and blob length (`proc_query::sealed_blocks`, which reads
+  the record, not the blob's pages), for the blocks before the group's sealed-until mark. A process block is
+  written once by its seal (`ON CONFLICT DO NOTHING`) and deleted by retention or moved to quarantine; the format
+  rewrite of §13 is the only update in place, and it writes the same decoded values again. A pass that rewrites a
+  process block with other values gives it a new row id, as the repair does for chunks; otherwise the memo goes on
+  answering the values it read. A block damaged on disk under the same identity is answered as it was read until
+  retention deletes it, the memo's cut of old blocks or its byte bound drops it, or the service restarts.
   Statements per series: a view reads each job mark, each group's sealed-until mark and each group-day's ticks
   rows once for its snapshot (`query::SnapshotMemo`), and a query reads the series' group and resolution once.
   The raw tier takes two statements per series (one inside the open block), a rollup tier three, where each

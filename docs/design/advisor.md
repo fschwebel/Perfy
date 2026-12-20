@@ -396,7 +396,8 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   left out of the daily peaks and of the 90 % seconds. They are found in the process rows of the same second; a
   second without process rows is not a stress second. The rows of at most 48 hours are read (BC-975), within the
   evaluation's bound of 48 four-hour block reads shared with H1-04 and H1-01 (`advice_cmd::STRESS_BLOCKS_MAX`,
-  BOUND-FOLLOW, next step 45; the Inputs paragraph names it when it left hours not checked). D4 reads first (its 7
+  BOUND-FOLLOW, next step 45; the Inputs paragraph names it when it left hours not checked; a block that the
+  worker's memo answers counts as a read, item 503, §12.5a). D4 reads first (its 7
   days span at most 43 blocks), then H1-01, then H1-04 (N4-COL-01). The hours of the daily peak candidates come
   first: a peak candidate in another hour is not checked and the day gives no peak (N4-COL-01, BC-2686:
   `MemorySummary::peak_days_not_checked`; a lower second of that day would understate it), a high second in
@@ -2862,7 +2863,27 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
 - A worker evaluates on a below-normal thread of its own (not the query pool), one evaluation at a time. An
   evaluation still running after 60 s, or when the service stops, is interrupted (the store reads' interrupt,
   BC-975); the previous result stays. Its memory is that of one evaluation, whose reads are bounded (BOUND), plus
-  the last result, a bounded `AdviceReply`.
+  the last result, a bounded `AdviceReply`, and the memo of sealed process blocks below.
+- Memo of sealed process blocks (item 503, 2026-12-20; `advice_memo`): the worker keeps, across its evaluations,
+  the per-hour results of each sealed 4 h process block that an evaluation read whole through
+  `advice_cmd::StressHours` (the stress-tool seconds and D4's commit holders), with what they were computed from:
+  the identity of the analysed group's stored blocks of the range (row id, start, tick and row counts, blob length,
+  read without the blob) and D4's wanted seconds of the block. An evaluation takes a block from the memo instead of
+  reading it only when the block lies before the group's sealed-until mark in its snapshot and both are unchanged,
+  so a block that retention deleted, a block the open block or the stage rows still hold, and a block whose wanted
+  seconds changed are read again; a failed, interrupted or partly undecodable read is not kept. A kept block counts
+  as a block read toward the bound of 48, so the evaluation, its Inputs paragraph and the reply are those of a fresh
+  evaluation (equality tests against fresh evaluations, `advice_memo_tests`), with one exception: a kept block
+  whose stored bytes are damaged in place, its row id, start, counts and length unchanged, keeps its key, so the
+  memo answers it as it read it where a fresh read finds it undecodable or unreadable, until retention deletes it,
+  the cut of old blocks or the byte bound drops it, or the service restarts ([storage.md](storage.md) §11).
+  Bound: 16 MiB counted on the heap (`advice_memo::MEMO_BYTES_MAX`; a block took about 1.2 KiB on the 14-day
+  measure store, one in which a stress tool ran every second counts 347,776 bytes, so 48 of them fit), the oldest
+  blocks dropped first. Each evaluation first drops the blocks older than any evaluation reads (31 days), counted
+  from the earlier of its time and the service's clock, so that an `Advice` as of a time ahead does not empty the
+  memo. The evaluations of the pool (without a worker) and of the console host's `query advice` read every block.
+  On the 14-day measure store the worker's later evaluations took 1.34 to 1.36 s against 2.14 to 2.66 s without
+  the memo (two release hosts run in turn on a loaded PC, 1.8 times; [overhead.md](../dev/overhead.md) §8.6).
 - Schedule of the kept result (item 254, 2026-11-15; `ipc::advice_schedule`): on request and when its inputs
   changed, never while no client asks. Before, an evaluation ran 15 s after the start and every 10 minutes without
   condition (P-F01 of the performance audit of 0.2.4: 3.3 to 4.4 s of CPU and +88 to +119 MB per run, 143 runs a

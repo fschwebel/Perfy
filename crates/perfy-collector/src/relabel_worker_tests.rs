@@ -775,6 +775,7 @@ fn a_pass_and_an_advice_evaluation_never_read_at_the_same_time() {
         db: rig.db.clone(),
         shared: Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
         at: Timestamp::from_secs(T0 + 86_400),
+        now: Timestamp::from_secs(T0 + 86_400),
         refresh: None,
     };
     let deadline = Instant::now() + Duration::from_secs(120);

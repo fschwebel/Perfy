@@ -178,7 +178,7 @@ pub fn evaluate_timed(
 ) -> Result<AdviceReply, Refusal> {
     record.started();
     let (result, timings) =
-        crate::advice_timing::record(|| super::advice_wire::advice(db, shared, at, refresh));
+        crate::advice_timing::record(|| super::advice_wire::advice(db, shared, at, refresh, None));
     let (outcome, error) = match &result {
         Ok(_) => (EvaluationOutcome::Done, None),
         Err((_, e)) => (failure(), Some(e.as_str())),
@@ -251,6 +251,9 @@ pub struct Job {
     pub db: PathBuf,
     pub shared: Arc<SharedOpenBlock>,
     pub at: Timestamp,
+    /// The service's clock when the job was made, which a request with a time leaves as it is: the memo of sealed
+    /// process blocks drops the blocks older than any evaluation reads by the earlier of it and `at` (item 503).
+    pub now: Timestamp,
     /// Reads the volatile inventory facts again (LC-06); `None`: the stored snapshot is used (a replay, a test, or an
     /// evaluation as of another time than now).
     pub refresh: Option<Arc<dyn crate::advice_cmd::Refresh>>,
@@ -279,10 +282,24 @@ pub fn is_live(at: Timestamp, now: Timestamp) -> bool {
 /// The evaluation the worker runs on a [`Job`] (the store's, or a test's).
 pub type Evaluate = Arc<dyn Fn(&Job) -> Result<AdviceReply, Refusal> + Send + Sync>;
 
-/// The store's evaluation: [`super::advice_wire::advice`].
+/// The store's evaluation: [`super::advice_wire::advice`], with a memo of sealed process blocks that the worker's
+/// evaluations share and that lives as long as the worker (item 503, [`crate::advice_memo`]; at most
+/// [`crate::advice_memo::MEMO_BYTES_MAX`]).
 pub fn store_evaluate() -> Evaluate {
-    Arc::new(|job: &Job| {
-        super::advice_wire::advice(&job.db, &job.shared, job.at, job.refresh.as_deref())
+    memo_evaluate(Arc::new(crate::advice_memo::StressMemo::default()))
+}
+
+/// The store's evaluation with `memo`, which every evaluation of the returned closure shares; the memo drops its
+/// blocks by the job's clock ([`Job::now`]).
+pub fn memo_evaluate(memo: Arc<crate::advice_memo::StressMemo>) -> Evaluate {
+    Arc::new(move |job: &Job| {
+        super::advice_wire::advice(
+            &job.db,
+            &job.shared,
+            job.at,
+            job.refresh.as_deref(),
+            Some((&memo, job.now)),
+        )
     })
 }
 
@@ -447,7 +464,9 @@ impl InventoryWatch {
 /// The background Advice worker (ADVICE-BG): a control thread that waits for the next evaluation and runs it on a
 /// below-normal-priority thread of its own (not the query pool), interrupted at [`Schedule::deadline`] or when the
 /// server stops. One evaluation at a time, so its memory is that of one evaluation, whose reads are bounded
-/// (advisor.md, BOUND), plus the last result, a bounded `AdviceReply`.
+/// (advisor.md, BOUND), plus the last result, a bounded `AdviceReply`, and the memo of sealed process blocks that the
+/// store's evaluation keeps across evaluations ([`store_evaluate`], item 503: at most
+/// [`crate::advice_memo::MEMO_BYTES_MAX`]).
 pub struct Worker {
     shared: Arc<WorkerShared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -1073,6 +1092,7 @@ mod tests {
             db: PathBuf::new(),
             shared: Arc::new(SharedOpenBlock::new()),
             at: Timestamp::from_secs(T0),
+            now: Timestamp::from_secs(T0),
             refresh: None,
         })
     }
@@ -1406,6 +1426,7 @@ mod tests {
                     db: PathBuf::new(),
                     shared: Arc::new(SharedOpenBlock::new()),
                     at: Timestamp::from_secs(T0),
+                    now: Timestamp::from_secs(T0),
                     refresh: Some(Arc::clone(&refresh)),
                 })
             },

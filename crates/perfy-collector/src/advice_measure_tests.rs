@@ -415,6 +415,60 @@ fn slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline() 
     );
 }
 
+/// Item 503: the Advice evaluation on the store of
+/// [`slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline`] with the Advice worker's memo of
+/// sealed process blocks: a first evaluation reads its blocks and keeps them, a second takes them from the memo; a
+/// fresh evaluation, before and after them, reads every block. Prints the time, the parts, the private bytes gained
+/// and the block reads of each, the memo's bytes and the time of one block read (docs/dev/overhead.md section 8.6);
+/// asserts that the evaluations with the memo equal the fresh one and that the second reads no block from the store.
+#[test]
+fn slow_bench_the_advice_memo_on_the_14_day_store() {
+    use crate::advice_cmd::{StressHours, evaluate_bounded};
+    let temp = perfy_testkit::TestDir::new("advice-measure-memo");
+    let built = std::time::Instant::now();
+    let view = build(&temp.join("store").join("data"), END);
+    let built = built.elapsed();
+    let now = Timestamp::from_secs(END);
+    let memo = Arc::new(crate::advice_memo::StressMemo::default());
+    let run = |what: &str, hours: &StressHours| {
+        let ((e, timings), peak) = peak_private_bytes(|| {
+            advice_timing::record(|| evaluate_bounded(&view, now, None, hours).expect("advice"))
+        });
+        eprintln!(
+            "{what}: {} block reads, {} from the store, +{} MiB of private bytes at most; {}",
+            hours.blocks(),
+            hours.decoded(),
+            peak / MIB,
+            timings.line()
+        );
+        e
+    };
+    let fresh = run("fresh", &StressHours::default());
+    let first = run(
+        "first with the memo",
+        &StressHours::with_memo(Arc::clone(&memo)),
+    );
+    let second_hours = StressHours::with_memo(Arc::clone(&memo));
+    let second = run("second with the memo", &second_hours);
+    run("fresh again", &StressHours::default());
+    // One sealed 4 h block read alone: what each block read costs (the game evening of the last day).
+    let at = Timestamp::from_secs(END - 3 * H);
+    let block = std::time::Instant::now();
+    let rows = crate::recompute::proc_seconds(&view, at, Timestamp::from_secs(END - 3 * H + 1))
+        .expect("process rows");
+    eprintln!(
+        "store written in {built:?}; memo {} KiB for {} blocks; one block read {:?} ({} second)",
+        memo.bytes() / 1024,
+        memo.blocks().len(),
+        block.elapsed(),
+        rows.len()
+    );
+    assert_eq!(
+        (first == fresh, second == fresh, second_hours.decoded()),
+        (true, true, 0)
+    );
+}
+
 /// The private bytes this process gained at most while `f` ran (item 254, P-F01): `PrivateUsage` read every
 /// millisecond by a thread of its own, the highest reading minus the one taken just before `f`. Nextest runs each
 /// test in a process of its own, so nothing else allocates meanwhile. The large vectors of a read come from the
