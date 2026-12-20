@@ -63,10 +63,15 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   `rust-toolchain.toml`, `deny.toml`, `supply-chain/`) runs every step and every test; a change to `xtask` runs
   every step. The summary marks the steps left out "skipped (out of scope)".
 - **Full tier** (233): the tests listed in `.config/full-tier.txt` (each took more than 20 s in the gate, 58 on
-  2026-11-12) are left out of the per-commit run. `cargo xtask check --full` runs every step and every test, the
-  full tier included, with the nextest profile `full` (a 180 s hang limit), after checking that every listed test
-  exists. It is required at the integration of parallel work (DEC-191), at the end of each series of commits and
-  before `cargo xtask msi` builds a release package.
+  2026-11-12, 28 after the re-measurement of item 500 on 2026-12-20) are left out of the per-commit run. `cargo
+  xtask check --full` runs every step and every test, the full tier included, with the nextest profile `full` (a
+  180 s hang limit), after checking that every listed test exists. It is required at the integration of parallel
+  work (DEC-191), at the end of each series of commits and before `cargo xtask msi` builds a release package.
+- **Optimised test builds** (500): the dev profile, which the test profile inherits, builds the workspace's crates at
+  opt-level 1 and every dependency at opt-level 3, with debug assertions and overflow checks on (root `Cargo.toml`,
+  where the measurement is). Every test of the `full` profile took 3,730 summed seconds instead of 8,369 (the run
+  132 s instead of 279 s on 32 logical processors), and a rebuild of the test binaries after a change in one crate
+  about half as long; only a build from an empty target folder is slower (3 min 34 s instead of 1 min 31 s).
 - **One gate per PC** (234): a gate holds `%LOCALAPPDATA%\Perfy-dev\gate\xtask-check.lock` too; a second gate (another
   worktree, an agent) prints `waiting for the other gate on this PC (pid N, started <UTC>)` and starts when the
   first ends, instead of sharing the processors and failing its timing tests.

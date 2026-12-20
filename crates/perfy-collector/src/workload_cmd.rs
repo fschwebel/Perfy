@@ -2259,7 +2259,7 @@ fn proc_gpu_peak(
     }
     top.sort_by(|a, b| b.0.total_cmp(&a.0));
     // The holder's image at that second from the stored process instances: one indexed lookup per candidate, no
-    // process block decoded (a block of 4 h of rows takes about 140 ms to decode in a debug build).
+    // process block decoded (a block of 4 h of rows takes about 140 ms to decode at opt-level 0).
     let image_at = |pid: u64, tick: i64, read: &mut GameVramRead| -> Result<Vec<String>, String> {
         let Ok(pid_key) = i64::try_from(pid) else {
             return Ok(Vec::new());

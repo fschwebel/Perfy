@@ -601,11 +601,11 @@ fn stress_hours(
 }
 
 /// Hours of process rows read at once by [`StressHours`]: the 4 h block of a 1 Hz group, which one read decodes whole
-/// anyway (about 140 ms per block in a debug build).
+/// anyway (about 140 ms per block at opt-level 0).
 const STRESS_BLOCK_HOURS: i64 = 4;
 
 /// Process-row block reads of one Advice evaluation, at most (BOUND-FOLLOW, next step 45) [P]: the three readers of
-/// [`StressHours`] share it, so an evaluation decodes at most 48 four-hour blocks (about 140 ms each in a debug build)
+/// [`StressHours`] share it, so an evaluation decodes at most 48 four-hour blocks (about 140 ms each at opt-level 0)
 /// whatever hours they ask for; each reader's own bound of 48 hours allowed up to 144 on disjoint hours. N4-COL-01:
 /// the readers without a fallback read first, D4 (its 7 days span at most 43 blocks, so it always has its reads),
 /// then H1-01's memory need; H1-04's cross scan, which takes the hours it cannot read from the rollups, reads last.

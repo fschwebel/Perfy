@@ -37,8 +37,24 @@ panic = "deny"
 # logical processors, a full workspace build with all targets took 50 s instead of 75 s, a rebuild after a one-line
 # change in perfy-analyze 28 s instead of 38 s, and the target folder 13 GB instead of 27 GB. The test profile
 # inherits it. A debugging session that needs local variables can override it with
-# `--config 'profile.dev.debug=true'` (cargo xtask check refuses CARGO_PROFILE_* variables).
+# `--config 'profile.dev.debug=true' --config 'profile.dev.opt-level=0'` (cargo xtask check refuses CARGO_PROFILE_*
+# variables).
 debug = "line-tables-only"
+# Item 500: the workspace's own crates at opt-level 1 and every dependency at 3 (below); debug assertions and
+# overflow checks stay on. Measured on 2026-12-20 with 32 logical processors, 12 build jobs and every test of the
+# `full` nextest profile (8,099 tests, all passing in each setting), against opt-level 0 everywhere: the summed test
+# time 3,730 s instead of 8,369 s and the run 132 s instead of 279 s (the window's test binaries 7 to 13 times
+# faster: unoptimised egui and first-party layout code was most of their time); a rebuild of every test binary after
+# touching perfy-analyze 33 s instead of 61 s, after touching perfy-store 27 s instead of 46 s (smaller objects to
+# link); the target folder 11 GB instead of 13 GB. A build from an empty target folder takes longer: 3 min 34 s
+# instead of 1 min 31 s.
+opt-level = 1
+
+[profile.dev.package."*"]
+# Dependencies, compiled once per target folder: egui and its crates (most of the window tests' time at opt-level
+# 0), and the bundled SQLite, which cc compiles with /O2 instead of no optimisation. Alone, this setting brought the
+# summed test time from 8,369 s to 5,392 s for 18 s more on an empty target folder.
+opt-level = 3
 
 [profile.release]
 # Hardening: integer overflow panics instead of wrapping silently.
