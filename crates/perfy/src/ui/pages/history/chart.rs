@@ -10,8 +10,8 @@
 //! labels them ([`paint_axes`]); the marks it will label are also given to the column ([`marks_of`]).
 
 use super::axis::{
-    SharedAxis, dual_spacer, from_zero, right_formatter, shared_axis, temperature_bounds,
-    time_spacer, value_spacer, x_formatter, x_of, y_formatter,
+    SharedAxis, dual_spacer, from_zero, least_marks, least_reach, right_formatter, shared_axis,
+    temperature_bounds, time_spacer, value_spacer, x_formatter, x_of, y_formatter,
 };
 use super::column::{ChartMarks, TimeColumn};
 use super::defaults;
@@ -325,8 +325,14 @@ pub(super) fn chart_axes(
     let (lo1, hi1) = value_range(&first, data, scale.factor);
     let (lo2, hi2) = value_range(&second, data, right_scale.factor);
     let dual = DualAxis {
-        left: shared_axis(left_unit.desc.unit, scale.factor, lo1, hi1),
-        right: shared_axis(right_unit.desc.unit, right_scale.factor, lo2, hi2),
+        left: shared_axis(left_unit.desc.unit, scale.factor, scale.decimals, lo1, hi1),
+        right: shared_axis(
+            right_unit.desc.unit,
+            right_scale.factor,
+            right_scale.decimals,
+            lo2,
+            hi2,
+        ),
         right_scale,
         score: [left_unit, right_unit]
             .iter()
@@ -789,21 +795,27 @@ pub(super) fn labelled_marks(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ValueBounds {
     pub fixed: Option<(f64, f64)>,
-    /// What automatic bounds include: 0 for a unit that starts at zero and for an empty chart, 1 for an empty chart.
-    pub include: [Option<f64>; 2],
+    /// What automatic bounds include: 0 for a unit that starts at zero and for an empty chart, 1 for an empty chart,
+    /// and the multiples of the axis's least step around values that move by less than it (item 314).
+    pub include: [Option<f64>; 4],
 }
 
-/// The value bounds of a chart whose first unit is `unit`, a stored 1 of it shown as `full`, whose axes are `dual`,
-/// whose series draw from `min` to `max` (lines and bands) and whose live samples span `tails`, on a plot spanning
-/// `span` seconds: a chart with two units has both axes fixed to their shared grid (UIR-30), with [`SCORE_ROOM`] above
-/// it when one of them reads saturation scores; ratios and temperatures are fixed ([`y_bounds`]); a chart with nothing
-/// to draw has a 0-based axis (LA-02), not egui_plot's default
-/// symmetric one around 0 ("-250 fps" for a frame rate). Bounds of no height at their magnitude (an absurd reading
-/// of 1e30 in every column, where egui_plot's widening by the time span is lost) are fixed a millionth of their
-/// magnitude either side instead: egui_plot takes them for invalid and its debug build asserts (BC-2962).
+/// The value bounds of a chart whose first unit is `unit`, a stored 1 of it shown as `full`, its marks written with
+/// `decimals` (its display scale's), whose axes are `dual`, whose series draw from `min` to `max` (lines and bands) and
+/// whose live samples span `tails`, on a plot spanning `span` seconds: a chart with two units has both axes fixed to
+/// their shared grid (UIR-30), with [`SCORE_ROOM`] above it when one of them reads saturation scores; ratios and
+/// temperatures are fixed ([`y_bounds`]); a chart with nothing to draw has a 0-based axis (LA-02), not egui_plot's
+/// default symmetric one around 0 ("-250 fps" for a frame rate). Automatic bounds that would hold fewer than two marks
+/// of the axis's least step reach the step's multiples around the drawn values (`axis::least_reach`, item 314): the
+/// axis marks no step finer than its unit's last decimal (`axis::value_grid`), and a voltage that moves by 0.4 mV is
+/// drawn between "1,100 V" and "1,101 V", not over the whole plot with no mark. Bounds of no height at their magnitude
+/// (an absurd reading of 1e30 in every column, where egui_plot's widening by the time span is lost) are fixed a
+/// millionth of their magnitude either side instead: egui_plot takes them for invalid and its debug build asserts
+/// (BC-2962).
 pub(super) fn value_bounds(
     unit: Unit,
     full: f64,
+    decimals: usize,
     dual: Option<&DualAxis>,
     (min, max): (f64, f64),
     tails: Option<(f64, f64)>,
@@ -823,11 +835,20 @@ pub(super) fn value_bounds(
     );
     let empty = fixed.is_none() && !(min.is_finite() && max.is_finite()) && tails.is_none();
     let zero = (empty || from_zero(unit)) && dual.is_none();
-    let bounds = ValueBounds {
+    let mut bounds = ValueBounds {
         fixed,
-        include: [zero.then_some(0.0), empty.then_some(1.0)],
+        include: [zero.then_some(0.0), empty.then_some(1.0), None, None],
     };
     let drawn = tails.map_or((min, max), |(a, b)| (min.min(a), max.max(b)));
+    if fixed.is_none() {
+        let (lo, hi) = shown_bounds(&bounds, drawn, span);
+        if least_marks(lo, hi, decimals) < 2
+            && let Some((below, above)) = least_reach(drawn.0, drawn.1, decimals)
+        {
+            bounds.include[2] = Some(below);
+            bounds.include[3] = Some(above);
+        }
+    }
     let (lo, hi) = shown_bounds(&bounds, drawn, span);
     if hi > lo {
         return bounds;
@@ -836,7 +857,7 @@ pub(super) fn value_bounds(
     let pad = (middle.abs() * 1e-6).max(1.0);
     ValueBounds {
         fixed: Some((finite_bound(middle - pad), finite_bound(middle + pad))),
-        include: [None, None],
+        include: [None; 4],
     }
 }
 
@@ -906,11 +927,15 @@ pub(super) fn label_height(ui: &egui::Ui) -> f32 {
         .y
 }
 
-/// The grid of a chart's value axis: its two units' shared grid (UIR-30), else the 1-2-2.5-5 marks of its bounds.
-fn value_grid_of(dual: Option<&DualAxis>) -> Box<dyn Fn(GridInput) -> Vec<GridMark>> {
+/// The grid of a chart's value axis: its two units' shared grid (UIR-30), else the 1-2-2.5-5 marks of its bounds on
+/// steps its unit's `decimals` write (`axis::value_grid`, item 314).
+fn value_grid_of(
+    dual: Option<&DualAxis>,
+    decimals: usize,
+) -> Box<dyn Fn(GridInput) -> Vec<GridMark>> {
     match dual {
         Some(d) => Box::new(dual_spacer(d.left)),
-        None => Box::new(value_spacer()),
+        None => Box::new(value_spacer(decimals)),
     }
 }
 
@@ -931,10 +956,18 @@ pub(super) fn marks_of(
     let drawn = kept_drawn_range(ctx, view.index, view.data.request, series);
     let tails = tails_range(&live_tails(view, series, map_of));
     let span = x_of(view.range.1) - x_of(view.range.0);
-    let bounds = value_bounds(first_unit, scale.factor, dual, drawn, tails, span);
+    let bounds = value_bounds(
+        first_unit,
+        scale.factor,
+        scale.decimals,
+        dual,
+        drawn,
+        tails,
+        span,
+    );
     let all = tails.map_or(drawn, |(a, b)| (drawn.0.min(a), drawn.1.max(b)));
     let range = shown_bounds(&bounds, all, span);
-    let grid = value_grid_of(dual);
+    let grid = value_grid_of(dual, scale.decimals);
     let left = y_formatter(view.profile.clone(), scale.symbol, scale.decimals);
     let right = dual.map(|d| {
         let right = &d.right_scale;
@@ -1014,7 +1047,7 @@ fn paint_axes(
     let bounds = transform.bounds();
     let range = (bounds.min()[1], bounds.max()[1]);
     let shown = range.0..=range.1;
-    let grid = value_grid_of(dual);
+    let grid = value_grid_of(dual, scale.decimals);
     let rows = frame
         .y_range()
         .expand(ui.text_style_height(&egui::TextStyle::Body));
@@ -1369,6 +1402,7 @@ pub(super) fn plot(
     let bounds = value_bounds(
         first_unit,
         scale.factor,
+        scale.decimals,
         dual,
         drawn_values,
         tails_range(&tails),
@@ -1384,7 +1418,7 @@ pub(super) fn plot(
     // the gutters itself (`paint_axes`): egui_plot sizes an axis from what it drew in view, so that a column shared
     // from it moved with scrolling (BC-601). The row takes the room offered, so that a table beside it starts after it.
     plot = plot
-        .y_grid_spacer(value_grid_of(dual))
+        .y_grid_spacer(value_grid_of(dual, scale.decimals))
         .show_axes([true, false]);
     let column = view.column;
     let row = egui::Rect::from_min_size(
@@ -1846,6 +1880,7 @@ pub(super) fn add_series<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::axis::{honest, most_decimals};
     use super::*;
     use perfy_model::identity::EntityKey;
     use perfy_wire::ui::{Column, Gap, GapReason, Tier};
@@ -2591,13 +2626,29 @@ mod tests {
         let [left, right] = axis_keys(&scale, &dual, [unit_key(&load), unit_key(&score)]);
         assert_eq!(left.value(), "% (solid lines)");
         assert_eq!(right.value(), "score (dashed lines)");
-        let bounds = value_bounds(Unit::Ratio, 100.0, Some(&dual), (0.0, 100.0), None, 900.0);
+        let bounds = value_bounds(
+            Unit::Ratio,
+            100.0,
+            1,
+            Some(&dual),
+            (0.0, 100.0),
+            None,
+            900.0,
+        );
         assert_eq!(bounds.fixed, Some((0.0, 105.0)));
         let plain = DualAxis {
             score: false,
             ..dual
         };
-        let bounds = value_bounds(Unit::Ratio, 100.0, Some(&plain), (0.0, 100.0), None, 900.0);
+        let bounds = value_bounds(
+            Unit::Ratio,
+            100.0,
+            1,
+            Some(&plain),
+            (0.0, 100.0),
+            None,
+            900.0,
+        );
         assert_eq!(bounds.fixed, Some((0.0, 100.0)));
     }
 
@@ -2608,7 +2659,7 @@ mod tests {
         let (lo, hi) = y_bounds(Unit::Celsius, 1.0, 56.2, 95.0).expect("bounds");
         assert!(lo < 56.2 && 95.0 < hi, "{lo} to {hi}");
         for max in [90.0, 95.0, 100.0] {
-            let axis = shared_axis(Unit::Celsius, 1.0, 50.0, max);
+            let axis = shared_axis(Unit::Celsius, 1.0, 1, 50.0, max);
             assert!(max < axis.end(), "{max}: {axis:?}");
         }
     }
@@ -2800,7 +2851,7 @@ mod tests {
     #[test]
     fn the_labelled_marks_are_the_grid_marks_far_enough_apart() {
         let format = y_formatter(FormatProfile::en_us(), "%", 1);
-        let grid = value_spacer();
+        let grid = value_spacer(1);
         let marks = labelled_marks((0.0, 100.0), 153.0, &grid, &|m| format(m, &(0.0..=100.0)));
         let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["0\u{a0}%", "50\u{a0}%", "100\u{a0}%"]);
@@ -2826,32 +2877,46 @@ mod tests {
 
     /// Item 293: `shown_bounds` gives the value bounds egui_plot 0.38.0 shows. A plot drawn with the same line,
     /// included values and fixed bounds has them in its memory: automatic bounds with their 5 % margin, a line of no
-    /// height widened by the time span, a line of NaN only, nothing drawn, and fixed bounds.
+    /// height widened by the time span, a line of NaN only, nothing drawn, fixed bounds, and (item 314) values that
+    /// move by less than a millivolt with the least step's multiples around them.
     #[test]
     fn the_shown_bounds_are_those_egui_plot_shows() {
         let span = 900.0;
-        let auto = |include: [Option<f64>; 2]| ValueBounds {
+        let auto = |include: [Option<f64>; 4]| ValueBounds {
             fixed: None,
             include,
         };
-        let cases: [(&str, ValueBounds, Vec<f64>); 7] = [
+        let cases: [(&str, ValueBounds, Vec<f64>); 8] = [
             (
                 "watts from zero",
-                auto([Some(0.0), None]),
+                auto([Some(0.0), None, None, None]),
                 vec![3.0, 47.5, 90.0],
             ),
-            ("volts", auto([None, None]), vec![1.1, 1.25, 1.3]),
-            ("flat at zero", auto([Some(0.0), None]), vec![0.0, 0.0]),
-            ("flat volts", auto([None, None]), vec![1.2, 1.2]),
-            ("nothing drawn", auto([Some(0.0), Some(1.0)]), vec![]),
-            ("only NaN", auto([None, None]), vec![f64::NAN, f64::NAN]),
+            ("volts", auto([None; 4]), vec![1.1, 1.25, 1.3]),
+            (
+                "flat at zero",
+                auto([Some(0.0), None, None, None]),
+                vec![0.0, 0.0],
+            ),
+            ("flat volts", auto([None; 4]), vec![1.2, 1.2]),
+            (
+                "nothing drawn",
+                auto([Some(0.0), Some(1.0), None, None]),
+                vec![],
+            ),
+            ("only NaN", auto([None; 4]), vec![f64::NAN, f64::NAN]),
             (
                 "fixed",
                 ValueBounds {
                     fixed: Some((55.0, 75.0)),
-                    include: [None, None],
+                    include: [None; 4],
                 },
                 vec![60.0, 70.0],
+            ),
+            (
+                "volts within a millivolt",
+                auto([None, None, Some(1.1), Some(1.101)]),
+                vec![1.1004, 1.1006],
             ),
         ];
         for (name, bounds, values) in cases {
@@ -2918,7 +2983,7 @@ mod tests {
             (Unit::Volt, (-1e30, -1e30)),
             (Unit::Watt, (1e30, 1e30)),
         ] {
-            let b = value_bounds(unit, 1.0, None, drawn, None, 900.0);
+            let b = value_bounds(unit, 1.0, 3, None, drawn, None, 900.0);
             assert!(valid(&b, drawn), "{unit:?} {drawn:?}: {b:?}");
             if unit != Unit::Watt {
                 let (lo, hi) = b.fixed.expect("fixed");
@@ -2929,6 +2994,7 @@ mod tests {
         let b = value_bounds(
             Unit::Volt,
             1.0,
+            3,
             None,
             (1e30, 1e30),
             Some((1e30, 1e30)),
@@ -2936,21 +3002,25 @@ mod tests {
         );
         assert!(valid(&b, (1e30, 1e30)), "{b:?}");
         assert_eq!(
-            value_bounds(Unit::Volt, 1.0, None, (1.1, 1.3), None, 900.0),
+            value_bounds(Unit::Volt, 1.0, 3, None, (1.1, 1.3), None, 900.0),
             ValueBounds {
                 fixed: None,
-                include: [None, None]
+                include: [None; 4]
             }
         );
         assert_eq!(
-            value_bounds(Unit::Volt, 1.0, None, (1.2, 1.2), None, 900.0).fixed,
-            None,
+            value_bounds(Unit::Volt, 1.0, 3, None, (1.2, 1.2), None, 900.0),
+            ValueBounds {
+                fixed: None,
+                include: [None; 4]
+            },
             "a flat line keeps egui_plot's widening by the time span"
         );
         assert_eq!(
             value_bounds(
                 Unit::Watt,
                 1.0,
+                1,
                 None,
                 (f64::INFINITY, f64::NEG_INFINITY),
                 None,
@@ -2958,10 +3028,52 @@ mod tests {
             ),
             ValueBounds {
                 fixed: None,
-                include: [Some(0.0), Some(1.0)]
+                include: [Some(0.0), Some(1.0), None, None]
             },
             "LA-02: nothing to draw"
         );
+    }
+
+    /// Item 314 (BC-2957): automatic bounds around values that move by less than the axis's least step (one unit of
+    /// its unit's last decimal, `axis::least_step`) reach the step's multiples around them, so that the axis, which
+    /// marks no finer step, keeps two marks and draws the values at their true height against them: a SoC voltage
+    /// between 1.1004 and 1.1006 V reaches 1.100 and 1.101 V; a clock between 4.601 and 4.604 GHz reaches 4.60 and
+    /// 4.61 GHz; a fractional count near zero reaches 0.01, and so does a power of 1e-38 W (BC-3380: within a whole
+    /// number's tolerance with an absolute floor, it was taken for zero and reached nothing); with live samples too.
+    /// Bounds that hold two marks of the step already, and a flat line, which the time span widens, keep egui_plot's
+    /// automatic bounds.
+    #[test]
+    fn automatic_bounds_reach_two_marks_of_the_least_step() {
+        let reach = |unit: Unit, decimals: usize, drawn: (f64, f64), tails: Option<(f64, f64)>| {
+            let b = value_bounds(unit, 1.0, decimals, None, drawn, tails, 900.0);
+            assert_eq!(b.fixed, None, "{unit:?} {drawn:?}");
+            (b.include[2], b.include[3])
+        };
+        let close = |got: (Option<f64>, Option<f64>), want: (f64, f64)| matches!(got, (Some(a), Some(b)) if (a - want.0).abs() < 1e-12 && (b - want.1).abs() < 1e-12);
+        let volts = reach(Unit::Volt, 3, (1.1004, 1.1006), None);
+        assert!(close(volts, (1.100, 1.101)), "{volts:?}");
+        let clock = reach(Unit::Hertz, 2, (4.601, 4.604), None);
+        assert!(close(clock, (4.60, 4.61)), "{clock:?}");
+        let count = reach(Unit::Count, 0, (0.0, 0.003), None);
+        assert!(close(count, (0.0, 0.01)), "{count:?}");
+        // A value a billionth of the step or less above zero is not taken for zero.
+        let tiny = reach(Unit::Watt, 1, (0.0, 1e-38), None);
+        assert!(close(tiny, (0.0, 0.01)), "{tiny:?}");
+        let live = reach(Unit::Volt, 3, (1.1004, 1.1006), Some((1.1006, 1.1013)));
+        assert!(close(live, (1.100, 1.102)), "{live:?}");
+        for (unit, decimals, drawn) in [
+            (Unit::Volt, 3, (1.100, 1.101)),
+            (Unit::Volt, 3, (1.1, 1.3)),
+            (Unit::Hertz, 2, (4.61, 5.52)),
+            (Unit::Volt, 3, (1.1004, 1.1004)),
+            (Unit::Watt, 1, (0.0, 0.0)),
+        ] {
+            assert_eq!(
+                reach(unit, decimals, drawn, None),
+                (None, None),
+                "{unit:?} {drawn:?}"
+            );
+        }
     }
 
     /// A catalogued series of package 0 with id `id`.
@@ -3137,6 +3249,173 @@ mod tests {
                 for text in &right {
                     assert!(expected_right.contains(text), "{name}: {text}");
                 }
+            }
+        }
+    }
+
+    /// The labelled marks (value, text) of the left axis of a chart of one unit at `scale` whose series draw from
+    /// `drawn.0` to `drawn.1` (display units) on a plot `height` points high spanning 900 s, as the time column takes
+    /// them (`marks_of`: `value_bounds`, `shown_bounds`, `labelled_marks`), and the bounds shown.
+    fn left_marks(
+        unit: Unit,
+        scale: &DisplayScale,
+        drawn: (f64, f64),
+        height: f32,
+    ) -> (Vec<(f64, String)>, (f64, f64)) {
+        let span = 900.0;
+        let bounds = value_bounds(unit, scale.factor, scale.decimals, None, drawn, None, span);
+        let range = shown_bounds(&bounds, drawn, span);
+        let grid = value_grid_of(None, scale.decimals);
+        let format = y_formatter(FormatProfile::day_first(), scale.symbol, scale.decimals);
+        let shown = range.0..=range.1;
+        let marks = labelled_marks(range, height, &grid, &|m| format(m, &shown))
+            .into_iter()
+            .map(|m| (m.value, m.text))
+            .collect();
+        (marks, range)
+    }
+
+    /// Item 314 (BC-2957): a chart's value axis labels at least two marks that read apart and exactly, with one number
+    /// of decimals at most its unit's, on the plots of the three chart sizes: a SoC voltage over 1 mV, within it
+    /// (minute averages), over 1.2 mV and over 10 mV; a clock over 1 and 3 MHz; power within 4 mW and over 87 W; a
+    /// fractional count; a Wi-Fi signal over 1 dBm; flat series, which egui_plot widens by the time span; a load and a
+    /// temperature (fixed bounds); huge ranges. Before, a voltage over 1 mV read "1,100 V", "1,101 V", "1,101 V", a
+    /// clock over 3 MHz "4,60 GHz" four times and the fractional count "0,00" four times.
+    #[test]
+    fn a_value_axis_labels_two_marks_that_read_apart_and_exactly() {
+        let volts = display_scale(Unit::Volt, "cpu.voltage.soc", 1.1);
+        let ghz = display_scale(Unit::Hertz, "gpu.clock", 4.6e9);
+        let watts = display_scale(Unit::Watt, "cpu.ppt", 1.0);
+        let load = display_scale(Unit::Ratio, "cpu.busy", 1.0);
+        let count = display_scale(Unit::Count, "", 0.0);
+        let dbm = display_scale(Unit::DecibelMilliwatt, "net.wifi.rssi", 60.0);
+        let celsius = display_scale(Unit::Celsius, "cpu.tctl", 60.0);
+        let cases = [
+            ("voltage over 1 mV", Unit::Volt, volts, (1.100, 1.101)),
+            ("voltage within 1 mV", Unit::Volt, volts, (1.1004, 1.1006)),
+            ("voltage over 1.2 mV", Unit::Volt, volts, (1.1004, 1.1016)),
+            ("voltage over 10 mV", Unit::Volt, volts, (1.100, 1.110)),
+            ("flat voltage", Unit::Volt, volts, (1.2, 1.2)),
+            ("clock over 1 MHz", Unit::Hertz, ghz, (2.5, 2.501)),
+            ("clock over 3 MHz", Unit::Hertz, ghz, (4.601, 4.604)),
+            ("flat clock", Unit::Hertz, ghz, (4.6, 4.6)),
+            ("power within 4 mW", Unit::Watt, watts, (0.001, 0.004)),
+            ("power", Unit::Watt, watts, (3.0, 90.0)),
+            ("fractional count", Unit::Count, count, (0.0, 0.003)),
+            ("flat zero count", Unit::Count, count, (0.0, 0.0)),
+            (
+                "Wi-Fi signal over 1 dBm",
+                Unit::DecibelMilliwatt,
+                dbm,
+                (-61.0, -60.0),
+            ),
+            ("load", Unit::Ratio, load, (12.0, 80.0)),
+            (
+                "temperature within 0.1 °C",
+                Unit::Celsius,
+                celsius,
+                (45.02, 45.08),
+            ),
+            ("huge count", Unit::Count, count, (0.0, 1e15)),
+            ("absurd count", Unit::Count, count, (-1e30, 1e30)),
+        ];
+        for (name, unit, scale, drawn) in cases {
+            for height in [106.0, 156.0, 246.0] {
+                let (marks, range) = left_marks(unit, &scale, drawn, height);
+                assert!(
+                    marks.len() >= 2,
+                    "{name} in {height}: {marks:?} over {range:?}"
+                );
+                if let Err(e) = honest(&marks, most_decimals(scale.decimals)) {
+                    panic!("{name} in {height}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Item 314 (BC-2957): a chart of a SoC voltage that moves by less than a millivolt (1.1004 to 1.1006 V) and one of
+    /// a clock that moves by 3 MHz (4.601 to 4.604 GHz) draw their values between two marks of their unit's last
+    /// decimal, "1,100 V" and "1,101 V", "4,60 GHz" and "4,61 GHz": egui_plot's bounds reach them and the chart paints
+    /// them; in both themes. Before, the voltage's bounds held no mark the unit writes apart (its marks by 0.05 mV
+    /// read "1,100 V"), and the clock's marks read "4,60 GHz" four times.
+    #[test]
+    fn a_chart_of_values_within_their_last_decimal_draws_them_between_two_marks_in_both_themes() {
+        /// A chart's one series, its values, the marks its axis paints and the values its bounds reach.
+        struct Case {
+            name: &'static str,
+            info: SeriesInfo,
+            values: Vec<f32>,
+            texts: [&'static str; 2],
+            reach: (f64, f64),
+        }
+        let cases = [
+            Case {
+                name: "voltage",
+                info: package_series(2, "cpu.voltage.soc"),
+                values: vec![1.1004, 1.1006, 1.1005, 1.1004],
+                texts: ["1,100\u{a0}V", "1,101\u{a0}V"],
+                reach: (1.100, 1.101),
+            },
+            Case {
+                name: "clock",
+                info: package_series(5, "cpu.freq.actual"),
+                values: vec![4.601e9, 4.604e9, 4.602e9, 4.603e9],
+                texts: ["4,60\u{a0}GHz", "4,61\u{a0}GHz"],
+                reach: (4.60, 4.61),
+            },
+        ];
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            for Case {
+                name,
+                info,
+                values,
+                texts,
+                reach,
+            } in &cases
+            {
+                let infos = [info.clone()];
+                let data = answer_of(&[(info.id.0, values.clone())]);
+                let profile = FormatProfile::day_first();
+                let hidden = BTreeSet::new();
+                let mut h = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(900.0, 400.0))
+                    .with_pixels_per_point(1.0)
+                    .with_theme(theme)
+                    .build_ui(move |ui| {
+                        let refs: Vec<&SeriesInfo> = infos.iter().collect();
+                        let view = ChartView {
+                            index: 0,
+                            title: "Chart",
+                            height: 170.0,
+                            infos: &refs,
+                            data: &data,
+                            hidden: &hidden,
+                            range: (data.from, data.to),
+                            profile: &profile,
+                            cursor: None,
+                            pinned: false,
+                            held: false,
+                            live: None,
+                            column: TimeColumn::default(),
+                        };
+                        let marks = axis_marks(ui, &view, label_height(ui));
+                        let column =
+                            super::super::column::measure(ui, std::slice::from_ref(&marks), &[]);
+                        draw_chart(ui, &ChartView { column, ..view });
+                    });
+                h.run_steps(3);
+                let transform = egui_plot::PlotMemory::load(&h.ctx, plot_id(0))
+                    .expect("plot memory")
+                    .transform();
+                let (lo, hi) = (transform.bounds().min()[1], transform.bounds().max()[1]);
+                assert!(
+                    lo < reach.0 && reach.1 < hi && hi - lo < 1.5 * (reach.1 - reach.0),
+                    "{name} {theme:?}: bounds {lo} to {hi}"
+                );
+                let shapes: Vec<egui::Shape> =
+                    h.output().shapes.iter().map(|c| c.shape.clone()).collect();
+                let (left, _) = painted_marks(&shapes, *transform.frame());
+                assert_eq!(left, texts, "{name} {theme:?}");
             }
         }
     }

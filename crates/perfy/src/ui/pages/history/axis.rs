@@ -441,14 +441,23 @@ fn mark_count(lo: f64, hi: f64, step: f64) -> usize {
 /// The most marks of one step the value grid computes.
 const MAX_VALUE_MARKS: usize = 400;
 
-/// The value grid of a plot spanning `lo` to `hi` at `points_per_value`: labelled marks on 1-2-2.5-5 steps at
-/// least 40 points apart, 3 to 5 of them where the height allows, and unlabelled lines between them.
-pub fn value_grid(lo: f64, hi: f64, points_per_value: f64) -> Vec<GridMark> {
+/// The value grid of a plot spanning `lo` to `hi` at `points_per_value`, on an axis whose unit is written with
+/// `decimals` (its display scale's): labelled marks on 1-2-2.5-5 steps at least 40 points apart, 3 to 5 of them where
+/// the height allows, and unlabelled lines between them. A labelled step is a whole number of the unit's last decimal
+/// ([`exact_decimals`], at most [`most_decimals`]; item 314, BC-2957), so that its marks are written exactly and no
+/// two read alike; values that move by less than [`least_step`] get fewer marks, and their automatic bounds reach two
+/// (`chart::value_bounds`). Before, the step followed the height alone: a voltage over 1 mV was marked by 0.5 mV and
+/// read "1,100 V", "1,101 V", "1,101 V"; by 2.5 mV a mark of 1.1025 V read "1,103 V".
+pub fn value_grid(lo: f64, hi: f64, points_per_value: f64, decimals: usize) -> Vec<GridMark> {
     let span = hi - lo;
     if !(span.is_finite() && span > 0.0 && points_per_value.is_finite() && points_per_value > 0.0) {
         return Vec::new();
     }
-    let steps: Vec<f64> = value_steps(VALUE_LABEL_GAP / points_per_value).collect();
+    let most = most_decimals(decimals);
+    let around = (VALUE_LABEL_GAP / points_per_value).max(least_step(decimals));
+    let steps: Vec<f64> = value_steps(around)
+        .filter(|&s| exact_decimals(s, most).is_some())
+        .collect();
     let Some(last) = steps.len().checked_sub(1) else {
         return Vec::new();
     };
@@ -494,12 +503,52 @@ pub fn value_grid(lo: f64, hi: f64, points_per_value: f64) -> Vec<GridMark> {
     marks
 }
 
-/// The value spacer of a chart, for `Plot::y_grid_spacer`.
-pub fn value_spacer() -> impl Fn(GridInput) -> Vec<GridMark> {
+/// The value spacer of a chart whose unit is written with `decimals` ([`value_grid`]), for `Plot::y_grid_spacer`.
+pub fn value_spacer(decimals: usize) -> impl Fn(GridInput) -> Vec<GridMark> {
     move |input| {
         let ppv = GRID_SPACING_MIN / input.base_step_size;
-        value_grid(input.bounds.0, input.bounds.1, ppv)
+        value_grid(input.bounds.0, input.bounds.1, ppv, decimals)
     }
+}
+
+/// The least step of the marks of an axis whose unit is written with `decimals` (its display scale's): one unit of the
+/// last decimal its marks take ([`most_decimals`]), 0.001 V for volts, 0.01 GHz for clocks, 0.01 % for loads (item
+/// 314).
+pub(super) fn least_step(decimals: usize) -> f64 {
+    let most = most_decimals(decimals).min(STEP_SCALES.len() - 1);
+    STEP_SCALES.get(most).map_or(1.0, |scale| 1.0 / scale)
+}
+
+/// How many marks of the least step of a unit written with `decimals` ([`least_step`]) lie between `lo` and `hi`; none
+/// for bounds that are not finite or not in order.
+pub(super) fn least_marks(lo: f64, hi: f64, decimals: usize) -> usize {
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return 0;
+    }
+    mark_count(lo, hi, least_step(decimals))
+}
+
+/// The values the automatic bounds of an axis whose unit is written with `decimals` reach for drawn values from `lo`
+/// to `hi` (item 314): the multiples of its least step ([`least_step`]) at or below `lo` and at or above `hi`, so that
+/// two marks frame values that move by less than that step. `None` when both are one multiple (values of no height,
+/// which egui_plot widens by the time span), or for values that are not finite or not in order.
+pub(super) fn least_reach(lo: f64, hi: f64, decimals: usize) -> Option<(f64, f64)> {
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return None;
+    }
+    let least = least_step(decimals);
+    // A value within a billionth of its own magnitude of a multiple is on it: 1.1 V is 1 100.000 000 000 000 2
+    // thousandths. The tolerance has no absolute floor, so that a value near zero (1e-38 W) is not taken for zero.
+    let on_grid = |k: f64, out: f64| {
+        if (k - k.round()).abs() <= k.abs() * 1e-9 {
+            k.round()
+        } else {
+            out
+        }
+    };
+    let (a, b) = (lo / least, hi / least);
+    let (below, above) = (on_grid(a, a.floor()) * least, on_grid(b, b.ceil()) * least);
+    (below.is_finite() && above.is_finite() && below < above).then_some((below, above))
 }
 
 /// The bounds of a temperature chart: its data range widened out to multiples of 5 °C, the top strictly above the
@@ -510,23 +559,34 @@ pub fn temperature_bounds(min: f64, max: f64) -> (f64, f64) {
 }
 
 /// The decimals of the marks of a value axis whose labelled marks stand `step` apart (item 291, BC-2957): the
-/// fewest that write the step, at most `most` (and six), so that every mark of the axis has as many and neighbours
-/// read apart ("0.00", "0.25" to "1.00"; "70.0 °C", "72.5 °C"; "1.100 V", "1.105 V"); none for a whole step, or one
-/// that is not finite or not positive. Before, a whole mark had none and the others the unit's: a score axis read
-/// "1", "0.50" and "0"; then the marks had two at most, and a volt axis by 0.005 V read "1.10 V" twice.
+/// fewest that write the step ([`exact_decimals`]), at most `most` (and six), so that every mark of the axis has as
+/// many and neighbours read apart ("0.00", "0.25" to "1.00"; "70.0 °C", "72.5 °C"; "1.100 V", "1.105 V"); none for a
+/// whole step, or one that is not finite or not positive. Before, a whole mark had none and the others the unit's: a
+/// score axis read "1", "0.50" and "0"; then the marks had two at most, and a volt axis by 0.005 V read "1.10 V"
+/// twice. The spacers choose no step that `most` decimals do not write ([`value_grid`], [`shared_axis`]), so the cap
+/// holds only for another spacer's marks.
 pub(super) fn step_decimals(step: f64, most: usize) -> usize {
     if !(step.is_finite() && step > 0.0) {
         return 0;
     }
-    let most = most.min(STEP_SCALES.len() - 1);
+    exact_decimals(step, most).unwrap_or(most.min(STEP_SCALES.len() - 1))
+}
+
+/// The fewest decimals, at most `most` (and six), that write `step` exactly, the step being one or more units of their
+/// last decimal (item 314): `None` for a step finer than that or one that needs more decimals (0.0005 or 0.0025 with
+/// three), and for one that is not finite or not positive. Before, the test of a whole number allowed an absolute
+/// millionth, and a step of 1e-9, which rounds to 0, passed as written with none.
+fn exact_decimals(step: f64, most: usize) -> Option<usize> {
+    if !(step.is_finite() && step > 0.0) {
+        return None;
+    }
     STEP_SCALES
         .iter()
-        .take(most + 1)
+        .take(most.min(STEP_SCALES.len() - 1) + 1)
         .position(|scale| {
             let scaled = step * scale;
-            (scaled - scaled.round()).abs() <= scaled.abs().max(1.0) * 1e-6
+            scaled.round() >= 1.0 && (scaled - scaled.round()).abs() <= scaled * 1e-6
         })
-        .unwrap_or(most)
 }
 
 /// The powers of ten that write a step with 0 to 6 decimals ([`step_decimals`]).
@@ -535,7 +595,7 @@ const STEP_SCALES: [f64; 7] = [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6];
 /// The most decimals of the marks of an axis whose unit is written with `decimals` (its display scale's,
 /// `format::display_scale`): the unit's, and at least two, so that a step of 0.25 reads whole on any axis (BC-2957:
 /// three for volts, whose marks by 0.005 V read alike with two).
-fn most_decimals(decimals: usize) -> usize {
+pub(super) fn most_decimals(decimals: usize) -> usize {
     decimals.max(2)
 }
 
@@ -587,16 +647,25 @@ impl SharedAxis {
 /// a display factor stays below 1e42), and low enough that the axis's arithmetic stays finite.
 const AXIS_LIMIT: f64 = 1e300;
 
-/// The axis of `unit` for drawn values from `lo` to `hi` on a chart with two units: the smallest 1-2-2.5-5 step
-/// whose [`DUAL_INTERVALS`] intervals from a multiple of it cover the values. Ratios span 0 to `full`, the display
-/// value of a stored 1 (100 %, or 1 for a saturation score, D3), unless a value exceeds it; units that start at zero
-/// include it; temperatures take steps of 5 °C or more, so that both ends fall on multiples of 5 °C (UIR-16), and end
-/// above the greatest value, so that a limit is not drawn on the frame (BC-261). The two axes share their grid lines,
-/// so each of the other axis's marks reads a whole step of this one. A flat range reaches one unit above its value, or
-/// a millionth of its magnitude where one unit is lost in the rounding of a float that large (BC-2962: a stuck reading
-/// of 1e30 left the range without height and the exponent of its step overflowed); bounds beyond [`AXIS_LIMIT`] are
-/// taken at it. The start, the step and the top are therefore finite, the step positive, for any bounds.
-pub fn shared_axis(unit: perfy_model::units::Unit, full: f64, lo: f64, hi: f64) -> SharedAxis {
+/// The axis of `unit`, written with `decimals` (its display scale's), for drawn values from `lo` to `hi` on a chart with
+/// two units: the smallest 1-2-2.5-5 step whose [`DUAL_INTERVALS`] intervals from a multiple of it cover the values,
+/// and that is a whole number of the unit's last decimal ([`exact_decimals`], at most [`most_decimals`]; item 314,
+/// BC-2957: a voltage over 0.4 mV was marked by 0.1 mV and its five marks read "1,100 V"). Ratios span 0 to `full`,
+/// the display value of a stored 1 (100 %, or 1 for a saturation score, D3), unless a value exceeds it; units that
+/// start at zero include it; temperatures take steps of 5 °C or more, so that both ends fall on multiples of 5 °C
+/// (UIR-16), and end above the greatest value, so that a limit is not drawn on the frame (BC-261). The two axes share
+/// their grid lines, so each of the other axis's marks reads a whole step of this one. A flat range reaches one unit
+/// above its value, or a millionth of its magnitude where one unit is lost in the rounding of a float that large
+/// (BC-2962: a stuck reading of 1e30 left the range without height and the exponent of its step overflowed); bounds
+/// beyond [`AXIS_LIMIT`] are taken at it. The start, the step and the top are therefore finite, the step positive, for
+/// any bounds.
+pub fn shared_axis(
+    unit: perfy_model::units::Unit,
+    full: f64,
+    decimals: usize,
+    lo: f64,
+    hi: f64,
+) -> SharedAxis {
     use perfy_model::units::Unit;
     let (mut lo, mut hi) = if lo.is_finite() && hi.is_finite() && lo <= hi {
         (lo, hi)
@@ -622,12 +691,15 @@ pub fn shared_axis(unit: perfy_model::units::Unit, full: f64, lo: f64, hi: f64) 
         hi = lo + (lo.abs() * 1e-6).max(1.0);
     }
     let n = f64::from(DUAL_INTERVALS);
-    let around = (hi - lo) / n;
+    let most = most_decimals(decimals);
+    let around = ((hi - lo) / n).max(least_step(decimals));
     let base = 10f64.powi((around.log10().floor() as i32).saturating_sub(1));
-    let steps = (0..6).flat_map(|k| {
-        let p = base * 10f64.powi(k);
-        [p, 2.0 * p, 2.5 * p, 5.0 * p]
-    });
+    let steps = (0..6)
+        .flat_map(|k| {
+            let p = base * 10f64.powi(k);
+            [p, 2.0 * p, 2.5 * p, 5.0 * p]
+        })
+        .filter(|&s| exact_decimals(s, most).is_some());
     for step in steps {
         if unit == Unit::Celsius && ((step / 5.0) - (step / 5.0).round()).abs() > 1e-9 {
             continue;
@@ -686,6 +758,46 @@ pub(super) fn from_zero(unit: perfy_model::units::Unit) -> bool {
         unit,
         Unit::Celsius | Unit::Volt | Unit::Hertz | Unit::DecibelMilliwatt
     )
+}
+
+/// The number a mark's text writes, in either number style: "−1 234,5 V" and "−1 234.5 V" are -1234.5 (tests).
+#[cfg(test)]
+pub(super) fn read_mark(text: &str) -> Option<f64> {
+    text.split('\u{a0}')
+        .next()?
+        .replace([' ', '\u{202F}'], "")
+        .replace('\u{2212}', "-")
+        .replace(',', ".")
+        .parse()
+        .ok()
+}
+
+/// Whether the labelled `marks` (value, text) of an axis whose marks take at most `most` decimals are honest (item 314,
+/// tests): no two texts alike, every text the value of its mark (within a billionth of it, or a millionth of the last
+/// decimal near zero), and every text with the same number of decimals, at most `most`.
+#[cfg(test)]
+pub(super) fn honest(marks: &[(f64, String)], most: usize) -> Result<(), String> {
+    let decimals = |t: &str| {
+        t.split('\u{a0}')
+            .next()
+            .and_then(|n| n.split([',', '.']).nth(1))
+            .map_or(0, str::len)
+    };
+    let first = marks.first().map_or(0, |(_, t)| decimals(t));
+    let unit = 10f64.powi(-i32::try_from(most).unwrap_or(6));
+    for (i, (value, text)) in marks.iter().enumerate() {
+        if marks.iter().take(i).any(|(_, t)| t == text) {
+            return Err(format!("{text} twice in {marks:?}"));
+        }
+        let read = read_mark(text).ok_or_else(|| format!("{text} is no number"))?;
+        if (read - value).abs() > value.abs() * 1e-9 + unit * 1e-6 {
+            return Err(format!("{text} for {value} in {marks:?}"));
+        }
+        if decimals(text) != first || first > most {
+            return Err(format!("{text}: decimals in {marks:?}"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -925,7 +1037,7 @@ mod tests {
 
     #[test]
     fn a_ratio_axis_of_0_to_95_percent_in_170_points_has_marks_every_25() {
-        let marks = value_grid(0.0, 95.0, 170.0 / 95.0);
+        let marks = value_grid(0.0, 95.0, 170.0 / 95.0, 1);
         let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
         let major: Vec<f64> = marks
             .iter()
@@ -947,9 +1059,11 @@ mod tests {
         let huge = [-1e300, -1e15, -1.0, 0.0, 1e-300, 1.0, 1e15, 1e300, f64::MAX];
         for lo in huge {
             for hi in huge {
-                for ppv in [1e-300, 1e-9, 1.0, 1e9, 1e300] {
-                    let marks = value_grid(lo, hi, ppv);
-                    assert!(marks.len() <= 400, "{lo}..{hi} at {ppv}: {}", marks.len());
+                for ppv in [1e-300, 1e-9, 1.0, 1e9, 1e300, 5e-324] {
+                    for decimals in [0, 3, usize::MAX] {
+                        let marks = value_grid(lo, hi, ppv, decimals);
+                        assert!(marks.len() <= 400, "{lo}..{hi} at {ppv}: {}", marks.len());
+                    }
                 }
             }
         }
@@ -981,7 +1095,7 @@ mod tests {
             (-12.0, 12.0, 170.0),
         ] {
             let ppv = height / (hi - lo);
-            let marks = value_grid(lo, hi, ppv);
+            let marks = value_grid(lo, hi, ppv, 1);
             let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
             let major = marks.iter().filter(|m| m.step_size == step).count();
             assert!(
@@ -1045,9 +1159,9 @@ mod tests {
         // The unit's decimals: two for a saturation score, one for degrees Celsius (`format::display_scale`).
         let texts = |lo: f64, hi: f64, height: f64, symbol: &'static str| -> Vec<String> {
             let ppv = height / (hi - lo);
-            let marks = value_grid(lo, hi, ppv);
-            let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
             let decimals = if symbol.is_empty() { 2 } else { 1 };
+            let marks = value_grid(lo, hi, ppv, decimals);
+            let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
             let format = y_formatter(profile(), symbol, decimals);
             marks
                 .into_iter()
@@ -1106,6 +1220,36 @@ mod tests {
         }
     }
 
+    /// Item 314: a step is written exactly with the fewest decimals whose last one it is a whole number of, one or more;
+    /// a step finer than the last decimal allowed, or one that needs a further decimal, is not. Before, a step of 1e-9
+    /// rounded to 0 within the test's absolute millionth and passed as written with none.
+    #[test]
+    fn a_step_is_written_exactly_with_a_whole_number_of_its_last_decimal() {
+        for (step, most, decimals) in [
+            (1.0, 3, Some(0)),
+            (1e30, 0, Some(0)),
+            (0.5, 3, Some(1)),
+            (0.25, 2, Some(2)),
+            (0.001, 3, Some(3)),
+            (0.025, 3, Some(3)),
+            (0.0025, 3, None),
+            (0.0005, 3, None),
+            (0.005, 2, None),
+            (1e-9, 3, None),
+            (1e-9, usize::MAX, None),
+            (f64::NAN, 3, None),
+            (f64::INFINITY, 3, None),
+            (0.0, 3, None),
+            (-0.5, 3, None),
+        ] {
+            assert_eq!(exact_decimals(step, most), decimals, "{step} with {most}");
+        }
+        assert_eq!(step_decimals(1e-9, 3), 3, "a step that no decimal writes");
+        assert_eq!(least_step(3), 0.001);
+        assert_eq!(least_step(1), 0.01, "at least two decimals");
+        assert_eq!(least_step(usize::MAX), 1e-6, "at most six");
+    }
+
     /// Item 291 (BC-2957): the marks of a volt axis by 0.005 V take three decimals, the unit's, so that neighbours read
     /// apart: "1,100 V", "1,105 V", "1,110 V" for a SoC voltage over 13 mV on a 160-point chart. Before, the marks
     /// had two decimals at most and neighbours read the same.
@@ -1117,7 +1261,7 @@ mod tests {
             1.1,
         );
         let (lo, hi) = (1.0985, 1.1115);
-        let marks = value_grid(lo, hi, 160.0 / (hi - lo));
+        let marks = value_grid(lo, hi, 160.0 / (hi - lo), volts.decimals);
         let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
         assert!((step - 0.005).abs() < 1e-12, "{step}");
         let format = y_formatter(profile(), volts.symbol, volts.decimals);
@@ -1129,27 +1273,174 @@ mod tests {
         assert_eq!(texts, ["1,100\u{a0}V", "1,105\u{a0}V", "1,110\u{a0}V"]);
     }
 
+    /// The labelled marks (value, text) of a plot `height` points high from `lo` to `hi` whose unit is written with
+    /// `decimals`, as egui_plot labels them (more than 20 points apart).
+    fn labelled(lo: f64, hi: f64, height: f64, decimals: usize) -> Vec<(f64, String)> {
+        let ppv = height / (hi - lo);
+        let format = y_formatter(profile(), "V", decimals);
+        value_grid(lo, hi, ppv, decimals)
+            .into_iter()
+            .filter(|m| m.step_size * ppv > 20.0)
+            .map(|m| (m.value, format(m, &(lo..=hi))))
+            .collect()
+    }
+
+    /// Item 314 (BC-2957): the marks of a voltage over 1 mV (1.100 to 1.101 V with egui_plot's 5 % margin) stand one
+    /// millivolt apart, the unit's last decimal, and read "1,100 V" and "1,101 V"; over 10 mV on a tall plot they stand
+    /// 5 mV apart, not 2.5 mV. Before, the first were marked by 0.5 mV and read "1,100 V", "1,101 V", "1,101 V", the
+    /// second read "1,100 V", "1,103 V" for 1.1025 V, "1,105 V".
+    #[test]
+    fn the_marks_of_a_volt_axis_over_one_millivolt_read_apart() {
+        let texts = |lo: f64, hi: f64, height: f64| -> Vec<String> {
+            labelled(lo, hi, height, 3)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        };
+        assert_eq!(
+            texts(1.09995, 1.10105, 156.0),
+            ["1,100\u{a0}V", "1,101\u{a0}V"]
+        );
+        assert_eq!(
+            texts(1.0995, 1.1105, 246.0),
+            ["1,100\u{a0}V", "1,105\u{a0}V", "1,110\u{a0}V"]
+        );
+    }
+
+    /// Item 314 (BC-2957): on any range, the labelled marks of an axis read apart and exactly, with one number of
+    /// decimals at most its unit's ([`most_decimals`]): values that move by less than the unit's last decimal (a
+    /// billionth, a third of it), tiny ranges of one to three last decimals, a voltage of three decimals, a load in
+    /// percent, a clock in GHz, a count, a signal in dBm, a flat series widened by egui_plot's time span, and huge
+    /// ranges; on plots of 100 to 500 points. Before, a step finer than the last decimal wrote neighbours alike
+    /// ("4,60 GHz" four times over 3 MHz) or a mark that was not its value ("1,103 V" for 1.1025 V).
+    #[test]
+    fn no_axis_marks_a_step_finer_than_its_units_last_decimal() {
+        // (unit decimals, a value of its range): volts, percent, GHz, counts, dBm, and a million watts, at whose
+        // magnitude a billionth of the last decimal is lost in the float's rounding.
+        let units = [
+            (3, 1.1),
+            (1, 45.0),
+            (2, 4.6),
+            (0, 0.0),
+            (0, -60.0),
+            (1, 1e6),
+        ];
+        let spans = [1e-9, 0.3, 0.5, 1.0, 1.2, 1.5, 2.0, 3.0, 7.0, 25.0, 1e3];
+        for (decimals, at) in units {
+            let least = least_step(decimals);
+            let most = most_decimals(decimals);
+            for span in spans {
+                for offset in [0.0, 0.37] {
+                    let lo = at + offset * least;
+                    let hi = lo + span * least;
+                    // egui_plot's margin of 5 % on each side, as the chart's automatic bounds show them.
+                    let pad = (hi - lo) * 0.05;
+                    for height in [100.0, 156.0, 246.0, 500.0] {
+                        let marks = labelled(lo - pad, hi + pad, height, decimals);
+                        if let Err(e) = honest(&marks, most) {
+                            panic!("{decimals} decimals, {lo}..{hi} in {height}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        // A flat series that egui_plot widens by the time span (900 s), and huge ranges.
+        for (lo, hi) in [
+            (1.2 - 450.0, 1.2 + 450.0),
+            (0.0, 1e15),
+            (-1e30, 1e30),
+            (-1e300, 1e300),
+        ] {
+            for decimals in [0, 3] {
+                let marks = labelled(lo, hi, 156.0, decimals);
+                assert!(!marks.is_empty(), "{lo}..{hi}");
+                if let Err(e) = honest(&marks, most_decimals(decimals)) {
+                    panic!("{lo}..{hi}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Item 314 (BC-2957): the axes of a chart with two units take no step finer than their unit's last decimal: a
+    /// voltage over 0.4 mV gets an axis by 1 mV, "1,100 V" to "1,104 V", whose marks read apart and exactly; a flat
+    /// clock and a range of a few least steps too. Before, the voltage was marked by 0.1 mV and its five marks read
+    /// "1,100 V".
+    #[test]
+    fn a_two_unit_axis_marks_no_step_finer_than_its_units_last_decimal() {
+        use perfy_model::units::Unit;
+        let left = SharedAxis {
+            start: 0.0,
+            step: 25.0,
+        };
+        let marks = |unit: Unit, decimals: usize, lo: f64, hi: f64| -> Vec<(f64, String)> {
+            let right = shared_axis(unit, 1.0, decimals, lo, hi);
+            let format = right_formatter(profile(), "V", decimals, left, right);
+            (0..=DUAL_INTERVALS)
+                .map(|k| {
+                    let mark = GridMark {
+                        value: f64::from(k) * 25.0,
+                        step_size: 25.0,
+                    };
+                    (
+                        right.start + f64::from(k) * right.step,
+                        format(mark, &(0.0..=100.0)),
+                    )
+                })
+                .collect()
+        };
+        let volts: Vec<String> = marks(Unit::Volt, 3, 1.1, 1.1004)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(
+            volts,
+            [
+                "1,100\u{a0}V",
+                "1,101\u{a0}V",
+                "1,102\u{a0}V",
+                "1,103\u{a0}V",
+                "1,104\u{a0}V"
+            ]
+        );
+        for (unit, decimals, lo, hi) in [
+            (Unit::Volt, 3, 1.1, 1.1004),
+            (Unit::Volt, 3, 1.1, 1.1 + 1e-9),
+            (Unit::Volt, 3, 1.1, 1.1),
+            (Unit::Volt, 3, 1.0995, 1.1105),
+            (Unit::Hertz, 2, 4.601, 4.604),
+            (Unit::Hertz, 2, 4.6, 4.6),
+            (Unit::DecibelMilliwatt, 0, -60.3, -60.1),
+            (Unit::Watt, 1, 0.001, 0.004),
+            (Unit::Ratio, 1, 12.0, 80.0),
+        ] {
+            let m = marks(unit, decimals, lo, hi);
+            if let Err(e) = honest(&m, most_decimals(decimals)) {
+                panic!("{unit:?} {lo}..{hi}: {e}");
+            }
+        }
+    }
+
     /// UIR-30: each axis of a two-unit chart has 4 intervals on a 1-2-2.5-5 step covering its values; ratios span
     /// 0-100 % and saturation scores 0-1 (D3), power starts at zero, temperatures end on multiples of 5 °C.
     #[test]
     fn shared_axes_cover_their_values_on_round_steps() {
         use perfy_model::units::Unit;
-        let a = |u, lo, hi| {
-            let s = shared_axis(u, 100.0, lo, hi);
+        let a = |u, decimals, lo, hi| {
+            let s = shared_axis(u, 100.0, decimals, lo, hi);
             (s.start, s.step)
         };
-        assert_eq!(a(Unit::Ratio, 12.0, 80.0), (0.0, 25.0));
-        let score = shared_axis(Unit::Ratio, 1.0, 0.12, 0.8);
+        assert_eq!(a(Unit::Ratio, 1, 12.0, 80.0), (0.0, 25.0));
+        let score = shared_axis(Unit::Ratio, 1.0, 2, 0.12, 0.8);
         assert_eq!((score.start, score.step), (0.0, 0.25));
-        assert_eq!(a(Unit::Watt, 3.0, 90.0), (0.0, 25.0));
-        assert_eq!(a(Unit::Celsius, 58.2, 73.9), (55.0, 5.0));
-        assert_eq!(a(Unit::Celsius, 41.0, 95.0), (40.0, 20.0));
-        assert_eq!(a(Unit::Hertz, 4.61, 5.52), (4.5, 0.5));
+        assert_eq!(a(Unit::Watt, 1, 3.0, 90.0), (0.0, 25.0));
+        assert_eq!(a(Unit::Celsius, 1, 58.2, 73.9), (55.0, 5.0));
+        assert_eq!(a(Unit::Celsius, 1, 41.0, 95.0), (40.0, 20.0));
+        assert_eq!(a(Unit::Hertz, 2, 4.61, 5.52), (4.5, 0.5));
         perfy_testkit::check("history-shared-axis", 500, |rng, _| {
             let lo = rng.unit_f64() * 200.0 - 50.0;
             let hi = lo + rng.unit_f64() * 300.0;
-            for unit in [Unit::Celsius, Unit::Watt, Unit::Volt] {
-                let s = shared_axis(unit, 1.0, lo, hi);
+            for (unit, decimals) in [(Unit::Celsius, 1), (Unit::Watt, 1), (Unit::Volt, 3)] {
+                let s = shared_axis(unit, 1.0, decimals, lo, hi);
                 if !(s.start <= lo + 1e-9 && s.end() >= hi - 1e-9) {
                     return Err(format!("{unit:?} {lo}..{hi}: {s:?}"));
                 }
@@ -1172,14 +1463,14 @@ mod tests {
     #[test]
     fn a_flat_absurd_range_gets_an_axis_of_some_height() {
         use perfy_model::units::Unit;
-        for (unit, v) in [
-            (Unit::Celsius, 1e30),
-            (Unit::Volt, -1e30),
-            (Unit::Celsius, f64::from(f32::MAX)),
-            (Unit::Hertz, 1e16),
-            (Unit::DecibelMilliwatt, -f64::from(f32::MAX)),
+        for (unit, decimals, v) in [
+            (Unit::Celsius, 1, 1e30),
+            (Unit::Volt, 3, -1e30),
+            (Unit::Celsius, 1, f64::from(f32::MAX)),
+            (Unit::Hertz, 2, 1e16),
+            (Unit::DecibelMilliwatt, 0, -f64::from(f32::MAX)),
         ] {
-            let s = shared_axis(unit, 1.0, v, v);
+            let s = shared_axis(unit, 1.0, decimals, v, v);
             assert!(
                 s.start.is_finite() && s.step.is_finite() && s.step > 0.0,
                 "{unit:?} {v}: {s:?}"
@@ -1227,12 +1518,12 @@ mod tests {
             Unit::Watt,
             Unit::Ratio,
         ];
-        for unit in units {
+        for (unit, decimals) in units.into_iter().flat_map(|u| [(u, 0), (u, 3)]) {
             for full in [1.0, 100.0, 0.0, -1.0, f64::NAN, f64::MAX] {
                 for lo in values {
                     for hi in values {
-                        let s = shared_axis(unit, full, lo, hi);
-                        let what = format!("{unit:?} {full} {lo}..{hi}: {s:?}");
+                        let s = shared_axis(unit, full, decimals, lo, hi);
+                        let what = format!("{unit:?} {decimals} {full} {lo}..{hi}: {s:?}");
                         assert!(
                             s.start.is_finite() && s.step.is_finite() && s.step > 0.0,
                             "{what}"
