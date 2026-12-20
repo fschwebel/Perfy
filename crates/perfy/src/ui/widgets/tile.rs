@@ -6,8 +6,10 @@
 //! through the returned response (Now scrolls to the tile's card, or opens the page `open` names).
 //!
 //! The last 5 minutes of the tile's series are its chart (UIR-25, TILE-AREA): one filled area through every sample of
-//! the window at its own time (no column, mean or maximum: a value drawn never changes, it only moves to the left),
-//! over the whole tile inside its stroke and behind its texts, with no line along its top, so that
+//! the window at its own time (no mean or maximum over a span of time: a value drawn never changes, it only moves to
+//! the left), drawn in pixel columns, each filled up to the line's highest point over its pixel, so that every sample's
+//! extreme and every one-sample peak is drawn at its height at every scale (item 509, BC-3341), over the whole tile
+//! inside its stroke and behind its texts, with no line along its top, so that
 //! the tile's height is the scale (a ratio's 100 % is the top of the tile; DEC-250, which replaces the band of 36
 //! points under the texts of DEC-177 (2)), in a low-contrast fill ([`fill_colour`], [`ALPHA_NEUTRAL`]) over which
 //! every text keeps 4.5:1. A gap in the samples breaks the area. The scale moves only in steps
@@ -290,10 +292,160 @@ pub fn chart_runs(
     runs
 }
 
-/// The filled area under `runs` (see [`chart_runs`]) down to the bottom of `rect`: a triangle pair per segment, filled
-/// with `colour(value share)`; the value is the one at the segment's higher end, so that a threshold colours what
-/// passes it. A run of one sample is a bar one point wide.
-fn chart_mesh(runs: &[Vec<Pos2>], rect: Rect, colour_at: impl Fn(f32) -> Color32) -> egui::Mesh {
+/// One column of a chart's area, one pixel wide (in points): from `x0` to `x1`, filled up to `top`, the highest point
+/// of the area over the column (the smallest y).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Column {
+    pub x0: f32,
+    pub x1: f32,
+    pub top: f32,
+}
+
+/// The most pixels a chart may span to be drawn in columns ([`chart_columns`]): far above any window, so that absurd
+/// coordinates give no column rather than a loop over them.
+const MAX_COLUMNS: i64 = 1 << 20;
+
+/// The pixel `x` (in points) lies in, for pixels `pixel` points wide: its index on the pixel grid; `None` for a
+/// coordinate or width that gives no index.
+fn pixel_of(x: f32, pixel: f32) -> Option<i64> {
+    let index = (f64::from(x) / f64::from(pixel)).floor();
+    (index.is_finite() && index.abs() < 1e15).then_some(index as i64)
+}
+
+/// The first and last pixel, `pixel` points wide, whose centres lie in `left..right` (points): the pixels a chart
+/// spanning `left..right` fills; `None` when no centre does, or for bounds that give no pixel index.
+fn pixels_inside(pixel: f32, (left, right): (f32, f32)) -> Option<(i64, i64)> {
+    if !(pixel.is_finite() && pixel > 0.0) {
+        return None;
+    }
+    let index = |x: f32| {
+        let i = (f64::from(x) / f64::from(pixel) - 0.5).ceil();
+        (i.is_finite() && i.abs() < 1e15).then_some(i as i64)
+    };
+    let (first, end) = (index(left)?, index(right)?);
+    let last = end.checked_sub(1)?;
+    (first <= last && last.saturating_sub(first) < MAX_COLUMNS).then_some((first, last))
+}
+
+/// The left edge of pixel `index`, points.
+fn pixel_edge(index: i64, pixel: f32) -> f32 {
+    (index as f64 * f64::from(pixel)) as f32
+}
+
+/// The area under `run` (the points of [`chart_runs`], left to right) as one column per pixel (`pixel` points wide:
+/// 1 / pixels per point) from the pixel of its first point to that of its last, over a chart spanning `area` (left and
+/// right, points): each column spans its whole pixel within the chart and is filled up to the line's highest point
+/// over the pixel, among the samples in it and where the line crosses the pixel's edges, so that every sample's extreme
+/// and every spike is drawn in its own pixel, wherever it falls in it (item 509, BC-3341). Only the pixels whose
+/// centres lie in the chart are filled; a sample in a pixel that the chart's edge cuts before its centre counts for
+/// the next pixel inside. A point that is not finite is left out (the line joins its neighbours). Empty for fewer
+/// than two finite points, points not left to right, a `pixel` that is not a positive finite width, or a chart over
+/// more than [`MAX_COLUMNS`] pixels.
+pub fn chart_columns(run: &[Pos2], pixel: f32, area: (f32, f32)) -> Vec<Column> {
+    let mut columns = Vec::new();
+    if let Some((first, last)) = pixels_inside(pixel, area) {
+        for_each_column(run, pixel, (first, last), |index, top| {
+            columns.push(Column {
+                x0: pixel_edge(index, pixel).max(area.0),
+                x1: pixel_edge(index.saturating_add(1), pixel).min(area.1),
+                top,
+            });
+        });
+    }
+    columns
+}
+
+/// Gives the pixel and the top of each column of [`chart_columns`] to `emit`, left to right, for the pixels `inside`
+/// the chart (the first and last whose centres lie in it); `false`, having given none, when the run is not drawn in
+/// columns.
+fn for_each_column(
+    run: &[Pos2],
+    pixel: f32,
+    (first, last): (i64, i64),
+    mut emit: impl FnMut(i64, f32),
+) -> bool {
+    let finite = |p: &&Pos2| p.x.is_finite() && p.y.is_finite();
+    // The checks first, so that a run drawn otherwise gives no column.
+    let mut points = 0usize;
+    let mut previous_x = f32::NEG_INFINITY;
+    for p in run.iter().filter(finite) {
+        if pixel_of(p.x, pixel).is_none() || p.x < previous_x {
+            return false;
+        }
+        previous_x = p.x;
+        points += 1;
+    }
+    if points < 2 {
+        return false;
+    }
+    // The pixel a part of the line is drawn in: its own while its centre is inside the chart, else the nearest inside.
+    let inside = |index: i64| index.clamp(first, last);
+    // The span of the line a column takes: its pixel, and beyond the chart's edge for the first and last pixel.
+    let span = |index: i64| {
+        let lo = if index <= first {
+            f32::NEG_INFINITY
+        } else {
+            pixel_edge(index, pixel)
+        };
+        let hi = if index >= last {
+            f32::INFINITY
+        } else {
+            pixel_edge(index.saturating_add(1), pixel)
+        };
+        (lo, hi)
+    };
+    let mut current: Option<(i64, f32)> = None;
+    let mut add = |index: i64, top: f32| match current.as_mut() {
+        Some((i, t)) if *i == index => *t = t.min(top),
+        _ => {
+            if let Some((i, t)) = current.replace((index, top)) {
+                emit(i, t);
+            }
+        }
+    };
+    let mut previous: Option<Pos2> = None;
+    for p in run.iter().filter(finite) {
+        if let Some(a) = previous {
+            let (Some(from), Some(to)) = (pixel_of(a.x, pixel), pixel_of(p.x, pixel)) else {
+                continue;
+            };
+            let width = p.x - a.x;
+            // The line's height at `x` on this segment (its highest end's when the segment is vertical).
+            let y_at = |x: f32| {
+                if width > 0.0 {
+                    a.y + (p.y - a.y) * ((x - a.x) / width).clamp(0.0, 1.0)
+                } else {
+                    a.y.min(p.y)
+                }
+            };
+            for index in inside(from)..=inside(to) {
+                let (lo, hi) = span(index);
+                let (x0, x1) = (lo.max(a.x), hi.min(p.x));
+                if x0 <= x1 {
+                    // A linear segment is highest at one end of its part in the column.
+                    add(index, y_at(x0).min(y_at(x1)));
+                }
+            }
+        }
+        previous = Some(*p);
+    }
+    if let Some((i, t)) = current {
+        emit(i, t);
+    }
+    true
+}
+
+/// The filled area under `runs` (see [`chart_runs`]) down to the bottom of `rect`, in pixels `pixel` points wide: one
+/// triangle pair per pixel column of the chart ([`chart_columns`], item 509), filled with `colour(value share)` of the
+/// column's top, so that a threshold colours what passes it; a pixel that two runs share (a gap narrower than a pixel)
+/// is one column. A run of one sample is a bar one point wide; a run whose points give no pixel (absurd coordinates)
+/// is drawn by its segments.
+fn chart_mesh(
+    runs: &[Vec<Pos2>],
+    rect: Rect,
+    pixel: f32,
+    colour_at: impl Fn(f32) -> Color32,
+) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
     let share = |y: f32| (rect.bottom() - y) / rect.height().max(f32::MIN_POSITIVE);
     let mut quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
@@ -310,18 +462,34 @@ fn chart_mesh(runs: &[Vec<Pos2>], rect: Rect, colour_at: impl Fn(f32) -> Color32
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base, base + 2, base + 3);
     };
+    let inside = pixels_inside(pixel, (rect.left(), rect.right()));
+    // The columns of every run, a pixel two runs share once.
+    let mut columns: Vec<(i64, f32)> = Vec::new();
     for run in runs {
         match run.as_slice() {
             [] => {}
             [only] => quad(only.x - 0.5, only.y, only.x + 0.5, only.y),
             run => {
-                for pair in run.windows(2) {
-                    if let [a, b] = pair {
-                        quad(a.x, a.y, b.x, b.y);
+                let in_columns = inside.is_some_and(|inside| {
+                    for_each_column(run, pixel, inside, |index, top| match columns.last_mut() {
+                        Some((i, t)) if *i == index => *t = t.min(top),
+                        _ => columns.push((index, top)),
+                    })
+                });
+                if !in_columns && inside.is_some() {
+                    for pair in run.windows(2) {
+                        if let [a, b] = pair {
+                            quad(a.x, a.y, b.x, b.y);
+                        }
                     }
                 }
             }
         }
+    }
+    for (index, top) in columns {
+        let x0 = pixel_edge(index, pixel).max(rect.left());
+        let x1 = pixel_edge(index.saturating_add(1), pixel).min(rect.right());
+        quad(x0, top, x1, top);
     }
     mesh
 }
@@ -608,7 +776,8 @@ impl Pending {
             });
             fill_colour(visuals, level, chart.stale)
         };
-        let shapes = vec![Shape::mesh(chart_mesh(&runs, area, colour_at))];
+        let pixel = 1.0 / ui.ctx().pixels_per_point();
+        let shapes = vec![Shape::mesh(chart_mesh(&runs, area, pixel, colour_at))];
         // DEC-250: no line along the top of the fill: behind the texts it crossed them where the values jump (the
         // network's, the drives'); the fill alone keeps every text at 4.5:1.
         ui.painter().set(self.chart_slot, Shape::Vec(shapes));
@@ -1239,16 +1408,337 @@ mod tests {
         assert!(chart_runs(&points, (0, 2 * SECOND), (-1e300, 1e300), area()).len() == 1);
     }
 
-    /// The area, as a mesh: two triangles under each segment, inside the rectangle given, and an area with nothing in
-    /// it has no triangle.
+    /// The area, as a mesh: two triangles under each pixel column, inside the rectangle given, never more columns than
+    /// the chart has pixels, and an area with nothing in it has no triangle.
     #[test]
     fn the_mesh_stays_inside_its_rectangle() {
         let points = bursty(0, 600);
         let runs = chart_runs(&points, (0, 900 * SECOND), (0.0, 100.0), area());
-        let mesh = chart_mesh(&runs, area(), |_| Color32::WHITE);
-        assert_eq!(mesh.indices.len(), 6 * (points.len() - 1));
         let inside = area().expand(1e-3);
-        assert!(mesh.vertices.iter().all(|v| inside.contains(v.pos)));
-        assert!(chart_mesh(&[], area(), |_| Color32::WHITE).is_empty());
+        for pixel in [0.1, 0.5, 1.0, 2.0] {
+            let mesh = chart_mesh(&runs, area(), pixel, |_| Color32::WHITE);
+            let pixels = (area().width() / pixel).ceil() as usize + 1;
+            assert!(
+                mesh.indices.len() <= 6 * pixels,
+                "{pixel}: {}",
+                mesh.indices.len()
+            );
+            assert!(
+                mesh.vertices.iter().all(|v| inside.contains(v.pos)),
+                "{pixel}"
+            );
+        }
+        assert!(chart_mesh(&[], area(), 1.0, |_| Color32::WHITE).is_empty());
+    }
+
+    /// The highest point of the line through `run` over `[x0, x1]`: at a sample inside or where the line crosses an
+    /// edge, found by walking every segment; infinity where the run does not reach.
+    fn line_top(run: &[Pos2], x0: f32, x1: f32) -> f32 {
+        let mut top = f32::INFINITY;
+        for pair in run.windows(2) {
+            let [a, b] = pair else { continue };
+            let (lo, hi) = (a.x.max(x0), b.x.min(x1));
+            if lo > hi {
+                continue;
+            }
+            let y = |x: f32| {
+                if b.x > a.x {
+                    a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x))
+                } else {
+                    a.y.min(b.y)
+                }
+            };
+            top = top.min(y(lo)).min(y(hi));
+        }
+        top
+    }
+
+    /// A run of `n` points over `width` points from x = 10.3, deterministic, with a one-sample spike every 37 samples,
+    /// most of them between two pixel centres.
+    fn dense(n: usize, width: f32) -> Vec<Pos2> {
+        (0..n)
+            .map(|i| {
+                let x = 10.3 + width * i as f32 / (n - 1) as f32;
+                let y = if i % 37 == 5 {
+                    25.0
+                } else {
+                    90.0 + ((i * 7919) % 13) as f32
+                };
+                Pos2::new(x, y)
+            })
+            .collect()
+    }
+
+    /// The y of the highest pixel centre of pixel column `n` (pixels `pixel` points wide) that `mesh` covers, as the
+    /// window draws it (egui gives a mesh to the GPU as it is, without feathering, and the window has no
+    /// multisampling: a pixel is filled when its centre lies in a triangle); `None` when it covers none.
+    fn drawn_top(mesh: &egui::Mesh, n: i64, pixel: f32) -> Option<f32> {
+        let cx = (n as f32 + 0.5) * pixel;
+        let mut best: Option<f32> = None;
+        for tri in mesh.indices.chunks(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize].pos);
+            let (min_x, max_x) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+            if !(min_x <= cx && cx < max_x) {
+                continue;
+            }
+            // Where the vertical line through the centres crosses the triangle's edges.
+            let mut ys: Vec<f32> = Vec::new();
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (lo, hi) = (p.x.min(q.x), p.x.max(q.x));
+                if lo <= cx && cx <= hi {
+                    if q.x == p.x {
+                        ys.extend([p.y, q.y]);
+                    } else {
+                        ys.push(p.y + (q.y - p.y) * (cx - p.x) / (q.x - p.x));
+                    }
+                }
+            }
+            let (Some(lo), Some(hi)) = (
+                ys.iter().copied().reduce(f32::min),
+                ys.iter().copied().reduce(f32::max),
+            ) else {
+                continue;
+            };
+            // The highest row whose centre lies in `lo..=hi`.
+            let row = (lo / pixel - 0.5).ceil();
+            let y = (row + 0.5) * pixel;
+            if y <= hi {
+                best = Some(best.map_or(y, |b| b.min(y)));
+            }
+        }
+        best
+    }
+
+    /// The pixel columns `pixel` points wide whose centres lie in `rect`'s width.
+    fn pixel_columns(rect: Rect, pixel: f32) -> std::ops::RangeInclusive<i64> {
+        let (first, last) = pixels_inside(pixel, (rect.left(), rect.right())).unwrap_or((1, 0));
+        first..=last
+    }
+
+    /// A tile's 5 minutes (301 one-second samples) at 10 % with one sample at 100 %, in a chart of the default window's
+    /// width (248 points, 160 high) whose left edge is `phase` of a pixel off the pixel grid: the drawn pixels.
+    fn spike_chart(
+        spike: usize,
+        gap_after: bool,
+        pixel: f32,
+        phase: f32,
+    ) -> (Vec<Vec<Pos2>>, Rect) {
+        let rect = Rect::from_min_size(Pos2::new(225.0 + phase * pixel, 20.0), vec2(248.25, 160.0));
+        let points: Vec<(i64, f64)> = (0..=300)
+            .filter(|s| !(gap_after && (spike + 1..spike + 5).contains(s)))
+            .map(|s| (s as i64 * SECOND, if s == spike { 100.0 } else { 10.0 }))
+            .collect();
+        let runs = chart_runs(&points, (0, 300 * SECOND), (0.0, 100.0), rect);
+        (runs, rect)
+    }
+
+    /// Item 509, BC-3341: a one-sample peak fills its own pixel column up to its height, wherever it falls in the
+    /// pixel, at 100, 125, 150 and 200 % (charts of 248 to 497 pixels for 300 segments, denser and sparser than the
+    /// pixels), in the middle of the chart, as its newest sample at the right edge, and before a gap. Drawn by segments,
+    /// the pixel showed the line at its centre, up to about 87 pixels below a 160-point peak.
+    #[test]
+    fn a_one_sample_peak_fills_its_pixel_up_to_its_height_at_every_scale() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let pixel = 1.0 / scale;
+            for phase in [0.0, 0.13, 0.37, 0.5, 0.71, 0.93] {
+                for (spike, gap) in [
+                    (37, false),
+                    (150, false),
+                    (151, false),
+                    (300, false),
+                    (200, true),
+                ] {
+                    let (runs, rect) = spike_chart(spike, gap, pixel, phase);
+                    let mesh = chart_mesh(&runs, rect, pixel, |_| Color32::WHITE);
+                    let at = runs
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .find(|p| (p.y - rect.top()).abs() < 1e-3)
+                        .unwrap_or_else(|| panic!("the peak is a point of the runs"));
+                    let columns = pixel_columns(rect, pixel);
+                    let n = pixel_of(at.x, pixel)
+                        .unwrap_or(0)
+                        .clamp(*columns.start(), *columns.end());
+                    let top = drawn_top(&mesh, n, pixel);
+                    assert!(
+                        top.is_some_and(|y| y <= at.y + pixel),
+                        "{scale} phase {phase} spike {spike} gap {gap}: pixel {n} drawn from {top:?}, the peak at {}",
+                        at.y
+                    );
+                }
+            }
+        }
+    }
+
+    /// Item 509: every pixel column of a run is filled, at pixel centres, up to the highest point of the line over its
+    /// pixel, within a pixel, and none above it, for a run denser and one sparser than the pixels, at four scales; a
+    /// column that drew nothing (no width) fails.
+    #[test]
+    fn every_pixel_of_a_run_is_filled_up_to_the_line_over_it() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), vec2(100.0, 90.0));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let pixel = 1.0 / scale;
+            for run in [dense(1200, 99.0), dense(45, 99.0)] {
+                let mesh = chart_mesh(std::slice::from_ref(&run), rect, pixel, |_| Color32::WHITE);
+                let (first, last) = (run[0].x, run[run.len() - 1].x);
+                for n in pixel_columns(rect, pixel) {
+                    let (x0, x1) = (n as f32 * pixel, (n + 1) as f32 * pixel);
+                    if x1 <= first || x0 > last {
+                        assert_eq!(
+                            drawn_top(&mesh, n, pixel),
+                            None,
+                            "{scale}: pixel {n} outside the run"
+                        );
+                        continue;
+                    }
+                    let want = line_top(&run, x0, x1);
+                    let top = drawn_top(&mesh, n, pixel);
+                    assert!(
+                        top.is_some_and(|y| y >= want - 1e-3 && y <= want + pixel),
+                        "{scale}: pixel {n} drawn from {top:?}, the line's top over it {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Item 509: the columns of a run span whole pixels, contiguous from the pixel of its first point to that of its
+    /// last, each as high as the line over its pixel; at most one per pixel of the chart.
+    #[test]
+    fn a_column_per_pixel_keeps_every_extreme_of_the_line() {
+        for scale in [1.0_f32, 1.5] {
+            let pixel = 1.0 / scale;
+            let run = dense(1200, 99.0);
+            let area = (10.0, 110.0);
+            let columns = chart_columns(&run, pixel, area);
+            assert!(
+                columns.len() as f32 <= 100.0 * scale + 1.0,
+                "{} columns",
+                columns.len()
+            );
+            for c in &columns {
+                assert!(c.x1 - c.x0 <= pixel + 1e-4, "{c:?} wider than a pixel");
+                let want = line_top(&run, c.x0, c.x1);
+                assert!(
+                    (c.top - want).abs() < 1e-3,
+                    "{c:?}: the line's top is {want}"
+                );
+            }
+            assert!(columns.windows(2).all(|w| (w[0].x1 - w[1].x0).abs() < 1e-4));
+            let edge = |x: f32| (x / pixel).floor() * pixel;
+            assert!(
+                (columns[0].x0 - edge(run[0].x)).abs() < 1e-4,
+                "the first pixel whole"
+            );
+            let end = edge(run[run.len() - 1].x) + pixel;
+            assert!(
+                (columns[columns.len() - 1].x1 - end).abs() < 1e-4,
+                "the last pixel whole"
+            );
+            for p in run.iter().filter(|p| p.y == 25.0) {
+                let c = columns
+                    .iter()
+                    .find(|c| p.x >= c.x0 && p.x < c.x1)
+                    .unwrap_or_else(|| panic!("{p:?} has no column"));
+                assert_eq!(c.top, 25.0, "the spike at {p:?}");
+            }
+        }
+    }
+
+    /// Item 509: one sample is a bar one point wide; no sample, no area; a pixel two runs share is one column.
+    #[test]
+    fn one_sample_is_a_bar_and_two_runs_share_a_pixel_once() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), vec2(100.0, 90.0));
+        let white = |_: f32| Color32::WHITE;
+        let one = chart_mesh(&[vec![Pos2::new(40.0, 50.0)]], rect, 1.0, white);
+        assert_eq!(one.indices.len(), 6);
+        let xs: Vec<f32> = one.vertices.iter().map(|v| v.pos.x).collect();
+        assert_eq!(xs.iter().copied().fold(f32::INFINITY, f32::min), 39.5);
+        assert_eq!(xs.iter().copied().fold(f32::NEG_INFINITY, f32::max), 40.5);
+        assert!(chart_mesh(&[Vec::new()], rect, 1.0, white).is_empty());
+        assert!(chart_mesh(&[], rect, 1.0, white).is_empty());
+        let runs = [
+            vec![Pos2::new(20.2, 50.0), Pos2::new(30.3, 50.0)],
+            vec![Pos2::new(30.6, 40.0), Pos2::new(35.0, 40.0)],
+        ];
+        let mesh = chart_mesh(&runs, rect, 1.0, white);
+        // Pixels 20 to 35: 16 columns, pixel 30 once, as high as the second run.
+        assert_eq!(mesh.indices.len(), 6 * 16);
+        assert_eq!(drawn_top(&mesh, 30, 1.0), Some(40.5));
+    }
+
+    /// Item 509, AGENTS.md section 15: samples that are not finite, huge or out of the range give columns inside the
+    /// chart (a huge value at its top edge, the others left out as gaps); absurd points or pixel widths give no column
+    /// and no panic, and the mesh falls back to its segments.
+    #[test]
+    fn absurd_values_give_columns_inside_the_chart_or_none() {
+        let range = (0.0, 100.0);
+        let window = (0, 300 * SECOND);
+        let mut points: Vec<(i64, f64)> = (0..300).map(|s| (s * SECOND, 40.0)).collect();
+        for (i, v) in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e300,
+            -1e300,
+            f64::MAX,
+            f64::MIN,
+            5e-324,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            points[20 + 30 * i].1 = v;
+        }
+        let runs = chart_runs(&points, window, range, area());
+        let inside = area().expand(1e-3);
+        for pixel in [1.5, 1.0, 0.5] {
+            let mesh = chart_mesh(&runs, area(), pixel, |_| Color32::WHITE);
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.pos.is_finite() && inside.contains(v.pos)),
+                "{pixel}"
+            );
+            let top = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos.y)
+                .fold(f32::INFINITY, f32::min);
+            assert_eq!(
+                top,
+                area().top(),
+                "{pixel}: 1e300 and f64::MAX are drawn at the top"
+            );
+            for run in &runs {
+                for c in chart_columns(run, pixel, (area().left(), area().right())) {
+                    assert!(c.top.is_finite() && c.top >= area().top() && c.top <= area().bottom());
+                }
+            }
+        }
+        let wide = (0.0, 10.0);
+        let nan = [
+            Pos2::new(1.0, 5.0),
+            Pos2::new(f32::NAN, 1.0),
+            Pos2::new(3.0, 5.0),
+        ];
+        assert!(chart_columns(&nan, 1.0, wide).iter().all(|c| c.top == 5.0));
+        for pixel in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                chart_columns(&dense(100, 10.0), pixel, wide).is_empty(),
+                "{pixel}"
+            );
+        }
+        let far = [Pos2::new(0.0, 5.0), Pos2::new(1e30, 5.0)];
+        assert!(chart_columns(&far, 1.0, wide).is_empty());
+        assert!(
+            chart_columns(&far, 1.0, (0.0, 1e30)).is_empty(),
+            "a chart of 1e30 pixels"
+        );
+        let backwards = [Pos2::new(5.0, 5.0), Pos2::new(1.0, 5.0)];
+        assert!(chart_columns(&backwards, 1.0, wide).is_empty());
+        let mesh = chart_mesh(&[far.to_vec()], area(), 1.0, |_| Color32::WHITE);
+        assert_eq!(mesh.indices.len(), 6, "drawn by its segment");
     }
 }

@@ -348,10 +348,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Tests: `ui_tiles`.
   The chart (TILE-AREA, UIR-25; decided 2026-10-15, its place and line DEC-177 (2)): one filled area
   through every sample of the last 5 minutes at its own time (x is the sample's place in the window, y its place in
-  the range; no column, mean or maximum is computed, so a drawn value never changes and only moves to the left as
-  time passes), over the whole tile inside its stroke, behind the title, value, secondary lines and bar, so that the
-  tile's height is the scale (a ratio's 100 % is the top of the tile; DEC-250, which replaced the band of 36 points
-  under the texts of DEC-177 (2); test `every_text_of_a_tile_lies_on_its_chart`). No line runs along the top of the
+  the range; no mean or maximum over a span of time is computed, so a drawn value never changes and only moves to the
+  left as time passes). It is drawn in pixel columns (item 509, `tile::chart_columns`, BC-3341): each pixel whose
+  centre lies in the chart, from the pixel of a run's first sample to that of its last, is filled up to the highest
+  point of the line over that pixel, so that every sample's extreme and every one-sample peak is drawn at its height
+  at every scale and wherever it falls in its pixel (drawn by segments, a pixel showed the line at its centre: a peak
+  between two centres was drawn up to half its height too low); a sample in a pixel the chart's edge cuts before its
+  centre counts for the next pixel inside. The area lies over the whole tile inside its stroke, behind the title,
+  value, secondary lines and bar, so that the tile's height is the scale (a ratio's 100 % is the top of the tile;
+  DEC-250, which replaced the band of 36 points under the texts of DEC-177 (2); test
+  `every_text_of_a_tile_lies_on_its_chart`). No line runs along the top of the
   fill: behind the texts it crossed them where the values jump; the fill alone keeps every text at 4.5:1
   (`the_chart_keeps_every_text_readable`). It covers exactly the last 5
   minutes (`tile::CHART_SPAN_US`, TILE-SPAN; decided 2026-10-15), 300 one-second samples across the tile's width,
