@@ -784,8 +784,9 @@ the devices line `devices io=D592@<base> ccd=<1-8> dimm=...` (`pawnio-devices`; 
 addresses unverified), or `ccd=?` (the PCI bus contended at the helper's start) with a temperature of at least one
 CCD in the Running data, or `ccd=unchecked` with a Tctl value in the Running data (item 342; `ccd=0`, a checked
 layout whose CCD registers gave nothing, still fails), the detail saying which way it passed (DEC-118); a value in each of the six groups (`pawnio-values`); at most 10 % of the board lines
-contended (`pawnio-contended`; with a contended line its detail adds that another tool may hold the same bus,
-HWiNFO or a board vendor's utility: the bus mutexes are observed by name only, so the holder is not known); Tctl and the CCDs
+contended (`pawnio-contended`; with a contended line its detail adds, without naming a tool, that another
+hardware monitoring tool may have held the same bus, and asks to close every other one, board vendor utilities and
+their background services included, then to run the batch again: the bus mutexes are observed by name only, so the holder is not known); Tctl and the CCDs
 20 to 100 °C, DIMMs 15 to 90 °C, +12 V, +5 V and +3.3 V within 10 % and Vcore 0.2 to 1.7 V, every value of the run
 (its minimum and maximum), with the Tctl, at least one DIMM and the Super I/O rails of the helper's board layout
 rows required: +12 V, +5 V, Vcore and +3.3 V on the MSI 800-series layout (also when the helper stated none),

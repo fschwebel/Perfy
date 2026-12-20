@@ -9863,15 +9863,15 @@ function Get-PerfyPawnioContendedDetail {
     <#
     .SYNOPSIS
     The detail of the pawnio-contended step: '<n> of <total> board lines contended', and, when a line was
-    contended, that another tool may hold the same bus. The bus mutexes are observed by name only
-    (Get-PerfyMutexState: existence and DACL), so the holder is not known; HWiNFO and MSI Center take the same
-    Global\Access_* mutexes and poll the same chip. The criterion (at most 10 %) is unchanged. Pure.
+    contended, that another hardware monitoring tool may have held the same bus. The bus mutexes are observed by
+    name only (Get-PerfyMutexState: existence and DACL), so the holder is not known; many hardware monitoring tools
+    and board vendor utilities take the same Global\Access_* mutexes and poll the same chip. The criterion (at most 10 %) is unchanged. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][int]$Contended, [Parameter(Mandatory)][int]$Total)
     $detail = [string]$Contended + ' of ' + [string]$Total + ' board lines contended'
-    if ($Contended -gt 0) { $detail += '; another tool may hold the same bus (HWiNFO, MSI Center): close them for this check' }
+    if ($Contended -gt 0) { $detail += '; another hardware monitoring tool may have held the same bus: close every other hardware monitoring tool, including board vendor utilities and their background services, then run the batch again' }
     return $detail
 }
 

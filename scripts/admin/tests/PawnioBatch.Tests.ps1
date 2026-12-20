@@ -193,9 +193,9 @@ try {
     }
     $check = Get-PerfyPawnioDeviceCheck -Summary (ConvertFrom-PerfyPawnioConsole -Text '')
     Assert-That ((-not $check.ok) -and ($check.detail -ceq 'no devices line')) ('no devices line fails: ' + $check.detail)
-    # A contended line names the likely holder (the mutexes are observed by name only); none, no hint.
+    # A contended line adds a hint without naming a holder (the mutexes are observed by name only); none, no hint.
     $hint = Get-PerfyPawnioContendedDetail -Contended 11 -Total 66
-    Assert-That ($hint -ceq '11 of 66 board lines contended; another tool may hold the same bus (HWiNFO, MSI Center): close them for this check') ('the contended detail: ' + $hint)
+    Assert-That ($hint -ceq '11 of 66 board lines contended; another hardware monitoring tool may have held the same bus: close every other hardware monitoring tool, including board vendor utilities and their background services, then run the batch again') ('the contended detail: ' + $hint)
     Assert-That ((Get-PerfyPawnioContendedDetail -Contended 0 -Total 66) -ceq '0 of 66 board lines contended') 'no hint without a contended line'
     $tctlValues = @($summary.values['CpuTemperature'][0])
     Assert-That (($tctlValues.Count -eq 2) -and ($tctlValues[0] -eq 48.5) -and ($tctlValues[1] -eq 50)) 'values are kept in order'
