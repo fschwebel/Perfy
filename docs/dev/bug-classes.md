@@ -1986,26 +1986,42 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   of `perfy-store` that issues more than one SELECT for one answer (`reader`, `query`, `proc_query`,
   `label_rollup::load`, `stats`, `inventory`); for each, whether all of its reads run in one transaction of the
   connection, and who can commit between them. For the shared open block, every change of stage rows:
-  `rg -n "DELETE FROM stage|UPDATE stage|Origin::Stage" crates` and the generic blob rewrite of
-  `migrate.rs` (`UPDATE {table} SET {column}`, which includes `stage.data`); each must either be the seal's
-  deletion of covered rows or increment the writer epoch in its transaction. Currently `DELETE FROM stage` is only in
-  `Writer::seal_inner`, `Origin::Stage` only in `Writer::resume`'s quarantine, and `migrate::migrate` runs under
-  `perfy.lock`.
+  `rg -n "INSERT INTO stage|DELETE FROM stage|UPDATE stage|Origin::Stage" crates` and the generic blob rewrite of
+  `migrate.rs` (`UPDATE {table} SET {column}`, which includes `stage.data`). Each must be one of four kinds: a stage
+  insert that takes SQLite's own id (`Writer::stage_inner`); the seal's deletion of the rows the marks then cover, in
+  the transaction that raises a mark (`Writer::seal_inner`); a rewrite that keeps the row's groups, ticks and samples
+  (`migrate::rewrite_pass`, which `Writer::continue_rewrite` also runs inside a live writer); or a change that
+  increments the writer epoch in its transaction (`Writer::resume`; `quarantine::move_row` for a stage row, called by
+  `Writer::resume`, `Writer::quarantine` and `migrate::rewrite_pass`). `migrate::migrate` runs under `perfy.lock`.
 - **Prevention**: a read-only view holds one read transaction for its whole life (`StoreView::open` begins it and
   reads once to take the snapshot); views are opened per request and dropped promptly, so the snapshot does not
   hold back WAL checkpoints. A cache shared between snapshots is validated against each snapshot
-  (`shared_open::plan`: marks, stage index keys, writer epoch `job_state` `writer/epoch`) and reused only within one
-  writer epoch (`quarantine::move_row` and `resume` increment it).
+  (`shared_open::plan`: the writer epoch `job_state` `writer/epoch`, the sealed-until marks, the largest stage row id,
+  and per sample group the last row whose replay restored ticks of the group) and reused only within one writer
+  epoch (`quarantine::move_row` and `resume` increment it); a stage row above the snapshot's largest id is counted as
+  skipped. A change of stage rows by another program within one epoch is not detected (`shared_open.rs` module
+  documentation, item 505).
 - **Regression test**: `perfy-store` `view::tests::a_seal_during_the_life_of_a_view_is_not_seen_twice`,
   `view::tests::a_seal_during_the_life_of_a_shared_view_is_not_seen_twice`,
   `shared_open::tests::shared_reads_equal_a_rebuild_of_the_same_snapshot`,
-  `shared_open::tests::stage_rows_changed_outside_the_seal_are_rebuilt`,
-  `shared_open::tests::the_writer_epoch_moves_at_each_start_and_stage_quarantine`, default tier.
+  `shared_open::tests::stage_rows_changed_with_a_new_writer_epoch_are_rebuilt` (was
+  `stage_rows_changed_outside_the_seal_are_rebuilt`),
+  `shared_open::tests::the_writer_epoch_moves_at_each_start_and_stage_quarantine`, and since item 505 the
+  `shared_open::tests` `a_blob_rewrite_keeps_the_version_equal_to_a_replay`,
+  `a_change_by_another_program_is_seen_at_the_next_writer_start`,
+  `a_row_numbered_like_a_deleted_one_after_a_kept_row_is_replayed`,
+  `a_seal_after_the_last_uncovered_row_was_deleted_gives_a_rebuild`,
+  `a_snapshot_from_before_a_group_was_registered_keeps_the_newer_version`,
+  `a_snapshot_from_before_a_seal_keeps_the_newer_version`, `a_group_registered_between_two_requests_extends_the_version`
+  and `a_row_committed_after_the_snapshots_reads_is_skipped_and_not_kept`, default tier.
 - **Instances**:
   - BC-99 2026-10-05: `StoreView` (one read transaction from `open` to drop); every collector user holds one
     short-lived view per answer.
   - R8-F02 2026-10-06: the shared open block relied on the writer deleting stage rows only through the seal; writer
     epoch added (V5.14).
+  - item 505, 2026-12-20 (R505): the shared open block no longer reads the stage index; its validation rests on the
+    four kinds of change above, and the search now lists the stage insert and the blob rewrite, which the writer runs
+    within one epoch (the online rewrite came with ed6e5df0, 2026-10-13, and never incremented the epoch).
 
 ### BC-100 Integration commit made before the combined tree was gated
 
@@ -6942,6 +6958,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `RANGE_CAPPED_SQL`, `last_recording_change`, `stats::tier_span`) (fixed: bounded reads through `event_ts`);
   R476-B2: the Inventory request counted every snapshot row every 5 s (fixed: one row). Search:
   `rg -n "kind (=|<>|IN)" crates/perfy-store/src`.
+- item 505, 2026-12-20 (F5 of the performance hunt): every store request read the whole stage index of the open block
+  (`shared_open::Snapshot::read`), whose rows of the groups sealed daily stay until 00:00 UTC: a median of 11-57 ms per
+  request at 19:55 UTC (14,340 rows) against 0.4-2.6 ms at 01:00 (`perfy-store`
+  `bench_tests::slow_bench_shared_open_block_late_in_the_day`, three runs each) (fixed: the epoch, the marks and the
+  largest stage row id decide "same" and "extend"; 0.06-0.99 ms measured at every hour). Variant: a table emptied once
+  a day makes the cost depend on the UTC hour, so a bench of a few hours of one group misses it. Search:
+  `rg -n "FROM stage" crates --glob '!**/*tests*'`; left: the writer's start (once) and the totals scan (kept 10
+  minutes).
 
 ### BC-990 Stress-test seconds counted as normal use by a purchase rule
 
@@ -17093,8 +17117,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the program), the Advice evidence label `GPU memory user (PID)`.
 - **Prevention**: IDs are named through `Local::image_names` (`ui::gpu_users`); the fallback reads `process <id>`,
   never a bare number.
-- **Regression test**: `ui_gpu_users` (names, the unresolved fallback, the failing read); perfy-win `nt`
-  `os_image_names_name_the_wanted_processes_and_leave_the_others_out`.
+- **Regression test**: `ui_gpu_users` (names, the unresolved fallback, the failing read); `perfy`
+  `ui::local::tests::os_the_window_names_its_own_process_and_a_child_it_starts`,
+  `ui::local::tests::os_an_id_that_names_no_process_is_left_out` and the `ui::gpu_users::tests` (since item 508; the
+  perfy-win class-5 test went with `nt::image_names`, which no longer has a caller).
 - **Instances**: 2026-11-25 (item 434): the GPU panel (fixed). Open: the AI card's `(PID n)` fallback, the Advice
   evidence label.
 
@@ -17891,3 +17917,49 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (`broker_client::MAX_BACKOFF`); the store writer's timed pass runs late after a resume, but any command wakes
     the writer, which then runs the overdue pass; nothing waits for the relabel worker's pace; the sampling lanes
     re-check within 5 s and wake at a resume.
+
+### BC-3320 A strict comparison with the smallest value used as "no lower bound"
+
+- **Class**: a scan from the start is written as `key > i64::MIN` (or a cursor starts at `i64::MIN` and asks for the
+  rows after it), which leaves out a row whose key is `i64::MIN`. SQLite never numbers a row so on its own (an
+  `INTEGER PRIMARY KEY` starts at 1, then takes the largest id plus one, or random positive ids after `i64::MAX`), but
+  an explicit insert can, so a reader that must equal a full read of the table differs on such a file.
+- **Seen in**: item 505, 2026-12-20: found while rewriting `shared_open::extend`, whose rebuild read `WHERE id > ?1`
+  with `i64::MIN` for every row, so the shared open block left out a stage row numbered `i64::MIN` that
+  `reader::open_block_from_stage` replays (BC-99 equality); review R505 confirmed the same pattern in
+  `migrate::rewrite_pass` (505-correctness-4, 505-robustness-5, 505-tests-7).
+- **Search**: `rg -n "i64::MIN" crates --glob '!**/*tests*'`; for each value used as a bound, whether the comparison is
+  strict and whether a key can hold the bound; the same for `i64::MAX` with `<`. Inclusive time bounds
+  (`block_start >= ?1`) and marks compared with `<` are not instances (checked in R505: jobs.rs, label_rollup.rs,
+  proc_jobs.rs, query.rs, inventory.rs, writer.rs).
+- **Prevention**: no bound when there is none (a statement without the `WHERE`), or a start state that is not a key
+  value (`Option`); a saved position keeps the value older builds wrote for "not started".
+- **Regression test**: `perfy-store` `shared_open::tests::a_rebuild_replays_the_row_numbered_with_the_smallest_id`,
+  `migrate::tests::the_rewrite_reaches_the_row_numbered_with_the_smallest_id` and `saved_positions_keep_their_meaning`
+  (each fails with the strict bound), `a_restart_after_the_row_numbered_with_the_smallest_id_rewrites_it_once`.
+- **Instances**:
+  - item 505, 2026-12-20: `shared_open::extend` (fixed: the rebuild reads every row without a bound).
+  - item 505, 2026-12-20 (R505): `migrate::rewrite_pass`, whose cursor started each table at `i64::MIN` with
+    `WHERE id > ?1`, so a row numbered `i64::MIN` kept its older blob while the rewrite set its done mark (fixed: the
+    cursor's last id is an `Option` and a table not started is read without a bound; the saved positions keep their
+    values, `i64::MIN` a table not started and `i64::MAX` a table done; a row numbered `i64::MIN` scanned last is
+    saved as the table's start, so a restart reads that one row again and writes nothing).
+
+### BC-3340 A lookup by process ID that ignores the ID's two low bits
+
+- **Class**: Windows looks a process ID up in a handle table that ignores the value's two low bits:
+  `NtQuerySystemInformation` class 88 (`perfy_win::nt::process_image_name`) and `OpenProcess` answer 2329, 2330 or
+  2331 with process 2328. A lookup of an ID taken from data (a series value, a stored record, a file, the wire) rather
+  than from the operating system names or opens another process; a class-5 snapshot matched IDs exactly.
+- **Seen in**: item 508, 2026-12-20, before its commit: on the development PC class 88 answered IDs 5 to 7 as the
+  System process (4), and the test process's ID plus 1 to 3 with its own image path.
+- **Search**: `rg -n "process_image_name|OpenProcess\(" crates`, then for each call where its ID comes from: the
+  operating system (a pipe client, the foreground window, the window list, a snapshot, a child) is safe; data is not.
+- **Prevention**: an ID from data that is not a multiple of 4 is not looked up (`gpu_users::names_of`); the comment
+  of `process_image_name` states the aliasing.
+- **Regression test**: `perfy` `ui::local::tests::os_an_id_beside_a_running_process_does_not_name_it` (fails without
+  the guard), `ui::gpu_users::tests::the_system_process_and_ids_that_are_no_process_ids_are_not_looked_up`.
+- **Instances**:
+  - item 508, 2026-12-20: the window's GPU memory users (guarded before the commit). Checked and safe:
+    `ipc::agent_session` (pipe client), `gamestore::packaged` (foreground window), `window::find_peer_windows` and
+    `token::open_process_query` (window list), `rstmgr` (tests only), `perfy-probe` (class-5 snapshot).
