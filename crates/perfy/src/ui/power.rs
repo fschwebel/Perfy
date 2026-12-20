@@ -321,75 +321,303 @@ pub fn ring(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, f64)> {
 /// processors the other processors' package power held at that tick is added ([`cpu_power`], #185). The other inputs
 /// are the nearest sample within [`MATCH_US`]; ticks without an estimate are left out.
 pub fn ring_estimates(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, Estimate)> {
-    let ring_of = |id: Option<SeriesId>| -> Points {
-        id.and_then(|id| model.live.get(&id))
-            .map(|l| l.ring.iter().copied().collect())
-            .unwrap_or_default()
-    };
-    let cpus: Vec<(Points, Option<i64>)> = s
-        .cpu
-        .iter()
-        .map(|id| {
-            let period = model.live.get(id).and_then(|l| l.period_us);
-            (ring_of(Some(*id)), period)
-        })
-        .collect();
-    // #185: the package power of the other processors, added at each tick.
-    let more: Vec<(u16, Points, Option<i64>)> = s
-        .more_cpus
-        .iter()
-        .map(|(p, id)| {
-            let period = model.live.get(id).and_then(|l| l.period_us);
-            (*p, ring_of(Some(*id)), period)
-        })
-        .collect();
-    let mut ticks: Vec<i64> = cpus
-        .iter()
-        .map(|(r, _)| r)
-        .chain(more.iter().map(|(_, r, _)| r))
-        .flat_map(|r| r.iter().map(|(t, _)| *t))
-        .collect();
-    ticks.sort_unstable();
-    let mut kept: Vec<i64> = Vec::with_capacity(ticks.len());
-    for t in ticks {
-        if kept
-            .last()
-            .is_none_or(|last| t.saturating_sub(*last) > SAME_TICK_US)
-        {
-            kept.push(t);
+    let rings = Rings::read(model, s);
+    rings
+        .ticks()
+        .into_iter()
+        .filter_map(|t| rings.estimate(psu, s, t).map(|e| (t, e)))
+        .collect()
+}
+
+/// The live rings an estimate of the power rings reads ([`ring_estimates`]), as read from the model.
+#[derive(Debug, Clone)]
+struct Rings {
+    /// The first processor's CPU power series, preferred first, with their periods.
+    cpus: Vec<(Points, Option<i64>)>,
+    /// #185: the package power of the other processors, with their package numbers and periods.
+    more: Vec<(u16, Points, Option<i64>)>,
+    cpu_loads: Vec<(Points, usize)>,
+    /// Each card's board power and load.
+    cards: Vec<(Points, Points)>,
+}
+
+impl Rings {
+    fn read(model: &Model, s: &Sources) -> Rings {
+        let ring_of = |id: Option<SeriesId>| -> Points {
+            id.and_then(|id| model.live.get(&id))
+                .map(|l| l.ring.iter().copied().collect())
+                .unwrap_or_default()
+        };
+        let period = |id: &SeriesId| model.live.get(id).and_then(|l| l.period_us);
+        Rings {
+            cpus: s
+                .cpu
+                .iter()
+                .map(|id| (ring_of(Some(*id)), period(id)))
+                .collect(),
+            more: s
+                .more_cpus
+                .iter()
+                .map(|(p, id)| (*p, ring_of(Some(*id)), period(id)))
+                .collect(),
+            cpu_loads: s
+                .cpu_loads
+                .iter()
+                .map(|(id, w)| (ring_of(Some(*id)), *w))
+                .collect(),
+            cards: s
+                .cards
+                .iter()
+                .map(|c| (ring_of(c.power), ring_of(c.load)))
+                .collect(),
         }
     }
-    let cpu_loads: Vec<(Points, usize)> = s
-        .cpu_loads
-        .iter()
-        .map(|(id, w)| (ring_of(Some(*id)), *w))
-        .collect();
-    let cards: Vec<(Points, Points)> = s
-        .cards
-        .iter()
-        .map(|c| (ring_of(c.power), ring_of(c.load)))
-        .collect();
-    kept.into_iter()
-        .filter_map(|t| {
-            let first = cpus.iter().find_map(|(r, p)| held(r, *p, t));
-            let others: Vec<(u16, Option<f64>)> = more
+
+    /// The ticks of the CPU power rings, oldest first; ticks closer than [`SAME_TICK_US`] to the one kept before them
+    /// are that tick.
+    fn ticks(&self) -> Vec<i64> {
+        let mut ticks: Vec<i64> = self
+            .cpus
+            .iter()
+            .map(|(r, _)| r)
+            .chain(self.more.iter().map(|(_, r, _)| r))
+            .flat_map(|r| r.iter().map(|(t, _)| *t))
+            .collect();
+        ticks.sort_unstable();
+        let mut kept: Vec<i64> = Vec::with_capacity(ticks.len());
+        for t in ticks {
+            if kept
+                .last()
+                .is_none_or(|last| t.saturating_sub(*last) > SAME_TICK_US)
+            {
+                kept.push(t);
+            }
+        }
+        kept
+    }
+
+    /// The estimate at tick `t`; `None` without a CPU power held at it or without an estimate.
+    fn estimate(&self, psu: &Psu, s: &Sources, t: i64) -> Option<Estimate> {
+        let first = self.cpus.iter().find_map(|(r, p)| held(r, *p, t));
+        let others: Vec<(u16, Option<f64>)> = self
+            .more
+            .iter()
+            .map(|(p, r, per)| (*p, held(r, *per, t)))
+            .collect();
+        let cpu_w = cpu_power((s.cpu_package, first), &others).0?;
+        let loads: Vec<Option<f64>> = self.cards.iter().map(|(_, l)| at(l, t, MATCH_US)).collect();
+        let cpu_load: Vec<(Option<f64>, usize)> = self
+            .cpu_loads
+            .iter()
+            .map(|(r, w)| (at(r, t, MATCH_US), *w))
+            .collect();
+        let inputs = Inputs {
+            cpu_w: Some(cpu_w),
+            gpu_w: self.cards.iter().map(|(p, _)| at(p, t, MATCH_US)).collect(),
+            load: load(machine_load(&cpu_load), &loads),
+        };
+        power::estimate(psu, &inputs).ok()
+    }
+
+    /// Every ring, in one order.
+    fn all(&self) -> impl Iterator<Item = &Points> {
+        self.cpus
+            .iter()
+            .map(|(r, _)| r)
+            .chain(self.more.iter().map(|(_, r, _)| r))
+            .chain(self.cpu_loads.iter().map(|(r, _)| r))
+            .chain(self.cards.iter().flat_map(|(p, l)| [p, l]))
+    }
+
+    /// What the estimates read besides the samples: the periods of the CPU power rings, the processors' numbers,
+    /// the loads' weights and how many rings there are.
+    fn shape(&self) -> (Vec<Option<i64>>, Vec<u16>, Vec<usize>, usize) {
+        (
+            self.cpus
                 .iter()
-                .map(|(p, r, per)| (*p, held(r, *per, t)))
-                .collect();
-            let cpu_w = cpu_power((s.cpu_package, first), &others).0?;
-            let loads: Vec<Option<f64>> = cards.iter().map(|(_, l)| at(l, t, MATCH_US)).collect();
-            let cpu_load: Vec<(Option<f64>, usize)> = cpu_loads
-                .iter()
-                .map(|(r, w)| (at(r, t, MATCH_US), *w))
-                .collect();
-            let inputs = Inputs {
-                cpu_w: Some(cpu_w),
-                gpu_w: cards.iter().map(|(p, _)| at(p, t, MATCH_US)).collect(),
-                load: load(machine_load(&cpu_load), &loads),
-            };
-            power::estimate(psu, &inputs).ok().map(|e| (t, e))
-        })
-        .collect()
+                .map(|(_, p)| *p)
+                .chain(self.more.iter().map(|(_, _, p)| *p))
+                .collect(),
+            self.more.iter().map(|(p, _, _)| *p).collect(),
+            self.cpu_loads.iter().map(|(_, w)| *w).collect(),
+            self.cards.len(),
+        )
+    }
+
+    /// How far before a tick the samples its estimate reads may lie, µs: 2.5 periods of a CPU power ring ([`held`]),
+    /// [`MATCH_US`] for the others ([`at`]).
+    fn reach(&self) -> i64 {
+        self.cpus
+            .iter()
+            .map(|(_, p)| *p)
+            .chain(self.more.iter().map(|(_, _, p)| *p))
+            .flatten()
+            .map(|p| p.saturating_mul(5) / 2 + 1)
+            .fold(MATCH_US, i64::max)
+    }
+}
+
+/// Whether `new` is `old` with samples dropped from its start and others added at its end, as a live ring changes
+/// between two readings: then the bounds of what did not change: the first tick of `new` when samples were dropped
+/// (every one is before it), the last tick of `old` when samples were added (every one is after it), and no bound on a
+/// side that did not change.
+fn evolved(old: &Points, new: &Points) -> Option<(i64, i64)> {
+    let front = new.first().map(|(t, _)| *t);
+    let from = front.map_or(old.len(), |f| old.partition_point(|(t, _)| *t < f));
+    let kept = old.get(from..).unwrap_or_default();
+    let same = |a: &(i64, f64), b: &(i64, f64)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits();
+    let prefix = new.get(..kept.len())?;
+    if !kept.iter().zip(prefix).all(|(a, b)| same(a, b)) {
+        return None;
+    }
+    let back = old.last().map(|(t, _)| *t);
+    let added = new.get(kept.len());
+    if let (Some(added), Some(back)) = (added, back)
+        && added.0 <= back
+    {
+        return None;
+    }
+    let lo = if from > 0 {
+        front.unwrap_or(i64::MAX)
+    } else {
+        i64::MIN
+    };
+    let hi = if added.is_some() {
+        back.unwrap_or(i64::MIN)
+    } else {
+        i64::MAX
+    };
+    Some((lo, hi))
+}
+
+/// The estimates of the power rings kept from one build of Now's tiles to the next (item 509): a new second of data
+/// computes again only the ticks whose inputs may have changed, those within the reach of the samples dropped from
+/// the rings' start or added at their end ([`Rings::reach`], [`MATCH_US`]), and takes the others from the previous
+/// build; a change of the power supply, of the series read or of a CPU power ring's period computes every tick.
+/// BOUND: one copy of the rings read and one estimate per tick of them, the live rings' 15 minutes. Debug builds
+/// compare every result with [`ring_estimates`] (BC-2976).
+#[derive(Debug, Default)]
+pub struct KeptEstimates {
+    last: std::cell::RefCell<Option<Estimated>>,
+}
+
+/// One computation of [`KeptEstimates`].
+#[derive(Debug)]
+struct Estimated {
+    psu: Psu,
+    sources: Sources,
+    rings: Rings,
+    /// Each tick of `rings` with its estimate (`None`: the tick has none), oldest first.
+    ticks: Vec<(i64, Option<Estimate>)>,
+    /// How many ticks this computation estimated (the others were taken from the one before).
+    #[cfg(test)]
+    computed: usize,
+}
+
+impl KeptEstimates {
+    /// [`ring_estimates`] of `model`, `psu` and `s`, from the previous result where the inputs did not change.
+    pub fn get(&self, model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, Estimate)> {
+        let rings = Rings::read(model, s);
+        let previous = self
+            .last
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut last| last.take());
+        // The ticks whose estimates the previous computation gave, and the span of ticks whose inputs did not change.
+        let reusable = previous
+            .as_ref()
+            .filter(|p| p.psu == *psu && p.sources == *s && p.rings.shape() == rings.shape())
+            .and_then(|p| {
+                let mut span = (i64::MIN, i64::MAX);
+                for (old, new) in p.rings.all().zip(rings.all()) {
+                    let (front, back) = evolved(old, new)?;
+                    span = (span.0.max(front), span.1.min(back));
+                }
+                let reach = rings.reach();
+                Some((
+                    &p.ticks,
+                    span.0.saturating_add(reach),
+                    span.1.saturating_sub(MATCH_US),
+                ))
+            });
+        #[cfg(test)]
+        let mut computed = 0;
+        let mut from = 0;
+        let ticks: Vec<(i64, Option<Estimate>)> = rings
+            .ticks()
+            .into_iter()
+            .map(|t| {
+                if let Some((old, lo, hi)) = reusable
+                    && (lo..=hi).contains(&t)
+                {
+                    from += old
+                        .get(from..)
+                        .unwrap_or_default()
+                        .partition_point(|(o, _)| *o < t);
+                    if let Some((o, e)) = old.get(from)
+                        && *o == t
+                    {
+                        return (t, *e);
+                    }
+                }
+                #[cfg(test)]
+                {
+                    computed += 1;
+                }
+                (t, rings.estimate(psu, s, t))
+            })
+            .collect();
+        let estimates: Vec<(i64, Estimate)> = ticks
+            .iter()
+            .filter_map(|(t, e)| e.map(|e| (*t, e)))
+            .collect();
+        #[cfg(debug_assertions)]
+        assert!(
+            same_estimates(&estimates, &ring_estimates(model, psu, s)),
+            "BC-2976: the kept estimates of the power rings differ from fresh ones"
+        );
+        if let Ok(mut last) = self.last.try_borrow_mut() {
+            *last = Some(Estimated {
+                psu: *psu,
+                sources: s.clone(),
+                rings,
+                ticks,
+                #[cfg(test)]
+                computed,
+            });
+        }
+        estimates
+    }
+
+    /// How many ticks the last [`KeptEstimates::get`] estimated, and how many it held.
+    #[cfg(test)]
+    fn last_counts(&self) -> Option<(usize, usize)> {
+        let last = self.last.try_borrow().ok()?;
+        last.as_ref().map(|l| (l.computed, l.ticks.len()))
+    }
+}
+
+/// Whether two lists of estimates are the same, every number compared by its bits.
+#[cfg(any(debug_assertions, test))]
+fn same_estimates(a: &[(i64, Estimate)], b: &[(i64, Estimate)]) -> bool {
+    let bits = |e: &Estimate| {
+        (
+            [
+                e.cpu_w,
+                e.gpu_w,
+                e.rest_w,
+                e.dc_w,
+                e.efficiency.value,
+                e.wall_w,
+            ]
+            .map(f64::to_bits),
+            e.efficiency.bound,
+        )
+    };
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((t, x), (u, y))| t == u && bits(x) == bits(y))
 }
 
 /// The side of the power supply's curve most ticks of `ring` ([`ring_estimates`]) were on (N6 F8): below its lowest
@@ -671,7 +899,8 @@ pub fn coarser(grid: &Grid, answer: &Answer) -> Option<i64> {
 pub struct Asked {
     /// The request, its key and the grid [`Grid::of`] gave for its range (before any widening).
     pending: Option<(u64, Key, Grid)>,
-    answer: Option<(Key, Answer)>,
+    /// With a revision, which a value kept from the answer is keyed on ([`Asked::answer_revision`]).
+    answer: crate::ui::kept::Tracked<Option<(Key, Answer)>>,
     /// The base grid whose answers came from a coarser tier, and the least column width they need.
     floor: Option<(Grid, i64)>,
 }
@@ -686,7 +915,7 @@ impl Asked {
                         let least = bucket.max(self.floor_us(&base));
                         self.floor = Some((base, least));
                     }
-                    None => self.answer = Some((key, result.clone())),
+                    None => *self.answer = Some((key, result.clone())),
                 }
                 true
             }
@@ -720,6 +949,11 @@ impl Asked {
     /// The latest answer and the key it answers.
     pub fn answer(&self) -> Option<&(Key, Answer)> {
         self.answer.as_ref()
+    }
+
+    /// The revision of [`Asked::answer`]: it changes with every answer taken (item 509, the key of Now's tiles).
+    pub fn answer_revision(&self) -> u64 {
+        self.answer.revision()
     }
 }
 
@@ -1687,6 +1921,121 @@ mod tests {
             Bound::BelowFirst
         );
         assert_eq!(ring_bound(&[]), Bound::Inside);
+    }
+
+    /// The frame of second `tick` with the values of [`model_with`]'s five series.
+    fn frame(tick: i64, values: [Option<f64>; 5]) -> Event {
+        Event::Frame(GroupFrame {
+            group: GroupId(0),
+            tick: Timestamp::from_micros(tick * S),
+            samples: values
+                .iter()
+                .zip(1u32..)
+                .map(|(v, id)| {
+                    (
+                        SeriesId(id),
+                        Sample {
+                            value: *v,
+                            flags: SampleFlags::NONE,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// Second `i`'s values: CPU power moving each second, the card's power and both loads too, a PPT without a value
+    /// every 97 s (the package power held instead) and a card load without one every 13 s.
+    fn values(i: i64) -> [Option<f64>; 5] {
+        let wave = (i % 17) as f64;
+        [
+            (i % 97 != 50).then_some(40.0 + 3.0 * wave),
+            Some(60.0 + wave),
+            Some(0.1 + wave / 40.0),
+            Some(12.0 + 2.0 * wave),
+            (i % 13 != 7).then_some(0.04 + wave / 50.0),
+        ]
+    }
+
+    /// Item 509 (BOUND): each second of data computes only the ticks within reach of the samples dropped from the
+    /// rings' start or added at their end; every result equals a fresh computation, across 18 minutes of data (the
+    /// 15-minute rings dropping their oldest samples), and what is kept never exceeds the rings: one estimate per tick.
+    #[test]
+    fn the_kept_estimates_compute_only_the_ticks_whose_inputs_changed() {
+        let base = 1_790_000_000;
+        let psu = titanium_1000();
+        let mut m = model_with(&[]);
+        let kept = KeptEstimates::default();
+        let mut most = 0;
+        for i in 0..1080 {
+            m.apply(frame(base + i, values(i)));
+            let s = sources(&m);
+            let estimates = kept.get(&m, &psu, &s);
+            assert!(
+                same_estimates(&estimates, &ring_estimates(&m, &psu, &s)),
+                "second {i}"
+            );
+            let (computed, held) = kept.last_counts().expect("a computation");
+            let ring = m.live.values().map(|l| l.ring.len()).max().unwrap_or(0);
+            assert!(
+                held <= ring,
+                "second {i}: {held} ticks held for rings of {ring}"
+            );
+            if i > 10 {
+                most = most.max(computed);
+            }
+        }
+        // The new tick, the two before it (within 1.5 s) and the three after the start (within 2.5 periods); one more
+        // after a second a ring has no sample of (7 at most on 2026-12-20), of about 900 ticks.
+        assert!(most <= 8, "{most} ticks computed in one second");
+        // A build again without new data (the clock's second of an age): no tick computed.
+        let s = sources(&m);
+        let again = kept.get(&m, &psu, &s);
+        assert!(same_estimates(&again, &ring_estimates(&m, &psu, &s)));
+        assert_eq!(kept.last_counts().map(|(c, _)| c), Some(0));
+    }
+
+    /// Item 509: a change of what the estimates read besides the samples computes every tick: another power supply,
+    /// a new connection (the rings replayed from their start), the period of a CPU power ring.
+    #[test]
+    fn a_change_of_supply_connection_or_period_computes_every_tick() {
+        let base = 1_790_000_000;
+        let mut m = model_with(&[]);
+        for i in 0..60 {
+            m.apply(frame(base + i, values(i)));
+        }
+        let kept = KeptEstimates::default();
+        let s = sources(&m);
+        let titanium = titanium_1000();
+        kept.get(&m, &titanium, &s);
+        let gold = Psu::tier(power::Tier::Gold, 750.0).expect("a power supply");
+        let check = |m: &Model, psu: &Psu, what: &str| {
+            let s = sources(m);
+            let estimates = kept.get(m, psu, &s);
+            assert!(
+                same_estimates(&estimates, &ring_estimates(m, psu, &s)),
+                "{what}"
+            );
+            let (computed, held) = kept.last_counts().expect("a computation");
+            assert_eq!(computed, held, "{what}: every tick computed");
+        };
+        check(&m, &gold, "another power supply");
+        // Samples every 2 s from now on: the period of the CPU power rings becomes 2 s.
+        for i in 0..12 {
+            m.apply(frame(base + 60 + 2 * i, values(60 + 2 * i)));
+        }
+        check(&m, &gold, "a period of 2 s");
+        m.apply(Event::Connected {
+            ack: perfy_wire::ui::HelloAck {
+                proto_version: perfy_wire::ui::PROTO_VERSION,
+                build_id: perfy_wire::ui::BuildId::new(perfy_wire::BUILD_ID).expect("a build id"),
+            },
+            description: "again".to_owned(),
+        });
+        for i in 0..5 {
+            m.apply(frame(base + 100 + i, values(100 + i)));
+        }
+        check(&m, &gold, "a new connection");
     }
 
     /// An envelope of series `id` with `cols` (index, mean) and gaps in µs, and its means.

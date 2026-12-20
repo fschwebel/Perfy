@@ -63,8 +63,25 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   shared with the cache (`Arc`), not copied. Over an answer of 4 096 runs a pass takes 2.4 ms instead of 4.4 ms
   (Details on: 4.0 instead of 6.6 ms; 5 min strips: 2.2 instead of 5.2 ms; release build, `ui_pass_cost`
   `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest is drawing the lanes' shapes. Tests:
-  `timeline::built_tests`, `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`. In debug builds, so in every test, a kept value is computed again at each use and compared:
-  a key that misses an input fails a test instead of showing the value of before (BC-2976).
+  `timeline::built_tests`, `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`. Now's seven tiles
+  (item 509, `now::KeptStrip`) are kept under the model's revisions (`Model::revisions`: catalogue, live rings,
+  status, inventory, drive numbers, the tiles' records), the latest and first ticks, the connection's state, the
+  followed drive, what the clock decides (`Model::clock_key`: each series' freshness, whether it is recently valid
+  and whether its first sample is late, the connection's first seconds, the wait for the replayed ring, and the whole
+  seconds of the age of each series' latest samples and of the connection, as `FormatProfile::duration` writes an
+  age), the number format, the power settings and the revision of today's energy answer: they are built once per
+  second of data and at each whole second of an age, not at each of the 60 to 240 passes a second that the pointer
+  drives. Each phase of a sample group and the connection's own phase add one whole second of an age a second: a live
+  session builds the tiles 2 to 5 times a second (2 with the gallery's one group on whole seconds). The Power tile's
+  ring of estimates is computed again only at the ticks within reach of the samples dropped from the rings' start or
+  added at their end (`power::KeptEstimates`): about 6 of 900 ticks for a second of data, none for a build without new
+  data. Measured with `ui_pass_cost` (release, 176 series, 1280 x 900 points, median of 5 runs under other builds'
+  load, 2026-12-20): a pass with nothing new to show 2.91 to 2.52 ms through the test harness (AccessKit on) and
+  2.28 to 1.84 ms as the window draws it with no accessibility client; the first pass of a second of data, which builds
+  the tiles again, does not change (3.55 and 3.63 ms; 2.85 and 2.89 ms). Tests: `ui_now_pass`,
+  `power::tests::the_kept_estimates_compute_only_the_ticks_whose_inputs_changed`. In debug
+  builds, so in every test, a kept value is computed again at each use and compared: a key that misses an input fails
+  a test instead of showing the value of before (BC-2976).
 
 ### 1.1 Single instance (2026-10-09)
 

@@ -42,8 +42,8 @@ pub use power_tile::{
     tile as power_summary,
 };
 pub use strip::{
-    StorageValue, TWO_ROWS_BELOW, dedicated_vram, drive_rate, followed_drive, ghz, gpu_item,
-    pci_id, primary_gpu, tiles, transfer_latency,
+    KeptStrip, StorageValue, Strip, TWO_ROWS_BELOW, dedicated_vram, drive_rate, followed_drive,
+    ghz, gpu_item, pci_id, primary_gpu, tiles, transfer_latency,
 };
 
 use crate::ui::app::App;
@@ -214,8 +214,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let (model, profile) = (held.map_or(&app.model, |p| &*p.model), &app.profile);
     ui.add_space(8.0);
     // DEC-144: the estimated whole-PC power is the last tile of the strip, from the power supply set in Settings.
-    let power = power_tile::tile(model, profile, &app.view.power, &app.now_power);
-    if strip::show(ui, model, profile, &power) {
+    // Item 509: the tiles are built again only when what they read changed, not at each pass.
+    let tiles = app
+        .now_strip
+        .get(model, profile, &app.view.power, &app.now_power);
+    if strip::show(ui, &tiles) {
         // DEC-214: set, the tile opens Measurements on its estimated wall power chart, added when the page has none.
         if app.view.power.psu.psu().is_some() {
             app.open_power_chart();

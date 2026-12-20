@@ -2,7 +2,10 @@
 //! tessellation of its shapes, headless, over the gallery's synthetic desktop (a 16-core CPU, two GPUs, three
 //! disks, two adapters, its inventory, an advice and a comparison answer) with live rings of 15 minutes. Each round
 //! times two passes: the first pass after one more second of live data, and the pass right after it, which has
-//! nothing new to show (a pass for the pointer, a tooltip or a second repaint).
+//! nothing new to show (a pass for the pointer, a tooltip or a second repaint). Each page is timed twice: through the
+//! test harness, which keeps AccessKit on and builds the accessibility tree of every widget at each pass, and as the
+//! window draws it with no accessibility client, at the top of the page (`BENCH pass window <page>`: no harness,
+//! AccessKit off; item 509).
 //!
 //! It prints and asserts nothing about time. Slow tier, to be read from a release build:
 //! `cargo nextest run --release -p perfy --test ui_pass_cost --profile slow --no-capture`.
@@ -39,8 +42,9 @@ const ROUNDS: usize = 60;
 /// The length of the stretch of the trace that is replayed as the live data of the next seconds, in µs.
 const CYCLE_US: i64 = 60_000_000;
 
-struct Bench {
-    h: Harness<'static, App>,
+/// The live data of the seconds after the trace's end: the frames of its last minute, replayed shifted by a minute
+/// each time round, and the clock moved with them.
+struct Replay {
     clock: Arc<ManualClock>,
     /// The frames of the trace's last minute, replayed after its end.
     cycle: Vec<GroupFrame>,
@@ -50,12 +54,32 @@ struct Bench {
     played: i64,
 }
 
-fn bench(size: egui::Vec2) -> Bench {
-    bench_with(size, None)
+impl Replay {
+    /// Applies the frames of the next second to `model` and moves the clock, as one second of live data does.
+    fn one_more_second(&mut self, model: &mut perfy::ui::model::Model) {
+        let lo = self.cycle_start + self.played % CYCLE_US;
+        let hi = lo + 1_000_000;
+        let shift = (self.played / CYCLE_US + 1) * CYCLE_US;
+        let frames: Vec<GroupFrame> = self
+            .cycle
+            .iter()
+            .filter(|f| f.tick.micros() > lo && f.tick.micros() <= hi)
+            .map(|f| {
+                let mut f = f.clone();
+                f.tick = Timestamp::from_micros(f.tick.micros() + shift);
+                f
+            })
+            .collect();
+        for f in frames {
+            model.apply(Event::Frame(f));
+        }
+        self.played += 1_000_000;
+        self.clock.advance_micros(1_000_000);
+    }
 }
 
-/// [`bench`] whose service answers `timeline` to every Timeline request.
-fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
+/// The app over the gallery's desktop, whose service answers `timeline` to every Timeline request, and its replay.
+fn gallery(timeline: Option<TimelineReply>) -> (App, Replay) {
     let trace = machine::live_hour();
     let end = Timestamp::from_secs(machine::END_S);
     let cycle_start = end.micros() - CYCLE_US;
@@ -87,6 +111,39 @@ fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
         endpoint: None,
         reconnector: None,
     });
+    let replay = Replay {
+        clock,
+        cycle,
+        cycle_start,
+        played: 0,
+    };
+    (app, replay)
+}
+
+/// How the passes are run.
+enum Driver {
+    /// Through the test harness, AccessKit on.
+    Harness(Box<Harness<'static, App>>),
+    /// As the window runs them with no accessibility client: no harness, AccessKit off, the same input each pass.
+    Window {
+        ctx: egui::Context,
+        app: Box<App>,
+        input: Box<egui::RawInput>,
+    },
+}
+
+struct Bench {
+    driver: Driver,
+    replay: Replay,
+}
+
+fn bench(size: egui::Vec2) -> Bench {
+    bench_with(size, None)
+}
+
+/// [`bench`] whose service answers `timeline` to every Timeline request.
+fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
+    let (app, replay) = gallery(timeline);
     let mut h = Harness::builder()
         .with_size(size)
         .with_pixels_per_point(1.0)
@@ -98,46 +155,110 @@ fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
         h.run();
     }
     Bench {
-        h,
-        clock,
-        cycle,
-        cycle_start,
-        played: 0,
+        driver: Driver::Harness(Box::new(h)),
+        replay,
     }
 }
 
+/// The window's bench: [`bench`] without the harness, `size` points at 100 %.
+fn window(size: egui::Vec2) -> Bench {
+    let (app, replay) = gallery(None);
+    let ctx = egui::Context::default();
+    ctx.set_os(egui::os::OperatingSystem::Windows);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    if let Some(v) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+        v.native_pixels_per_point = Some(1.0);
+    }
+    let mut b = Bench {
+        driver: Driver::Window {
+            ctx,
+            app: Box::new(app),
+            input: Box::new(input),
+        },
+        replay,
+    };
+    for _ in 0..8 {
+        b.pass();
+    }
+    b
+}
+
 impl Bench {
+    fn app(&self) -> &App {
+        match &self.driver {
+            Driver::Harness(h) => h.state(),
+            Driver::Window { app, .. } => app,
+        }
+    }
+
+    fn app_mut(&mut self) -> &mut App {
+        match &mut self.driver {
+            Driver::Harness(h) => h.state_mut(),
+            Driver::Window { app, .. } => app,
+        }
+    }
+
+    /// The harness of a bench that runs through it.
+    fn harness(&mut self) -> &mut Harness<'static, App> {
+        match &mut self.driver {
+            Driver::Harness(h) => h,
+            Driver::Window { .. } => panic!("the window's bench has no harness"),
+        }
+    }
+
     /// Applies the frames of the next second to the model and moves the clock, as one second of live data does.
     fn one_more_second(&mut self) {
-        let lo = self.cycle_start + self.played % CYCLE_US;
-        let hi = lo + 1_000_000;
-        let shift = (self.played / CYCLE_US + 1) * CYCLE_US;
-        let frames: Vec<GroupFrame> = self
-            .cycle
-            .iter()
-            .filter(|f| f.tick.micros() > lo && f.tick.micros() <= hi)
-            .map(|f| {
-                let mut f = f.clone();
-                f.tick = Timestamp::from_micros(f.tick.micros() + shift);
-                f
-            })
-            .collect();
-        for f in frames {
-            self.h.state_mut().model.apply(Event::Frame(f));
+        let Bench { driver, replay } = self;
+        let app = match driver {
+            Driver::Harness(h) => h.state_mut(),
+            Driver::Window { app, .. } => &mut **app,
+        };
+        replay.one_more_second(&mut app.model);
+    }
+
+    /// Passes until the page settles, as the harness's `run` does.
+    fn settle(&mut self) {
+        match &mut self.driver {
+            Driver::Harness(h) => {
+                h.run();
+            }
+            Driver::Window { .. } => {
+                for _ in 0..4 {
+                    self.pass();
+                }
+            }
         }
-        self.played += 1_000_000;
-        self.clock.advance_micros(1_000_000);
     }
 
     /// One pass and its tessellation: the time in ms and the number of shapes.
     fn pass(&mut self) -> (f64, usize) {
         let start = Instant::now();
-        self.h.step();
-        let output = self.h.output();
-        let shapes = output.shapes.clone();
-        let count = shapes.len();
-        let _meshes = self.h.ctx.tessellate(shapes, output.pixels_per_point);
-        (start.elapsed().as_secs_f64() * 1e3, count)
+        match &mut self.driver {
+            Driver::Harness(h) => {
+                h.step();
+                let output = h.output();
+                let shapes = output.shapes.clone();
+                let count = shapes.len();
+                let _meshes = h.ctx.tessellate(shapes, output.pixels_per_point);
+                (start.elapsed().as_secs_f64() * 1e3, count)
+            }
+            Driver::Window { ctx, app, input } => {
+                let egui::FullOutput {
+                    shapes,
+                    pixels_per_point,
+                    mut textures_delta,
+                    ..
+                } = ctx.run_ui((**input).clone(), |ui| app.ui(ui));
+                let count = shapes.len();
+                let _meshes = ctx.tessellate(shapes, pixels_per_point);
+                let elapsed = start.elapsed().as_secs_f64() * 1e3;
+                textures_delta.clear();
+                (elapsed, count)
+            }
+        }
     }
 }
 
@@ -151,7 +272,7 @@ fn median_and_least(mut values: Vec<f64>) -> (f64, f64) {
 fn slow_bench_pass_cost_per_page() {
     let size = egui::vec2(SIZE[0], SIZE[1]);
     let mut b = bench(size);
-    let model = &b.h.state().model;
+    let model = &b.app().model;
     let series = model.series.len();
     let ring = model.live.values().map(|l| l.ring.len()).max().unwrap_or(0);
     let build = if cfg!(debug_assertions) {
@@ -166,14 +287,19 @@ fn slow_bench_pass_cost_per_page() {
     );
     assert!(ring > 800, "the live rings hold 15 minutes: {ring}");
     for page in Page::ALL {
-        b.h.state_mut().page = page;
+        b.app_mut().page = page;
         time_page(&mut b, page.title());
+    }
+    let mut w = window(size);
+    for page in Page::ALL {
+        w.app_mut().page = page;
+        time_page(&mut w, &format!("window {}", page.title()));
     }
 }
 
 /// Times [`ROUNDS`] rounds of the page shown and prints them under `label`.
 fn time_page(b: &mut Bench, label: &str) {
-    b.h.run();
+    b.settle();
     // Warm-up: galleys, textures and what the page keeps between passes.
     for _ in 0..10 {
         b.pass();
@@ -287,12 +413,12 @@ fn large_timeline() -> TimelineReply {
 #[test]
 fn slow_bench_pass_cost_bottlenecks_4096_runs() {
     let mut b = bench_with(egui::vec2(SIZE[0], SIZE[1]), Some(large_timeline()));
-    b.h.state_mut().page = Page::Timeline;
+    b.app_mut().page = Page::Timeline;
     time_page(&mut b, "Bottlenecks, 4096 runs, per second");
-    b.h.get_by_label("Details: off").click();
+    b.harness().get_by_label("Details: off").click();
     time_page(&mut b, "Bottlenecks, 4096 runs, per second, Details");
-    b.h.get_by_label("5 min").click();
+    b.harness().get_by_label("5 min").click();
     time_page(&mut b, "Bottlenecks, 4096 runs, 5 min strips, Details");
-    let period = value_of(&b.h, "Visible period");
+    let period = value_of(b.harness(), "Visible period");
     assert!(period.starts_with("Visible period (6"), "{period}");
 }

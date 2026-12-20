@@ -127,7 +127,7 @@ fn a_tile_takes_the_record_of_its_own_group_only() {
     let net = q.groups[1].clone();
     let mut model = Model::default();
     assert_eq!(record_of(&model, &drives), None, "no answer");
-    model.records = Some((
+    *model.records = Some((
         q.clone(),
         Ok(Records {
             groups: vec![record(2.8e8), record(1.25e6)],
@@ -141,7 +141,7 @@ fn a_tile_takes_the_record_of_its_own_group_only() {
         None,
         "the followed drive changed"
     );
-    model.records = Some((
+    *model.records = Some((
         q.clone(),
         Ok(Records {
             groups: vec![record(2.8e8)],
@@ -152,7 +152,7 @@ fn a_tile_takes_the_record_of_its_own_group_only() {
         None,
         "a reply of another length"
     );
-    model.records = Some((
+    *model.records = Some((
         q,
         Err(crate::ui::source::SourceError::new(
             crate::ui::source::ErrorKind::Unsupported,
@@ -352,7 +352,7 @@ fn the_power_record_is_turned_into_wall_power() {
     let answer = |dc: f32| {
         let mut model = Model::default();
         let q = query_of(&[(Component::ProcessorAndGraphics, &[1])]);
-        model.records = Some((
+        *model.records = Some((
             q,
             Ok(Records {
                 groups: vec![record(dc)],

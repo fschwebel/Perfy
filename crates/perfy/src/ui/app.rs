@@ -423,6 +423,8 @@ pub struct App {
     pub(crate) now_power: crate::ui::power::Asked,
     /// When the records that set the top of Now's tiles were last asked on this connection (item 479, DEC-251).
     pub(crate) now_records: pages::now::tops::Asked,
+    /// Now's tiles, kept from one pass to the next until what they read changes (item 509).
+    pub(crate) now_strip: pages::now::KeptStrip,
     pub(crate) local: Box<dyn crate::ui::local::Local>,
     /// The local facts, read when Components or About first shows and on "Check again".
     pub(crate) local_facts: Option<crate::ui::local::LocalFacts>,
@@ -538,6 +540,7 @@ impl App {
             sessions: pages::sessions::SessionsState::default(),
             now_power: crate::ui::power::Asked::default(),
             now_records: pages::now::tops::Asked::default(),
+            now_strip: pages::now::KeptStrip::default(),
             local: config.local,
             local_facts: None,
             agent_note: None,

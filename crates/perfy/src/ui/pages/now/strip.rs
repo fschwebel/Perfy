@@ -8,7 +8,9 @@
 use super::cards::{absence_reason, delivers, frame_state_text};
 use crate::ui::cpu_view::{CpuEntity, GroupKind, parse_entity};
 use crate::ui::format::{FormatProfile, UNIT_SPACE, with_unit};
-use crate::ui::model::{Domain, Model, RingStats, SeriesInfo};
+use crate::ui::kept::Kept;
+use crate::ui::model::{ClockKey, Domain, Model, Revisions, RingStats, SeriesInfo};
+use crate::ui::prefs::PowerSetting;
 use crate::ui::widgets::Thresholds;
 use crate::ui::widgets::tile::{self, Secondary, Tile, sparkline_range};
 use eframe::egui;
@@ -16,6 +18,7 @@ use perfy_model::identity::{SeriesId, unescape_part};
 use perfy_model::time::Timestamp;
 use perfy_model::units::Unit;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Content width below which the tiles take two rows (four, then three; DEC-177 (2): fewer, larger tiles, so that
 /// the number at the title size and the lines keep their room).
@@ -59,19 +62,146 @@ pub fn tiles(model: &Model, profile: &FormatProfile) -> Vec<(Domain, Tile)> {
     all
 }
 
-/// Draws the strip: the six tiles of [`tiles`], then `power` (the Power (estimated) tile, which has no card on Now).
-/// Returns whether the power tile was clicked.
-pub(super) fn show(
-    ui: &mut egui::Ui,
-    model: &Model,
-    profile: &FormatProfile,
-    power: &Tile,
-) -> bool {
-    let all = tiles(model, profile);
-    let all: Vec<(Option<Domain>, &Tile)> = all
+/// The strip's seven tiles: the six of [`tiles`] and the Power (estimated) tile (`power_tile::tile`).
+#[derive(Debug, Clone)]
+pub struct Strip {
+    pub tiles: Vec<(Domain, Tile)>,
+    pub power: Tile,
+}
+
+impl PartialEq for Strip {
+    /// Every tile equal, each number compared by its bits, so that a strip that holds a NaN equals itself (the
+    /// debug builds' comparison of a kept value with a fresh one, BC-2976).
+    fn eq(&self, other: &Strip) -> bool {
+        self.tiles.len() == other.tiles.len()
+            && self
+                .tiles
+                .iter()
+                .zip(&other.tiles)
+                .all(|((d, a), (e, b))| d == e && same_tile(a, b))
+            && same_tile(&self.power, &other.power)
+    }
+}
+
+/// Whether `a` and `b` are the same tile, their numbers compared by their bits.
+fn same_tile(a: &Tile, b: &Tile) -> bool {
+    // Every field named, so that a field added to `Tile` is compared too.
+    let Tile {
+        title,
+        value,
+        value_weak,
+        secondary,
+        sparkline,
+        window,
+        range,
+        scale_range,
+        thresholds,
+        trend,
+        bar,
+        stale,
+        hover,
+        open,
+        corner,
+        scale_note,
+    } = a;
+    let pair = |r: Option<(f64, f64)>| r.map(|(lo, hi)| (lo.to_bits(), hi.to_bits()));
+    *title == b.title
+        && *value == b.value
+        && *value_weak == b.value_weak
+        && *secondary == b.secondary
+        && sparkline.len() == b.sparkline.len()
+        && sparkline
+            .iter()
+            .zip(&b.sparkline)
+            .all(|((t, v), (u, w))| t == u && v.to_bits() == w.to_bits())
+        && *window == b.window
+        && pair(*range) == pair(b.range)
+        && *scale_range == b.scale_range
+        && pair(thresholds.map(|t| (t.warn, t.error)))
+            == pair(b.thresholds.map(|t| (t.warn, t.error)))
+        && *trend == b.trend
+        && bar.map(f32::to_bits) == b.bar.map(f32::to_bits)
+        && *stale == b.stale
+        && *hover == b.hover
+        && *open == b.open
+        && *corner == b.corner
+        && *scale_note == b.scale_note
+}
+
+/// Everything the strip's tiles are built from (item 509): the model's revisions and the plain values the tiles
+/// read beside them (the latest and first ticks, the connection's state, the followed drive), what the clock decides
+/// ([`ClockKey`]: staleness, the connection's first seconds and the whole seconds of an age), the number format, and
+/// the power settings with the revision of today's energy answer.
+#[derive(Debug, PartialEq)]
+struct StripKey {
+    revisions: Revisions,
+    latest: Option<Timestamp>,
+    first: Option<Timestamp>,
+    connected: bool,
+    shown: bool,
+    followed: Option<SeriesId>,
+    clock: ClockKey,
+    profile: FormatProfile,
+    setting: PowerSetting,
+    today: u64,
+}
+
+/// The strip kept from one pass to the next (item 509, P-F06 of the 0.2.4 audit): built again when something it is
+/// built from changes ([`StripKey`]): once per second of data while values arrive and at each whole second of a
+/// written age, not at each pass that the pointer, a tooltip or a second repaint drives (60 to 240 a second while the
+/// pointer moves). Debug builds compare the kept strip with a fresh one at each use (`ui::kept`).
+#[derive(Debug, Default)]
+pub struct KeptStrip {
+    strip: Kept<StripKey, Arc<Strip>>,
+    /// The estimates of the power tile's ring, computed again only where their inputs changed.
+    estimates: crate::ui::power::KeptEstimates,
+}
+
+impl KeptStrip {
+    /// The strip of `model` with `profile`, the power `setting` and `today`'s energy answer: the kept one while
+    /// nothing it is built from changed.
+    pub fn get(
+        &self,
+        model: &Model,
+        profile: &FormatProfile,
+        setting: &PowerSetting,
+        today: &crate::ui::power::Asked,
+    ) -> Arc<Strip> {
+        let key = StripKey {
+            revisions: model.revisions(),
+            latest: model.latest_tick,
+            first: model.first_tick(),
+            connected: model.is_connected(),
+            shown: model.live_values_shown(),
+            followed: model.followed_disk_choice(),
+            clock: model.clock_key(),
+            profile: profile.clone(),
+            setting: setting.clone(),
+            today: today.answer_revision(),
+        };
+        self.strip.get(key, || {
+            Arc::new(Strip {
+                tiles: tiles(model, profile),
+                power: super::power_tile::tile_with(
+                    model,
+                    profile,
+                    setting,
+                    today,
+                    Some(&self.estimates),
+                ),
+            })
+        })
+    }
+}
+
+/// Draws the strip: the six tiles of [`tiles`], then the power tile (the Power (estimated) tile, which has no card
+/// on Now). Returns whether the power tile was clicked.
+pub(super) fn show(ui: &mut egui::Ui, strip: &Strip) -> bool {
+    let all: Vec<(Option<Domain>, &Tile)> = strip
+        .tiles
         .iter()
         .map(|(d, t)| (Some(*d), t))
-        .chain(std::iter::once((None, power)))
+        .chain(std::iter::once((None, &strip.power)))
         .collect();
     let per_row = if ui.available_width() < TWO_ROWS_BELOW {
         TILES_PER_NARROW_ROW

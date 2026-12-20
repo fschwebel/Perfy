@@ -779,11 +779,14 @@ pub struct Model {
     /// The latest answer to [`Command::HistorySpan`] (v8, item 219): the oldest data per retention tier.
     pub history_span: Option<Result<perfy_wire::settings::HistorySpan, SourceError>>,
     /// The latest answer to [`Command::Records`] with the query it answers (v9, item 479, DEC-251): the records that
-    /// set the top of Now's tiles (`pages::now::tops`); cleared by a new connection.
-    pub records: Option<(
-        perfy_wire::records::RecordsQuery,
-        Result<perfy_wire::records::Records, SourceError>,
-    )>,
+    /// set the top of Now's tiles (`pages::now::tops`); cleared by a new connection. A part with a revision, which the
+    /// tiles kept between passes are keyed on (item 509).
+    pub records: Tracked<
+        Option<(
+            perfy_wire::records::RecordsQuery,
+            Result<perfy_wire::records::Records, SourceError>,
+        )>,
+    >,
     pub lagged_frames: u64,
     /// The UI clock's reading for this frame ([`Model::set_now`]); `None` until the shell sets it.
     now: Option<Timestamp>,
@@ -829,6 +832,44 @@ struct KeptFacts {
 /// The revisions of the status, the catalogue and the inventory, and the adapters connected now.
 type SupportKey = (u64, u64, u64, Option<std::collections::BTreeSet<String>>);
 
+/// The revisions of every part of the model that has one ([`Model::revisions`]): two models with the same revisions
+/// hold the same catalogue, live rings and latest samples, status, inventory, drive numbers and records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revisions {
+    pub series: u64,
+    pub live: u64,
+    pub status: u64,
+    pub inventory: u64,
+    pub drive_numbers: u64,
+    pub records: u64,
+}
+
+/// What the clock's reading decides in the model ([`Model::clock_key`], item 509): a value computed from the model
+/// and kept under this key, the model's [`Revisions`] and the plain values it reads stays equal to a fresh one while
+/// the clock moves (BC-2976). Two readings with the same key give the same answers to [`Model::freshness`] (but for
+/// the age of an old sample), [`Model::recently_valid`], [`Model::first_sample_late`], [`Model::waiting_for_data`]
+/// and the answers it gates ([`Model::last_value`], [`Model::recent_value`], ...), and [`crate::ui::tone::starting`];
+/// and the same whole seconds ([`whole_seconds`], as [`crate::ui::format::FormatProfile::duration`] writes an age)
+/// in the age of each series' latest sample and latest valid sample and of the connection. A value that writes such an
+/// age in a finer unit, or reads the clock otherwise (a countdown, the time since the Pause click or a safety stop
+/// ended), is not covered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockKey {
+    waiting: bool,
+    starting: bool,
+    /// For each series of the catalogue, in its order: its freshness, an old sample's age left out (in `ages`),
+    /// whether it is recently valid and whether its first sample is late.
+    series: Vec<(Option<Freshness>, bool, bool)>,
+    /// Each instant whose age a page may write (µs), once, with that age in whole seconds.
+    ages: Vec<(i64, i64)>,
+}
+
+/// An age of `age_us` in whole seconds as [`crate::ui::format::FormatProfile::duration`] writes it (rounded to the
+/// nearest second, halves up; a negative age is 0).
+pub fn whole_seconds(age_us: i64) -> i64 {
+    (age_us.max(0) as f64 / 1e6).round() as i64
+}
+
 /// How much higher another drive's mean active time (among SSDs its mean throughput, DEC-182) must be than the
 /// followed drive's before the Storage tile follows the other one (TILE-DRIVE): a chart that changed drive at every crossing of two means would change
 /// completely.
@@ -862,7 +903,7 @@ impl Default for Model {
             advice_status: None,
             settings: None,
             history_span: None,
-            records: None,
+            records: Tracked::default(),
             lagged_frames: 0,
             now: None,
             connected_at: None,
@@ -963,7 +1004,9 @@ impl Model {
                 // Security review of 219, L1: a span of another connection's store never judges a shortening.
                 self.history_span = None;
                 // Item 479: the records of another connection's store never set a tile's top.
-                self.records = None;
+                if self.records.is_some() {
+                    *self.records = None;
+                }
                 // A new connection replays the live ring from its start, except after a busy spell, where the
                 // values received so far stay (the replay adds only the frames after the latest).
                 if !was_busy {
@@ -1031,7 +1074,7 @@ impl Model {
             Event::AdviceStatus(a) => self.advice_status = Some(a),
             Event::Settings(s) => self.settings = Some(s),
             Event::HistorySpan(s) => self.history_span = Some(s),
-            Event::Records { query, result } => self.records = Some((query, result)),
+            Event::Records { query, result } => *self.records = Some((query, result)),
             // A change answers with the settings after it; a refused change leaves the last answer (the window says
             // why under the card, `App::poll`).
             Event::SettingsChanged { change, result } => {
@@ -1329,6 +1372,59 @@ impl Model {
             self.inventory.revision(),
             self.series.revision().max(self.drive_numbers.revision()),
         )
+    }
+
+    /// The revisions of the model's parts that have one.
+    pub fn revisions(&self) -> Revisions {
+        Revisions {
+            series: self.series.revision(),
+            live: self.live.revision(),
+            status: self.status.revision(),
+            inventory: self.inventory.revision(),
+            drive_numbers: self.drive_numbers.revision(),
+            records: self.records.revision(),
+        }
+    }
+
+    /// What the clock's reading decides in the model now ([`ClockKey`]). It changes when a series' state crosses one
+    /// of its thresholds, and at each whole second of an age; between those, a kept value need not be built again.
+    pub fn clock_key(&self) -> ClockKey {
+        let series = self
+            .series
+            .values()
+            .map(|s| {
+                let fresh = self.freshness(s.id).map(|f| match f {
+                    Freshness::Old { .. } => Freshness::Old { age_us: 0 },
+                    other => other,
+                });
+                (fresh, self.recently_valid(s.id), self.first_sample_late(s))
+            })
+            .collect();
+        let mut instants: Vec<i64> = self
+            .live
+            .values()
+            .flat_map(|l| {
+                [
+                    l.last.map(|(t, _, _)| t.micros()),
+                    l.ring.back().map(|(t, _)| *t),
+                ]
+            })
+            .flatten()
+            .chain(self.connected_at.map(Timestamp::micros))
+            .collect();
+        instants.sort_unstable();
+        instants.dedup();
+        let now = self.now().map(Timestamp::micros);
+        let ages = instants
+            .into_iter()
+            .map(|t| (t, now.map_or(0, |n| whole_seconds(n.saturating_sub(t)))))
+            .collect();
+        ClockKey {
+            waiting: self.waiting_for_data(),
+            starting: crate::ui::tone::starting(self),
+            series,
+            ages,
+        }
     }
 
     /// How well Perfy supports each component of this PC (`support::assess` of [`support::Input::from_model`]), for
@@ -1880,6 +1976,13 @@ impl Model {
                 self.busiest_disk(self.follows_disk_by_rate())
                     .map(|(id, _)| id)
             })
+    }
+
+    /// The drive chosen as frames and inventories arrived, before the checks of [`Model::followed_disk`]: for the key
+    /// of a value kept from the followed drive (item 509), which this choice, the catalogue, the live rings and the
+    /// clock decide.
+    pub fn followed_disk_choice(&self) -> Option<SeriesId> {
+        self.followed_disk
     }
 
     /// Keeps [`Model::followed_disk`] up to date after a frame or an inventory.

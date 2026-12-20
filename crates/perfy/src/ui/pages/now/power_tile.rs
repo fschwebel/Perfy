@@ -201,6 +201,17 @@ fn today_text(
 
 /// The tile. `today` is the answer [`ask_today`] asked for.
 pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, today: &Asked) -> Tile {
+    tile_with(model, profile, setting, today, None)
+}
+
+/// [`tile`], its ring of estimates taken from `kept` where their inputs did not change (item 509), else computed.
+pub(super) fn tile_with(
+    model: &Model,
+    profile: &FormatProfile,
+    setting: &PowerSetting,
+    today: &Asked,
+    kept: Option<&power::KeptEstimates>,
+) -> Tile {
     let mut t = Tile {
         title: TITLE.to_owned(),
         value: DASH.to_owned(),
@@ -220,7 +231,10 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
         .to_owned(),
     );
     let s = power::sources(model);
-    let estimates = power::ring_estimates(model, &psu, &s);
+    let estimates = match kept {
+        Some(kept) => kept.get(model, &psu, &s),
+        None => power::ring_estimates(model, &psu, &s),
+    };
     let ring: Vec<(i64, f64)> = estimates.iter().map(|(t, e)| (*t, e.wall_w)).collect();
     // DEC-119: while disconnected no value looks current; the shell's banner says why. The sparkline, dated
     // history, stays (drawn weak).
