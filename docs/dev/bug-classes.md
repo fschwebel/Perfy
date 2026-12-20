@@ -6907,6 +6907,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   crates/perfy-analyze/src`: caches and optional inputs filled from a read. Left: display-time defaults.
   Since item 503: `rg -n "read_procs\(|for_each_sealed\(" crates/perfy-collector/src`, for each reader that drops
   `corrupt`.
+  Since item 504: `rg -n "read_procs\(|for_each_sealed\(|proc_seconds\(" crates/perfy-collector/src`; the `corrupt`
+  field of every read must reach an "unknown" path.
 - **Prevention**: a cache keeps `Result` per key and every consumer has an "unknown" branch.
 - **Regression test**: `crates/perfy-collector/src/advice_cmd.rs`
   `a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate`.
@@ -6919,6 +6921,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `an_undecodable_block_never_makes_its_stress_minutes_a_memory_peak`,
     `another_groups_undecodable_block_leaves_the_hours_readable`). Open: `foreground_is` (the X3D game list) and
     `recompute::proc_seconds` (D4's peak holder) also drop `corrupt` (with item 504's track).
+  - 2026-12-20 (item 503's follow-up, 49fc753e): `advice_cmd::foreground_is` (the X3D game list) read the seconds of an
+    undecodable analysed-group process block as seconds without the game in the foreground (fixed by
+    `advice_cmd::undecodable_block`; `an_undecodable_process_block_leaves_the_game_list_unread`). Checked: D4's peak
+    holder (`holder_at` through `recompute::proc_seconds`) gives no holder either way. Open (next step 513):
+    `recompute::proc_seconds` through `InputStream` (the relabel, Explain).
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -18039,6 +18046,63 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `an_entry_answers_only_the_bytes_it_was_computed_from`, and under four reader threads
     (`shared_reads_from_several_threads_answer_as_fresh_reads`).
 
+### BC-3301 A part's timing mark placed after another read than the one it names
+
+- **Class**: `advice_timing::mark(name)` ends the part that ran since the previous mark; a mark placed after the next
+  read, or a read placed before the previous mark, counts that read's time under another part's name, and the
+  measurements built on the parts (overhead.md, a hunt's ranking) point the work at the wrong reader.
+- **Seen in**: item 504, 2026-12-20: in `workload_cmd::telemetry_read` "telemetry: GAME seconds" followed the AI
+  placement and the GAME seconds, and "AI placement" followed the NVMe drives' reads (overhead.md §8.6 and F4 of the
+  performance hunt took 0.18-0.19 s as the GAME seconds); `advice_cmd::evaluate` read the System log before the mark
+  of D16-D19, not in the part "SoC voltage, disks and the System log".
+- **Search**: `rg -n 'mark\("' crates/perfy-collector/src`, then read the statements between each mark and the
+  previous one: every read there belongs to the named part.
+- **Prevention**: a mark directly follows the reads it names; a new read goes before the mark of its own part; a
+  measurement that ranks parts first checks the code between the marks.
+- **Regression test**: none: the parts record durations only, not which reads ran between two marks; the search is the
+  check at each change of `telemetry_read` or `evaluate`.
+- **Instances**:
+  - 2026-12-20: the GAME seconds, AI placement and System log marks (fixed by item 504).
+
+### BC-3302 Two passes merged into one that keep both passes' accumulators at once
+
+- **Class**: two reads that ran one after the other, each building per-second values for a median and freeing them at
+  its end, are merged into one pass over the same data; both sets of values then live together, so the peak is their
+  sum where it was the larger of the two, and the store where both are largest was not measured.
+- **Seen in**: item 504 review (504-correctness-1), 2026-12-20: `workload_cmd::headroom_and_game_seconds` kept
+  `HeadroomFold::by` (8 bytes per CAPPED second of the window) beside `GameFold::heads` and `rates`; on 30 days of a
+  game capped all day the read gained +88 MiB of private bytes against +56 MiB for the two passes.
+- **Search**: `rg -n -i "one pass|in one pass|single pass" crates --glob '!*tests*'`; for each merged pass, list the
+  accumulators of each former pass and when each was freed.
+- **Prevention**: a merged pass shares or counts the values the passes have in common (`ValueCounts`: one entry per
+  distinct value), or states and measures the added peak on a store where both are largest.
+- **Regression test**: `perfy-collector`
+  `workload_cmd_tests::values_counted_by_value_give_the_upper_median_of_the_values`;
+  the one pass's memory is measured by
+  `advice_measure_tests::slow_the_headroom_and_soc_voltage_reads_hold_one_day_at_a_time` (with the GAME seconds of
+  every day, under 32 MiB).
+- **Instances**:
+  - 2026-12-20: the headroom and GAME seconds pass of item 504 (fixed by `ValueCounts` before its commit).
+
+### BC-3303 A test's damage to stored bytes that can leave them unchanged, under assertions that hold either way
+
+- **Class**: a test spoils a stored blob by writing a fixed byte over one of its bytes (0x00 over a checksum byte) and
+  checks only that a row was updated; when the byte already held that value (1 chance in 256) nothing changed, and
+  assertions that compare two readers of the same data still pass, so the damaged-data case silently goes untested.
+- **Seen in**: item 504 review (504-tests-8), 2026-12-20: the seeded stores of `advice_reads_tests` set the last byte
+  of two chunks to 0x00; their tests compare plain and kept reads of the same chunks.
+- **Search**: `rg -n "x'00' AS BLOB|SET data = " crates --glob '*.rs'`: each spoil must change the bytes (flip them
+  with XOR, append) or be followed by an assertion that fails when the data reads intact.
+- **Prevention**: flip bits instead of writing a value, and assert that the read reports the damage (a corrupt row, a
+  quarantine) before comparing results.
+- **Regression test**: `perfy-collector` `advice_reads_tests` `Seeded::build` asserts that each spoiled chunk reads as
+  corrupt (every test of the file builds it).
+- **Instances**:
+  - 2026-12-20: `advice_reads_tests` (fixed by item 504's review). Checked: the spoils of perfy-store's
+    `compact_tests`, `jobs_tests`, `rollup_tests` and `reader.rs` are followed by assertions on the corrupt row or the
+    quarantine, which fail on an unchanged blob; in `reader::tests::kept_reads_equal_reads_as_the_rows_change` an
+    unchanged blob only leaves one random step without a change.
+
 ### BC-3320 A strict comparison with the smallest value used as "no lower bound"
 
 - **Class**: a scan from the start is written as `key > i64::MIN` (or a cursor starts at `i64::MIN` and asks for the
@@ -18087,6 +18151,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 507, 2026-12-20: `label_rollup::read_seconds` (fixed: `read_inputs`).
   - Open, next step 504 (F4 of the same hunt): the Advice's cross scan reads every label series of the catalogue and
     uses about 7 (`workload_cmd::cross_scan`).
+  - item 504, 2026-12-20: the Advice's cross scan read every label series of the catalogue (16 on the measure store) and
+    used at most 8 (fixed: `workload_cmd::scan_metric`, read through `timeline::stored_labels`).
 
 ### BC-3322 Arrays indexed by position in place of a map keyed by value, losing the merge of a repeated key
 
