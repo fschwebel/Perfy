@@ -929,8 +929,17 @@ fn a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts() {
     // Day 0 at 08:00 to day 1 at 17:00: four builds, across several 4 h blocks.
     let mut u = unit_over(8 * 3600, DAY + 17 * 3600);
     let mut mix = BTreeMap::new();
-    complete(&view, (&names, &sources), Reached::ALL, &mut u, &mut mix).expect("complete");
-    let labels = crate::timeline::stored(&view, u.start, u.end).expect("labels");
+    complete(
+        &view,
+        (&names, &sources),
+        Reached::ALL,
+        &mut u,
+        (&mut mix, &mut UnreadSeconds::default()),
+    )
+    .expect("complete");
+    let labels = crate::timeline::stored(&view, u.start, u.end)
+        .expect("labels")
+        .labels;
     let active = labels
         .iter()
         .filter(|l| l.state.is_some_and(|s| s != State::Idle))
@@ -940,5 +949,126 @@ fn a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts() {
     assert_eq!(
         (u.seconds, u.coverage, mix.values().sum::<u64>() <= active),
         (active, Some((labels.len() as f64 / length).min(1.0)), true)
+    );
+}
+
+/// Spoils the stored chunks of `metric` whose block starts in `[from, to)`: the last byte of each (in its checksum)
+/// flipped, so that each always changes (BC-3303), checked to read as blocks that do not decode. Returns their ids and
+/// bytes, for [`restore_chunks`].
+fn spoil_chunks(
+    db: &std::path::Path,
+    metric: &str,
+    (from, to): (Timestamp, Timestamp),
+) -> Vec<(i64, Vec<u8>)> {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut st = conn
+            .prepare(
+                "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series JOIN metric m ON m.id = \
+                 s.metric WHERE m.name = ?1 AND c.block_start >= ?2 AND c.block_start < ?3",
+            )
+            .expect("prepare");
+        st.query_map((metric, from.micros(), to.micros()), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("chunks")
+        .collect::<Result<_, _>>()
+        .expect("chunk rows")
+    };
+    for (id, data) in &rows {
+        let mut spoiled = data.clone();
+        if let Some(last) = spoiled.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute(
+            "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+            (spoiled, id),
+        )
+        .expect("spoil");
+    }
+    drop(conn);
+    let view = StoreView::open(db).expect("view");
+    let e = view
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == metric)
+        .expect("series");
+    let read = view.read_series(e.id, from, to).expect("read");
+    assert_eq!(
+        (rows.is_empty(), read.corrupt.len()),
+        (false, rows.len()),
+        "{metric} does not decode"
+    );
+    rows
+}
+
+/// Puts back the chunks [`spoil_chunks`] returned.
+fn restore_chunks(db: &std::path::Path, rows: Vec<(i64, Vec<u8>)>) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    for (id, data) in rows {
+        conn.execute("UPDATE raw_chunk SET data = ?1 WHERE id = ?2", (data, id))
+            .expect("restore");
+    }
+}
+
+/// Item 514 (BC-3321, BC-977): Compare reads only the label series of the fields it uses (the state, the workload, the
+/// version and the roles). With the `label.tags` chunks of the after window spoiled, the comparison is that of the
+/// store intact; before, their seconds counted as unlabelled ("Coverage differs: 100 % of the unit seconds labelled on
+/// before against 25 % on after", not comparable, and nothing named the blocks). With the `label.state` chunk of the
+/// after window's first block spoiled, the seconds of the unit it holds are left out of that unit's coverage,
+/// limiters, mix and versions, and a "not checked" line names the block; the sides stay comparable.
+#[test]
+fn a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named() {
+    let dir = TestDir::new("compare-label-unread");
+    let db = store(&dir);
+    let now = Timestamp::from_secs(T0 + 4 * DAY);
+    let [a, b] = around(Timestamp::from_secs(T0 + 2 * DAY), 2, now);
+    let filter = Filter {
+        workload: None,
+        label: Some("build".to_owned()),
+    };
+    let run = || {
+        let view = StoreView::open(&db).expect("view");
+        compare(
+            &view,
+            a,
+            b,
+            &filter,
+            ("before", "after"),
+            &crate::logging::null(),
+        )
+        .expect("compare")
+    };
+    let intact = run();
+    let tags = spoil_chunks(&db, "label.tags", b);
+    let unused = run();
+    restore_chunks(&db, tags);
+    let block = (
+        Timestamp::from_secs(T0 + 2 * DAY + 8 * 3600),
+        Timestamp::from_secs(T0 + 2 * DAY + 12 * 3600),
+    );
+    let state = spoil_chunks(&db, "label.state", block);
+    let used = run();
+    restore_chunks(&db, state);
+    let line = format!(
+        "the labels of 300 s of the units of after, not read (label.state: the block of {} does not decode (",
+        crate::format::utc(block.0)
+    );
+    assert_eq!(
+        (
+            intact.comparable(),
+            unused.render() == intact.render(),
+            used.comparable(),
+            (used.b.units, used.b.seconds + 300),
+            used.not_checked
+                .iter()
+                .filter(|l| l.starts_with(&line))
+                .count(),
+        ),
+        (true, true, true, (intact.b.units, intact.b.seconds), 1),
+        "{}\n{}",
+        intact.render(),
+        used.render()
     );
 }

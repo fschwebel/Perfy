@@ -95,7 +95,7 @@ fn long_run(name: &str) -> Harness {
 fn explain_takes_the_stored_reference_of_a_run_that_began_before_its_range() {
     let h = long_run("timeline-explain-reference");
     let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
-    let stored = stored(&view, at(700), at(701)).expect("stored");
+    let stored = stored(&view, at(700), at(701)).expect("stored").labels;
     assert!(
         stored
             .first()
@@ -346,6 +346,40 @@ fn a_gap_inside_a_block_that_was_not_read_has_no_stored_data() {
             "no stored data".to_owned(),
             "process rows not read".to_owned()
         )
+    );
+}
+
+/// Item 514 (BC-977): Explain's stored record of a second whose stored `label.tags` block does not decode is "not read",
+/// naming the block, where it read as a record without tags (or "none" for a `label.state` block); the explanation of
+/// the second, recomputed from the other stored data, still reads.
+#[test]
+fn explain_names_a_stored_record_whose_label_block_does_not_decode_as_not_read() {
+    use crate::relabel::tests::{f10d, live};
+    let h = live("timeline-explain-label-unread", &f10d(0), false);
+    let db = h.dir.join("perfy.db");
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+    // The last byte of the 00:00 block's chunk, in its checksum, flipped (BC-3303).
+    let (id, mut data): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series JOIN metric m ON m.id = s.metric \
+             WHERE c.block_start = ?1 AND m.name = 'label.tags'",
+            [at(0).micros()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("chunk");
+    if let Some(last) = data.last_mut() {
+        *last ^= 0xFF;
+    }
+    conn.execute("UPDATE raw_chunk SET data = ?1 WHERE id = ?2", (data, id))
+        .expect("spoil");
+    drop(conn);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(&view, at(400), &perfy_analyze::ClassifierConfig::default());
+    assert!(
+        text.as_ref().is_ok_and(|t| t.contains(
+            "stored record: not read (label.tags: the block of 2026-10-04T00:00:00Z does not decode ("
+        )),
+        "{text:?}"
     );
 }
 

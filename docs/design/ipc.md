@@ -306,7 +306,9 @@ each within the reply's range (`seconds` from 1 to the run's length; state, limi
 mean confidence 0-1, reason and tags; over 4096, neighbouring runs are merged under the main label of each bin of
 2^k seconds or minutes so that the whole range stays covered, with a note, H3-01), the newest 256 episodes and 256
 sessions with the counts of those left out, 256 events (as `AdviceReply`) and 8 notes (with a workload filter, one
-names the time of the other workloads and idle time left out, H3-02); names of resources, reasons and tags
+names the time of the other workloads and idle time left out, H3-02; per second, one names the first span of labels
+left out because their stored block of a series of the runs' fields does not decode, item 514: the reply has no run
+there, so the window draws those seconds as a gap); names of resources, reasons and tags
 are 1 to 64 B; image names and Explain lines are external text that clients escape. An Explain trace has at most 512
 lines of at most 1024 B (the last kept says how many were left out). A reply filled to every cap fits the 16 MiB
 frame (`v3_replies_filled_to_every_cap_fit_in_a_response_frame`, the largest about 13 MB).

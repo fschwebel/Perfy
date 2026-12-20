@@ -21,12 +21,202 @@
 //! it ends. The readers of an evaluation run one after the other, so an evaluation holds at most [`KEPT_BYTES`] of
 //! them at a time (test `advice_reads_tests::each_reader_keeps_at_most_its_bound_of_decoded_blocks`); nothing is kept
 //! from one evaluation to the next.
+//!
+//! Item 514 (LABEL-UNDECODABLE, BC-977): a sealed block of a series that does not decode gives none of its ticks to a
+//! read (`RawRead::corrupt` names it), so its seconds would read as seconds without a sample of the series: "no tag",
+//! "no GAME second", "no GPU memory". [`SeriesReads::read_known`] gives the spans of the read's range whose samples are
+//! unknown ([`UnreadSpan`]), and each reader treats them through its existing path for what it could not read: the
+//! cross scan counts their hours as unreadable, the GAME seconds become a read error, the slice readers and the VRAM
+//! history leave their seconds out and count them ([`UnreadSeconds`], named in the Inputs paragraph; the AI
+//! placement's `label.tags` only from its offload medians, BC-3404), the cross scan's clock reads fail as a read
+//! error does, the cool-start clock leaves out the runs they hold (BC-2509); the headroom leaves their seconds out, as
+//! a second counts there only with its three label values. A reader reads only the series it uses (BC-3321), so that a
+//! block of another one changes nothing.
+//!
+//! Limit: the spans come from the rows a read reports as not decoding. The daily job moves the undecodable rows its
+//! steps meet to quarantine (`Writer::quarantine`), and a moved chunk reads as samples without a value, with no
+//! corrupt row: from then on its seconds read as seconds without the series again. The quarantine table keeps no
+//! series to attribute such a row to (open, advisor.md §12.5a).
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
+use perfy_store::catalogue::SeriesEntry;
 use perfy_store::kept_blocks::DecodedBlocks;
-use perfy_store::reader::RawRead;
+use perfy_store::quarantine::CorruptRow;
+use perfy_store::reader::{RawPoint, RawRead};
 use perfy_store::view::{StoreView, ViewError};
+
+/// Item 514 (BC-977): a span of a read's range whose samples are unknown: that of a sealed block of the series that does
+/// not decode, from the block's start to its end ([`StoreView::block_end`]: the next block's start, the end of its UTC
+/// day or the group's sealed-until mark, whichever comes first), within the read's range. A tick of the span has no
+/// sample in the read; it is never a tick without a sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadSpan {
+    /// µs, `[from, to)`, inside the read's range.
+    pub from: i64,
+    pub to: i64,
+    /// The series, the block and why: "label.tags: the block of 2026-10-04T00:00:00Z does not decode (...)".
+    pub cause: String,
+}
+
+impl UnreadSpan {
+    /// Whether the tick `t` (µs) lies in the span.
+    pub(crate) fn holds(&self, t: i64) -> bool {
+        self.from <= t && t < self.to
+    }
+
+    /// Whether the span meets `[from, to)` (µs).
+    pub(crate) fn meets(&self, from: i64, to: i64) -> bool {
+        self.from < to && from < self.to
+    }
+}
+
+/// The spans of `[from, to)` whose samples of `e` are unknown: those of the blocks of `corrupt`, the rows a read of that
+/// range could not decode. A block the reader fetched that ends before `from` (it starts before the range, and the
+/// group has no block after it up to `from`) gives no span.
+pub(crate) fn unread_spans(
+    view: &StoreView,
+    e: &SeriesEntry,
+    corrupt: &[CorruptRow],
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<UnreadSpan>, ViewError> {
+    let mut out = Vec::new();
+    for c in corrupt {
+        let end = view.block_end(e.group, c.ts)?;
+        let (a, b) = (
+            c.ts.micros().max(from.micros()),
+            end.micros().min(to.micros()),
+        );
+        if a < b {
+            out.push(UnreadSpan {
+                from: a,
+                to: b,
+                cause: format!(
+                    "{}: the block of {} does not decode ({})",
+                    e.metric,
+                    crate::format::utc(c.ts),
+                    c.reason
+                ),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A read of a series ([`SeriesReads::read_known`]): its points and the spans of its range whose samples are unknown.
+#[derive(Debug, Default)]
+pub(crate) struct KnownRead {
+    pub points: Vec<RawPoint>,
+    pub unread: Vec<UnreadSpan>,
+}
+
+/// Item 514 (BC-977): the seconds of one slice whose samples are unknown in a series read for it, one slot per second of
+/// the slice (`advice_cmd::slot`), and the first cause.
+#[derive(Debug)]
+pub(crate) struct UnreadSlots {
+    slots: Vec<bool>,
+    cause: Option<String>,
+}
+
+impl UnreadSlots {
+    /// No unknown second among `n` slots.
+    pub(crate) fn new(n: usize) -> UnreadSlots {
+        UnreadSlots {
+            slots: vec![false; n],
+            cause: None,
+        }
+    }
+
+    /// No unknown second, for the next slice.
+    pub(crate) fn clear(&mut self) {
+        self.slots.fill(false);
+        self.cause = None;
+    }
+
+    /// Marks the seconds of `spans` in a slice that starts at `from` µs.
+    pub(crate) fn mark(&mut self, spans: &[UnreadSpan], from: i64) {
+        for s in spans {
+            let first = s.from.saturating_sub(from).max(0).div_euclid(1_000_000);
+            // The slot of the span's last tick.
+            let last =
+                s.to.saturating_sub(1)
+                    .saturating_sub(from)
+                    .div_euclid(1_000_000);
+            let (Ok(first), Ok(last)) = (usize::try_from(first), usize::try_from(last)) else {
+                continue;
+            };
+            let end = last.saturating_add(1).min(self.slots.len());
+            if let Some(slots) = self.slots.get_mut(first.min(end)..end) {
+                slots.fill(true);
+            }
+            if self.cause.is_none() {
+                self.cause = Some(s.cause.clone());
+            }
+        }
+    }
+
+    /// Whether the second of `slot` is unknown.
+    pub(crate) fn holds(&self, slot: usize) -> bool {
+        self.slots.get(slot).is_some_and(|u| *u)
+    }
+
+    /// The unknown seconds.
+    pub(crate) fn count(&self) -> u64 {
+        u64::try_from(self.slots.iter().filter(|u| **u).count()).unwrap_or(u64::MAX)
+    }
+
+    /// The first cause marked.
+    pub(crate) fn cause(&self) -> Option<&str> {
+        self.cause.as_deref()
+    }
+}
+
+/// The seconds of the union of `spans`, the last one counted whole.
+pub(crate) fn span_seconds(spans: &[UnreadSpan]) -> u64 {
+    let mut sorted: Vec<(i64, i64)> = spans.iter().map(|s| (s.from, s.to)).collect();
+    sorted.sort_unstable();
+    let mut total: i64 = 0;
+    let mut reached = i64::MIN;
+    for (a, b) in sorted {
+        let a = a.max(reached);
+        if b > a {
+            total = total.saturating_add(b.saturating_sub(a));
+            reached = b;
+        }
+    }
+    u64::try_from(total.saturating_add(999_999).div_euclid(1_000_000)).unwrap_or(0)
+}
+
+/// Item 514 (BC-977): the seconds a reader left out because a block of a series it reads does not decode, and the
+/// first cause, for the Inputs paragraph.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadSeconds {
+    pub seconds: u64,
+    pub cause: Option<String>,
+}
+
+impl UnreadSeconds {
+    /// Counts `seconds` left out for `cause`; the first cause counted is kept.
+    pub(crate) fn add(&mut self, seconds: u64, cause: Option<&str>) {
+        if seconds == 0 {
+            return;
+        }
+        self.seconds = self.seconds.saturating_add(seconds);
+        if self.cause.is_none() {
+            self.cause = cause.map(str::to_owned);
+        }
+    }
+
+    /// "; N s not read, left out (cause)" for an Inputs line, empty when nothing was left out.
+    pub(crate) fn suffix(&self) -> String {
+        match &self.cause {
+            Some(cause) if self.seconds > 0 => {
+                format!("; {} s not read, left out ({cause})", self.seconds)
+            }
+            _ => String::new(),
+        }
+    }
+}
 
 /// Bytes of decoded blocks one reader keeps at most [P]: each series keeps the blocks of its last read, one or two
 /// (a range across a block's end), and a compacted day of a 1 Hz series takes about 0.1 to 0.3 MB (its blob and its
@@ -101,6 +291,23 @@ impl SeriesReads {
             Some(kept) => view.read_series_kept(id, from, to, kept),
             None => view.read_series(id, from, to),
         }
+    }
+
+    /// The samples of `e` over `[from, to)`, as [`SeriesReads::read`] gives them, with the spans of the range whose
+    /// samples are unknown (item 514, [`unread_spans`]).
+    pub(crate) fn read_known(
+        &mut self,
+        view: &StoreView,
+        e: &SeriesEntry,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<KnownRead, ViewError> {
+        let read = self.read(view, e.id, from, to)?;
+        let unread = unread_spans(view, e, &read.corrupt, (from, to))?;
+        Ok(KnownRead {
+            points: read.points,
+            unread,
+        })
     }
 
     /// Whether the cross scan reads every label series of the catalogue (the tests' reference) rather than those it

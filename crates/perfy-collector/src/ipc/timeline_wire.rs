@@ -414,8 +414,13 @@ fn reply(
     // workloads is known and named (it is recorded, not a gap).
     let (all_runs, unit) = match req.per {
         TimelinePer::Second => {
-            let labels = crate::timeline::stored(view, from, to).map_err(internal)?;
-            (second_runs(&labels, None), SECOND_US)
+            // Item 514 (BC-3321): the runs' fields only, so that a block of another label series that does not decode
+            // leaves the runs whole.
+            let read = crate::timeline::stored_fields(view, (from, to), crate::timeline::run_field)
+                .map_err(internal)?;
+            // Item 514 (BC-977): the seconds of a stored label block that does not decode are unknown, not unlabelled.
+            notes.extend(crate::timeline::unread_text(&read.unread));
+            (second_runs(&read.labels, None), SECOND_US)
         }
         TimelinePer::Minute => {
             let read = view.label_rollups(Level::L1, from, to).map_err(internal)?;

@@ -28,7 +28,7 @@
 //! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
 //! series.
 
-use crate::advice_reads::SeriesReads;
+use crate::advice_reads::{SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
 use crate::advice_timing::mark;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
@@ -380,6 +380,10 @@ pub(crate) struct ScanRead {
     pub not_checked: usize,
     /// The first error of the clock reads of X.cooling's measured clocks (COOLING-REF); the hours still count.
     pub clock_error: Option<String>,
+    /// Item 514 (BC-132): the 4 h blocks scanned that a clock read error left without clocks (their stored tags
+    /// count), and those a temperature-limit read error left without limits, for the Inputs line of `clock_error`.
+    pub clocks_left: usize,
+    pub limits_left: usize,
     /// N3C-F03 (BC-1400): `thermal_limit` seconds without a stress tool in which a measured power or current limit
     /// held (`workload_rules::MEASURED_POWER_LIMITS`): left out of the lost clock speed, whatever the reference (the
     /// learned cool-start clock included).
@@ -436,8 +440,13 @@ fn cross_day(w: Workload, day: Date) -> CrossDay {
 /// 6 of the 16 of the 14-day measure store), where it read every label series of the catalogue, and each series
 /// keeps the blocks of its last read for the next block ([`SeriesReads::last_read`]: a compacted day whose blocks
 /// the scan reads one after the other is decoded once). The result is that of plain reads of every label series
-/// (`advice_reads_tests`), except that a read error of a label series the scan does not use no longer leaves the
-/// block's hours unread.
+/// (`advice_reads_tests`), except that a read error of a label series the scan does not use, or a block of it that
+/// does not decode (item 514), no longer leaves the block's hours unread.
+///
+/// Item 514 (BC-977): an hour that meets a block of a label series the scan reads that does not decode is unknown, as
+/// an hour whose labels did not read, and a clock, temperature or limit block that does not decode is a clock read
+/// error. Labels of older builds rebuild their reference clock over the seconds read, so that a run that began in such
+/// a block starts again after it, as after a gap.
 fn cross_scan(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -518,21 +527,43 @@ pub(crate) fn cross_scan_with(
         };
         let from = Timestamp::from_micros(first.saturating_sub(preroll));
         let to = Timestamp::from_micros(last.saturating_add(HOUR_US));
-        let labels = match crate::advice_cmd::optional(crate::timeline::stored_labels(
-            view,
-            entries,
-            (from, to),
-            |m| every || scan_metric(m),
-            reads,
-        ))? {
-            Ok(labels) => labels,
-            Err(e) => {
-                read.read += starts.len();
-                read.unreadable += starts.len();
-                read.error.get_or_insert(e);
-                continue;
-            }
-        };
+        let crate::timeline::StoredRead { labels, unread } =
+            match crate::advice_cmd::optional(crate::timeline::stored_labels(
+                view,
+                entries,
+                (from, to),
+                |m| every || scan_metric(m),
+                reads,
+            ))? {
+                Ok(read) => read,
+                Err(e) => {
+                    read.read += starts.len();
+                    read.unreadable += starts.len();
+                    read.error.get_or_insert(e);
+                    continue;
+                }
+            };
+        // Item 514 (BC-977): an hour that meets a block of a label series the scan reads that does not decode is unknown,
+        // as an hour whose labels did not read: its seconds come from the rollups, not checked (`unread_buckets`).
+        // Before, its seconds read as seconds without the block's series: no tag, no MEM ON, or no label at all.
+        let (starts, unknown): (Vec<i64>, Vec<i64>) = starts.into_iter().partition(|start| {
+            !unread
+                .iter()
+                .any(|u| u.meets(*start, start.saturating_add(HOUR_US)))
+        });
+        if let Some(u) = unread.iter().find(|u| {
+            unknown
+                .iter()
+                .any(|start| u.meets(*start, start.saturating_add(HOUR_US)))
+        }) {
+            read.read += unknown.len();
+            read.unreadable += unknown.len();
+            read.error
+                .get_or_insert_with(|| format!("labels: {}", u.cause));
+        }
+        if starts.is_empty() {
+            continue;
+        }
         // A clock read error leaves the block without clocks (the stored tags count; N3A-F03: its inferred
         // power-limit seconds say nothing about the temperature).
         count.clocks = match crate::advice_cmd::optional(clock_ids.read(view, from, to, reads))? {
@@ -542,6 +573,7 @@ pub(crate) fn cross_scan_with(
             }
             Err(e) => {
                 read.clock_error.get_or_insert(e);
+                read.clocks_left += 1;
                 None
             }
         };
@@ -554,6 +586,7 @@ pub(crate) fn cross_scan_with(
                 Ok(limits) => limits,
                 Err(e) => {
                     read.clock_error.get_or_insert(e);
+                    read.limits_left += 1;
                     BTreeSet::new()
                 }
             }
@@ -749,15 +782,41 @@ const COOLING_PREROLL_US: i64 = 15 * 60 * 1_000_000;
 
 /// The package clock and temperature series the cross scan reads (COOLING-REF, DEC-152).
 #[derive(Debug, Default)]
-struct ClockSeries {
+struct ClockSeries<'a> {
     /// `cpu.freq.actual` of each package, with its package number.
-    freq: Vec<(u16, perfy_model::identity::SeriesId)>,
+    freq: Vec<(u16, &'a SeriesEntry)>,
     /// #193: `cpu.busy` of each package, which package's clock is the package clock on several packages.
-    busy: Vec<(u16, perfy_model::identity::SeriesId)>,
-    temp: Vec<perfy_model::identity::SeriesId>,
+    busy: Vec<(u16, &'a SeriesEntry)>,
+    temp: Vec<&'a SeriesEntry>,
     /// N3V-F05: the temperature limits the plateau rule compares the temperature with: Intel's `cpu.temp.limit`
     /// (broker) and the Ryzen Master SDK's cHTC limit `cpu.htc.limit`.
-    limit: Vec<perfy_model::identity::SeriesId>,
+    limit: Vec<&'a SeriesEntry>,
+}
+
+/// Item 514 (BC-977): the points of `e` over `[from, to)`, with the spans of the read whose samples are unknown (a
+/// block of `e` that does not decode) and that hold a second `keep` accepts. Those seconds are unknown, never seconds
+/// without a clock, temperature or limit: the cross scan takes such a span as a read error of its block's clocks
+/// ([`ClockSeries::read`], named in the Inputs paragraph), the cool-start clock leaves out the runs it meets. `what`
+/// names a read error.
+fn read_kept_spans(
+    reads: &mut SeriesReads,
+    view: &StoreView,
+    e: &SeriesEntry,
+    (from, to): (Timestamp, Timestamp),
+    keep: &impl Fn(i64) -> bool,
+    what: &str,
+) -> Result<(Vec<perfy_store::reader::RawPoint>, Vec<UnreadSpan>), String> {
+    let read = reads.read_known(view, e, from, to).map_err(ctx(what))?;
+    let unread = read
+        .unread
+        .into_iter()
+        .filter(|u| {
+            let first = u.from.div_euclid(1_000_000);
+            let last = u.to.saturating_sub(1).div_euclid(1_000_000);
+            (first..=last).any(keep)
+        })
+        .collect();
+    Ok((read.points, unread))
 }
 
 /// Per UTC second: the package actual frequency (MHz, the clock package's, [`clock_of`]) and the highest package
@@ -783,29 +842,30 @@ fn clock_of(readings: &PackageClocks) -> Option<f64> {
     readings.get(i).and_then(|(_, clock)| *clock)
 }
 
-impl ClockSeries {
+impl<'a> ClockSeries<'a> {
     /// `cpu.freq.actual` and `cpu.busy` of every package (#184, #193: the classifier reads the busiest package's
     /// clock), and their temperatures: Tctl (Ryzen Master SDK or PawnIO) and Intel's `cpu.temp.package`, and their
     /// limits.
-    fn of(entries: &[SeriesEntry]) -> ClockSeries {
-        let numbered = |metrics: &[&str]| -> Vec<(u16, perfy_model::identity::SeriesId)> {
+    fn of(entries: &'a [SeriesEntry]) -> ClockSeries<'a> {
+        let numbered = |metrics: &[&str]| -> Vec<(u16, &'a SeriesEntry)> {
             entries
                 .iter()
                 .filter(|e| metrics.contains(&e.metric.as_str()))
-                .filter_map(|e| Some((package_of(&e.entity)?, e.id)))
+                .filter_map(|e| Some((package_of(&e.entity)?, e)))
                 .collect()
         };
-        let ids = |metrics: &[&str]| numbered(metrics).into_iter().map(|(_, id)| id).collect();
+        let all = |metrics: &[&str]| numbered(metrics).into_iter().map(|(_, e)| e).collect();
         ClockSeries {
             freq: numbered(&["cpu.freq.actual"]),
             busy: numbered(&["cpu.busy"]),
-            temp: ids(&["cpu.tctl", "cpu.temp.package"]),
-            limit: ids(&["cpu.temp.limit", "cpu.htc.limit"]),
+            temp: all(&["cpu.tctl", "cpu.temp.package"]),
+            limit: all(&["cpu.temp.limit", "cpu.htc.limit"]),
         }
     }
 
     /// N3V-F05: the seconds of `[from, to)` with a temperature limit in the plausible range, as the plateau rule
-    /// takes it (`signals::temperature_limit_c`).
+    /// takes it (`signals::temperature_limit_c`). Item 514: a block that does not decode is a read error
+    /// ([`read_kept_spans`]).
     fn limit_seconds(
         &self,
         view: &StoreView,
@@ -814,12 +874,13 @@ impl ClockSeries {
         reads: &mut SeriesReads,
     ) -> Result<BTreeSet<i64>, String> {
         let mut out = BTreeSet::new();
-        for id in &self.limit {
-            for p in reads
-                .read(view, *id, from, to)
-                .map_err(ctx("temperature limits"))?
-                .points
-            {
+        for e in &self.limit {
+            let (points, unread) =
+                read_kept_spans(reads, view, e, (from, to), &|_| true, "temperature limits")?;
+            if let Some(u) = unread.first() {
+                return Err(format!("temperature limits: {}", u.cause));
+            }
+            for p in points {
                 if temperature_limit_c(p.usable()).is_some() {
                     out.insert(p.ts.micros().div_euclid(1_000_000));
                 }
@@ -830,7 +891,7 @@ impl ClockSeries {
 
     /// The usable values of `[from, to)` by second; a value outside a physical range (a clock outside
     /// `signals::clock_mhz`, as the classifier reads it, N3C-F05; a temperature outside −40 to 200 °C) or not finite
-    /// is no reading.
+    /// is no reading. Item 514: a block that does not decode is a read error ([`read_kept_spans`]).
     fn read(
         &self,
         view: &StoreView,
@@ -838,11 +899,17 @@ impl ClockSeries {
         to: Timestamp,
         reads: &mut SeriesReads,
     ) -> Result<Clocks, String> {
-        self.read_kept(view, from, to, true, |_| true, reads)
+        let (clocks, unread) = self.read_kept(view, from, to, true, |_| true, reads)?;
+        match unread.first() {
+            Some(u) => Err(format!("clocks: {}", u.cause)),
+            None => Ok(clocks),
+        }
     }
 
     /// [`ClockSeries::read`], keeping only the seconds `keep` accepts (N3C-F11), and the frequency only with `freq`.
     /// On several packages each package's load is read too, for the clock package of each second ([`clock_of`]).
+    /// Item 514 (BC-977): with the spans of a block that does not decode and holds a kept second
+    /// ([`read_kept_spans`]); before, its seconds read as seconds without a clock or a temperature.
     fn read_kept(
         &self,
         view: &StoreView,
@@ -851,8 +918,9 @@ impl ClockSeries {
         freq: bool,
         keep: impl Fn(i64) -> bool,
         reads: &mut SeriesReads,
-    ) -> Result<Clocks, String> {
+    ) -> Result<(Clocks, Vec<UnreadSpan>), String> {
         let mut out = Clocks::new();
+        let mut unknown: Vec<UnreadSpan> = Vec::new();
         // Per second, each package's (load, clock).
         let mut packages: BTreeMap<i64, PackageClocks> = BTreeMap::new();
         let several = self
@@ -865,15 +933,13 @@ impl ClockSeries {
         let none = Vec::new();
         let freq_ids = if freq { &self.freq } else { &none };
         let busy_ids = if freq && several { &self.busy } else { &none };
-        let temp_ids: Vec<(u16, perfy_model::identity::SeriesId)> =
-            self.temp.iter().map(|id| (0, *id)).collect();
+        let temp_ids: Vec<(u16, &SeriesEntry)> = self.temp.iter().map(|e| (0, *e)).collect();
         for (ids, what) in [(busy_ids, 0), (freq_ids, 1), (&temp_ids, 2)] {
-            for (package, id) in ids {
-                for p in reads
-                    .read(view, *id, from, to)
-                    .map_err(ctx("clocks"))?
-                    .points
-                {
+            for (package, e) in ids {
+                let (points, unread) =
+                    read_kept_spans(reads, view, e, (from, to), &keep, "clocks")?;
+                unknown.extend(unread);
+                for p in points {
                     let second = p.ts.micros().div_euclid(1_000_000);
                     if !keep(second) {
                         continue;
@@ -916,7 +982,7 @@ impl ClockSeries {
                 e.0 = clock_of(readings);
             }
         }
-        Ok(out)
+        Ok((out, unknown))
     }
 }
 
@@ -1024,6 +1090,10 @@ pub(crate) struct CoolRead {
     pub cool: usize,
     pub learned: Option<f64>,
     pub error: Option<String>,
+    /// Item 514 (BC-977, BC-2509): the runs left out because a stored block of a series read around their start does
+    /// not decode, and the first cause; the clock is learned from the others.
+    pub not_read: usize,
+    pub not_read_cause: Option<String>,
 }
 
 /// One all-core run's start: the median clock of its first 10 s (MHz, from at least 5 sane readings), its first
@@ -1109,7 +1179,7 @@ fn table_tjmax(view: &StoreView) -> Result<Option<f64>, String> {
 /// (N3C-F11). The limit is the stored cHTC (`cpu.htc.limit`) or Intel limit (`cpu.temp.limit`), else the model's
 /// TjMax of the CPU facts table, each only in the plausible range of `signals::temperature_limit_c` (N3C-F04: a
 /// 200 °C limit made every run a cool start).
-fn cool_start_clock(
+pub(crate) fn cool_start_clock(
     view: &StoreView,
     entries: &[SeriesEntry],
     episodes: &[EpisodeSummary],
@@ -1148,14 +1218,13 @@ fn cool_start_clock(
     // #193: the limits of every package, as `ClockSeries::limit`.
     let limits = ids.limit.clone();
     let stored_from = reference_since(entries);
-    let reference_ids: Vec<perfy_model::identity::SeriesId> = entries
+    let references_of: Vec<&SeriesEntry> = entries
         .iter()
         .filter(|e| {
             e.group == perfy_collect::groups::LABEL_GROUP.id
                 && e.metric == record::REFERENCE_METRIC
                 && package_of(&e.entity).is_some()
         })
-        .map(|e| e.id)
         .collect();
     let mut by_day: BTreeMap<i64, Vec<Timestamp>> = BTreeMap::new();
     for t in runs {
@@ -1193,13 +1262,17 @@ fn cool_start_clock(
         let lo = Timestamp::from_micros(lo.saturating_mul(1_000_000));
         let hi = Timestamp::from_micros(hi.saturating_mul(1_000_000));
         let keep = |s: i64| in_windows(&merged, s);
+        // Item 514 (BC-977, BC-2509): the spans of a stored block of a series read that does not decode and holds a kept
+        // second; a run whose kept seconds meet one is left out and counted, and the clock is learned from the other
+        // runs. Before, such a run read as one without its reference, temperature or limit.
+        let mut unknown: Vec<UnreadSpan> = Vec::new();
+        let mut plain = SeriesReads::plain();
         let mut references: BTreeMap<i64, f64> = BTreeMap::new();
-        for id in &reference_ids {
-            for p in view
-                .read_series(*id, lo, hi)
-                .map_err(ctx("reference clock"))?
-                .points
-            {
+        for e in &references_of {
+            let (points, unread) =
+                read_kept_spans(&mut plain, view, e, (lo, hi), &keep, "reference clock")?;
+            unknown.extend(unread);
+            for p in points {
                 let s = p.ts.micros().div_euclid(1_000_000);
                 if let Some(mhz) = clock_mhz(p.usable().map(|hz| hz / 1e6)).filter(|_| keep(s)) {
                     references.insert(s, mhz);
@@ -1210,10 +1283,13 @@ fn cool_start_clock(
         let fallback = day
             .iter()
             .any(|t| stored_from.is_none_or(|f| t.micros() < f));
-        let clocks = ids.read_kept(view, lo, hi, fallback, keep, &mut SeriesReads::plain())?;
+        let (clocks, unread) = ids.read_kept(view, lo, hi, fallback, keep, &mut plain)?;
+        unknown.extend(unread);
         let mut limit_at: BTreeMap<i64, f64> = BTreeMap::new();
-        for id in &limits {
-            for p in view.read_series(*id, lo, hi).map_err(ctx("limits"))?.points {
+        for e in &limits {
+            let (points, unread) = read_kept_spans(&mut plain, view, e, (lo, hi), &keep, "limits")?;
+            unknown.extend(unread);
+            for p in points {
                 let s = p.ts.micros().div_euclid(1_000_000);
                 if let Some(v) = temperature_limit_c(p.usable()).filter(|_| keep(s)) {
                     // #193: the lowest package limit of the second, against the hottest package.
@@ -1222,8 +1298,19 @@ fn cool_start_clock(
             }
         }
         for start in day {
-            read.read += 1;
             let s0 = start.micros().div_euclid(1_000_000);
+            // The run's kept seconds, as `windows` keeps them.
+            let kept = (
+                s0.saturating_sub(RUN_BEFORE_S + 1)
+                    .saturating_mul(1_000_000),
+                s0.saturating_add(RUN_AFTER_S).saturating_mul(1_000_000),
+            );
+            if let Some(u) = unknown.iter().find(|u| u.meets(kept.0, kept.1)) {
+                read.not_read += 1;
+                read.not_read_cause.get_or_insert_with(|| u.cause.clone());
+                continue;
+            }
+            read.read += 1;
             // The classifier's run: its reference first stored at its 11th second, not continuing an earlier run.
             let run = references
                 .range(s0.saturating_sub(RUN_BEFORE_S)..s0.saturating_add(RUN_AFTER_S))
@@ -1673,24 +1760,62 @@ fn total_bits(key: i64) -> u64 {
     (key ^ ((((key >> 63) as u64) >> 1) as i64)) as u64
 }
 
+/// The values of one series over a UTC day, in a buffer used again for the next day.
+#[derive(Default)]
+struct DaySeries {
+    /// The valid samples, in time order with one sample per tick.
+    values: Vec<(i64, f64)>,
+    /// Item 514 (BC-977): the sealed rows of the read that do not decode, whose seconds have no value in `values`, and
+    /// the read's range. The headroom leaves those seconds out without looking at them; the GAME seconds take their
+    /// spans ([`DaySeries::unread`]) as a read error.
+    corrupt: Vec<perfy_store::quarantine::CorruptRow>,
+    range: (i64, i64),
+}
+
+impl DaySeries {
+    /// No value, for a series that does not exist.
+    fn clear(&mut self) {
+        self.values.clear();
+        self.corrupt.clear();
+    }
+
+    /// The spans of the read whose samples of `e` (the series read) are unknown ([`crate::advice_reads::unread_spans`]).
+    fn unread(&self, view: &StoreView, e: &SeriesEntry) -> Result<Vec<UnreadSpan>, String> {
+        if self.corrupt.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (from, to) = self.range;
+        crate::advice_reads::unread_spans(
+            view,
+            e,
+            &self.corrupt,
+            (Timestamp::from_micros(from), Timestamp::from_micros(to)),
+        )
+        .map_err(ctx("read"))
+    }
+}
+
 /// The valid samples of a series over `[from, to)` into `out`, in time order with one sample per tick (the last
-/// one read, as a map by tick keeps).
+/// one read, as a map by tick keeps), with the sealed rows that do not decode (item 514).
 fn day_values(
     view: &StoreView,
     e: &SeriesEntry,
     from: Timestamp,
     to: Timestamp,
-    out: &mut Vec<(i64, f64)>,
+    out: &mut DaySeries,
 ) -> Result<(), String> {
     out.clear();
     let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
-    out.extend(
+    out.corrupt = read.corrupt;
+    out.range = (from.micros(), to.micros());
+    let values = &mut out.values;
+    values.extend(
         read.points
             .iter()
             .filter_map(|p| p.usable().map(|v| (p.ts.micros(), v))),
     );
-    out.sort_by_key(|p| p.0);
-    out.dedup_by(|later, kept| {
+    values.sort_by_key(|p| p.0);
+    values.dedup_by(|later, kept| {
         let same = later.0 == kept.0;
         if same {
             *kept = *later;
@@ -1733,15 +1858,19 @@ pub(crate) fn headroom_alone(
         return Ok((Vec::new(), Vec::new()));
     };
     let mut fold = HeadroomFold::default();
-    let (mut hs, mut ss, mut ws) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut hs, mut ss, mut ws) = (
+        DaySeries::default(),
+        DaySeries::default(),
+        DaySeries::default(),
+    );
     for (a, b) in crate::advice_cmd::utc_days(from, to) {
         day_values(view, h, a, b, &mut hs)?;
-        if hs.is_empty() {
+        if hs.values.is_empty() {
             continue;
         }
         day_values(view, s, a, b, &mut ss)?;
         day_values(view, w, a, b, &mut ws)?;
-        fold.day(a, &hs, &ss, &ws);
+        fold.day(a, &hs.values, &ss.values, &ws.values);
     }
     Ok(fold.finish())
 }
@@ -2029,7 +2158,9 @@ pub(crate) type HeadroomAndGame = (Headroom, Result<(GameSeconds, DisplaysRead),
 /// reads (`advice_reads_tests`). The headroom's reads come first, as before: a read error of them ends the evaluation.
 /// A read error of the GAME seconds' own reads (and of a label series the headroom did not read that day) leaves the
 /// GAME seconds out with its error, an optional input, and the pass goes on for the headroom; an interrupted read ends
-/// the evaluation.
+/// the evaluation. Item 514 (BC-977): a block that does not decode is no read error of the headroom, whose seconds count
+/// only with their three label values, so that the block's seconds are left out; it is one of the GAME seconds when
+/// it holds GAME seconds or their workload ([`GameFold::read_day`]).
 pub(crate) fn headroom_and_game_seconds(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -2053,11 +2184,16 @@ pub(crate) fn headroom_and_game_seconds(
         if let Some((h, s, w)) = head {
             day_values(view, h, a, b, &mut days.headroom)?;
             shared.headroom = true;
-            if !days.headroom.is_empty() {
+            if !days.headroom.values.is_empty() {
                 day_values(view, s, a, b, &mut days.state)?;
                 day_values(view, w, a, b, &mut days.workload)?;
                 (shared.state, shared.workload) = (true, true);
-                headroom.day(a, &days.headroom, &days.state, &days.workload);
+                headroom.day(
+                    a,
+                    &days.headroom.values,
+                    &days.state.values,
+                    &days.workload.values,
+                );
             }
         }
         let read = match &mut game {
@@ -2114,13 +2250,13 @@ impl<'a> GameSeries<'a> {
 /// The values of one UTC day, in buffers used again for the next day.
 #[derive(Default)]
 struct DayValues {
-    workload: Vec<(i64, f64)>,
-    state: Vec<(i64, f64)>,
-    tags: Vec<(i64, f64)>,
-    headroom: Vec<(i64, f64)>,
-    refresh: Vec<(i64, f64)>,
-    index: Vec<(i64, f64)>,
-    power: Vec<(i64, f64)>,
+    workload: DaySeries,
+    state: DaySeries,
+    tags: DaySeries,
+    headroom: DaySeries,
+    refresh: DaySeries,
+    index: DaySeries,
+    power: DaySeries,
 }
 
 /// The label series of [`DayValues`] that the headroom read that day for both readers.
@@ -2208,6 +2344,12 @@ impl<'a> GameFold<'a> {
     /// Reads and counts the GAME seconds of the UTC day `[a, b)`: its workload labels first (a day without a GAME
     /// second reads nothing more), then the day's other series, each once; the label series the headroom read that day
     /// (`shared`) are taken from `days` instead of read again.
+    ///
+    /// Item 514 (BC-977): a block that does not decode is a read error of the GAME seconds, which the pass then leaves
+    /// out with their error (the Inputs paragraph names it), when it is a block of the workload labels (its seconds
+    /// may be GAME seconds) or when it holds a GAME second (its power sample: within [`POWER_HOLD_US`] before one).
+    /// Before, the seconds of a `label.tags` block counted as GAME seconds without a tag, and those of a
+    /// `label.workload` or `label.state` block as seconds that were not GAME or CAPPED.
     fn read_day(
         &mut self,
         view: &StoreView,
@@ -2216,7 +2358,7 @@ impl<'a> GameFold<'a> {
         days: &mut DayValues,
         shared: Shared,
     ) -> Result<(), String> {
-        let read = |e: Option<&SeriesEntry>, a, b, buf: &mut Vec<(i64, f64)>| match e {
+        let read = |e: Option<&SeriesEntry>, a, b, buf: &mut DaySeries| match e {
             Some(e) => day_values(view, e, a, b, buf),
             None => {
                 buf.clear();
@@ -2227,7 +2369,10 @@ impl<'a> GameFold<'a> {
         if !shared.workload {
             day_values(view, series.workload, a, b, &mut days.workload)?;
         }
-        if !days.workload.iter().any(|(_, w)| *w == game) {
+        if let Some(u) = days.workload.unread(view, series.workload)?.first() {
+            return Err(u.cause.clone());
+        }
+        if !days.workload.values.iter().any(|(_, w)| *w == game) {
             return Ok(());
         }
         if !shared.state {
@@ -2242,6 +2387,33 @@ impl<'a> GameFold<'a> {
         // The power sample of the day's first seconds can be up to one hold before midnight.
         let before = Timestamp::from_micros(a.micros().saturating_sub(POWER_HOLD_US));
         read(series.power, before, b, &mut days.power)?;
+        let games: Vec<i64> = days
+            .workload
+            .values
+            .iter()
+            .filter(|(_, w)| *w == game)
+            .map(|(t, _)| *t)
+            .collect();
+        // A span holds a GAME second when one lies in it, or for a power sample, within one hold after it.
+        let holds_game = |u: &UnreadSpan, hold: i64| {
+            let i = games.partition_point(|t| *t < u.from);
+            games.get(i).is_some_and(|t| *t < u.to.saturating_add(hold))
+        };
+        for (e, s, hold) in [
+            (Some(series.state), &days.state, 0),
+            (series.tags, &days.tags, 0),
+            (series.headroom, &days.headroom, 0),
+            (series.refresh, &days.refresh, 0),
+            (series.index, &days.index, 0),
+            (series.power, &days.power, POWER_HOLD_US),
+        ] {
+            let Some(e) = e else {
+                continue;
+            };
+            if let Some(u) = s.unread(view, e)?.iter().find(|u| holds_game(u, hold)) {
+                return Err(u.cause.clone());
+            }
+        }
         self.day(days);
         Ok(())
     }
@@ -2254,22 +2426,22 @@ impl<'a> GameFold<'a> {
         let power_bit = 1u64 << (Tag::Power as u8);
         let (mut si, mut ti, mut hi, mut ri, mut pi) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut ii = 0usize;
-        for &(t, w) in &days.workload {
+        for &(t, w) in &days.workload.values {
             if w != game {
                 continue;
             }
-            let state = value_at(&days.state, &mut si, t);
-            let tags = value_at(&days.tags, &mut ti, t)
+            let state = value_at(&days.state.values, &mut si, t);
+            let tags = value_at(&days.tags.values, &mut ti, t)
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u64::MAX as f64)
                 .map_or(0, |v| v as u64);
-            let h = value_at(&days.headroom, &mut hi, t).filter(|h| h.is_finite());
-            let hz = value_at(&days.refresh, &mut ri, t)
+            let h = value_at(&days.headroom.values, &mut hi, t).filter(|h| h.is_finite());
+            let hz = value_at(&days.refresh.values, &mut ri, t)
                 .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz));
             // Item 483: the monitor at that index then (`None` inside: not identified).
-            let display = value_at(&days.index, &mut ii, t)
+            let display = value_at(&days.index.values, &mut ii, t)
                 .and_then(display_index)
                 .map(|d| self.monitors.at(&mut self.mi, t, d));
-            let ac = latest_at(&days.power, &mut pi, t, POWER_HOLD_US);
+            let ac = latest_at(&days.power.values, &mut pi, t, POWER_HOLD_US);
             let at = self.games.partition_point(|s| s.start.micros() <= t);
             let session = at
                 .checked_sub(1)
@@ -2454,29 +2626,34 @@ pub(crate) struct GameVramRead {
     /// Candidate seconds whose holder's process instance did not read, and the first error.
     pub unreadable: u64,
     pub error: Option<String>,
+    /// Item 514 (BC-977): the seconds of the slices read that a block of a holder series does not decode for, left out.
+    pub not_read: UnreadSeconds,
 }
 
 /// Fills `buf` (one slot per second of the slice from `from`) with the valid values of `e` over `[from, to)`, and
 /// `ticks` with their ticks when given; NaN where there is none. Read through `reads` (item 504: the slice readers
-/// keep each series' last decoded blocks, so a compacted day is not decoded again for each one-hour slice).
+/// keep each series' last decoded blocks, so a compacted day is not decoded again for each one-hour slice). Item 514
+/// (BC-977): the seconds of a block of `e` that does not decode are marked in `unknown` (NaN in `buf`, as a second
+/// without a value, which the readers must not take it for).
 fn fill_slice(
     view: &StoreView,
     e: Option<&SeriesEntry>,
     (from, to): (i64, i64),
-    buf: &mut [f64],
-    mut ticks: Option<&mut [i64]>,
+    (buf, mut ticks): (&mut [f64], Option<&mut [i64]>),
+    unknown: &mut UnreadSlots,
     reads: &mut SeriesReads,
 ) -> Result<(), String> {
     buf.fill(f64::NAN);
     let Some(e) = e else { return Ok(()) };
     let read = reads
-        .read(
+        .read_known(
             view,
-            e.id,
+            e,
             Timestamp::from_micros(from),
             Timestamp::from_micros(to),
         )
         .map_err(ctx("read"))?;
+    unknown.mark(&read.unread, from);
     for p in &read.points {
         let (Some(v), Some(i)) = (p.usable(), crate::advice_cmd::slot(p.ts.micros(), from)) else {
             continue;
@@ -2529,6 +2706,10 @@ struct SessionGpu {
 /// one instance lookup ([`StoreView::instances_at`]) instead of a read of the process rows. H1-10: the highest second
 /// of each other PID that held at least [`BACKGROUND_HOLDER_BYTES`] (at most [`OTHER_PIDS`]) is looked up the same
 /// way, and the ones that are not a member are the session's background holders.
+///
+/// Item 514 (BC-977): a second in a block of a holder series read that does not decode is left out for every holder
+/// (the slice's ranks are all read before its seconds are counted) and counted in [`GameVramRead::not_read`]; before,
+/// that series read as no value there, so that the rank's holder was no candidate in those seconds.
 fn proc_gpu_peak(
     view: &StoreView,
     gpus: &[Holders<'_>],
@@ -2539,43 +2720,51 @@ fn proc_gpu_peak(
     use crate::advice_cmd::SLICE_SECONDS;
     let mut top: Vec<(f64, i64, u64, usize)> = Vec::with_capacity(PEAK_CANDIDATES);
     let mut big: BTreeMap<u64, (f64, i64)> = BTreeMap::new();
-    let (mut pid, mut local, mut nonlocal) = (
-        vec![f64::NAN; SLICE_SECONDS],
-        vec![f64::NAN; SLICE_SECONDS],
-        vec![f64::NAN; SLICE_SECONDS],
-    );
-    let mut ticks = vec![0i64; SLICE_SECONDS];
+    let mut ranks: Vec<RankSlice> = (0..gpus.len().saturating_mul(2))
+        .map(|_| RankSlice::new())
+        .collect();
+    let mut unknown = UnreadSlots::new(SLICE_SECONDS);
     for (k, &(from, to)) in slices.iter().enumerate() {
         crate::advice_cmd::checkpoint()?;
+        unknown.clear();
+        let mut buffers = ranks.iter_mut();
         for g in gpus {
             for (p, l, n) in g.ranks {
-                fill_slice(view, Some(p), (from, to), &mut pid, Some(&mut ticks), reads)?;
-                fill_slice(view, l, (from, to), &mut local, None, reads)?;
-                fill_slice(view, n, (from, to), &mut nonlocal, None, reads)?;
-                for (((p, lv), nv), tick) in pid.iter().zip(&local).zip(&nonlocal).zip(&ticks) {
-                    if !(p.is_finite() && *p >= 1.0 && lv.is_finite() && *lv >= 0.0) {
-                        continue;
-                    }
-                    let nv = if nv.is_finite() && *nv >= 0.0 {
-                        *nv
-                    } else {
-                        0.0
-                    };
-                    let v = lv + nv;
-                    if v > 0.0 {
-                        keep_top(&mut top, (v, *tick, *p as u64, k));
-                    }
-                    if v >= BACKGROUND_HOLDER_BYTES {
-                        let key = *p as u64;
-                        let room = big.len() < OTHER_PIDS;
-                        match big.get_mut(&key) {
-                            Some(b) if v > b.0 => *b = (v, *tick),
-                            Some(_) => {}
-                            None if room => {
-                                big.insert(key, (v, *tick));
-                            }
-                            None => {}
+                let Some(r) = buffers.next() else {
+                    continue;
+                };
+                r.fill(view, (Some(p), l, n), (from, to), &mut unknown, reads)?;
+            }
+        }
+        read.not_read.add(unknown.count(), unknown.cause());
+        for r in &ranks {
+            let seconds = r.pid.iter().zip(&r.local).zip(&r.nonlocal).zip(&r.ticks);
+            for (slot, (((p, lv), nv), tick)) in seconds.enumerate() {
+                if unknown.holds(slot) {
+                    continue;
+                }
+                if !(p.is_finite() && *p >= 1.0 && lv.is_finite() && *lv >= 0.0) {
+                    continue;
+                }
+                let nv = if nv.is_finite() && *nv >= 0.0 {
+                    *nv
+                } else {
+                    0.0
+                };
+                let v = lv + nv;
+                if v > 0.0 {
+                    keep_top(&mut top, (v, *tick, *p as u64, k));
+                }
+                if v >= BACKGROUND_HOLDER_BYTES {
+                    let key = *p as u64;
+                    let room = big.len() < OTHER_PIDS;
+                    match big.get_mut(&key) {
+                        Some(b) if v > b.0 => *b = (v, *tick),
+                        Some(_) => {}
+                        None if room => {
+                            big.insert(key, (v, *tick));
                         }
+                        None => {}
                     }
                 }
             }
@@ -2721,6 +2910,56 @@ struct RankSlice {
     nonlocal: Vec<f64>,
 }
 
+impl RankSlice {
+    fn new() -> RankSlice {
+        use crate::advice_cmd::SLICE_SECONDS;
+        RankSlice {
+            pid: vec![f64::NAN; SLICE_SECONDS],
+            ticks: vec![0i64; SLICE_SECONDS],
+            local: vec![f64::NAN; SLICE_SECONDS],
+            nonlocal: vec![f64::NAN; SLICE_SECONDS],
+        }
+    }
+
+    /// Reads the rank's PID, local and non-local series over the slice `[from, to)` ([`fill_slice`]), marking in
+    /// `unknown` the seconds of their blocks that do not decode.
+    fn fill(
+        &mut self,
+        view: &StoreView,
+        (pid, local, nonlocal): (
+            Option<&SeriesEntry>,
+            Option<&SeriesEntry>,
+            Option<&SeriesEntry>,
+        ),
+        slice: (i64, i64),
+        unknown: &mut UnreadSlots,
+        reads: &mut SeriesReads,
+    ) -> Result<(), String> {
+        let ticks = Some(self.ticks.as_mut_slice());
+        fill_slice(view, pid, slice, (&mut self.pid, ticks), unknown, reads)?;
+        fill_slice(view, local, slice, (&mut self.local, None), unknown, reads)?;
+        fill_slice(
+            view,
+            nonlocal,
+            slice,
+            (&mut self.nonlocal, None),
+            unknown,
+            reads,
+        )
+    }
+}
+
+/// What [`ai_placement_read`] found: the placement, the AI process of each AI session read, and (item 514) the seconds
+/// of the slices read left out because a stored block does not decode: of a holder series (left out whole), of
+/// `label.tags` alone (left out of the offload medians).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct AiPlacementRead {
+    pub placement: Option<AiPlacement>,
+    pub processes: Vec<AiProcess>,
+    pub not_read: UnreadSeconds,
+    pub offload_not_read: UnreadSeconds,
+}
+
 /// The image of the process `pid` at `tick` when it counts for the AI workload, from its stored instance and its
 /// ancestors' images (`perfy_analyze::workload::ai_image_chain`): indexed lookups, no process block decoded. A lookup
 /// that fails counts as not AI (the placement is an optional input); an interrupted one ends the read.
@@ -2792,13 +3031,19 @@ pub(crate) struct AiProcess {
 /// time into fixed one-slot-per-second buffers with an interrupt check before each hour; each holder PID of a session
 /// is tested once, with indexed instance lookups instead of the process rows (reading every AI session's rows in full
 /// did not fit the query time-out).
+///
+/// Item 514 (BC-977, BC-3404): a second in a block of a holder series that does not decode is left out whole and
+/// counted ([`AiPlacementRead::not_read`], named in the Inputs paragraph); before, a holder series read as no value
+/// there, so that a second of the AI process could count another AI holder's memory. A second in such a block of
+/// `label.tags` alone keeps its memory (the peaks and the AI process) and is left out of the offload medians only, as
+/// a second of unknown offload, and counted ([`AiPlacementRead::offload_not_read`]); before, nothing counted it.
 #[cfg(test)]
 fn ai_placement(
     view: &StoreView,
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
 ) -> Result<Option<AiPlacement>, String> {
-    ai_placement_read(view, entries, sessions).map(|(p, _)| p)
+    ai_placement_read(view, entries, sessions).map(|r| r.placement)
 }
 
 /// [`ai_placement`] with the AI process of each AI session read ([`AiProcess`], LE-08: the VRAM history files an
@@ -2807,7 +3052,7 @@ fn ai_placement_read(
     view: &StoreView,
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
-) -> Result<(Option<AiPlacement>, Vec<AiProcess>), String> {
+) -> Result<AiPlacementRead, String> {
     ai_placement_read_with(view, entries, sessions, &mut SeriesReads::last_read())
 }
 
@@ -2818,14 +3063,14 @@ pub(crate) fn ai_placement_read_with(
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
     reads: &mut SeriesReads,
-) -> Result<(Option<AiPlacement>, Vec<AiProcess>), String> {
+) -> Result<AiPlacementRead, String> {
     use crate::advice_cmd::SLICE_SECONDS;
     let sys = EntityKey::system();
     let tags = find(entries, "label.tags", sys.as_str());
     let gpus = holders(entries);
-    let mut processes: Vec<AiProcess> = Vec::new();
+    let mut out = AiPlacementRead::default();
     if gpus.is_empty() {
-        return Ok((None, processes));
+        return Ok(out);
     }
     let cfg = perfy_analyze::ClassifierConfig::default();
     let offload_bit = 1u64 << (Tag::Offload as u8);
@@ -2839,14 +3084,13 @@ pub(crate) fn ai_placement_read_with(
     let mut session_peaks: Vec<(Timestamp, u64)> = Vec::new();
     let (mut local_off, mut nonlocal_off) = (Vec::new(), Vec::new());
     let mut ranks: Vec<RankSlice> = (0..gpus.len().saturating_mul(2))
-        .map(|_| RankSlice {
-            pid: vec![f64::NAN; SLICE_SECONDS],
-            ticks: vec![0i64; SLICE_SECONDS],
-            local: vec![f64::NAN; SLICE_SECONDS],
-            nonlocal: vec![f64::NAN; SLICE_SECONDS],
-        })
+        .map(|_| RankSlice::new())
         .collect();
     let mut t = vec![f64::NAN; SLICE_SECONDS];
+    // Item 514: the seconds whose holder series are unknown (left out whole), and those whose tags are (left out of
+    // the offload medians only: the tags decide nothing else).
+    let mut unknown = UnreadSlots::new(SLICE_SECONDS);
+    let mut tags_unknown = UnreadSlots::new(SLICE_SECONDS);
     for s in wanted {
         if left <= 0 {
             break;
@@ -2861,26 +3105,43 @@ pub(crate) fn ai_placement_read_with(
         let mut members: BTreeMap<u64, Option<String>> = BTreeMap::new();
         for &(from, to) in &slices {
             crate::advice_cmd::checkpoint()?;
+            unknown.clear();
+            tags_unknown.clear();
             let mut buffers = ranks.iter_mut();
             for g in &gpus {
                 for (pid, local, nonlocal) in g.ranks {
                     let Some(r) = buffers.next() else {
                         continue;
                     };
-                    fill_slice(
+                    r.fill(
                         view,
-                        Some(pid),
+                        (Some(pid), local, nonlocal),
                         (from, to),
-                        &mut r.pid,
-                        Some(&mut r.ticks),
+                        &mut unknown,
                         reads,
                     )?;
-                    fill_slice(view, local, (from, to), &mut r.local, None, reads)?;
-                    fill_slice(view, nonlocal, (from, to), &mut r.nonlocal, None, reads)?;
                 }
             }
-            fill_slice(view, tags, (from, to), &mut t, None, reads)?;
+            fill_slice(
+                view,
+                tags,
+                (from, to),
+                (&mut t, None),
+                &mut tags_unknown,
+                reads,
+            )?;
+            out.not_read.add(unknown.count(), unknown.cause());
+            let tags_only = (0..SLICE_SECONDS)
+                .filter(|slot| tags_unknown.holds(*slot) && !unknown.holds(*slot))
+                .count();
+            out.offload_not_read.add(
+                u64::try_from(tags_only).unwrap_or(u64::MAX),
+                tags_unknown.cause(),
+            );
             for slot in 0..SLICE_SECONDS {
+                if unknown.holds(slot) {
+                    continue;
+                }
                 let mut best: Option<(f64, f64, u64)> = None;
                 for r in &ranks {
                     let (Some(p), Some(tick)) = (r.pid.get(slot), r.ticks.get(slot)) else {
@@ -2930,6 +3191,10 @@ pub(crate) fn ai_placement_read_with(
                 let Some((lv, nv, _)) = best else { continue };
                 peak = peak.max((lv + nv) as u64);
                 session_peak = session_peak.max((lv + nv) as u64);
+                // Item 514 (BC-3404): a second whose tags are unknown may or may not be offloaded.
+                if tags_unknown.holds(slot) {
+                    continue;
+                }
                 let offload = t
                     .get(slot)
                     .filter(|b| b.is_finite() && **b >= 0.0 && **b < 2f64.powi(63))
@@ -2944,26 +3209,23 @@ pub(crate) fn ai_placement_read_with(
             session_peaks.push((s.start, session_peak));
         }
         if let Some((local_bytes, image)) = session_process.filter(|(b, _)| *b > 0) {
-            processes.push(AiProcess {
+            out.processes.push(AiProcess {
                 start: s.start,
                 image,
                 local_bytes,
             });
         }
     }
-    if peak == 0 {
-        return Ok((None, processes));
-    }
-    Ok((
-        Some(AiPlacement {
+    if peak > 0 {
+        out.placement = Some(AiPlacement {
             peak_bytes: peak,
             sessions: Peaks::of(&session_peaks),
             offload: median(local_off)
                 .zip(median(nonlocal_off))
                 .map(|(l, n)| (l as u64, n as u64)),
-        }),
-        processes,
-    ))
+        });
+    }
+    Ok(out)
 }
 
 /// What the optional reads of [`telemetry_read`] did not cover or could not read, for the Inputs paragraph.
@@ -2982,6 +3244,10 @@ pub(crate) struct ReadNotes {
     /// LE-08: the AI process of each AI session the placement read (the most recent [`AI_PLACEMENT_SECONDS_MAX`] AI
     /// seconds), for the VRAM history line.
     pub ai_processes: Vec<AiProcess>,
+    /// Item 514 (BC-977): the AI seconds the placement left out, a block of a holder series not decoding, and those it
+    /// left out of the offload medians only, a block of `label.tags` not decoding.
+    pub ai_not_read: UnreadSeconds,
+    pub ai_offload_not_read: UnreadSeconds,
     /// Item 408: the error that ended the scan of the GAME seconds ([`GameFold`]); the GAME items then read the
     /// preferred display mode and no power source, as for older data.
     pub game_seconds_error: Option<String>,
@@ -3012,9 +3278,17 @@ pub(crate) fn cool_line(k: &CoolRead) -> String {
     if k.runs == 0 {
         return format!("  cool-start clock of the CPU: no all-core run since {since}\n");
     }
+    // Item 514 (BC-977): the runs left out because a stored block around their start does not decode.
+    let not_read = match &k.not_read_cause {
+        Some(cause) if k.not_read > 0 => format!(
+            "; {} not read, left out ({cause})",
+            perfy_analyze::advice::words::count(k.not_read, "run", "runs")
+        ),
+        _ => String::new(),
+    };
     format!(
         "  cool-start clock of the CPU: first 10 s of {} of {} all-core runs since {since} (at most \
-         {COOL_STARTS_MAX}), {} started at least {COOL_START_MARGIN_C:.0} °C below the temperature limit: {}\n",
+         {COOL_STARTS_MAX}), {} started at least {COOL_START_MARGIN_C:.0} °C below the temperature limit: {}{not_read}\n",
         k.read,
         k.runs,
         k.cool,
@@ -3052,8 +3326,23 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         ));
     }
     if let Some(e) = &c.clock_error {
+        // Item 514 (BC-132): what the errors left out; "the item gives no clocks" held only when every block failed.
+        let blocks = |n: usize| {
+            perfy_analyze::advice::words::count(n, "scanned 4 h block", "scanned 4 h blocks")
+        };
+        let mut left = Vec::new();
+        if c.clocks_left > 0 {
+            left.push(format!("the clocks of {} left out", blocks(c.clocks_left)));
+        }
+        if c.limits_left > 0 {
+            left.push(format!(
+                "the temperature limits of {} left out",
+                blocks(c.limits_left)
+            ));
+        }
+        let left: String = left.iter().map(|l| format!("; {l}")).collect();
         out.push_str(&format!(
-            "  CPU clocks at the thermal limit: read error ({e}); the item gives no clocks\n"
+            "  CPU clocks at the thermal limit: read error ({e}){left}\n"
         ));
     }
     if c.power_held > 0 {
@@ -3133,6 +3422,26 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         out.push_str(&format!(
             "  GPU memory of the games' main processes: {} peak seconds whose process did not read ({e})\n",
             g.unreadable
+        ));
+    }
+    // Item 514 (BC-977): seconds left out because a block of a series read does not decode.
+    if let Some(e) = &g.not_read.cause {
+        out.push_str(&format!(
+            "  GPU memory of the games' main processes: {} s of their sessions not read, left out ({e})\n",
+            g.not_read.seconds
+        ));
+    }
+    if let Some(e) = &n.ai_not_read.cause {
+        out.push_str(&format!(
+            "  GPU memory of the AI processes: {} s of the AI sessions not read, left out ({e})\n",
+            n.ai_not_read.seconds
+        ));
+    }
+    if let Some(e) = &n.ai_offload_not_read.cause {
+        out.push_str(&format!(
+            "  GPU memory of the AI processes while offloaded: {} s of the AI sessions whose tags were not read, left \
+             out ({e})\n",
+            n.ai_offload_not_read.seconds
         ));
     }
     out
@@ -3291,8 +3600,15 @@ pub(crate) fn telemetry_read(
             }
         };
     mark("game VRAM");
-    let (ai_placement, ai_processes) = ai_placement_read(view, &entries, &sessions)?;
-    notes.ai_processes = ai_processes;
+    let AiPlacementRead {
+        placement: ai_placement,
+        processes,
+        not_read,
+        offload_not_read,
+    } = ai_placement_read(view, &entries, &sessions)?;
+    notes.ai_processes = processes;
+    notes.ai_not_read = not_read;
+    notes.ai_offload_not_read = offload_not_read;
     // Item 504 (BC-3301): each mark follows the reads it names; before, "telemetry: GAME seconds" came after the AI
     // placement and the GAME seconds, and "AI placement" after the NVMe drives' reads.
     mark("AI placement");

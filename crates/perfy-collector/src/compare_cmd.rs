@@ -18,6 +18,7 @@
 //!   against one Compiling session comparable when both windows were mostly general use (LE-05). No coolant
 //!   series exists yet, so the coolant check is reported as not checked.
 
+use crate::advice_reads::UnreadSeconds;
 use crate::workload_cmd::Names;
 use perfy_analyze::compare::{self, Comparison, Metric, Side, Unit};
 use perfy_analyze::inventory::GpuKind;
@@ -472,14 +473,28 @@ fn mean_of(
     Ok((n > 0).then(|| sum / n as f64))
 }
 
+/// The label series of the fields Compare reads from a unit's per-second records: the state, the workload, the version
+/// and the roles (the dominant resource). Item 514 (BC-3321): a block of another label series that does not decode
+/// changes nothing (it made the seconds of its block unlabelled, so a `label.tags` block flipped the coverage check).
+fn compared_field(metric: &str) -> bool {
+    matches!(metric, "label.state" | "label.workload" | "label.version")
+        || crate::timeline::role_field(metric)
+}
+
 /// Fills the means, limiters, coverage and versions of `u` from the store (the versions of the rules that labelled
-/// its seconds on the machine `reached`), and adds the unit's ACTIVE labelled seconds per workload (code) to `mix`.
+/// its seconds on the machine `reached`), adds the unit's ACTIVE labelled seconds per workload (code) to `mix`, and
+/// the seconds whose stored label block does not decode to `unread`.
+///
+/// Item 514 (BC-977): those seconds are unknown, neither labelled nor unlabelled: they are left out of the unit's
+/// records (its limiters, its mix and its versions) and of the length its coverage is taken over; a unit with no
+/// other second has no coverage. Before, a block of any label series read left them out of the records only, so they
+/// counted as unlabelled seconds.
 fn complete(
     view: &StoreView,
     (names, sources): (&Names, &Sources<'_>),
     reached: Reached,
     u: &mut Unit,
-    mix: &mut BTreeMap<u8, u64>,
+    (mix, unread): (&mut BTreeMap<u8, u64>, &mut UnreadSeconds),
 ) -> Result<(), String> {
     for (m, series) in [
         (Metric::CpuTemp, &sources.cpu_temp),
@@ -494,11 +509,21 @@ fn complete(
     u.values.push((Metric::Duration, length as f64));
     let mut limiters: BTreeMap<String, u64> = BTreeMap::new();
     let mut versions = BTreeSet::new();
-    let (mut active, mut labelled) = (0u64, 0u64);
+    let (mut active, mut labelled, mut unknown) = (0u64, 0u64, 0u64);
     // R476-B1: piece by piece, so that the records of one piece are held at a time.
     for (a, b) in pieces(u.start, u.end) {
         crate::advice_cmd::checkpoint()?;
-        let labels = crate::timeline::stored_in(view, sources.entries, a, b)?;
+        let read = crate::timeline::stored_labels(
+            view,
+            sources.entries,
+            (a, b),
+            compared_field,
+            &mut crate::advice_reads::SeriesReads::plain(),
+        )?;
+        let seconds = crate::advice_reads::span_seconds(&read.unread);
+        unknown = unknown.saturating_add(seconds);
+        unread.add(seconds, read.unread.first().map(|s| s.cause.as_str()));
+        let labels = read.labels;
         labelled = labelled.saturating_add(labels.len() as u64);
         for l in &labels {
             // H4-03: the version of the rules that labelled this second's workload, not the build's raise count.
@@ -522,9 +547,22 @@ fn complete(
     }
     u.limiters = limiters.into_iter().collect();
     u.seconds = active;
-    u.coverage = Some((labelled as f64 / length as f64).min(1.0));
+    let known = u64::try_from(length).unwrap_or(0).saturating_sub(unknown);
+    u.coverage = (known > 0).then(|| (labelled as f64 / known as f64).min(1.0));
     u.versions = versions.into_iter().collect();
     Ok(())
+}
+
+/// Item 514 (BC-977): the "not checked" line of the seconds of a side's units whose stored label block does not decode
+/// (`None` without one): "the labels of 900 s of the units of after, not read (label.state: the block of ... does not
+/// decode (...)): left out of their coverage, limiters, workload mix and classifier versions".
+fn unread_line(side: &str, unread: &UnreadSeconds) -> Option<String> {
+    let cause = unread.cause.as_ref().filter(|_| unread.seconds > 0)?;
+    Some(format!(
+        "the labels of {} s of the units of {side}, not read ({cause}): left out of their coverage, limiters, \
+         workload mix and classifier versions",
+        unread.seconds
+    ))
 }
 
 /// The `perfy run` units of `label` stopped within `[from, to)`.
@@ -703,29 +741,34 @@ fn left_out_line(units: &[Unit]) -> Option<String> {
     ))
 }
 
+/// One side of the comparison, with its "not checked" line of the unit seconds whose labels were not read (item 514).
 fn side(
     view: &StoreView,
     labels: (&Names, &Sources<'_>),
     reached: Reached,
     (name, (from, to)): (&str, (Timestamp, Timestamp)),
     mut units: Vec<Unit>,
-) -> Result<Side, String> {
+) -> Result<(Side, Option<String>), String> {
     // LE-05: the mix of the units compared, not of every labelled second of the window.
     let mut mix: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut unread = UnreadSeconds::default();
     for u in &mut units {
-        complete(view, labels, reached, u, &mut mix)?;
+        complete(view, labels, reached, u, (&mut mix, &mut unread))?;
     }
-    Ok(Side {
-        name: name.to_owned(),
-        from,
-        to,
-        units,
-        mix: mix
-            .into_iter()
-            .filter_map(|(w, n)| Some((Workload::from_code(w)?, n)))
-            .collect(),
-        coolant_c: None,
-    })
+    Ok((
+        Side {
+            name: name.to_owned(),
+            from,
+            to,
+            units,
+            mix: mix
+                .into_iter()
+                .filter_map(|(w, n)| Some((Workload::from_code(w)?, n)))
+                .collect(),
+            coolant_c: None,
+        },
+        unread_line(name, &unread),
+    ))
 }
 
 /// Compares the windows `a` and `b` of the store; `log` takes what is read with a fallback instead of failing the
@@ -773,10 +816,12 @@ pub fn compare(
         INVENTORY_UNREAD_LOGGED.store(false, Ordering::Relaxed);
     }
     let labels = (&label_names, &sources);
-    let sa = side(view, labels, reached, (names.0, a), ua)?;
-    let sb = side(view, labels, reached, (names.1, b), ub)?;
+    let (sa, unread_a) = side(view, labels, reached, (names.0, a), ua)?;
+    let (sb, unread_b) = side(view, labels, reached, (names.1, b), ub)?;
     let mut comparison = compare::compare(&sa, &sb, &filter.text());
     comparison.not_checked.extend(left_out_line(&spanning));
+    comparison.not_checked.extend(unread_a);
+    comparison.not_checked.extend(unread_b);
     Ok(comparison)
 }
 

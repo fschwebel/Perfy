@@ -387,7 +387,9 @@ fn relabel_all(path: &Path) -> PlanStats {
 
 fn labels(path: &Path, from: Timestamp, to: Timestamp) -> Vec<StoredLabel> {
     let view = StoreView::open(path).expect("view");
-    crate::timeline::stored(&view, from, to).expect("labels")
+    crate::timeline::stored(&view, from, to)
+        .expect("labels")
+        .labels
 }
 
 fn rows(path: &Path) -> (Vec<EpisodeRow>, Vec<SessionRow>) {

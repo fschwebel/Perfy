@@ -8,12 +8,24 @@
 //! 19:00 to 02:00 the next day (`game.exe` in the foreground, a browser holding GPU memory, `prime95.exe` some
 //! minutes), with seeded labels (state, workload, tags, headroom, the roles and scores of memory, commit, all-core
 //! CPU, GPU and memory bandwidth, and the reference clock from the second day on, so that the cross scan rebuilds it
-//! from the all-core score before), clocks, temperatures and their limit, the GPU memory holders, the parked flags
-//! of two logical processors of CCD1, the game list flag, the display and the power source. The daily job runs at
+//! from the all-core score before; `offload` in the second half of each AI hour), clocks, temperatures and their
+//! limit, the GPU memory holders (the second day holding their peaks, and those of the VRAM), the parked flags of two
+//! logical processors of CCD1, the game list flag, the display and the power source, with an `x3d_misplaced`
+//! episode over each GAME session and an inventory with a V-Cache CCD. The daily job runs at
 //! the third day's 12:00 (the first two days compacted), and the third day's 12:00-14:30 stays in the open block,
 //! with an AI session. The third day has no headroom, so the GAME seconds read its state and workload labels
-//! themselves. Two chunks of the second (compacted) day are spoiled: the tags' and a GPU holder's; their seconds
-//! read as seconds without them, as before item 504.
+//! themselves. Two chunks of the second (compacted) day are spoiled: the tags' and a GPU holder's; plain and kept
+//! reads give their seconds as unknown alike.
+//!
+//! Item 514 (LABEL-UNDECODABLE, BC-977): each reader with the second day's chunk of each series it reads spoiled, one
+//! at a time, against the same store intact. A block that does not decode is unknown: the cross scan counts its hours
+//! as unreadable (a clock, temperature or limit block leaves its blocks without clocks or limits), the GAME seconds
+//! become a read error while the headroom leaves its seconds out, the slice readers and the VRAM history leave its
+//! seconds out and count them (a `label.tags` block only the AI placement's offload medians), the cool-start clock
+//! leaves out the runs it holds, and the timeline, the pipe's `Timeline` and Explain's stored record leave out the
+//! labels of a block of a series they show, with a note. Before, its seconds read as seconds without the series: a day
+//! with its `label.tags` chunk spoiled read 0 thermal-limit seconds of GAME with no hour unreadable. A chunk moved to
+//! quarantine is not covered: it reads as samples without a value, as before (advice_reads.rs).
 
 use crate::advice_cmd::StressHours;
 use crate::advice_reads::SeriesReads;
@@ -32,7 +44,7 @@ use perfy_store::catalogue::SeriesEntry;
 use perfy_store::db::{Access, open};
 use perfy_store::jobs::JobPolicy;
 use perfy_store::kept_blocks::DecodedBlocks;
-use perfy_store::labels::SessionRow;
+use perfy_store::labels::{EpisodeRow, SessionRow};
 use perfy_store::rollup::Level;
 use perfy_store::view::StoreView;
 use perfy_store::writer::{StagePolicy, Writer};
@@ -50,7 +62,9 @@ const T0: i64 = 1_790_985_600;
 const END: i64 = T0 + 2 * DAY + 14 * H + 1800;
 /// The daily job's time: the third day's 12:00.
 const DAILY: i64 = T0 + 2 * DAY + 12 * H;
-/// The series whose chunk of the second (compacted) day is spoiled.
+/// The second day's start: its blocks are compacted into one, whose chunks the tests spoil.
+const DAY2: i64 = T0 + DAY;
+/// The series whose chunk of the second (compacted) day is spoiled in the stores of the item 504 tests.
 const SPOILED: [&str; 2] = ["label.tags", "gpu.proc.first.local"];
 
 fn ts(s: i64) -> Timestamp {
@@ -86,6 +100,13 @@ fn row(pid: u64, image: &str, private: u64) -> ProcessRow {
     }
 }
 
+/// The tags of the `x3d_misplaced` episodes over the GAME sessions.
+fn x3d_misplaced() -> Tags {
+    let mut t = Tags::EMPTY;
+    t.insert(Tag::X3dMisplaced);
+    t
+}
+
 /// What runs in the second `t`: `Some(Workload::Ai)` 13:00-15:00, `Some(Workload::Game)` 19:00-02:00, else nothing
 /// (no tick is written).
 fn window(t: i64) -> Option<Workload> {
@@ -109,7 +130,13 @@ struct Seeded {
 }
 
 impl Seeded {
+    /// A seeded store with the chunks of [`SPOILED`] spoiled.
     fn build(name: &str, rng: &mut Rng) -> Seeded {
+        Seeded::build_with(name, rng, &SPOILED)
+    }
+
+    /// A seeded store with the second day's chunk of each series of `spoiled` spoiled ([`Seeded::spoil`]).
+    fn build_with(name: &str, rng: &mut Rng, spoiled: &[&str]) -> Seeded {
         let dir = TestDir::new(name);
         let data = dir.join("data");
         std::fs::create_dir_all(&data).expect("data directory");
@@ -229,6 +256,16 @@ impl Seeded {
                         tags.insert(tag);
                     }
                 }
+                // Item 514: the AI model offloaded in the second half of each AI hour (no draw: the seeded values are
+                // those of the stores before), for the AI placement's offload medians.
+                if !game && now.rem_euclid(H) >= H / 2 {
+                    tags.insert(Tag::Offload);
+                }
+                let second_day = if (DAY2..DAY2 + DAY).contains(&now) {
+                    2.0
+                } else {
+                    0.0
+                };
                 let value = |rng: &mut Rng, kind: &str| -> f64 {
                     match kind {
                         "state" => f64::from(state.code()),
@@ -256,11 +293,21 @@ impl Seeded {
                                 4000.0
                             }
                         }
-                        "bytes1" => 6.0 * GIB + rng.range_i64(0, 2048) as f64 * (1u64 << 20) as f64,
+                        // Item 514: the second day holds the peaks of the GPU memory, so that leaving its seconds
+                        // out shows in the peaks.
+                        "bytes1" => {
+                            6.0 * GIB
+                                + rng.range_i64(0, 2048) as f64 * (1u64 << 20) as f64
+                                + second_day * GIB
+                        }
                         "small" => rng.range_i64(0, 64) as f64 * (1u64 << 20) as f64,
                         "pid2" => 3000.0,
                         "bytes2" => rng.range_i64(1, 3) as f64 * GIB,
-                        "vram" => 8.0 * GIB + rng.range_i64(0, 1024) as f64 * (1u64 << 20) as f64,
+                        "vram" => {
+                            8.0 * GIB
+                                + rng.range_i64(0, 1024) as f64 * (1u64 << 20) as f64
+                                + second_day * GIB
+                        }
                         "flag" => rng.range_i64(0, 1) as f64,
                         "hz_display" => [60.0, 144.0][rng.below(2) as usize],
                         _ => 0.0,
@@ -360,6 +407,24 @@ impl Seeded {
                 }),
                 "session"
             );
+            // An `x3d_misplaced` episode over each GAME session, stored for the evaluation's game list.
+            if workload == Workload::Game {
+                assert!(
+                    w.record_episode(EpisodeRow {
+                        resource: ResourceKind::Cpu1T as u8,
+                        entity: "cpu/pkg0".to_owned(),
+                        start: ts(from),
+                        end: ts(to),
+                        sustained: true,
+                        tags: x3d_misplaced().bits(),
+                        confidence: 0.9,
+                        workload: Some(workload.code()),
+                        version: 1,
+                        top: Vec::new(),
+                    }),
+                    "episode"
+                );
+            }
             sessions.push(SessionSummary {
                 workload,
                 start: ts(from),
@@ -404,54 +469,6 @@ impl Seeded {
             (4, 0),
             "compacted days and open block"
         );
-        // Two spoiled chunks of the second day, the tags' and a GPU holder's: the last byte of each (in its checksum)
-        // flipped, so that the chunk always changes (BC-3303).
-        for metric in SPOILED {
-            let (id, mut data): (i64, Vec<u8>) = conn
-                .query_row(
-                    "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
-                     JOIN metric m ON m.id = s.metric WHERE c.block_start = ?1 AND m.name = ?2",
-                    ((T0 + DAY) * 1_000_000, metric),
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .expect("chunk");
-            if let Some(last) = data.last_mut() {
-                *last ^= 0xFF;
-            }
-            conn.execute("UPDATE raw_chunk SET data = ?1 WHERE id = ?2", (data, id))
-                .expect("spoil");
-        }
-        drop(w);
-        // Each spoiled chunk reads as a block that does not decode.
-        let view = StoreView::open(&db).expect("view");
-        let entries = view.series().expect("catalogue");
-        for metric in SPOILED {
-            let e = entries
-                .iter()
-                .find(|e| e.metric == metric)
-                .expect("spoiled series");
-            let read = view
-                .read_series(e.id, ts(T0 + DAY), ts(T0 + 2 * DAY))
-                .expect("read");
-            assert_eq!(read.corrupt.len(), 1, "{metric} does not decode");
-        }
-        let episodes = sessions
-            .iter()
-            .filter(|s| s.workload == Workload::Game)
-            .map(|s| EpisodeSummary {
-                resource: ResourceRef::new(ResourceKind::Cpu1T, "CPU"),
-                start: s.start,
-                end: s.end,
-                sustained: true,
-                tags: {
-                    let mut t = Tags::EMPTY;
-                    t.insert(Tag::X3dMisplaced);
-                    t
-                },
-                workload: Some(Workload::Game),
-                top: Vec::new(),
-            })
-            .collect();
         let inventory = Snapshot::new(
             ts(T0),
             [
@@ -463,17 +480,98 @@ impl Seeded {
             .collect(),
         )
         .expect("snapshot");
-        Seeded {
+        // Stored as well, for the evaluation's inputs of a PC with a V-Cache CCD.
+        w.record_inventory(&inventory).expect("inventory");
+        drop(w);
+        let episodes = sessions
+            .iter()
+            .filter(|s| s.workload == Workload::Game)
+            .map(|s| EpisodeSummary {
+                resource: ResourceRef::new(ResourceKind::Cpu1T, "CPU"),
+                start: s.start,
+                end: s.end,
+                sustained: true,
+                tags: x3d_misplaced(),
+                workload: Some(Workload::Game),
+                top: Vec::new(),
+            })
+            .collect();
+        let store = Seeded {
             db,
             sessions,
             episodes,
             inventory,
             _dir: dir,
+        };
+        for metric in spoiled {
+            store.spoil(metric);
         }
+        store
     }
 
     fn view(&self) -> StoreView {
         StoreView::open(&self.db).expect("view")
+    }
+
+    /// Spoils the chunk of `metric` in the second day's compacted block ([`Seeded::spoil_at`]). Returns the bytes it
+    /// held, for [`Seeded::restore`].
+    fn spoil(&self, metric: &str) -> Vec<u8> {
+        self.spoil_at(metric, DAY2)
+    }
+
+    /// Spoils the chunk of `metric` in the compacted block of the day that starts at `day` (s): its last byte (in its
+    /// checksum) flipped, so that the chunk always changes (BC-3303), and checked to read as a block that does not
+    /// decode. Returns the bytes it held, for [`Seeded::restore_at`].
+    fn spoil_at(&self, metric: &str, day: i64) -> Vec<u8> {
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let (id, data): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
+                 JOIN metric m ON m.id = s.metric WHERE c.block_start = ?1 AND m.name = ?2",
+                (day * 1_000_000, metric),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("chunk");
+        let mut spoiled = data.clone();
+        if let Some(last) = spoiled.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute(
+            "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+            (spoiled, id),
+        )
+        .expect("spoil");
+        drop(conn);
+        let view = self.view();
+        let e = view
+            .series()
+            .expect("catalogue")
+            .into_iter()
+            .find(|e| e.metric == metric)
+            .expect("spoiled series");
+        let read = view
+            .read_series(e.id, ts(day), ts(day + DAY))
+            .expect("read");
+        assert_eq!(read.corrupt.len(), 1, "{metric} does not decode");
+        data
+    }
+
+    /// Puts back the bytes [`Seeded::spoil`] returned for `metric`.
+    fn restore(&self, metric: &str, data: Vec<u8>) {
+        self.restore_at(metric, DAY2, data);
+    }
+
+    /// Puts back the bytes [`Seeded::spoil_at`] returned for `metric` and `day`.
+    fn restore_at(&self, metric: &str, day: i64, data: Vec<u8>) {
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let changed = conn
+            .execute(
+                "UPDATE raw_chunk SET data = ?1 WHERE block_start = ?2 AND series IN (SELECT s.id FROM series s \
+                 JOIN metric m ON m.id = s.metric WHERE m.name = ?3)",
+                (data, day * 1_000_000, metric),
+            )
+            .expect("restore");
+        assert_eq!(changed, 1, "{metric} restored");
     }
 }
 
@@ -528,8 +626,7 @@ fn slice_readers(
         return Err("five readers".to_owned());
     };
     let game_vram = crate::workload_cmd::game_vram_with(&view, &entries, sessions, a)?;
-    let (placement, processes) =
-        crate::workload_cmd::ai_placement_read_with(&view, &entries, sessions, b)?;
+    let placement = crate::workload_cmd::ai_placement_read_with(&view, &entries, sessions, b)?;
     let x3d = crate::advice_cmd::x3d_placement_with(
         &view,
         &entries,
@@ -541,11 +638,11 @@ fn slice_readers(
     let vram = crate::advice_cmd::vram_peaks_with(
         &view,
         &entries,
-        (Some(&store.inventory), sessions, &processes),
+        (Some(&store.inventory), sessions, &placement.processes),
         e,
     )?;
     Ok((
-        format!("{game_vram:?}\n{placement:?}\n{processes:?}\n{x3d:?}\n{listed:?}\n{vram:?}"),
+        format!("{game_vram:?}\n{placement:?}\n{x3d:?}\n{listed:?}\n{vram:?}"),
         reads,
     ))
 }
@@ -629,11 +726,18 @@ fn headroom_alone(
     crate::workload_cmd::headroom_alone(view, entries, ts(WINDOW.0), ts(WINDOW.1))
 }
 
-/// Item 504: the headroom and the GAME seconds read in one pass give what the two reads gave.
+/// Item 504: the headroom and the GAME seconds read in one pass give what the two reads gave. Item 514 (review
+/// 514-correctness-4, BC-3405): the stores hold no spoiled label chunk (a `label.tags` chunk is a read error of the
+/// GAME seconds since item 514, so that both sides gave the same error and their GAME values went uncompared), only the
+/// GPU holder's, and the GAME seconds must read.
 #[test]
 fn the_one_pass_of_headroom_and_game_seconds_equals_the_two_reads() {
     check("advice-reads-one-pass", 2, |rng, case| {
-        let store = Seeded::build(&format!("advice-reads-one-pass-{case}"), rng);
+        let store = Seeded::build_with(
+            &format!("advice-reads-one-pass-{case}"),
+            rng,
+            &["gpu.proc.first.local"],
+        );
         let view = store.view();
         let entries = view.series().map_err(|e| e.to_string())?;
         let one = one_pass(&store, &view, &entries)?;
@@ -641,7 +745,7 @@ fn the_one_pass_of_headroom_and_game_seconds_equals_the_two_reads() {
             headroom_alone(&view, &entries)?,
             game_seconds_alone(&store, &view, &entries),
         );
-        if !one.0.1.is_empty() && format!("{one:?}") == format!("{two:?}") {
+        if !one.0.1.is_empty() && one.1.is_ok() && format!("{one:?}") == format!("{two:?}") {
             Ok(())
         } else {
             Err(format!("{one:?}\nagainst\n{two:?}"))
@@ -754,5 +858,899 @@ fn each_reader_keeps_at_most_its_bound_of_decoded_blocks() {
         "{peaks:?} {} {}",
         tight.decodes(),
         roomy.decodes()
+    );
+}
+
+// Item 514 (LABEL-UNDECODABLE, BC-977): a block that does not decode is unknown, never seconds without the series.
+
+/// The start of the cause each reader names for the second day's spoiled block of `metric`.
+fn names_block(cause: &str, metric: &str) -> bool {
+    cause.starts_with(&format!(
+        "{metric}: the block of 2026-10-04T00:00:00Z does not decode ("
+    ))
+}
+
+/// The label series the cross scan reads (`workload_cmd::scan_metric`): the state, the workload, the tags, the stored
+/// reference clock, the roles of memory and commit, and the all-core CPU role and score.
+const SCAN_LABELS: [&str; 8] = [
+    "label.state",
+    "label.workload",
+    "label.tags",
+    "label.clock.reference",
+    "label.role.mem",
+    "label.role.commit",
+    "label.role.cpu_all",
+    "label.score.cpu_all",
+];
+
+/// The series of the GPU memory holders.
+const HOLDERS: [&str; 6] = [
+    "gpu.proc.first.pid",
+    "gpu.proc.first.local",
+    "gpu.proc.first.non_local",
+    "gpu.proc.second.pid",
+    "gpu.proc.second.local",
+    "gpu.proc.second.non_local",
+];
+
+/// The hours of the second day that hold data, all of which the cross scan reads: 00 and 01 of the first GAME
+/// session, 13 and 14 of an AI session, 19 to 23 of the second GAME session.
+fn day2_hours() -> usize {
+    (0..24).filter(|h| window(DAY2 + h * H).is_some()).count()
+}
+
+/// The cross scan of the seeded store's telemetry window with the stress-tool hours of `hours`: its rows and what it
+/// read.
+fn scan_parts(
+    store: &Seeded,
+    hours: &StressHours,
+) -> (
+    Vec<perfy_analyze::advice::workload_rules::CrossDay>,
+    crate::workload_cmd::ScanRead,
+) {
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    let rollups = view
+        .label_rollups(Level::L1, ts(WINDOW.0), ts(WINDOW.1))
+        .expect("label rollups");
+    let (days, _, read, _) = crate::workload_cmd::cross_scan_with(
+        &view,
+        &entries,
+        &rollups.days,
+        hours,
+        (None, false),
+        &mut SeriesReads::last_read(),
+    )
+    .expect("scan");
+    (days, read)
+}
+
+/// The rows of `days` of every UTC day but the second.
+fn other_days(
+    days: &[perfy_analyze::advice::workload_rules::CrossDay],
+) -> Vec<perfy_analyze::advice::workload_rules::CrossDay> {
+    let second = perfy_analyze::advice::date::Date::of(ts(DAY2));
+    days.iter().filter(|d| d.day != second).copied().collect()
+}
+
+/// The rows of `days` of the second UTC day.
+fn second_day(
+    days: &[perfy_analyze::advice::workload_rules::CrossDay],
+) -> Vec<perfy_analyze::advice::workload_rules::CrossDay> {
+    let second = perfy_analyze::advice::date::Date::of(ts(DAY2));
+    days.iter().filter(|d| d.day == second).copied().collect()
+}
+
+/// Item 514: with the second day's chunk of each label series the cross scan reads spoiled, one at a time, the scan
+/// counts that day's hours as unreadable, names the block, and reads the other days as with the store intact; the
+/// unreadable hours' seconds come from the rollups, not checked for a stress tool (`unread_buckets`): that day's rows
+/// are those of the store intact when no hour is checked (a bound of 0 block reads, the other path to
+/// `unread_buckets`). Before, those hours read as hours without the series: with `label.tags`, a day of GAME without
+/// a thermal-limit second, and no hour unreadable.
+#[test]
+fn the_cross_scan_counts_the_hours_of_a_label_block_that_does_not_decode_as_unreadable() {
+    let store = Seeded::build_with("advice-reads-514-scan", &mut Rng::new(5141), &[]);
+    let (intact_days, intact) = scan_parts(&store, &StressHours::default());
+    let unchecked = second_day(&scan_parts(&store, &StressHours::with_budget(0)).0);
+    let mut got = Vec::new();
+    for metric in SCAN_LABELS {
+        let bytes = store.spoil(metric);
+        let (days, read) = scan_parts(&store, &StressHours::default());
+        store.restore(metric, bytes);
+        got.push((
+            metric,
+            read.unreadable,
+            read.error.is_some_and(|e| {
+                e.strip_prefix("labels: ")
+                    .is_some_and(|e| names_block(e, metric))
+            }),
+            other_days(&days) == other_days(&intact_days),
+            second_day(&days) == unchecked,
+        ));
+    }
+    let expected: Vec<(&str, usize, bool, bool, bool)> = SCAN_LABELS
+        .iter()
+        .map(|m| (*m, day2_hours(), true, true, true))
+        .collect();
+    assert_eq!(
+        (
+            intact.unreadable,
+            second_day(&intact_days) != unchecked && !unchecked.is_empty(),
+            got,
+            scan_parts(&store, &StressHours::default()).0 == intact_days
+        ),
+        (0, true, expected, true)
+    );
+}
+
+/// Item 514: with the second day's chunk of a clock, temperature or temperature-limit series spoiled, one at a time,
+/// the cross scan names the block as the clocks' read error, which leaves that day's 4 scanned 4 h blocks without
+/// clocks (their stored tags count) or without limits, reads every hour, and reads the other days as with the store
+/// intact. Before, those seconds read as seconds without a clock, a temperature or a stored limit, and nothing was
+/// named.
+#[test]
+fn the_cross_scan_names_a_clock_block_that_does_not_decode_as_a_read_error() {
+    let store = Seeded::build_with("advice-reads-514-clocks", &mut Rng::new(5142), &[]);
+    let (intact_days, intact) = scan_parts(&store, &StressHours::default());
+    let series = ["cpu.freq.actual", "cpu.tctl", "cpu.htc.limit"];
+    let mut got = Vec::new();
+    for metric in series {
+        let bytes = store.spoil(metric);
+        let (days, read) = scan_parts(&store, &StressHours::default());
+        store.restore(metric, bytes);
+        got.push((
+            metric,
+            (read.read, read.unreadable),
+            (read.clocks_left, read.limits_left),
+            read.clock_error.is_some_and(|e| {
+                ["clocks: ", "temperature limits: "]
+                    .iter()
+                    .any(|what| e.strip_prefix(what).is_some_and(|e| names_block(e, metric)))
+            }),
+            other_days(&days) == other_days(&intact_days),
+        ));
+    }
+    // Per series: the hours read and unreadable, the blocks left without clocks and without limits, whether the error
+    // names the block, and whether the other days read as intact.
+    type Got<'a> = (&'a str, (usize, usize), (usize, usize), bool, bool);
+    let expected: Vec<Got> = series
+        .iter()
+        .map(|m| {
+            let left = if *m == "cpu.htc.limit" {
+                (0, 4)
+            } else {
+                (4, 0)
+            };
+            (*m, (intact.read, 0), left, true, true)
+        })
+        .collect();
+    assert_eq!(
+        (
+            intact.clock_error,
+            intact.clocks_left,
+            intact.limits_left,
+            got
+        ),
+        (None, 0, 0, expected)
+    );
+}
+
+/// The series the headroom reads: their spoiled block leaves its seconds out of the headroom.
+const HEADROOM_SERIES: [&str; 3] = ["label.headroom", "label.state", "label.workload"];
+
+/// Item 514: with the second day's chunk of each series the headroom and the GAME seconds read spoiled, one at a time,
+/// the GAME seconds are a read error naming the block, and the headroom is no error: a block of its own series leaves
+/// that day's CAPPED seconds out (the day has no headroom row; the other days' rows are those of the store intact), one
+/// of a series only the GAME seconds read leaves it as intact. Before, the GAME seconds read those seconds as seconds
+/// without the series (no tag, not GAME or CAPPED, no refresh rate, display or power reading).
+#[test]
+fn a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_its_seconds_out_of_the_headroom()
+ {
+    let store = Seeded::build_with("advice-reads-514-one-pass", &mut Rng::new(5143), &[]);
+    let entries = store.view().series().expect("catalogue");
+    let (intact, intact_game) = one_pass(&store, &store.view(), &entries).expect("one pass");
+    let second = perfy_analyze::advice::date::Date::of(ts(DAY2));
+    let without_day2: Vec<_> = intact
+        .1
+        .iter()
+        .filter(|d| d.day != second)
+        .copied()
+        .collect();
+    let series = [
+        "label.headroom",
+        "label.state",
+        "label.workload",
+        "label.tags",
+        "session.display.refresh",
+        "session.display.index",
+        "power.ac",
+    ];
+    let mut got = Vec::new();
+    for metric in series {
+        let bytes = store.spoil(metric);
+        let one = one_pass(&store, &store.view(), &entries);
+        store.restore(metric, bytes);
+        let Ok((headroom, game)) = one else {
+            got.push((metric, false, false));
+            continue;
+        };
+        let expected_rows = if HEADROOM_SERIES.contains(&metric) {
+            headroom.1 == without_day2
+        } else {
+            headroom == intact
+        };
+        got.push((
+            metric,
+            expected_rows,
+            game.is_err_and(|e| names_block(&e, metric)),
+        ));
+    }
+    let expected: Vec<(&str, bool, bool)> = series.iter().map(|m| (*m, true, true)).collect();
+    assert_eq!(
+        (
+            intact_game.is_ok(),
+            intact.1.len() > without_day2.len(),
+            got
+        ),
+        (true, true, expected)
+    );
+}
+
+/// Item 514 (review 514-tests-6): the GAME seconds of a day read the power source from 10 s before its midnight (the
+/// hold of a power sample), so that a `power.ac` block of the day before that does not decode is a read error of the
+/// GAME seconds of a day read alone when its first GAME second lies within the hold after that block's end: the third
+/// day's, whose GAME session goes on from the second day. The same read of the store intact reads.
+#[test]
+fn a_power_block_that_does_not_decode_within_the_hold_before_a_game_second_is_a_read_error() {
+    let store = Seeded::build_with("advice-reads-514-power-hold", &mut Rng::new(5151), &[]);
+    let third = T0 + 2 * DAY;
+    let game_seconds = |store: &Seeded| {
+        let view = store.view();
+        let entries = view.series().expect("catalogue");
+        let days: BTreeSet<perfy_analyze::advice::date::Date> =
+            [perfy_analyze::advice::date::Date::of(ts(third))].into();
+        crate::workload_cmd::headroom_and_game_seconds(
+            &view,
+            &entries,
+            (&store.sessions, &days),
+            ts(third),
+            ts(WINDOW.1),
+        )
+        .expect("one pass")
+        .1
+        .map(|_| ())
+    };
+    let intact = game_seconds(&store);
+    let spoiled = with_spoiled(&store, &["power.ac"], game_seconds);
+    assert_eq!(
+        (intact, spoiled.is_err_and(|e| names_block(&e, "power.ac"))),
+        (Ok(()), true)
+    );
+}
+
+/// The game VRAM of the seeded store's GAME sessions: its games and background holders, and the sessions, unreadable
+/// seconds and seconds not read of what it read (the cause, which names the series spoiled, is left out).
+fn game_vram(store: &Seeded) -> (String, (u64, u64, u64)) {
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    let (games, holders, read) = crate::workload_cmd::game_vram_with(
+        &view,
+        &entries,
+        &store.sessions,
+        &mut SeriesReads::last_read(),
+    )
+    .expect("game VRAM");
+    (
+        format!("{games:?} {holders:?}"),
+        (read.sessions, read.unreadable, read.not_read.seconds),
+    )
+}
+
+/// The cause the game VRAM names for the seconds it left out.
+fn game_vram_cause(store: &Seeded) -> Option<String> {
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    crate::workload_cmd::game_vram_with(
+        &view,
+        &entries,
+        &store.sessions,
+        &mut SeriesReads::last_read(),
+    )
+    .expect("game VRAM")
+    .2
+    .not_read
+    .cause
+}
+
+/// Spoils the second day's chunk of each series of `metrics`, reads with `read`, and puts the chunks back.
+fn with_spoiled<T>(store: &Seeded, metrics: &[&str], read: impl Fn(&Seeded) -> T) -> T {
+    let saved: Vec<(&str, Vec<u8>)> = metrics.iter().map(|m| (*m, store.spoil(m))).collect();
+    let out = read(store);
+    for (metric, bytes) in saved {
+        store.restore(metric, bytes);
+    }
+    out
+}
+
+/// Item 514: with the second day's chunk of each holder series spoiled, one at a time, the game VRAM leaves the
+/// second day's seconds of its sessions out for every holder and counts them (00:00-02:00 of the first session,
+/// 19:00-24:00 of the second), naming the block: it reads as with every holder series of that day spoiled, whose
+/// seconds hold the game's peaks. Before, only the spoiled series read as no value there (a non-local series as 0
+/// bytes), so that the other rank's holder, the game itself with a series of the second rank spoiled, still counted
+/// in those seconds, and nothing named them.
+#[test]
+fn the_game_vram_leaves_out_the_seconds_of_a_holder_block_that_does_not_decode() {
+    let store = Seeded::build_with("advice-reads-514-game-vram", &mut Rng::new(5144), &[]);
+    let intact = game_vram(&store);
+    let every = with_spoiled(&store, &HOLDERS, game_vram);
+    let got: Vec<(&str, bool, bool)> = HOLDERS
+        .iter()
+        .map(|m| {
+            with_spoiled(&store, &[m], |s| {
+                (
+                    *m,
+                    game_vram(s) == every,
+                    game_vram_cause(s).is_some_and(|c| names_block(&c, m)),
+                )
+            })
+        })
+        .collect();
+    let expected: Vec<(&str, bool, bool)> = HOLDERS.iter().map(|m| (*m, true, true)).collect();
+    assert_eq!(
+        (intact.0 != every.0, intact.1, every.1, got),
+        (true, (2, 0, 0), (2, 0, 7 * 3600), expected),
+        "{intact:?}\n{every:?}"
+    );
+}
+
+/// The AI placement of the seeded store's AI sessions.
+fn ai_placement(store: &Seeded) -> crate::workload_cmd::AiPlacementRead {
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    crate::workload_cmd::ai_placement_read_with(
+        &view,
+        &entries,
+        &store.sessions,
+        &mut SeriesReads::last_read(),
+    )
+    .expect("AI placement")
+}
+
+/// Item 514: with the second day's chunk of each holder series spoiled, one at a time, the AI placement leaves the
+/// second day's AI seconds (13:00-15:00) out whole and counts them, naming the block: it reads as with every holder
+/// series spoiled, the second day's AI process and peak gone. Before, a holder series read as no value there, so that a
+/// second could count another AI holder's memory.
+#[test]
+fn the_ai_placement_leaves_out_the_seconds_of_a_holder_block_that_does_not_decode() {
+    let store = Seeded::build_with("advice-reads-514-ai", &mut Rng::new(5145), &[]);
+    let intact = ai_placement(&store);
+    let every = with_spoiled(&store, &HOLDERS, ai_placement);
+    let got: Vec<(&str, bool, bool)> = HOLDERS
+        .iter()
+        .map(|m| {
+            with_spoiled(&store, &[m], |s| {
+                let read = ai_placement(s);
+                // The causes name the series spoiled.
+                let counted = |r: &crate::workload_cmd::AiPlacementRead| {
+                    (
+                        r.placement,
+                        r.processes.clone(),
+                        r.not_read.seconds,
+                        r.offload_not_read.seconds,
+                    )
+                };
+                (
+                    *m,
+                    counted(&read) == counted(&every),
+                    read.not_read.cause.is_some_and(|c| names_block(&c, m)),
+                )
+            })
+        })
+        .collect();
+    let expected: Vec<(&str, bool, bool)> = HOLDERS.iter().map(|m| (*m, true, true)).collect();
+    let peak =
+        |r: &crate::workload_cmd::AiPlacementRead| r.placement.as_ref().map(|p| p.peak_bytes);
+    assert_eq!(
+        (
+            (intact.not_read.seconds, intact.offload_not_read.seconds),
+            (every.not_read.seconds, every.offload_not_read.seconds),
+            intact.processes.len() > every.processes.len(),
+            peak(&intact) > peak(&every),
+            got
+        ),
+        ((0, 0), (2 * 3600, 0), true, true, expected),
+        "{intact:?}\n{every:?}"
+    );
+}
+
+/// Item 514 (review 514-robustness-5, BC-3404): with the second day's chunk of `label.tags` spoiled, the AI placement
+/// keeps the second day's AI seconds for the peaks and the AI process, whose holder series decode, and leaves them out
+/// of the offload medians only (a second of unknown offload), counting them and naming the block: its peaks and
+/// processes are those of the store intact, its offload medians those of every series spoiled. With the tags in the
+/// same slots as the holders, the whole seconds were left out, the second day's peak and AI process with them.
+#[test]
+fn the_ai_placement_leaves_a_tags_block_that_does_not_decode_out_of_the_offload_only() {
+    let store = Seeded::build_with("advice-reads-514-ai-tags", &mut Rng::new(5152), &[]);
+    let intact = ai_placement(&store);
+    let every: Vec<&str> = HOLDERS.iter().copied().chain(["label.tags"]).collect();
+    let every = with_spoiled(&store, &every, ai_placement);
+    let tags = with_spoiled(&store, &["label.tags"], ai_placement);
+    let memory = |r: &crate::workload_cmd::AiPlacementRead| {
+        (
+            r.placement.as_ref().map(|p| (p.peak_bytes, p.sessions)),
+            r.processes.clone(),
+        )
+    };
+    let offload =
+        |r: &crate::workload_cmd::AiPlacementRead| r.placement.as_ref().and_then(|p| p.offload);
+    assert_eq!(
+        (
+            memory(&tags) == memory(&intact),
+            offload(&tags) == offload(&every),
+            offload(&intact).is_some() && offload(&intact) != offload(&every),
+            (tags.not_read.seconds, tags.offload_not_read.seconds),
+            tags.offload_not_read
+                .cause
+                .as_deref()
+                .is_some_and(|c| names_block(c, "label.tags")),
+            every.offload_not_read.seconds,
+        ),
+        (true, true, true, (0, 2 * 3600), true, 0),
+        "{intact:?}\n{tags:?}\n{every:?}"
+    );
+}
+
+/// Item 514: with the second day's chunk of `session.game_listed` spoiled, the game list counts the seconds of the game
+/// in the foreground on that day as not read, naming the block, and the others as with the store intact: each second
+/// of the game in the foreground is listed, not listed or not read. Before, nothing counted them.
+#[test]
+fn the_game_list_counts_the_seconds_of_a_block_that_does_not_decode_as_not_read() {
+    let store = Seeded::build_with("advice-reads-514-game-list", &mut Rng::new(5146), &[]);
+    let listed = |store: &Seeded| {
+        let view = store.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::game_listed_with(
+            &view,
+            &entries,
+            (&store.sessions, &store.episodes),
+            &mut SeriesReads::last_read(),
+        )
+        .expect("game list")
+        .expect("the series")
+    };
+    let counted = |l: &crate::advice_cmd::GameList| -> u64 {
+        l.games.iter().map(|g| g.listed + g.not_listed).sum()
+    };
+    let intact = listed(&store);
+    let spoiled = with_spoiled(&store, &["session.game_listed"], listed);
+    assert_eq!(
+        (
+            intact.not_read.seconds,
+            counted(&spoiled) + spoiled.not_read.seconds,
+            counted(&spoiled) < counted(&intact),
+            spoiled
+                .not_read
+                .cause
+                .as_deref()
+                .is_some_and(|c| names_block(c, "session.game_listed"))
+        ),
+        (0, counted(&intact), true, true),
+        "{intact:?}\n{spoiled:?}"
+    );
+}
+
+/// Item 514: with the second day's chunk of `gpu.vram.dedicated` spoiled, the VRAM history leaves the second day's
+/// seconds of the GAME sessions out of their peaks and counts them (00:00-02:00 and 19:00-24:00), naming the block: the
+/// game's peak is the highest reading of its sessions' other seconds. Before, nothing counted them.
+#[test]
+fn the_vram_history_leaves_out_the_seconds_of_a_block_that_does_not_decode() {
+    let store = Seeded::build_with("advice-reads-514-vram", &mut Rng::new(5147), &[]);
+    let history = |store: &Seeded| {
+        let view = store.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::vram_peaks_with(
+            &view,
+            &entries,
+            (Some(&store.inventory), &store.sessions, &[]),
+            &mut SeriesReads::last_read(),
+        )
+        .expect("VRAM history")
+    };
+    let spoiled = with_spoiled(&store, &["gpu.vram.dedicated"], history);
+    // The highest reading of the GAME sessions' seconds outside the second day, from the store intact.
+    let view = store.view();
+    let e = view
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "gpu.vram.dedicated")
+        .expect("series");
+    let highest = [(T0 + 19 * H, DAY2), (DAY2 + DAY, DAY2 + DAY + 2 * H)]
+        .iter()
+        .flat_map(|(a, b)| view.read_series(e.id, ts(*a), ts(*b)).expect("read").points)
+        .filter_map(|p| p.usable())
+        .fold(0.0f64, f64::max);
+    let expected = vec![perfy_analyze::advice::workload_history::VramPeak {
+        workload: Workload::Game,
+        image: "game.exe".to_owned(),
+        peak_bytes: highest as u64,
+        sessions: 2,
+    }];
+    let intact = history(&store);
+    assert_eq!(
+        (
+            intact.not_read.seconds,
+            intact.peaks != expected,
+            &spoiled.peaks,
+            spoiled.not_read.seconds,
+            spoiled
+                .not_read
+                .cause
+                .as_deref()
+                .is_some_and(|c| names_block(c, "gpu.vram.dedicated"))
+        ),
+        (0, true, &expected, 7 * 3600, true),
+        "{intact:?}\n{spoiled:?}"
+    );
+}
+
+/// Item 514 (review 514-robustness-4, BC-2509): with the second day's chunk of a series the cool-start clock reads for
+/// that day's all-core runs spoiled (the temperature, the stored reference clock, the temperature limit), one at a
+/// time, the clock leaves out the second day's runs, counts them and names the block, and learns from the other runs:
+/// what it learns, the runs read and the cool starts are those of the store intact without the second day's runs. The
+/// package clock, which it reads only for runs of labels written before the stored reference clock, changes nothing.
+/// Before item 514, a run in the block read as a run without its reference, temperature or limit; before its review,
+/// the block failed the whole clock, every run of the 30 days with it.
+#[test]
+fn the_cool_start_clock_leaves_out_the_runs_of_a_block_of_its_series_that_does_not_decode() {
+    let store = Seeded::build_with("advice-reads-514-cool", &mut Rng::new(5148), &[]);
+    // All-core runs a minute into the hours whose first 20 minutes run CPU_ALL, on each day.
+    let run = |t: i64| EpisodeSummary {
+        resource: ResourceRef::new(ResourceKind::CpuAll, "CPU"),
+        start: ts(t),
+        end: ts(t + 600),
+        sustained: true,
+        tags: Tags::EMPTY,
+        workload: None,
+        top: Vec::new(),
+    };
+    let starts: Vec<i64> = (0..3)
+        .flat_map(|d| [13, 14, 19, 20, 21, 22].map(|h| T0 + d * DAY + h * H + 60))
+        .filter(|t| *t + 600 < END)
+        .collect();
+    let episodes: Vec<EpisodeSummary> = starts.iter().map(|t| run(*t)).collect();
+    let outside: Vec<EpisodeSummary> = starts
+        .iter()
+        .filter(|t| !(DAY2..DAY2 + DAY).contains(*t))
+        .map(|t| run(*t))
+        .collect();
+    let second_day_runs = episodes.len() - outside.len();
+    let cool = |store: &Seeded, episodes: &[EpisodeSummary]| {
+        let view = store.view();
+        let entries = view.series().expect("catalogue");
+        crate::workload_cmd::cool_start_clock(&view, &entries, episodes, ts(WINDOW.0), ts(END))
+            .expect("cool-start clock")
+    };
+    let intact = cool(&store, &episodes);
+    let (learned, without) = cool(&store, &outside);
+    let got: Vec<(&str, bool, bool)> = ["cpu.tctl", "label.clock.reference", "cpu.htc.limit"]
+        .iter()
+        .map(|m| {
+            let (l, read) = with_spoiled(&store, &[m], |s| cool(s, &episodes));
+            (
+                *m,
+                (l, read.read, read.cool, read.runs, read.not_read)
+                    == (
+                        learned,
+                        without.read,
+                        without.cool,
+                        episodes.len(),
+                        second_day_runs,
+                    ),
+                read.not_read_cause.is_some_and(|c| names_block(&c, m)),
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, bool, bool)> = ["cpu.tctl", "label.clock.reference", "cpu.htc.limit"]
+        .iter()
+        .map(|m| (*m, true, true))
+        .collect();
+    assert_eq!(
+        (
+            learned.is_some() && intact.0 != learned,
+            intact.1.not_read,
+            got,
+            with_spoiled(&store, &["cpu.freq.actual"], |s| cool(s, &episodes)) == intact
+        ),
+        (true, 0, expected, true),
+        "{intact:?}\n{learned:?} {without:?}"
+    );
+}
+
+/// The label series of the seeded stores, by metric (16).
+fn label_metrics(store: &Seeded) -> Vec<String> {
+    store
+        .view()
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .filter(|e| e.group == LABEL_GROUP.id)
+        .map(|e| e.metric)
+        .collect()
+}
+
+/// The second day's 13:00-13:10, in an AI session.
+const TIMELINE_RANGE: (i64, i64) = (DAY2 + 13 * H, DAY2 + 13 * H + 600);
+
+/// `query timeline` per second over `[from, to)` (whole minutes).
+fn timeline_text(store: &Seeded, (from, to): (i64, i64)) -> String {
+    let minutes = u64::try_from((to - from) / 60).expect("minutes");
+    crate::timeline::render_timeline(
+        &store.view(),
+        minutes,
+        ts(to),
+        Some(crate::timeline::Per::Second),
+    )
+    .expect("timeline")
+}
+
+/// Whether `text` is the per-second timeline of [`TIMELINE_RANGE`] with every label left out for the second day's
+/// block of `metric`: its header, "no label read in the range", the note that names the block, then the episodes and
+/// sessions of `intact` (the same range on the store intact).
+fn left_out_for(text: &str, metric: &str, intact: &str) -> bool {
+    let tail = |t: &str| t.find("episodes (").map(|i| t[i..].to_owned());
+    let lines: Vec<&str> = text.lines().take(3).collect();
+    let note = format!(
+        "note: labels from 2026-10-04T13:00:00Z to 2026-10-04T13:10:00Z not read, left out ({metric}: the block of \
+         2026-10-04T00:00:00Z does not decode ("
+    );
+    matches!(
+        lines.as_slice(),
+        [header, empty, n] if *header == "labels from 2026-10-04T13:00:00Z to 2026-10-04T13:10:00Z (10 min, per second)"
+            && *empty == "no label read in the range"
+            && n.starts_with(&note)
+            && n.ends_with("))")
+    ) && tail(text).is_some()
+        && tail(text) == tail(intact)
+}
+
+/// Item 514 (BC-977, BC-3321, BC-132): `query timeline` per second reads the label series of the fields it shows (the
+/// state, the workload, the reason, the confidence, the tags, the roles and the version of its count line). With the
+/// second day's chunk of such a series spoiled, one at a time, the range's labels are left out: the text says "no
+/// label read in the range" (not the line of a classifier that did not run) and a note names the block; with the chunk
+/// of another series spoiled (the scores, the headroom, the reference clock), the text is that of the store intact.
+#[test]
+fn query_timeline_leaves_out_only_the_labels_of_a_block_of_a_series_it_shows() {
+    let store = Seeded::build_with("advice-reads-514-timeline", &mut Rng::new(5149), &[]);
+    let intact = timeline_text(&store, TIMELINE_RANGE);
+    let metrics = label_metrics(&store);
+    let shown = |m: &str| crate::timeline::run_field(m) || m == "label.version";
+    let got: Vec<(&String, bool)> = metrics
+        .iter()
+        .map(|m| {
+            let text = with_spoiled(&store, &[m], |s| timeline_text(s, TIMELINE_RANGE));
+            let expected = if shown(m) {
+                left_out_for(&text, m, &intact)
+            } else {
+                text == intact
+            };
+            (m, expected)
+        })
+        .collect();
+    let expected: Vec<(&String, bool)> = metrics.iter().map(|m| (m, true)).collect();
+    let shown_count = metrics.iter().filter(|m| shown(m)).count();
+    assert_eq!(
+        (
+            intact.contains("second(s) labelled; classifier version 1"),
+            (metrics.len(), shown_count),
+            got
+        ),
+        (true, (16, 10), expected),
+        "{intact}"
+    );
+}
+
+/// Item 514 (review 514-tests-2): with the `label.tags` chunks of the first and the second day spoiled, a range across
+/// their midnight names the first block's span and counts the other block ("1 more stored label block").
+#[test]
+fn query_timeline_counts_the_other_blocks_not_read() {
+    let store = Seeded::build_with("advice-reads-514-timeline-two", &mut Rng::new(5153), &[]);
+    let first = store.spoil_at("label.tags", T0);
+    let text = with_spoiled(&store, &["label.tags"], |s| {
+        timeline_text(s, (DAY2 - 300, DAY2 + 300))
+    });
+    store.restore_at("label.tags", T0, first);
+    let lines: Vec<&str> = text.lines().take(3).collect();
+    assert!(
+        matches!(
+            lines.as_slice(),
+            [header, empty, note] if *header == "labels from 2026-10-03T23:55:00Z to 2026-10-04T00:05:00Z (10 min, per \
+                second)"
+                && *empty == "no label read in the range"
+                && note.starts_with(
+                    "note: labels from 2026-10-03T23:55:00Z to 2026-10-04T00:00:00Z not read, left out (label.tags: \
+                     the block of 2026-10-03T00:00:00Z does not decode ("
+                )
+                && note.ends_with(")); 1 more stored label block not read")
+        ),
+        "{text}"
+    );
+}
+
+/// The pipe's per-second `Timeline` of `[from, to)`.
+fn timeline_reply(store: &Seeded, (from, to): (i64, i64)) -> perfy_wire::timeline::TimelineReply {
+    crate::ipc::timeline_wire::timeline(
+        &store.db,
+        &Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
+        &perfy_wire::timeline::TimelineRequest {
+            from: ts(from),
+            to: ts(to),
+            per: perfy_wire::timeline::TimelinePer::Second,
+            workload: None,
+        },
+    )
+    .expect("timeline")
+}
+
+/// Item 514 (review 514-tests-3, BC-3321): the pipe's per-second `Timeline` reads the label series of a run's fields.
+/// With the second day's chunk of such a series spoiled, one at a time, the reply has no run in the range and one note
+/// that names the block, its episodes, sessions and events those of the store intact; with the chunk of another series
+/// spoiled, the reply is that of the store intact. The window draws the range's seconds as a gap (the wire carries no
+/// span).
+#[test]
+fn the_pipe_timeline_leaves_out_only_the_runs_of_a_block_of_a_series_they_show() {
+    let store = Seeded::build_with("advice-reads-514-pipe", &mut Rng::new(5154), &[]);
+    let intact = timeline_reply(&store, TIMELINE_RANGE);
+    let metrics = label_metrics(&store);
+    let note = |m: &str| {
+        format!(
+            "labels from 2026-10-04T13:00:00Z to 2026-10-04T13:10:00Z not read, left out ({m}: the block of \
+             2026-10-04T00:00:00Z does not decode ("
+        )
+    };
+    let got: Vec<(&String, bool)> = metrics
+        .iter()
+        .map(|m| {
+            let reply = with_spoiled(&store, &[m], |s| timeline_reply(s, TIMELINE_RANGE));
+            let expected = if crate::timeline::run_field(m) {
+                let rest = |r: &perfy_wire::timeline::TimelineReply| {
+                    (r.episodes.clone(), r.sessions.clone(), r.events.clone())
+                };
+                reply.runs.is_empty()
+                    && matches!(reply.notes.as_slice(), [n] if n.0.starts_with(&note(m)))
+                    && rest(&reply) == rest(&intact)
+            } else {
+                reply == intact
+            };
+            (m, expected)
+        })
+        .collect();
+    let expected: Vec<(&String, bool)> = metrics.iter().map(|m| (m, true)).collect();
+    let covered: u32 = intact.runs.iter().map(|r| r.seconds).sum();
+    assert_eq!(
+        (covered > 500, intact.notes.is_empty(), got),
+        (true, true, expected),
+        "{intact:?}"
+    );
+}
+
+/// The "stored record:" line of `query explain` at the second day's 13:05.
+fn stored_record(store: &Seeded) -> String {
+    let text = crate::timeline::render_explain(
+        &store.view(),
+        ts(DAY2 + 13 * H + 300),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .expect("explain");
+    text.lines()
+        .find(|l| l.starts_with("stored record: "))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Item 514 (BC-977, BC-3321): Explain's stored record reads the label series of the fields it prints (the state, the
+/// dominant resource's role, the workload, the confidence, the tags and the version). With the second day's chunk of
+/// such a series spoiled, one at a time, the record is "not read" naming the block (a `label.tags` block read as a
+/// record without tags, a `label.state` block as "none"); with the chunk of another series spoiled (the reason, the
+/// scores, the headroom, the reference clock), the line is that of the store intact.
+#[test]
+fn explain_names_a_stored_record_not_read_only_for_a_series_it_prints() {
+    let store = Seeded::build_with("advice-reads-514-explain", &mut Rng::new(5155), &[]);
+    let intact = stored_record(&store);
+    let printed = |m: &str| {
+        matches!(
+            m,
+            "label.state" | "label.workload" | "label.confidence" | "label.tags" | "label.version"
+        ) || crate::timeline::role_field(m)
+    };
+    let metrics = label_metrics(&store);
+    let got: Vec<(&String, bool)> = metrics
+        .iter()
+        .map(|m| {
+            let line = with_spoiled(&store, &[m], stored_record);
+            let expected = if printed(m) {
+                line.starts_with(&format!(
+                    "stored record: not read ({m}: the block of 2026-10-04T00:00:00Z does not decode ("
+                ))
+            } else {
+                line == intact
+            };
+            (m, expected)
+        })
+        .collect();
+    let expected: Vec<(&String, bool)> = metrics.iter().map(|m| (m, true)).collect();
+    assert_eq!(
+        (
+            intact.starts_with("stored record: ") && !intact.contains("not read"),
+            got
+        ),
+        (true, expected),
+        "{intact}"
+    );
+}
+
+/// Item 514 (review 514-tests-7): the evaluation's Inputs paragraph names the seconds each reader left out because a
+/// stored block does not decode, with the block: the second day's `gpu.vram.dedicated` (the VRAM history's GAME
+/// seconds, 00:00-02:00 and 19:00-24:00), `session.game_listed` (the game list) and `gpu.proc.first.local` (the
+/// game VRAM and the AI placement), and the first day's `label.tags` (the AI placement's offload medians).
+#[test]
+fn the_inputs_paragraph_names_the_seconds_left_out_by_a_block_that_does_not_decode() {
+    let store = Seeded::build_with(
+        "advice-reads-514-inputs",
+        &mut Rng::new(5156),
+        &[
+            "gpu.vram.dedicated",
+            "session.game_listed",
+            "gpu.proc.first.local",
+        ],
+    );
+    let _tags = store.spoil_at("label.tags", T0);
+    let e =
+        crate::advice_cmd::evaluate_bounded(&store.view(), ts(END), None, &StressHours::default())
+            .expect("advice");
+    let line = |start: &str| {
+        e.inputs
+            .lines()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let block = |metric: &str, day: &str| {
+        format!("left out ({metric}: the block of {day}T00:00:00Z does not decode (")
+    };
+    let vram = line(
+        "  peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): ",
+    );
+    let listed =
+        line("  Windows game list for the misplaced games, while each had the foreground: ");
+    let ai = line("  GPU memory of the AI processes: ");
+    let offload = line("  GPU memory of the AI processes while offloaded: ");
+    let game = line("  GPU memory of the games' main processes: ");
+    assert_eq!(
+        (
+            vram.contains(&format!(
+                "; 25200 s not read, {}",
+                block("gpu.vram.dedicated", "2026-10-04")
+            )),
+            listed.contains(&format!(
+                " s not read, {}",
+                block("session.game_listed", "2026-10-04")
+            )),
+            ai.contains(&format!(
+                ": 7200 s of the AI sessions not read, {}",
+                block("gpu.proc.first.local", "2026-10-04")
+            )),
+            offload.contains(&format!(
+                ": 7200 s of the AI sessions whose tags were not read, {}",
+                block("label.tags", "2026-10-03")
+            )),
+            game.contains(&format!(
+                ": 25200 s of their sessions not read, {}",
+                block("gpu.proc.first.local", "2026-10-04")
+            )),
+        ),
+        (true, true, true, true, true),
+        "{}",
+        e.inputs
     );
 }

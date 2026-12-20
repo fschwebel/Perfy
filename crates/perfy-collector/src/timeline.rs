@@ -12,6 +12,7 @@
 //! Resources are named by kind and a short entity label (GPU vendor and device id, disk model, the first
 //! group of an interface GUID), never a serial number. Image names go through `perfy_model::sanitize`.
 
+use crate::advice_reads::UnreadSpan;
 use crate::format::{self, Table};
 use crate::recompute;
 use perfy_analyze::explain;
@@ -40,57 +41,94 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
-/// The stored per-second records of `[from, to)`, by second.
-pub fn stored(
-    view: &StoreView,
-    from: Timestamp,
-    to: Timestamp,
-) -> Result<Vec<StoredLabel>, String> {
-    let entries = view.series().map_err(ctx("catalogue"))?;
-    stored_in(view, &entries, from, to)
+/// The stored per-second records of a range, by second, and the spans of the range whose records are unknown.
+#[derive(Debug, Default)]
+pub(crate) struct StoredRead {
+    pub labels: Vec<StoredLabel>,
+    /// Item 514 (BC-977): the spans in which a sealed block of a label series read does not decode, one per block and
+    /// series (they can overlap): their seconds are left out of `labels`, as a record with a field that did not read
+    /// is not the stored record (a `label.tags` block read as "no tag", a `label.state` block as no label).
+    pub unread: Vec<UnreadSpan>,
 }
 
-/// [`stored`] with the series catalogue already read. ADVICE-PARTS (BC-1111): each point names its series by index
-/// instead of a copy of the series' metric and entity (two allocations per label point; with the per-tick map,
-/// about half of the cross scan's label time on the 14-day measure store, docs/dev/overhead.md §8).
-pub(crate) fn stored_in(
+/// The stored per-second records of `[from, to)`, by second, from every label series (the tests' whole records).
+#[cfg(test)]
+pub(crate) fn stored(
     view: &StoreView,
-    entries: &[perfy_store::catalogue::SeriesEntry],
     from: Timestamp,
     to: Timestamp,
-) -> Result<Vec<StoredLabel>, String> {
+) -> Result<StoredRead, String> {
+    stored_fields(view, (from, to), |_| true)
+}
+
+/// The stored per-second records of `[from, to)`, by second, from the label series of the fields `field` accepts (by
+/// metric): those a reader uses. Item 514 (BC-3321): a block of the series of another field that does not decode
+/// changes nothing, that field being unset as it is not read; one of a field read leaves its seconds out
+/// ([`StoredRead::unread`]).
+pub(crate) fn stored_fields(
+    view: &StoreView,
+    (from, to): (Timestamp, Timestamp),
+    field: impl Fn(&str) -> bool,
+) -> Result<StoredRead, String> {
+    let entries = view.series().map_err(ctx("catalogue"))?;
     stored_labels(
         view,
-        entries,
+        &entries,
         (from, to),
-        |_| true,
+        field,
         &mut crate::advice_reads::SeriesReads::plain(),
     )
 }
 
-/// [`stored_in`] from the label series whose metric `wanted` accepts, read through `reads` (item 504: the Advice cross
-/// scan reads only the series it uses and keeps their decoded blocks for its next blocks). A label's fields of the
-/// series not read are unset.
+/// Whether `metric` is a resource's role series (`label.role.*`): the dominant resource and the resources ON.
+pub(crate) fn role_field(metric: &str) -> bool {
+    record::resource_metric(metric).is_some_and(|(_, role)| role)
+}
+
+/// The label series of a per-second run's fields ([`key_of`], [`per_second`], the pipe's runs): the state, the
+/// workload, the reason, the confidence, the tags and the roles (the limiter and the resources also on).
+pub(crate) fn run_field(metric: &str) -> bool {
+    matches!(
+        metric,
+        "label.state" | "label.workload" | "label.reason" | "label.confidence" | "label.tags"
+    ) || role_field(metric)
+}
+
+/// The label series of Explain's stored record ([`stored_record_line`]): the state, the workload, the confidence, the
+/// tags, the version and the roles (the dominant resource).
+fn record_field(metric: &str) -> bool {
+    matches!(
+        metric,
+        "label.state" | "label.workload" | "label.confidence" | "label.tags" | "label.version"
+    ) || role_field(metric)
+}
+
+/// The stored records of `[from, to)` from the label series whose metric `wanted` accepts, read through `reads`
+/// (item 504: the Advice cross scan reads only the series it uses and keeps their decoded blocks for its next blocks).
+/// A label's fields of the series not read are unset. ADVICE-PARTS (BC-1111): each point names its series by index
+/// instead of a copy of the series' metric and entity (two allocations per label point; with the per-tick map, about
+/// half of the cross scan's label time on the 14-day measure store, docs/dev/overhead.md §8). Item 514 (BC-977): the
+/// seconds of a block of a series read that does not decode are left out and their span is returned
+/// ([`StoredRead::unread`]).
 pub(crate) fn stored_labels(
     view: &StoreView,
     entries: &[perfy_store::catalogue::SeriesEntry],
     (from, to): (Timestamp, Timestamp),
     wanted: impl Fn(&str) -> bool,
     reads: &mut crate::advice_reads::SeriesReads,
-) -> Result<Vec<StoredLabel>, String> {
-    let labels: Vec<(&str, EntityKey, perfy_model::identity::SeriesId)> = entries
+) -> Result<StoredRead, String> {
+    let labels: Vec<(&perfy_store::catalogue::SeriesEntry, EntityKey)> = entries
         .iter()
         .filter(|e| e.group == LABEL_GROUP.id && wanted(&e.metric))
-        .filter_map(|e| Some((e.metric.as_str(), EntityKey::parse(&e.entity).ok()?, e.id)))
+        .filter_map(|e| Some((e, EntityKey::parse(&e.entity).ok()?)))
         .collect();
     let mut by_tick: BTreeMap<i64, Vec<(usize, Option<f64>)>> = BTreeMap::new();
-    for (k, (_, _, id)) in labels.iter().enumerate() {
+    let mut unread: Vec<UnreadSpan> = Vec::new();
+    for (k, (e, _)) in labels.iter().enumerate() {
         crate::advice_cmd::checkpoint()?;
-        for p in reads
-            .read(view, *id, from, to)
-            .map_err(ctx("labels"))?
-            .points
-        {
+        let read = reads.read_known(view, e, from, to).map_err(ctx("labels"))?;
+        unread.extend(read.unread);
+        for p in read.points {
             by_tick
                 .entry(p.ts.micros())
                 .or_default()
@@ -103,22 +141,52 @@ pub(crate) fn stored_labels(
         if n % CONVERT_CHECK_EVERY == 0 {
             crate::advice_cmd::checkpoint()?;
         }
+        if unread.iter().any(|u| u.holds(t)) {
+            continue;
+        }
         let l = StoredLabel::from_values(
             Timestamp::from_micros(t),
             values.iter().filter_map(|(k, v)| {
                 labels
                     .get(*k)
-                    .map(|(metric, entity, _)| (*metric, entity, *v))
+                    .map(|(e, entity)| (e.metric.as_str(), entity, *v))
             }),
         );
         if l.state.is_some() {
             out.push(l);
         }
     }
-    Ok(out)
+    Ok(StoredRead {
+        labels: out,
+        unread,
+    })
 }
 
-/// Seconds converted by [`stored_in`] between two checks of the job's interrupt.
+/// Item 514 (BC-977): what a timeline or an Explain says of labels left out because their stored block does not decode:
+/// the earliest such span and its cause, and how many other blocks; `None` without one.
+pub(crate) fn unread_text(unread: &[UnreadSpan]) -> Option<String> {
+    let mut spans: Vec<&UnreadSpan> = unread.iter().collect();
+    spans.sort_by_key(|u| (u.from, u.to));
+    let first = *spans.first()?;
+    let mut blocks: Vec<(i64, i64)> = spans.iter().map(|u| (u.from, u.to)).collect();
+    blocks.dedup();
+    let more = match blocks.len().saturating_sub(1) {
+        0 => String::new(),
+        1 => "; 1 more stored label block not read".to_owned(),
+        n => format!("; {n} more stored label blocks not read"),
+    };
+    Some(sanitize::text(
+        &format!(
+            "labels from {} to {} not read, left out ({}){more}",
+            format::utc(Timestamp::from_micros(first.from)),
+            format::utc(Timestamp::from_micros(first.to)),
+            first.cause,
+        ),
+        sanitize::MAX_LINE,
+    ))
+}
+
+/// Seconds converted by [`stored_labels`] between two checks of the job's interrupt.
 const CONVERT_CHECK_EVERY: usize = 4096;
 
 /// A short, identifier-free label of an entity.
@@ -568,11 +636,16 @@ pub fn render_timeline(
     );
     match per {
         Per::Second => {
-            let labels = stored(view, from, end)?;
+            // Item 514 (BC-3321): the runs' fields and the version of the count line, not every label series.
+            let read = stored_fields(view, (from, end), |m| run_field(m) || m == "label.version")?;
+            let labels = read.labels;
             if labels.is_empty() {
-                out.push_str(
-                    "no label in the range (the online classifier runs with the native source)\n",
-                );
+                // Item 514 (BC-132): labels stored but not read say nothing of the classifier's source.
+                out.push_str(if read.unread.is_empty() {
+                    "no label in the range (the online classifier runs with the native source)\n"
+                } else {
+                    "no label read in the range\n"
+                });
             } else {
                 let versions: Vec<u32> = {
                     let mut v: Vec<u32> = labels.iter().filter_map(|l| l.version).collect();
@@ -590,6 +663,10 @@ pub fn render_timeline(
                         .join(", ")
                 ));
                 out.push_str(&per_second(&labels));
+            }
+            // Item 514 (BC-977): seconds whose stored label block does not decode are unknown, not unlabelled.
+            if let Some(text) = unread_text(&read.unread) {
+                out.push_str(&format!("note: {text}\n"));
             }
         }
         Per::Minute => {
@@ -730,8 +807,16 @@ pub(crate) fn stored_record_line(
     gpu_names: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let to = Timestamp::from_micros(at.micros().saturating_add(1_000_000));
-    let stored = stored(view, at, to)?;
-    let Some(s) = stored.first() else {
+    // Item 514 (BC-3321): the fields of the line, not every label series.
+    let stored = stored_fields(view, (at, to), record_field)?;
+    // Item 514 (BC-977): a record whose stored label block does not decode is unknown, never "none".
+    if let Some(u) = stored.unread.first() {
+        return Ok(format!(
+            "stored record: not read ({})\n",
+            sanitize::text(&u.cause, sanitize::MAX_LINE)
+        ));
+    }
+    let Some(s) = stored.labels.first() else {
         return Ok("stored record: none\n".to_owned());
     };
     let same_tags = s.tags == explanation.label.tags;

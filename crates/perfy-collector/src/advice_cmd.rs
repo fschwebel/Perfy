@@ -31,7 +31,7 @@
 //! ([`crate::workload_cmd`]). The platform facts are the built-in ones. Every string printed goes through
 //! `perfy_model::sanitize`.
 
-use crate::advice_reads::SeriesReads;
+use crate::advice_reads::{SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
 use crate::advice_timing::mark;
 use perfy_analyze::advice::cause::Runs;
 use perfy_analyze::advice::date::Date;
@@ -150,24 +150,33 @@ fn values(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<Vec<(i64, f64)>, String> {
-    values_with(&mut SeriesReads::plain(), view, e, (from, to))
+    let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
+    Ok(usable_in_order(&read.points))
 }
 
-/// [`values`] read through `reads` (item 504).
+/// The usable values of `points` by tick (µs), in time order.
+fn usable_in_order(points: &[perfy_store::reader::RawPoint]) -> Vec<(i64, f64)> {
+    let mut v: Vec<(i64, f64)> = points
+        .iter()
+        .filter_map(|p| p.usable().map(|x| (p.ts.micros(), x)))
+        .collect();
+    v.sort_by_key(|p| p.0);
+    v
+}
+
+/// The usable values of a read by tick (µs) in time order, and the spans of its range whose samples are unknown.
+type KnownValues = (Vec<(i64, f64)>, Vec<UnreadSpan>);
+
+/// [`values`] read through `reads` (item 504), with the spans of the range whose samples are unknown (item 514,
+/// BC-977: a block that does not decode, whose seconds have no value in the list).
 fn values_with(
     reads: &mut SeriesReads,
     view: &StoreView,
     e: &SeriesEntry,
     (from, to): (Timestamp, Timestamp),
-) -> Result<Vec<(i64, f64)>, String> {
-    let read = reads.read(view, e.id, from, to).map_err(ctx("read"))?;
-    let mut v: Vec<(i64, f64)> = read
-        .points
-        .iter()
-        .filter_map(|p| p.usable().map(|x| (p.ts.micros(), x)))
-        .collect();
-    v.sort_by_key(|p| p.0);
-    Ok(v)
+) -> Result<KnownValues, String> {
+    let read = reads.read_known(view, e, from, to).map_err(ctx("read"))?;
+    Ok((usable_in_order(&read.points), read.unread))
 }
 
 fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'a SeriesEntry> {
@@ -231,20 +240,29 @@ const VRAM_SESSIONS_MAX: usize = 400;
 ///   An AI session without such a holder (CPU inference, or beyond the placement's bound of the most recent AI
 ///   seconds) is left out.
 ///
-/// GAME sessions without a game and sessions without a reading are left out.
+/// GAME sessions without a game and sessions without a reading are left out. Item 514 (BC-977): the seconds of a GAME
+/// session in a block of `gpu.vram.dedicated` that does not decode are left out of its peak and counted
+/// ([`VramHistory::not_read`], named in the Inputs paragraph); before, they read as seconds without a reading.
 pub(crate) fn vram_peaks(
     view: &StoreView,
     entries: &[SeriesEntry],
     inventory: Option<&perfy_model::inventory::Snapshot>,
     sessions: &[SessionSummary],
     ai: &[crate::workload_cmd::AiProcess],
-) -> Result<Vec<VramPeak>, String> {
+) -> Result<VramHistory, String> {
     vram_peaks_with(
         view,
         entries,
         (inventory, sessions, ai),
         &mut SeriesReads::last_read(),
     )
+}
+
+/// What [`vram_peaks`] found: the peaks, and the seconds of the GAME sessions it left out (item 514).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct VramHistory {
+    pub peaks: Vec<VramPeak>,
+    pub not_read: UnreadSeconds,
 }
 
 /// [`vram_peaks`] reading its series through `reads` (item 504: two sessions of one day read its compacted block
@@ -258,7 +276,7 @@ pub(crate) fn vram_peaks_with(
         &[crate::workload_cmd::AiProcess],
     ),
     reads: &mut SeriesReads,
-) -> Result<Vec<VramPeak>, String> {
+) -> Result<VramHistory, String> {
     let facts = inventory
         .map(|s| MachineFacts::from_items(s.items()))
         .unwrap_or_default();
@@ -288,7 +306,7 @@ pub(crate) fn vram_peaks_with(
         .collect();
     wanted.sort_by_key(|s| std::cmp::Reverse(s.start));
     wanted.truncate(VRAM_SESSIONS_MAX);
-    let mut peaks: Vec<VramPeak> = Vec::new();
+    let mut out = VramHistory::default();
     for s in wanted {
         let (image, bytes) = if s.workload == Workload::Ai {
             let Some(p) = ai.iter().find(|p| p.start == s.start && p.local_bytes > 0) else {
@@ -300,22 +318,29 @@ pub(crate) fn vram_peaks_with(
                 continue;
             };
             let mut peak: Option<f64> = None;
+            let mut unread: Vec<UnreadSpan> = Vec::new();
             for e in &gpus {
                 let read = reads
-                    .read(view, e.id, s.start, s.end)
+                    .read_known(view, e, s.start, s.end)
                     .map_err(ctx("read"))?;
+                unread.extend(read.unread);
                 for v in read.points.iter().filter_map(|p| p.usable()) {
                     if v.is_finite() {
                         peak = Some(peak.map_or(v, |p| p.max(v)));
                     }
                 }
             }
+            out.not_read.add(
+                crate::advice_reads::span_seconds(&unread),
+                unread.first().map(|u| u.cause.as_str()),
+            );
             let Some(bytes) = peak.filter(|p| *p > 0.0).map(|p| p as u64) else {
                 continue;
             };
             (image, bytes)
         };
-        match peaks
+        match out
+            .peaks
             .iter_mut()
             .find(|p| p.workload == s.workload && p.image == image)
         {
@@ -323,7 +348,7 @@ pub(crate) fn vram_peaks_with(
                 p.peak_bytes = p.peak_bytes.max(bytes);
                 p.sessions = p.sessions.saturating_add(1);
             }
-            None => peaks.push(VramPeak {
+            None => out.peaks.push(VramPeak {
                 workload: s.workload,
                 image: image.to_owned(),
                 peak_bytes: bytes,
@@ -331,7 +356,7 @@ pub(crate) fn vram_peaks_with(
             }),
         }
     }
-    Ok(peaks)
+    Ok(out)
 }
 
 /// A UTC day needs this many seconds of commit data to give a daily peak, unless no day has that many (a few
@@ -1408,19 +1433,29 @@ fn foreground_is(
 /// agent did not know) are not counted, and a game without a counted second is left out. A slice whose process block
 /// does not decode, stored or moved to quarantine (item 513), fails the read, as any read error does (L3, BC-977;
 /// [`foreground_is`]): one such block in the slices read leaves the whole list out, for every misplaced game, until
-/// it is older than those slices.
+/// it is older than those slices. Item 514 (BC-977): the seconds of the game in the foreground in a block of
+/// `session.game_listed` that does not decode are not counted either, and are counted apart ([`GameList::not_read`],
+/// named in the Inputs paragraph); before, nothing said that they had a value nobody could read.
 fn game_listed(
     view: &StoreView,
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
     episodes: &[EpisodeSummary],
-) -> Result<Option<Vec<GameListedSeconds>>, String> {
+) -> Result<Option<GameList>, String> {
     game_listed_with(
         view,
         entries,
         (sessions, episodes),
         &mut SeriesReads::last_read(),
     )
+}
+
+/// What [`game_listed`] found: per misplaced game its listed and not-listed seconds, and the seconds of the games in
+/// the foreground whose list flag did not read (item 514).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct GameList {
+    pub games: Vec<GameListedSeconds>,
+    pub not_read: UnreadSeconds,
 }
 
 /// [`game_listed`] reading `session.game_listed` through `reads` (item 504: a compacted day is decoded once for its
@@ -1430,7 +1465,7 @@ pub(crate) fn game_listed_with(
     entries: &[SeriesEntry],
     (sessions, episodes): (&[SessionSummary], &[EpisodeSummary]),
     reads: &mut SeriesReads,
-) -> Result<Option<Vec<GameListedSeconds>>, String> {
+) -> Result<Option<GameList>, String> {
     let Some(e) = find(entries, "session.game_listed", EntityKey::system().as_str()) else {
         return Ok(None);
     };
@@ -1438,6 +1473,8 @@ pub(crate) fn game_listed_with(
     games.sort_by_key(|s| std::cmp::Reverse(s.start));
     let mut left = X3D_GAME_SECONDS_MAX;
     let mut out: Vec<GameListedSeconds> = Vec::new();
+    let mut not_read = UnreadSeconds::default();
+    let mut unknown = UnreadSlots::new(SLICE_SECONDS);
     for s in games {
         if left <= 0 {
             break;
@@ -1456,7 +1493,17 @@ pub(crate) fn game_listed_with(
             checkpoint()?;
             let main = foreground_is(view, from, to, image)?;
             let range = (Timestamp::from_micros(from), Timestamp::from_micros(to));
-            for (t, v) in values_with(reads, view, e, range)? {
+            let (values, unread) = values_with(reads, view, e, range)?;
+            // Item 514: the game's seconds whose flag is unknown (they have no value below).
+            unknown.clear();
+            unknown.mark(&unread, from);
+            let in_front = main
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| **m && unknown.holds(*i))
+                .count();
+            not_read.add(u64::try_from(in_front).unwrap_or(u64::MAX), unknown.cause());
+            for (t, v) in values {
                 if !slot(t, from).and_then(|i| main.get(i)).is_some_and(|m| *m) {
                     continue;
                 }
@@ -1479,7 +1526,10 @@ pub(crate) fn game_listed_with(
         }
     }
     out.retain(|g| g.listed > 0 || g.not_listed > 0);
-    Ok(Some(out))
+    Ok(Some(GameList {
+        games: out,
+        not_read,
+    }))
 }
 
 fn memory(
@@ -2548,9 +2598,12 @@ pub(crate) fn evaluate_bounded(
     ))?;
     mark("game list");
     let history = StoredHistory {
-        vram_peaks: vram.clone().unwrap_or_default(),
+        vram_peaks: vram.as_ref().map(|v| v.peaks.clone()).unwrap_or_default(),
         x3d: x3d.clone().ok().flatten(),
-        game_listed: listed.clone().ok().flatten(),
+        game_listed: listed
+            .as_ref()
+            .ok()
+            .and_then(|l| l.as_ref().map(|l| l.games.clone())),
     };
     let mut network = network(view, &entries, now)?;
     // Episode counts only when the classifier labelled the window: no labels is not "no episodes".
@@ -2849,10 +2902,17 @@ pub(crate) fn evaluate_bounded(
     out.push_str(&format!(
         "  peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): {}
 ",
-        match vram.as_ref().map(Vec::len) {
+        match vram.as_ref() {
             Err(e) => format!("read error ({e})"),
-            Ok(0) => "no data".to_owned(),
-            Ok(n) => format!("{n} process{}", if n == 1 { "" } else { "es" }),
+            // Item 514 (BC-977): the GAME seconds left out, a block of their VRAM series not decoding.
+            Ok(v) => format!(
+                "{}{}",
+                match v.peaks.len() {
+                    0 => "no data".to_owned(),
+                    n => format!("{n} process{}", if n == 1 { "" } else { "es" }),
+                },
+                v.not_read.suffix()
+            ),
         }
     ));
     // Only a PC with a V-Cache CCD in the inventory has these inputs, whatever data is stored (BC-3244).
@@ -2869,18 +2929,27 @@ pub(crate) fn evaluate_bounded(
             "  Windows game list for the misplaced games, while each had the foreground: {}\n",
             match &listed {
                 Err(e) => format!("read error ({e})"),
-                Ok(Some(games)) if !games.is_empty() => games
-                    .iter()
-                    .take(workload_rules::GAMES_LISTED_SHOWN)
-                    .map(|g| {
-                        format!(
-                            "{} listed {} s, not listed {} s",
-                            g.image, g.listed, g.not_listed
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                Ok(_) => "no data".to_owned(),
+                // Item 514 (BC-977): the seconds whose list flag did not read, left out.
+                Ok(Some(l)) => format!(
+                    "{}{}",
+                    if l.games.is_empty() {
+                        "no data".to_owned()
+                    } else {
+                        l.games
+                            .iter()
+                            .take(workload_rules::GAMES_LISTED_SHOWN)
+                            .map(|g| {
+                                format!(
+                                    "{} listed {} s, not listed {} s",
+                                    g.image, g.listed, g.not_listed
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    },
+                    l.not_read.suffix()
+                ),
+                Ok(None) => "no data".to_owned(),
             }
         ));
     }
@@ -3101,7 +3170,9 @@ mod tests {
                 ..session(Workload::Game, 0, 100, "x")
             },
         ];
-        let peaks = vram_peaks(&view, &entries, None, &sessions, &[]).expect("peaks");
+        let peaks = vram_peaks(&view, &entries, None, &sessions, &[])
+            .expect("peaks")
+            .peaks;
         let find = |image: &str| peaks.iter().find(|p| p.image == image).expect("a peak");
         assert_eq!(peaks.len(), 2, "{peaks:?}");
         assert_eq!(
@@ -3113,7 +3184,10 @@ mod tests {
             (8 << 30, 1)
         );
         // No GPU series: no peak, no error.
-        assert_eq!(vram_peaks(&view, &[], None, &sessions, &[]), Ok(Vec::new()));
+        assert_eq!(
+            vram_peaks(&view, &[], None, &sessions, &[]),
+            Ok(VramHistory::default())
+        );
 
         // Regression (LE-08, BC-2683): an AI session whose busiest CPU process is Defender is filed under its AI
         // process with that process's own memory, not under MsMpEng.exe with the adapter's 14 GiB; an AI session
@@ -3128,7 +3202,9 @@ mod tests {
             local_bytes: 9 << 30,
         }];
         for e in [&entries[..], &[]] {
-            let peaks = vram_peaks(&view, e, None, &ai_sessions, &processes).expect("peaks");
+            let peaks = vram_peaks(&view, e, None, &ai_sessions, &processes)
+                .expect("peaks")
+                .peaks;
             let got: Vec<(Workload, &str, u64, u32)> = peaks
                 .iter()
                 .map(|p| (p.workload, p.image.as_str(), p.peak_bytes, p.sessions))
@@ -3556,15 +3632,18 @@ mod tests {
         }];
         assert_eq!(
             game_listed(&view, &entries, &sessions, &episodes),
-            Ok(Some(vec![GameListedSeconds {
-                image: "game.exe".to_owned(),
-                listed: 60,
-                not_listed: 10
-            }]))
+            Ok(Some(GameList {
+                games: vec![GameListedSeconds {
+                    image: "game.exe".to_owned(),
+                    listed: 60,
+                    not_listed: 10
+                }],
+                not_read: UnreadSeconds::default()
+            }))
         );
         assert_eq!(
             game_listed(&view, &entries, &sessions, &[]),
-            Ok(Some(Vec::new())),
+            Ok(Some(GameList::default())),
             "no misplaced game"
         );
         assert_eq!(game_listed(&view, &[], &sessions, &episodes), Ok(None));
@@ -3680,7 +3759,7 @@ mod tests {
         assert_eq!(w.quarantine(&corrupt).expect("quarantine"), 1);
         let view = StoreView::open(&dir.join("perfy.db")).expect("view");
         let quarantined = game_listed(&view, &entries, &sessions, &episodes);
-        let names = |r: &Result<Option<Vec<GameListedSeconds>>, String>, what: &str| {
+        let names = |r: &Result<Option<GameList>, String>, what: &str| {
             r.as_ref().is_err_and(|e| {
                 e.starts_with(&format!(
                     "process rows: the block of 2026-10-03T08:00:00Z does not decode{what}"

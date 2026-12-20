@@ -2563,6 +2563,8 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
   process step (item 513), makes the whole list a read error, for every misplaced game, named in the Inputs
   paragraph, until that block is older than the 20 h read; the step is then the check (L3, BC-977; before, that
   block's seconds counted as seconds in which the game did not have the foreground, and the other seconds decided).
+  A stored block of `session.game_listed` that does not decode leaves the game's seconds in it uncounted, as seconds
+  without a value, and the Inputs line counts them ("; N s not read, left out (...)", item 514).
   A game is "not listed" when its not-listed
   seconds are at least its listed ones; the Game Bar step is given when one misplaced game is not listed, the check
   when a listing is unknown, nothing when every one is listed.
@@ -2594,7 +2596,14 @@ request).
   seconds are read, in hour slices with an interrupt check; each holder PID of a session is tested once from its
   stored instance and its ancestors' images (`perfy_analyze::workload::ai_image_chain`: the compiled default app
   map, else an inference runtime or `python*` in the tree; the per-second compute test of `python*` of
-  `ai_members` is left out, since no process block is decoded).
+  `ai_members` is left out, since no process block is decoded). Item 514 (BC-977, BC-3404): a second in a stored block
+  of a holder series that does not decode is left out whole and counted, and the Inputs paragraph names it ("GPU
+  memory of the AI processes: N s of the AI sessions not read, left out (...)"); before, a holder series read as no
+  value there, so that the second could count another AI holder's memory. A second in such a block of `label.tags`
+  alone keeps its memory (the peaks, the AI process) and is left out of the offload medians only, as a second whose
+  offload is unknown ("GPU memory of the AI processes while offloaded: N s of the AI sessions whose tags were not
+  read, left out (...)"); the item's review found that leaving it out whole lost the day's AI session from the peaks
+  and from the VRAM history.
 - Names: GPU vendor and device id, disk model with its medium from the inventory's `disk.N.class` (else SSD when
   the disk has NVMe health series), `Wi-Fi` or `wired` for an interface.
 - The GAME seconds (item 408; `workload_cmd::headroom_and_game_seconds`, `GameFold`, since item 504;
@@ -2613,7 +2622,11 @@ request).
   no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire
   change: the series are the raw data of the window. Item 504: read in one pass with the headroom
   (`workload_cmd::headroom_and_game_seconds`), which reads a day's `label.headroom`, `label.state` and
-  `label.workload` once for both.
+  `label.workload` once for both. Item 514 (BC-977): a stored block of one of these series that does not decode is
+  such a read error when it is a `label.workload` block (its seconds may be GAME seconds) or holds a GAME second
+  (a `power.ac` block: within the 10 s hold before one); before, its seconds read as GAME seconds without that series
+  (no tag, no refresh rate) or as seconds that were not GAME or CAPPED. It is no read error of the headroom, whose
+  seconds count only with their three label values: the block's seconds are left out of it.
 - D7 now gets the stored NET episodes tagged `wifi_degraded` and `wan_bound`, but only when the window has labels:
   a store without labels keeps D7 at insufficient evidence.
 - Test (`workload_cmd_tests.rs`, about 12 s): fixture seconds over 8 UTC days (ten F2 builds, three 120 s F14
@@ -2670,7 +2683,9 @@ request).
   an AI session without such a holder (CPU inference, or beyond the placement's 20 h of the most recent AI seconds) is
   left out. The adapter's memory under the busiest CPU process named Defender, xtask and test binaries as holding 14 GiB
   while a model ran (live audit of 0.1.448). Perfy stores no model name, so "per model" is the inference runtime's
-  image. A failing read leaves the line out and nothing else.
+  image. A failing read leaves the line out and nothing else. A stored block of `gpu.vram.dedicated` that does not
+  decode leaves its seconds of the GAME sessions out of their peaks, and the Inputs line counts them ("; N s not read,
+  left out (...)", item 514, BC-977).
 - A headroom trend on `GAME.display` (D25, DEC-135): the collector's headroom read
   (`workload_cmd::headroom_and_game_seconds`, `HeadroomFold`, since item 504) also gives the median H per UTC day
   over the CAPPED seconds (`WorkloadTelemetry::headroom_days`), and the item's note compares the
@@ -2698,7 +2713,10 @@ request).
   meets its 3 days) changes when those seconds are left out as stress seconds would be gives no purchase and is an
   early signal at confidence Low; its evidence and missing inputs name the time and the hours not checked (the hours
   only when there are some, never "0 hours"; N4-F01-02). The Inputs paragraph counts the hours left unread and the
-  hours that did not read.
+  hours that did not read. An hour that meets a stored block of a label series the scan reads (the state, the
+  workload, the tags, the stored reference clock, the memory and commit roles, the all-core role and score) that
+  does not decode did not read (item 514, BC-977): before, its seconds read as seconds without that series, so that a
+  `label.tags` block gave its hours no thermal-limit or power-limit second and no hour was named.
 - `X.cooling` counts only the `thermal_limit` seconds that also have `clock_deficit`: Tctl at its limit under
   all-core load is designed behaviour on CPUs that boost to it. The hours the collector read count their seconds
   from their labels; the hours it did not read count, per minute bucket, the smaller of its `thermal_limit` and
@@ -2711,7 +2729,12 @@ request).
   `cpu.freq.actual` and the package temperatures (`cpu.tctl`, `cpu.temp.package`) of each scanned 4 h block, from
   15 min before it, rebuilds each second's episode reference from the stored CPU_ALL score (`tags::EpisodeClock`) and
   gives the medians over the `thermal_limit` seconds with `clock_deficit` and no stress tool
-  (`WorkloadTelemetry::cooling`); a clock read error leaves the clocks out and is named in the Inputs paragraph. A
+  (`WorkloadTelemetry::cooling`); a clock read error leaves the clocks of its 4 h block out and is named in the
+  Inputs paragraph, and so is a stored block of these series or of the temperature limits that does not decode (item
+  514; before, its seconds read as seconds without a clock, a temperature or a limit). The line counts what the
+  errors left out: "CPU clocks at the thermal limit: read error (...); the clocks of 4 scanned 4 h blocks left out"
+  (and "the temperature limits of N scanned 4 h blocks left out" for a limit's error); it said "the item gives no
+  clocks", which held only when every block failed (item 514 review, BC-132). A
   note says that a run that starts hot shows a smaller loss.
 - Cool-start clock (DEC-152, `workload_cmd::cool_start_clock`): before the cross scan, the collector reads the first
   10 s of the most recent 100 CPU_ALL episodes of the 30 days, from after the last CPU or BIOS change event
@@ -2736,7 +2759,13 @@ request).
   start it reaches about 5.4 GHz (the 90th percentile of 12 all-core runs that started cool over 30 days); held at
   95 °C, it ran at 4.8 GHz." (N3C-F12: nine in ten cool starts ran at or below a 90th percentile, so not "usually")
   with an evidence line; the Inputs paragraph names the runs read, the cool
-  starts and the clock ("none (fewer than 5)"), and a read error, which leaves the per-episode reference alone.
+  starts and the clock ("none (fewer than 5)"), and a read error, which leaves the per-episode reference alone. A
+  stored block of a series it reads around a run's start (the stored reference clock, the temperatures, the limits,
+  and the package clock for runs of labels written before the stored reference) that does not decode leaves the runs
+  whose read seconds it holds out, and the clock is learned from the other runs; the line counts them ("; 3 runs not
+  read, left out (cpu.tctl: the block of ... does not decode (...))"; item 514, BC-977, BC-2509: before, the run read
+  as one without its reference, temperature or limit, and before the item's review such a block failed the whole
+  clock, every run of the 30 days with it).
 - RAM kit (H1-01, BC-991): `X.memory` sizes its purchase from the need, 1.15 × the typical daily peak of memory
   use: per UTC day the highest minute of the larger of `mem.commit` and in-use memory (`mem.total` −
   `mem.available`, per-minute envelopes), skipping minutes with a stress tool, then the second-highest day (the
@@ -2759,6 +2788,9 @@ request).
   that second, from the stored process instances, checking the 16 highest seconds at most). The need is 1.15 × the second-highest session peak of the game with the highest one (≥ 2
   sessions); no purchase, with a note, when it fits in the installed VRAM (`gpu.N.vram`: the settings or other
   VRAM holders cause the spill) or exceeds every class; without the per-process data the item lists it as missing.
+  Item 514 (BC-977): a second in a stored block of a holder series that does not decode is left out for every holder
+  and counted, and the Inputs paragraph names it ("GPU memory of the games' main processes: N s of their sessions not
+  read, left out (...)"); before, only that series read as no value there.
 - AI VRAM (H1-03): `AI.vram` sizes from the AI process's local + non-local GPU memory per AI session
   (`AiPlacement::sessions`): 1.15 × the second-highest session peak, with ≥ 2 sessions, compared with the installed
   VRAM. No purchase, with a note pointing to `AI.vramtaken` and `AI.kvgrowth`, when the need fits; a session whose
@@ -2847,6 +2879,14 @@ A period without recording (#88) therefore shortens the evidence but changes no 
   unit's length, and the workload mix is that of the units compared: their ACTIVE labelled seconds per workload,
   from the per-second records (LE-05; the mix of every labelled second of the window, from the L1 label rollups,
   called a Gaming session against a Compiling session comparable when both windows were mostly general use).
+  The per-second records are read from the label series of the fields Compare uses only (the state, the workload,
+  the version and the roles; item 514, BC-3321). A stored block of one of them that does not decode makes its
+  seconds unknown (BC-977): they are left out of the unit's limiters, mix and versions and of the length its
+  coverage is taken over (a unit with no other second has no coverage), and a "not checked" line per side names
+  them: "the labels of 300 s of the units of after, not read (label.state: the block of ... does not decode (...)):
+  left out of their coverage, limiters, workload mix and classifier versions". Before, a block of any label series
+  made its seconds unlabelled, so that a `label.tags` block on one side read as "Coverage differs" (test
+  `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`).
   A unit whose time falls in both windows (a session or a run across the boundary of a change, or in the
   overlap of two windows) cannot tell one side from the other: it is left out of both sides, before the means
   and the workload mix, and named in a "not checked" line: "the Gaming session of 3.0 h that spans both
@@ -2957,13 +2997,25 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   against the two passes, on seeded stores with compacted days, the open block, sessions across a UTC midnight and
   chunks that do not decode (`advice_reads_tests`; on the 14-day measure store, `advice_measure_tests`). One
   exception: a read error of a label series the cross scan does not use no longer leaves the block's hours unread
-  (before, any label series' read error did). The cross scan goes through its blocks in the rank of their hours,
+  (before, any label series' read error did), nor, since item 514, a block of such a series that does not decode.
+  The cross scan goes through its blocks in the rank of their hours,
   so it decodes a day again when it comes back to it after another day; keeping more than the last read did not
   pay on the 14-day measure store (keeping every block that fits in 16 MiB made 240 decodes of ticks and chunk
   blobs against 132 once full, keeping all of them, 25 MiB, the same 132). On that store the cross scan made 132
   decodes against 912, the game VRAM 35 against 240, the AI placement 90 against 280; the later evaluations of a
   release host took 0.61 to 0.74 s against 0.71 to 1.19 s (means 0.68 and 1.03 s, the memo on), the cross scan
   0.24 to 0.29 s against 0.38 to 0.65 s ([overhead.md](../dev/overhead.md) §8.7).
+- Blocks that do not decode (item 514, 2026-12-20, BC-977): a stored sealed block of a series that does not decode
+  gives none of its ticks to a read (`RawRead::corrupt` names it), and each reader takes its seconds as unknown
+  through its own path for data it could not read (`advice_reads::UnreadSpan`; each reader's above, Compare's in
+  §12.4, the timeline's and Explain's in [analytics.md](analytics.md) §12). Limit: the spans come from
+  the rows a read reports as not decoding. The daily job moves to quarantine the undecodable rows its steps meet
+  (`Writer::quarantine`; its rollup, compaction and label-rollup steps read each series' chunks of each completed
+  day), and a moved chunk reads as samples without a value: a block that does not decode when the job processes its
+  day is thus read as before item 514 from the next night on, its seconds as seconds without the series, and no line
+  names it. The quarantine table keeps no series to tell the readers which series such a row held; a follow-up
+  decides how to attribute it (item 513 reads a quarantined process block as unknown, the process series being one).
+  A block damaged after its day was processed stays stored and is read as unknown.
 - `Advice` without a time answers at once from the kept result; its `at` is when it was computed, which the window
   shows as the result's age. It is refused with "the advice is being prepared; retry later"
   (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and starts an evaluation before the first result, and for

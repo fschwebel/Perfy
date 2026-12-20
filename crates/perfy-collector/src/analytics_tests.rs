@@ -830,7 +830,9 @@ impl Harness {
 
 /// The stored records of `[from, to)`, by second.
 pub(crate) fn stored_labels(view: &StoreView, from: Timestamp, to: Timestamp) -> Vec<StoredLabel> {
-    crate::timeline::stored(view, from, to).expect("stored labels")
+    crate::timeline::stored(view, from, to)
+        .expect("stored labels")
+        .labels
 }
 
 /// The record the store keeps for `label`: its values quantized at the label series' resolutions.

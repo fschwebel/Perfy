@@ -1035,10 +1035,26 @@ before it runs as a service (AGENTS.md §6).
   store does not hold stays "no stored data", also between two seconds that were not read (`Stored::not_read_at`).
   When the recomputed range holds such seconds, a line under the header names them ("not read: N s from ... to ...,
   which the recompute skips as a gap: ...") and the classifier steps over them as over a
-  gap. `query timeline [--minutes N] [--per second|minute]
+  gap. The stored record is read from the label series of the fields the line prints (the state, the roles, the
+  workload, the confidence, the tags and the version; item 514, BC-3321). A stored record whose block of one of them
+  does not decode (a sealed chunk of the series, or the group's ticks) is unknown (item 514, BC-977): Explain prints
+  "stored record: not read (<series>: the block of <start> does not decode (<reason>))", where it printed a record
+  without that series (a `label.tags` block read as a record without tags) or "none" (a `label.state` block); a
+  block of another label series (the reason, the scores, the headroom, the reference clock) changes nothing.
+  `query timeline [--minutes N] [--per second|minute]
   [--end <utc>]` prints runs of seconds with the same state, limiter, workload, reason and tags (from the label
   series) or one row per minute (from the label rollups: main label, the other labels, mean confidence, tag
-  seconds), then the episodes and sessions of the range. Goldens: `tests/golden/timeline-seconds.txt`,
+  seconds), then the episodes and sessions of the range. Per second, it reads the label series of the fields it
+  shows (the state, the workload, the reason, the confidence, the tags, the roles and the version of its count
+  line): the seconds of a stored block of one of them that does not decode are left out, with a note naming the
+  first such span and its block and counting the other blocks ("note: labels from ... to ... not read, left out
+  (<series>: the block of <start> does not decode (<reason>)); 1 more stored label block not read"), and a range
+  left with no label says "no label read in the range" instead of the line for a classifier that did not run. The
+  pipe's per-second `Timeline` does the same for the fields of its runs (no version) and carries the note; the
+  window draws those seconds as a gap, the wire carrying no span (a decision is open on how to word it). Compare
+  ([advisor.md](advisor.md) §12.4) leaves such seconds out of a unit's coverage, limiters, mix and versions. A
+  chunk the daily job moved to quarantine reads as samples without a value, as before item 514 (advisor.md §12.5a,
+  "Blocks that do not decode"). Goldens: `tests/golden/timeline-seconds.txt`,
   `timeline-minutes.txt`, `explain-compile.txt`. Over the pipe, Timeline and Explain need wire messages that
   wire v1 does not have (the frozen wire: listed for the M6b wire review).
 

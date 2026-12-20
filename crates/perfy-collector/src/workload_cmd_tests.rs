@@ -135,7 +135,9 @@ fn a_replayed_week_gives_build_advice_ai_early_signals_and_cross_workload_items(
     let t = telemetry(&view, now()).expect("telemetry");
 
     // The rollup path agrees with the per-second records: seconds and dominant seconds per day and workload.
-    let stored = crate::timeline::stored(&view, Timestamp::from_secs(T0), now()).expect("labels");
+    let stored = crate::timeline::stored(&view, Timestamp::from_secs(T0), now())
+        .expect("labels")
+        .labels;
     let mut expected: BTreeMap<(Date, u8), (u64, u64)> = BTreeMap::new();
     for l in &stored {
         let (Some(w), Some(s)) = (l.workload, l.state) else {
@@ -505,7 +507,8 @@ fn the_ai_vram_history_names_the_inference_process_and_its_own_memory() {
         &t.sessions,
         &notes.ai_processes,
     )
-    .expect("peaks");
+    .expect("peaks")
+    .peaks;
     assert!(
         matches!(peaks.as_slice(), [p] if p.workload == Workload::Ai && p.image == "ollama.exe"
             && close(p.peak_bytes) && p.sessions == 1),
@@ -1873,6 +1876,13 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             sessions: 3,
             unreadable: 2,
             error: Some("process instances: disk I/O error".to_owned()),
+            not_read: UnreadSeconds {
+                seconds: 3600,
+                cause: Some(
+                    "gpu.proc.first.local: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
+                        .to_owned(),
+                ),
+            },
         },
         game_vram_error: Some("read: database is locked".to_owned()),
         minutes: MinutesRead {
@@ -1888,7 +1898,12 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             read: 48,
             unreadable: 1,
             error: Some("labels: disk I/O error".to_owned()),
-            clock_error: None,
+            clock_error: Some(
+                "clocks: cpu.tctl: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
+                    .to_owned(),
+            ),
+            clocks_left: 2,
+            limits_left: 1,
             power_held: 0,
             not_checked: 0,
             power_bound: 0,
@@ -1898,6 +1913,19 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             ..CoolRead::default()
         },
         ai_processes: Vec::new(),
+        ai_not_read: UnreadSeconds {
+            seconds: 7200,
+            cause: Some(
+                "gpu.proc.first.local: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
+                    .to_owned(),
+            ),
+        },
+        ai_offload_not_read: UnreadSeconds {
+            seconds: 1800,
+            cause: Some(
+                "label.tags: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)".to_owned(),
+            ),
+        },
         game_seconds_error: Some("labels: disk I/O error".to_owned()),
         game_displays: DisplaysRead {
             error: Some("inventory: disk I/O error".to_owned()),
@@ -1906,6 +1934,21 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
         },
     };
     let text = notes_lines(&notes);
+    // Item 514 (BC-977): the seconds the slice readers left out, a block of a series they read not decoding; and what
+    // the clock read errors left out (BC-132: "the item gives no clocks" was true only when every block failed).
+    for line in [
+        "GPU memory of the games' main processes: 3600 s of their sessions not read, left out \
+         (gpu.proc.first.local: the block of 2026-10-04T00:00:00Z does not decode (bad checksum))\n",
+        "GPU memory of the AI processes: 7200 s of the AI sessions not read, left out (gpu.proc.first.local: the \
+         block of 2026-10-04T00:00:00Z does not decode (bad checksum))\n",
+        "GPU memory of the AI processes while offloaded: 1800 s of the AI sessions whose tags were not read, left out \
+         (label.tags: the block of 2026-10-04T00:00:00Z does not decode (bad checksum))\n",
+        "CPU clocks at the thermal limit: read error (clocks: cpu.tctl: the block of 2026-10-04T00:00:00Z does not \
+         decode (bad checksum)); the clocks of 2 scanned 4 h blocks left out; the temperature limits of 1 scanned \
+         4 h block left out\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
     // R483-F3: why the monitors of the games' displays are not known.
     for line in [
         "monitors of the games' displays (inventory history): read error (inventory: disk I/O error); no display's \
@@ -1928,6 +1971,24 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
         "{text}"
     );
     assert_eq!(cool_line(&notes.cool), "", "the error line names it");
+    // Item 514 (BC-977, BC-2509): the runs left out because a stored block around their start does not decode.
+    let cool = CoolRead {
+        since: Some(Timestamp::from_secs(1_790_000_000)),
+        runs: 7,
+        read: 4,
+        cool: 2,
+        not_read: 3,
+        not_read_cause: Some(
+            "cpu.tctl: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)".to_owned(),
+        ),
+        ..CoolRead::default()
+    };
+    assert_eq!(
+        cool_line(&cool),
+        "  cool-start clock of the CPU: first 10 s of 4 of 7 all-core runs since 2026-09-21 (at most 100), 2 \
+         started at least 15 °C below the temperature limit: none (fewer than 5); 3 runs not read, left out \
+         (cpu.tctl: the block of 2026-10-04T00:00:00Z does not decode (bad checksum))\n"
+    );
     assert!(
         text.contains("read error (read: database is locked)"),
         "{text}"
@@ -1975,6 +2036,8 @@ fn the_cross_scan_of_a_week_of_pressure_reads_at_most_the_bound_of_hours() {
             unreadable: 0,
             error: None,
             clock_error: None,
+            clocks_left: 0,
+            limits_left: 0,
             power_held: 0,
             power_bound: 0,
             not_checked: 0,
@@ -3097,11 +3160,9 @@ fn the_clock_series_of_every_package_are_read() {
         entry(8, "cpu.freq.actual", "cpu/pkg01"),
         entry(9, "cpu.busy", "cpu/pkg+1"),
     ];
-    let ids =
-        |list: &[perfy_model::identity::SeriesId]| list.iter().map(|i| i.0).collect::<Vec<_>>();
-    let numbered = |list: &[(u16, perfy_model::identity::SeriesId)]| {
-        list.iter().map(|(p, i)| (*p, i.0)).collect::<Vec<_>>()
-    };
+    let ids = |list: &[&SeriesEntry]| list.iter().map(|e| e.id.0).collect::<Vec<_>>();
+    let numbered =
+        |list: &[(u16, &SeriesEntry)]| list.iter().map(|(p, e)| (*p, e.id.0)).collect::<Vec<_>>();
     let s = ClockSeries::of(&entries);
     assert_eq!(
         (
