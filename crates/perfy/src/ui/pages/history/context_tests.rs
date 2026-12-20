@@ -698,12 +698,16 @@ fn check_lanes(h: &mut egui_kittest::Harness<'static, App>, what: &str, before: 
 }
 
 /// BC-2976, item 317: the lanes the page keeps equal lanes built from their inputs after a change of each input of
-/// their key: another answer held, the theme, and the inventory, which names the GPU a run is limited by.
+/// their key: another answer held, the theme, the weak text and text colours within the theme (which the look sets
+/// at its install, once the embedded fonts are in effect, `App::draw`), and the inventory, which names the GPU a run
+/// is limited by.
 #[test]
 fn the_kept_lanes_follow_each_of_their_inputs() {
     use LabelState::{Limited, Unconstrained};
+    // The last run stays unconstrained, a fill that follows the text colour.
     let gpu = reply_of(&[
         (10, Limited, Some("GPU 1002:7550"), Some(2)),
+        (5, Unconstrained, None, None),
         (5, Unconstrained, None, None),
     ]);
     let mut h = page_with(gpu.clone());
@@ -723,6 +727,16 @@ fn the_kept_lanes_follow_each_of_their_inputs() {
     };
     app.set_prefs(prefs);
     before = check_lanes(&mut h, "the theme", &before);
+    // Each text colour alone, the theme's dark or light mode unchanged: the app installs the look again only when
+    // the look changes, so the visuals set here stay.
+    let theme = h.ctx.theme();
+    let mut visuals = h.ctx.global_style().visuals.clone();
+    visuals.weak_text_color = Some(egui::Color32::from_rgb(0x2a, 0x6f, 0x4b));
+    h.ctx.set_visuals_of(theme, visuals.clone());
+    before = check_lanes(&mut h, "the weak text colour", &before);
+    visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(0x6f, 0x2a, 0x4b);
+    h.ctx.set_visuals_of(theme, visuals);
+    before = check_lanes(&mut h, "the text colour", &before);
     let items = [
         ("gpu.count", "1"),
         ("gpu.0.device", "1002:7550"),

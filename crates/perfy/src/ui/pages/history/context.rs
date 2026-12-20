@@ -5,11 +5,11 @@
 //!
 //! - Data: the Timeline runs of the page range, only through [`HistoryState::timeline_runs`] and
 //!   [`HistoryState::timeline_error`], with the range asked for the page range ([`PageView::asked`]; the request is
-//!   sent while the page has the item, `limiters::request`). The lanes are built once per answer, theme and device
-//!   names (the model's, `Model::device_names`), and kept ([`LanesView`], [`BuiltKey`]): under the revision of the
-//!   answer read from the window's Timeline cache (item 317), so that a pass neither clones the answer nor reads its
-//!   runs to tell whether it changed. They are drawn in columns of one point, at most one rectangle per column and lane
-//!   ([`by_column`]), worked out once per answer and column width.
+//!   sent while the page has the item, `limiters::request`). The lanes are built once per answer read, theme visuals
+//!   and device names (the model's, `Model::device_names`, under `Model::device_names_key`), and kept ([`LanesView`],
+//!   [`BuiltKey`]): under the revision of the answer read from the window's Timeline cache (item 317), so that a pass
+//!   neither clones the answer nor reads its runs to tell whether it changed. They are drawn in columns of one point,
+//!   at most one rectangle per column and lane ([`by_column`]), worked out once per answer and column width.
 //! - Layout: the names stand in the left gutter of the page's time column and the plot over the charts' time axis
 //!   (`TimeColumn::plot_x`, SD7: the gutter is the widest of the value marks, the lane names and the heat strip's row
 //!   labels, at most 200 points; a longer name is elided, whole on hover). The legend stands beside the lanes in the
@@ -117,9 +117,10 @@ struct BuiltKey {
     /// from the window's Timeline cache (item 317).
     answer: u64,
     /// `Model::device_names_key`: the inventory, which names the GPUs and drives of the runs, and the catalogue, which
-    /// numbers the adapters (item 302).
+    /// numbers the adapters (item 302), folded with the drives' numbers.
     devices: (u64, u64),
-    /// The theme's visuals, which give the lanes' and the swatches' colours.
+    /// The theme's visuals, which give the lanes' and the swatches' colours: their dark or light mode, and the text and
+    /// weak text colours, which the look sets at its install without changing the mode.
     visuals: egui::Visuals,
 }
 

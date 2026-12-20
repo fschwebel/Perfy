@@ -5,8 +5,9 @@
 //! nothing new to show (a pass for the pointer, a tooltip or a second repaint). Each page is timed twice: through the
 //! test harness, which keeps AccessKit on and builds the accessibility tree of every widget at each pass, and as the
 //! window draws it with no accessibility client, at the top of the page (`BENCH pass window <page>`: no harness,
-//! AccessKit off; item 509). The gallery's service answers no Timeline request, so Bottlenecks and Measurements'
-//! lanes item draw no runs there: two more tests time them over an answer of 4 096 runs (P-F21, item 317).
+//! AccessKit off; item 509). The gallery's service answers every Timeline request with an Unsupported error, so
+//! Bottlenecks and Measurements' lanes item draw no runs there: two more tests time them over an answer of 4 096 runs
+//! (P-F21, item 317).
 //!
 //! It prints and asserts nothing about time. Slow tier, to be read from a release build:
 //! `cargo nextest run --release -p perfy --test ui_pass_cost --profile slow --no-capture`.
@@ -23,7 +24,8 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use perfy::ui::app::{App, AppConfig, Page};
-use perfy::ui::format::NumberStyle;
+use perfy::ui::format::{NumberStyle, with_unit};
+use perfy::ui::pages::history::RangePreset;
 use perfy::ui::prefs::Prefs;
 use perfy::ui::source::Event;
 use perfy::ui::source::session::InlineFeed;
@@ -212,6 +214,29 @@ impl Bench {
         match &mut self.driver {
             Driver::Harness(h) => h,
             Driver::Window { .. } => panic!("the window's bench has no harness"),
+        }
+    }
+
+    /// The value of the node named `name` (no role, as [`value_of`] reads it): in the harness's tree, or, for the
+    /// window's bench, in the tree of one more pass with AccessKit on for that pass alone.
+    fn value(&mut self, name: &str) -> String {
+        match &mut self.driver {
+            Driver::Harness(h) => value_of(h, name),
+            Driver::Window { ctx, app, input } => {
+                ctx.enable_accesskit();
+                let output = ctx.run_ui((**input).clone(), |ui| app.ui(ui));
+                ctx.disable_accesskit();
+                let tree = output
+                    .platform_output
+                    .accesskit_update
+                    .expect("the pass's accessibility tree");
+                tree.nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(name))
+                    .and_then(|(_, node)| node.value())
+                    .unwrap_or_else(|| panic!("{name} has no value"))
+                    .to_owned()
+            }
         }
     }
 
@@ -429,21 +454,26 @@ fn slow_bench_pass_cost_bottlenecks_4096_runs() {
     assert!(period.starts_with("Visible period (6"), "{period}");
 }
 
-/// Item 317: the cost of a pass of Measurements whose lanes item (the Overview's first item) holds an answer of
-/// 4 096 runs, through the test harness and as the window draws it with no accessibility client.
+/// Item 317: the cost of a pass of Measurements whose lanes item (the Overview's first item) draws an answer of
+/// 4 096 runs, through the test harness and as the window draws it with no accessibility client. The page shows the
+/// 6 hours the answer covers: at its default range, 15 minutes, the lanes would draw about 165 of its runs.
 #[test]
 fn slow_bench_pass_cost_measurements_4096_runs() {
     let size = egui::vec2(SIZE[0], SIZE[1]);
-    let mut b = bench_with(size, Some(large_timeline()));
-    b.app_mut().page = Page::History;
-    time_page(&mut b, "Measurements, 4096 runs");
-    // The lanes are drawn from the answer: their legend counts its seconds.
-    let shares = value_of(
-        b.harness(),
-        &perfy::ui::pages::history::lanes_node("shares"),
-    );
-    assert!(shares.starts_with("Limited by, over"), "{shares}");
-    let mut w = window_with(size, Some(large_timeline()));
-    w.app_mut().page = Page::History;
-    time_page(&mut w, "window Measurements, 4096 runs");
+    for window in [false, true] {
+        let (mut b, label) = if window {
+            let b = window_with(size, Some(large_timeline()));
+            (b, "window Measurements 6 h, 4096 runs")
+        } else {
+            let b = bench_with(size, Some(large_timeline()));
+            (b, "Measurements 6 h, 4096 runs")
+        };
+        b.app_mut().set_history_range(RangePreset::Hour6);
+        b.app_mut().page = Page::History;
+        time_page(&mut b, label);
+        // The lanes cover the answer's hours: their legend counts the seconds of activity of the range shown.
+        let shares = b.value(&perfy::ui::pages::history::lanes_node("shares"));
+        let hours = format!("Limited by, over {}", with_unit("4", "h"));
+        assert!(shares.starts_with(&hours), "{label}: {shares}");
+    }
 }
