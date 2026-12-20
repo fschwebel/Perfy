@@ -160,13 +160,23 @@ impl Kept {
         }
     }
 
-    /// An `Advice` request without a time, at `now`: the answer, and whether the next evaluation moved.
+    /// Whether the next evaluation's time has passed while none runs. After a resume the worker can still be in a
+    /// wait that does not count the time the PC slept, while `Instant` does (BC-3292): up to
+    /// [`Schedule::facts_every`] with the service's facts watch, up to the due time without one. A request or a
+    /// change must then wake it, although no time moved earlier (`Kept::bring_forward` compares with the past
+    /// time). In the other cases the wake-up finds the worker busy or about to wake, and costs nothing.
+    fn overdue(&self, now: Instant) -> bool {
+        !self.running && self.due.is_some_and(|(at, _)| at <= now)
+    }
+
+    /// An `Advice` request without a time, at `now`: the answer, and whether the worker must be woken: the next
+    /// evaluation moved, or its time has passed (`Kept::overdue`).
     pub fn request(&mut self, now: Instant, pace: &Schedule) -> (Asked, bool) {
         let attended = self.attended(now, pace);
         self.asked = Some(now);
         if self.evaluated.is_none() {
             let moved = !self.running && self.bring_forward(now, pace.min_gap, FIRST_REQUEST, pace);
-            return (Asked::Preparing, moved);
+            return (Asked::Preparing, moved || self.overdue(now));
         }
         if !self.out_of_date(now, pace) {
             return (Asked::Kept, false);
@@ -196,7 +206,7 @@ impl Kept {
         } else {
             Asked::Kept
         };
-        (asked, moved)
+        (asked, moved || self.overdue(now))
     }
 
     /// A request for the advice as of now (the Refresh button) at `now`: a client is present.
@@ -204,8 +214,8 @@ impl Kept {
         self.asked = Some(now);
     }
 
-    /// An input changed at `now`; returns whether the next evaluation moved. Without a client nothing is
-    /// scheduled: the change is evaluated when one asks.
+    /// An input changed at `now`; returns whether the worker must be woken: the next evaluation moved, or its time
+    /// has passed (`Kept::overdue`). Without a client nothing is scheduled: the change is evaluated when one asks.
     pub fn changed(
         &mut self,
         now: Instant,
@@ -227,7 +237,7 @@ impl Kept {
         }
         let at = now.checked_add(pace.settle).unwrap_or(now);
         let reason = self.pending.map_or(reason, |(first, _)| first);
-        self.bring_forward(at, self.gap(pace), reason, pace)
+        self.bring_forward(at, self.gap(pace), reason, pace) || self.overdue(now)
     }
 
     /// What the worker does next at `now`. An evaluation whose time came while no client asks is dropped (the next
@@ -400,6 +410,109 @@ mod tests {
         fn starts(&self) -> Vec<u64> {
             self.runs.iter().map(|(t, _)| t.as_secs()).collect()
         }
+    }
+
+    /// BC-3292: the PC slept 10 hours after a client left. The fallback evaluation planned an hour after the last one
+    /// has passed, but the worker still waits (a timed wait does not count the sleep), so the first request after
+    /// the resume must wake it. Before, the request moved nothing, being later than the past time: on 2026-12-20 the
+    /// first `perfy report` after a 10-hour sleep waited 134 s for an evaluation of 4 s.
+    #[test]
+    fn a_request_after_a_sleep_wakes_the_worker_whose_time_passed() {
+        let mut sim = Sim::new();
+        sim.client(Duration::ZERO, 10 * MIN);
+        assert!(
+            matches!(sim.kept.poll(sim.now, &sim.pace), Due::At(_)),
+            "the fallback is planned"
+        );
+        // The worker's wait does not end during the sleep, so nothing polls the schedule meanwhile.
+        sim.now = sim.start + 10 * HOUR;
+        assert!(
+            !sim.kept
+                .changed(sim.now, "episode ended", Change::Telemetry, &sim.pace),
+            "without a client a change wakes nothing, even with the planned time passed"
+        );
+        assert_eq!(
+            sim.kept.request(sim.now, &sim.pace),
+            (Asked::Preparing, true),
+            "the reader waits for the evaluation, and the worker is woken to run it"
+        );
+        sim.advance_to(10 * HOUR);
+        assert_eq!(
+            sim.runs.last().map(|(t, _)| *t),
+            Some(10 * HOUR),
+            "once woken, the worker's poll runs the evaluation at once: {:?}",
+            sim.runs
+        );
+    }
+
+    /// BC-3292: before the first result, a failed evaluation plans its retry a minute later; after a sleep that
+    /// time has passed, and the first request must wake the worker as well.
+    #[test]
+    fn a_request_after_a_sleep_wakes_the_worker_before_a_first_result() {
+        let mut sim = Sim::new();
+        sim.fails = true;
+        let _ = sim.request();
+        sim.advance_to(S);
+        assert!(
+            matches!(sim.kept.poll(sim.now, &sim.pace), Due::At(_)),
+            "the retry is planned"
+        );
+        sim.now = sim.start + 10 * HOUR;
+        assert_eq!(
+            sim.kept.request(sim.now, &sim.pace),
+            (Asked::Preparing, true)
+        );
+    }
+
+    /// BC-3292: a sleep shorter than a client's attention: the fallback's time passed while the PC slept, the
+    /// client asked 3 minutes before, and a change arrives before its next request: the change wakes the worker.
+    #[test]
+    fn a_change_after_a_short_sleep_wakes_the_worker_while_a_client_is_present() {
+        let mut sim = Sim::new();
+        sim.client(Duration::ZERO, 58 * MIN);
+        sim.now = sim.start + 61 * MIN;
+        assert!(
+            sim.kept
+                .changed(sim.now, "settings change", Change::Configuration, &sim.pace),
+            "the change wakes the worker"
+        );
+    }
+
+    /// BC-3292: a time still ahead wakes nothing: a request during the gap a telemetry change waits for.
+    #[test]
+    fn a_request_before_the_planned_time_wakes_nothing() {
+        let mut sim = Sim::new();
+        sim.client(Duration::ZERO, 2 * MIN);
+        sim.now = sim.start + 2 * MIN + 10 * S;
+        sim.change(Change::Telemetry);
+        sim.now = sim.start + 3 * MIN;
+        assert_eq!(
+            sim.kept.request(sim.now, &sim.pace),
+            (Asked::Kept, false),
+            "the change waits for its gap, and the worker for that time"
+        );
+    }
+
+    /// BC-3292: a time that passes while the evaluation runs wakes nothing: the worker is busy with that evaluation
+    /// and plans the next one when it ends.
+    #[test]
+    fn a_time_passed_during_an_evaluation_wakes_nothing() {
+        let mut sim = Sim::new();
+        sim.client(Duration::ZERO, 10 * MIN);
+        sim.now = sim.start + 2 * HOUR;
+        let _ = sim.kept.request(sim.now, &sim.pace);
+        assert!(matches!(sim.kept.poll(sim.now, &sim.pace), Due::Run(_)));
+        let _token = sim.kept.start();
+        sim.now += S;
+        let _ = sim
+            .kept
+            .changed(sim.now, "episode ended", Change::Telemetry, &sim.pace);
+        sim.now += MIN;
+        assert_eq!(
+            sim.kept.request(sim.now, &sim.pace),
+            (Asked::Preparing, false),
+            "the running evaluation holds the reader, and nothing wakes the busy worker"
+        );
     }
 
     /// Item 254: without a client nothing is evaluated, whatever changes, and no timer is left to wake the worker.

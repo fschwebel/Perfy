@@ -17860,3 +17860,34 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 496, 2026-12-09: `ui::tone` filed `VendorRuntimeMissing` among the expected absences (NotHere, "normal on
     this computer", a weak line); it is a Fault since (`ui::tone::tests::every_reason_code_has_one_standing`), and
     ui.md's tables follow.
+
+### BC-3292 A wake-up sent only when a deadline moves earlier, missed after a sleep
+
+- **Class**: a thread waits with a time-out until its next deadline, and the code that adds work wakes it only
+  when the new deadline comes before the stored one. A timed wait on Windows 8 and later leaves out the time the PC
+  spends asleep while `Instant` counts it (`perfy-collect` `SystemTicker::RECHECK`), so after a resume the stored
+  deadline lies in the past while the thread still sleeps for the rest of its wait; every new deadline is later
+  than the past one, and nothing wakes the thread.
+- **Seen in**: item 501, 2026-12-20, on 0.3.135: the first `perfy report` after a 10-hour sleep waited 134 s for an
+  Advice evaluation of 4 s (the collector's CPU idle for 130 s, its private bytes flat), and the window's Advice page
+  says "Advice is being prepared" as long. The Advice worker slept out the rest of its wait (up to 10 minutes with
+  the service's facts watch, `Schedule::facts_every`) because `Kept::bring_forward`
+  (`crates/perfy-collector/src/ipc/advice_schedule.rs`) reported no move for a request or a change.
+- **Search**: `rg -n "notify_one|notify_all|unpark" crates`, and for each one behind a condition, whether the
+  condition compares a new time with a stored one; `rg -n "wait_timeout|park_timeout|recv_timeout" crates` for waits
+  longer than a few seconds that neither a resume nor any new work ends.
+- **Prevention**: a wake-up condition also holds when the stored deadline has passed (`Kept::overdue`), or the wait
+  is bounded by a short re-check (`SystemTicker::RECHECK`) or ended at a resume.
+- **Regression test**: perfy-collector `ipc::advice_schedule::tests::a_request_after_a_sleep_wakes_the_worker_whose_time_passed`,
+  `a_request_after_a_sleep_wakes_the_worker_before_a_first_result`,
+  `a_change_after_a_short_sleep_wakes_the_worker_while_a_client_is_present` (each fails without `Kept::overdue`),
+  `a_time_passed_during_an_evaluation_wakes_nothing`, `a_request_before_the_planned_time_wakes_nothing`.
+- **Instances**:
+  - item 501, 2026-12-20: the Advice worker's two conditional wake-ups, `Worker::kept` (`Kept::request`) and
+    `WorkerShared::changed` (`Kept::changed`). The facts watch also calls `Kept::changed`, but on the worker's own
+    thread, which polls the schedule right after it.
+  - Checked and left (review R501): the worker's own facts timer, which no request ends, reads the facts up to 10
+    minutes late after a resume (next step 502); the broker client's reconnect back-off sleeps at most 30 s
+    (`broker_client::MAX_BACKOFF`); the store writer's timed pass runs late after a resume, but any command wakes
+    the writer, which then runs the overdue pass; nothing waits for the relabel worker's pace; the sampling lanes
+    re-check within 5 s and wake at a resume.
