@@ -331,6 +331,31 @@ fn a_typed_start_outside_the_service_years_disables_compare_in_both_themes() {
     }
 }
 
+/// Item 330 (BC-1090): a typed A start more than 20 years before B ends, which the service refuses, is refused in
+/// words on the page and disables Compare. In both themes.
+#[test]
+fn an_a_start_more_than_20_years_before_b_ends_disables_compare_in_both_themes() {
+    let role = egui::accesskit::Role::TextInput;
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness_on_compare(look);
+        h.get_by_role_and_label(role, "A starts:").click();
+        h.run();
+        h.get_by_role_and_label(role, "A starts:")
+            .type_text("2005-06-01 10:00");
+        h.run();
+        let disabled = h
+            .get_by_label("Compare the windows")
+            .accesskit_node()
+            .is_disabled();
+        assert!(disabled, "{look:?}");
+        assert_eq!(
+            value_of(&h, "Compare input"),
+            "A must start at most 20 years before B ends: choose a later A start",
+            "{look:?}"
+        );
+    }
+}
+
 /// Bug class BC-480 (Y-13): a result received over an earlier connection says so in plain text without a dot, as
 /// History's note; it was in the warning colour. A result for the previous choices keeps its warning dot (Compare
 /// again). In both themes.

@@ -1400,8 +1400,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   bootstrap 95 % confidence intervals over sessions and a "not comparable" warning ([advisor.md](advisor.md) §7).
 - A typed start (`yyyy-MM-dd HH:mm`, local time) must fall in the years 2000 to 2199 (UTC), the times the service
   accepts; the page refuses another year in words and disables the button before anything is sent (H3-04, BC-1090).
-  A refusal by the service reads on every page as what the page could not do plus the service's sentence
-  (`SourceError::page_text`), never as the protocol's code name (BC-1057).
+  A must also start at most 20 years before B ends (`perfy_wire::advice::MAX_COMPARE_SPAN_US`, the service's bound,
+  item 330): the page refuses an earlier A start in the same way ("A must start at most 20 years before B ends:
+  choose a later A start"). A refusal by the service reads on every page as what the page could not do plus the
+  service's sentence (`SourceError::page_text`), never as the protocol's code name (BC-1057).
 - A change anchor (the changes of one second) names what can affect performance first (`glossary::performance_change`:
   BIOS, CPU, X3D, memory, page file, GPU, display, power plan, VBS, WSL), then the other changes of the machine (the
   drive and adapter counts), at most four, "and n more", and counts the minor ones ("and 3 minor changes": agent

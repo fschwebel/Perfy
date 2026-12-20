@@ -28,9 +28,17 @@ use rusqlite::Connection;
 pub const MAX_CHANGE_SCAN: usize = 100_000;
 
 /// [`last_changes`]'s statement: the events of a time range, newest first, through the `event_ts` index (R479-F1: a
-/// filter on `kind`, which no index holds, walked every event since the store began when a part never changed).
-pub(crate) const CHANGES_SQL: &str = "SELECT ts, kind, data FROM event WHERE ts >= ?1 AND ts <= ?2 \
-                                      ORDER BY ts DESC, id DESC LIMIT ?3";
+/// filter on `kind`, which no index holds, walked every event since the store began when a part never changed). Only
+/// the inventory changes' payloads are read, through `event::event_data!` (item 330: every row's payload was read
+/// whole, whatever its kind; a payload longer than any event's is now refused unread).
+pub(crate) const CHANGES_SQL: &str = concat!(
+    "SELECT ts, kind, CASE WHEN kind = 6 THEN ",
+    crate::event::event_data!(),
+    " END FROM event WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts DESC, id DESC LIMIT ?3"
+);
+
+// The statement above names inventory changes by their code.
+const _: () = assert!(EventKind::InventoryChange as u8 == 6);
 
 /// The least time a minute bucket's samples must cover (its sample count times the series' sampling period) to count
 /// in [`minute_record`]: half the minute.
@@ -86,8 +94,9 @@ pub(crate) fn last_changes_within(
         if row.get::<_, i64>(1)? != change {
             continue;
         }
-        let data: Vec<u8> = row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default();
-        let Ok(Event::InventoryChange { key, .. }) = Event::decode(ts, change, &data) else {
+        let Ok(Event::InventoryChange { key, .. }) =
+            crate::event::stored(ts, change, row.get_ref(2)?)
+        else {
             continue;
         };
         for (slot, fields) in found.iter_mut().zip(sets) {

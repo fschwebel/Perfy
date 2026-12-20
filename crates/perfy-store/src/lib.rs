@@ -9,6 +9,7 @@
 
 pub mod bench_replay;
 pub mod bytes;
+pub(crate) mod capped;
 pub mod catalogue;
 pub mod chunk;
 pub mod compact;

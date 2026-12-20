@@ -172,6 +172,23 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   `slow_bench_inventory_history_on_two_weeks_of_flapping_facts`: 2 000 snapshots of 22.7 KB): a history read of 100
   rows and the one before them 13.5 ms (37.5 ms with the former statements); the identity 0.003 ms (the count
   3.9 ms). The scan still visits every row's `ts`; a time bound needs the index.
+  Blob size (item 330): every read of the table selects a row's blob through a test of its byte length
+  (`octet_length`), which SQLite answers from the row's header without reading the value (`inventory::stored_data!`,
+  `capped::capped_blob!`), so a blob longer than
+  the largest snapshot (4 599 811 bytes, `inventory::MAX_BLOB`) or a value that is no blob is refused unread and
+  skipped like a row that does not decode; the readers hold one blob at a time, and `latest` reads the 16 newest rows
+  one by one until one decodes instead of reading the 16 blobs first. Same bench (release build, 2026-12-20, three
+  runs under the load of other builds, the former reads in the same build): the latest snapshot 0.049 ms (0.23 ms
+  before), the history read unchanged (12.7 ms, against 12.7 to 12.9 ms before). `inventory::latest_read` counts the
+  newer rows it refused with the newest one's reason, which `perfy-collector doctor` reports as a store problem. The
+  event payloads are read the same way (`event::event_data!`, at most 2 150 bytes, `event::MAX_PAYLOAD`), each
+  decoded as it is read, and `record::last_changes` reads only the inventory changes' payloads. Measured the same
+  way (`slow_bench_event_range_read_at_its_cap`, `slow_bench_last_changes_on_two_years_of_events`): a range read at
+  its cap of 50 000 marks 41.1 to 42.8 ms against 39.0 to 48.8 ms before (the length test costs 0.4 ms of the
+  statement's 15.2 ms of steps over those rows), and `last_changes` over 100 000 rows 15.2 to 15.5 ms (15.7 to
+  16.1 ms before). The store's other blob reads (raw ticks and chunks, stage rows, process blocks, label episodes
+  and sessions, rollups, the format statistics and the blob rewrite) still read a blob whole before their decoders'
+  caps apply: a residual of [threat-model.md](../security/threat-model.md) TM-91.
 - Annotations and marks (M7b.3, `event.rs`, from the pipe requests of [ipc.md](ipc.md) §6.3 v2): kind 7
   `Annotation` (`ts` = its start; payload: end as a zigzag varint, kind code, text ≤ 480 B and the caller's SID
   ≤ 184 B, both length-prefixed) and kind 8 `Mark` (`ts` = arrival; payload: a varint with bit 0 "stop", bit 1 "run

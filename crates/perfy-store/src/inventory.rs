@@ -5,15 +5,75 @@
 //! Blob format (version 1): a version byte, the item count (varint, at most `inventory::MAX_ITEMS`), then per
 //! item the key and the value, each as a byte length (varint) and UTF-8 bytes. Decoding is bounded like every
 //! blob and re-checks the key grammar, the value rules and the key order.
+//!
+//! BOUND (item 330): a blob has at most [`MAX_BLOB`] bytes, the size of the largest snapshot. Every read of the table
+//! refuses a longer one by its length, without reading it into memory ([`stored_data!`]), and holds one blob at a
+//! time; [`decode`] refuses a longer slice before reading it. Decoding a blob of `n` bytes allocates its key and value
+//! bytes (fewer than `n`) and a list of at most `n / 3` items, at most `inventory::MAX_ITEMS`. A history read keeps
+//! what its caller maps each snapshot to ([`history_with`]); [`history`] keeps the snapshots themselves, at most
+//! [`MAX_HISTORY`] + 1 of them.
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::capped;
 use crate::event::{self, Event};
 use perfy_model::inventory::{self, Item, Snapshot};
 use perfy_model::time::Timestamp;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, named_params};
 
 /// Version byte of the snapshot blob.
 const VERSION: u8 = 1;
+
+/// The largest blob a snapshot encodes (item 330): the version byte, the count of [`inventory::MAX_ITEMS`] items, and
+/// that many items whose key and value have the most bytes allowed ([`inventory::MAX_KEY`],
+/// [`inventory::MAX_VALUE`]), each after its length: 4 599 811 bytes. A longer blob cannot decode.
+pub const MAX_BLOB: usize = 1
+    + varint_len(inventory::MAX_ITEMS as u64)
+    + inventory::MAX_ITEMS
+        * (varint_len(inventory::MAX_KEY as u64)
+            + inventory::MAX_KEY
+            + varint_len(inventory::MAX_VALUE as u64)
+            + inventory::MAX_VALUE);
+
+/// The fewest bytes an item takes in a blob: a key of one byte after its length, and the length of an empty value.
+const MIN_ITEM_BYTES: usize = 3;
+
+/// Why a blob longer than [`MAX_BLOB`] is refused.
+const TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "inventory snapshot size in bytes",
+    max: MAX_BLOB as u64,
+};
+
+/// Why a row whose value is no blob is refused (only a damaged file holds one: the table is STRICT).
+const NO_BLOB: &str = "inventory snapshot that is no blob";
+
+/// Why a blob whose item count the rest of it cannot hold is refused (item 330, BC-702).
+const COUNT_BEYOND_BLOB: DecodeError = DecodeError::Invalid("inventory item count beyond the blob");
+
+/// The value of a row's `data` that every read of the table selects in its place (item 330, BC-3327), through
+/// [`crate::capped::capped_blob!`] with the named parameter `:max_blob` ([`MAX_BLOB`], bound as [`max_blob`]): the
+/// blob when it has at most that many bytes, else -1, unread. [`stored`] decodes what it selects. A macro, so
+/// that the statements that use it stay constants.
+macro_rules! stored_data {
+    () => {
+        crate::capped::capped_blob!("data", ":max_blob")
+    };
+}
+pub(crate) use stored_data;
+
+/// [`MAX_BLOB`] as the parameter `:max_blob` of [`stored_data!`].
+pub(crate) fn max_blob() -> i64 {
+    i64::try_from(MAX_BLOB).unwrap_or(i64::MAX)
+}
+
+/// The snapshot taken at `ts` (µs) from a row's value as [`stored_data!`] selects it: a blob is decoded; a blob
+/// longer than [`MAX_BLOB`] (selected as -1) and a value that is no blob are refused with their reason.
+pub(crate) fn stored(ts: i64, value: ValueRef<'_>) -> Result<Snapshot, DecodeError> {
+    match capped(value, TOO_LONG, NO_BLOB)? {
+        Some(data) => decode(Timestamp::from_micros(ts), data),
+        None => Err(DecodeError::Invalid(NO_BLOB)),
+    }
+}
 
 /// Encodes a snapshot's items.
 pub fn encode(snapshot: &Snapshot) -> Vec<u8> {
@@ -40,15 +100,23 @@ thread_local! {
     static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Decodes a stored snapshot taken at `ts`.
+/// Decodes a stored snapshot taken at `ts`; a blob longer than [`MAX_BLOB`] is refused before it is read.
 pub fn decode(ts: Timestamp, data: &[u8]) -> Result<Snapshot, DecodeError> {
     #[cfg(test)]
     DECODED.with(|d| d.set(d.get() + 1));
+    if data.len() > MAX_BLOB {
+        return Err(TOO_LONG);
+    }
     let mut r = Reader::new(data);
     if r.u8()? != VERSION {
         return Err(DecodeError::Invalid("inventory snapshot version"));
     }
     let n = r.count("inventory items", inventory::MAX_ITEMS as u64)?;
+    // Item 330 (BC-702): a count that the rest of the blob cannot hold is refused before the list is allocated, so the
+    // list grows with the blob's bytes, not with the count it claims.
+    if n > r.remaining() / MIN_ITEM_BYTES {
+        return Err(COUNT_BEYOND_BLOB);
+    }
     let mut items = Vec::with_capacity(n);
     for _ in 0..n {
         let key = text(&mut r, "inventory key", inventory::MAX_KEY)?;
@@ -59,23 +127,58 @@ pub fn decode(ts: Timestamp, data: &[u8]) -> Result<Snapshot, DecodeError> {
     Snapshot::from_sorted(ts, items).map_err(|_| DecodeError::Invalid("inventory item"))
 }
 
-/// The last stored snapshot that decodes (a row that does not decode is skipped), or `None`.
+/// The 16 newest rows, for [`latest`].
+const LATEST_SQL: &str = concat!(
+    "SELECT ts, ",
+    stored_data!(),
+    " FROM inventory_snapshot ORDER BY id DESC LIMIT 16"
+);
+
+/// The last stored snapshot that decodes, among the 16 newest rows (a row that does not decode is skipped), or
+/// `None` ([`latest_read`]).
 pub fn latest(conn: &Connection) -> rusqlite::Result<Option<Snapshot>> {
-    let mut st =
-        conn.prepare("SELECT ts, data FROM inventory_snapshot ORDER BY id DESC LIMIT 16")?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .find_map(|(ts, data)| decode(Timestamp::from_micros(ts), &data).ok()))
+    Ok(latest_read(conn)?.snapshot)
+}
+
+/// What [`latest_read`] read (item 330).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LatestRead {
+    /// The last stored snapshot that decodes, among the 16 newest rows.
+    pub snapshot: Option<Snapshot>,
+    /// The rows refused before it: those newer than `snapshot`, or every row read when none decodes.
+    pub refused: u32,
+    /// Why the newest refused row was refused.
+    pub reason: Option<DecodeError>,
+}
+
+/// [`latest`] with the rows it refused and the newest one's reason. The rows are read one at a time, newest first,
+/// until one decodes (item 330: the 16 blobs were all read first).
+pub fn latest_read(conn: &Connection) -> rusqlite::Result<LatestRead> {
+    let mut st = conn.prepare(LATEST_SQL)?;
+    let mut rows = st.query(named_params! { ":max_blob": max_blob() })?;
+    let mut read = LatestRead::default();
+    while let Some(row) = rows.next()? {
+        match stored(row.get(0)?, row.get_ref(1)?) {
+            Ok(s) => {
+                read.snapshot = Some(s);
+                break;
+            }
+            Err(e) => {
+                read.refused = read.refused.saturating_add(1);
+                read.reason.get_or_insert(e);
+            }
+        }
+    }
+    Ok(read)
 }
 
 /// Snapshots stored within `[from, to)` at most (a burst of device changes stores a few).
 pub const MAX_HISTORY: usize = 1000;
 
 /// The snapshots in effect over `[from, to)`: the last one taken before `from` and those taken within the
-/// range (by time, at most [`MAX_HISTORY`]); rows that do not decode are skipped.
+/// range (by time, at most [`MAX_HISTORY`]); rows that do not decode are skipped. Every snapshot read is kept: at most
+/// [`MAX_HISTORY`] + 1, each of up to about 4.8 MB decoded at the item limits (4096 items of 96 + 1024 bytes); a
+/// caller that needs less of each maps them as they are decoded ([`history_with`]).
 pub fn history(
     conn: &Connection,
     from: Timestamp,
@@ -95,7 +198,8 @@ pub struct HistoryRead<T> {
     /// More than [`MAX_HISTORY`] rows were stored within the range: the read ended at that many rows, counted
     /// before decoding, so a row that does not decode counts.
     pub truncated: bool,
-    /// Rows that did not decode: within the range, and before it up to the first one that decodes.
+    /// Rows that did not decode (a blob longer than [`MAX_BLOB`] or a value that is no blob among them, refused
+    /// unread): within the range, and before it up to the first one that decodes.
     pub skipped: u32,
 }
 
@@ -154,8 +258,12 @@ const WITHIN_OLDEST_SQL: &str =
     "SELECT id, ts FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3";
 const WITHIN_NEWEST_SQL: &str = "SELECT id, ts FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 \
      ORDER BY ts DESC, id DESC LIMIT ?3";
-/// The blob of one chosen row.
-const BLOB_SQL: &str = "SELECT data FROM inventory_snapshot WHERE id = ?1";
+/// The blob of one chosen row (`:id`), as [`stored_data!`] selects it.
+const BLOB_SQL: &str = concat!(
+    "SELECT ",
+    stored_data!(),
+    " FROM inventory_snapshot WHERE id = :id"
+);
 
 /// The rows `sql` chooses, (id, ts) in its order.
 fn chosen(
@@ -174,8 +282,11 @@ fn chosen_snapshot(
     (id, ts): (i64, i64),
 ) -> rusqlite::Result<Option<Snapshot>> {
     crate::interrupt::check()?;
-    let data: Option<Vec<u8>> = blob.query_row([id], |r| r.get(0)).optional()?;
-    Ok(data.and_then(|d| decode(Timestamp::from_micros(ts), &d).ok()))
+    let mut rows = blob.query(named_params! { ":id": id, ":max_blob": max_blob() })?;
+    match rows.next()? {
+        Some(row) => Ok(stored(ts, row.get_ref(0)?).ok()),
+        None => Ok(None),
+    }
 }
 
 /// The last snapshot taken before `from` that decodes, among the 16 newest rows before it, mapped by `f`; the newer
@@ -358,15 +469,19 @@ impl KeysSeen {
         KeysSeen(None)
     }
 
-    /// The keys, read from every stored snapshot on the first call (rows that do not decode are skipped).
+    /// The keys, read from every stored snapshot on the first call, one row at a time (rows that do not decode are
+    /// skipped).
     fn get(&mut self, conn: &Connection) -> rusqlite::Result<&std::collections::BTreeSet<String>> {
         if self.0.is_none() {
             let mut keys = std::collections::BTreeSet::new();
-            let mut st = conn.prepare("SELECT ts, data FROM inventory_snapshot")?;
-            let mut rows = st.query([])?;
+            let mut st = conn.prepare(concat!(
+                "SELECT ts, ",
+                stored_data!(),
+                " FROM inventory_snapshot"
+            ))?;
+            let mut rows = st.query(named_params! { ":max_blob": max_blob() })?;
             while let Some(row) = rows.next()? {
-                let (ts, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
-                if let Ok(s) = decode(Timestamp::from_micros(ts), &data) {
+                if let Ok(s) = stored(row.get(0)?, row.get_ref(1)?) {
                     keys.extend(s.items().iter().map(|i| i.key.clone()));
                 }
             }
@@ -580,7 +695,7 @@ pub fn last_id(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::{Access, open};
     use perfy_testkit::TestDir;
@@ -777,10 +892,11 @@ mod tests {
         );
     }
 
-    /// R476-B2 bench: the history reads and the identity on 2 000 snapshots of about 20 KB (a fact that changes
-    /// every 10 minutes for two weeks), against the former statements, which carried every blob through the scan and
-    /// its sort, and the row count the `Inventory` request read. Numbers only; an optimized build gives the
-    /// meaningful ones (bench_tests.rs).
+    /// R476-B2 bench: the history reads, the latest snapshot (item 330: read row by row, where the 16 newest blobs were
+    /// read first) and the identity on 2 000 snapshots of about 20 KB (a fact that changes every 10 minutes for two
+    /// weeks), against the former statements, which carried every blob through the scan and its sort, and the row
+    /// count the `Inventory` request read. Numbers only; an optimized build gives the meaningful ones
+    /// (bench_tests.rs).
     #[test]
     fn slow_bench_inventory_history_on_two_weeks_of_flapping_facts() {
         let dir = TestDir::new("store-inventory-bench");
@@ -849,6 +965,39 @@ mod tests {
         let identity_ms = time(&|| {
             identity(&conn).expect("identity");
         });
+        let latest_ms = time(&|| {
+            latest(&conn).expect("latest");
+        });
+        // Item 330: the reads before it, which read each blob whole into a vector: the 16 newest rows at once for the
+        // latest snapshot, and each chosen row's blob for a history read.
+        let former_latest_ms = time(&|| {
+            let mut st = conn
+                .prepare("SELECT ts, data FROM inventory_snapshot ORDER BY id DESC LIMIT 16")
+                .expect("prepare");
+            let rows: Vec<(i64, Vec<u8>)> = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows");
+            rows.into_iter()
+                .find_map(|(ts, data)| decode(Timestamp::from_micros(ts), &data).ok())
+                .expect("a snapshot");
+        });
+        let former_history_ms = time(&|| {
+            let mut blob = conn
+                .prepare("SELECT data FROM inventory_snapshot WHERE id = ?1")
+                .expect("prepare");
+            let mut snapshot = |(id, ts): (i64, i64)| {
+                let data: Vec<u8> = blob.query_row([id], |r| r.get(0)).expect("blob");
+                decode(Timestamp::from_micros(ts), &data).expect("decode")
+            };
+            let before = chosen(&conn, BEFORE_SQL, [from.micros()]).expect("before");
+            before.first().copied().map(&mut snapshot);
+            let within = (from.micros(), to.micros(), 1001);
+            for row in chosen(&conn, WITHIN_OLDEST_SQL, within).expect("within") {
+                snapshot(row);
+            }
+        });
         let size: i64 = conn
             .query_row(
                 "SELECT length(data) FROM inventory_snapshot LIMIT 1",
@@ -857,8 +1006,10 @@ mod tests {
             )
             .expect("size");
         eprintln!(
-            "R476-B2 bench, {n} snapshots of {size} B: history (100 rows and the one before) {after_ms:.2} ms, \
-             former statements {before_ms:.2} ms; identity {identity_ms:.3} ms, row count {summary_ms:.2} ms"
+            "R476-B2 bench, {n} snapshots of {size} B: history (100 rows and the one before) {after_ms:.2} ms \
+             (before item 330 {former_history_ms:.2} ms), former statements {before_ms:.2} ms; latest \
+             {latest_ms:.3} ms (before item 330 {former_latest_ms:.3} ms); identity {identity_ms:.3} ms, row count \
+             {summary_ms:.2} ms"
         );
     }
 
@@ -939,17 +1090,38 @@ mod tests {
         );
     }
 
+    /// SG4-F14 (item 330: 10^5 cases, as the other store blobs): arbitrary bytes after the version byte never make
+    /// the decoder panic. The count and the first lengths are kept small often enough to reach the items; the guard
+    /// checks that the items' decoder refuses a share of the cases (a key or a value that does not read, or items
+    /// that break the key rules), so that the campaign does not stop at the count.
     #[test]
     fn snapshot_decoding_never_panics_on_arbitrary_bytes() {
-        check("inventory-blob", 5_000, |rng, _| {
+        let mut items_reached = 0u64;
+        check("inventory-blob", 100_000, |rng, _| {
             let n = rng.below(300) as usize;
             let mut b = rng.bytes(n);
             if let Some(first) = b.first_mut() {
                 *first = VERSION;
             }
-            let _ = decode(Timestamp::from_secs(0), &b);
+            for x in b.iter_mut().skip(1).take(3) {
+                if rng.chance(0.7) {
+                    *x %= 8;
+                }
+            }
+            match std::panic::catch_unwind(|| decode(Timestamp::from_secs(0), &b)) {
+                Ok(Err(
+                    DecodeError::Invalid("inventory key" | "inventory value" | "inventory item")
+                    | DecodeError::TooLarge {
+                        what: "inventory key" | "inventory value",
+                        ..
+                    },
+                )) => items_reached += 1,
+                Ok(_) => {}
+                Err(_) => return Err("the decoder panicked".to_owned()),
+            }
             Ok(())
         });
+        assert!(items_reached > 30_000, "{items_reached} reached the items");
     }
 
     /// R18-F01: the check of keys new to the inventory reads the stored snapshots once per writer, not once
@@ -1523,5 +1695,356 @@ mod tests {
         .expect("bad row");
         assert_eq!(latest(&conn).expect("latest"), Some(a));
         assert_eq!(last_id(&conn).expect("id"), Some(2));
+    }
+
+    /// Runs one test of this test binary alone in a new process, as `perfy-win`'s `fresh` does (SG1S-F09): a test that
+    /// sets a state of the whole process (SQLite's heap limit) runs where no other test does, so that the state
+    /// reaches no other test and no other test's work counts against it. Nextest gives each test its own process,
+    /// `cargo test` runs them all in one.
+    pub(crate) mod fresh {
+        const ENV: &str = "PERFY_STORE_FRESH_TEST";
+
+        /// `true` in the process that [`run`] started for the test `name`.
+        pub fn is_child(name: &str) -> bool {
+            std::env::var(ENV).is_ok_and(|v| v == name)
+        }
+
+        /// Runs the test `name` (its full path in this binary) alone in a new process of this test binary and
+        /// panics with its output unless exactly that one test ran and passed.
+        pub fn run(name: &str) {
+            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([name, "--exact", "--nocapture", "--test-threads", "1"])
+                .env(ENV, name)
+                .output()
+                .expect("the child test process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{name} in its own process:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// The largest snapshot: `MAX_ITEMS` items whose keys and values have the most bytes allowed.
+    fn largest_snapshot(secs: i64) -> Snapshot {
+        let items = (0..inventory::MAX_ITEMS)
+            .map(|i| {
+                let key = format!("k{i:0>width$}", width = inventory::MAX_KEY - 1);
+                Item::new(&key, &"v".repeat(inventory::MAX_VALUE)).expect("item")
+            })
+            .collect();
+        Snapshot::new(Timestamp::from_secs(secs), items).expect("snapshot")
+    }
+
+    /// Item 330: the cap is the size of the largest snapshot, which decodes whole; the decoder refuses one byte more
+    /// by its size, before decoding anything (it decoded every item first and then refused the trailing byte).
+    #[test]
+    fn the_cap_is_the_largest_snapshot_and_a_longer_blob_is_refused_by_its_size() {
+        let largest = largest_snapshot(10);
+        let mut blob = encode(&largest);
+        let fits = (
+            blob.len(),
+            decode(largest.taken_at, &blob) == Ok(largest.clone()),
+        );
+        blob.push(0);
+        assert_eq!(
+            (fits, decode(largest.taken_at, &blob)),
+            ((4_599_811, true), Err(TOO_LONG))
+        );
+        assert_eq!(MAX_BLOB, 4_599_811, "the size the documentation states");
+    }
+
+    /// Item 330 (BC-702): an item count that the rest of the blob cannot hold (3 bytes an item at least) is refused
+    /// with its own reason before the list is allocated; without the check, 4096 items were reserved and the first
+    /// key then read as truncated. A count the rest can hold reaches the items: here a key that is no UTF-8.
+    #[test]
+    fn an_item_count_beyond_the_blob_is_refused_before_the_list_is_allocated() {
+        let at = Timestamp::from_secs(0);
+        assert_eq!(
+            (
+                decode(at, &[VERSION, 0x80, 0x20]),
+                decode(at, &[VERSION, 1, 1, 0xff]),
+                decode(at, &[VERSION, 1, 1, 0xff, 0])
+            ),
+            (
+                Err(COUNT_BEYOND_BLOB),
+                Err(COUNT_BEYOND_BLOB),
+                Err(DecodeError::Invalid("inventory key"))
+            )
+        );
+    }
+
+    /// Item 330: what every read selects of a row's value ([`stored_data!`]): a blob of `MAX_BLOB` bytes is read and
+    /// decoded, a blob one byte longer is refused by its length with the cap as its reason, and a value that is no
+    /// blob (a damaged file's, the table being STRICT: text, an integer, NULL) is refused as such, here in a table
+    /// that accepts any value.
+    #[test]
+    fn the_reads_select_a_blob_up_to_the_cap_and_refuse_the_rest_with_a_reason() {
+        let conn = Connection::open_in_memory().expect("memory");
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, data)")
+            .expect("table");
+        conn.execute(
+            "INSERT INTO t (data) VALUES (?1)",
+            [encode(&largest_snapshot(10))],
+        )
+        .expect("largest");
+        conn.execute(
+            "INSERT INTO t (data) VALUES (zeroblob(?1))",
+            [max_blob() + 1],
+        )
+        .expect("one byte more");
+        conn.execute_batch("INSERT INTO t (data) VALUES ('text'), (7), (NULL), (x'')")
+            .expect("others");
+        let mut st = conn
+            .prepare(concat!("SELECT ", stored_data!(), " FROM t ORDER BY id"))
+            .expect("select");
+        let mut rows = st
+            .query(named_params! { ":max_blob": max_blob() })
+            .expect("rows");
+        let mut got = Vec::new();
+        while let Some(row) = rows.next().expect("row") {
+            got.push(stored(10_000_000, row.get_ref(0).expect("value")).map(|s| s.items().len()));
+        }
+        let no_blob = Err(DecodeError::Invalid("inventory snapshot that is no blob"));
+        assert_eq!(
+            got,
+            [
+                Ok(inventory::MAX_ITEMS),
+                Err(TOO_LONG),
+                no_blob.clone(),
+                no_blob.clone(),
+                no_blob,
+                Err(DecodeError::Truncated)
+            ]
+        );
+    }
+
+    /// Item 330: the latest read counts the rows it refused before the snapshot it returns, with the newest one's
+    /// reason; when none decodes, every row read was refused.
+    #[test]
+    fn the_latest_read_counts_the_rows_it_refused_with_the_newest_reason() {
+        let dir = TestDir::new("store-inventory-latest-refused");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let insert = |conn: &Connection, secs: i64, data: &[u8]| {
+            conn.execute(
+                "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+                (Timestamp::from_secs(secs).micros(), data),
+            )
+            .expect("row");
+        };
+        insert(&conn, 1, &[0]);
+        let none = latest_read(&conn).expect("read");
+        let valid = snap(10, &[("wsl.config", "absent")]);
+        record(&mut conn, &valid).expect("valid");
+        insert(&conn, 20, &[0]);
+        insert(&conn, 30, &[VERSION, 5]);
+        let version = DecodeError::Invalid("inventory snapshot version");
+        assert_eq!(
+            (none, latest_read(&conn).expect("read")),
+            (
+                LatestRead {
+                    snapshot: None,
+                    refused: 1,
+                    reason: Some(version)
+                },
+                LatestRead {
+                    snapshot: Some(valid),
+                    refused: 2,
+                    reason: Some(COUNT_BEYOND_BLOB)
+                }
+            )
+        );
+    }
+
+    /// Item 330: a stored blob longer than `MAX_BLOB` is refused by its length, unread. Under a SQLite heap limit
+    /// smaller than the blob, every read of the table (the latest snapshot, a history read, the last names, the keys
+    /// a record checks) skips it and reads the snapshot stored before it, and the row's value gives the cap as its
+    /// reason; before item 330 each of these reads failed for lack of memory, as they read the blob. In a process of
+    /// its own: SQLite's heap limit is the whole process's.
+    #[test]
+    fn an_oversized_blob_is_refused_without_being_read() {
+        const NAME: &str = "inventory::tests::an_oversized_blob_is_refused_without_being_read";
+        if !fresh::is_child(NAME) {
+            return fresh::run(NAME);
+        }
+        let dir = TestDir::new("store-inventory-oversized");
+        let path = dir.join("perfy.db");
+        let valid = snap(10, &[("gpu.0.name", "a"), ("wsl.config", "absent")]);
+        {
+            let mut conn = open(&path, Access::ReadWrite).expect("open");
+            record(&mut conn, &valid).expect("valid");
+            conn.execute(
+                "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, zeroblob(?2))",
+                (Timestamp::from_secs(20).micros(), max_blob() + 1),
+            )
+            .expect("oversized");
+        }
+        let mut conn = open(&path, Access::ReadWrite).expect("open");
+        // Reading the blob needs one allocation of more than its size, which the limit always refuses.
+        let limit: i64 = conn
+            .query_row(
+                &format!("PRAGMA hard_heap_limit = {}", max_blob() - 1),
+                [],
+                |r| r.get(0),
+            )
+            .expect("heap limit");
+        let text = |e: rusqlite::Error| e.to_string();
+        let reason = conn
+            .query_row(
+                concat!(
+                    "SELECT ",
+                    stored_data!(),
+                    " FROM inventory_snapshot WHERE ts = :ts"
+                ),
+                named_params! { ":ts": Timestamp::from_secs(20).micros(), ":max_blob": max_blob() },
+                |r| Ok(stored(0, r.get_ref(0)?).map(|_| ())),
+            )
+            .map_err(text);
+        let reads = (
+            latest_read(&conn)
+                .map(|r| (r.snapshot.map(|s| s.taken_at), r.refused, r.reason))
+                .map_err(text),
+            history_with(
+                &conn,
+                Timestamp::from_secs(0),
+                Timestamp::from_secs(30),
+                |s| s.taken_at,
+            )
+            .map(|r| (r.within, r.skipped))
+            .map_err(text),
+            crate::last_names::last_names(
+                &conn,
+                &valid,
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .map(|n| n.names.len())
+            .map_err(text),
+            // A key without an index that no stored snapshot had: the record reads the keys of every row.
+            record(
+                &mut conn,
+                &snap(
+                    30,
+                    &[
+                        ("gpu.0.name", "a"),
+                        ("vbs.state", "on"),
+                        ("wsl.config", "absent"),
+                    ],
+                ),
+            )
+            .map(|r| r.stored)
+            .map_err(text),
+        );
+        assert_eq!(
+            (limit, reason, reads),
+            (
+                max_blob() - 1,
+                Ok(Err(TOO_LONG)),
+                (
+                    Ok((Some(Timestamp::from_secs(10)), 1, Some(TOO_LONG))),
+                    Ok((vec![Timestamp::from_secs(10)], 1)),
+                    Ok(0),
+                    Ok(true)
+                )
+            )
+        );
+    }
+
+    /// Item 330: the latest snapshot is read row by row, newest first, until one decodes, so the rows before it are
+    /// not read: under a SQLite heap limit smaller than an older row's blob of `MAX_BLOB` bytes (within the cap, so a
+    /// read of that row takes it whole), the newer snapshot is read; reading the 16 newest rows before decoding them
+    /// fails for lack of memory. In a process of its own, as the test above.
+    #[test]
+    fn the_latest_snapshot_is_read_without_the_rows_before_it() {
+        const NAME: &str =
+            "inventory::tests::the_latest_snapshot_is_read_without_the_rows_before_it";
+        if !fresh::is_child(NAME) {
+            return fresh::run(NAME);
+        }
+        let dir = TestDir::new("store-inventory-latest-first");
+        let path = dir.join("perfy.db");
+        let newer = snap(20, &[("gpu.0.name", "a"), ("wsl.config", "absent")]);
+        {
+            let mut conn = open(&path, Access::ReadWrite).expect("open");
+            conn.execute(
+                "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, zeroblob(?2))",
+                (Timestamp::from_secs(10).micros(), max_blob()),
+            )
+            .expect("older");
+            record(&mut conn, &newer).expect("newer");
+        }
+        let conn = open(&path, Access::ReadWrite).expect("open");
+        let limit: i64 = conn
+            .query_row(
+                &format!("PRAGMA hard_heap_limit = {}", max_blob() - 1),
+                [],
+                |r| r.get(0),
+            )
+            .expect("heap limit");
+        assert_eq!(
+            (limit, latest(&conn).map_err(|e| e.to_string())),
+            (max_blob() - 1, Ok(Some(newer)))
+        );
+    }
+
+    /// Mutates valid snapshot blobs `cases` times ([`crate::procs::tests::mutate`]: bit flips, extreme varints,
+    /// truncations) and, in half of them, inserts 1 to 3 arbitrary bytes after the version byte; decodes each and
+    /// returns the counts decoded and refused. The pool holds a snapshot of 64 items, so that most mutations land
+    /// past the version byte and the count.
+    fn blob_campaign(name: &str, cases: u64) -> (u64, u64) {
+        let disks: Vec<Item> = (0..64)
+            .map(|i| {
+                Item::new(&format!("disk.{i}.model"), &format!("Example disk {i}")).expect("item")
+            })
+            .collect();
+        let pool: Vec<Vec<u8>> = [
+            snap(1, &[]),
+            snap(1, &[("a.b", "1")]),
+            snap(
+                1,
+                &[
+                    ("gpu.0.name", "Example GPU"),
+                    ("pagefile.mode", "automatic"),
+                    ("wsl.config", "absent"),
+                ],
+            ),
+            Snapshot::new(Timestamp::from_secs(1), disks).expect("snapshot"),
+        ]
+        .iter()
+        .map(encode)
+        .collect();
+        let (mut decoded, mut refused) = (0u64, 0u64);
+        check(name, cases, |rng, _| {
+            let payload = &pool[rng.below(pool.len() as u64) as usize];
+            let mut blob = crate::procs::tests::mutate(rng, payload);
+            if !blob.is_empty() && rng.chance(0.5) {
+                // After the version byte, up to the end: garbage inside the items or after them.
+                let at = 1 + rng.below(blob.len() as u64) as usize;
+                let n = 1 + rng.below(3) as usize;
+                blob.splice(at..at, rng.bytes(n));
+            }
+            match std::panic::catch_unwind(|| decode(Timestamp::from_secs(0), &blob)) {
+                Ok(Ok(_)) => decoded += 1,
+                Ok(Err(_)) => refused += 1,
+                Err(_) => return Err("the decoder panicked".to_owned()),
+            }
+            Ok(())
+        });
+        (decoded, refused)
+    }
+
+    /// Item 330: mutated snapshot blobs (garbage after the version byte, extreme counts and lengths, truncations)
+    /// never make the decoder panic; the guard keeps the campaign from holding vacuously.
+    #[test]
+    fn mutated_blobs_never_panic() {
+        let (decoded, refused) = blob_campaign("inventory-blob-mutation", 100_000);
+        assert!(decoded > 2_500 && refused > 25_000, "{decoded} {refused}");
+    }
+
+    /// The parser campaign of conventions.md §2.4 for the snapshot blob.
+    #[test]
+    fn slow_mutated_blobs_never_panic_in_a_million_cases() {
+        let (decoded, refused) = blob_campaign("inventory-blob-mutation-slow", 1_000_000);
+        assert!(decoded > 25_000 && refused > 250_000, "{decoded} {refused}");
     }
 }

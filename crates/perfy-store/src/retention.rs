@@ -33,7 +33,7 @@
 //! keeps what the longer of the old and the new policy keeps ([`Grace`], [`policy_in_force`]). An Undo, a change
 //! back before `not_before`, therefore deletes nothing that the old policy keeps. [`pending_deletion`] tells the window what a change will delete and when.
 
-use crate::event::{Event, EventKind};
+use crate::event::EventKind;
 use crate::failpoint;
 use crate::jobs::{JobError, JobPolicy, START_AFTER_MIDNIGHT_US, mark, set_mark};
 use crate::rollup::{DAY_US, Level, day_start};
@@ -136,14 +136,14 @@ const _: () = assert!(Level::L1.seconds() == 60 && Level::L2.seconds() == 3600);
 /// times) that decodes, as [`crate::event::last_recording_change`] reads them.
 fn recording_in_force(conn: &Connection, cutoff: i64) -> rusqlite::Result<Option<i64>> {
     let kind = EventKind::RecordingChange as i64;
-    let mut st = conn.prepare(
-        "SELECT id, ts, coalesce(data, x'') FROM event WHERE ts < ?1 AND kind = ?2 \
-         ORDER BY ts DESC, id DESC",
-    )?;
+    let mut st = conn.prepare(concat!(
+        "SELECT id, ts, ",
+        crate::event::event_data!(),
+        " FROM event WHERE ts < ?1 AND kind = ?2 ORDER BY ts DESC, id DESC"
+    ))?;
     let mut rows = st.query((cutoff, kind))?;
     while let Some(r) = rows.next()? {
-        let data: Vec<u8> = r.get(2)?;
-        if Event::decode(r.get(1)?, kind, &data).is_ok() {
+        if crate::event::stored(r.get(1)?, kind, r.get_ref(2)?).is_ok() {
             return r.get(0).map(Some);
         }
     }

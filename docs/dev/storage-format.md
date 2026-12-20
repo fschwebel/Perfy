@@ -232,7 +232,9 @@ the per-instance layout. Goldens: `proc-block-v0.hex`, `proc-block-v1.hex`, `pro
 ### 5.7 Inventory snapshot
 
 No envelope: version byte 1, item count (≤ 4096), then per item the key (≤ 96 B, lower-case dotted words) and
-the value (≤ 1024 B, no control character) as texts, keys strictly increasing.
+the value (≤ 1024 B, no control character) as texts, keys strictly increasing. A blob has at most 4 599 811 bytes,
+the size of the largest snapshot (`inventory::MAX_BLOB`, item 330): the readers refuse a longer one by its length,
+which SQLite reads from the row's header, without reading the blob into memory.
 
 ## 6. Derived blobs
 
@@ -308,7 +310,10 @@ others.
 
 ## 7. Events
 
-`event.kind` codes are append-only; `data` is a varint payload decoded with the blob rules.
+`event.kind` codes are append-only; `data` is a varint payload decoded with the blob rules. A payload has at most
+2 150 bytes, the size of the largest inventory change (`event::MAX_PAYLOAD`, item 330; every other kind is shorter):
+the readers refuse a longer one by its length, which SQLite reads from the row's header, without reading it into
+memory, and read a NULL `data` as an empty payload.
 
 | Kind | Name | `ts` | Payload |
 |---|---|---|---|

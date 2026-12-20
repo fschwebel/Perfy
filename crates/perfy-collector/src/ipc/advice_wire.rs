@@ -17,8 +17,8 @@ use perfy_store::shared_open::SharedOpenBlock;
 use perfy_store::view::StoreView;
 use perfy_wire::advice::{
     self as wa, AdviceItem, AdviceReply, CompareReply, CompareRequest, EstimateLine, EventLine,
-    EvidenceLine, ItemConfidence, ItemCost, ItemSeverity, ItemState, LimiterPair, Line, MetricLine,
-    Share, SideLine, WorkloadBlock, capped,
+    EvidenceLine, ItemConfidence, ItemCost, ItemSeverity, ItemState, LimiterPair, Line,
+    MAX_COMPARE_SPAN_US, MetricLine, Share, SideLine, WorkloadBlock, capped,
 };
 use perfy_wire::ui::ErrorCode;
 use std::path::Path;
@@ -490,6 +490,20 @@ pub fn compare(
             "each compare window must end after it starts".to_owned(),
         ));
     }
+    // Item 330 (BC-3328): the two windows, in either order, lie within MAX_COMPARE_SPAN_US, the window's bound too. A
+    // comparison reads the inventory snapshots from the first unit of either window to the last
+    // (`compare_cmd::reached_read`), so the gap a client chose between them was bounded only by that read's row limit.
+    let span = r
+        .a_to
+        .max(r.b_to)
+        .micros()
+        .saturating_sub(r.a_from.min(r.b_from).micros());
+    if span > MAX_COMPARE_SPAN_US {
+        return Err((
+            ErrorCode::BadRequest,
+            "compare windows lie within 20 years, from the start of the earlier to the end of the later".to_owned(),
+        ));
+    }
     let workload = match r.workload {
         None => None,
         Some(code) => Some(Workload::from_code(code).ok_or((
@@ -842,6 +856,42 @@ mod tests {
         }
         let e = compare(missing, &shared, &request(31, 31), &crate::logging::null()).unwrap_err();
         assert!(!e.1.contains("31 days"), "31 days pass the cap: {e:?}");
+    }
+
+    /// Item 330: the two windows lie within 20 years, from the start of the earlier to the end of the later, in
+    /// either order: one microsecond more is refused before the store is opened (a missing database, which a refused
+    /// request never reaches), and exactly 20 years pass the check.
+    #[test]
+    fn compare_windows_more_than_20_years_apart_are_refused() {
+        let day = 86_400_000_000;
+        let t = |us: i64| Timestamp::from_micros(1_790_000_000_000_000 + us);
+        let request = |(a, b): (i64, i64)| CompareRequest {
+            a_from: t(a),
+            a_to: t(a + day),
+            b_from: t(b),
+            b_to: t(b + day),
+            workload: None,
+            label: None,
+        };
+        let missing = Path::new("no-such-perfy.db");
+        let shared = Arc::new(SharedOpenBlock::new());
+        let refusal = |starts| {
+            compare(missing, &shared, &request(starts), &crate::logging::null()).unwrap_err()
+        };
+        // B's start when the span from A's start to B's end is exactly the limit.
+        let last = MAX_COMPARE_SPAN_US - day;
+        let over = (
+            ErrorCode::BadRequest,
+            "compare windows lie within 20 years, from the start of the earlier to the end of the later".to_owned(),
+        );
+        assert_eq!(
+            (
+                refusal((0, last + 1)),
+                refusal((last + 1, 0)),
+                refusal((0, last)).1.contains("20 years")
+            ),
+            (over.clone(), over, false)
+        );
     }
 
     /// H3-04 (BC-1057): a window that does not end after it starts is the caller's error (BadRequest), refused

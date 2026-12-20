@@ -10,11 +10,13 @@
 //! it from the events around it: recording stopped, a suspend, a disk-full episode, a clock step, or nothing known
 //! (the collector was not running, or a source had no data).
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::capped;
 use perfy_model::frame::GroupId;
 use perfy_model::inventory;
 use perfy_model::time::Timestamp;
 use rusqlite::Connection;
+use rusqlite::types::ValueRef;
 
 /// Stable codes of the `event.kind` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +154,43 @@ pub const MAX_ANNOTATION_BYTES: usize = 480;
 pub const MAX_LABEL_BYTES: usize = 64;
 /// Longest SID text (`S-1-` and up to 15 sub-authorities of 10 digits).
 pub const MAX_SID_BYTES: usize = 184;
+
+/// The largest payload an event encodes (item 330): an inventory change whose key and old and new values have the most
+/// bytes allowed (`inventory::MAX_KEY`, `inventory::MAX_VALUE`), each after its length, after its bits: 2 150 bytes.
+/// Every other kind is shorter (an annotation at most 680 bytes, a mark 297, a recording or history change 190). A
+/// longer payload cannot decode.
+pub const MAX_PAYLOAD: usize = 1
+    + varint_len(inventory::MAX_KEY as u64)
+    + inventory::MAX_KEY
+    + 2 * (varint_len(inventory::MAX_VALUE as u64) + inventory::MAX_VALUE);
+
+// `event_data!` states the cap as a number: a change of the inventory limits fails the build until it is updated.
+const _: () = assert!(MAX_PAYLOAD == 2150);
+
+/// Why a payload longer than [`MAX_PAYLOAD`] is refused.
+const TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "event payload size in bytes",
+    max: MAX_PAYLOAD as u64,
+};
+
+/// The value of a row's `data` that every read of the table selects in its place (item 330, BC-3327), through
+/// [`crate::capped::capped_blob!`] with the cap [`MAX_PAYLOAD`] written as a number: the payload when it has at most
+/// that many bytes, else -1, unread; NULL stays NULL. [`stored`] decodes what it selects. A macro, so that the
+/// statements that use it stay constants.
+macro_rules! event_data {
+    () => {
+        crate::capped::capped_blob!("data", "2150")
+    };
+}
+pub(crate) use event_data;
+
+/// The event of `kind` at `ts` (µs) from a row's payload as [`event_data!`] selects it: NULL is an empty payload, as
+/// `coalesce(data, x'')` read it; a payload longer than [`MAX_PAYLOAD`] (selected as -1) and a value that is no
+/// blob are refused with their reason.
+pub(crate) fn stored(ts: i64, kind: i64, value: ValueRef<'_>) -> Result<Event, DecodeError> {
+    let data = capped(value, TOO_LONG, "event payload that is no blob")?;
+    Event::decode(ts, kind, data.unwrap_or_default())
+}
 
 /// Writes a text as its byte length and UTF-8 bytes.
 fn text(w: &mut Writer, t: &str) {
@@ -294,8 +333,11 @@ impl Event {
         w.into_vec()
     }
 
-    /// Decodes a stored event row.
+    /// Decodes a stored event row; a payload longer than [`MAX_PAYLOAD`] is refused before it is read.
     pub fn decode(ts: i64, kind: i64, data: &[u8]) -> Result<Event, DecodeError> {
+        if data.len() > MAX_PAYLOAD {
+            return Err(TOO_LONG);
+        }
         let ts = Timestamp::from_micros(ts);
         let mut r = Reader::new(data);
         let event = match EventKind::from_code(kind) {
@@ -506,19 +548,25 @@ pub const LOOKBACK_ROWS: usize = 10_000;
 /// rows before it (one per episode; the ones that end before `from` are dropped after decoding; R476-B3: their ids
 /// picked from the `ts` index, where the filter on `kind` walked every older row), and one row with no id that
 /// carries the count of the range rows, read from the `ts` index alone. A window count (`count(*) OVER ()`)
-/// would materialise every row of the range, payloads included, before the limit.
-const RANGE_CAPPED_SQL: &str = "SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
+/// would materialise every row of the range, payloads included, before the limit. The payloads are selected through
+/// [`event_data!`] (item 330).
+const RANGE_CAPPED_SQL: &str = concat!(
+    "SELECT id, ts, kind, ",
+    event_data!(),
+    ", NULL FROM event WHERE id IN \
      (SELECT id FROM event WHERE ts >= ?1 AND ts <= ?2 ORDER BY id DESC LIMIT ?4) \
-     UNION ALL SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
+     UNION ALL SELECT id, ts, kind, ",
+    event_data!(),
+    ", NULL FROM event WHERE id IN \
      (SELECT id FROM event WHERE ts < ?1 ORDER BY ts DESC LIMIT ?5) AND kind = ?3 \
-     UNION ALL SELECT NULL, NULL, NULL, NULL, count(*) FROM event WHERE ts >= ?1 AND ts <= ?2";
+     UNION ALL SELECT NULL, NULL, NULL, NULL, count(*) FROM event WHERE ts >= ?1 AND ts <= ?2"
+);
 
-/// One row of [`RANGE_CAPPED_SQL`]: an event (id, ts, kind, payload) or the count row.
+/// One row of [`RANGE_CAPPED_SQL`]: an event (id, ts, the event as decoded) or the count row.
 type CappedRow = (
     Option<i64>,
     Option<i64>,
-    Option<i64>,
-    Option<Vec<u8>>,
+    Option<Result<Event, DecodeError>>,
     Option<i64>,
 );
 
@@ -555,20 +603,28 @@ pub(crate) fn load_range_looking_back(
                 lookback,
             ),
             |r| -> rusqlite::Result<CappedRow> {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                let (ts, kind): (Option<i64>, Option<i64>) = (r.get(1)?, r.get(2)?);
+                // Item 330: each payload is decoded as it is read; no payload is kept.
+                let event = match (ts, kind) {
+                    (Some(ts), Some(kind)) => Some(stored(ts, kind, r.get_ref(3)?)),
+                    _ => None,
+                };
+                Ok((r.get(0)?, ts, event, r.get(4)?))
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     let mut total = 0u64;
     let mut read_in_range = 0u64;
-    let mut events: Vec<(i64, i64, i64, Vec<u8>)> = Vec::with_capacity(rows.len());
-    for (id, ts, kind, data, count) in rows {
-        match (id, ts, kind, count) {
-            (Some(id), Some(ts), Some(kind), _) => {
+    let mut events: Vec<(i64, Event)> = Vec::with_capacity(rows.len());
+    for (id, ts, event, count) in rows {
+        match (id, ts, event, count) {
+            (Some(id), Some(ts), Some(event), _) => {
                 if ts >= from.micros() {
                     read_in_range = read_in_range.saturating_add(1);
                 }
-                events.push((id, ts, kind, data.unwrap_or_default()));
+                if let Ok(event) = event {
+                    events.push((id, event));
+                }
             }
             (None, _, _, Some(n)) => total = u64::try_from(n).unwrap_or(0),
             _ => {}
@@ -578,7 +634,7 @@ pub(crate) fn load_range_looking_back(
     Ok(EventRead {
         events: events
             .into_iter()
-            .filter_map(|(_, ts, kind, data)| Event::decode(ts, kind, &data).ok())
+            .map(|(_, event)| event)
             .filter(|e| match e {
                 Event::DiskFull { until, .. } => *until >= from,
                 _ => true,
@@ -929,12 +985,17 @@ fn absorb(pieces: Vec<Span>, join: i64) -> Vec<Span> {
 /// The statement of [`last_recording_change_within`]: the recording changes among the newest `?3` rows at or before
 /// `?1`, their ids picked from the `ts` index (R476-B3). The latest is chosen in Rust: an outer `ORDER BY ts` could
 /// make the planner walk the whole index in order instead of looking the few ids up.
-const RECORDING_NEAR_SQL: &str = "SELECT id, ts, coalesce(data, x'') FROM event WHERE id IN \
-     (SELECT id FROM event WHERE ts <= ?1 ORDER BY ts DESC, id DESC LIMIT ?3) AND kind = ?2";
+const RECORDING_NEAR_SQL: &str = concat!(
+    "SELECT id, ts, ",
+    event_data!(),
+    " FROM event WHERE id IN \
+     (SELECT id FROM event WHERE ts <= ?1 ORDER BY ts DESC, id DESC LIMIT ?3) AND kind = ?2"
+);
 
 /// [`last_recording_change`] among the `rows` newest event rows at or before `at` (R476-B3, [`LOOKBACK_ROWS`]): the
 /// request paths' read ([`crate::view::StoreView::gap_parts`]); `None` when none of them is a recording change
 /// that decodes. The host's read at its start, which decides whether recording is stopped, keeps the whole walk.
+/// Each payload is decoded as it is read (item 330: the payloads of every recording change were kept until the end).
 pub fn last_recording_change_within(
     conn: &Connection,
     at: Timestamp,
@@ -942,24 +1003,20 @@ pub fn last_recording_change_within(
 ) -> rusqlite::Result<Option<Event>> {
     let mut st = conn.prepare(RECORDING_NEAR_SQL)?;
     let limit = i64::try_from(rows).unwrap_or(i64::MAX);
+    let kind = EventKind::RecordingChange as i64;
     let mut found = st
-        .query_map(
-            (at.micros(), EventKind::RecordingChange as i64, limit),
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            },
-        )?
+        .query_map((at.micros(), kind, limit), |r| {
+            let ts: i64 = r.get(1)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                ts,
+                stored(ts, kind, r.get_ref(2)?).ok(),
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     // The later row on equal times, as `last_recording_change` reads them.
     found.sort_unstable_by_key(|(id, ts, _)| (*ts, *id));
-    Ok(found
-        .into_iter()
-        .rev()
-        .find_map(|(_, ts, data)| Event::decode(ts, EventKind::RecordingChange as i64, &data).ok()))
+    Ok(found.into_iter().rev().find_map(|(_, _, event)| event))
 }
 
 /// The latest recording change at or before `at` (the later row on equal times), if any: whether recording was
@@ -967,33 +1024,41 @@ pub fn last_recording_change_within(
 /// to the first recording change, every older row when there is none: the host's read at its start; the request
 /// paths read [`last_recording_change_within`].
 pub fn last_recording_change(conn: &Connection, at: Timestamp) -> rusqlite::Result<Option<Event>> {
-    let mut st = conn.prepare(
-        "SELECT ts, coalesce(data, x'') FROM event WHERE ts <= ?1 AND kind = ?2 ORDER BY ts DESC, id DESC",
-    )?;
-    let mut rows = st.query((at.micros(), EventKind::RecordingChange as i64))?;
+    let mut st = conn.prepare(concat!(
+        "SELECT ts, ",
+        event_data!(),
+        " FROM event WHERE ts <= ?1 AND kind = ?2 ORDER BY ts DESC, id DESC"
+    ))?;
+    let kind = EventKind::RecordingChange as i64;
+    let mut rows = st.query((at.micros(), kind))?;
     while let Some(r) = rows.next()? {
-        let data: Vec<u8> = r.get(1)?;
-        if let Ok(e) = Event::decode(r.get(0)?, EventKind::RecordingChange as i64, &data) {
+        if let Ok(e) = stored(r.get(0)?, kind, r.get_ref(1)?) {
             return Ok(Some(e));
         }
     }
     Ok(None)
 }
 
+/// The history changes newest first (by row id), for [`retention_codes_to_keep`] and [`last_retention_change`].
+const RETENTION_CHANGES_SQL: &str = concat!(
+    "SELECT ts, ",
+    event_data!(),
+    " FROM event WHERE kind = ?1 ORDER BY id DESC"
+);
+
 /// The history choice codes a rejected or unreadable settings file may have kept (206b, DEC-193): the new choice of
 /// the newest history change (by row id, the order the collector applied them), and the old and new choices of
 /// every history change at or after `since` (a change that may still be in its grace, RS-1). Rows that fail to
 /// decode are skipped. Reads every history change once (at most 100 per reader and day, kept with the history tier).
 pub fn retention_codes_to_keep(conn: &Connection, since: Timestamp) -> rusqlite::Result<Vec<u8>> {
-    let mut st =
-        conn.prepare("SELECT ts, coalesce(data, x'') FROM event WHERE kind = ?1 ORDER BY id DESC")?;
-    let mut rows = st.query([EventKind::RetentionChange as i64])?;
+    let mut st = conn.prepare(RETENTION_CHANGES_SQL)?;
+    let kind = EventKind::RetentionChange as i64;
+    let mut rows = st.query([kind])?;
     let mut codes = Vec::new();
     let mut newest = true;
     while let Some(r) = rows.next()? {
-        let data: Vec<u8> = r.get(1)?;
         let Ok(Event::RetentionChange { ts, old, new, .. }) =
-            Event::decode(r.get(0)?, EventKind::RetentionChange as i64, &data)
+            stored(r.get(0)?, kind, r.get_ref(1)?)
         else {
             continue;
         };
@@ -1011,12 +1076,11 @@ pub fn retention_codes_to_keep(conn: &Connection, since: Timestamp) -> rusqlite:
 /// The newest history change (by row id, as [`retention_codes_to_keep`] reads them) that decodes, if any: the
 /// collector compares it with the settings file at start (208).
 pub fn last_retention_change(conn: &Connection) -> rusqlite::Result<Option<Event>> {
-    let mut st =
-        conn.prepare("SELECT ts, coalesce(data, x'') FROM event WHERE kind = ?1 ORDER BY id DESC")?;
-    let mut rows = st.query([EventKind::RetentionChange as i64])?;
+    let mut st = conn.prepare(RETENTION_CHANGES_SQL)?;
+    let kind = EventKind::RetentionChange as i64;
+    let mut rows = st.query([kind])?;
     while let Some(r) = rows.next()? {
-        let data: Vec<u8> = r.get(1)?;
-        if let Ok(e) = Event::decode(r.get(0)?, EventKind::RetentionChange as i64, &data) {
+        if let Ok(e) = stored(r.get(0)?, kind, r.get_ref(1)?) {
             return Ok(Some(e));
         }
     }
@@ -1025,20 +1089,13 @@ pub fn last_retention_change(conn: &Connection) -> rusqlite::Result<Option<Event
 
 /// Every event in id order (rows that fail to decode are returned as errors in place).
 pub fn load(conn: &Connection) -> rusqlite::Result<Vec<Result<Event, DecodeError>>> {
-    let mut st = conn.prepare("SELECT ts, kind, coalesce(data, x'') FROM event ORDER BY id")?;
-    let rows = st
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
-        .into_iter()
-        .map(|(ts, kind, data)| Event::decode(ts, kind, &data))
-        .collect())
+    let mut st = conn.prepare(concat!(
+        "SELECT ts, kind, ",
+        event_data!(),
+        " FROM event ORDER BY id"
+    ))?;
+    st.query_map([], |r| Ok(stored(r.get(0)?, r.get(1)?, r.get_ref(2)?)))?
+        .collect()
 }
 
 #[cfg(test)]
@@ -2020,6 +2077,350 @@ mod tests {
         assert_eq!(
             (empty, last_retention_change(&conn).expect("read")),
             (None, None)
+        );
+    }
+
+    /// Each kind of event with every field at its limit.
+    fn largest_events() -> Vec<Event> {
+        let t = Timestamp::from_micros(i64::MIN);
+        let sid = "S".repeat(MAX_SID_BYTES);
+        vec![
+            Event::TimeStep {
+                ts: t,
+                group: Some(GroupId(u16::MAX)),
+                delta_us: i64::MIN,
+            },
+            Event::DiskFull {
+                ts: t,
+                until: t,
+                dropped_frames: u64::MAX,
+            },
+            Event::Quarantine {
+                ts: t,
+                quarantine_id: i64::MIN,
+            },
+            Event::Suspend { ts: t },
+            Event::Resume {
+                ts: t,
+                suspended_at: Some(t),
+                assumed: true,
+            },
+            Event::InventoryChange {
+                ts: t,
+                key: "k".repeat(inventory::MAX_KEY),
+                old: Some("v".repeat(inventory::MAX_VALUE)),
+                new: Some("w".repeat(inventory::MAX_VALUE)),
+            },
+            Event::Annotation {
+                ts: t,
+                to: t,
+                kind: u8::MAX,
+                text: "a".repeat(MAX_ANNOTATION_BYTES),
+                sid: sid.clone(),
+            },
+            Event::Mark {
+                ts: t,
+                stop: true,
+                label: "l".repeat(MAX_LABEL_BYTES),
+                sid: sid.clone(),
+                run: Some(RunRecord {
+                    wall_us: u64::MAX,
+                    exit_code: u32::MAX,
+                    cpu_us: Some(u64::MAX),
+                }),
+                root: Some(RunRoot {
+                    pid: u64::MAX,
+                    create_time: i64::MIN,
+                }),
+            },
+            Event::RecordingChange {
+                ts: t,
+                on: true,
+                sid: sid.clone(),
+            },
+            Event::RetentionChange {
+                ts: t,
+                old: u8::MAX,
+                new: u8::MAX,
+                sid,
+            },
+        ]
+    }
+
+    /// Item 330: the largest payload is an inventory change with every field at its limit, `MAX_PAYLOAD` bytes; every
+    /// other kind at its limits is shorter (the sizes the documentation of `MAX_PAYLOAD` states), each decodes, and
+    /// one byte more is refused by its size before it is decoded.
+    #[test]
+    fn the_largest_payload_is_an_inventory_change_at_the_cap() {
+        let events = largest_events();
+        let sizes: Vec<(EventKind, usize, bool)> = events
+            .iter()
+            .map(|e| {
+                let p = e.payload();
+                let back = Event::decode(e.ts().micros(), e.kind() as i64, &p);
+                (e.kind(), p.len(), back.as_ref() == Ok(e))
+            })
+            .collect();
+        let mut longer = events[5].payload();
+        longer.push(0);
+        assert_eq!(
+            (sizes, Event::decode(0, 6, &longer)),
+            (
+                vec![
+                    (EventKind::TimeStep, 13, true),
+                    (EventKind::DiskFull, 20, true),
+                    (EventKind::Quarantine, 10, true),
+                    (EventKind::Suspend, 0, true),
+                    (EventKind::Resume, 11, true),
+                    (EventKind::InventoryChange, MAX_PAYLOAD, true),
+                    (EventKind::Annotation, 680, true),
+                    (EventKind::Mark, 297, true),
+                    (EventKind::RecordingChange, 187, true),
+                    (EventKind::RetentionChange, 190, true),
+                ],
+                Err(TOO_LONG)
+            )
+        );
+    }
+
+    /// The store of the capped-read tests (item 330): a disk-full episode before `from` = 7 s, then a recording change,
+    /// a history change and an inventory change of `MAX_PAYLOAD` bytes, a suspend whose payload is NULL (an empty
+    /// payload) and, after each of the disk-full episode, the recording change and the history change, a row of that
+    /// kind whose payload of `oversized` bytes no event has. The events that decode, in id order.
+    fn capped_fixture(path: &std::path::Path, oversized: i64) -> Vec<Event> {
+        let s = Timestamp::from_secs;
+        let sid = "S-1-5-21-1-2-3-1001".to_owned();
+        let full = Event::DiskFull {
+            ts: s(5),
+            until: s(100),
+            dropped_frames: 0,
+        };
+        let recording = Event::RecordingChange {
+            ts: s(10),
+            on: false,
+            sid: sid.clone(),
+        };
+        let history = Event::RetentionChange {
+            ts: s(11),
+            old: 1,
+            new: 2,
+            sid,
+        };
+        let change = Event::InventoryChange {
+            ts: s(12),
+            key: format!("gpu.0.{}", "n".repeat(inventory::MAX_KEY - 6)),
+            old: Some("v".repeat(inventory::MAX_VALUE)),
+            new: Some("w".repeat(inventory::MAX_VALUE)),
+        };
+        let conn = crate::db::open(path, crate::db::Access::ReadWrite).expect("open");
+        let over = |secs: i64, kind: EventKind| {
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, zeroblob(?3))",
+                (s(secs).micros(), kind as i64, oversized),
+            )
+            .expect("oversized");
+        };
+        insert(&conn, &full).expect("full");
+        over(6, EventKind::DiskFull);
+        insert(&conn, &recording).expect("recording");
+        insert(&conn, &history).expect("history");
+        insert(&conn, &change).expect("change");
+        conn.execute(
+            "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, NULL)",
+            (s(13).micros(), EventKind::Suspend as i64),
+        )
+        .expect("null payload");
+        over(20, EventKind::RecordingChange);
+        over(21, EventKind::RetentionChange);
+        vec![
+            full,
+            recording,
+            history,
+            change,
+            Event::Suspend { ts: s(13) },
+        ]
+    }
+
+    /// What every read of the event table returns on [`capped_fixture`], errors as their text.
+    type CappedReads = (
+        Result<Vec<Event>, String>,
+        Result<(Option<Event>, Option<Event>), String>,
+        Result<(Vec<u8>, Option<Event>), String>,
+        Result<Vec<Option<Timestamp>>, String>,
+        Result<Vec<Result<Event, DecodeError>>, String>,
+    );
+
+    fn capped_reads(conn: &Connection) -> CappedReads {
+        let text = |e: rusqlite::Error| e.to_string();
+        let s = Timestamp::from_secs;
+        let field = format!("gpu.#.{}", "n".repeat(inventory::MAX_KEY - 6));
+        (
+            load_range(conn, s(7), s(30)).map_err(text),
+            last_recording_change(conn, s(30))
+                .and_then(|a| Ok((a, last_recording_change_within(conn, s(30), LOOKBACK_ROWS)?)))
+                .map_err(text),
+            retention_codes_to_keep(conn, s(0))
+                .and_then(|a| Ok((a, last_retention_change(conn)?)))
+                .map_err(text),
+            crate::record::last_changes(conn, &[&[field.as_str()]], s(30)).map_err(text),
+            load(conn).map_err(text),
+        )
+    }
+
+    /// The reads of [`capped_fixture`] when its oversized payloads are skipped.
+    fn capped_expected(events: &[Event]) -> CappedReads {
+        let at = |i: usize| events[i].clone();
+        (
+            Ok(events.to_vec()),
+            Ok((Some(at(1)), Some(at(1)))),
+            Ok((vec![2, 1, 2], Some(at(2)))),
+            Ok(vec![Some(Timestamp::from_secs(12))]),
+            Ok(vec![
+                Ok(at(0)),
+                Err(TOO_LONG),
+                Ok(at(1)),
+                Ok(at(2)),
+                Ok(at(3)),
+                Ok(at(4)),
+                Err(TOO_LONG),
+                Err(TOO_LONG),
+            ]),
+        )
+    }
+
+    /// Item 330: every read of the event table selects a payload through `event_data!`: a payload of `MAX_PAYLOAD`
+    /// bytes is read, one byte more is refused by its length and skipped (with its reason where the read returns
+    /// one), and a NULL payload reads as an empty one, as `coalesce(data, x'')` read it.
+    #[test]
+    fn the_event_reads_skip_a_payload_beyond_the_cap_and_read_null_as_empty() {
+        let dir = perfy_testkit::TestDir::new("event-capped-reads");
+        let path = dir.join("e.db");
+        let events = capped_fixture(&path, i64::try_from(MAX_PAYLOAD + 1).expect("cap"));
+        let conn = crate::db::open(&path, crate::db::Access::ReadOnly).expect("open");
+        assert_eq!(capped_reads(&conn), capped_expected(&events));
+    }
+
+    /// Item 330 bench: a range read at its cap ([`MAX_EVENT_ROWS`] marks of a reader with its SID, after
+    /// [`LOOKBACK_ROWS`] rows before the range), through `event_data!` with each payload decoded as it is read, against
+    /// the former read, which collected every payload whole before decoding. Medians of 9 alternating runs. Numbers
+    /// only; an optimized build gives the meaningful ones (bench_tests.rs).
+    #[test]
+    fn slow_bench_event_range_read_at_its_cap() {
+        let dir = perfy_testkit::TestDir::new("event-bench-range");
+        let mut conn =
+            crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let n = i64::try_from(MAX_EVENT_ROWS + LOOKBACK_ROWS).expect("rows");
+        let tx = conn.transaction().expect("transaction");
+        for i in 0..n {
+            let mark = Event::Mark {
+                ts: Timestamp::from_secs(i),
+                stop: i % 2 == 1,
+                label: "build".to_owned(),
+                sid: "S-1-5-21-1111111111-2222222222-3333333333-1001".to_owned(),
+                run: None,
+                root: None,
+            };
+            insert(&tx, &mark).expect("mark");
+        }
+        tx.commit().expect("commit");
+        let (from, to) = (
+            Timestamp::from_secs(i64::try_from(LOOKBACK_ROWS).expect("rows")),
+            Timestamp::from_secs(n),
+        );
+        let after = || {
+            load_range_capped(&conn, from, to, MAX_EVENT_ROWS)
+                .expect("read")
+                .events
+                .len()
+        };
+        // The read before item 330: every payload into a vector, decoded once all rows were read.
+        let former = || {
+            let mut st = conn
+                .prepare(
+                    "SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
+                     (SELECT id FROM event WHERE ts >= ?1 AND ts <= ?2 ORDER BY id DESC LIMIT ?4) \
+                     UNION ALL SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
+                     (SELECT id FROM event WHERE ts < ?1 ORDER BY ts DESC LIMIT ?5) AND kind = ?3 \
+                     UNION ALL SELECT NULL, NULL, NULL, NULL, count(*) FROM event WHERE ts >= ?1 AND ts <= ?2",
+                )
+                .expect("former statement");
+            type Former = (
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<Vec<u8>>,
+                Option<i64>,
+            );
+            let rows: Vec<Former> = st
+                .query_map(
+                    (
+                        from.micros(),
+                        to.micros(),
+                        EventKind::DiskFull as i64,
+                        i64::try_from(MAX_EVENT_ROWS).expect("cap"),
+                        i64::try_from(LOOKBACK_ROWS).expect("rows"),
+                    ),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows");
+            let mut events: Vec<(i64, i64, i64, Vec<u8>)> = rows
+                .into_iter()
+                .filter_map(|(id, ts, kind, data, _)| {
+                    Some((id?, ts?, kind?, data.unwrap_or_default()))
+                })
+                .collect();
+            events.sort_unstable_by_key(|e| e.0);
+            events
+                .into_iter()
+                .filter_map(|(_, ts, kind, data)| Event::decode(ts, kind, &data).ok())
+                .count()
+        };
+        // The two reads alternate, so that a change of the machine's load weighs on both.
+        let ms = |f: &dyn Fn() -> usize| {
+            let started = std::time::Instant::now();
+            assert_eq!(f(), MAX_EVENT_ROWS);
+            started.elapsed().as_secs_f64() * 1e3
+        };
+        let (mut a, mut b): (Vec<f64>, Vec<f64>) =
+            (0..9).map(|_| (ms(&after), ms(&former))).unzip();
+        a.sort_unstable_by(f64::total_cmp);
+        b.sort_unstable_by(f64::total_cmp);
+        let (after_ms, former_ms) = (a[4], b[4]);
+        eprintln!(
+            "item 330 bench, a range read of {MAX_EVENT_ROWS} marks after {LOOKBACK_ROWS} rows: {after_ms:.2} ms, \
+             former read {former_ms:.2} ms"
+        );
+    }
+
+    /// Item 330: a payload longer than any event's is refused by its length, unread. Under a SQLite heap limit smaller
+    /// than such a payload, every read of the event table (a range with the disk-full episodes before it, the last
+    /// recording change of the request paths and of the host's start, the history changes, the last inventory
+    /// changes of Now's records, every event) skips it; each of them failed for lack of memory when it read the
+    /// payload whole. In a process of its own (`inventory::tests::fresh`): SQLite's heap limit is the whole
+    /// process's.
+    #[test]
+    fn oversized_event_payloads_are_refused_without_being_read() {
+        use crate::inventory::tests::fresh;
+        const NAME: &str = "event::tests::oversized_event_payloads_are_refused_without_being_read";
+        if !fresh::is_child(NAME) {
+            return fresh::run(NAME);
+        }
+        const LIMIT: i64 = 2 * 1024 * 1024;
+        let dir = perfy_testkit::TestDir::new("event-capped-heap");
+        let path = dir.join("e.db");
+        let events = capped_fixture(&path, LIMIT);
+        let conn = crate::db::open(&path, crate::db::Access::ReadOnly).expect("open");
+        // Reading a payload needs one allocation of more than its size, which the limit always refuses.
+        let limit: i64 = conn
+            .query_row(&format!("PRAGMA hard_heap_limit = {LIMIT}"), [], |r| {
+                r.get(0)
+            })
+            .expect("heap limit");
+        assert_eq!(
+            (limit, capped_reads(&conn)),
+            (LIMIT, capped_expected(&events))
         );
     }
 }

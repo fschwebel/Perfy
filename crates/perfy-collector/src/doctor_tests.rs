@@ -437,6 +437,62 @@ fn a_healthy_fixture_has_no_problem_and_the_command_succeeds() {
     assert_eq!(r.gaps.0[0].cause, GapCause::Suspend);
 }
 
+/// Item 330: an inventory row that does not read is a problem of the store, and the inventory section counts the
+/// newer rows refused under the snapshot it shows, with the newest one's reason; when none of the rows read (the 16
+/// newest) is readable, it says so.
+#[test]
+fn a_refused_inventory_row_is_a_store_problem_and_counted_in_the_inventory_section() {
+    let dir = TestDir::new("doctor-inventory-refused");
+    let db = fixture(&dir, false);
+    let damage = |rows: i64| {
+        let conn = open(&db, Access::ReadWrite).expect("open");
+        for i in 0..rows {
+            conn.execute(
+                "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, x'00')",
+                [Timestamp::from_secs(NOW - 60 + i).micros()],
+            )
+            .expect("damaged row");
+        }
+    };
+    let why = "invalid data: inventory snapshot version";
+    let read = || {
+        let r = gather(&db, sources(false), Timestamp::from_secs(NOW));
+        let text = render(&r);
+        let start = text.find("\nInventory\n").unwrap_or(0);
+        let section: Vec<String> = text[start..]
+            .lines()
+            .skip(2)
+            .take(2)
+            .map(str::to_owned)
+            .collect();
+        (problems(&r), section)
+    };
+    damage(1);
+    let one = read();
+    damage(15);
+    assert_eq!(
+        (one, read()),
+        (
+            (
+                vec![format!("store: 1 inventory snapshot row(s) refused: {why}")],
+                vec![
+                    "  3 snapshot(s) stored, the last taken 2026-10-04T11:40:00Z".to_owned(),
+                    format!("  1 newer row(s) refused (the newest: {why})"),
+                ]
+            ),
+            (
+                vec![format!(
+                    "store: 16 inventory snapshot row(s) refused: {why}"
+                )],
+                vec![
+                    "  18 snapshot(s) stored, none readable".to_owned(),
+                    format!("  16 row(s) read, all refused (the newest: {why})"),
+                ]
+            )
+        )
+    );
+}
+
 /// R28b-F02: the doctor lists the host's recorded exits with their parts, and a cause the host stays up
 /// degraded for is a problem.
 #[test]

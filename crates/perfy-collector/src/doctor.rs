@@ -235,6 +235,18 @@ pub fn pawnio_check(account: &AccountClass, open: &dyn Fn() -> Exposure) -> Pawn
     }
 }
 
+/// The stored inventory as the report reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InventoryFacts {
+    /// Rows stored.
+    pub stored: u64,
+    /// The last snapshot that decodes, among the 16 newest rows (`perfy_store::inventory::latest_read`).
+    pub latest: Option<Snapshot>,
+    /// Item 330: the rows that read refused (those newer than `latest`, or every row it read when none decodes), and
+    /// why the newest of them was; `None` when it refused none.
+    pub refused: Option<(u32, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub now: Timestamp,
@@ -253,7 +265,8 @@ pub struct Report {
     /// H4-02 (BC-1052): no `perfy.db` and a `perfy.v0.db` next to it: the FZ-6 rename has not happened yet, or
     /// keeps failing (`datadir::legacy_store_pending`).
     pub legacy_store_pending: bool,
-    pub inventory: Option<(u64, Snapshot)>,
+    /// `None` without a stored inventory row.
+    pub inventory: Option<InventoryFacts>,
     /// The D3DKMT adapters read now (`perfy_collect::providers::gpu::adapter_rows`, ADAPTER-DOCTOR), or why the
     /// enumeration failed; `None` when not read (fixtures).
     pub adapters: Option<Result<Vec<AdapterRow>, String>>,
@@ -423,8 +436,12 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         )
         .map(|l| l.trim().to_owned()),
     });
-    report.inventory = match (view.inventory_summary(), view.latest_inventory()) {
-        (Ok((n, _)), Ok(Some(s))) => Some((n, s)),
+    report.inventory = match (view.inventory_summary(), view.latest_inventory_read()) {
+        (Ok((n, _)), Ok(read)) if n > 0 => Some(InventoryFacts {
+            stored: n,
+            latest: read.snapshot,
+            refused: read.reason.map(|why| (read.refused, why.to_string())),
+        }),
         _ => None,
     };
     report.self_cost = self_cost(&view, &entries, now);
@@ -488,7 +505,17 @@ pub fn problems(r: &Report) -> Vec<String> {
             Err(e) => out.push(format!("store: {e}")),
         },
     }
-    if let Some((_, s)) = &r.inventory {
+    // Item 330: a stored row that does not read is damage to the store, as a quick_check finding is.
+    if let Some(InventoryFacts {
+        refused: Some((n, why)),
+        ..
+    }) = &r.inventory
+    {
+        out.push(format!(
+            "store: {n} inventory snapshot row(s) refused: {why}"
+        ));
+    }
+    if let Some(s) = r.inventory.as_ref().and_then(|i| i.latest.as_ref()) {
         for i in s.items().iter().filter(|i| i.key.ends_with(".error")) {
             out.push(format!("inventory {}: {}", i.key, i.value));
         }
@@ -817,12 +844,28 @@ pub fn render(r: &Report) -> String {
     out.push_str("\nInventory\n");
     match &r.inventory {
         None => out.push_str("  no snapshot stored\n"),
-        Some((n, s)) => {
-            out.push_str(&format!(
-                "  {n} snapshot(s) stored, the last taken {}\n",
-                format::utc(s.taken_at)
-            ));
-            for line in inventory_lines(s) {
+        Some(i) => {
+            match &i.latest {
+                Some(s) => out.push_str(&format!(
+                    "  {} snapshot(s) stored, the last taken {}\n",
+                    i.stored,
+                    format::utc(s.taken_at)
+                )),
+                None => out.push_str(&format!(
+                    "  {} snapshot(s) stored, none readable\n",
+                    i.stored
+                )),
+            }
+            // Item 330: the rows the read refused, newer than the snapshot shown (all it read when none reads).
+            if let Some((n, why)) = &i.refused {
+                let which = if i.latest.is_some() {
+                    "newer row(s) refused"
+                } else {
+                    "row(s) read, all refused"
+                };
+                out.push_str(&format!("  {n} {which} (the newest: {why})\n"));
+            }
+            for line in i.latest.iter().flat_map(inventory_lines) {
                 out.push_str(&format!("  {line}\n"));
             }
         }

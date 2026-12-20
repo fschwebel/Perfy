@@ -23,7 +23,8 @@ use eframe::egui::{self, RichText};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{
-    AdviceReply, CompareReply, CompareRequest, EstimateLine, EventKind, MetricLine,
+    AdviceReply, CompareReply, CompareRequest, EstimateLine, EventKind, MAX_COMPARE_SPAN_US,
+    MetricLine,
 };
 use perfy_wire::ui::MarkLabel;
 
@@ -398,6 +399,10 @@ const SERVICE_TIMES_US: std::ops::Range<i64> = 946_684_800_000_000..7_258_118_40
 /// The refusal text of a time outside [`SERVICE_TIMES_US`].
 const OUT_OF_RANGE: &str = "the year must be from 2000 to 2199";
 
+/// The refusal text of windows that span more than [`MAX_COMPARE_SPAN_US`] (20 years), from A's start to B's end: the
+/// service refuses them (item 330, BC-1090).
+const SPAN_TOO_LONG: &str = "A must start at most 20 years before B ends: choose a later A start";
+
 /// Local `yyyy-MM-dd HH:mm` in `zone` as a UTC time, from the year 2000 to 2199 (BC-1090: the service refuses the
 /// rest, so a typed year such as 1999 or 2300 is refused here, in words, before anything is sent).
 pub fn parse_start(text: &str, zone: &TimeZone) -> Result<Timestamp, String> {
@@ -551,6 +556,10 @@ impl CompareState {
         };
         if b.1 <= b.0 {
             return Err("B lies in the future: choose an earlier start".to_owned());
+        }
+        // Item 330 (BC-1090): the service refuses a span of more than 20 years from A's start to B's end.
+        if b.1.micros().saturating_sub(a.0.micros()) > MAX_COMPARE_SPAN_US {
+            return Err(SPAN_TOO_LONG.to_owned());
         }
         Ok((a, b))
     }
@@ -1601,6 +1610,37 @@ mod tests {
             .request(&cx(&[], &utc, 1_790_000_000))
             .expect_err("refused");
         assert_eq!(why, "A start: the year must be from 2000 to 2199");
+    }
+
+    /// Item 330 (BC-1090): the service refuses windows that span more than 20 years from A's start to B's end
+    /// (`MAX_COMPARE_SPAN_US`, 7 305 days); a typed A start further back is refused in words before anything is sent,
+    /// and one exactly 20 years before B's end is sent.
+    #[test]
+    fn an_a_start_more_than_20_years_before_b_ends_is_refused_before_sending() {
+        let utc = utc();
+        let end = days_from_civil(2026, 12, 20) * DAY;
+        let typed = |a_start: &str| {
+            CompareState {
+                mode: Some(Mode::Periods),
+                a_start: a_start.to_owned(),
+                ..CompareState::default()
+            }
+            .request(&cx(&[], &utc, end))
+            .map(|r| (r.a_from, r.b_to))
+        };
+        assert_eq!(
+            (typed("2006-12-19 23:59"), typed("2006-12-20 00:00")),
+            (
+                Err(
+                    "A must start at most 20 years before B ends: choose a later A start"
+                        .to_owned()
+                ),
+                Ok((
+                    Timestamp::from_secs(end - 7_305 * DAY),
+                    Timestamp::from_secs(end)
+                ))
+            )
+        );
     }
 
     fn reply(events: Vec<EventLine>) -> AdviceReply {

@@ -8,13 +8,14 @@
 //!
 //! BOUND: the snapshots stored before the latest one are read newest first, at most [`MAX_SNAPSHOTS`] of them and
 //! only until the caller's deadline, one row decoded at a time; at most [`MAX_DEVICES`] devices are named. A row
-//! that does not decode is skipped. The newest name of each device wins.
+//! that does not decode is skipped, a blob longer than `inventory::MAX_BLOB` without being read (item 330). The
+//! newest name of each device wins.
 
-use crate::inventory::decode;
+use crate::inventory::{max_blob, stored};
 use perfy_model::identity::EntityKey;
 use perfy_model::inventory::Snapshot;
 use perfy_model::time::Timestamp;
-use rusqlite::Connection;
+use rusqlite::{Connection, named_params};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -160,11 +161,15 @@ pub fn last_names(
 ) -> rusqlite::Result<LastNames> {
     let mut seen = listed(latest);
     let mut out: Vec<LastName> = Vec::new();
-    // The latest row comes first and adds nothing (its devices are listed): one row more than the bound.
-    let mut st =
-        conn.prepare("SELECT ts, data FROM inventory_snapshot ORDER BY id DESC LIMIT ?1")?;
+    // The latest row comes first and adds nothing (its devices are listed): one row more than the bound. Item 330: a
+    // blob longer than the largest snapshot is refused by its length, unread (`inventory::stored_data!`).
+    let mut st = conn.prepare(concat!(
+        "SELECT ts, ",
+        crate::inventory::stored_data!(),
+        " FROM inventory_snapshot ORDER BY id DESC LIMIT :limit"
+    ))?;
     let limit = i64::try_from(MAX_SNAPSHOTS.saturating_add(1)).unwrap_or(i64::MAX);
-    let mut rows = st.query([limit])?;
+    let mut rows = st.query(named_params! { ":limit": limit, ":max_blob": max_blob() })?;
     while let Some(row) = rows.next()? {
         if Instant::now() >= deadline {
             return Ok(LastNames {
@@ -172,11 +177,7 @@ pub fn last_names(
                 cut: true,
             });
         }
-        let ts: i64 = row.get(0)?;
-        let Ok(data) = row.get_ref(1)?.as_blob() else {
-            continue;
-        };
-        let Ok(snapshot) = decode(Timestamp::from_micros(ts), data) else {
+        let Ok(snapshot) = stored(row.get(0)?, row.get_ref(1)?) else {
             continue;
         };
         for device in devices(&snapshot) {

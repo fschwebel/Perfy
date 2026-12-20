@@ -405,6 +405,13 @@ wire_struct!(AdviceStatusReply {
     last: plain,
 });
 
+/// The longest span of a [`CompareRequest`], from the start of its earlier window to the end of its later one (item
+/// 330): 20 years of 365.25 days. The service refuses a longer one with `BadRequest`; the window refuses it in words
+/// before sending (BC-1090). A comparison reads the inventory snapshots from the first unit of either window to the
+/// last, so the gap between the windows sets the extent of that read. Perfy's first data dates from 2026, so no
+/// comparison of stored data reaches the limit before 2046.
+pub const MAX_COMPARE_SPAN_US: i64 = 7_305 * 86_400_000_000;
+
 /// `Compare{a, b, workload, label}`: two windows, filtered by a workload code or a run label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareRequest {

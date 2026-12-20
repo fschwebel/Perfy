@@ -347,6 +347,11 @@ impl StoreView {
         Ok(crate::inventory::latest(&self.conn)?)
     }
 
+    /// The last stored inventory snapshot with the newer rows refused and why ([`crate::inventory::latest_read`]).
+    pub fn latest_inventory_read(&self) -> Result<crate::inventory::LatestRead, ViewError> {
+        Ok(crate::inventory::latest_read(&self.conn)?)
+    }
+
     /// The last names of the devices `latest` no longer lists ([`crate::last_names::last_names`], LE-11), read until
     /// `deadline`.
     pub fn last_names(
