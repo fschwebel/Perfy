@@ -62,9 +62,20 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   confidence", the strip size, the number format with the time zone, and the theme's colours; the answer itself is
   shared with the cache (`Arc`), not copied. Over an answer of 4 096 runs a pass takes 2.4 ms instead of 4.4 ms
   (Details on: 4.0 instead of 6.6 ms; 5 min strips: 2.2 instead of 5.2 ms; release build, `ui_pass_cost`
-  `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest is drawing the lanes' shapes. Tests:
-  `timeline::built_tests`, `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`. Measurements' lanes
-  item reads the same cache the same way (item 317): it reads the answer again only when the cache holds another,
+  `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest was drawing the lanes' shapes, one per segment, hatch line,
+  outline and mark at each pass. Since item 312 (BC-175) the lanes are drawn from their tessellation, kept under the
+  same key and the plot's geometry (`lanes::KeptDrawing`: the plot's rect and clip rect, the range, the pixels per
+  point, the tessellation options and the theme's text and weak text colours): a lane is one mesh, cut after each
+  hatch, whose lines keep a clip rect of their own, and after each segment wide enough for its text, which is laid
+  out at each pass. The window gets the same primitives as from the shapes, vertex for vertex. Over the same answer
+  a pass takes 0.90 ms instead of 2.23 ms with 1 936 shapes instead of 10 326 (Details on: 1.58 instead of 4.08 ms,
+  1 960 shapes instead of 19 011; 5 min strips with Details: 1.15 instead of 2.01 ms, 400 shapes instead of 9 481;
+  release build, the median of 10 interleaved runs under other builds' load, 2026-12-20); the 882 hatches of its
+  capped runs and gaps, two meshes each, are most of the shapes left. With Details on the kept tessellation holds
+  about 150 000 vertices (5.4 MB). Tests: `timeline::built_tests`,
+  `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`, `lanes::drawn_tests`. Measurements' lanes
+  item, which draws at most one rectangle per point column (item 298) and keeps no tessellation, reads the same cache
+  the same way (item 317): it reads the answer again only when the cache holds another,
   and keeps its lanes (`history::context::Built`) under the revision of the answer read, `Model::device_names_key`
   and the theme's visuals, where each pass computed a fingerprint of the runs (55 µs over 4 096 runs). With the page
   at 6 h, so that the lanes draw the whole answer of 4 096 runs, the first pass of a second of Measurements takes

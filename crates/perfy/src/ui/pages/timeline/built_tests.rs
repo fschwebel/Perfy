@@ -313,6 +313,24 @@ fn a_pass_shares_the_answer_and_keeps_its_build_until_another_answer() {
     assert!(!Arc::ptr_eq(&built, &rebuilt), "built again for it");
 }
 
+/// Item 312 (BC-175): the lanes' tessellation is kept from pass to pass, and made again once another answer is read
+/// ("Refresh" asks the service again).
+#[test]
+fn the_lanes_are_tessellated_once_per_answer() {
+    let mut h = page(answer());
+    let first = h.state().timeline.drawn.kept().expect("tessellated");
+    h.run_steps(10);
+    let kept = h.state().timeline.drawn.kept().expect("tessellated");
+    assert!(Arc::ptr_eq(&first, &kept), "kept from pass to pass");
+    h.state_mut().timelines.refresh();
+    h.run_steps(4);
+    let again = h.state().timeline.drawn.kept().expect("tessellated");
+    assert!(
+        !Arc::ptr_eq(&first, &again),
+        "made again for the new answer"
+    );
+}
+
 /// BC-3132 (item 397): the marks of the Events lane, read from the hover, word an annotation and a run as the list
 /// below the lanes and the Advice page do ("Note: ...", "took ..., CPU time ..."), not as the service sent them.
 #[test]

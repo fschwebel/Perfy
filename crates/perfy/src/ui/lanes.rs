@@ -14,8 +14,16 @@
 //!
 //! Times are µs since the Unix epoch. [`cover`] splits a range into spans and the gaps between them, so that a
 //! lane's segments and gaps cover the range once, in order, without overlap.
+//!
+//! Item 312 (BC-175): a caller can keep the tessellation of its lanes between passes ([`KeptDrawing`]): the
+//! segments, hatches, outlines and marks of each lane are tessellated once per key and drawn as meshes at each pass
+//! with the same vertices, in the same order and with the same clip rects as the shapes they replace; the lane
+//! backgrounds, the axis, the cursor and the texts of the segments are drawn at each pass.
 
-use eframe::egui::{self, Color32, Pos2, Rangef, Rect, Sense, Stroke, Ui};
+use crate::ui::kept::Kept;
+use eframe::egui::epaint::{Mesh, TessellationOptions, Tessellator};
+use eframe::egui::{self, Color32, Pos2, Rangef, Rect, Sense, Shape, Stroke, Ui};
+use std::sync::Arc;
 
 /// Height of one lane, in points.
 pub const ROW: f32 = 18.0;
@@ -210,20 +218,362 @@ pub fn text_ground(fill: Fill, lane: Color32) -> Color32 {
     }
 }
 
-/// Diagonal hatch lines over `rect`.
+/// Diagonal hatch lines over `rect`, clipped to it.
 pub fn hatch(painter: &egui::Painter, rect: Rect, colour: Color32) {
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    for line in hatch_lines(rect, colour) {
+        painter.add(line);
+    }
+}
+
+/// The lines of a hatch over `rect`, [`HATCH`] points apart, before the clipping to `rect` ([`hatch`]).
+fn hatch_lines(rect: Rect, colour: Color32) -> impl Iterator<Item = Shape> {
     let stroke = Stroke::new(1.0, colour);
-    let mut x = rect.left() - rect.height();
-    while x < rect.right() {
-        painter.line_segment(
-            [
-                Pos2::new(x, rect.bottom()),
-                Pos2::new(x + rect.height(), rect.top()),
-            ],
-            stroke,
+    std::iter::successors(Some(rect.left() - rect.height()), |x| Some(x + HATCH))
+        .take_while(move |x| *x < rect.right())
+        .map(move |x| {
+            Shape::line_segment(
+                [
+                    Pos2::new(x, rect.bottom()),
+                    Pos2::new(x + rect.height(), rect.top()),
+                ],
+                stroke,
+            )
+        })
+}
+
+/// What receives the parts of a lane in the order the plot paints them ([`lane_parts`], item 312): the plot's
+/// painter ([`Painted`]), or the tessellation kept between passes ([`Tessellating`]).
+trait Parts {
+    /// A shape painted with the plot's clip rect.
+    fn shape(&mut self, shape: Shape);
+    /// The lines of a hatch, painted with a clip rect of their own, `clip`: the segment's within the plot's.
+    fn hatch(&mut self, clip: Rect, lines: impl Iterator<Item = Shape>);
+    /// The segment `segment` of the lane, wide enough for its text in `rect`, which is laid out at each pass (a
+    /// text's tessellation points into the font atlas, which can change between passes).
+    fn text(&mut self, segment: usize, rect: Rect);
+}
+
+/// The row of lane `i` in the plot `rect`: under the axis, a point inside the lane's height at the top and bottom.
+fn row_of(rect: Rect, i: usize) -> Rect {
+    let top = rect.top() + AXIS + ROW * i as f32;
+    Rect::from_min_max(
+        Pos2::new(rect.left(), top + 1.0),
+        Pos2::new(rect.right(), top + ROW - 1.0),
+    )
+}
+
+/// Gives `out` the parts of `lane` in its row `row` of a plot over `range` on `x` (item 312): what the plot paints of
+/// the lane after its background, in the order it paints it. `clip` is the plot's clip rect, and `ink` the theme's
+/// text and weak text colours, which draw the outlines and the marks.
+fn lane_parts(
+    lane: &Lane,
+    row: Rect,
+    (range, x): ((i64, i64), Rangef),
+    clip: Rect,
+    (text, weak): (Color32, Color32),
+    out: &mut impl Parts,
+) {
+    for (segment, s) in lane.segments.iter().enumerate() {
+        let (a, b) = (
+            x_of(s.from, range, x).max(x.min),
+            x_of(s.to, range, x).min(x.max),
         );
-        x += HATCH;
+        if b <= a {
+            continue;
+        }
+        // At least one point wide, so that a one-second run in a day stays visible.
+        let r = Rect::from_min_max(
+            Pos2::new(a, row.top()),
+            Pos2::new(b.max(a + 1.0), row.bottom()),
+        );
+        match s.fill {
+            Fill::Solid(c) => out.shape(Shape::rect_filled(r, 0.0, c)),
+            Fill::Hatched(c) => {
+                out.shape(Shape::rect_filled(r, 0.0, c.gamma_multiply(0.25)));
+                out.hatch(r.intersect(clip), hatch_lines(r, c));
+            }
+        }
+        // A segment of a few points holds no text: it is not laid out (item 298: thousands of one-second runs over
+        // hours are as many texts to measure at every frame).
+        if s.text.is_some() && r.width() > TEXT_ROOM_MIN {
+            out.text(segment, r);
+        }
+    }
+    for &(a, b) in &lane.outlines {
+        let (a, b) = (x_of(a, range, x).max(x.min), x_of(b, range, x).min(x.max));
+        if b > a {
+            out.shape(Shape::rect_stroke(
+                Rect::from_min_max(
+                    Pos2::new(a, row.top()),
+                    Pos2::new(b.max(a + 2.0), row.bottom()),
+                ),
+                0.0,
+                Stroke::new(1.5, text),
+                egui::StrokeKind::Inside,
+            ));
+        }
+    }
+    for m in &lane.marks {
+        let at = x_of(m.at, range, x);
+        if !(x.min..=x.max).contains(&at) {
+            continue;
+        }
+        out.shape(Shape::convex_polygon(
+            vec![
+                Pos2::new(at, row.top() + MARK),
+                Pos2::new(at - MARK / 2.0, row.top()),
+                Pos2::new(at + MARK / 2.0, row.top()),
+            ],
+            text,
+            Stroke::NONE,
+        ));
+        out.shape(Shape::line_segment(
+            [Pos2::new(at, row.top()), Pos2::new(at, row.bottom())],
+            Stroke::new(1.0, weak),
+        ));
+    }
+}
+
+/// The text of `segment` in its rect `r` when it fits with 3 points either side: black or white against a solid
+/// fill, the theme's text colour on a plate of the lane's background over a hatch (BC-230).
+fn segment_text(
+    painter: &egui::Painter,
+    segment: Option<&Segment>,
+    r: Rect,
+    font: &egui::FontId,
+    visuals: &egui::Visuals,
+) {
+    let Some((text, fill)) = segment.and_then(|s| Some((s.text.as_ref()?, s.fill))) else {
+        return;
+    };
+    let text_colour = visuals.text_color();
+    let ink = ink(fill, text_colour, visuals.extreme_bg_color);
+    let galley = painter.layout_no_wrap(text.clone(), font.clone(), ink);
+    if galley.size().x + 6.0 < r.width() {
+        let at = Pos2::new(r.left() + 3.0, r.center().y - galley.size().y / 2.0);
+        if let Fill::Hatched(_) = fill {
+            painter.rect_filled(
+                Rect::from_min_size(at, galley.size()).expand(1.0),
+                2.0,
+                text_ground(fill, visuals.extreme_bg_color),
+            );
+        }
+        painter.galley(at, galley, text_colour);
+    }
+}
+
+/// Paints the parts of `lane` as they come, shape by shape: the plot without a kept tessellation.
+struct Painted<'a> {
+    painter: &'a egui::Painter,
+    lane: &'a Lane,
+    font: &'a egui::FontId,
+    visuals: &'a egui::Visuals,
+}
+
+impl Parts for Painted<'_> {
+    fn shape(&mut self, shape: Shape) {
+        self.painter.add(shape);
+    }
+
+    fn hatch(&mut self, clip: Rect, lines: impl Iterator<Item = Shape>) {
+        let painter = self.painter.with_clip_rect(clip);
+        for line in lines {
+            painter.add(line);
+        }
+    }
+
+    fn text(&mut self, segment: usize, rect: Rect) {
+        segment_text(
+            self.painter,
+            self.lane.segments.get(segment),
+            rect,
+            self.font,
+            self.visuals,
+        );
+    }
+}
+
+/// A part of a lane's tessellation, in the order the plot paints it: the shapes painted with the plot's clip rect,
+/// the lines of a hatch with their own clip rect, or a segment whose text is painted at each pass ([`Parts`]).
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    Plot(Arc<Mesh>),
+    Hatch(Rect, Arc<Mesh>),
+    Text { segment: usize, rect: Rect },
+}
+
+/// Tessellates the parts of a lane as they come ([`Parts`]), each with the clip rect it is painted with, as the
+/// window tessellates the shapes they replace.
+struct Tessellating<'a> {
+    tessellator: &'a mut Tessellator,
+    /// The plot's clip rect.
+    clip: Rect,
+    /// The mesh of the shapes since the last hatch or text, and how many shapes went into it.
+    mesh: Mesh,
+    shapes: usize,
+    parts: Vec<Part>,
+}
+
+/// `mesh`, kept for many passes: without the room left over from the growth of its vectors.
+fn kept_mesh(mut mesh: Mesh) -> Arc<Mesh> {
+    mesh.vertices.shrink_to_fit();
+    mesh.indices.shrink_to_fit();
+    Arc::new(mesh)
+}
+
+impl Tessellating<'_> {
+    /// Ends the mesh of the plot's shapes when a shape went into it, whether or not the tessellator left it out: each
+    /// shape painted starts the window's primitive of its clip rect, so the parts keep the window's primitives.
+    fn end_mesh(&mut self) {
+        if self.shapes > 0 {
+            self.shapes = 0;
+            let mesh = kept_mesh(std::mem::take(&mut self.mesh));
+            self.parts.push(Part::Plot(mesh));
+        }
+    }
+
+    /// The lane's parts.
+    fn parts(mut self) -> Vec<Part> {
+        self.end_mesh();
+        self.parts
+    }
+}
+
+impl Parts for Tessellating<'_> {
+    fn shape(&mut self, shape: Shape) {
+        self.tessellator.set_clip_rect(self.clip);
+        self.tessellator.tessellate_shape(shape, &mut self.mesh);
+        self.shapes += 1;
+    }
+
+    fn hatch(&mut self, clip: Rect, lines: impl Iterator<Item = Shape>) {
+        self.end_mesh();
+        self.tessellator.set_clip_rect(clip);
+        let mut mesh = Mesh::default();
+        let mut any = false;
+        for line in lines {
+            self.tessellator.tessellate_shape(line, &mut mesh);
+            any = true;
+        }
+        if any {
+            self.parts.push(Part::Hatch(clip, kept_mesh(mesh)));
+        }
+    }
+
+    fn text(&mut self, segment: usize, rect: Rect) {
+        self.end_mesh();
+        self.parts.push(Part::Text { segment, rect });
+    }
+}
+
+/// What the tessellation of the lanes depends on beside the lanes themselves (BC-2976): the plot's rect (the rows
+/// and the x of each time), its clip rect (each hatch's clip rect, and what the tessellator leaves out), the range
+/// drawn, the pixels per point and the tessellation options (rounding to pixels, feathering), and the theme's text
+/// and weak text colours (the outlines and the marks).
+#[derive(Debug, Clone, PartialEq)]
+struct Geometry {
+    rect: Rect,
+    clip: Rect,
+    range: (i64, i64),
+    pixels_per_point: f32,
+    options: TessellationOptions,
+    ink: (Color32, Color32),
+}
+
+/// The parts of each lane ([`Part`]): a lane is one mesh, cut after each hatch, whose lines are a mesh of their own
+/// (they keep their clip rect), and after each segment wide enough for a text, which is painted between the two
+/// meshes at each pass.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Drawing {
+    lanes: Vec<Vec<Part>>,
+}
+
+impl Drawing {
+    /// The parts of `lanes` drawn with `g`, tessellated as the window tessellates the shapes they replace: with the
+    /// same pixels per point and options, each part with the clip rect it is painted with. Rects, lines and polygons
+    /// read neither the font atlas's size nor its prepared discs.
+    fn of(lanes: &[Lane], g: &Geometry) -> Drawing {
+        let mut tessellator = Tessellator::new(g.pixels_per_point, g.options, [1, 1], Vec::new());
+        let mut drawn = Vec::with_capacity(lanes.len());
+        for (i, lane) in lanes.iter().enumerate() {
+            let mut out = Tessellating {
+                tessellator: &mut tessellator,
+                clip: g.clip,
+                mesh: Mesh::default(),
+                shapes: 0,
+                parts: Vec::new(),
+            };
+            lane_parts(
+                lane,
+                row_of(g.rect, i),
+                (g.range, g.rect.x_range()),
+                g.clip,
+                g.ink,
+                &mut out,
+            );
+            drawn.push(out.parts());
+        }
+        Drawing { lanes: drawn }
+    }
+
+    /// The meshes of the drawing, lane by lane (tests).
+    #[cfg(test)]
+    pub(crate) fn meshes(&self) -> Vec<usize> {
+        self.lanes
+            .iter()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| matches!(p, Part::Plot(_) | Part::Hatch(..)))
+                    .count()
+            })
+            .collect()
+    }
+}
+
+/// The drawing of a page's lanes kept between passes (item 312, BC-175): each lane's segments, hatches, outlines and
+/// marks tessellated once per key of the caller `K`, which names what the lanes are built from (Bottlenecks: the
+/// revision of its answer and its options), and [`Geometry`], then drawn at each pass as meshes. Before, each pass
+/// added and tessellated a shape per segment (with Details on, about 19 000 over an answer of 4 096 runs).
+///
+/// Bound: one drawing, replaced at each new key or geometry; its size follows the shapes of the lanes drawn: over
+/// Bottlenecks' largest answer (4 096 runs at 6 h, Details on, 1 280 x 900 points) about 150 000 vertices and
+/// 5.4 MB.
+#[derive(Debug)]
+pub struct KeptDrawing<K> {
+    kept: Kept<(K, Geometry), Arc<Drawing>>,
+}
+
+impl<K> Default for KeptDrawing<K> {
+    fn default() -> Self {
+        KeptDrawing {
+            kept: Kept::default(),
+        }
+    }
+}
+
+impl<K: Clone> Clone for KeptDrawing<K> {
+    fn clone(&self) -> Self {
+        KeptDrawing {
+            kept: self.kept.clone(),
+        }
+    }
+}
+
+impl<K: Clone + PartialEq> KeptDrawing<K> {
+    /// The drawing of `lanes` with `geometry`: the kept one while `key` and `geometry` are those it was made for.
+    fn get(&self, key: &K, geometry: Geometry, lanes: &[Lane]) -> Arc<Drawing> {
+        let made = geometry.clone();
+        self.kept.get((key.clone(), geometry), || {
+            Arc::new(Drawing::of(lanes, &made))
+        })
+    }
+
+    /// The drawing kept now, whatever its key (tests).
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> Option<Arc<Drawing>> {
+        self.kept.kept()
     }
 }
 
@@ -308,8 +658,16 @@ pub fn names_width(ui: &Ui, names: &[&str]) -> f32 {
 }
 
 /// Draws `lanes` over `view` with the full available width: a column of lane names, each a label node (elided to
-/// the column, whole on hover, LUI-30), and the plot, one AccessKit node named `name` with the value `value`.
-pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -> Output {
+/// the column, whole on hover, LUI-30), and the plot, one AccessKit node named `name` with the value `value`. With
+/// `kept`, the lanes are drawn from the tessellation kept in `kept.0` under the key `kept.1`, which changes whenever
+/// `lanes` do (item 312, [`KeptDrawing`]).
+pub fn show<K: Clone + PartialEq>(
+    ui: &mut Ui,
+    (name, value): (&str, &str),
+    lanes: &[Lane],
+    view: &View,
+    kept: Option<(&KeptDrawing<K>, &K)>,
+) -> Output {
     let font = font();
     let label = label_width(ui, lanes, ui.available_width(), &font);
     ui.horizontal_top(|ui| {
@@ -322,7 +680,7 @@ pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -
             }
         });
         let width = ui.available_width();
-        plot(ui, (name, value), lanes, view, &font, (width, false))
+        plot(ui, (name, value), lanes, view, &font, (width, false), kept)
     })
     .inner
 }
@@ -360,7 +718,7 @@ pub fn show_at(
                 lane_name(ui, lane, names, &font);
             }
         });
-        plot(ui, (name, value), lanes, view, &font, (width, true))
+        plot::<()>(ui, (name, value), lanes, view, &font, (width, true), None)
     })
     .inner
 }
@@ -391,14 +749,16 @@ fn lane_name(ui: &mut Ui, lane: &Lane, width: f32, font: &egui::FontId) {
 }
 
 /// The plot of the lanes, `width` points wide: the axis (its labels centred on their marks when `centred`, after them
-/// otherwise), the segments, outlines and marks, and the cursor.
-fn plot(
+/// otherwise), the segments, outlines and marks (from the tessellation kept in `kept` under its key, when given), and
+/// the cursor.
+fn plot<K: Clone + PartialEq>(
     ui: &mut Ui,
     (name, value): (&str, &str),
     lanes: &[Lane],
     view: &View,
     font: &egui::FontId,
     (width, centred): (f32, bool),
+    kept: Option<(&KeptDrawing<K>, &K)>,
 ) -> Output {
     let height = AXIS + ROW * lanes.len() as f32;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
@@ -423,7 +783,6 @@ fn plot(
     }
     let range = (view.from, view.to.max(view.from + 1));
     let xr = rect.x_range();
-    let lane_top = |i: usize| rect.top() + AXIS + ROW * i as f32;
     let at_pos = |p: Pos2| {
         let lane = ((p.y - rect.top() - AXIS) / ROW).floor();
         let lane = (lane >= 0.0 && (lane as usize) < lanes.len()).then_some(lane as usize);
@@ -483,88 +842,60 @@ fn plot(
             painter.galley(Pos2::new(left, rect.top()), galley, text_colour);
         }
     }
+    let clip = painter.clip_rect();
+    let ink = (text_colour, weak);
+    // Item 312: the tessellation kept by the caller. A painter that fades what it paints (a disabled or fading ui,
+    // never these pages) draws the shapes one by one: egui would fade a copy of each kept mesh at each pass, after
+    // the tessellation instead of before it.
+    let drawing = kept
+        .filter(|_| painter.opacity() >= 1.0)
+        .map(|(slot, key)| {
+            let geometry = Geometry {
+                rect,
+                clip,
+                range,
+                pixels_per_point: painter.pixels_per_point(),
+                options: ui.ctx().tessellation_options(|o| *o),
+                ink,
+            };
+            slot.get(key, geometry, lanes)
+        });
     for (i, lane) in lanes.iter().enumerate() {
-        let top = lane_top(i);
-        let row = Rect::from_min_max(
-            Pos2::new(xr.min, top + 1.0),
-            Pos2::new(xr.max, top + ROW - 1.0),
-        );
+        let row = row_of(rect, i);
         painter.rect_filled(row, 0.0, visuals.extreme_bg_color);
-        for s in &lane.segments {
-            let (a, b) = (
-                x_of(s.from, range, xr).max(xr.min),
-                x_of(s.to, range, xr).min(xr.max),
-            );
-            if b <= a {
-                continue;
-            }
-            // At least one point wide, so that a one-second run in a day stays visible.
-            let r = Rect::from_min_max(
-                Pos2::new(a, row.top()),
-                Pos2::new(b.max(a + 1.0), row.bottom()),
-            );
-            match s.fill {
-                Fill::Solid(c) => {
-                    painter.rect_filled(r, 0.0, c);
-                }
-                Fill::Hatched(c) => {
-                    painter.rect_filled(r, 0.0, c.gamma_multiply(0.25));
-                    hatch(&painter, r, c);
-                }
-            }
-            // A segment of a few points holds no text: it is not laid out (item 298: thousands of one-second runs over
-            // hours are as many texts to measure at every frame).
-            if let Some(text) = s.text.as_ref().filter(|_| r.width() > TEXT_ROOM_MIN) {
-                let ink = ink(s.fill, text_colour, visuals.extreme_bg_color);
-                let galley = painter.layout_no_wrap(text.clone(), font.clone(), ink);
-                if galley.size().x + 6.0 < r.width() {
-                    let at = Pos2::new(r.left() + 3.0, r.center().y - galley.size().y / 2.0);
-                    if let Fill::Hatched(_) = s.fill {
-                        painter.rect_filled(
-                            Rect::from_min_size(at, galley.size()).expand(1.0),
-                            2.0,
-                            text_ground(s.fill, visuals.extreme_bg_color),
-                        );
+        match &drawing {
+            Some(drawing) => {
+                for part in drawing.lanes.get(i).into_iter().flatten() {
+                    match part {
+                        Part::Plot(mesh) => {
+                            painter.add(Shape::Mesh(Arc::clone(mesh)));
+                        }
+                        Part::Hatch(clip, mesh) => {
+                            painter
+                                .with_clip_rect(*clip)
+                                .add(Shape::Mesh(Arc::clone(mesh)));
+                        }
+                        Part::Text { segment, rect } => {
+                            segment_text(
+                                &painter,
+                                lane.segments.get(*segment),
+                                *rect,
+                                font,
+                                visuals,
+                            );
+                        }
                     }
-                    painter.galley(at, galley, text_colour);
                 }
             }
-        }
-        for &(a, b) in &lane.outlines {
-            let (a, b) = (
-                x_of(a, range, xr).max(xr.min),
-                x_of(b, range, xr).min(xr.max),
-            );
-            if b > a {
-                painter.rect_stroke(
-                    Rect::from_min_max(
-                        Pos2::new(a, row.top()),
-                        Pos2::new(b.max(a + 2.0), row.bottom()),
-                    ),
-                    0.0,
-                    Stroke::new(1.5, text_colour),
-                    egui::StrokeKind::Inside,
-                );
+            None => {
+                let mut out = Painted {
+                    painter: &painter,
+                    lane,
+                    font,
+                    visuals,
+                };
+                lane_parts(lane, row, (range, xr), clip, ink, &mut out);
             }
-        }
-        for m in &lane.marks {
-            let x = x_of(m.at, range, xr);
-            if !(xr.min..=xr.max).contains(&x) {
-                continue;
-            }
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(x, row.top() + MARK),
-                    Pos2::new(x - MARK / 2.0, row.top()),
-                    Pos2::new(x + MARK / 2.0, row.top()),
-                ],
-                text_colour,
-                Stroke::NONE,
-            ));
-            painter.line_segment(
-                [Pos2::new(x, row.top()), Pos2::new(x, row.bottom())],
-                Stroke::new(1.0, weak),
-            );
         }
     }
     if let Some(c) = view.cursor {
@@ -600,6 +931,9 @@ fn contrast(fill: Color32) -> Color32 {
         Color32::WHITE
     }
 }
+
+#[cfg(test)]
+mod drawn_tests;
 
 #[cfg(test)]
 mod tests {

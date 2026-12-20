@@ -557,6 +557,8 @@ pub struct TimelineState {
     read: Option<u64>,
     /// What a pass draws from the answer, kept under its [`BuiltKey`] (P-F21 of the 0.2.4 audit).
     built: Kept<BuiltKey, Arc<Built>>,
+    /// The tessellation of the lanes of `built`, kept under the same key and the plot's geometry (item 312).
+    drawn: lanes::KeptDrawing<BuiltKey>,
     /// The second last explained (asked, or found past the raw retention), whatever its answer: the selected second
     /// of the shared time context is explained when it is another (item 297).
     explained: Option<Timestamp>,
@@ -2515,14 +2517,10 @@ fn build(
     }
 }
 
-/// What the page builds from its answer, kept: built again only when an input of its [`BuiltKey`] changed; `None`
-/// without an answer.
-fn kept_build(app: &App, c: &Colours, size: StripSize) -> Option<Arc<Built>> {
-    let Some(Ok(reply)) = &*app.timeline.data else {
-        return None;
-    };
+/// The key of what the page builds from its answer with the colours `c` and the strip size `size`.
+fn built_key(app: &App, c: &Colours, size: StripSize) -> BuiltKey {
     let t = &app.timeline;
-    let key = BuiltKey {
+    BuiltKey {
         answer: t.data.revision(),
         scores: t.score_lanes.data.revision(),
         model: app.model.device_names_key(),
@@ -2531,8 +2529,17 @@ fn kept_build(app: &App, c: &Colours, size: StripSize) -> Option<Arc<Built>> {
         size,
         profile: app.profile.clone(),
         colours: c.clone(),
+    }
+}
+
+/// What the page builds from its answer, kept: built again only when an input of its [`BuiltKey`] changed; `None`
+/// without an answer.
+fn kept_build(app: &App, c: &Colours, size: StripSize) -> Option<Arc<Built>> {
+    let Some(Ok(reply)) = &*app.timeline.data else {
+        return None;
     };
-    Some(t.built.get(key, || {
+    let t = &app.timeline;
+    Some(t.built.get(built_key(app, c, size), || {
         Arc::new(build(reply, t, &app.model.series, (&app.profile, c, size)))
     }))
 }
@@ -2589,7 +2596,15 @@ fn lanes_part(
     };
     let stopped = app.model.recording_stopped();
     let value = cursor_text(reply, selected, &p, &app.timeline.devices, stopped);
-    let out = lanes::show(ui, "Bottlenecks lanes", &value, lanes, &view);
+    // Item 312: the lanes' tessellation is kept under the key of the build they belong to (BC-175).
+    let drawn = built_key(app, &colours, size);
+    let out = lanes::show(
+        ui,
+        ("Bottlenecks lanes", &value),
+        lanes,
+        &view,
+        Some((&app.timeline.drawn, &drawn)),
+    );
     if let Some(t) = out.clicked_at {
         // A bin of any lane selects its first second.
         let at = strip_at(strips, t).map_or(t, |s| s.from.micros());
