@@ -818,18 +818,173 @@ pub fn card_row<R>(
     done
 }
 
+/// Whether a page may draw a card outside the view as its place only ([`card_columns`], [`card_or_place`]; item
+/// 509): while AccessKit is off and no widget has the keyboard focus (Tab moves it through the widgets laid out,
+/// those of cards outside the view included). AccessKit is on once an accessibility client (a screen reader,
+/// Accessibility Insights) asked for the tree, which egui then builds from every widget laid out; on Windows it stays
+/// on until the window closes (accesskit_winit 0.34 drops the deactivation), so every card is laid out from then on.
+/// Never in a pass egui will discard (`Context::will_discard`): every rectangle reads as hidden in it.
+pub fn may_place_hidden_cards(ui: &Ui) -> bool {
+    let accesskit = ui
+        .ctx()
+        .accesskit_node_builder(ui.unique_id(), |_| ())
+        .is_some();
+    !accesskit && !ui.ctx().will_discard() && ui.ctx().memory(|m| m.focused().is_none())
+}
+
+/// Where the width and height of a card laid out last are kept, by its title.
+fn card_extent_id(title: &str) -> egui::Id {
+    egui::Id::unique(("perfy-card-extent", title))
+}
+
+/// A card of a page's last pass ([`drawn_cards`]): its title, its rectangle and whether it was drawn as its place only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnCard {
+    pub title: String,
+    pub rect: egui::Rect,
+    pub placed: bool,
+}
+
+/// The cards of a page's last pass, in the order drawn, and the view they were drawn in (item 509).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnCards {
+    pub view: egui::Rect,
+    pub cards: Vec<DrawnCard>,
+}
+
+impl Default for DrawnCards {
+    fn default() -> Self {
+        DrawnCards {
+            view: egui::Rect::NOTHING,
+            cards: Vec::new(),
+        }
+    }
+}
+
+impl DrawnCards {
+    /// The titles of the cards drawn as their place only.
+    pub fn placed(&self) -> Vec<&str> {
+        self.cards
+            .iter()
+            .filter(|c| c.placed)
+            .map(|c| c.title.as_str())
+            .collect()
+    }
+
+    /// The rectangle of the card titled `title`.
+    pub fn rect(&self, title: &str) -> Option<egui::Rect> {
+        self.cards.iter().find(|c| c.title == title).map(|c| c.rect)
+    }
+}
+
+/// Where [`drawn_cards`] are kept.
+fn drawn_id() -> egui::Id {
+    egui::Id::unique("perfy-drawn-cards")
+}
+
+/// The cards that the last pass of the page that places cards drew, with their rectangles (item 509).
+pub fn drawn_cards(ctx: &egui::Context) -> DrawnCards {
+    ctx.data(|d| d.get_temp::<DrawnCards>(drawn_id()))
+        .unwrap_or_default()
+}
+
+/// Starts the record of [`drawn_cards`] of a pass in the view of `ui`: called once per pass by the page that places
+/// cards.
+pub fn begin_cards(ui: &Ui) {
+    let view = ui.clip_rect();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            drawn_id(),
+            DrawnCards {
+                view,
+                cards: Vec::new(),
+            },
+        );
+    });
+}
+
+/// Records the card titled `title` at `rect`, drawn as its place only when `placed`.
+fn note_card(ctx: &egui::Context, title: &str, rect: egui::Rect, placed: bool) {
+    ctx.data_mut(|d| {
+        let drawn: &mut DrawnCards = d.get_temp_mut_or_default(drawn_id());
+        drawn.cards.push(DrawnCard {
+            title: title.to_owned(),
+            rect,
+            placed,
+        });
+    });
+}
+
+/// The rectangle the card titled `title` takes at `origin`, `width` points wide, when `place` allows a card outside the
+/// view to be drawn as its place only and that rectangle, with the height it had when laid out last at this width,
+/// lies wholly outside `ui`'s clip rectangle (the view); `None` when the card must be laid out, also in a pass egui
+/// will discard.
+fn hidden_card_rect(
+    ui: &Ui,
+    title: &str,
+    origin: egui::Pos2,
+    width: f32,
+    place: bool,
+) -> Option<egui::Rect> {
+    if !place || ui.ctx().will_discard() {
+        return None;
+    }
+    let (w, h) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, f32)>(card_extent_id(title)))?;
+    let rect = egui::Rect::from_min_size(origin, egui::vec2(width, h));
+    (w == width && h.is_finite() && h >= 0.0 && !ui.clip_rect().intersects(rect)).then_some(rect)
+}
+
+/// Keeps the width and height of the card titled `title` as laid out in this pass, unless egui will discard the pass
+/// (its layout is done again in the next one).
+fn remember_card(ctx: &egui::Context, title: &str, rect: egui::Rect) {
+    if !ctx.will_discard() {
+        ctx.data_mut(|d| d.insert_temp(card_extent_id(title), (rect.width(), rect.height())));
+    }
+}
+
+/// A card ([`card`]) or, outside the view while `place` allows it ([`may_place_hidden_cards`]), only its place: a
+/// space as high as the card was when laid out last at this width, so that the page's height, the scroll bar and the
+/// scroll position are those of that layout (item 509; a card whose content changed while it was outside the view
+/// takes its new height when it comes into view). Returns what `add` gave (`None` for a card not laid out) and the
+/// card's rectangle.
+pub fn card_or_place<R>(
+    ui: &mut Ui,
+    title: &str,
+    place: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, egui::Rect) {
+    let origin = ui.available_rect_before_wrap().min;
+    let width = ui.available_width();
+    if let Some(rect) = hidden_card_rect(ui, title, origin, width, place) {
+        // One automatic id, as `ui.scope` takes: every widget after the card keeps its id whether it is laid out or not.
+        let (rect, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+        note_card(ui.ctx(), title, rect, true);
+        return (None, rect);
+    }
+    let response = ui.scope(|ui| card(ui, title, add));
+    let rect =
+        egui::Rect::from_min_size(origin, egui::vec2(width, response.response.rect.height()));
+    remember_card(ui.ctx(), title, rect);
+    note_card(ui.ctx(), title, response.response.rect, false);
+    (Some(response.inner), response.response.rect)
+}
+
 /// Draws one card for each of `titles` in `columns` equal columns of `ui`'s width (DEC-177 (3)): card `i` goes to
 /// column `i % columns`, so a card's column follows its place in the list, never the heights (a card does not move
 /// to the other column when a value changes its height); each column stacks its cards, every card as high as its
 /// content, with the item spacing between them, so that no gap opens beside a short card. `add(i, ui)` draws the
-/// content of card `i` under its heading. Returns what `add` gave and the response of each card's frame, a node
-/// named [`card_name`].
+/// content of card `i` under its heading. Card `i` outside the view, while `place(i)` allows it
+/// ([`may_place_hidden_cards`]), is only its place, as high as when it was laid out last (item 509). Returns what
+/// `add` gave (`None` for a card not laid out) and the response of each card's frame, a node named [`card_name`].
 pub fn card_columns<R>(
     ui: &mut Ui,
     titles: &[&str],
     columns: usize,
+    place: impl Fn(usize) -> bool,
     mut add: impl FnMut(usize, &mut Ui) -> R,
-) -> Vec<(R, Response)> {
+) -> Vec<(Option<R>, Response)> {
     let columns = columns.max(1);
     let gap = ui.spacing().item_spacing.x;
     let total = ui.available_width();
@@ -841,10 +996,22 @@ pub fn card_columns<R>(
         let c = i % columns;
         let top = bottoms.get(c).copied().unwrap_or(origin.y);
         let left = origin.x + c as f32 * (column + gap);
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(left, top),
-            egui::vec2(column, ui.available_height().max(0.0)),
-        );
+        let at = egui::pos2(left, top);
+        if let Some(rect) = hidden_card_rect(ui, title, at, column, place(i)) {
+            // The automatic id a laid-out card's column takes (`new_child`), so that every widget after the card keeps
+            // its id whether it is laid out or not (focus, presses and hovers follow widgets by id).
+            ui.skip_ahead_auto_ids(1);
+            let id = egui::Id::unique(("perfy-card-place", *title));
+            let response = ui.interact(rect, id, Sense::hover());
+            note_card(ui.ctx(), title, rect, true);
+            if let Some(b) = bottoms.get_mut(c) {
+                *b = rect.bottom() + ui.spacing().item_spacing.y.max(gap);
+            }
+            done.push((None, response));
+            continue;
+        }
+        let rect =
+            egui::Rect::from_min_size(at, egui::vec2(column, ui.available_height().max(0.0)));
         // BC-400: a column laid out top-down and left-aligned; the card still fills its column.
         let mut col = ui.new_child(
             egui::UiBuilder::new()
@@ -868,10 +1035,16 @@ pub fn card_columns<R>(
         let response = prepared.end(&mut col).interact(Sense::hover());
         let name = card_name(title);
         response.widget_info(|| WidgetInfo::labeled(Role::Unknown, true, &name));
+        remember_card(
+            ui.ctx(),
+            title,
+            egui::Rect::from_min_size(at, egui::vec2(column, response.rect.height())),
+        );
+        note_card(ui.ctx(), title, response.rect, false);
         if let Some(b) = bottoms.get_mut(c) {
             *b = response.rect.bottom() + ui.spacing().item_spacing.y.max(gap);
         }
-        done.push((result, response));
+        done.push((Some(result), response));
     }
     let bottom = bottoms.iter().copied().fold(origin.y, f32::max);
     ui.advance_cursor_after_rect(egui::Rect::from_min_max(
@@ -1133,5 +1306,142 @@ mod tests {
         assert_eq!(share_level(0.949), Level::Warn);
         assert_eq!(share_level(0.95), Level::Error);
         assert_eq!(Thresholds::of_limit(64.0).level(52.0), Level::Warn);
+    }
+
+    /// What the passes of [`card_columns`] over six cards in two columns gave.
+    #[derive(Default)]
+    struct Columns {
+        /// Whether a card outside the view may be only its place, and the content height of each card.
+        place: bool,
+        heights: [f32; 6],
+        /// Asks egui to discard the next pass before the cards, whose content is then `discarded_extra` taller.
+        discard_next: bool,
+        discarded_extra: f32,
+        /// Per pass: whether it was to be discarded, the cards laid out, each card's rectangle, the bottom of the
+        /// columns and the automatic id that follows them.
+        passes: Vec<ColumnsPass>,
+    }
+
+    struct ColumnsPass {
+        discarding: bool,
+        laid_out: Vec<usize>,
+        rects: Vec<egui::Rect>,
+        bottom: f32,
+        next_id: egui::Id,
+    }
+
+    /// A harness drawing six cards in two columns in a view 600 x 300 points.
+    fn columns_harness() -> egui_kittest::Harness<'static, Columns> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 300.0))
+            .build_ui_state(
+                |ui, s: &mut Columns| {
+                    let discarding = std::mem::take(&mut s.discard_next);
+                    if discarding {
+                        ui.ctx().request_discard("test");
+                    }
+                    let titles = ["A", "B", "C", "D", "E", "F"];
+                    let extra = if discarding { s.discarded_extra } else { 0.0 };
+                    let (place, heights) = (s.place, s.heights);
+                    let mut laid_out = Vec::new();
+                    let done = card_columns(
+                        ui,
+                        &titles,
+                        2,
+                        |_| place,
+                        |i, ui| {
+                            laid_out.push(i);
+                            ui.add_space(heights.get(i).copied().unwrap_or(0.0) + extra);
+                        },
+                    );
+                    s.passes.push(ColumnsPass {
+                        discarding,
+                        laid_out,
+                        rects: done.iter().map(|(_, r)| r.rect).collect(),
+                        bottom: ui.min_rect().bottom(),
+                        next_id: ui.next_auto_id(),
+                    });
+                },
+                Columns {
+                    heights: [120.0, 80.0, 150.0, 90.0, 200.0, 60.0],
+                    ..Columns::default()
+                },
+            )
+    }
+
+    /// The last pass a harness of [`columns_harness`] ran.
+    fn last_pass<'a>(h: &'a egui_kittest::Harness<'static, Columns>) -> &'a ColumnsPass {
+        h.state().passes.last().unwrap_or_else(|| panic!("a pass"))
+    }
+
+    /// Item 509: in a view 300 points high, the cards below it are only their place when `place` allows it, each as
+    /// high as when it was laid out last, so that every card keeps its rectangle and the columns their height; a card
+    /// whose column changes width, or one coming into view, is laid out again. Every widget after the cards keeps its
+    /// automatic id whether they are placed or not (BC-3342).
+    #[test]
+    fn a_card_outside_the_view_keeps_its_place() {
+        let mut h = columns_harness();
+        h.run();
+        let (rects, bottom, next_id) = {
+            let p = last_pass(&h);
+            assert_eq!(p.laid_out, [0, 1, 2, 3, 4, 5]);
+            (p.rects.clone(), p.bottom, p.next_id)
+        };
+        let in_view: Vec<usize> = (0..6).filter(|i| rects[*i].top() < 300.0).collect();
+        assert!(in_view.len() < 6, "a card below the view: {rects:?}");
+        h.state_mut().place = true;
+        h.run();
+        let p = last_pass(&h);
+        assert_eq!(p.laid_out, in_view);
+        assert_eq!(p.rects, rects);
+        assert_eq!(p.bottom, bottom);
+        assert_eq!(p.next_id, next_id, "the ids after the cards");
+        // Another height of a card while it is out of view: its place keeps the height it had when laid out.
+        let hidden = (0..6).find(|i| !in_view.contains(i)).unwrap_or(5);
+        h.state_mut().heights[hidden] = 400.0;
+        h.run();
+        assert_eq!(last_pass(&h).rects, rects);
+        // A narrower window: every card is laid out again at its new width.
+        h.set_size(egui::vec2(500.0, 300.0));
+        h.run();
+        assert_eq!(last_pass(&h).laid_out, [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// Item 509: in a pass egui will discard, every rectangle reads as hidden: no card is placed in it, and the heights
+    /// laid out in it are not kept, so that the cards placed in the next pass keep the heights of the last pass
+    /// drawn.
+    #[test]
+    fn a_pass_to_be_discarded_places_no_card_and_keeps_no_height() {
+        let mut h = columns_harness();
+        h.run();
+        let rects = last_pass(&h).rects.clone();
+        h.state_mut().place = true;
+        h.run();
+        let in_view = last_pass(&h).laid_out.clone();
+        assert!(in_view.len() < 6, "{in_view:?}");
+        let state = h.state_mut();
+        state.passes.clear();
+        state.discard_next = true;
+        state.discarded_extra = 100.0;
+        h.step();
+        let passes = &h.state().passes;
+        let discarded = passes
+            .iter()
+            .find(|p| p.discarding)
+            .unwrap_or_else(|| panic!("a discarded pass"));
+        assert_eq!(
+            discarded.laid_out,
+            [0, 1, 2, 3, 4, 5],
+            "nothing placed in it"
+        );
+        let drawn = passes
+            .iter()
+            .rfind(|p| !p.discarding)
+            .unwrap_or_else(|| panic!("the pass drawn"));
+        assert_eq!(drawn.laid_out, in_view);
+        assert_eq!(
+            drawn.rects, rects,
+            "the heights laid out in the discarded pass were not kept"
+        );
     }
 }

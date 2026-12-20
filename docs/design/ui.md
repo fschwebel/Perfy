@@ -2445,6 +2445,39 @@ repeated local hour visible.
 - eframe's `accesskit` feature exposes the UI to Windows UI Automation. Rule: every widget and every displayed value
   has an accessible label. AccessKit does not expose plot contents, so each plot also carries a text summary (series,
   range, last/min/max) (proposed), and the Components and Compare pages show key values as labelled text.
+- AccessKit is on from the moment an accessibility client (a screen reader, Accessibility Insights, any UI
+  Automation client) asks for the tree (eframe's `InitialTreeRequested`), and on Windows it stays on until the window
+  closes: accesskit_winit 0.34 drops the deactivation handler, so eframe's `AccessibilityDeactivated` never comes. The
+  test harness keeps it on. While it is off and no widget has the keyboard focus, Now draws a card that lies wholly
+  outside the view as its place only, as high as the card was when laid out last at that width
+  (`widgets::may_place_hidden_cards`, `card_columns`, `card_or_place`; item 509), so that the page keeps its height,
+  its scroll bar and its scroll position:
+  - every card is laid out again in the first pass after what shapes the cards changed (`now::CardsShape`: the
+    catalogue, the status, the inventory, the drives' numbers, the records, the connection, the first data), and at
+    least every 5 s (`CARDS_LAID_OUT_EVERY_US`), so that a place follows the cards' contents (rows that come with the
+    data, a capture that stops, a drive that goes idle) within 5 s; a card whose contents changed since takes its new
+    height when it comes into view. Not at every second of data: egui drops the shaped texts of a card not laid out in
+    a pass, and laying every card out again shapes them all anew (1.3 ms for the gallery's desktop);
+  - every card is laid out in the pass in which a tile asks to scroll to its card: egui computes the scroll's target
+    once, from the card's place as laid out in that pass;
+  - the page's last card (Processes, with Open Task Manager) is always laid out: with nothing focused, Shift+Tab gives
+    the focus to the last widget laid out in the pass before (egui 0.37), which is then the same as without placing;
+  - a place takes the automatic id a laid-out card takes, so that every widget after it keeps its id (focus, presses
+    and hovers follow widgets by id);
+  - nothing is placed, and no height kept, in a pass egui will discard (every rectangle reads as hidden in it).
+
+  With AccessKit on, or once Tab gave a widget the focus, every card is laid out, so that a screen reader finds every
+  value and Tab reaches every button. So the gain of placing applies only in a session where no accessibility client
+  asked for the tree, and only to the cards outside the view: at the top of the page in a window 900 points high, 6 of
+  the 8 cards of the gallery's desktop; scrolled down, or in a taller window, more cards are laid out. Measured with
+  `ui_pass_cost` as the window draws it with no accessibility client (release, 176 series, 1280 x 900 points, at the
+  top of the page, median of 5 runs under other builds' load, 2026-12-20): the first pass of a second of data 2.87 ms
+  before item 509, 2.72 ms with the kept tiles alone and 1.78 ms with the cards placed; a pass with nothing new to show
+  2.27, 1.80 and 0.95 ms. Every 5 s, and after a change of what shapes the cards, the pass that lays every card out
+  again costs about 1.3 ms more. Through the test harness (AccessKit on, every card laid out) the first pass does not
+  change (4.42 and 3.81 ms, within the load's noise) and a pass with nothing new goes from 3.61 to 2.59 ms. Tests:
+  `ui_now_pass`, `widgets::tests::a_card_outside_the_view_keeps_its_place`,
+  `widgets::tests::a_pass_to_be_discarded_places_no_card_and_keeps_no_height`.
 - Tests use `egui_kittest` with `default-features = false` (no `wgpu`, `snapshot` or `eframe` features). They find
   widgets through AccessKit queries (`get_by_label` and similar) and step the UI with the harness.
 - Harness defaults: dark and light runs; fixed window size and scale (1 pixel per point); bundled fonts only; fixed

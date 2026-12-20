@@ -324,6 +324,17 @@ pub fn repaint_delay(live_data_arrived: bool) -> std::time::Duration {
     }
 }
 
+/// Where the size of the page's content as laid out in the last pass is kept.
+fn page_size_id() -> egui::Id {
+    egui::Id::unique("perfy-page-size")
+}
+
+/// The size of the page's content (what its scroll bar spans) as laid out in the last pass; `None` before one. A
+/// card drawn as its place only keeps it (item 509).
+pub fn page_content_size(ctx: &egui::Context) -> Option<egui::Vec2> {
+    ctx.data(|d| d.get_temp(page_size_id()))
+}
+
 /// The countdown text of the disconnected banner, rounded up to whole seconds.
 fn next_attempt_text(retry_in: std::time::Duration) -> String {
     if retry_in.is_zero() {
@@ -1459,7 +1470,7 @@ impl App {
                 }
                 let opacity = self.page_opacity();
                 // PA-01, BC-373: one scroll state per page, so that a page opens at its own offset, not the last page's.
-                egui::ScrollArea::vertical()
+                let page = egui::ScrollArea::vertical()
                     .id_salt(("page", self.page.title()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1469,6 +1480,8 @@ impl App {
                         widgets::clear_of_scroll_bar(ui);
                         self.draw_page(ui);
                     });
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(page_size_id(), page.content_size));
             });
         // A refresh no page took lapses with the frame.
         self.page_refresh = false;

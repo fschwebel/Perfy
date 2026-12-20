@@ -35,6 +35,11 @@ pub(super) fn scroll_target() -> egui::Id {
     egui::Id::unique("perfy-now-scroll-to")
 }
 
+/// Whether a tile click asked Now to scroll to a card that it has not scrolled to yet.
+pub(super) fn scroll_pending(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Domain>(scroll_target()).is_some())
+}
+
 /// The six tiles and the card each one leads to.
 pub fn tiles(model: &Model, profile: &FormatProfile) -> Vec<(Domain, Tile)> {
     let mut all = vec![

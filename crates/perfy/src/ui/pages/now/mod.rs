@@ -236,14 +236,44 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // forms, and `card_columns` clips one that still does not at its column's edge.
     let n = per_row(ui.available_width());
     let paired: Vec<Domain> = PAIRED.into_iter().filter(|d| shown(model, *d)).collect();
+    let processes = shown(model, Domain::Process);
+    let board_shown = shown(model, Domain::Board) || shown(model, Domain::Cooling);
+    // Item 509: while AccessKit is off and nothing has the keyboard focus, a card outside the view is only its place,
+    // as high as when it was laid out last; the strip above is always drawn. Every card is laid out again in the first
+    // pass after what shapes the cards changed (`CardsShape`: the catalogue, the status, the inventory, the
+    // connection, the first data) and at least every `CARDS_LAID_OUT_EVERY_US`, so that a place follows the cards'
+    // contents (rows that appear with values, a drive that goes idle) within that time, and in the pass in which a
+    // tile asks to scroll to its card, so that the scroll's target, which egui computes once, is the card's place as
+    // laid out. Not at every second of data: egui drops the shaped texts of a card not laid out in a pass, and laying
+    // every card out again shapes them all anew (1.3 ms on the gallery's desktop). The page's last card is always laid
+    // out: with no focus, Shift+Tab gives the focus to the last widget laid out in the pass before (egui 0.37), Open
+    // Task Manager as without placing.
+    let shape = CardsShape::of(model);
+    let now: i64 = model.now().map_or(0, perfy_model::time::Timestamp::micros);
+    let laid_out: Option<(CardsShape, i64)> = ui.ctx().data(|d| d.get_temp(cards_laid_out_id()));
+    let recent = laid_out.is_some_and(|(s, at)| {
+        s == shape && (0..CARDS_LAID_OUT_EVERY_US).contains(&now.saturating_sub(at))
+    });
+    let place = widgets::may_place_hidden_cards(ui) && !strip::scroll_pending(ui.ctx()) && recent;
+    widgets::begin_cards(ui);
     // DEC-177 (3): the cards in `n` columns by their place in the priority order, each column stacked without the
     // gap a row of equal heights left beside a short card.
     let titles: Vec<&str> = paired.iter().map(|d| d.title()).collect();
-    let cards = widgets::card_columns(ui, &titles, n, |i, ui| {
-        if let Some(domain) = paired.get(i) {
-            section_content(ui, model, profile, *domain);
-        }
-    });
+    let last_paired = paired
+        .len()
+        .checked_sub(1)
+        .filter(|_| !processes && !board_shown);
+    let cards = widgets::card_columns(
+        ui,
+        &titles,
+        n,
+        |i| place && Some(i) != last_paired,
+        |i, ui| {
+            if let Some(domain) = paired.get(i) {
+                section_content(ui, model, profile, *domain);
+            }
+        },
+    );
     for (domain, (_, response)) in paired.iter().zip(&cards) {
         scroll_if_target(ui, response.rect, *domain);
     }
@@ -252,10 +282,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     if ai::show(ui, model, profile) {
         ui.add_space(8.0);
     }
-    if shown(model, Domain::Board) || shown(model, Domain::Cooling) {
+    if board_shown {
         // The board card's two inner columns are its own wide form: they never change the page's columns.
         let board = widgets::WideForm::new(("perfy-now-wide-form", "board"));
-        widgets::card(ui, BOARD_AND_COOLER, |ui| {
+        widgets::card_or_place(ui, BOARD_AND_COOLER, place && processes, |ui| {
             let two = n > 1 && board.fits(ui);
             let offered = ui.available_width();
             cards::board_and_cooler(ui, model, profile, two);
@@ -265,11 +295,49 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         });
         ui.add_space(8.0);
     }
-    if shown(model, Domain::Process)
-        && processes_section(ui, model, profile, app.task_manager_note.as_deref())
-    {
+    // Every card was laid out in this pass: their places are those of this shape and this time (not in a pass egui
+    // discards, whose heights are not kept).
+    if !place && !ui.ctx().will_discard() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(cards_laid_out_id(), (shape, now)));
+    }
+    if processes && processes_section(ui, model, profile, app.task_manager_note.as_deref()) {
         app.open_task_manager();
     }
+}
+
+/// How long the places of Now's cards outside the view may go without every card laid out again, µs (item 509): a
+/// card's height follows its contents within this time.
+pub const CARDS_LAID_OUT_EVERY_US: i64 = 5_000_000;
+
+/// What shapes Now's cards beyond their values (item 509): the catalogue, the status, the inventory, the drives'
+/// numbers and the tiles' records (their revisions), the connection's state, the wait for the replayed ring, the
+/// connection's first seconds and whether any data arrived. A change lays every card out again at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardsShape {
+    revisions: [u64; 5],
+    connection: [bool; 5],
+}
+
+impl CardsShape {
+    fn of(model: &Model) -> CardsShape {
+        let r = model.revisions();
+        CardsShape {
+            revisions: [r.series, r.status, r.inventory, r.drive_numbers, r.records],
+            connection: [
+                model.is_connected(),
+                model.live_values_shown(),
+                model.waiting_for_data(),
+                crate::ui::tone::starting(model),
+                model.latest_tick.is_some(),
+            ],
+        }
+    }
+}
+
+/// Where Now keeps the shape and the time (µs) for which every card was last laid out (item 509).
+fn cards_laid_out_id() -> egui::Id {
+    egui::Id::unique("perfy-now-cards-laid-out")
 }
 
 /// Time without a sample after which the empty state says so (UIR-18).
@@ -385,33 +453,28 @@ pub const OPEN_TASK_MANAGER: &str = "Open Task Manager";
 pub const TASK_MANAGER_NOTE: &str = "Task Manager";
 
 /// The Processes card on its own, full width, with [`OPEN_TASK_MANAGER`] at its foot and `note` (why the last
-/// click opened nothing) under it; scrolled to when its summary tile was clicked. Returns whether the button was
-/// clicked.
+/// click opened nothing) under it; scrolled to when its summary tile was clicked. The page's last card: always laid
+/// out (item 509). Returns whether the button was clicked.
 fn processes_section(
     ui: &mut egui::Ui,
     model: &Model,
     profile: &FormatProfile,
     note: Option<&str>,
 ) -> bool {
-    let mut clicked = false;
-    let rect = ui
-        .scope(|ui| {
-            widgets::card(ui, Domain::Process.title(), |ui| {
-                section_content(ui, model, profile, Domain::Process);
-                ui.add_space(6.0);
-                clicked = ui
-                    .button(OPEN_TASK_MANAGER)
-                    .on_hover_text("Every process and its details, in Windows Task Manager")
-                    .clicked();
-                if let Some(note) = note {
-                    widgets::named_value(ui, TASK_MANAGER_NOTE, note, false);
-                }
-            });
-        })
-        .response
-        .rect;
+    let (clicked, rect) = widgets::card_or_place(ui, Domain::Process.title(), false, |ui| {
+        section_content(ui, model, profile, Domain::Process);
+        ui.add_space(6.0);
+        let clicked = ui
+            .button(OPEN_TASK_MANAGER)
+            .on_hover_text("Every process and its details, in Windows Task Manager")
+            .clicked();
+        if let Some(note) = note {
+            widgets::named_value(ui, TASK_MANAGER_NOTE, note, false);
+        }
+        clicked
+    });
     scroll_if_target(ui, rect, Domain::Process);
-    clicked
+    clicked.unwrap_or(false)
 }
 
 #[cfg(test)]
