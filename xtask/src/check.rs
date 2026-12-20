@@ -12,7 +12,9 @@
 //! `target`), so the checkout can be edited while the gate runs, and records the result for the checkout.
 //!
 //! The gate checks the working tree. When paths differ from the index (unstaged edits, untracked
-//! files), a commit of the index alone was not checked, so the gate lists them.
+//! files), a commit of the index alone was not checked, so the gate lists them. With `--tree` the list is the
+//! checkout's: the nested gate in `<checkout>-gate` (`--tree-copy`) lists nothing, since the copies there are unstaged
+//! by construction (item 331).
 //!
 //! One gate runs at a time per target directory (`checklock`, BC-2916): a second one is refused at once,
 //! before any step runs.
@@ -270,6 +272,25 @@ fn drifted_paths(porcelain: &str) -> Vec<String> {
         .collect()
 }
 
+/// The closing note of a gate: the paths of `repo` that differ from its index, which a commit of the index alone
+/// leaves out of what the gate checked.
+fn drift_note(repo: &Path) {
+    let drift = index_drift(repo);
+    if drift.is_empty() {
+        return;
+    }
+    println!(
+        "check: note: {} path(s) differ from the index; a commit of the index alone was not checked:",
+        drift.len()
+    );
+    for path in drift.iter().take(12) {
+        println!("  {path}");
+    }
+    if drift.len() > 12 {
+        println!("  ... and {} more", drift.len() - 12);
+    }
+}
+
 fn index_drift(repo: &Path) -> Vec<String> {
     match crate::gaterun::output_within(
         crate::gitcmd::git(repo).args(["status", "--porcelain=v1", "--untracked-files=all"]),
@@ -287,6 +308,8 @@ struct Options {
     no_cache: bool,
     full: bool,
     tree: bool,
+    /// The nested gate of `--tree`, in the gate worktree: no list of the paths that differ from the index (item 331).
+    tree_copy: bool,
     step: Option<String>,
     filter: Option<String>,
 }
@@ -299,6 +322,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--no-cache" if !o.no_cache => o.no_cache = true,
             "--full" if !o.full => o.full = true,
             "--tree" if !o.tree => o.tree = true,
+            "--tree-copy" if !o.tree_copy => o.tree_copy = true,
             "--filter" if o.filter.is_none() => {
                 o.filter = Some(it.next().ok_or("--filter needs a filterset")?.clone());
             }
@@ -314,6 +338,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if o.tree && o.step.is_some() {
         return Err("--tree checks the whole gate, not one step".to_owned());
+    }
+    if o.tree && o.tree_copy {
+        return Err("--tree-copy is the nested gate of --tree".to_owned());
     }
     if o.filter.is_some() && o.step.as_deref() != Some("tests") {
         return Err("--filter is an option of the tests step".to_owned());
@@ -490,18 +517,8 @@ pub fn run(args: &[String]) -> bool {
             None => println!("  {name:<20} not run (a quick step failed)"),
         }
     }
-    let drift = index_drift(&repo);
-    if !drift.is_empty() {
-        println!(
-            "check: note: {} path(s) differ from the index; a commit of the index alone was not checked:",
-            drift.len()
-        );
-        for path in drift.iter().take(12) {
-            println!("  {path}");
-        }
-        if drift.len() > 12 {
-            println!("  ... and {} more", drift.len() - 12);
-        }
+    if !options.tree_copy {
+        drift_note(&repo);
     }
     let failed = crate::gaterun::failed(&finished);
     let wall = start.elapsed().as_secs_f64();
@@ -599,16 +616,23 @@ fn nested_gate(tree: &Path, options: &Options) -> Result<bool, String> {
     command
         .current_dir(tree)
         .env_remove("CARGO_TARGET_DIR")
-        .args(["xtask", "check"]);
-    if options.full {
-        command.arg("--full");
-    }
-    if options.no_cache {
-        command.arg("--no-cache");
-    }
+        .args(nested_args(options));
     let status = crate::gaterun::status_within(&mut command, TREE_GATE_LIMIT)
         .map_err(|e| format!("cannot run the gate in {}: {e}", tree.display()))?;
     Ok(status.success())
+}
+
+/// The arguments of the nested gate of `--tree`: `--tree-copy`, so that it does not list the copies it checks as
+/// differing from the gate worktree's index (item 331), and the run's own options.
+fn nested_args(options: &Options) -> Vec<&'static str> {
+    let mut args = vec!["xtask", "check", "--tree-copy"];
+    if options.full {
+        args.push("--full");
+    }
+    if options.no_cache {
+        args.push("--no-cache");
+    }
+    args
 }
 
 /// [`run_in_gate_tree`] with the nested gate `gate` (the tests pass a stand-in).
@@ -642,6 +666,7 @@ fn run_in_gate_tree_with(
     })?;
     crate::gatestamp::write(repo, &record)?;
     println!("check: recorded for {} (gate-stamp)", repo.display());
+    drift_note(repo);
     Ok(true)
 }
 
@@ -939,9 +964,46 @@ mod tests {
             })
         );
         assert!(parse(&args(&["--tree", "--step", "fmt"])).is_err());
+        assert_eq!(
+            parse(&args(&["--tree-copy", "--full"])),
+            Ok(Options {
+                tree_copy: true,
+                full: true,
+                ..Options::default()
+            })
+        );
+        assert!(parse(&args(&["--tree", "--tree-copy"])).is_err());
+        assert!(parse(&args(&["--tree-copy", "--tree-copy"])).is_err());
         assert!(parse(&args(&["--no-cache", "--no-cache"])).is_err());
         assert!(parse(&args(&["--step"])).is_err());
         assert!(parse(&args(&["--step", "nope"])).is_err());
         assert!(parse(&args(&["--fast"])).is_err());
+    }
+
+    #[test]
+    fn the_nested_gate_of_tree_lists_no_copied_file_and_keeps_the_options() {
+        assert_eq!(
+            nested_args(&Options::default()),
+            ["xtask", "check", "--tree-copy"]
+        );
+        assert_eq!(
+            nested_args(&Options {
+                tree: true,
+                full: true,
+                no_cache: true,
+                ..Options::default()
+            }),
+            ["xtask", "check", "--tree-copy", "--full", "--no-cache"]
+        );
+        let nested = nested_args(&Options::default())
+            .into_iter()
+            .skip(2)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse(&nested).map(|o| o.tree_copy),
+            Ok(true),
+            "the nested gate parses its own arguments"
+        );
     }
 }
