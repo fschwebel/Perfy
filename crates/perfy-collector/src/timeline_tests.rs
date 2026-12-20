@@ -245,6 +245,110 @@ fn a_missing_agent_tag_is_put_down_to_the_missing_readings() {
     );
 }
 
+/// L3 (BC-977, item 513): F10d across 04:00 with the analysed group's stored process block of 00:00 undecodable. A
+/// second of that block was not read: Explain says so and names the block, instead of explaining a second without
+/// process rows (before the fix) or saying that no data is stored. The explanation of a second after the block names
+/// the seconds of its warm-up that were not read and is recomputed from the others.
+#[test]
+fn explain_names_the_seconds_of_an_undecodable_process_block_as_not_read() {
+    use crate::relabel::tests::{corrupt_proc_block, f10d, live};
+    let h = live(
+        "timeline-explain-undecodable",
+        &f10d(4 * 3600 - 1500),
+        false,
+    );
+    let db = h.dir.join("perfy.db");
+    corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
+    let view = StoreView::open(&db).expect("view");
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let inside = render_explain(&view, at(4 * 3600 - 100), &cfg).map_err(|e| {
+        e.starts_with(
+            "process rows not read at 2026-10-04T03:58:20Z: the process block of 2026-10-04T00:00:00Z does not \
+             decode (",
+        )
+    });
+    let after = render_explain(&view, at(4 * 3600 + 10), &cfg).expect("explained");
+    let head: Vec<&str> = after.lines().take(2).collect();
+    assert_eq!(
+        (
+            inside.map(|_| "an explanation"),
+            head.first().copied(),
+            head.get(1).map(|l| l.starts_with(
+                "not read: 290 s from 2026-10-04T03:55:10Z to 2026-10-04T03:59:59Z, which the recompute skips as a \
+                 gap: the process block of 2026-10-04T00:00:00Z does not decode ("
+            )),
+        ),
+        (
+            Err(true),
+            Some(
+                "explain 2026-10-04T04:00:10Z (recomputed from the stored data since 2026-10-04T03:55:10Z; 10 s of \
+                 warm-up)"
+            ),
+            Some(true),
+        ),
+        "{after}"
+    );
+}
+
+/// Item 513 (513-robustness-1, BC-3401): the next daily job moves the undecodable 00:00 process block to quarantine
+/// (its process step reads the completed day). Its seconds are still not read: Explain names the block as moved to
+/// quarantine, instead of explaining a second without process rows (before the fix).
+#[test]
+fn explain_names_the_seconds_of_a_quarantined_process_block_as_not_read() {
+    use crate::relabel::tests::{corrupt_proc_block, f10d, live, writer};
+    let h = live(
+        "timeline-explain-quarantined",
+        &f10d(4 * 3600 - 1500),
+        false,
+    );
+    let db = h.dir.join("perfy.db");
+    corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
+    let report = writer(&db)
+        .run_daily(at(86_400 + 3600), &perfy_store::jobs::JobPolicy::default())
+        .expect("daily");
+    assert_eq!(report.corrupt.len(), 1, "{:?}", report.corrupt);
+    let view = StoreView::open(&db).expect("view");
+    let e = render_explain(
+        &view,
+        at(4 * 3600 - 100),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .map(|_| "an explanation");
+    assert!(
+        e.as_ref().is_err_and(|e| e.starts_with(
+            "process rows not read at 2026-10-04T03:58:20Z: the process block of 2026-10-04T00:00:00Z does not \
+             decode and was moved to quarantine ("
+        )),
+        "{e:?}"
+    );
+}
+
+/// 513-correctness-2: a second between two seconds of a block that was not read, which the store does not hold (a
+/// service restart), has no stored data, as in a readable block; a stored second of the block was not read.
+#[test]
+fn a_gap_inside_a_block_that_was_not_read_has_no_stored_data() {
+    use crate::relabel::tests::{corrupt_proc_block, f10d_with_gap, live};
+    let (inputs, resumed) = f10d_with_gap();
+    let h = live("timeline-explain-gap-unread", &inputs, false);
+    let db = h.dir.join("perfy.db");
+    corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
+    let view = StoreView::open(&db).expect("view");
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let answer = |t: Timestamp| match render_explain(&view, t, &cfg) {
+        Ok(_) => "an explanation".to_owned(),
+        Err(e) => e.split(" at ").next().unwrap_or_default().to_owned(),
+    };
+    let in_gap = Timestamp::from_micros(resumed.micros() - 10 * 1_000_000);
+    let stored = Timestamp::from_micros(resumed.micros() - 30 * 1_000_000);
+    assert_eq!(
+        (answer(in_gap), answer(stored)),
+        (
+            "no stored data".to_owned(),
+            "process rows not read".to_owned()
+        )
+    );
+}
+
 #[test]
 fn explain_outside_the_stored_data_is_an_error() {
     let h = scenario("timeline-explain-none");

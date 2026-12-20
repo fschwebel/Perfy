@@ -38,6 +38,41 @@ pub struct CorruptRow {
     pub reason: String,
 }
 
+/// A row moved to quarantine, as a reader of its origin's data sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarantined {
+    /// Where the row's data starts on the timeline (its block start).
+    pub ts: Timestamp,
+    /// Why it was moved.
+    pub reason: String,
+}
+
+/// The rows of `origin` moved to quarantine whose data starts in `[from, to)`, in time order (item 513, BC-3401): a
+/// reader tells the span of such a row, whose data is unknown, from a span that never had any. The table keeps no
+/// group or series, so the caller attributes a row by its own stored rows. At most one row per stored row that
+/// started in the range (a row moves once).
+pub fn rows_in(
+    conn: &Connection,
+    origin: Origin,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Vec<Quarantined>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    crate::interrupt::check()?;
+    let mut st = conn.prepare(
+        "SELECT ts, reason FROM quarantine WHERE origin = ?1 AND ts >= ?2 AND ts < ?3 ORDER BY ts, id",
+    )?;
+    let rows = st.query_map((origin.table(), from.micros(), to.micros()), |r| {
+        Ok(Quarantined {
+            ts: Timestamp::from_micros(r.get(0)?),
+            reason: r.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// Whether a sealed row (`raw_ticks` or `raw_chunk`, of any group or series) whose block starts in
 /// `[from, to)` was moved to quarantine: rollups written before the move hold seconds that the rows no longer have,
 /// so they are not written again from what is left (the relabel, N3R-F18).
@@ -84,4 +119,61 @@ pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<
     )?;
     tx.commit()?;
     Ok(Some(quarantine_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, proc_section, ts};
+    use crate::writer::StagePolicy;
+    use perfy_model::frame::{GroupId, SampleFlags};
+    use perfy_testkit::TestDir;
+
+    /// Item 513 (BC-3401): `rows_in` lists the process block the writer moved to quarantine by its block start and
+    /// reason, only within its range and only for its origin.
+    #[test]
+    fn a_quarantined_process_block_is_listed_by_its_start_and_reason() {
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-rows-in");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
+        // One tick in each of three 4 h blocks and one in the fourth, which seals the third.
+        for block in 0..4 {
+            let tick = BASE + block * 4 * HOUR;
+            let f = frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]);
+            w.accept_with_processes(&f, Some(&proc_section(G1, tick, &rows)))
+                .expect("accept");
+        }
+        let middle = BASE + 4 * HOUR;
+        w.connection()
+            .execute(
+                "UPDATE proc_block SET tick_count = tick_count + 1 WHERE block_start = ?1",
+                [middle],
+            )
+            .expect("corrupt");
+        let read = crate::proc_query::read_procs(w.connection(), None, ts(BASE), ts(BASE + DAY))
+            .expect("read");
+        assert_eq!(w.quarantine(&read.corrupt).expect("quarantine"), 1);
+        let listed = |origin: Origin, from: i64, to: i64| {
+            rows_in(w.connection(), origin, ts(from), ts(to)).expect("rows")
+        };
+        assert_eq!(
+            (
+                listed(Origin::ProcBlock, BASE, BASE + DAY),
+                listed(Origin::ProcBlock, BASE, middle),
+                listed(Origin::ProcBlock, middle + SECOND, BASE + DAY),
+                listed(Origin::RawChunk, BASE, BASE + DAY),
+            ),
+            (
+                vec![Quarantined {
+                    ts: ts(middle),
+                    reason: "1 ticks and 1 rows for a row of 2 ticks and 1 rows".to_owned(),
+                }],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        );
+    }
 }

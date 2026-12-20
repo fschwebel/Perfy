@@ -1252,9 +1252,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   - "Session" ("Explain session": "Gaming, 11:05:00–11:42:59 (38 min 00 s)"; the limiter shares, and its programs
     when the episode's are listed, in its hover text), "Explain frame rates" under it ("142 fps median, 97 fps 1 %
     low").
-  - "Explain status" while the answer is pending, failed or expired, and the fold "How Perfy decided" (its line
-    count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: 5 min 00 s of
-    stored data before this second"), then the classifier's trace in local time (beside the lanes it scrolls in the
+  - "Explain status" while the answer is pending, failed or expired, or when the service could not read the second's
+    stored process list (item 513: "The processes stored for this second cannot be read (the stored data is
+    damaged): this second is explained from its label, episode and session."), and the fold "How Perfy decided" (its
+    line count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: up to 5 min
+    00 s of stored data before this second": the trace's first line counts the seconds read), then the classifier's
+    trace in local time (beside the lanes it scrolls in the
     height they leave; under them its box takes the page's view height, LE-17; a network adapter is named, "Network
     0 = Wi-Fi", not by its shortened interface GUID; one the window does not name, not in the catalogue or sharing
     its 8 hex digits with another, reads "(unknown adapter)", DEC-218; any brace followed by 8 hex digits is taken

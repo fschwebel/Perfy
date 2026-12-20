@@ -411,7 +411,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   seconds are not peak candidates, the day's peak falls to the next second of a readable hour, and the Inputs
   paragraph names the error. A stored process block of the analysed group that does not decode is such a read for
   the hours of its 4 h block, for D4, H1-01 and H1-04 alike (item 503; before, its hours read as having process rows
-  and no stress tool); another group's block that does not decode changes nothing. One extreme day cannot size the
+  and no stress tool), and so is one that the daily job's process step or an upgrade's blob rewrite moved to
+  quarantine (item 513, BC-3401; before, its hours read as having no process rows from then on); another group's
+  block that does not decode changes nothing (the quarantine keeps no group: a quarantined block at a start where the
+  analysed group has a stored block is another group's). One extreme day cannot size the
   advice (BC-950).
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
@@ -2556,10 +2559,11 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
   GAME session that an `x3d_misplaced` episode overlaps, M2, BC-976), the seconds at which Windows listed it as a
   game and did not (`session.game_listed`, from the agent's read of `HKCU\System\GameConfigStore\Children`,
   undocumented), counted only while that game is the stored foreground process; an unknown second is not counted. A
-  slice whose stored process block of the analysed group does not decode makes the whole list a read error, for
-  every misplaced game, named in the Inputs paragraph, until that block is older than the 20 h read or the daily job
-  quarantines it; the step is then the check (L3, BC-977; before, that block's seconds counted as seconds in which
-  the game did not have the foreground, and the other seconds decided). A game is "not listed" when its not-listed
+  slice whose process block of the analysed group does not decode, stored or moved to quarantine by the daily job's
+  process step (item 513), makes the whole list a read error, for every misplaced game, named in the Inputs
+  paragraph, until that block is older than the 20 h read; the step is then the check (L3, BC-977; before, that
+  block's seconds counted as seconds in which the game did not have the foreground, and the other seconds decided).
+  A game is "not listed" when its not-listed
   seconds are at least its listed ones; the Game Bar step is given when one misplaced game is not listed, the check
   when a listing is unknown, nothing when every one is listed.
 - Platform facts added for these rules (as of 2026-10-03, 90 days): the RX 9070 VRAM bandwidth (640 GB/s), the

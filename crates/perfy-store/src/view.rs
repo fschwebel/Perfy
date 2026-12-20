@@ -556,6 +556,16 @@ impl StoreView {
         Ok(proc_query::sealed_blocks(&self.conn, group, from, to)?)
     }
 
+    /// The rows of `origin` moved to quarantine whose data starts in `[from, to)` ([`crate::quarantine::rows_in`]).
+    pub fn quarantined(
+        &self,
+        origin: crate::quarantine::Origin,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<crate::quarantine::Quarantined>, ViewError> {
+        Ok(crate::quarantine::rows_in(&self.conn, origin, from, to)?)
+    }
+
     /// The stored process rows over `[from, to)` ([`proc_query::read_procs`]).
     pub fn read_procs(&self, from: Timestamp, to: Timestamp) -> Result<ProcRead, ViewError> {
         let block = self.block()?;

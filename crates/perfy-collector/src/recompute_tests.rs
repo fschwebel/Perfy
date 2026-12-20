@@ -83,6 +83,8 @@ fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> 
         inputs,
         cfg: ClassifierConfig::default(),
         labelled,
+        not_read: stream.not_read,
+        left_out: stream.left_out.unwrap_or_default(),
     }
 }
 
@@ -599,4 +601,61 @@ fn explain_carries_the_state_across_a_short_stall() {
             s.t.micros_since(from) / 1_000_000
         );
     }
+}
+
+/// 513-robustness-2: over a process block that is not read, the stream feeds the slow samples up to each second it
+/// leaves out, so that it holds no more than one slice of them (the bound of the module doc): F10d with a 10 s
+/// `cpu.pl1.limit` series, the 04:00 process block undecodable, read in 300 s slices. Before the fix every slow
+/// sample since 04:00 stayed in `InputStream::slow` until the next second read.
+#[test]
+fn the_slow_samples_held_over_a_block_that_is_not_read_stay_within_a_slice() {
+    use crate::relabel::tests::{corrupt_proc_block, f10d, live_with};
+    use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+    const SLOW: GroupId = GroupId(3);
+    const SLICE_S: i64 = 300;
+    let inputs = f10d(4 * 3600 - 1500);
+    let (first, last) = (inputs[0].t, inputs[inputs.len() - 1].t);
+    let h = live_with("recompute-slow-unread", &inputs, false, |w, _| {
+        w.register_group(SLOW, "10s", 10_000_000).expect("group");
+        let desc = perfy_model::metrics::desc("cpu.pl1.limit", EntityKey::cpu_package(0), "pawnio")
+            .expect("desc");
+        let id = w.register_series(&desc, SLOW, first).expect("series");
+        let mut t = first;
+        while t <= last {
+            let sample = Sample {
+                value: Some(125.0),
+                flags: SampleFlags::NONE,
+            };
+            let frame = GroupFrame {
+                group: SLOW,
+                tick: t,
+                samples: vec![(id, sample)],
+            };
+            assert!(w.accept(&frame).expect("frame"));
+            t = Timestamp::from_micros(t.micros() + 10_000_000);
+        }
+    });
+    let db = h.dir.join("perfy.db");
+    corrupt_proc_block(&db, ANALYSED_GROUP, Timestamp::from_secs(T0 + 4 * 3600));
+    let view = StoreView::open(&db).expect("view");
+    let to = Timestamp::from_micros(last.micros() + 1_000_000);
+    let (mut stream, _) =
+        InputStream::open(&view, first, to, to, References::Ignore).expect("stream");
+    let mut held = 0usize;
+    let mut from = first;
+    while from < to {
+        let next = Timestamp::from_micros(from.micros() + SLICE_S * 1_000_000).min(to);
+        stream.next(&view, next).expect("inputs");
+        held = held.max(stream.slow.values().map(Vec::len).sum());
+        from = next;
+    }
+    let left_out: u64 = stream.not_read.iter().map(|n| n.seconds).sum();
+    assert_eq!(
+        (
+            left_out,
+            held <= usize::try_from(SLICE_S / 10).expect("small")
+        ),
+        (1397, true),
+        "{held} slow values held at most"
+    );
 }

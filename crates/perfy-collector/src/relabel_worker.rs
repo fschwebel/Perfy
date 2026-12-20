@@ -1189,7 +1189,7 @@ pub fn status_text(status: &Status) -> String {
 pub fn totals_text(version: u32, totals: &Totals) -> String {
     format!(
         "relabel to classifier version {version}: {} block(s), {} s relabelled ({} s now without a label), {} s kept (no \
-         stored measurements), \
+         stored measurements, or a process block that does not decode), \
          {} block(s) failed, {} transient error(s), {} rewrite(s) refused, {} day(s) kept their rollups, {} changed \
          meanwhile, {} waiting for a seal; {} s replayed in {:.1} s busy; commits {:.1} s, the longest {} ms",
         totals.blocks,

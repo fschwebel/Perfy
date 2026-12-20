@@ -525,30 +525,23 @@ fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
     stress_hours(view, hour, 1, None).map(|mut r| r.hours.pop().unwrap_or_default())
 }
 
-/// L3 (BC-977): an error naming the first stored block of the analysed group in `[from, to)` that `procs` (a read of
-/// that range) could not decode; another group's block does not count, as only the analysed group's rows are used.
-/// Its seconds are unknown, never seconds with process rows and no stress tool or no foreground: the readers that
-/// call it fail their read, so that their existing path for rows that did not read applies and names the block.
+/// L3 (BC-977): an error naming the first block of the analysed group in `[from, to)` whose rows are unknown: a
+/// stored block that `procs` (a read of that range) could not decode, or one moved to quarantine (item 513,
+/// BC-3401); another group's block does not count, as only the analysed group's rows are used
+/// ([`crate::recompute::undecodable_blocks`], which the recompute shares). Its seconds are unknown, never seconds
+/// with process rows and no stress tool or no foreground: the readers that call it fail their read, so that their
+/// existing path for rows that did not read applies and names the block.
 fn undecodable_block(
     view: &StoreView,
     procs: &perfy_store::proc_query::ProcRead,
     from: Timestamp,
     to: Timestamp,
 ) -> Result<(), String> {
-    if procs.corrupt.is_empty() {
-        return Ok(());
-    }
-    let analysed: std::collections::BTreeSet<i64> = view
-        .proc_blocks(crate::analytics::ANALYSED_GROUP, from, to)
-        .map_err(ctx("process rows"))?
-        .iter()
-        .map(|b| b.id)
-        .collect();
-    match procs.corrupt.iter().find(|c| analysed.contains(&c.id)) {
+    match crate::recompute::undecodable_blocks(view, &procs.corrupt, from, to)?.first() {
         Some(bad) => Err(format!(
-            "process rows: the block of {} does not decode ({})",
-            crate::format::utc(bad.ts),
-            bad.reason
+            "process rows: the block of {} {}",
+            crate::format::utc(bad.start),
+            bad.cause
         )),
         None => Ok(()),
     }
@@ -578,10 +571,11 @@ struct ProcHours {
 /// image indices, which breaks ties between holders of equal bytes) and the Advice worker can keep it while the
 /// group's stored blocks are unchanged (`advice_memo`).
 ///
-/// L3 (BC-977): a stored block of the analysed group that does not decode leaves the hours of the range unknown: the
-/// read fails, naming the block, so that D4, H1-01 and the cross scan count them as hours whose process rows did not
-/// read and say so in the Inputs paragraph. Before, its hours read as having process rows and no stress tool, so a
-/// stress-test second could become a daily commit peak. Another group's block that does not decode changes nothing.
+/// L3 (BC-977): a block of the analysed group that does not decode, stored or moved to quarantine (item 513),
+/// leaves the hours of the range unknown: the read fails, naming the block, so that D4, H1-01 and the cross scan
+/// count them as hours whose process rows did not read and say so in the Inputs paragraph. Before, its hours read as
+/// having process rows and no stress tool, so a stress-test second could become a daily commit peak. Another group's
+/// block that does not decode changes nothing.
 fn stress_hours(
     view: &StoreView,
     first: i64,
@@ -1373,9 +1367,9 @@ fn misplaced_games<'a>(
 }
 
 /// The seconds of the slice `[from, to)` (µs) whose stored foreground process is `image` (case-insensitive), one
-/// slot per second. L3 (BC-977): a stored block of the analysed group in the slice that does not decode fails the
-/// read ([`undecodable_block`]), so that the game list is left out and the Inputs paragraph names the block; its
-/// seconds read as "not the foreground" before.
+/// slot per second. L3 (BC-977): a block of the analysed group in the slice that does not decode, stored or moved to
+/// quarantine (item 513), fails the read ([`undecodable_block`]), so that the game list is left out and the Inputs
+/// paragraph names the block; its seconds read as "not the foreground" before.
 fn foreground_is(
     view: &StoreView,
     from: i64,
@@ -1411,10 +1405,10 @@ fn foreground_is(
 /// [`SessionSummary::game_image`]), the seconds at which Windows listed it as a game (`session.game_listed` 1) and
 /// did not (0), counting only the seconds in which that game was the stored foreground process, over the most recent
 /// [`X3D_GAME_SECONDS_MAX`] seconds of those sessions; `None` without the series. Seconds without a value (the
-/// agent did not know) are not counted, and a game without a counted second is left out. A slice whose stored
-/// process block does not decode fails the read, as any read error does (L3, BC-977; [`foreground_is`]): one such
-/// block in the slices read leaves the whole list out, for every misplaced game, until it is older than those slices
-/// or the daily job quarantines it.
+/// agent did not know) are not counted, and a game without a counted second is left out. A slice whose process block
+/// does not decode, stored or moved to quarantine (item 513), fails the read, as any read error does (L3, BC-977;
+/// [`foreground_is`]): one such block in the slices read leaves the whole list out, for every misplaced game, until
+/// it is older than those slices.
 fn game_listed(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -3673,10 +3667,33 @@ mod tests {
             top: Vec::new(),
         }];
         let listed = game_listed(&view, &entries, &sessions, &episodes);
-        assert!(
-            listed.as_ref().is_err_and(|e| e
-                .starts_with("process rows: the block of 2026-10-03T08:00:00Z does not decode")),
-            "{listed:?}"
+        // Item 513 (BC-3401): the daily job's process step moves the block to quarantine; the slice still does not
+        // read (before the fix the list read Ok, without the game's seconds).
+        let corrupt = view
+            .read_procs(
+                Timestamp::from_secs(T0),
+                Timestamp::from_secs(T0 + 4 * 3600),
+            )
+            .expect("read")
+            .corrupt;
+        drop(view);
+        assert_eq!(w.quarantine(&corrupt).expect("quarantine"), 1);
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let quarantined = game_listed(&view, &entries, &sessions, &episodes);
+        let names = |r: &Result<Option<Vec<GameListedSeconds>>, String>, what: &str| {
+            r.as_ref().is_err_and(|e| {
+                e.starts_with(&format!(
+                    "process rows: the block of 2026-10-03T08:00:00Z does not decode{what}"
+                ))
+            })
+        };
+        assert_eq!(
+            (
+                names(&listed, " ("),
+                names(&quarantined, " and was moved to quarantine (")
+            ),
+            (true, true),
+            "{listed:?} {quarantined:?}"
         );
     }
 
@@ -4964,6 +4981,50 @@ mod tests {
         );
     }
 
+    /// L3 (BC-977, item 513, BC-3401): the hours of a block that does not decode still do not read once the daily
+    /// job's process step (here the writer's quarantine of what a read reported) has moved it to quarantine: an
+    /// error naming the block, never hours without process rows; the hours of the next block still read. Before the
+    /// fix the quarantined block's hours read as hours with no stress tool.
+    #[test]
+    fn the_hours_of_a_quarantined_block_do_not_read() {
+        let (dir, view, first) = stress_store("advice-cmd-stress-quarantined", &[0, 4, 8]);
+        drop(view);
+        let db = dir.join("perfy.db");
+        let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+        conn.execute(
+            "UPDATE proc_block SET tick_count = tick_count + 1 WHERE block_start = ?1",
+            [first * HOUR_US],
+        )
+        .expect("corrupt");
+        let mut w =
+            perfy_store::writer::Writer::resume(conn, perfy_store::writer::StagePolicy::default())
+                .expect("writer");
+        let span = (
+            Timestamp::from_micros(first * HOUR_US),
+            Timestamp::from_micros((first + 4) * HOUR_US),
+        );
+        let corrupt = StoreView::open(&db)
+            .expect("view")
+            .read_procs(span.0, span.1)
+            .expect("read")
+            .corrupt;
+        assert_eq!(w.quarantine(&corrupt).expect("quarantine"), 1);
+        drop(w);
+        let view = StoreView::open(&db).expect("view");
+        let hours = StressHours::default();
+        let bad = hours.get(&view, first).map(|r| r.map(|r| r.len()));
+        let next = hours.get(&view, first + 4).map(|r| r.map(|r| r.len()));
+        assert_eq!(
+            (
+                bad.map_err(|e| e.starts_with(
+                    "process rows: the block of 2026-10-03T08:00:00Z does not decode and was moved to quarantine ("
+                )),
+                next
+            ),
+            (Err(true), Ok(Some(1)))
+        );
+    }
+
     /// L3 (BC-977): only the analysed group's blocks count: another group's stored block that does not decode leaves
     /// the analysed group's hours readable, with their stress-tool seconds.
     #[test]
@@ -5031,10 +5092,24 @@ mod tests {
                 [],
             )
             .expect("corrupt");
-        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
-        let seconds = stress_hours(&view, T0.div_euclid(3600), 4, None)
-            .map(|r| r.hours.iter().map(HashMap::len).sum::<usize>());
-        assert_eq!(seconds, Ok(240));
+        let seconds = || {
+            let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+            stress_hours(&view, T0.div_euclid(3600), 4, None)
+                .map(|r| r.hours.iter().map(HashMap::len).sum::<usize>())
+        };
+        let stored = seconds();
+        // Item 513: once quarantined, the block is not the analysed group's either (that group has a stored block
+        // at its start).
+        let corrupt = StoreView::open(&dir.join("perfy.db"))
+            .expect("view")
+            .read_procs(
+                Timestamp::from_secs(T0),
+                Timestamp::from_secs(T0 + 4 * 3600),
+            )
+            .expect("read")
+            .corrupt;
+        assert_eq!(w.quarantine(&corrupt).expect("quarantine"), 1);
+        assert_eq!((stored, seconds()), (Ok(240), Ok(240)));
     }
 
     /// BOUND-FOLLOW: D4 maps an hour the evaluation may no longer read to "not checked" seconds, never to "no stress

@@ -1678,7 +1678,7 @@ mod tests {
             Some(70)
         );
         let kept = "labels: 98 % of the labelled seconds of the last 30 days follow the current rules (version 6); \
-                    1800 s keep the labels of an older version (their measurements are gone)";
+                    1800 s keep the labels of an older version (their measurements are gone or unreadable)";
         assert_eq!(relabel_progress([other, kept]), None);
         assert_eq!(relabel_progress([other]), None);
         assert_eq!(relabel_progress(std::iter::empty()), None);

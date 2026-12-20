@@ -776,7 +776,10 @@ before it runs as a service (AGENTS.md §6).
   `CLASSIFIER_VERSION`, or missing while `label.state` is present. Sealed blocks only: the older seconds of the open
   block (before the upgrade's restart) are relabelled after their seal, at most 4 h later. Raw retention bounds it
   (30 days): older days keep their label rollups, episodes and sessions with their version. A second whose inputs
-  are gone (no stored tick of the analysed 1 s group, or its block quarantined) keeps its label and version; a block
+  are gone (no stored tick of the analysed 1 s group, or its block quarantined) keeps its label and version, and so
+  does a second of a process block of the analysed group that does not decode, stored or moved to quarantine (item
+  513, L3, BC-977, BC-3401: its process rows are unknown, and the replay would read it as a second without
+  processes; `recompute::NotRead`, `recompute::undecodable_blocks`); a block
   left with such seconds is recorded in `job_state` (`relabel/kept/<block start µs>/<tick count>` = the version; a
   compaction that changes the block makes it pending again) and not tried again for that version. A block that
   cannot be planned is recorded the same way. The relabel adds no tick: a second the online classifier did not
@@ -855,6 +858,24 @@ before it runs as a service (AGENTS.md §6).
     classifier, the store holds the lost seconds as dropped ones, and the relabel reads them as a gap, so its
     labels of the four or five seconds around them can differ from the online ones; Explain steps the explained
     second itself.
+  - A process block of the analysed group that does not decode, stored or moved to quarantine (item 513): its
+    seconds get no input (`recompute::NotRead`), so a replay whose warm-up or tail reaches into it steps over them
+    as over a gap, and the seconds after it are labelled with less history. The episodes and session that began at
+    a relabelled second before it end at the last second read (after the 76 s silence), and no row covers its kept
+    seconds: the online rows that ran on into them start at a relabelled second and are replaced (N3R-F03), so
+    Sessions & events and Advice's session figures lose the kept part (test
+    `an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled`: F10d's GAME episode and session end
+    at 04:00, where the live ones ran to 04:23). The daily job's process step moves a block that does not decode to
+    quarantine when it reads the block's completed day, and its compaction makes the kept label block pending
+    again: the next pass leaves the same seconds out and records the day block as kept (test
+    `a_quarantined_process_block_keeps_its_labels_after_the_daily_job`). The quarantine keeps no group: a
+    quarantined block at a start where the analysed group has a stored block is another group's, one at another
+    start counts as the analysed group's (process rows come from the 1 s group alone).
+  - A sample chunk of an analysed-group series that does not decode, stored or moved to quarantine, is not such a
+    block (open, BC-977): its series reads as missing over the chunk's block, and the relabel rewrites those
+    seconds from the other inputs, so their labels can differ from the online ones (measured on 2026-12-20 on
+    F10d's 04:00 block: an undecodable `frame.time.p50` chunk changed the state of all 1397 s, undecodable
+    `cpu.busy` chunks their confidence).
 - **What is rewritten**, in one transaction on the writer thread (`Writer::relabel_block`), in the label group only
   (pinned to id 10, `relabel::LABEL_GROUP_ID`; a rewrite of another group, of a series whose metric does not start
   with `label.`, or whose labels were read from another series than `label.version` is refused; label metrics in
@@ -911,8 +932,9 @@ before it runs as a service (AGENTS.md §6).
   (measured: §14). The console host's status line shows a running or paused pass.
 - **Progress.** Advice's Inputs paragraph gets a line while seconds of an older version remain in its window:
   "labels: 62 % of the labelled seconds of the last 30 days follow the current rules (version 6); Perfy relabels
-  the others from the stored measurements, newest first" and, for seconds whose measurements are gone, "N s keep
-  the labels of an older version (their measurements are gone)" (`relabel::inputs_line`). It is computed from the
+  the others from the stored measurements, newest first" and, for seconds whose measurements are gone or whose
+  process block does not decode (item 513), "N s keep the labels of an older version (their measurements are gone
+  or unreadable)" (`relabel::inputs_line`). It is computed from the
   stored `label.version` (`StoreView::version_counts`: data, not the worker's state, the open block included), so
   the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it also says
   "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
@@ -1005,7 +1027,15 @@ before it runs as a service (AGENTS.md §6).
   readings (`power`, `thermal`, `vram_bw`), those readings, which the online classifier did not have (LE-02);
   otherwise the online classifier's longer history. A CPU_ALL run already under way at the start of the 300 s takes the
   reference clock stored with the labels (`label.clock.reference`), and its `clock_deficit` and plateau lines say
-  so (N3C-F01). `query timeline [--minutes N] [--per second|minute]
+  so (N3C-F01). A stored second of a process block of the analysed group that does not decode, stored or moved to
+  quarantine, is not read (item 513, L3, BC-977): its Explain answers "process rows not read at <second>: the process
+  block of <start> does not decode (<reason>)" ("... does not decode and was moved to quarantine (<reason>)") instead
+  of an explanation from a second without processes, or of "no stored data", which the window shows as raw data
+  expired; the pipe refuses it as `BadRequest`, and the window says it in its own sentence (ui.md). A second the
+  store does not hold stays "no stored data", also between two seconds that were not read (`Stored::not_read_at`).
+  When the recomputed range holds such seconds, a line under the header names them ("not read: N s from ... to ...,
+  which the recompute skips as a gap: ...") and the classifier steps over them as over a
+  gap. `query timeline [--minutes N] [--per second|minute]
   [--end <utc>]` prints runs of seconds with the same state, limiter, workload, reason and tags (from the label
   series) or one row per minute (from the label rollups: main label, the other labels, mean confidence, tag
   seconds), then the episodes and sessions of the range. Goldens: `tests/golden/timeline-seconds.txt`,

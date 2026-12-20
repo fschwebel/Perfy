@@ -644,6 +644,13 @@ pub fn render_explain(
     let to = Timestamp::from_micros(at.micros().saturating_add(after.saturating_mul(1_000_000)));
     let data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {
+        // L3 (BC-977, item 513): the process block that holds the second does not decode, so it was not read. Its
+        // samples are stored: "no stored data", which the window shows as raw data expired, would be wrong. A second
+        // that is not stored stays "no stored data", also between two seconds that were not read.
+        if let Some(n) = data.not_read_at(at) {
+            let text = format!("{NOT_READ} at {}: {}", format::utc(at), not_read_cause(n));
+            return Err(sanitize::text(&text, sanitize::MAX_LINE));
+        }
         return Err(format!(
             // Item 447: raw data is kept as long as the history size says (#87), not always 30 days.
             "no stored data at {} (raw data is kept as long as the history size in Settings says; the second \
@@ -657,6 +664,16 @@ pub fn render_explain(
         format::utc(from),
         data.inputs.iter().filter(|i| i.t < at).count()
     );
+    // The seconds of the recomputed range that were not read: the classifier stepped over them as over a gap.
+    for n in &data.not_read {
+        out.push_str(&format!(
+            "not read: {} s from {} to {}, which the recompute skips as a gap: {}\n",
+            n.seconds,
+            format::utc(n.first),
+            format::utc(n.last),
+            not_read_cause(n)
+        ));
+    }
     // Resource names: the classifier's indexes ("GPU 0", the trace's words) and their devices; a GPU by the name
     // its driver registers (inventory `gpu.N.name`), else its PCI ids.
     let gpu_names = gpu_names(view);
@@ -691,6 +708,16 @@ pub fn render_explain(
         .lines()
         .map(|l| sanitize::text(l, sanitize::MAX_LINE) + "\n")
         .collect())
+}
+
+/// The start of Explain's error for a stored second that was not read (L3, BC-977, item 513): the pipe sends it as
+/// `BadRequest` (`timeline_wire::explain`), and the window, which matches these words, says it in its own sentence.
+pub const NOT_READ: &str = "process rows not read";
+
+/// Why the seconds of `n` were not read (L3, BC-977, item 513): the process block that holds them does not decode,
+/// stored or moved to quarantine, so their process rows are unknown.
+fn not_read_cause(n: &recompute::NotRead) -> String {
+    format!("the process block of {} {}", format::utc(n.block), n.cause)
 }
 
 /// The stored record line of the second `at` under its explanation, with a note when they differ. N3C-F01: the

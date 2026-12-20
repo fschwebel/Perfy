@@ -7,7 +7,8 @@
 //! A change of the stored `label.version` is a restart by another build: the engine and the session end there, as
 //! the online classifier's did at its stop. A second without a stored label was not classified online (its queue was
 //! full), so it is not stepped. The relabelled seconds take the labels of this build; a second of an older version
-//! without inputs keeps its label, and its block is recorded as kept.
+//! without inputs (no stored tick, or a process block of the analysed group that does not decode, stored or moved to
+//! quarantine, item 513: [`crate::recompute::NotRead`]) keeps its label, and its block is recorded as kept.
 
 use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
 use crate::label_feed::{Fed, LabelFeed};
@@ -76,7 +77,7 @@ pub trait Host {
 pub struct PlanStats {
     /// Seconds of an older version that get the labels of this build.
     pub relabelled: u64,
-    /// Seconds of an older version that keep their labels (no stored input).
+    /// Seconds of an older version that keep their labels (no stored input, or a process block that does not decode).
     pub kept: u64,
     /// Seconds the replay stepped (warm-up and tail included).
     pub replayed: u64,
@@ -658,9 +659,11 @@ pub(crate) fn inputs_text(
              service log names them)"
         ));
     }
+    // Kept: no stored tick, or a process block that does not decode (item 513), whose other measurements the
+    // Measurements page still shows.
     if counts.kept > 0 {
         line.push_str(&format!(
-            "; {} s keep the labels of an older version (their measurements are gone)",
+            "; {} s keep the labels of an older version (their measurements are gone or unreadable)",
             counts.kept
         ));
     }

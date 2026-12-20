@@ -12,7 +12,7 @@ use perfy_analyze::score::ResourceKind;
 use perfy_analyze::signals::SecondInput;
 use perfy_analyze::synth;
 use perfy_collect::groups::LABEL_GROUP;
-use perfy_model::frame::{GroupFrame, Sample};
+use perfy_model::frame::{GroupFrame, GroupId, Sample};
 use perfy_model::inventory::{Item, Snapshot};
 use perfy_store::db::{Access, open};
 use perfy_store::labels::{EpisodeRow, SessionRow};
@@ -55,7 +55,7 @@ pub(crate) fn f10d(start: i64) -> Vec<SecondInput> {
 }
 
 /// A writer of the test store (a stage row per hour of ticks: the tests write long runs of labels).
-fn writer(path: &Path) -> Writer {
+pub(crate) fn writer(path: &Path) -> Writer {
     let policy = StagePolicy {
         interval_us: 3600 * SECOND_US,
         ..StagePolicy::default()
@@ -70,7 +70,7 @@ pub(crate) fn live(name: &str, inputs: &[SecondInput], daily: bool) -> Harness {
 }
 
 /// [`live`], with `more` written by the store's writer before the blocks are sealed.
-fn live_with(
+pub(crate) fn live_with(
     name: &str,
     inputs: &[SecondInput],
     daily: bool,
@@ -774,7 +774,7 @@ fn seconds_without_measurements_keep_their_labels() {
         line(&db).expect("a line while older seconds remain"),
         format!(
             "  labels: {pct} % of the labelled seconds of the last 30 days follow the current rules (version {NOW}); \
-             {kept} s keep the labels of an older version (their measurements are gone)\n"
+             {kept} s keep the labels of an older version (their measurements are gone or unreadable)\n"
         )
     );
     let advice = crate::advice_cmd::evaluate(&StoreView::open(&db).expect("view"), at(DAY_S))
@@ -794,7 +794,7 @@ fn seconds_without_measurements_keep_their_labels() {
 }
 
 /// F10d with 20 s without seconds after its first 1500 s (from 01:00).
-fn f10d_with_gap() -> (Vec<SecondInput>, Timestamp) {
+pub(crate) fn f10d_with_gap() -> (Vec<SecondInput>, Timestamp) {
     let mut inputs = f10d(3600);
     let split = 300 + 1500;
     for i in inputs.iter_mut().skip(split) {
@@ -1502,4 +1502,210 @@ fn an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel() {
     let stats = relabel_all(&db);
     assert_eq!(stats.unlabelled, 0, "{stats:?}");
     assert_eq!(labels(&db, from, to), reference);
+}
+
+/// Makes the stored process block of `group` that starts at `start` undecodable: its row's tick count disagrees with
+/// its ticks (T4-F06), as in a damaged row.
+pub(crate) fn corrupt_proc_block(db: &Path, group: GroupId, start: Timestamp) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let changed = conn
+        .execute(
+            "UPDATE proc_block SET tick_count = tick_count + 1 WHERE sample_group = ?1 AND block_start = ?2",
+            (i64::from(group.0), start.micros()),
+        )
+        .expect("corrupt");
+    assert_eq!(changed, 1, "one process block of {group:?} at {start:?}");
+}
+
+/// The start, end and version of each stored episode and session.
+type RowSpans = (
+    Vec<(Timestamp, Timestamp, u32)>,
+    Vec<(Timestamp, Timestamp, u32)>,
+);
+
+fn row_spans(path: &Path) -> RowSpans {
+    let (e, s) = rows(path);
+    (
+        e.iter().map(|e| (e.start, e.end, e.version)).collect(),
+        s.iter().map(|s| (s.start, s.end, s.version)).collect(),
+    )
+}
+
+/// L3 (BC-977, item 513): F10d across the 04:00 block boundary, the analysed group's stored process block of 04:00
+/// undecodable. The process rows of its seconds are unknown, not absent: the relabel keeps their labels of version 4
+/// (their block is recorded as kept) and relabels the seconds before 04:00. Before the fix the seconds of the block
+/// were relabelled from inputs without process rows (kept 0). The replay steps over the kept seconds as over a gap:
+/// the live GAME episode and session, which began at a relabelled second, become this build's rows ending at 04:00
+/// (N3R-F03: rows belong to the block of their start), so no row covers the kept seconds (513-tests-5). Advice's
+/// Inputs line counts them as kept, for measurements that are gone or unreadable (513-correctness-3).
+#[test]
+fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-undecodable-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let dir = TestDir::new("relabel-undecodable");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let block = at(4 * 3600);
+    corrupt_proc_block(&db, ANALYSED_GROUP, block);
+    let (from, to) = span(&inputs);
+    let aged = labels(&db, block, to);
+    assert_eq!(aged.len(), 1397, "the seconds of the 04:00 block");
+    let stats = relabel_all(&db);
+    let versions_before: Vec<Option<u32>> =
+        labels(&db, from, block).iter().map(|l| l.version).collect();
+    let (live_episodes, live_sessions) = row_spans(&live_db);
+    let cut = |rows: Vec<(Timestamp, Timestamp, u32)>| -> Vec<(Timestamp, Timestamp, u32)> {
+        rows.into_iter().map(|(s, _, _)| (s, block, NOW)).collect()
+    };
+    let line = inputs_line(&StoreView::open(&db).expect("view"), at(0), at(DAY_S), 30);
+    assert_eq!(
+        (
+            labels(&db, block, to),
+            stats.kept,
+            versions_before.iter().all(|v| *v == Some(NOW)),
+            stats.relabelled,
+            pending_starts(&db),
+            row_spans(&db),
+            line.is_some_and(|l| l.ends_with(
+                "; 1397 s keep the labels of an older version (their measurements are gone or unreadable)\n"
+            )),
+        ),
+        (
+            aged,
+            1397,
+            true,
+            1500,
+            Vec::new(),
+            (cut(live_episodes), cut(live_sessions)),
+            true
+        ),
+        "the 04:00 block keeps its labels; the 1500 s before it are relabelled"
+    );
+}
+
+/// Item 513 (513-correctness-1, BC-3401): the next daily job moves the undecodable 04:00 process block to quarantine
+/// (its process step reads the completed day) and compacts the label day, whose block is then pending again. The
+/// second relabel still leaves the quarantined block's seconds out: they keep their labels of version 4, the block
+/// is recorded as kept again, and nothing is relabelled. Before the fix the second relabel rewrote the 1397 s from
+/// inputs without process rows (LIMITED/OTHER where the live labels were CAPPED and UNCONSTRAINED GAME).
+#[test]
+fn a_quarantined_process_block_keeps_its_labels_after_the_daily_job() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-quarantined-live", &inputs, false);
+    let dir = TestDir::new("relabel-quarantined");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    let block = at(4 * 3600);
+    corrupt_proc_block(&db, ANALYSED_GROUP, block);
+    let (_, to) = span(&inputs);
+    let aged = labels(&db, block, to);
+    let first = relabel_all(&db);
+    assert_eq!((first.relabelled, first.kept), (1500, 1397));
+    let report = writer(&db)
+        .run_daily(at(DAY_S + 3600), &perfy_store::jobs::JobPolicy::default())
+        .expect("daily");
+    let quarantined: Vec<Timestamp> = report.corrupt.iter().map(|c| c.ts).collect();
+    let pending = pending_starts(&db);
+    let second = relabel_all(&db);
+    assert_eq!(
+        (
+            quarantined,
+            pending,
+            second.relabelled,
+            second.kept,
+            labels(&db, block, to),
+            pending_starts(&db),
+        ),
+        (vec![block], vec![at(0)], 0, 1397, aged, Vec::new()),
+        "the quarantined block's seconds keep their labels; the compacted day block is recorded as kept"
+    );
+}
+
+/// Writes process rows of `group` (period 1 s) for the 60 s from `start` seconds after T0: that group's own stored
+/// process block once sealed.
+fn other_group_rows(w: &mut Writer, group: GroupId, start: i64) {
+    use perfy_model::process::{Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick};
+    w.register_group(group, "other", SECOND_US).expect("group");
+    for s in start..start + 60 {
+        let tick = at(s);
+        let row = ProcessRow {
+            pid: 20,
+            create_time: 20,
+            parent_pid: 4,
+            image: std::sync::Arc::from("other.exe"),
+            cpu_time: Some(156_250),
+            working_set: 1 << 30,
+            private_bytes: 1 << 30,
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
+            threads: 4,
+            max_thread_busy: None,
+            busiest_thread_id: None,
+            saturated_threads: 0,
+            gpu: None,
+            session: None,
+            in_run: false,
+            run_render: false,
+        };
+        let section = ProcessSection {
+            group,
+            tick,
+            activity: Activity::Unknown,
+            data: ProcessTick {
+                rows: vec![row],
+                other: OtherBucket::default(),
+                foreground: None,
+            },
+        };
+        let frame = GroupFrame {
+            group,
+            tick,
+            samples: Vec::new(),
+        };
+        w.accept_with_processes(&frame, Some(&section))
+            .expect("accept");
+    }
+}
+
+/// Moves the process blocks of `[from, to)` that do not decode to quarantine, as the daily job's process step does.
+fn quarantine_proc_blocks(db: &Path, from: Timestamp, to: Timestamp) -> usize {
+    let corrupt = StoreView::open(db)
+        .expect("view")
+        .read_procs(from, to)
+        .expect("read")
+        .corrupt;
+    writer(db).quarantine(&corrupt).expect("quarantine")
+}
+
+/// L3 (BC-977, item 513): only the analysed group's process blocks count. Another group's process block of 04:00 that
+/// does not decode, stored or moved to quarantine (where the store keeps no group: the analysed group's stored block
+/// at the same start tells it apart), leaves every input readable, the analysed group's block of 04:00 included: the
+/// relabel gives back the live labels exactly and keeps no second.
+#[test]
+fn another_groups_undecodable_process_block_changes_no_relabelled_label() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let other = GroupId(2);
+    let h = live_with("relabel-other-group-live", &inputs, false, |w, _| {
+        other_group_rows(w, other, 4 * 3600 + 100);
+    });
+    let live_db = h.dir.join("perfy.db");
+    let (from, to) = span(&inputs);
+    let relabelled = |quarantined: bool| {
+        let dir = TestDir::new("relabel-other-group");
+        let db = copy(&live_db, &dir);
+        age(&db);
+        corrupt_proc_block(&db, other, at(4 * 3600));
+        if quarantined {
+            assert_eq!(quarantine_proc_blocks(&db, from, to), 1);
+        }
+        let stats = relabel_all(&db);
+        (labels(&db, from, to), stats.kept)
+    };
+    let live_labels = labels(&live_db, from, to);
+    assert_eq!(
+        (relabelled(false), relabelled(true)),
+        ((live_labels.clone(), 0), (live_labels, 0)),
+        "every second as the live classifier labelled it"
+    );
 }

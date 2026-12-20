@@ -144,6 +144,15 @@ pub fn raw_expired_text(days: Option<i64>) -> String {
     }
 }
 
+/// The sentence of a stored second whose process list the service could not read (item 513: the stored block that
+/// holds it does not decode), so it cannot recompute how the second was classified.
+pub const NOT_READ_TEXT: &str = "The processes stored for this second cannot be read (the stored data is damaged): \
+                                 this second is explained from its label, episode and session.";
+
+/// The words that start the service's answer for such a second (`perfy-collector`'s `timeline::NOT_READ`, which its
+/// tests pin; the service sends the answer as a refused request).
+const NOT_READ_ANSWER: &str = "process rows not read";
+
 fn safe(text: &str) -> String {
     sanitize::text(text, MAX_SHOWN)
 }
@@ -509,6 +518,8 @@ pub enum ExplainView {
     Answer(ExplainReply),
     /// The second's raw data has expired: older than the raw retention (`raw_cutoff`), or the collector holds none.
     Expired(Timestamp),
+    /// The second is stored, and the service could not read its process list ([`NOT_READ_TEXT`], item 513).
+    NotRead(Timestamp),
     Failed(Timestamp, SourceError),
 }
 
@@ -516,7 +527,10 @@ impl ExplainView {
     /// The second explained.
     pub fn at(&self) -> Timestamp {
         match self {
-            ExplainView::Pending(t) | ExplainView::Expired(t) | ExplainView::Failed(t, _) => *t,
+            ExplainView::Pending(t)
+            | ExplainView::Expired(t)
+            | ExplainView::NotRead(t)
+            | ExplainView::Failed(t, _) => *t,
             ExplainView::Answer(r) => r.at,
         }
     }
@@ -577,7 +591,7 @@ impl TimelineState {
 
 impl TimelineState {
     /// Takes the answer to the latest Explain request; others are ignored. "No stored data" from the collector is
-    /// the raw-expired case.
+    /// the raw-expired case; "process rows not read" a stored second whose process list it could not read.
     pub fn accept_explain(
         &mut self,
         request: u64,
@@ -594,6 +608,9 @@ impl TimelineState {
             Ok(r) => ExplainView::Answer(r),
             Err(e) if e.kind == ErrorKind::Server && e.detail.contains("no stored data") => {
                 ExplainView::Expired(at)
+            }
+            Err(e) if e.kind == ErrorKind::Server && e.detail.contains(NOT_READ_ANSWER) => {
+                ExplainView::NotRead(at)
             }
             Err(e) => ExplainView::Failed(at, e),
         });
@@ -3418,6 +3435,9 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
                 let days = raw_days(app.model.settings.as_ref());
                 widgets::named_value(ui, "Explain status", &raw_expired_text(days), false);
             }
+            ExplainView::NotRead(_) => {
+                widgets::named_value(ui, "Explain status", NOT_READ_TEXT, false);
+            }
             ExplainView::Answer(r) => trace_fold(ui, app, &r, (&p, dated), lanes),
         }
     });
@@ -3441,7 +3461,9 @@ fn trace_fold(
             widgets::named_value(
                 ui,
                 "Explain warm-up",
-                &format!("Warm-up: {warm_up} of stored data before this second"),
+                // At most: the recompute reads the stored seconds of that span, and the trace's first line says how
+                // many it had (513-tests-6).
+                &format!("Warm-up: up to {warm_up} of stored data before this second"),
                 false,
             );
             // LE-17 (BC-2856): under the lanes the trace takes the page's view height, whatever part of the view
@@ -4749,6 +4771,34 @@ mod tests {
             ))
         ));
         assert_eq!(s.explain, Some(ExplainView::Expired(t(10))));
+    }
+
+    /// 513-tests-4: the service's answer for a stored second whose process list it could not read is that state, not
+    /// a failure of the service nor expired raw data, whatever the refusal's code.
+    #[test]
+    fn an_explain_of_a_second_whose_processes_were_not_read_is_that_state() {
+        let answer = |detail: &str| {
+            let mut s = TimelineState {
+                explain_pending: Some((5, t(10))),
+                ..TimelineState::default()
+            };
+            assert!(s.accept_explain(5, Err(SourceError::new(ErrorKind::Server, detail))));
+            s.explain
+        };
+        let detail = "process rows not read at 2026-10-04T04:01:40Z: the process block of 2026-10-04T04:00:00Z \
+                      does not decode (1397 ticks and 5588 rows for a row of 1398 ticks and 5588 rows)";
+        assert_eq!(
+            (
+                answer(&format!(
+                    "the service did not accept this request: {detail}"
+                )),
+                answer(&format!("the service could not answer: {detail}")),
+            ),
+            (
+                Some(ExplainView::NotRead(t(10))),
+                Some(ExplainView::NotRead(t(10)))
+            )
+        );
     }
     /// What the collector does to a range before it checks the limit (`timeline_wire::timeline`): `from` is floored
     /// and `to` ceiled to whole units (seconds or minutes), and the widened range must not exceed the limit.

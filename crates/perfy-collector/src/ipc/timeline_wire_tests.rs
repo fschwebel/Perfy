@@ -188,6 +188,24 @@ fn explain_returns_the_console_trace() {
     assert_eq!(e.0, ErrorCode::BadRequest);
 }
 
+/// 513-tests-4: Explain of a stored second whose process block does not decode is refused as `BadRequest`, as a
+/// second without stored data is (the service answered from what the store holds), and its detail starts with the
+/// words the window matches to say it in its own sentence ([`crate::timeline::NOT_READ`]).
+#[test]
+fn explain_of_a_second_that_was_not_read_is_a_bad_request_the_window_recognises() {
+    use crate::relabel::tests::{corrupt_proc_block, f10d, live};
+    let h = live("timeline-wire-explain-unread", &f10d(3600), false);
+    let db = h.dir.join("perfy.db");
+    corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
+    let e = explain(&db, &Arc::new(SharedOpenBlock::new()), at(3600 + 400)).expect_err("not read");
+    assert_eq!(
+        (e.0, e.1.starts_with("process rows not read at ")),
+        (ErrorCode::BadRequest, true),
+        "{}",
+        e.1
+    );
+}
+
 /// H3-02 (BC-1056): with a workload filter, the reply names the time of the other workloads and idle time it
 /// leaves out, so it is not read as a recording gap: the BUILD filter of the scenario leaves out its two idle
 /// minutes.

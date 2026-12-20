@@ -911,7 +911,7 @@ fn the_explain_panel_shows_the_summary_the_trace_and_the_top_processes() {
     );
     assert_eq!(
         value_of(&h, "Explain warm-up"),
-        "Warm-up: 5\u{a0}min\u{a0}00\u{a0}s of stored data before this second"
+        "Warm-up: up to 5\u{a0}min\u{a0}00\u{a0}s of stored data before this second"
     );
     assert!(
         !has_value(&h, "Explain status"),
@@ -1798,6 +1798,38 @@ fn a_second_without_raw_data_shows_the_episode_summary_in_both_themes() {
                 "{}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
                 local(look, 60),
                 local(look, 179)
+            )
+        );
+    }
+}
+
+/// Item 513 (513-tests-4): the service could not read the process list of the second (its stored block does not
+/// decode); the panel says so in its own words, without the service's UTC times and storage terms, and shows the
+/// episode, as for a second without raw data.
+#[test]
+fn a_second_whose_processes_were_not_read_shows_the_episode_summary_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.explain_error = Some(SourceError::new(
+            ErrorKind::Server,
+            "the service did not accept this request: process rows not read at 2026-10-04T00:02:00Z: the process \
+             block of 2026-10-04T00:00:00Z does not decode (120 ticks and 480 rows for a row of 121 ticks and 480 \
+             rows)",
+        ));
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            (
+                value_of(&h, "Explain status"),
+                value_of(&h, "Explain episode")
+            ),
+            (
+                perfy::ui::pages::timeline::NOT_READ_TEXT.to_owned(),
+                format!(
+                    "{}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
+                    local(look, 60),
+                    local(look, 179)
+                )
             )
         );
     }
