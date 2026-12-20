@@ -120,6 +120,11 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   gate left by a killed shell is therefore found (stop that process) instead of colliding with the next one (DLL
   initialisation failures 0xc0000142 in test processes; BC-2916). Gates in different worktrees do not block each
   other there.
+- Each worktree builds into its own target folder, the integration worktree included (item 512, BC-3293): xtask
+  acts on the repository it was built from (`CARGO_MANIFEST_DIR`), and with a shared target folder `cargo xtask`
+  runs the `xtask.exe` that another worktree copied there last, so a gate, the pre-commit hook or the replay would
+  act on that worktree. xtask refuses to run outside the repository it was built from and says how to build it
+  again.
 - One gate runs at a time on the PC (item 234): the gate holds `xtask-check.lock` in `%LOCALAPPDATA%\Perfy-dev\gate`
   and the others wait, in the order they arrived (item 489): each waiting gate holds a ticket file in `gate\queue`,
   named by its arrival time, with share mode 0, and tries the lock only when no earlier ticket is still held; the

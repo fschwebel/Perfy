@@ -17918,6 +17918,31 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the writer, which then runs the overdue pass; nothing waits for the relabel worker's pace; the sampling lanes
     re-check within 5 s and wake at a resume.
 
+### BC-3293 A tool binary that acts on the repository fixed at its build, run from another worktree
+
+- **Class**: a development tool finds the repository it works on from a path fixed when it was built
+  (`env!("CARGO_MANIFEST_DIR")`), and Cargo runs the copy of the binary in the target folder's profile folder: with a
+  target folder shared between worktrees, that copy is the one of the worktree that built the tool last (a worktree
+  whose own build is up to date does not copy its binary again), so a command typed in one worktree acts on another.
+- **Seen in**: 2026-12-20, the first integration batch of the performance hunt: the integration worktree's gate ran
+  with main's target folder (`CARGO_TARGET_DIR`), and `cargo xtask snapshot --replay` in main then refused "run it in
+  the checkout of main, not on refs/heads/int/batch1": it ran the integration worktree's xtask. A gate
+  (`cargo xtask check`) or the pre-commit hook (`cargo xtask gate-stamp --check`) in main would have checked or
+  compared the integration worktree instead.
+- **Search**: `rg -n "CARGO_MANIFEST_DIR" xtask/src crates --glob '!**/*tests*'` in code that runs as a tool (not in
+  tests, where the test binary's own path is meant); and every documented use of `CARGO_TARGET_DIR` shared between
+  worktrees (AGENTS.md section 5, testing.md, the briefs of tracks and integrations).
+- **Prevention**: xtask refuses to run unless the current folder lies inside the repository it was built from
+  (`checkout::same_checkout`, item 512); each worktree, the integration one included, builds into its own target
+  folder (testing.md section 2).
+- **Regression test**: `xtask` `checkout::tests::a_sibling_worktree_whose_name_extends_the_repositorys_is_refused`,
+  `a_binary_built_from_a_worktree_that_was_removed_is_refused`, `a_folder_inside_the_repository_is_the_same_checkout`,
+  `the_test_binary_runs_inside_the_repository_it_was_built_from`.
+- **Instances**:
+  - 2026-12-20 (item 512): `xtask` (`repo_root`), run through main's target folder after an integration gate there
+    (fixed: the guard; the integration worktree builds into its own target folder). Checked: the shipped programs do
+    not read `CARGO_MANIFEST_DIR` (its uses are in tests and build scripts).
+
 ### BC-3320 A strict comparison with the smallest value used as "no lower bound"
 
 - **Class**: a scan from the start is written as `key > i64::MIN` (or a cursor starts at `i64::MIN` and asks for the

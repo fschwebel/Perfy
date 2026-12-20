@@ -13,6 +13,7 @@ mod cfb;
 mod changelog;
 mod check;
 mod checklock;
+mod checkout;
 mod conversation;
 mod elevnames;
 mod envpins;
@@ -149,6 +150,20 @@ commands:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Item 512 (BC-3293): never act on another worktree's repository through a shared target folder.
+    if !matches!(
+        args.first().map(String::as_str),
+        None | Some("help" | "-h" | "--help")
+    ) {
+        let refused = match std::env::current_dir() {
+            Ok(cwd) => checkout::same_checkout(&repo_root(), &cwd).err(),
+            Err(e) => Some(format!("cannot read the current folder: {e}")),
+        };
+        if let Some(reason) = refused {
+            eprintln!("xtask: {reason}");
+            return ExitCode::from(2);
+        }
+    }
     match args.first().map(String::as_str) {
         None | Some("help" | "-h" | "--help") => {
             print!("{USAGE}");
