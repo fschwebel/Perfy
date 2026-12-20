@@ -272,8 +272,9 @@ pub trait Local {
     /// Asks Windows to open `url` in the default browser (item 439: the Hardware support card's issue form; the
     /// window never connects). Only [`perfy_win::helper::HARDWARE_SUPPORT_FORM`] is opened.
     fn open_url(&mut self, url: &str) -> Result<(), String>;
-    /// The image names (`ollama.exe`) of the processes `pids` from a process snapshot read as this user (item 434:
-    /// the window names the programs that hold GPU memory, [`crate::ui::gpu_users`]); a process that is not running
+    /// The image names (`ollama.exe`) of the processes `pids`, each looked up by its ID as this user (item 434: the
+    /// window names the programs that hold GPU memory, [`crate::ui::gpu_users`]; item 508: at most
+    /// [`crate::ui::gpu_users::MAX_PIDS`] lookups, [`crate::ui::gpu_users::names_of`]); a process that is not running
     /// is left out. An error says why no name could be read (an unsupported Windows build); the window then shows
     /// "process <id>".
     fn image_names(&self, pids: &[u64]) -> Result<Vec<(u64, String)>, String>;
@@ -509,7 +510,7 @@ impl Local for SystemLocal {
     }
 
     fn image_names(&self, pids: &[u64]) -> Result<Vec<(u64, String)>, String> {
-        perfy_win::nt::image_names(pids).map_err(|e| e.to_string())
+        crate::ui::gpu_users::names_of(pids, perfy_win::nt::process_image_name)
     }
 
     fn open_task_manager(&mut self) -> Result<(), String> {
@@ -1101,6 +1102,199 @@ mod tests {
             } else {
                 AgentOffer::NotInstalled
             }
+        );
+    }
+
+    /// A child process for the name lookups: System32's `cmd.exe`, waiting on its input until the test ends.
+    struct WaitingChild(std::process::Child);
+
+    impl WaitingChild {
+        fn start() -> WaitingChild {
+            let system32 = perfy_win::vendor::system32().expect("System32");
+            let child = std::process::Command::new(format!("{system32}\\cmd.exe"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("cmd.exe starts");
+            WaitingChild(child)
+        }
+
+        fn pid(&self) -> u64 {
+            u64::from(self.0.id())
+        }
+    }
+
+    impl Drop for WaitingChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The file name of this test binary, in lower case.
+    fn own_file_name() -> String {
+        std::env::current_exe()
+            .expect("the test binary")
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .to_lowercase()
+    }
+
+    /// The names of an [`Local::image_names`] answer in lower case.
+    fn lowered(names: Vec<(u64, String)>) -> Vec<(u64, String)> {
+        names
+            .into_iter()
+            .map(|(pid, name)| (pid, name.to_lowercase()))
+            .collect()
+    }
+
+    /// Whether this Windows build is one whose class 88 layout was checked; on another build every read fails.
+    fn layout_checked() -> bool {
+        perfy_win::nt::os_version().is_ok_and(|v| perfy_win::nt::layout_allowed(v.build))
+    }
+
+    /// Item 508: the window names its own process and a child it starts by their file names, looked up by ID.
+    #[test]
+    fn os_the_window_names_its_own_process_and_a_child_it_starts() {
+        let child = WaitingChild::start();
+        let me = u64::from(std::process::id());
+        let named = SystemLocal::default().image_names(&[me, child.pid()]);
+        if !layout_checked() {
+            assert!(named.is_err(), "{named:?}");
+            return;
+        }
+        assert_eq!(
+            named.map(lowered),
+            Ok(vec![
+                (me, own_file_name()),
+                (child.pid(), "cmd.exe".to_owned())
+            ])
+        );
+    }
+
+    /// Item 508: an ID that names no process is left out, and the read does not fail.
+    #[test]
+    fn os_an_id_that_names_no_process_is_left_out() {
+        let named = SystemLocal::default().image_names(&[0xFFFF_FFFC]);
+        if !layout_checked() {
+            assert!(named.is_err(), "{named:?}");
+            return;
+        }
+        assert_eq!(named, Ok(Vec::new()));
+    }
+
+    /// BC-3340: an ID beside the test's own (its ID plus 1 to 3) does not name it. Windows ignores the two low bits of
+    /// a process ID: class 88 answers these IDs with the test's own image path, which the first assertion shows.
+    #[test]
+    fn os_an_id_beside_a_running_process_does_not_name_it() {
+        if !layout_checked() {
+            return;
+        }
+        let me = u64::from(std::process::id());
+        let beside = [me + 1, me + 2, me + 3];
+        let answered: Vec<String> = beside
+            .iter()
+            .map(|&pid| {
+                perfy_win::nt::process_image_name(pid)
+                    .map(|path| crate::ui::gpu_users::file_name(&path).to_lowercase())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(answered, vec![own_file_name(); 3], "class 88's answer");
+        assert_eq!(SystemLocal::default().image_names(&beside), Ok(Vec::new()));
+    }
+
+    /// Item 508: at most 8 IDs are looked up. The test's own process asked for after 8 IDs that name no process is not
+    /// named (the window shows "process <id>" for it, `gpu_users::GpuUsers::label`); asked for first, it is.
+    #[test]
+    fn os_only_the_first_eight_ids_are_looked_up() {
+        if !layout_checked() {
+            return;
+        }
+        let me = u64::from(std::process::id());
+        let none: Vec<u64> = (0..8u64).map(|n| 0xFFFF_FFFC - 4 * n).collect();
+        let last: Vec<u64> = none.iter().copied().chain([me]).collect();
+        let first: Vec<u64> = [me].into_iter().chain(none.iter().copied()).collect();
+        let local = SystemLocal::default();
+        assert_eq!(
+            (
+                local.image_names(&last),
+                local.image_names(&first).map(lowered)
+            ),
+            (Ok(Vec::new()), Ok(vec![(me, own_file_name())]))
+        );
+    }
+
+    /// Item 508: the cost of the window's read of the GPU users' names by a lookup of each ID (class 88, this build)
+    /// against the snapshot of every process and thread it read before (class 5: a new 1 MiB reader, one snapshot and
+    /// a scan for the IDs, as `perfy_win::nt::image_names` did), for 2 IDs (a GPU's two largest users) and 8 (the most
+    /// asked for); 200 reads of each, interleaved; prints the medians and the 90th percentiles. Slow tier; run with
+    /// `--cargo-profile release`.
+    #[test]
+    fn slow_bench_gpu_user_names() {
+        let snapshot_read = |wanted: &[u64]| -> usize {
+            let mut reader = perfy_win::nt::ProcessReader::new().expect("a reader");
+            let snapshot = reader.snapshot().expect("a snapshot");
+            snapshot
+                .iter()
+                .map_while(Result::ok)
+                .filter(|p| wanted.contains(&p.info.pid) && !p.image_name().is_empty())
+                .count()
+        };
+        let local = SystemLocal::default();
+        let child = WaitingChild::start();
+        let me = u64::from(std::process::id());
+        // Six more processes that class 88 names (the first ones listed: long-lived system processes).
+        let others: Vec<u64> = perfy_win::nt::processes()
+            .expect("a process list")
+            .iter()
+            .map(|p| p.info.pid)
+            .filter(|&pid| {
+                pid > crate::ui::gpu_users::SYSTEM_PID && pid != me && pid != child.pid()
+            })
+            .filter(|&pid| local.image_names(&[pid]).is_ok_and(|n| n.len() == 1))
+            .take(6)
+            .collect();
+        let pids: Vec<u64> = [me, child.pid()].into_iter().chain(others).collect();
+        assert_eq!(pids.len(), 8);
+        let two = &pids[..2];
+        let mut times: [Vec<f64>; 4] = Default::default();
+        for _ in 0..200 {
+            for (k, (wanted, snapshot)) in [
+                (two, true),
+                (two, false),
+                (&pids[..], true),
+                (&pids[..], false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let t = std::time::Instant::now();
+                let named = if snapshot {
+                    snapshot_read(wanted)
+                } else {
+                    local.image_names(wanted).map_or(0, |n| n.len())
+                };
+                times[k].push(t.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(named);
+            }
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        let shown = |t: &Vec<f64>| format!("median {:.4} ms (p90 {:.4})", t[100], t[180]);
+        eprintln!(
+            "GPU user names, 2 IDs: snapshot {}, lookups {}; 8 IDs: snapshot {}, lookups {}",
+            shown(&times[0]),
+            shown(&times[1]),
+            shown(&times[2]),
+            shown(&times[3])
+        );
+        assert!(
+            times[3][100] < times[0][100],
+            "8 lookups cost less than one snapshot"
         );
     }
 

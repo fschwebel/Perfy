@@ -1,5 +1,5 @@
-//! The programs that hold GPU memory on Now's GPU panel (item 434): named by their image ("ollama.exe") from a process
-//! snapshot the window reads, "process 2328" when the name cannot be read, no 15-minute range on those rows, and one
+//! The programs that hold GPU memory on Now's GPU panel (item 434): named by their image ("ollama.exe") from a lookup
+//! by process ID in the window, "process 2328" when the name cannot be read, no 15-minute range on those rows, and one
 //! note under them when they hold much less than the VRAM in use. Synthetic series through the real UI paths, in both
 //! themes.
 
@@ -133,8 +133,8 @@ fn the_memory_users_are_named_by_their_image_in_both_themes() {
     }
 }
 
-/// A name that cannot be read reads "process 2328": an ID that is not in the snapshot, a read that fails, and a
-/// Windows build that gives no snapshot; the rest of the panel keeps drawing.
+/// A name that cannot be read reads "process 2328": an ID that names no running process, and a read that fails (a
+/// Windows build outside the checked layouts); the rest of the panel keeps drawing.
 #[test]
 fn a_name_that_cannot_be_read_reads_process_and_its_id_in_both_themes() {
     for look in [DARK, LIGHT] {
