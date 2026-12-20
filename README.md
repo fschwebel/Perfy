@@ -208,9 +208,19 @@ accounts, pipe checks, the staged administrator flow and import checks.
 
 ## Install
 
-You build the installer package from source ([docs/dev/README.md](docs/dev/README.md#44-package-and-install)); the
-AMD SDK headers are optional for the build, and the package does not depend on the PC it was built on. Check the
-package's SHA-256, then double-click it in File Explorer from your own session. The page "Install Perfy" lists the
+Download the installer package, `perfy-<version>-x64.msi`, from the
+[Releases page](https://github.com/fschwebel/Perfy/releases), or build it from source
+([docs/dev/README.md](docs/dev/README.md#44-package-and-install)); the AMD SDK headers are optional for the build, and
+the package does not depend on the PC it was built on. Check the package's SHA-256 against the one in the release
+notes (in PowerShell: `Get-FileHash <path of the package>`), then double-click it in File Explorer from your own
+session.
+
+The package is not code-signed, so Windows names no publisher for it: Microsoft Defender SmartScreen may show
+"Windows protected your PC" (click More info, then Run anyway), and the administrator prompt shows the publisher as
+Unknown. With Smart App Control on (Windows Security > App & browser control > Smart App Control), Windows blocks
+unsigned installers, and Perfy cannot be installed on that PC.
+
+The page "Install Perfy" lists the
 optional components as check boxes: Frame timing, and the hardware sensors service when AMD's Ryzen Master
 Monitoring SDK (on an AMD CPU) or PawnIO is found (it runs as SYSTEM and only reads sensors). On an AMD CPU without
 the SDK, the page says what the SDK adds and links to AMD's download page; other CPUs see nothing about it. Your
