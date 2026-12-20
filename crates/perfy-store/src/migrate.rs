@@ -416,18 +416,19 @@ pub fn rewrite_needed(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(crate::jobs::mark(conn, REWRITE_KEY)?.is_none_or(|m| m.micros() != versions_mark()))
 }
 
-/// Where a blob rewrite stands: the kind of [`Blob::ALL`] it is at and the last row id it scanned.
+/// Where a blob rewrite stands: the kind of [`Blob::ALL`] it is at and the last row id it scanned in that kind's
+/// table (`None`: none yet; the table is then read from its first row, whatever its id, BC-3320).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
     kind: usize,
-    last_id: i64,
+    last_id: Option<i64>,
 }
 
 impl Cursor {
     /// Before the first row of the first kind.
     pub const START: Cursor = Cursor {
         kind: 0,
-        last_id: i64::MIN,
+        last_id: None,
     };
 }
 
@@ -436,7 +437,10 @@ impl Cursor {
 pub const POSITION_TARGET_KEY: &str = "migrate/rewrite_target";
 
 /// The `job_state` key of the last row id the rewrite scanned in `blob`'s table, `i64::MAX` once that table is
-/// done (freeze review I2; keyed by table and column, so that the order of [`Blob::ALL`] does not matter).
+/// done (freeze review I2; keyed by table and column, so that the order of [`Blob::ALL`] does not matter), and
+/// `i64::MIN` before its first row, as every build saves it. A row numbered `i64::MIN` scanned last is therefore
+/// saved as the table's start: after a restart that one row is read again, and a rewrite of a blob already at this
+/// build's version writes nothing (BC-3320).
 fn position_key(blob: Blob) -> String {
     let (table, column) = blob.column();
     format!("{POSITION_PREFIX}{table}.{column}")
@@ -453,18 +457,23 @@ pub fn saved_cursor(conn: &Connection) -> rusqlite::Result<Cursor> {
     for (kind, blob) in Blob::ALL.iter().enumerate() {
         match crate::jobs::mark(conn, &position_key(*blob))?.map(Timestamp::micros) {
             Some(i64::MAX) => continue,
-            Some(last_id) => return Ok(Cursor { kind, last_id }),
-            None => {
+            None | Some(i64::MIN) => {
                 return Ok(Cursor {
                     kind,
-                    last_id: i64::MIN,
+                    last_id: None,
+                });
+            }
+            Some(last_id) => {
+                return Ok(Cursor {
+                    kind,
+                    last_id: Some(last_id),
                 });
             }
         }
     }
     Ok(Cursor {
         kind: Blob::ALL.len(),
-        last_id: i64::MIN,
+        last_id: None,
     })
 }
 
@@ -485,7 +494,7 @@ fn save_position(conn: &Connection, cursor: Cursor) -> rusqlite::Result<()> {
         for (kind, blob) in Blob::ALL.iter().enumerate() {
             let at = match kind.cmp(&cursor.kind) {
                 std::cmp::Ordering::Less => i64::MAX,
-                std::cmp::Ordering::Equal => cursor.last_id,
+                std::cmp::Ordering::Equal => cursor.last_id.unwrap_or(i64::MIN),
                 std::cmp::Ordering::Greater => break,
             };
             crate::jobs::set_mark(conn, &position_key(*blob), Timestamp::from_micros(at))?;
@@ -596,18 +605,27 @@ pub fn rewrite_pass(
         let limit = BATCH.min(budget.rows.saturating_sub(scanned)).max(1);
         // The ids of the batch first, then one row at a time: its blob is read, written again and dropped before
         // the next one is read (P-F19 of the 0.2.4 audit: a batch of 256 process blocks held every blob and its
-        // new encoding at once, 250 to 370 MB).
-        let batch: Vec<i64> = {
-            let mut st = conn.prepare(&format!(
-                "SELECT id FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
-            ))?;
-            st.query_map((cursor.last_id, limit as i64), |r| r.get(0))?
-                .collect::<Result<_, _>>()?
+        // new encoding at once, 250 to 370 MB). A table not started is read without a bound: `id > i64::MIN`
+        // would leave out a row numbered `i64::MIN` (BC-3320).
+        let batch: Vec<i64> = match cursor.last_id {
+            Some(last_id) => {
+                let mut st = conn.prepare(&format!(
+                    "SELECT id FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+                ))?;
+                st.query_map((last_id, limit as i64), |r| r.get(0))?
+                    .collect::<Result<_, _>>()?
+            }
+            None => {
+                let mut st =
+                    conn.prepare(&format!("SELECT id FROM {table} ORDER BY id LIMIT ?1"))?;
+                st.query_map([limit as i64], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?
+            }
         };
         if batch.is_empty() {
             *cursor = Cursor {
                 kind: cursor.kind.saturating_add(1),
-                last_id: i64::MIN,
+                last_id: None,
             };
             save_position(conn, *cursor)?;
             continue;
@@ -643,7 +661,7 @@ pub fn rewrite_pass(
                     // T4-F02: one undecodable row must not stop the rewrite of every later row for good.
                     Err(why) => corrupt.push((*id, why)),
                 }
-                last = *id;
+                last = Some(*id);
                 scanned = scanned.saturating_add(1);
                 // One decode can take a tenth of a second (a 4 h process block): the time is checked per row.
                 if started.elapsed() >= budget.time {

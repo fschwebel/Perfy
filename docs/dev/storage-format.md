@@ -336,8 +336,9 @@ last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (
   byte per kind (stage, chunk, ticks, rollup, processes, session summary, the last in the low byte); a writer start
   compares it with its own to decide whether its maintenance passes rewrite older blobs.
 - `migrate/rewrite_target` and `migrate/rewrite_at/<table>.<column>` (freeze review I2): the position of an
-  unfinished blob rewrite (the versions it leads to, and the last row id scanned per table, `i64::MAX` once done);
-  they are deleted when the rewrite ends.
+  unfinished blob rewrite (the versions it leads to, and the last row id scanned per table, `i64::MAX` once done and
+  `i64::MIN` before the table's first row, which a scan then reads whatever its id, BC-3320); they are deleted when
+  the rewrite ends.
 - `relabel/kept/<block start µs>/<tick count>` (RELABEL, DEC-153, N3R-F12): the classifier version for which the
   sealed label block with that start and tick count keeps older labels (its seconds' measurements are gone, or it
   could not be relabelled), so that the relabel skips it until a newer version; a block whose tick count changed

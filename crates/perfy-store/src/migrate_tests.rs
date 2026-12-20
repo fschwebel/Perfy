@@ -1030,3 +1030,136 @@ fn a_version_4_stage_row_is_current_and_left_as_it_is() {
         .expect("stage row");
     assert_eq!(stored, v4, "the bytes stay");
 }
+
+/// A store whose process blocks are the version 1 golden, as rows numbered `ids` (`i64::MIN` only another program
+/// writes), with no rewrite mark yet.
+fn store_with_numbered_older_blocks(dir: &TestDir, ids: &[i64]) -> std::path::PathBuf {
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    for (start, id) in ids.iter().enumerate() {
+        w.connection()
+            .execute(
+                "INSERT INTO proc_block (id, sample_group, block_start, tick_count, row_count, data) \
+                 VALUES (?1, 1, ?2, 2, 4, ?3)",
+                (id, start as i64, golden("proc-block-v1.hex")),
+            )
+            .expect("older process block");
+    }
+    drop(w);
+    dir.join("perfy.db")
+}
+
+/// Each process block's id and blob version.
+fn block_versions(path: &std::path::Path) -> Vec<(i64, Option<u8>)> {
+    let conn = db::open(path, Access::ReadOnly).expect("open");
+    let mut st = conn
+        .prepare("SELECT id, data FROM proc_block ORDER BY id")
+        .expect("prepare");
+    st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            Blob::Processes.version_of(&r.get::<_, Vec<u8>>(1)?),
+        ))
+    })
+    .expect("query")
+    .collect::<Result<_, _>>()
+    .expect("rows")
+}
+
+/// BC-3320: the rewrite reads a table not started from its first row, the one numbered `i64::MIN` included. Before,
+/// each table's scan started after `i64::MIN`, so that row kept its older blob while the rewrite set its done mark.
+#[test]
+fn the_rewrite_reaches_the_row_numbered_with_the_smallest_id() {
+    let dir = TestDir::new("migrate-smallest-id");
+    let path = store_with_numbered_older_blocks(&dir, &[i64::MIN, 7]);
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut cursor = Cursor::START;
+    let done = rewrite_pass(
+        &conn,
+        &mut cursor,
+        Budget::UNLIMITED,
+        &mut Report::default(),
+    )
+    .expect("pass");
+    let current = Some(Blob::Processes.current());
+    assert_eq!(
+        (
+            done,
+            block_versions(&path),
+            rewrite_needed(&conn).expect("mark")
+        ),
+        (true, vec![(i64::MIN, current), (7, current)], false)
+    );
+}
+
+/// BC-3320: a position saved before the fix keeps its meaning. `i64::MIN`, the value of a table not started, reads
+/// the table from its first row (the row numbered `i64::MIN` included, which is now rewritten); a row id means that
+/// the rows up to it are done, and they are not read again.
+#[test]
+fn saved_positions_keep_their_meaning() {
+    let older = Some(1);
+    let current = Some(Blob::Processes.current());
+    let kind = Blob::ALL
+        .iter()
+        .position(|b| *b == Blob::Processes)
+        .expect("a kind");
+    for (saved, expected) in [
+        (
+            i64::MIN,
+            vec![(i64::MIN, current), (7, current), (9, current)],
+        ),
+        (7, vec![(i64::MIN, older), (7, older), (9, current)]),
+    ] {
+        let dir = TestDir::new("migrate-saved-position");
+        let path = store_with_numbered_older_blocks(&dir, &[i64::MIN, 7, 9]);
+        let conn = db::open(&path, Access::ReadWrite).expect("open");
+        // As a build of this build's blob versions saves them: the tables before the process blocks done.
+        let mut positions = vec![(POSITION_TARGET_KEY.to_owned(), versions_mark())];
+        positions.extend(
+            Blob::ALL[..kind]
+                .iter()
+                .map(|b| (position_key(*b), i64::MAX)),
+        );
+        positions.push((position_key(Blob::Processes), saved));
+        for (key, value) in positions {
+            crate::jobs::set_mark(&conn, &key, Timestamp::from_micros(value)).expect("position");
+        }
+        let mut cursor = saved_cursor(&conn).expect("cursor");
+        rewrite_pass(
+            &conn,
+            &mut cursor,
+            Budget::UNLIMITED,
+            &mut Report::default(),
+        )
+        .expect("pass");
+        assert_eq!(block_versions(&path), expected, "saved position {saved}");
+    }
+}
+
+/// BC-3320: a pass that stops right after the row numbered `i64::MIN` saves the table's start (the value of a table
+/// not started), so a writer restarted then reads that row again. It is already at this build's version, so each
+/// row is rewritten once, and the passes go on past it.
+#[test]
+fn a_restart_after_the_row_numbered_with_the_smallest_id_rewrites_it_once() {
+    use crate::writer::Writer;
+    let dir = TestDir::new("migrate-smallest-id-restart");
+    let path = store_with_numbered_older_blocks(&dir, &[i64::MIN, 7]);
+    let resume = || {
+        Writer::resume(
+            db::open(&path, Access::ReadWrite).expect("open"),
+            StagePolicy::default(),
+        )
+        .expect("resume")
+    };
+    let mut w = resume();
+    let first = rewrite_until(&mut w, 1);
+    drop(w);
+    let mut w = resume();
+    let rest = rewrite_until(&mut w, u64::MAX);
+    let pending = w.rewrite_pending();
+    drop(w);
+    let current = Some(Blob::Processes.current());
+    assert_eq!(
+        (first, rest, pending, block_versions(&path)),
+        (1, 1, false, vec![(i64::MIN, current), (7, current)])
+    );
+}
