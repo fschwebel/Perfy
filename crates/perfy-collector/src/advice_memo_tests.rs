@@ -699,3 +699,35 @@ fn a_kept_block_damaged_in_place_is_answered_as_it_was_read() {
         "{fresh:?}"
     );
 }
+
+/// L3 (BC-977, review 503B-robustness-1): the block that holds the second day's prime95.exe hour does not decode.
+/// Its stress minutes, that day's highest, are unknown instead of free of stress tools, so H1-01's highest daily
+/// peak stays the game's (60.8 GiB, where prime95.exe's minutes would give 96 GiB) and the Inputs paragraph names
+/// the block.
+#[test]
+fn an_undecodable_block_never_makes_its_stress_minutes_a_memory_peak() {
+    let store = Store::three_days("advice-memo-undecodable");
+    store
+        .w
+        .connection()
+        .execute(
+            "UPDATE proc_block SET tick_count = tick_count + 1 WHERE sample_group = 1 AND block_start = ?1",
+            [(T0 + DAY + 12 * H) * 1_000_000],
+        )
+        .expect("corrupt");
+    let now = ts(T0 + 3 * DAY);
+    let e = evaluate_fresh(&store.view(), now, None).expect("advice");
+    let (_, telemetry, _) =
+        crate::advice_cmd::stress_inputs(&store.view(), now, &StressHours::default())
+            .expect("inputs");
+    let named = e.inputs.contains(
+        "peak-candidate minutes unknown, their process rows did not read (process rows: the block of \
+         2026-10-04T12:00:00Z does not decode",
+    );
+    assert_eq!(
+        (telemetry.memory_need.map(|p| p.highest), named),
+        (Some(65_283_293_184), true),
+        "{}",
+        e.inputs
+    );
+}

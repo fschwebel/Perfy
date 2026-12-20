@@ -409,7 +409,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   checked: one checked day's peak may be the one extreme day, so with one, D4 gives insufficient evidence too
   (N4-DSR-F-02). An hour whose rows do not read is unknown (L3, BC-977): its
   seconds are not peak candidates, the day's peak falls to the next second of a readable hour, and the Inputs
-  paragraph names the error. One extreme day cannot size the advice (BC-950).
+  paragraph names the error. A stored process block of the analysed group that does not decode is such a read for
+  the hours of its 4 h block, for D4, H1-01 and H1-04 alike (item 503; before, its hours read as having process rows
+  and no stress tool); another group's block that does not decode changes nothing. One extreme day cannot size the
+  advice (BC-950).
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
   programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: most likely a stress test or a memory leak, so

@@ -517,6 +517,11 @@ struct ProcHours {
 /// depends on that group's stored rows alone (the instances of another group's rows took part in the order of the
 /// image indices, which breaks ties between holders of equal bytes) and the Advice worker can keep it while the
 /// group's stored blocks are unchanged (`advice_memo`).
+///
+/// L3 (BC-977): a stored block of the analysed group that does not decode leaves the hours of the range unknown: the
+/// read fails, naming the block, so that D4, H1-01 and the cross scan count them as hours whose process rows did not
+/// read and say so in the Inputs paragraph. Before, its hours read as having process rows and no stress tool, so a
+/// stress-test second could become a daily commit peak. Another group's block that does not decode changes nothing.
 fn stress_hours(
     view: &StoreView,
     first: i64,
@@ -527,6 +532,21 @@ fn stress_hours(
     let to = Timestamp::from_micros(first.saturating_add(n).saturating_mul(HOUR_US));
     let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
     let whole = procs.corrupt.is_empty();
+    if !whole {
+        let analysed: std::collections::BTreeSet<i64> = view
+            .proc_blocks(crate::analytics::ANALYSED_GROUP, from, to)
+            .map_err(ctx("process rows"))?
+            .iter()
+            .map(|b| b.id)
+            .collect();
+        if let Some(bad) = procs.corrupt.iter().find(|c| analysed.contains(&c.id)) {
+            return Err(format!(
+                "process rows: the block of {} does not decode ({})",
+                crate::format::utc(bad.ts),
+                bad.reason
+            ));
+        }
+    }
     let ids = procs
         .ticks
         .iter()
@@ -4723,6 +4743,109 @@ mod tests {
         );
         assert_eq!(shared.get(&view, first + 8).map(|r| r.is_some()), Ok(false));
         assert_eq!(shared.blocks(), 2);
+    }
+
+    /// L3 (BC-977, review 503B-robustness-1): the hours of a stored block of the analysed group that does not decode
+    /// (its stored tick count disagrees with its ticks, T4-F06) do not read: an error naming the block, never hours
+    /// with process rows and no stress tool; the hours of the next block still read.
+    #[test]
+    fn the_hours_of_an_undecodable_block_do_not_read() {
+        let (dir, view, first) = stress_store("advice-cmd-stress-undecodable", &[0, 4, 8]);
+        drop(view);
+        let conn = perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+            .expect("open");
+        conn.execute(
+            "UPDATE proc_block SET tick_count = tick_count + 1 WHERE block_start = ?1",
+            [first * HOUR_US],
+        )
+        .expect("corrupt");
+        drop(conn);
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let hours = StressHours::default();
+        let bad = hours.get(&view, first).map(|r| r.map(|r| r.len()));
+        let next = hours.get(&view, first + 4).map(|r| r.map(|r| r.len()));
+        assert_eq!(
+            (
+                bad.map_err(|e| e.starts_with(
+                    "process rows: the block of 2026-10-03T08:00:00Z does not decode"
+                )),
+                next
+            ),
+            (Err(true), Ok(Some(1)))
+        );
+    }
+
+    /// L3 (BC-977): only the analysed group's blocks count: another group's stored block that does not decode leaves
+    /// the analysed group's hours readable, with their stress-tool seconds.
+    #[test]
+    fn another_groups_undecodable_block_leaves_the_hours_readable() {
+        use perfy_model::frame::{GroupFrame, GroupId};
+        use perfy_model::process::{
+            Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
+        };
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        // 2026-10-03T08:00:00Z: a 4 h block boundary.
+        const T0: i64 = 1_791_014_400;
+        let row = |pid: u64, image: &str| ProcessRow {
+            pid,
+            create_time: pid as i64,
+            parent_pid: 4,
+            image: std::sync::Arc::from(image),
+            cpu_time: Some(156_250),
+            working_set: 1 << 30,
+            private_bytes: 1 << 30,
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
+            threads: 4,
+            max_thread_busy: None,
+            busiest_thread_id: None,
+            saturated_threads: 0,
+            gpu: None,
+            session: None,
+            in_run: false,
+            run_render: false,
+        };
+        let dir = perfy_testkit::TestDir::new("advice-cmd-other-group-undecodable");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let (g, o) = (crate::analytics::ANALYSED_GROUP, GroupId(2));
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        w.register_group(o, "other", 1_000_000).expect("group");
+        // A tick a minute for 4 h and one more, so that both groups' blocks of the 4 h are sealed.
+        for k in 0..=240i64 {
+            let t = Timestamp::from_secs(T0 + k * 60);
+            for (group, image) in [(g, "prime95.exe"), (o, "other.exe")] {
+                let section = ProcessSection {
+                    group,
+                    tick: t,
+                    activity: Activity::Unknown,
+                    data: ProcessTick {
+                        rows: vec![row(if group == g { 10 } else { 20 }, image)],
+                        other: OtherBucket::default(),
+                        foreground: None,
+                    },
+                };
+                let frame = GroupFrame {
+                    group,
+                    tick: t,
+                    samples: Vec::new(),
+                };
+                w.accept_with_processes(&frame, Some(&section))
+                    .expect("accept");
+            }
+        }
+        w.stage().expect("stage");
+        w.connection()
+            .execute(
+                "UPDATE proc_block SET tick_count = tick_count + 1 WHERE sample_group = 2",
+                [],
+            )
+            .expect("corrupt");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let seconds = stress_hours(&view, T0.div_euclid(3600), 4, None)
+            .map(|r| r.hours.iter().map(HashMap::len).sum::<usize>());
+        assert_eq!(seconds, Ok(240));
     }
 
     /// BOUND-FOLLOW: D4 maps an hour the evaluation may no longer read to "not checked" seconds, never to "no stress
