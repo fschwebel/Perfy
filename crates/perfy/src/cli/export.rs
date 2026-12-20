@@ -11,15 +11,19 @@
 //!   (ui.md: CSV export is invariant); `text` names the code of a `label.*` series (state, role, workload,
 //!   reason, tags joined with `+`) and is empty otherwise. Values travel as `f32` on the wire, so a tag bitset
 //!   with a bit at 2^24 or above and bits more than 24 places below it loses the low bits (LE-25: every second
-//!   with a local-AI tag); for such a value the export asks the per-second Timeline of the chunk once, whose runs
-//!   name each second's tags exactly, and writes those names and the exact bitset ([`tag_names`]). The text ends in
-//!   `+?` only when that answer is missing or does not give the stored value (an older service).
+//!   with a local-AI tag); for such a value the export asks the per-second Timeline of that hour of the window
+//!   once ([`TAG_SECONDS`]), whose runs name each second's tags exactly, and writes those names and the exact bitset
+//!   ([`tag_names`]). The text ends in `+?` only when that answer is missing or does not give the stored value (an
+//!   older service).
 //! - Entities never carry identifiers ([`entity_text`]: a disk by model, never its serial number; a GPU by
 //!   vendor and device id; an interface by its position in the catalogue, `net/0`, never any part of its GUID,
 //!   which is stable per machine). Redaction is also on by default, as for reports ([`super::redact`]): the entity
 //!   texts pass through it; `--no-redact` skips that pass.
-//! - Requests go in chunks of [`CHUNK_SECONDS`] and [`CHUNK_IDS`] series over one connection, and rows are
-//!   written as they arrive, so memory stays bounded.
+//! - Requests go over one connection, each for at most [`CHUNK_SECONDS`] (2 h) and [`CHUNK_IDS`] (64) series, cut at
+//!   every 2 h boundary of UTC ([`plan`]) so that none crosses one of the store's 4 h blocks (item 506: requests of
+//!   one hour and 16 series decoded a compacted day up to 24 times per series). The rows of each request window are
+//!   merged by second in catalogue order ([`merge`]) and written through a buffer of [`WRITE_BUFFER`], so memory stays
+//!   bounded: 8 bytes per sample of one window (about 26 MB for 450 series sampled every second).
 
 use super::redact::Redactor;
 use super::report::parse_utc;
@@ -42,10 +46,17 @@ use std::process::ExitCode;
 
 /// The longest window: one day.
 pub const MAX_SECONDS: i64 = 86_400;
-/// Seconds per request (one column per second).
-pub const CHUNK_SECONDS: i64 = 3_600;
-/// Series per request: 16 series of 3 600 columns of 18 bytes make about 1 MB, well below the 16 MiB reply limit.
-pub const CHUNK_IDS: usize = 16;
+/// Seconds per request, at most: 7 200 columns of one second, within the wire's 8 192 (`MAX_QUERY_PX`).
+pub const CHUNK_SECONDS: i64 = 7_200;
+/// Series per request: the wire's most (`MAX_QUERY_IDS`). 64 series of 7 200 columns of 18 bytes make 8.3 MB, and
+/// their gaps at most 1.1 MB more (1 024 of 17 bytes each): within the 16 MiB reply limit
+/// (`the_largest_reply_fits_a_frame`).
+pub const CHUNK_IDS: usize = perfy_wire::ui::MAX_QUERY_IDS;
+/// Seconds of one per-second Timeline request for the tag names (LE-25), counted from `--from`: its runs, at most
+/// 3 600, fit the reply's 4 096 (`MAX_RUNS`), so none is merged or left out.
+pub const TAG_SECONDS: i64 = 3_600;
+/// The CSV writer's buffer: 1 MiB.
+pub const WRITE_BUFFER: usize = 1 << 20;
 /// The CSV header.
 pub const HEADER: &str = "utc,metric,entity,source,unit,value,text";
 
@@ -206,8 +217,8 @@ fn tag_names(
         let names: Vec<String> = run.tags.iter().map(|t| t.as_str().to_owned()).collect();
         let first = run.from.micros().div_euclid(1_000_000);
         let end = run.to.micros().div_euclid(1_000_000);
-        // A run lies within the asked range, at most a chunk of seconds.
-        for second in first..end.min(first.saturating_add(CHUNK_SECONDS)) {
+        // A run lies within the asked range, at most an hour of seconds.
+        for second in first..end.min(first.saturating_add(TAG_SECONDS)) {
             out.insert(second, names.clone());
         }
     }
@@ -259,9 +270,10 @@ pub fn value_text(v: f32) -> String {
 struct Selected {
     id: SeriesId,
     metric: String,
-    entity: String,
-    source: String,
-    unit: String,
+    /// The part of its rows between the time and the value, built once: `,<metric>,<entity>,<source>,<unit>,`.
+    prefix: String,
+    /// Whether its values are codes that [`label_text`] names (a `label.*` metric).
+    labelled: bool,
 }
 
 /// The entity of a row, without identifiers, whatever the redaction: a GPU by vendor and device id
@@ -324,15 +336,94 @@ fn select(
                     sanitize::text(&text, 128)
                 })
                 .clone();
+            let metric = e.desc.key.metric.as_str();
+            let source = sanitize::text(e.desc.key.source.as_str(), 64);
             Selected {
                 id: e.id,
-                metric: e.desc.key.metric.as_str().to_owned(),
-                entity,
-                source: sanitize::text(e.desc.key.source.as_str(), 64),
-                unit: e.desc.unit.symbol().to_owned(),
+                metric: metric.to_owned(),
+                prefix: format!(
+                    ",{},{},{},{},",
+                    field(metric),
+                    field(&entity),
+                    field(&source),
+                    field(e.desc.unit.symbol())
+                ),
+                labelled: metric.starts_with("label."),
             }
         })
         .collect()
+}
+
+/// The time ranges of the requests for `[from, to)`, in seconds since the UNIX epoch and in time order: cut at every
+/// multiple of [`CHUNK_SECONDS`], so that each lies within one 2 h slot of UTC, and so within one of the store's 4 h
+/// blocks and one day.
+pub fn plan(from: i64, to: i64) -> Vec<(i64, i64)> {
+    let mut ranges = Vec::new();
+    let mut start = from;
+    while start < to {
+        let next = start
+            .div_euclid(CHUNK_SECONDS)
+            .saturating_add(1)
+            .saturating_mul(CHUNK_SECONDS);
+        let end = next.min(to);
+        if end <= start {
+            break;
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// Calls `row` for each sample of one request window, by second and then in catalogue order: `columns[at]` holds the
+/// (second, value) pairs of series `at`, the seconds strictly increasing (the wire's order). A per-second merge: each
+/// series' next pair is compared with the second being written, so nothing is sorted.
+pub fn merge(
+    columns: &[Vec<(u16, f32)>],
+    mut row: impl FnMut(u16, usize, f32) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(last) = columns.iter().filter_map(|c| c.last()).map(|c| c.0).max() else {
+        return Ok(());
+    };
+    let mut next = vec![0usize; columns.len()];
+    for second in 0..=last {
+        for (at, (series, k)) in columns.iter().zip(next.iter_mut()).enumerate() {
+            if let Some(&(s, v)) = series.get(*k)
+                && s == second
+            {
+                row(second, at, v)?;
+                *k += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tag names of the per-second Timeline (LE-25), asked once per hour of the export counted from its start
+/// ([`TAG_SECONDS`]) and only for a tags value beyond the float's precision; the last hour asked is kept.
+#[derive(Default)]
+struct TagNames {
+    hour: Option<i64>,
+    names: Option<BTreeMap<i64, Vec<String>>>,
+}
+
+impl TagNames {
+    /// The tag names of second `at` (since the UNIX epoch) of the export `[start, end)`, from the Timeline of its hour.
+    fn of(
+        &mut self,
+        ask: &mut dyn FnMut(Request) -> Result<Reply, String>,
+        (start, end): (i64, i64),
+        at: i64,
+    ) -> Option<&[String]> {
+        let hour = at.saturating_sub(start).div_euclid(TAG_SECONDS);
+        if self.hour != Some(hour) {
+            let from = start.saturating_add(hour.saturating_mul(TAG_SECONDS));
+            let to = from.saturating_add(TAG_SECONDS).min(end);
+            self.names = tag_names(ask, Timestamp::from_secs(from), Timestamp::from_secs(to));
+            self.hour = Some(hour);
+        }
+        self.names.as_ref()?.get(&at).map(Vec::as_slice)
+    }
 }
 
 /// What an export wrote.
@@ -364,20 +455,23 @@ pub fn export(
         series: selected.len(),
         rows: 0,
     };
-    let total = args.to.micros_since(args.from) / 1_000_000;
-    let mut offset = 0i64;
-    while offset < total {
-        let seconds = CHUNK_SECONDS.min(total - offset);
-        let from = Timestamp::from_secs(args.from.micros() / 1_000_000 + offset);
-        let to = Timestamp::from_secs(args.from.micros() / 1_000_000 + offset + seconds);
-        // Rows of this chunk, by second, then in catalogue order.
-        let mut rows: Vec<(u16, usize, f32)> = Vec::new();
+    let start = args.from.micros() / 1_000_000;
+    let end = start.saturating_add(args.to.micros_since(args.from) / 1_000_000);
+    // Each series' (second, value) pairs of the request window being written; kept across windows for their memory.
+    let mut columns: Vec<Vec<(u16, f32)>> = vec![Vec::new(); selected.len()];
+    let mut tags = TagNames::default();
+    for (from_s, to_s) in plan(start, end) {
+        let (from, to) = (Timestamp::from_secs(from_s), Timestamp::from_secs(to_s));
+        let px =
+            u16::try_from(to_s.saturating_sub(from_s)).map_err(|_| "chunk too long".to_owned())?;
+        columns.iter_mut().for_each(Vec::clear);
+        let mut answered = vec![false; selected.len()];
         for (part, group) in selected.chunks(CHUNK_IDS).enumerate() {
             let query = SeriesQuery {
                 ids: group.iter().map(|s| s.id).collect(),
                 from,
                 to,
-                px: u16::try_from(seconds).map_err(|_| "chunk too long".to_owned())?,
+                px,
             };
             let data = match ask(Request::QuerySeries(query))? {
                 Reply::SeriesData(d) => d,
@@ -395,45 +489,51 @@ pub fn export(
                     return Err("the reply names a series that was not asked for".to_owned());
                 };
                 let at = part * CHUNK_IDS + index;
-                rows.extend(envelope.columns.iter().map(|c| (c.index, at, c.last)));
+                // A series answered twice would break the order of its seconds that the merge relies on.
+                match (columns.get_mut(at), answered.get_mut(at)) {
+                    (Some(series), Some(seen)) if !*seen => {
+                        *seen = true;
+                        series.extend(envelope.columns.iter().map(|c| (c.index, c.last)));
+                    }
+                    _ => return Err("the reply names a series twice".to_owned()),
+                }
             }
         }
-        rows.sort_by_key(|&(second, at, _)| (second, at));
-        // LE-25: the chunk's tags by name, asked once and only for a tags value beyond the float's precision.
-        let mut names: Option<Option<BTreeMap<i64, Vec<String>>>> = None;
-        for (second, at, v) in rows {
+        // The time text of the second being written, made once per second.
+        let mut stamp: Option<(u16, String)> = None;
+        merge(&columns, |second, at, v| {
             let Some(s) = selected.get(at) else {
                 return Err("the reply names a series that was not asked for".to_owned());
             };
-            let t = Timestamp::from_secs(from.micros() / 1_000_000 + i64::from(second));
-            let mut value = value_text(v);
-            let mut text = label_text(&s.metric, f64::from(v)).unwrap_or_default();
-            if s.metric == "label.tags" && f64::from(v) >= TAGS_EXACT_BELOW {
-                let by_second = names.get_or_insert_with(|| tag_names(&mut *ask, from, to));
-                if let Some((bits, shown)) = by_second
-                    .as_ref()
-                    .and_then(|m| m.get(&t.micros().div_euclid(1_000_000)))
-                    .and_then(|n| exact_tags(n, v))
+            let t = from_s.saturating_add(i64::from(second));
+            if stamp
+                .as_ref()
+                .is_none_or(|(at_second, _)| *at_second != second)
+            {
+                stamp = Some((second, utc_text(Timestamp::from_secs(t))));
+            }
+            let time = stamp.as_ref().map_or("", |(_, text)| text.as_str());
+            out.write_all(time.as_bytes()).map_err(io)?;
+            out.write_all(s.prefix.as_bytes()).map_err(io)?;
+            if s.labelled {
+                let mut value = value_text(v);
+                let mut text = label_text(&s.metric, f64::from(v)).unwrap_or_default();
+                if s.metric == "label.tags"
+                    && f64::from(v) >= TAGS_EXACT_BELOW
+                    && let Some((bits, shown)) = tags
+                        .of(&mut *ask, (start, end), t)
+                        .and_then(|n| exact_tags(n, v))
                 {
                     value = bits.to_string();
                     text = shown;
                 }
+                writeln!(out, "{value},{}", field(&text)).map_err(io)?;
+            } else {
+                writeln!(out, "{v},").map_err(io)?;
             }
-            writeln!(
-                out,
-                "{},{},{},{},{},{},{}",
-                utc_text(t),
-                field(&s.metric),
-                field(&s.entity),
-                field(&s.source),
-                field(&s.unit),
-                value,
-                field(&text)
-            )
-            .map_err(io)?;
             summary.rows += 1;
-        }
-        offset += seconds;
+            Ok(())
+        })?;
     }
     out.flush().map_err(io)?;
     Ok(summary)
@@ -474,7 +574,7 @@ pub fn main(args: &[String]) -> ExitCode {
     let result = match &args.out {
         None => {
             let stdout = std::io::stdout();
-            let mut w = std::io::BufWriter::new(stdout.lock());
+            let mut w = std::io::BufWriter::with_capacity(WRITE_BUFFER, stdout.lock());
             export(&mut ask, &args, redactor.as_ref(), &mut w)
         }
         Some(path) => match perfy_win::outfile::create_new(path) {
@@ -515,7 +615,7 @@ fn write_or_remove<S>(
     file: std::fs::File,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<S, String>,
 ) -> Result<S, String> {
-    let mut w = std::io::BufWriter::new(file);
+    let mut w = std::io::BufWriter::with_capacity(WRITE_BUFFER, file);
     let result = write(&mut w).and_then(|s| {
         w.into_inner()
             .map_err(|e| e.to_string())
@@ -890,5 +990,588 @@ mod tests {
         let small = Tags::from_bits(1 << 16 | 1 << 8).bits();
         let rows = export_rows(&mut tags_service(small, &[], false));
         assert!(rows[0].ends_with(",bg_spinner+power"), "{rows:?}");
+    }
+
+    /// One stored series of a [`store_service`]: its metric, entity and unit, and its samples by second since the UNIX
+    /// epoch, each with the tag names that the Timeline gives for that second (`label.tags` only).
+    struct Stored {
+        metric: String,
+        entity: EntityKey,
+        unit: perfy_model::units::Unit,
+        samples: BTreeMap<i64, (f32, Vec<&'static str>)>,
+    }
+
+    impl Stored {
+        fn new(metric: &str, samples: &[(i64, f32)]) -> Stored {
+            Stored {
+                metric: metric.to_owned(),
+                entity: EntityKey::system(),
+                unit: perfy_model::units::Unit::Count,
+                samples: samples
+                    .iter()
+                    .map(|&(at, v)| (at, (v, Vec::new())))
+                    .collect(),
+            }
+        }
+    }
+
+    /// A service over `stored`: the catalogue in that order (ids from 1), `QuerySeries` answered with one column per
+    /// second for the samples inside the request (a request of another width is refused), and the per-second Timeline
+    /// with a run of one second per `label.tags` sample, naming its tags. Each request is noted in `asked`.
+    fn store_service<'a>(
+        stored: &'a [Stored],
+        asked: &'a std::cell::RefCell<Vec<Request>>,
+    ) -> impl FnMut(Request) -> Result<Reply, String> + 'a {
+        use perfy_model::identity::{MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
+        use perfy_model::units::Resolution;
+        use perfy_wire::timeline::{LabelState, Name, TimelineReply, TimelineRun};
+        use perfy_wire::ui::{Column, SeriesData, SeriesEnvelope};
+        let catalog: Vec<CatalogEntry> = stored
+            .iter()
+            .zip(1u32..)
+            .map(|(s, id)| CatalogEntry {
+                id: SeriesId(id),
+                desc: SeriesDesc {
+                    key: SeriesKey {
+                        metric: MetricName::new(&s.metric).expect("metric"),
+                        entity: s.entity.clone(),
+                        source: SourceName::new("pdh").expect("source"),
+                    },
+                    unit: s.unit,
+                    kind: SeriesKind::Gauge,
+                    resolution: Resolution::new(1.0).expect("resolution"),
+                    counter_bits: None,
+                },
+            })
+            .collect();
+        let secs = |t: Timestamp| t.micros().div_euclid(1_000_000);
+        move |r: Request| {
+            asked.borrow_mut().push(r.clone());
+            match r {
+                Request::Catalog { .. } => Ok(Reply::Catalog(CatalogReply::Full {
+                    epoch: 1,
+                    series: catalog.clone(),
+                })),
+                Request::QuerySeries(q) => {
+                    let (from, to) = (secs(q.from), secs(q.to));
+                    if i64::from(q.px) != to - from {
+                        return Err("not one column per second".to_owned());
+                    }
+                    let series = q
+                        .ids
+                        .iter()
+                        .map(|&id| SeriesEnvelope {
+                            id,
+                            columns: stored[id.0 as usize - 1]
+                                .samples
+                                .range(from..to)
+                                .map(|(&at, &(v, _))| Column {
+                                    index: u16::try_from(at - from).expect("a column"),
+                                    first: v,
+                                    min: v,
+                                    max: v,
+                                    last: v,
+                                })
+                                .collect(),
+                            gaps: Vec::new(),
+                        })
+                        .collect();
+                    Ok(Reply::SeriesData(SeriesData {
+                        tier: Tier::Raw,
+                        series,
+                    }))
+                }
+                Request::Timeline(t) => {
+                    let runs = stored
+                        .iter()
+                        .filter(|s| s.metric == "label.tags")
+                        .flat_map(|s| s.samples.range(secs(t.from)..secs(t.to)))
+                        .map(|(&at, (_, names))| TimelineRun {
+                            from: Timestamp::from_secs(at),
+                            to: Timestamp::from_secs(at + 1),
+                            seconds: 1,
+                            state: LabelState::Unconstrained,
+                            limiter: None,
+                            also_on: Vec::new(),
+                            workload: None,
+                            confidence: None,
+                            reason: None,
+                            tags: names.iter().filter_map(|n| Name::cut(n)).collect(),
+                        })
+                        .collect();
+                    Ok(Reply::Timeline(Box::new(TimelineReply {
+                        from: t.from,
+                        to: t.to,
+                        per: t.per,
+                        workload: None,
+                        runs,
+                        runs_left_out: 0,
+                        episodes: Vec::new(),
+                        episodes_left_out: 0,
+                        sessions: Vec::new(),
+                        sessions_left_out: 0,
+                        events: Vec::new(),
+                        notes: Vec::new(),
+                    })))
+                }
+                _ => Err("not answered".to_owned()),
+            }
+        }
+    }
+
+    /// The export of `[from, to)` (seconds since the UNIX epoch) of every series, without redaction.
+    fn window(from: i64, to: i64) -> ExportArgs {
+        ExportArgs {
+            from: Timestamp::from_secs(from),
+            to: Timestamp::from_secs(to),
+            metrics: Vec::new(),
+            out: None,
+            redact: false,
+            pipe: None,
+        }
+    }
+
+    /// 2026-12-19T00:00:00Z in seconds since the UNIX epoch.
+    fn day() -> i64 {
+        parse_utc("2026-12-19T00:00:00Z").expect("a day").micros() / 1_000_000
+    }
+
+    /// The export before item 506, the reference that the CSV of [`export`] equals byte for byte: requests of one hour
+    /// counted from `--from` and of 16 series, the rows of each hour sorted by second and catalogue position, the tags
+    /// of each hour from its Timeline, one `writeln!` per row. For catalogues whose entities read differently (no
+    /// `#2`), without redaction or `--metric`.
+    fn reference_export(
+        ask: &mut dyn FnMut(Request) -> Result<Reply, String>,
+        args: &ExportArgs,
+    ) -> Vec<u8> {
+        let Ok(Reply::Catalog(CatalogReply::Full { series, .. })) =
+            ask(Request::Catalog { epoch: 0 })
+        else {
+            panic!("a catalogue");
+        };
+        let adapters = adapter_positions(&series);
+        let texts: Vec<[String; 4]> = series
+            .iter()
+            .map(|e| {
+                [
+                    e.desc.key.metric.as_str().to_owned(),
+                    sanitize::text(&entity_text(&e.desc.key.entity, &adapters), 128),
+                    sanitize::text(e.desc.key.source.as_str(), 64),
+                    e.desc.unit.symbol().to_owned(),
+                ]
+            })
+            .collect();
+        let mut out = Vec::new();
+        writeln!(out, "{HEADER}").expect("written");
+        let total = args.to.micros_since(args.from) / 1_000_000;
+        let mut offset = 0;
+        while offset < total {
+            let seconds = 3_600.min(total - offset);
+            let from = Timestamp::from_secs(args.from.micros() / 1_000_000 + offset);
+            let to = Timestamp::from_secs(args.from.micros() / 1_000_000 + offset + seconds);
+            let mut rows: Vec<(u16, usize, f32)> = Vec::new();
+            for (part, group) in series.chunks(16).enumerate() {
+                let query = SeriesQuery {
+                    ids: group.iter().map(|e| e.id).collect(),
+                    from,
+                    to,
+                    px: u16::try_from(seconds).expect("an hour"),
+                };
+                let Ok(Reply::SeriesData(data)) = ask(Request::QuerySeries(query)) else {
+                    panic!("series data");
+                };
+                for envelope in &data.series {
+                    let index = group
+                        .iter()
+                        .position(|e| e.id == envelope.id)
+                        .expect("asked");
+                    rows.extend(
+                        envelope
+                            .columns
+                            .iter()
+                            .map(|c| (c.index, part * 16 + index, c.last)),
+                    );
+                }
+            }
+            rows.sort_by_key(|&(second, at, _)| (second, at));
+            let mut names: Option<Option<BTreeMap<i64, Vec<String>>>> = None;
+            for (second, at, v) in rows {
+                let [metric, entity, source, unit] = &texts[at];
+                let t = Timestamp::from_secs(from.micros() / 1_000_000 + i64::from(second));
+                let mut value = value_text(v);
+                let mut text = label_text(metric, f64::from(v)).unwrap_or_default();
+                if metric == "label.tags" && f64::from(v) >= TAGS_EXACT_BELOW {
+                    let by_second = names.get_or_insert_with(|| tag_names(&mut *ask, from, to));
+                    if let Some((bits, shown)) = by_second
+                        .as_ref()
+                        .and_then(|m| m.get(&t.micros().div_euclid(1_000_000)))
+                        .and_then(|n| exact_tags(n, v))
+                    {
+                        value = bits.to_string();
+                        text = shown;
+                    }
+                }
+                writeln!(
+                    out,
+                    "{},{},{},{},{},{},{}",
+                    utc_text(t),
+                    field(metric),
+                    field(entity),
+                    field(source),
+                    field(unit),
+                    value,
+                    field(&text)
+                )
+                .expect("written");
+            }
+            offset += seconds;
+        }
+        out
+    }
+
+    /// A random store and an export window over it: 1 to 150 series of plain, label and tags metrics, on entities
+    /// whose text may need quoting or the formula prefix, each without samples, sparse (up to 30 samples anywhere
+    /// near the window) or dense (every second of up to 10 minutes); tag sets below and beyond the float's 24 bits;
+    /// a window of 1 s to one day that starts at any second of a day.
+    fn random_store(rng: &mut perfy_testkit::rng::Rng) -> (Vec<Stored>, ExportArgs) {
+        let from = day() + rng.range_i64(0, 86_399);
+        let span = if rng.chance(0.3) {
+            86_400
+        } else {
+            rng.range_i64(1, 86_400)
+        };
+        let to = from + span;
+        let entities = [
+            EntityKey::system(),
+            EntityKey::memory(),
+            EntityKey::cpu_logical(0, 1, 3, 7),
+            EntityKey::disk("Disk, \"Fast\" 1TB", "SN-1").expect("disk"),
+            EntityKey::chip("=sum").expect("chip"),
+        ];
+        let mut tags_series = false;
+        let n = rng.range_i64(1, 150);
+        let stored = (0..n)
+            .map(|i| {
+                let metric = match rng.below(8) {
+                    0 => "label.state".to_owned(),
+                    1 => "label.role.cpu_all".to_owned(),
+                    2 if !tags_series => {
+                        tags_series = true;
+                        "label.tags".to_owned()
+                    }
+                    _ => format!("m{i}.value"),
+                };
+                let value = |rng: &mut perfy_testkit::rng::Rng| -> (f32, Vec<&'static str>) {
+                    match metric.as_str() {
+                        "label.state" | "label.role.cpu_all" => (rng.below(6) as f32, Vec::new()),
+                        "label.tags" => {
+                            let mut tags = Tags::EMPTY;
+                            let mut names = Vec::new();
+                            for t in Tag::all() {
+                                if rng.chance(0.2) {
+                                    tags.insert(*t);
+                                    names.push(t.name());
+                                }
+                            }
+                            (tags.bits() as f32, names)
+                        }
+                        _ => {
+                            let plain = [0.0, 0.1, 45.25, -3.0, 1.5e9, f32::MAX, f32::MIN_POSITIVE];
+                            let v = if rng.chance(0.5) {
+                                plain[rng.below(plain.len() as u64) as usize]
+                            } else {
+                                (rng.unit_f64() * 1e4 - 5e3) as f32
+                            };
+                            (v, Vec::new())
+                        }
+                    }
+                };
+                let mut samples = BTreeMap::new();
+                match rng.below(3) {
+                    0 => {}
+                    1 => {
+                        for _ in 0..rng.below(30) {
+                            let at = rng.range_i64(from - 100, to + 100);
+                            samples.insert(at, value(rng));
+                        }
+                    }
+                    _ => {
+                        let start = rng.range_i64(from - 60, to);
+                        for at in start..start + rng.range_i64(1, 600) {
+                            samples.insert(at, value(rng));
+                        }
+                    }
+                }
+                Stored {
+                    entity: entities[rng.below(entities.len() as u64) as usize].clone(),
+                    unit: perfy_model::units::Unit::Ratio,
+                    metric,
+                    samples,
+                }
+            })
+            .collect();
+        (stored, window(from, to))
+    }
+
+    /// Item 506: the CSV of requests of 2 h and 64 series merged by second equals, byte for byte, the CSV of the export
+    /// before it (requests of one hour and 16 series, the rows of each sorted), over random catalogues and windows.
+    #[test]
+    fn the_csv_equals_the_one_of_hourly_requests_of_16_series() {
+        perfy_testkit::prop::check("export-shape", 40, |rng, _| {
+            let (stored, args) = random_store(rng);
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut csv = Vec::new();
+            export(&mut store_service(&stored, &asked), &args, None, &mut csv)?;
+            let reference = reference_export(&mut store_service(&stored, &asked), &args);
+            if csv == reference {
+                return Ok(());
+            }
+            let at = csv
+                .iter()
+                .zip(&reference)
+                .position(|(a, b)| a != b)
+                .unwrap_or(csv.len().min(reference.len()));
+            let around = |b: &[u8]| {
+                String::from_utf8_lossy(
+                    &b[at.saturating_sub(120).min(b.len())..(at + 60).min(b.len())],
+                )
+                .into_owned()
+            };
+            Err(format!(
+                "the CSVs differ at byte {at} ({} and {} bytes): {:?} against {:?}",
+                csv.len(),
+                reference.len(),
+                around(&csv),
+                around(&reference)
+            ))
+        });
+    }
+
+    /// Item 506: the requests of a window are cut at every 2 h boundary of UTC: a window that starts and ends between
+    /// boundaries gives a short first and last request, a whole day twelve of 2 h, a window inside one slot one
+    /// request, an empty window none.
+    #[test]
+    fn the_requests_cover_at_most_two_hours_cut_at_utc_boundaries() {
+        let at = |minutes: i64| day() + minutes * 60;
+        assert_eq!(
+            (
+                plan(at(90), at(555)),
+                plan(day(), day() + 86_400).len(),
+                plan(at(135), at(180)),
+                plan(at(60), at(60))
+            ),
+            (
+                vec![
+                    (at(90), at(120)),
+                    (at(120), at(240)),
+                    (at(240), at(360)),
+                    (at(360), at(480)),
+                    (at(480), at(555))
+                ],
+                12,
+                vec![(at(135), at(180))],
+                Vec::new()
+            )
+        );
+    }
+
+    /// Item 506: a day of 130 series is asked in 36 requests (672 of 16 series and one hour were asked for 448 series
+    /// before): 12 windows of 2 h, each in groups of 64, 64 and 2 series.
+    #[test]
+    fn more_than_64_series_are_asked_in_groups_of_64_over_two_hours() {
+        let stored: Vec<Stored> = (0..130)
+            .map(|i| Stored::new(&format!("m{i}.value"), &[(day() + i, 1.0)]))
+            .collect();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut csv = Vec::new();
+        export(
+            &mut store_service(&stored, &asked),
+            &window(day(), day() + 86_400),
+            None,
+            &mut csv,
+        )
+        .expect("export");
+        let shapes: Vec<(usize, i64)> = asked
+            .borrow()
+            .iter()
+            .filter_map(|r| match r {
+                Request::QuerySeries(q) => {
+                    Some((q.ids.len(), q.to.micros_since(q.from) / 1_000_000))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shapes, [(64, 7_200), (64, 7_200), (2, 7_200)].repeat(12));
+    }
+
+    /// Item 506: a series without samples in the window writes no row, and the rows of the others keep their order
+    /// (by second, then catalogue order).
+    #[test]
+    fn an_empty_series_writes_no_row_and_the_others_keep_their_order() {
+        let t = day() + 600;
+        let stored = [
+            Stored::new("cpu.busy", &[(t + 1, 2.0), (t, 1.0)]),
+            Stored::new("mem.used", &[]),
+            Stored::new("gpu.util", &[(t, 0.5)]),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut csv = Vec::new();
+        export(
+            &mut store_service(&stored, &asked),
+            &window(t, t + 60),
+            None,
+            &mut csv,
+        )
+        .expect("export");
+        assert_eq!(
+            String::from_utf8(csv).expect("UTF-8"),
+            "utc,metric,entity,source,unit,value,text\n\
+             2026-12-19T00:10:00Z,cpu.busy,sys,pdh,count,1,\n\
+             2026-12-19T00:10:00Z,gpu.util,sys,pdh,count,0.5,\n\
+             2026-12-19T00:10:01Z,cpu.busy,sys,pdh,count,2,\n"
+        );
+    }
+
+    /// Item 506: a request that fails ends the export with its reason, and nothing more is asked.
+    #[test]
+    fn a_failed_request_ends_the_export() {
+        let stored: Vec<Stored> = (0..70)
+            .map(|i| Stored::new(&format!("m{i}.value"), &[(day() + i, 1.0)]))
+            .collect();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut service = store_service(&stored, &asked);
+        let mut calls = 0;
+        let mut failing = |r: Request| {
+            calls += 1;
+            if calls == 3 {
+                Err("the service stopped".to_owned())
+            } else {
+                service(r)
+            }
+        };
+        let mut csv = Vec::new();
+        let result = export(&mut failing, &window(day(), day() + 86_400), None, &mut csv);
+        assert_eq!(
+            (result, asked.borrow().len()),
+            (Err("the service stopped".to_owned()), 2)
+        );
+    }
+
+    /// Item 506 (LE-25): the Timeline is asked once per hour of the window that has a tags value beyond the float's
+    /// precision, over that hour counted from `--from`, never more than an hour: its 4 096 runs then hold every second.
+    #[test]
+    fn the_tags_are_asked_once_per_hour_over_at_most_an_hour() {
+        let mut tags = Tags::EMPTY;
+        for t in [Tag::BgSpinner, Tag::Offload, Tag::VramTaken] {
+            tags.insert(t);
+        }
+        let v = tags.bits() as f32;
+        let from = day() + 9 * 3600 + 52 * 60;
+        let names = vec!["bg_spinner", "offload", "vram_taken"];
+        let mut stored = Stored::new("label.tags", &[]);
+        for at in [
+            from + 10,
+            from + 20,
+            from + 3_700,
+            from + 7_300,
+            from + 8_000,
+        ] {
+            stored.samples.insert(at, (v, names.clone()));
+        }
+        let stored = [stored];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut csv = Vec::new();
+        export(
+            &mut store_service(&stored, &asked),
+            &window(from, from + 9_000),
+            None,
+            &mut csv,
+        )
+        .expect("export");
+        let timelines: Vec<(i64, i64)> = asked
+            .borrow()
+            .iter()
+            .filter_map(|r| match r {
+                Request::Timeline(t) => Some((
+                    t.from.micros() / 1_000_000 - from,
+                    t.to.micros() / 1_000_000 - from,
+                )),
+                _ => None,
+            })
+            .collect();
+        let exact = String::from_utf8(csv)
+            .expect("UTF-8")
+            .lines()
+            .skip(1)
+            .filter(|l| l.ends_with(&format!(",{},bg_spinner+offload+vram_taken", tags.bits())))
+            .count();
+        assert_eq!(
+            (timelines, exact),
+            (vec![(0, 3_600), (3_600, 7_200), (7_200, 9_000)], 5)
+        );
+    }
+
+    /// Item 506: the samples of one window are written by second, then in catalogue order, each once, whatever the
+    /// series hold: one empty, one with a second the others lack.
+    #[test]
+    fn the_merge_writes_each_second_in_catalogue_order() {
+        let columns = vec![
+            vec![(0, 1.0), (2, 2.0)],
+            Vec::new(),
+            vec![(1, 3.0), (2, 4.0), (7_199, 5.0)],
+        ];
+        let mut rows = Vec::new();
+        merge(&columns, |second, at, v| {
+            rows.push((second, at, v));
+            Ok(())
+        })
+        .expect("merged");
+        assert_eq!(
+            rows,
+            [
+                (0, 0, 1.0),
+                (1, 2, 3.0),
+                (2, 0, 2.0),
+                (2, 2, 4.0),
+                (7_199, 2, 5.0)
+            ]
+        );
+    }
+
+    /// Item 506: the largest reply to one request (64 series of 7 200 columns, each with the wire's 1 024 gaps) fits
+    /// the 16 MiB frame of a reply.
+    #[test]
+    fn the_largest_reply_fits_a_frame() {
+        use perfy_wire::ui::{
+            Column, Gap, GapReason, MAX_GAPS, SeriesData, SeriesEnvelope, ServerMessage,
+        };
+        let column = |index| Column {
+            index,
+            first: 1.0,
+            min: 1.0,
+            max: 1.0,
+            last: 1.0,
+        };
+        let gap = |k: i64| Gap {
+            from: Timestamp::from_secs(k * 2),
+            to: Timestamp::from_secs(k * 2 + 1),
+            reason: GapReason::Suspend,
+        };
+        let envelope = SeriesEnvelope {
+            id: SeriesId(1),
+            columns: (0..u16::try_from(CHUNK_SECONDS).expect("a width"))
+                .map(column)
+                .collect(),
+            gaps: (0..MAX_GAPS as i64).map(gap).collect(),
+        };
+        let reply = ServerMessage::Reply {
+            req_id: 1,
+            reply: Reply::SeriesData(SeriesData {
+                tier: Tier::Raw,
+                series: vec![envelope; CHUNK_IDS],
+            }),
+        };
+        let size = reply.to_payload().map(|p| p.len());
+        assert!(size.as_ref().is_ok_and(|&n| n < 12 << 20), "{size:?}");
     }
 }

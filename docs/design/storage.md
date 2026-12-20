@@ -1037,14 +1037,18 @@ Resolution = max(sensor LSB, analysis step):
 - Parquet export is backlog B4.
 - M10.2 status: `perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]`
   (`perfy::cli::export`) writes CSV from the existing `QuerySeries` request (one column per second, raw tier only,
-  windows of at most one day, chunks of 3 600 s and 16 series), so the server side is unchanged: `ExportCsv` and
+  windows of at most one day, requests of at most 2 h and 64 series cut at every 2 h boundary of UTC so that none
+  crosses a 4 h block, the rows of each request window merged by second in catalogue order and written through a
+  1 MiB buffer; item 506: a day of every series in 8.3 to 9.6 s against 31.6 to 31.8 s with requests of one hour and
+  16 series, the CSV byte for byte the same), so the server side is unchanged: `ExportCsv` and
   `ExportTrace` are not implemented, nor is `--trace`. The CSV is long-form, one row per sample
   (`utc,metric,entity,source,unit,value,text`), instead of a `name [unit]` column per series, because series of
   different periods and many entities do not share rows; `text` names the codes of the `label.*` series. Entities
   never carry identifiers (a disk by model, a GPU by vendor and device id, an interface by its position in the
   catalogue, `net/0`, never any part of its GUID, EXPORT-PRIVACY) and pass through the report redaction unless `--no-redact`; text cells get the OWASP prefix. Values cross
   the pipe as `f32`: about 7 significant digits, and a tag bitset with bits 24 places apart loses its low bits.
-  For such a `label.tags` value the export asks the chunk's per-second Timeline once and writes that second's tag
+  For such a `label.tags` value the export asks the per-second Timeline of that hour of the window once (an hour's
+  runs, at most 3 600, fit the reply's 4 096) and writes that second's tag
   names and the exact bitset (LE-25, BC-2671); the text ends in `+?` only when that answer is missing (an older
   service) or does not give the stored value.
   Tests: `crates/perfy/tests/export.rs` (a console host replays F2; the exported PPT, label names, disk entities,
