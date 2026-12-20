@@ -11,10 +11,10 @@
 //!   (ui.md: CSV export is invariant); `text` names the code of a `label.*` series (state, role, workload,
 //!   reason, tags joined with `+`) and is empty otherwise. Values travel as `f32` on the wire, so a tag bitset
 //!   with a bit at 2^24 or above and bits more than 24 places below it loses the low bits (LE-25: every second
-//!   with a local-AI tag); for such a value the export asks the per-second Timeline of that hour of the window
-//!   once ([`TAG_SECONDS`]), whose runs name each second's tags exactly, and writes those names and the exact bitset
-//!   ([`tag_names`]). The text ends in `+?` only when that answer is missing or does not give the stored value (an
-//!   older service).
+//!   with a local-AI tag); for such a value the export asks the per-second Timeline of that hour of the request
+//!   window once, after the window's series ([`TAG_SECONDS`], [`TagNames`]), whose runs name each second's tags
+//!   exactly, and writes those names and the exact bitset ([`tag_names`]). The text ends in `+?` only when that
+//!   answer is missing or does not give the stored value (an older service).
 //! - Entities never carry identifiers ([`entity_text`]: a disk by model, never its serial number; a GPU by
 //!   vendor and device id; an interface by its position in the catalogue, `net/0`, never any part of its GUID,
 //!   which is stable per machine). Redaction is also on by default, as for reports ([`super::redact`]): the entity
@@ -23,7 +23,12 @@
 //!   every 2 h boundary of UTC ([`plan`]) so that none crosses one of the store's 4 h blocks (item 506: requests of
 //!   one hour and 16 series decoded a compacted day up to 24 times per series). The rows of each request window are
 //!   merged by second in catalogue order ([`merge`]) and written through a buffer of [`WRITE_BUFFER`], so memory stays
-//!   bounded: 8 bytes per sample of one window (about 26 MB for 450 series sampled every second).
+//!   bounded: 8 bytes per sample of one window, at most [`CHUNK_SECONDS`] samples per series ([`keep`]; about 26 MB
+//!   for 450 series sampled every second), and one reply at a time (at most about 9.4 MB as received and 11 MB
+//!   decoded, `the_largest_reply_fits_a_frame`).
+//! - The service closes a connection that sent no request for 10 minutes (ipc.md §6.2), and the export sends none
+//!   while it writes a window's rows, as long as the reader of its output takes them: the request that finds the
+//!   connection closed is sent again once over a new one ([`Service`]); each request stands on its own.
 
 use super::redact::Redactor;
 use super::report::parse_utc;
@@ -34,11 +39,14 @@ use perfy_analyze::label::{LabelReason, State, Tag, Tags};
 use perfy_analyze::mapper::{disk_model, gpu_device};
 use perfy_analyze::record::Role;
 use perfy_analyze::workload::Workload;
-use perfy_ipc::client::Client;
+use perfy_ipc::client::{Client, ClientError};
+use perfy_ipc::conn::ConnError;
 use perfy_model::identity::{EntityKey, SeriesId};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
-use perfy_wire::ui::{CatalogEntry, CatalogReply, ClientKind, Reply, Request, SeriesQuery, Tier};
+use perfy_wire::ui::{
+    CatalogEntry, CatalogReply, ClientKind, Column, ErrorCode, Reply, Request, SeriesQuery, Tier,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -52,8 +60,8 @@ pub const CHUNK_SECONDS: i64 = 7_200;
 /// their gaps at most 1.1 MB more (1 024 of 17 bytes each): within the 16 MiB reply limit
 /// (`the_largest_reply_fits_a_frame`).
 pub const CHUNK_IDS: usize = perfy_wire::ui::MAX_QUERY_IDS;
-/// Seconds of one per-second Timeline request for the tag names (LE-25), counted from `--from`: its runs, at most
-/// 3 600, fit the reply's 4 096 (`MAX_RUNS`), so none is merged or left out.
+/// Seconds of one per-second Timeline request for the tag names (LE-25), counted from the start of the request
+/// window: its runs, at most 3 600, fit the reply's 4 096 (`MAX_RUNS`), so none is merged or left out.
 pub const TAG_SECONDS: i64 = 3_600;
 /// The CSV writer's buffer: 1 MiB.
 pub const WRITE_BUFFER: usize = 1 << 20;
@@ -399,16 +407,22 @@ pub fn merge(
     Ok(())
 }
 
-/// The tag names of the per-second Timeline (LE-25), asked once per hour of the export counted from its start
-/// ([`TAG_SECONDS`]) and only for a tags value beyond the float's precision; the last hour asked is kept.
+/// The tag names of the per-second Timeline (LE-25), asked only for a tags value beyond the float's precision, once
+/// per hour of the request window being written, counted from the window's start ([`TAG_SECONDS`]); the last range
+/// asked is kept. A window's rows are written after all of its series were asked, so the Timeline is read after them,
+/// and every second those rows label is in it, also at the live end of the store. R506-1 (BC-3344): hours counted
+/// from `--from` ran into the next window; such an hour was asked while the earlier window's rows were written, and
+/// a second labelled after it but before the later window's series read `+?`.
 #[derive(Default)]
 struct TagNames {
-    hour: Option<i64>,
+    /// The range asked last, `[from, to)` in seconds since the UNIX epoch.
+    asked: Option<(i64, i64)>,
     names: Option<BTreeMap<i64, Vec<String>>>,
 }
 
 impl TagNames {
-    /// The tag names of second `at` (since the UNIX epoch) of the export `[start, end)`, from the Timeline of its hour.
+    /// The tag names of second `at` (since the UNIX epoch) of the request window `[start, end)`, from the Timeline of
+    /// its hour of that window.
     fn of(
         &mut self,
         ask: &mut dyn FnMut(Request) -> Result<Reply, String>,
@@ -416,14 +430,27 @@ impl TagNames {
         at: i64,
     ) -> Option<&[String]> {
         let hour = at.saturating_sub(start).div_euclid(TAG_SECONDS);
-        if self.hour != Some(hour) {
-            let from = start.saturating_add(hour.saturating_mul(TAG_SECONDS));
-            let to = from.saturating_add(TAG_SECONDS).min(end);
-            self.names = tag_names(ask, Timestamp::from_secs(from), Timestamp::from_secs(to));
-            self.hour = Some(hour);
+        let from = start.saturating_add(hour.saturating_mul(TAG_SECONDS));
+        let range = (from, from.saturating_add(TAG_SECONDS).min(end));
+        if self.asked != Some(range) {
+            self.names = tag_names(
+                ask,
+                Timestamp::from_secs(range.0),
+                Timestamp::from_secs(range.1),
+            );
+            self.asked = Some(range);
         }
         self.names.as_ref()?.get(&at).map(Vec::as_slice)
     }
+}
+
+/// Keeps the (second, value) pairs of one series' `columns` in `series`, empty at the start of each request window,
+/// with room for exactly that many: the vector lives across the windows of an export, so its capacity stays the
+/// count of the largest window, at most [`CHUNK_SECONDS`] pairs (R506-6, BC-3345: grown by doubling, a first window of
+/// 7 199 s left room for 14 398 pairs per series).
+fn keep(series: &mut Vec<(u16, f32)>, columns: &[Column]) {
+    series.reserve_exact(columns.len());
+    series.extend(columns.iter().map(|c| (c.index, c.last)));
 }
 
 /// What an export wrote.
@@ -493,7 +520,7 @@ pub fn export(
                 match (columns.get_mut(at), answered.get_mut(at)) {
                     (Some(series), Some(seen)) if !*seen => {
                         *seen = true;
-                        series.extend(envelope.columns.iter().map(|c| (c.index, c.last)));
+                        keep(series, &envelope.columns);
                     }
                     _ => return Err("the reply names a series twice".to_owned()),
                 }
@@ -521,7 +548,7 @@ pub fn export(
                 if s.metric == "label.tags"
                     && f64::from(v) >= TAGS_EXACT_BELOW
                     && let Some((bits, shown)) = tags
-                        .of(&mut *ask, (start, end), t)
+                        .of(&mut *ask, (from_s, to_s), t)
                         .and_then(|n| exact_tags(n, v))
                 {
                     value = bits.to_string();
@@ -539,6 +566,11 @@ pub fn export(
     Ok(summary)
 }
 
+/// A client failure in display-safe words.
+fn failure(e: ClientError) -> String {
+    crate::ui::source::SourceError::from(e).to_string()
+}
+
 fn connect(endpoint: &Endpoint) -> Result<Client, String> {
     Client::connect(
         &endpoint.name,
@@ -546,7 +578,58 @@ fn connect(endpoint: &Endpoint) -> Result<Client, String> {
         ClientKind::Cli,
         REQUEST_TIMEOUT,
     )
-    .map_err(|e| crate::ui::source::SourceError::from(e).to_string())
+    .map_err(failure)
+}
+
+/// Whether `e` says that the service ended the connection: the pipe was closed or broken, or the service's last word
+/// on it was an error for no request with the code `Timeout` ("idle for too long", which it sends before it closes).
+fn ended(e: &ClientError) -> bool {
+    match e {
+        ClientError::Closed => true,
+        ClientError::Conn(ConnError::Os(os)) => perfy_win::pipe::is_disconnect(os),
+        ClientError::Server(r) => r.req_id.is_none() && r.code == ErrorCode::Timeout,
+        _ => false,
+    }
+}
+
+/// The export's connection to the service, opened again when the service closed it between two requests.
+///
+/// R506-2 (BC-3343): the service closes a connection without a request for 10 minutes (ipc.md §6.2, the collector's
+/// `Limits::idle_timeout`), and the export sends none while it writes a window's rows. A reader of its output slower
+/// than about 230 kB/s (a 2 h window of every series of the development PC is 139 MB of CSV) made the next request
+/// fail, leaving a partial CSV. Each request stands on its own (a window's series, an hour's Timeline), so the request
+/// that finds the connection ended is sent once more over a new connection; any other failure ends the export.
+pub struct Service<'a> {
+    endpoint: &'a Endpoint,
+    client: Option<Client>,
+}
+
+impl<'a> Service<'a> {
+    /// Connects to `endpoint`; the error is display-safe.
+    pub fn connect(endpoint: &'a Endpoint) -> Result<Service<'a>, String> {
+        Ok(Service {
+            endpoint,
+            client: Some(connect(endpoint)?),
+        })
+    }
+
+    /// Sends `request` and waits for its answer, again over a new connection when the service had ended this one
+    /// ([`ended`]). The error is display-safe.
+    pub fn ask(&mut self, request: Request) -> Result<Reply, String> {
+        let first = match self.client.as_mut() {
+            Some(client) => client.request(request.clone(), REQUEST_TIMEOUT),
+            None => Err(ClientError::Closed),
+        };
+        match first {
+            Err(e) if ended(&e) => {
+                // The ended connection is let go before the new one counts against the account's connections.
+                self.client = None;
+                let client = self.client.insert(connect(self.endpoint)?);
+                client.request(request, REQUEST_TIMEOUT).map_err(failure)
+            }
+            answer => answer.map_err(failure),
+        }
+    }
 }
 
 pub fn main(args: &[String]) -> ExitCode {
@@ -558,18 +641,14 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(e) => e,
         Err(e) => return usage("export", &e),
     };
-    let mut client = match connect(&endpoint) {
-        Ok(c) => c,
+    let mut service = match Service::connect(&endpoint) {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("perfy export: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let mut ask = |r: Request| {
-        client
-            .request(r, REQUEST_TIMEOUT)
-            .map_err(|e| crate::ui::source::SourceError::from(e).to_string())
-    };
+    let mut ask = |r: Request| service.ask(r);
     let redactor = args.redact.then(Redactor::from_env);
     let result = match &args.out {
         None => {
@@ -992,11 +1071,12 @@ mod tests {
         assert!(rows[0].ends_with(",bg_spinner+power"), "{rows:?}");
     }
 
-    /// One stored series of a [`store_service`]: its metric, entity and unit, and its samples by second since the UNIX
-    /// epoch, each with the tag names that the Timeline gives for that second (`label.tags` only).
+    /// One stored series of a [`store_service`]: its metric, entity, source and unit, and its samples by second since
+    /// the UNIX epoch, each with the tag names that the Timeline gives for that second (`label.tags` only).
     struct Stored {
         metric: String,
         entity: EntityKey,
+        source: &'static str,
         unit: perfy_model::units::Unit,
         samples: BTreeMap<i64, (f32, Vec<&'static str>)>,
     }
@@ -1006,6 +1086,7 @@ mod tests {
             Stored {
                 metric: metric.to_owned(),
                 entity: EntityKey::system(),
+                source: "pdh",
                 unit: perfy_model::units::Unit::Count,
                 samples: samples
                     .iter()
@@ -1035,7 +1116,7 @@ mod tests {
                     key: SeriesKey {
                         metric: MetricName::new(&s.metric).expect("metric"),
                         entity: s.entity.clone(),
-                        source: SourceName::new("pdh").expect("source"),
+                        source: SourceName::new(s.source).expect("source"),
                     },
                     unit: s.unit,
                     kind: SeriesKind::Gauge,
@@ -1229,10 +1310,12 @@ mod tests {
         out
     }
 
-    /// A random store and an export window over it: 1 to 150 series of plain, label and tags metrics, on entities
-    /// whose text may need quoting or the formula prefix, each without samples, sparse (up to 30 samples anywhere
-    /// near the window) or dense (every second of up to 10 minutes); tag sets below and beyond the float's 24 bits;
-    /// a window of 1 s to one day that starts at any second of a day.
+    /// A random store and an export window over it: 1 to 150 series of plain, label and tags metrics, on entities and
+    /// from sources whose texts `field` must change: a disk model with a comma and quotes (quoted), a source name that
+    /// starts with `-` (valid, and given the formula prefix; R506-7: metric names and unit symbols cannot hold such
+    /// characters, and an entity text starts with its kind); each series without samples, sparse (up to 30 samples
+    /// anywhere near the window) or dense (every second of up to 10 minutes); tag sets below and beyond the float's 24
+    /// bits; a window of 1 s to one day that starts at any second of a day.
     fn random_store(rng: &mut perfy_testkit::rng::Rng) -> (Vec<Stored>, ExportArgs) {
         let from = day() + rng.range_i64(0, 86_399);
         let span = if rng.chance(0.3) {
@@ -1304,6 +1387,7 @@ mod tests {
                 }
                 Stored {
                     entity: entities[rng.below(entities.len() as u64) as usize].clone(),
+                    source: if rng.chance(0.5) { "pdh" } else { "-pdh" },
                     unit: perfy_model::units::Unit::Ratio,
                     metric,
                     samples,
@@ -1457,17 +1541,24 @@ mod tests {
         );
     }
 
-    /// Item 506 (LE-25): the Timeline is asked once per hour of the window that has a tags value beyond the float's
-    /// precision, over that hour counted from `--from`, never more than an hour: its 4 096 runs then hold every second.
-    #[test]
-    fn the_tags_are_asked_once_per_hour_over_at_most_an_hour() {
+    /// The tags bitset of a second with the local-AI tags of bits 31 and 35 and the tag of bit 8, 27 places below the
+    /// highest, which the wire's `f32` loses (LE-25), and the tag names that the Timeline gives for it.
+    fn ai_tags() -> (u64, Vec<&'static str>) {
         let mut tags = Tags::EMPTY;
         for t in [Tag::BgSpinner, Tag::Offload, Tag::VramTaken] {
             tags.insert(t);
         }
-        let v = tags.bits() as f32;
+        (tags.bits(), vec!["bg_spinner", "offload", "vram_taken"])
+    }
+
+    /// Item 506 (LE-25): the Timeline is asked once per hour of each request window that has a tags value beyond the
+    /// float's precision, counted from the window's start and never more than an hour (its 4 096 runs then hold every
+    /// second), after the window's series (R506-1).
+    #[test]
+    fn the_tags_are_asked_per_hour_of_each_window_after_its_series() {
+        let (bits, names) = ai_tags();
+        // 09:52 to 12:22 UTC: windows of 8 min, 2 h and 22 min.
         let from = day() + 9 * 3600 + 52 * 60;
-        let names = vec!["bg_spinner", "offload", "vram_taken"];
         let mut stored = Stored::new("label.tags", &[]);
         for at in [
             from + 10,
@@ -1476,7 +1567,7 @@ mod tests {
             from + 7_300,
             from + 8_000,
         ] {
-            stored.samples.insert(at, (v, names.clone()));
+            stored.samples.insert(at, (bits as f32, names.clone()));
         }
         let stored = [stored];
         let asked = std::cell::RefCell::new(Vec::new());
@@ -1488,14 +1579,13 @@ mod tests {
             &mut csv,
         )
         .expect("export");
-        let timelines: Vec<(i64, i64)> = asked
+        let at = |t: Timestamp| t.micros() / 1_000_000 - from;
+        let requests: Vec<(&str, i64, i64)> = asked
             .borrow()
             .iter()
             .filter_map(|r| match r {
-                Request::Timeline(t) => Some((
-                    t.from.micros() / 1_000_000 - from,
-                    t.to.micros() / 1_000_000 - from,
-                )),
+                Request::QuerySeries(q) => Some(("series", at(q.from), at(q.to))),
+                Request::Timeline(t) => Some(("tags", at(t.from), at(t.to))),
                 _ => None,
             })
             .collect();
@@ -1503,11 +1593,300 @@ mod tests {
             .expect("UTF-8")
             .lines()
             .skip(1)
-            .filter(|l| l.ends_with(&format!(",{},bg_spinner+offload+vram_taken", tags.bits())))
+            .filter(|l| l.ends_with(&format!(",{bits},bg_spinner+offload+vram_taken")))
             .count();
         assert_eq!(
-            (timelines, exact),
-            (vec![(0, 3_600), (3_600, 7_200), (7_200, 9_000)], 5)
+            (requests, exact),
+            (
+                vec![
+                    ("series", 0, 480),
+                    ("tags", 0, 480),
+                    ("series", 480, 7_680),
+                    ("tags", 480, 4_080),
+                    ("tags", 4_080, 7_680),
+                    ("series", 7_680, 9_000),
+                    ("tags", 7_680, 9_000)
+                ],
+                5
+            )
+        );
+    }
+
+    /// `service` as a store whose live end moves on by one second before each request, from `now` (seconds since the
+    /// UNIX epoch): a reply holds only the samples and the Timeline runs of the seconds before it, as the collector
+    /// stores a new second each second while an export runs.
+    fn live<'a>(
+        mut service: impl FnMut(Request) -> Result<Reply, String> + 'a,
+        mut now: i64,
+    ) -> impl FnMut(Request) -> Result<Reply, String> + 'a {
+        move |r: Request| {
+            now += 1;
+            let from = match &r {
+                Request::QuerySeries(q) => q.from.micros().div_euclid(1_000_000),
+                _ => 0,
+            };
+            Ok(match service(r)? {
+                Reply::SeriesData(mut d) => {
+                    for s in &mut d.series {
+                        s.columns.retain(|c| from + i64::from(c.index) < now);
+                    }
+                    Reply::SeriesData(d)
+                }
+                Reply::Timeline(mut t) => {
+                    t.runs
+                        .retain(|run| run.from.micros().div_euclid(1_000_000) < now);
+                    Reply::Timeline(t)
+                }
+                other => other,
+            })
+        }
+    }
+
+    /// R506-1 (BC-3344, LE-25): the hours of the tag names were counted from `--from`, so the hour from 01:30 to 02:30
+    /// ran into the window that starts at 02:00. It was asked while the rows of 01:30 to 02:00 were written, before the
+    /// series of 02:00 to 02:30; at the store's live end the second stored between the two requests was in those
+    /// series but not in the Timeline, and read `+?`. Each window now asks its own hours after its series: every
+    /// labelled second keeps its exact tags.
+    #[test]
+    fn a_second_labelled_between_two_requests_keeps_its_exact_tags() {
+        let (bits, names) = ai_tags();
+        let (from, to) = (day() + 5_400, day() + 9_000);
+        let mut stored = Stored::new("label.tags", &[]);
+        for at in from..to {
+            stored.samples.insert(at, (bits as f32, names.clone()));
+        }
+        let stored = [stored];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut csv = Vec::new();
+        export(
+            &mut live(store_service(&stored, &asked), to - 10),
+            &window(from, to),
+            None,
+            &mut csv,
+        )
+        .expect("export");
+        let csv = String::from_utf8(csv).expect("UTF-8");
+        let exact = format!(",{bits},bg_spinner+offload+vram_taken");
+        let (rows, inexact): (Vec<&str>, Vec<&str>) =
+            csv.lines().skip(1).partition(|l| l.ends_with(&exact));
+        // The window of 02:00 to 02:30 is read when the store holds the seconds before 02:29:54.
+        assert_eq!((rows.len(), inexact), (1_800 + 1_794, Vec::<&str>::new()));
+    }
+
+    /// Item 506 (R506-4): the merge takes each series' seconds in order, so a reply that names a series twice (its
+    /// seconds would be written out of order or dropped) is refused.
+    #[test]
+    fn a_reply_that_names_a_series_twice_is_refused() {
+        let stored = [
+            Stored::new("cpu.busy", &[(day() + 1, 1.0)]),
+            Stored::new("gpu.util", &[(day() + 2, 2.0)]),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut service = store_service(&stored, &asked);
+        let mut twice = |r: Request| match service(r)? {
+            Reply::SeriesData(mut d) => {
+                if let Some(first) = d.series.first().cloned() {
+                    d.series.push(first);
+                }
+                Ok(Reply::SeriesData(d))
+            }
+            other => Ok(other),
+        };
+        let mut csv = Vec::new();
+        assert_eq!(
+            export(&mut twice, &window(day(), day() + 60), None, &mut csv),
+            Err("the reply names a series twice".to_owned())
+        );
+    }
+
+    /// R506-6 (BC-3345): a series' pairs live in one vector across the windows of an export; with room for exactly
+    /// each window's count, it holds at most one window of pairs after a first window of 7 199 s, a full one and a
+    /// shorter one (grown by doubling, it kept room for 14 398).
+    #[test]
+    fn a_series_keeps_room_for_one_window_of_pairs() {
+        let columns = |n: u16| -> Vec<Column> {
+            (0..n)
+                .map(|index| Column {
+                    index,
+                    first: 1.0,
+                    min: 1.0,
+                    max: 1.0,
+                    last: 1.0,
+                })
+                .collect()
+        };
+        let mut series = Vec::new();
+        for n in [7_199, 7_200, 3_600] {
+            series.clear();
+            keep(&mut series, &columns(n));
+        }
+        let most = usize::try_from(CHUNK_SECONDS).expect("a width");
+        assert!(
+            series.capacity() <= most,
+            "{} pairs of room",
+            series.capacity()
+        );
+    }
+
+    /// A reader of the CSV that stops at its first row until the service has closed an idle connection (`closed`
+    /// above 0): a reader slower than the service's limit of time without a request.
+    struct SlowReader<'a> {
+        csv: Vec<u8>,
+        lines: usize,
+        closed: &'a std::sync::atomic::AtomicUsize,
+    }
+
+    impl Write for SlowReader<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            use std::sync::atomic::Ordering;
+            use std::time::{Duration, Instant};
+            self.csv.extend_from_slice(buf);
+            let lines = self.lines + buf.iter().filter(|&&b| b == b'\n').count();
+            // The header is the first line, the first row the second.
+            if self.lines < 2 && lines >= 2 {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while self.closed.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            self.lines = lines;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A pipe service named `name` that answers as [`store_service`] over `stored` and closes a connection that sent
+    /// no request for `idle`, as the collector does after 10 minutes (`Limits::idle_timeout`): it sends an error for
+    /// no request, "idle for too long", closes the pipe, then counts it in `closed`. Returns the listener and the
+    /// count of its connections.
+    fn idle_closing(
+        name: &str,
+        stored: Vec<Stored>,
+        idle: std::time::Duration,
+        closed: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (
+        perfy_ipc::server::Listener,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use perfy_ipc::conn::Incoming;
+        use perfy_ipc::server::{Connection, Handler, Listener, ListenerConfig};
+        use perfy_wire::frame::MAX_RESPONSE_PAYLOAD;
+        use perfy_wire::ui::{ClientMessage, ErrorReply, HelloAck, PROTO_VERSION, ServerMessage};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (count, closed, stored) = (
+            Arc::clone(&connections),
+            Arc::clone(closed),
+            Arc::new(stored),
+        );
+        let handler: Handler = Arc::new(move |mut c: Connection| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut service = store_service(&stored, &asked);
+            let send = |c: &mut Connection, m: ServerMessage| {
+                m.to_payload().is_ok_and(|p| {
+                    c.conn
+                        .write_payload(&p, MAX_RESPONSE_PAYLOAD, Duration::from_secs(5))
+                        .is_ok()
+                })
+            };
+            loop {
+                let message = match c.conn.read_frame(Instant::now() + idle) {
+                    Ok(Incoming::Frame(p)) => ClientMessage::from_payload(&p),
+                    Ok(Incoming::TimedOut) => break,
+                    _ => return,
+                };
+                let Ok(m) = message else { return };
+                let reply = match m.request {
+                    Request::Hello(_) => Ok(Reply::HelloAck(HelloAck {
+                        proto_version: PROTO_VERSION,
+                        build_id: perfy_ipc::client::build_id(),
+                    })),
+                    other => service(other),
+                };
+                let answer = match reply {
+                    Ok(reply) => ServerMessage::Reply {
+                        req_id: m.req_id,
+                        reply,
+                    },
+                    Err(detail) => ServerMessage::Error(ErrorReply {
+                        req_id: Some(m.req_id),
+                        code: ErrorCode::BadRequest,
+                        detail,
+                    }),
+                };
+                if !send(&mut c, answer) {
+                    return;
+                }
+            }
+            send(
+                &mut c,
+                ServerMessage::Error(ErrorReply {
+                    req_id: None,
+                    code: ErrorCode::Timeout,
+                    detail: "idle for too long".to_owned(),
+                }),
+            );
+            // The pipe is closed before the reader is let go.
+            drop(c);
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        let user = perfy_win::token::process_user_sid().expect("the user's SID");
+        let sddl = perfy_ipc::sddl::console_host(&user).expect("a descriptor");
+        let listener = Listener::start(ListenerConfig::new(name, sddl), handler).expect("listens");
+        (listener, connections)
+    }
+
+    /// R506-2 (BC-3343): the service closes a connection that sent no request for 10 minutes, and an export sends none
+    /// while it writes a window's rows, so a reader of its output slower than that made the next request fail and
+    /// left a partial CSV. A reader that stops at its first row until the service closed the idle connection now gets
+    /// every row: the request that found the connection closed went again over a new one.
+    #[test]
+    fn os_an_export_goes_on_after_the_service_closed_its_idle_connection() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let name = perfy_ipc::name::test_name();
+        // One sample on each side of the 02:00 cut: two request windows.
+        let cut = day() + 7_200;
+        let stored = vec![Stored::new("cpu.busy", &[(cut - 1, 1.0), (cut, 2.0)])];
+        let closed = Arc::new(AtomicUsize::new(0));
+        // Long beside the export's other pauses, so that only the reader's wait lets a connection go idle.
+        let (server, connections) =
+            idle_closing(&name, stored, std::time::Duration::from_secs(1), &closed);
+        let endpoint = Endpoint::console(&name).expect("a test pipe name");
+        let mut reader = SlowReader {
+            csv: Vec::new(),
+            lines: 0,
+            closed: &closed,
+        };
+        let result = Service::connect(&endpoint).and_then(|mut service| {
+            export(
+                &mut |r| service.ask(r),
+                &window(cut - 1, cut + 1),
+                None,
+                &mut reader,
+            )
+        });
+        server.stop();
+        assert_eq!(
+            (
+                result.map(|s| s.rows),
+                String::from_utf8_lossy(&reader.csv).into_owned(),
+                connections.load(Ordering::SeqCst) > 1
+            ),
+            (
+                Ok(2),
+                "utc,metric,entity,source,unit,value,text\n\
+                 2026-12-19T01:59:59Z,cpu.busy,sys,pdh,count,1,\n\
+                 2026-12-19T02:00:00Z,cpu.busy,sys,pdh,count,2,\n"
+                    .to_owned(),
+                true
+            )
         );
     }
 
@@ -1538,13 +1917,12 @@ mod tests {
         );
     }
 
-    /// Item 506: the largest reply to one request (64 series of 7 200 columns, each with the wire's 1 024 gaps) fits
-    /// the 16 MiB frame of a reply.
+    /// Item 506: the largest reply to one request fits the 16 MiB frame of a reply: 64 series of the largest ids (an id
+    /// takes up to 5 bytes), each of 7 200 columns and the wire's 1 024 gaps at the current time (a timestamp takes 8
+    /// bytes; R506-3: gaps near 1970 took 1 to 5), encode to 9 400 900 bytes.
     #[test]
     fn the_largest_reply_fits_a_frame() {
-        use perfy_wire::ui::{
-            Column, Gap, GapReason, MAX_GAPS, SeriesData, SeriesEnvelope, ServerMessage,
-        };
+        use perfy_wire::ui::{Gap, GapReason, MAX_GAPS, SeriesData, SeriesEnvelope, ServerMessage};
         let column = |index| Column {
             index,
             first: 1.0,
@@ -1553,22 +1931,23 @@ mod tests {
             last: 1.0,
         };
         let gap = |k: i64| Gap {
-            from: Timestamp::from_secs(k * 2),
-            to: Timestamp::from_secs(k * 2 + 1),
+            from: Timestamp::from_secs(day() + k * 2),
+            to: Timestamp::from_secs(day() + k * 2 + 1),
             reason: GapReason::Suspend,
         };
-        let envelope = SeriesEnvelope {
-            id: SeriesId(1),
+        let envelope = |id: u32| SeriesEnvelope {
+            id: SeriesId(id),
             columns: (0..u16::try_from(CHUNK_SECONDS).expect("a width"))
                 .map(column)
                 .collect(),
             gaps: (0..MAX_GAPS as i64).map(gap).collect(),
         };
+        let first = u32::MAX - (u32::try_from(CHUNK_IDS).expect("64 ids") - 1);
         let reply = ServerMessage::Reply {
             req_id: 1,
             reply: Reply::SeriesData(SeriesData {
                 tier: Tier::Raw,
-                series: vec![envelope; CHUNK_IDS],
+                series: (first..=u32::MAX).map(envelope).collect(),
             }),
         };
         let size = reply.to_payload().map(|p| p.len());

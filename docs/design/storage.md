@@ -1047,20 +1047,25 @@ Resolution = max(sensor LSB, analysis step):
   (`perfy::cli::export`) writes CSV from the existing `QuerySeries` request (one column per second, raw tier only,
   windows of at most one day, requests of at most 2 h and 64 series cut at every 2 h boundary of UTC so that none
   crosses a 4 h block, the rows of each request window merged by second in catalogue order and written through a
-  1 MiB buffer; item 506: a day of every series in 8.3 to 9.6 s against 31.6 to 31.8 s with requests of one hour and
-  16 series, the CSV byte for byte the same), so the server side is unchanged: `ExportCsv` and
+  1 MiB buffer, at most 7 200 samples of 8 bytes kept per series; item 506: a day of every series in 8.3 to 9.6 s
+  against 31.6 to 31.8 s with requests of one hour and 16 series, the CSV byte for byte the same). The service closes
+  a connection without a request for 10 minutes (ipc.md §6.2), and the export sends none while the reader of its
+  output takes a window's rows: the request that finds the connection closed is sent again once over a new
+  connection (R506-2). The server side is unchanged: `ExportCsv` and
   `ExportTrace` are not implemented, nor is `--trace`. The CSV is long-form, one row per sample
   (`utc,metric,entity,source,unit,value,text`), instead of a `name [unit]` column per series, because series of
   different periods and many entities do not share rows; `text` names the codes of the `label.*` series. Entities
   never carry identifiers (a disk by model, a GPU by vendor and device id, an interface by its position in the
   catalogue, `net/0`, never any part of its GUID, EXPORT-PRIVACY) and pass through the report redaction unless `--no-redact`; text cells get the OWASP prefix. Values cross
   the pipe as `f32`: about 7 significant digits, and a tag bitset with bits 24 places apart loses its low bits.
-  For such a `label.tags` value the export asks the per-second Timeline of that hour of the window once (an hour's
-  runs, at most 3 600, fit the reply's 4 096) and writes that second's tag
+  For such a `label.tags` value the export asks the per-second Timeline of that hour of the request window once,
+  counted from the window's start and after the window's series, so that it holds every second of those series also
+  at the store's live end (an hour's runs, at most 3 600, fit the reply's 4 096; R506-1) and writes that second's tag
   names and the exact bitset (LE-25, BC-2671); the text ends in `+?` only when that answer is missing (an older
   service) or does not give the stored value.
-  Tests: `crates/perfy/tests/export.rs` (a console host replays F2; the exported PPT, label names, disk entities,
-  order and the refusal to replace a file) and unit tests in the module.
+  Tests: `crates/perfy/tests/export.rs` (a console host replays F2 across a 2 h cut; the exported PPT, label names,
+  disk entities, order, each second's state once in the export of every series, and the refusal to replace a file)
+  and unit tests in the module.
 
 ## 13. M2c: lossless capture, format benchmark and freeze
 

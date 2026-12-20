@@ -2,6 +2,8 @@
 //! reference machine's series by `perfy_analyze::synth`), a second console host serves the stored data on a
 //! test pipe, and `perfy export` writes the window as CSV. The values are those of the fixture, the label
 //! series carry their names, entities carry no serial number, and an existing output file is never replaced.
+//! The window crosses a 2 h boundary of UTC, where the export cuts its requests (item 506), and the export of every
+//! series asks them in groups of 64.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -149,6 +151,7 @@ struct Row {
     utc: String,
     metric: String,
     entity: String,
+    source: String,
     unit: String,
     value: f64,
     text: String,
@@ -164,6 +167,7 @@ fn rows(csv: &str) -> Vec<Row> {
                 utc: f[0].to_owned(),
                 metric: f[1].to_owned(),
                 entity: f[2].to_owned(),
+                source: f[3].to_owned(),
                 unit: f[4].to_owned(),
                 value: f[5].parse().unwrap_or_else(|_| panic!("value of {l}")),
                 text: f[6].to_owned(),
@@ -172,16 +176,25 @@ fn rows(csv: &str) -> Vec<Row> {
         .collect()
 }
 
+/// The seconds of the `label.state` rows, in the order of the CSV.
+fn state_seconds(rows: &[Row]) -> Vec<&str> {
+    rows.iter()
+        .filter(|r| r.metric == "label.state")
+        .map(|r| r.utc.as_str())
+        .collect()
+}
+
 #[test]
 fn os_the_replayed_f2_window_exports_its_values_and_labels_as_csv() {
     let dir = TempDir::new("export");
-    // Ten minutes into the previous 4-hour block: well within the 30 days of raw data, and in a block that has
-    // ended, so the serving host seals it at start (see `wait_for_seal`).
+    // 200 s before the middle of the previous 4-hour block, so that the 400 s cross its 2 h boundary, where the
+    // export cuts its requests: well within the 30 days of raw data, and in a block that has ended, so the serving
+    // host seals it at start (see `wait_for_seal`).
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_secs();
-    let t0 = i64::try_from(now).expect("seconds") / BLOCK_S * BLOCK_S - BLOCK_S + 600;
+    let t0 = i64::try_from(now).expect("seconds") / BLOCK_S * BLOCK_S - BLOCK_S + 7_200 - 200;
     let trace = dir.0.join("f2.ptrace");
     f2_trace(&trace, t0);
     let data = dir.0.join("data");
@@ -235,6 +248,7 @@ fn os_the_replayed_f2_window_exports_its_values_and_labels_as_csv() {
     ]);
     let again = export(&["--metric", "cpu.ppt", "--out", &out_text]);
     let all = export(&["--metric", "cpu.ppt"]);
+    let every = export(&[]);
     if let Some(stdin) = host.stdin.as_mut() {
         let _ = writeln!(stdin, "q");
     }
@@ -304,4 +318,21 @@ fn os_the_replayed_f2_window_exports_its_values_and_labels_as_csv() {
     assert!(all.status.success());
     let stdout = String::from_utf8(all.stdout).expect("UTF-8");
     assert_eq!(stdout.lines().count(), 1 + ppt.len());
+    // Item 506: every series, more than the 64 of one request, across the 2 h cut: each second of the state once,
+    // and the rows in time order.
+    assert!(
+        every.status.success(),
+        "{}",
+        String::from_utf8_lossy(&every.stderr)
+    );
+    let csv = String::from_utf8(every.stdout).expect("UTF-8");
+    let every = self::rows(&csv);
+    let series: std::collections::BTreeSet<(&str, &str, &str)> = every
+        .iter()
+        .map(|r| (r.metric.as_str(), r.entity.as_str(), r.source.as_str()))
+        .collect();
+    assert!(series.len() > 64, "{} series", series.len());
+    let seconds: Vec<String> = (0..400).map(|s| utc(t0 + s)).collect();
+    assert_eq!(state_seconds(&every), seconds);
+    assert!(every.windows(2).all(|w| w[0].utc <= w[1].utc));
 }
