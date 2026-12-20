@@ -1339,6 +1339,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - 2026-12-06 (R476-B1): a stop `Mark`'s `wall_us` (any u64) set a Compare unit's start, so one request read every
   raw label sample (fixed: runs over 31 days refused, the start bounded to a day before the window;
   `a_stop_mark_of_a_run_longer_than_31_days_is_refused`).
+  - item 507, 2026-12-20: `label_rollup::compute` added a bucket's confidences (0.001 units) with `+=` on `u64`; four
+    stored confidences at the largest value the writer stores (2^62 LSB) in one minute overflowed, so every read of the
+    day answered Internal, and the daily job's label step would have panicked on the writer thread (`writer_thread.rs`
+    catches no panic). The classifier writes confidences in [0, 1]; only a value another writer stored reaches it
+    (fixed: every count and sum of the label rollups saturates;
+    `label_rollup::tests::confidences_at_the_largest_stored_value_saturate_the_sum`, which shows the earlier
+    implementation panicking).
 
 ### BC-67 Shutdown path waiting on peer-paced work
 
@@ -6975,6 +6982,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   a day makes the cost depend on the UTC hour, so a bench of a few hours of one group misses it. Search:
   `rg -n "FROM stage" crates --glob '!**/*tests*'`; left: the writer's start (once) and the totals scan (kept 10
   minutes).
+  - item 507, 2026-12-20 (F7 of the performance hunt): each per-minute Timeline (Timeline, Bottlenecks, Measurements'
+    lanes, the Sessions detail over more than 6 h) and the Advice's telemetry computed today's label rollup from the
+    day's raw rows, a cost that grows through the UTC day: 117-138 ms per request at 23:30 UTC on the bench store
+    (`perfy-store` `slow_bench_label_rollups_of_a_timeline_per_minute`) (fixed: the counted series in dense columns,
+    11-14 ms, and the readers keep the buckets of the day's sealed rows, `sealed_label_days`, 2.2-2.8 ms).
 
 ### BC-990 Stress-test seconds counted as normal use by a purchase rule
 
@@ -13629,6 +13641,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Checked, not affected: the seal (`ON CONFLICT DO NOTHING`), retention and the quarantine (the row goes), the blob
     migration (same decoded values). Rule written in storage.md §11: a value-changing rewrite of a process block gives
     it a new row id.
+  - item 507, 2026-12-20: the readers' kept sealed part of the label rollups (`sealed_label_days`) holds data of the
+    label group, which the relabel writes again; its key is the rows' bytes and tick counts, not their ids and counts
+    (`label_rollup::tests::kept_days_answer_as_fresh_reads_through_the_changes_of_the_store`: a chunk written again
+    under its id with the same length, another tick count with the same bytes, a deleted chunk; mutants that compare
+    lengths instead of bytes, drop the tick count or take a missing chunk for a chunk each fail it). Also corrected: the
+    relabel deletes and inserts each chunk (the inserted row takes the deleted one's id back only when that id was the
+    largest), which `sealed_days.rs` and storage.md §11 had described as a rewrite in place under the same ids.
 
 ### BC-2987 An error classification that matches only some wrappings of an error
 
@@ -18013,6 +18032,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `a_kept_block_damaged_in_place_is_answered_as_it_was_read`).
   - Checked and left: D4's peak holder (`holder_at` through `recompute::proc_seconds`) reads every group's instances,
     but their order does not change the largest row it picks, and it is not kept.
+  - item 507, 2026-12-20: the kept sealed part of the label rollups; its key holds every input of the buckets (the
+    series read with their group, resolution and field, the resources, the day, the level, and per sealed block its
+    start, its tick count and the bytes of its ticks row and of each chunk read); tested by the kept test above,
+    `sealed_label_days::tests::an_entry_answers_only_the_series_it_was_computed_from` and
+    `an_entry_answers_only_the_bytes_it_was_computed_from`, and under four reader threads
+    (`shared_reads_from_several_threads_answer_as_fresh_reads`).
 
 ### BC-3320 A strict comparison with the smallest value used as "no lower bound"
 
@@ -18040,6 +18065,73 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     cursor's last id is an `Option` and a table not started is read without a bound; the saved positions keep their
     values, `i64::MIN` a table not started and `i64::MAX` a table done; a row numbered `i64::MIN` scanned last is
     saved as the table's start, so a restart reads that one row again and writes nothing).
+
+### BC-3321 A computation that reads every series of a family, though it counts some of them
+
+- **Class**: a computation over a family of series (the `label.*` series of the catalogue, the series of a group or a
+  device) reads every member the catalogue lists and lets a catch-all arm ignore most of them; each run pays the reads
+  and decodes of members it never counts, and the cost grows as other features add members to the family.
+- **Seen in**: item 507, 2026-12-20 (F7 of the performance hunt): `label_rollup::read_seconds` read the 26 `label.*`
+  series of a PC with one GPU, one disk and one network interface for each day it computed, and counted 14 (state,
+  workload, confidence, tags, version, the roles); the scores, the reason, the headroom and the reference clock went
+  to its `_` arm. A corrupt row of one of them also kept the relabel from writing the day's label rollups again.
+- **Search**: `rg -n 'starts_with\("label\.' crates/perfy-store/src crates/perfy-collector/src`, and the loops over a
+  catalogue filtered by a metric prefix or a group that read each entry (`read_series`, `read_samples`,
+  `read_series_kept`, `stored_in`): does every series read feed the result?
+- **Prevention**: the computation lists the series it counts (`label_rollup::Inputs`) and reads only those; a
+  differential test against the earlier implementation shows the result unchanged (`label_rollup_reference.rs`).
+- **Regression test**: `perfy-store` `relabel::tests::a_row_the_label_rollups_do_not_read_does_not_keep_them` (the
+  relabel writes the day's label rollups again although a `label.headroom` row does not decode; the earlier
+  implementation kept them), `label_rollup::tests::load_equals_the_earlier_implementation_on_random_stores`.
+- **Instances**:
+  - item 507, 2026-12-20: `label_rollup::read_seconds` (fixed: `read_inputs`).
+  - Open, next step 504 (F4 of the same hunt): the Advice's cross scan reads every label series of the catalogue and
+    uses about 7 (`workload_cmd::cross_scan`).
+
+### BC-3322 Arrays indexed by position in place of a map keyed by value, losing the merge of a repeated key
+
+- **Class**: a computation that joined values by a key (a map keyed by the timestamp) is rewritten with arrays
+  indexed by position (one slot per row read, the parts of a range concatenated), assuming each key arrives once and
+  in order; when a key comes twice (overlapping sources, a foreign or damaged file), the map's one entry becomes two
+  slots counted twice, and the values the map gathered under one key are split or overwritten.
+- **Seen in**: review of item 507 (507-correctness-1, robustness-1, tests-1), 2026-12-20, before the item's commit:
+  `label_rollup::records` kept one label group's ticks as they came, so a tick in both a sealed block and the open
+  block (the group's sealed-until mark deleted or lowered outside the writer), or in two sealed blocks over one
+  another, counted as two seconds (120 s in a minute), in reads and in the rollups the daily job stores; with two
+  groups' ticks merged, a role series kept only its last role where the per-second map kept both.
+- **Search**: rewrites of a `BTreeMap` or `HashMap` join into vectors indexed by position (`rg -n
+  "entry\(.*micros\(\)\)" crates`, slot maps, `partition_point` over concatenated parts), and readers that
+  concatenate the parts of a range (sealed blocks, the open block, stage rows): what happens when a key comes twice or
+  out of order?
+- **Prevention**: check the order in one pass and merge (sort, deduplicate, map each part to its slot) when it does not
+  hold (`label_rollup::increasing`); keep for a repeated key what the map kept (`Records::extra_roles`); differential
+  tests against the map version include stores with repeated keys (`random_store`'s foreign block).
+- **Regression test**: `perfy-store` `label_rollup::tests::a_tick_read_twice_is_one_second_as_before`,
+  `the_daily_job_counts_a_tick_of_two_sealed_blocks_once`, `load_equals_the_earlier_implementation_on_random_stores`;
+  each fails without the merge or without the further roles (mutation run).
+- **Instances**:
+  - item 507 review, 2026-12-20: `label_rollup::records` (fixed before the commit).
+
+### BC-3323 A bounded cache evicted in the order its entries were stored, filled by a read of more keys than it holds
+
+- **Class**: a cache bounded by bytes or entries evicts the entry stored first; a read that asks for more keys than the
+  bound holds, in the same order each time (the days of a range, the series of a page), evicts each entry before the
+  next read asks for it, so every read misses and the cache only costs memory and stores.
+- **Seen in**: review of item 507 (507-correctness-3, Info), 2026-12-20: `sealed_label_days` evicted first-in-first-out;
+  with more than about 10 full days after a lagging `label_rollup` mark, a 31-day Timeline missed every day at every
+  request (the reviewer's measurement: 14 days, three requests, 0 hits).
+- **Search**: `rg -n "pop_front\(\)" crates/perfy-store/src crates/perfy-collector/src` and the caches with a bound
+  (`MAX_BYTES`, `MAX_BUCKETS`, budgets): in which order do their entries leave, and can one read ask for more than the
+  bound?
+- **Prevention**: evict by the age of the data (oldest days first) and do not store an entry older than every kept one
+  once the bound is reached (`SealedLabelDays::put`); or refuse new entries when full (`kept_blocks::DecodedBlocks`).
+- **Regression test**: `perfy-store` `sealed_label_days::tests::a_read_of_more_days_than_the_bound_keeps_the_newest`
+  (fails with eviction in the order stored).
+- **Instances**:
+  - item 507 review, 2026-12-20: `SealedLabelDays::put` (fixed before the commit).
+  - Open (next step 516): `sealed_days::SealedDays::put` also evicts first-in-first-out; a round of tiered queries over
+    more than its 131,072 buckets would miss on every round; how many buckets one window round asks for is not
+    measured yet.
 
 ### BC-3340 A lookup by process ID that ignores the ID's two low bits
 
@@ -18106,3 +18198,75 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `a_pass_to_be_discarded_places_no_card_and_keeps_no_height`.
 - **Instances**:
   - item 509, 2026-12-20: Now's paired cards, board card and Processes card (guarded).
+
+### BC-3343 A client that works long between the requests of a connection that the server closes when idle
+
+- **Class**: a client sends its requests over one connection and does long work between two of them (it writes an
+  output that a slow reader paces, waits for a user or a child process), while the server closes a connection
+  without a request after a fixed time; the next request then fails and the command ends with a partial result.
+- **Seen in**: review R506 of item 506, 2026-12-20 (R506-2): `perfy export` sends no request while it writes a
+  request window's rows, and the collector closes a UI connection without a request and without a subscription
+  after 10 minutes (`Limits::idle_timeout`, ipc.md §6.2). With windows of 2 h (139 MB of CSV for a window of every
+  series of the development PC), a reader of its output slower than about 230 kB/s (116 kB/s with the windows of
+  1 h before item 506) made the next `QuerySeries` fail ("The service closed the connection: WriteFile failed:
+  win32 0x000000E8", `ERROR_NO_DATA`), with a partial CSV and exit code 1.
+- **Search**: every client of a pipe whose server closes idle connections: `rg -n "Client::connect|request_client"
+  crates xtask`, and for each one that sends several requests over one connection, the work between two requests
+  (output written to a reader, waits on a user, a child process or a timer, loops whose length depends on the data).
+  The servers' idle limits: `rg -n "idle_timeout|idle for too long" crates`.
+- **Prevention**: a client whose time between two requests is not bounded well below the server's idle limit opens
+  a connection per request (`perfy run`'s marks, `perfy report`'s requests), or sends a request that finds the
+  connection ended once more over a new connection (`perfy::cli::export::Service`, for requests that stand on their
+  own: a closed or broken pipe, `ClientError::Closed`, or the server's error for no request with the code `Timeout`).
+- **Regression test**: perfy `cli::export::tests::os_an_export_goes_on_after_the_service_closed_its_idle_connection`
+  (a pipe service that closes a connection idle for 1 s, and a reader that waits at its first row until it did; fails
+  without the new connection with the error above and a partial CSV), default tier.
+- **Instances**:
+  - item 506 (R506-2), 2026-12-20: `perfy export` (fixed: `Service`).
+  - Checked and left: `perfy run` and `perfy mark` (a connection per mark; `cli::run` states the 10-minute limit),
+    `perfy report` (a connection per request, `cli::request`), `perfy report --hardware` (`hwreport::collect`: its
+    requests follow each other and the report is written after the connection is dropped), `perfy-collector client`
+    (one request, or a subscription, which the limit does not apply to), the window (`PipeSource` holds a live
+    subscription and connects again after `Closed`).
+
+### BC-3344 An answer that completes another reply's rows, asked before that reply, on data that grows between them
+
+- **Class**: a client completes the rows of one request with a second request about the same seconds (their
+  names, a finer reading) and relies on the second answer holding every row of the first; asked before the first,
+  or kept from before it, the second answer lacks the rows that the store took in at its live end in between.
+- **Seen in**: review R506 of item 506, 2026-12-20 (R506-1): `perfy export` asked the per-second Timeline for the
+  tag names (LE-25) per hour counted from `--from` and kept it across its 2 h request windows. An hour that ran into
+  the next window was asked while the earlier window's rows were written, before the later window's `QuerySeries`;
+  a second labelled between the two requests read `<value>,offload+vram_taken+?` instead of its exact bitset.
+- **Search**: `rg -n "Request::Timeline|Request::Explain|TimelinePer::Second" crates/perfy/src` and the other clients
+  that combine two answers about the same seconds; for each, whether the completing answer is asked after the answer
+  it completes, over no wider range, and never reused for the rows of a later request.
+- **Prevention**: the completing request is asked after the requests it completes, over their range, and its cache
+  is keyed by that range (`TagNames::of`: the hour of the request window being written).
+- **Regression test**: perfy `cli::export::tests::a_second_labelled_between_two_requests_keeps_its_exact_tags` (a
+  store whose live end moves on 1 s per request; fails with one `+?` row without the fix),
+  `the_tags_are_asked_per_hour_of_each_window_after_its_series`, default tier.
+- **Instances**:
+  - item 506 (R506-1), 2026-12-20: `perfy export`'s `TagNames` (fixed).
+  - Checked and left: the window's Timeline requests (Bottlenecks, Measurements) are shown on their own, never
+    joined to series rows; `hwreadings::from_pipe` reads `QuerySeries` only.
+
+### BC-3345 A memory bound stated in elements for a reused vector that grows by doubling
+
+- **Class**: a vector emptied and filled again each round (a request window, a pass) is said to cost its elements
+  of one round, but `extend` and `push` grow it by doubling: a round a little larger than the earlier ones leaves
+  up to twice the room, kept for the vector's life.
+- **Seen in**: review R506 of item 506, 2026-12-20 (R506-6): `perfy export` stated 8 bytes per sample of one window
+  (about 26 MB for 450 series); after a first window of 7 199 s each series' vector kept room for 14 398 pairs
+  (16 bytes per sample, about 52 MB).
+- **Search**: stated memory figures (`rg -n "(about|at most|up to) [0-9][0-9 .,]* ?(MB|MiB|KB|KiB|bytes)" crates`)
+  for buffers that live across rounds, and `rg -n "\.clear\(\)" crates` for vectors filled again with `extend` or
+  `push`; for each, whether the figure counts elements or capacity.
+- **Prevention**: `reserve_exact` before the fill (`perfy::cli::export::keep`), or a figure stated on the capacity
+  (`rmsdk_repair` counts `capacity()`).
+- **Regression test**: perfy `cli::export::tests::a_series_keeps_room_for_one_window_of_pairs`, default tier.
+- **Instances**:
+  - item 506 (R506-6), 2026-12-20: `perfy export`'s columns (fixed).
+  - Checked and left: the live ring packs each frame into a boxed slice of its exact size (`ipc::ring`); the process
+    encoder's batch is capped at 2^15 rows, a power of two (`procs::ENCODE_BATCH_ROWS`); the rmsdk repair counts
+    capacities (`rmsdk_repair` `peak_bytes`); `open_column` states the spare capacity of growing vectors.
