@@ -30,6 +30,9 @@ mod advice_measure_tests;
 mod advice_memo;
 #[cfg(test)]
 mod advice_memo_tests;
+mod advice_reads;
+#[cfg(test)]
+mod advice_reads_tests;
 mod advice_refresh;
 mod advice_timing;
 mod agent_cooler;

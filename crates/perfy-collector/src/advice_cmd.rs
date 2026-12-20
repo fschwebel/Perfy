@@ -31,6 +31,7 @@
 //! ([`crate::workload_cmd`]). The platform facts are the built-in ones. Every string printed goes through
 //! `perfy_model::sanitize`.
 
+use crate::advice_reads::SeriesReads;
 use crate::advice_timing::mark;
 use perfy_analyze::advice::cause::Runs;
 use perfy_analyze::advice::date::Date;
@@ -149,7 +150,17 @@ fn values(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<Vec<(i64, f64)>, String> {
-    let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
+    values_with(&mut SeriesReads::plain(), view, e, (from, to))
+}
+
+/// [`values`] read through `reads` (item 504).
+fn values_with(
+    reads: &mut SeriesReads,
+    view: &StoreView,
+    e: &SeriesEntry,
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<(i64, f64)>, String> {
+    let read = reads.read(view, e.id, from, to).map_err(ctx("read"))?;
     let mut v: Vec<(i64, f64)> = read
         .points
         .iter()
@@ -228,6 +239,26 @@ pub(crate) fn vram_peaks(
     sessions: &[SessionSummary],
     ai: &[crate::workload_cmd::AiProcess],
 ) -> Result<Vec<VramPeak>, String> {
+    vram_peaks_with(
+        view,
+        entries,
+        (inventory, sessions, ai),
+        &mut SeriesReads::last_read(),
+    )
+}
+
+/// [`vram_peaks`] reading its series through `reads` (item 504: two sessions of one day read its compacted block
+/// once; the tests compare it with `SeriesReads::reference`).
+pub(crate) fn vram_peaks_with(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    (inventory, sessions, ai): (
+        Option<&perfy_model::inventory::Snapshot>,
+        &[SessionSummary],
+        &[crate::workload_cmd::AiProcess],
+    ),
+    reads: &mut SeriesReads,
+) -> Result<Vec<VramPeak>, String> {
     let facts = inventory
         .map(|s| MachineFacts::from_items(s.items()))
         .unwrap_or_default();
@@ -270,8 +301,8 @@ pub(crate) fn vram_peaks(
             };
             let mut peak: Option<f64> = None;
             for e in &gpus {
-                let read = view
-                    .read_series(e.id, s.start, s.end)
+                let read = reads
+                    .read(view, e.id, s.start, s.end)
                     .map_err(ctx("read"))?;
                 for v in read.points.iter().filter_map(|p| p.usable()) {
                     if v.is_finite() {
@@ -1231,6 +1262,22 @@ fn x3d_placement(
     inventory: Option<&perfy_model::inventory::Snapshot>,
     sessions: &[SessionSummary],
 ) -> Result<Option<X3dPlacement>, String> {
+    x3d_placement_with(
+        view,
+        entries,
+        (inventory, sessions),
+        &mut SeriesReads::last_read(),
+    )
+}
+
+/// [`x3d_placement`] reading its series through `reads` (item 504: a compacted day is decoded once for its one-hour
+/// slices; the tests compare it with `SeriesReads::reference`).
+pub(crate) fn x3d_placement_with(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    (inventory, sessions): (Option<&perfy_model::inventory::Snapshot>, &[SessionSummary]),
+    reads: &mut SeriesReads,
+) -> Result<Option<X3dPlacement>, String> {
     let facts = inventory
         .map(|s| MachineFacts::from_items(s.items()))
         .unwrap_or_default();
@@ -1271,8 +1318,9 @@ fn x3d_placement(
         let mut seen = [0u16; SLICE_SECONDS];
         let mut parked = [0u16; SLICE_SECONDS];
         for e in &lps {
-            let read = view
-                .read_series(
+            let read = reads
+                .read(
+                    view,
                     e.id,
                     Timestamp::from_micros(from),
                     Timestamp::from_micros(to),
@@ -1373,6 +1421,22 @@ fn game_listed(
     sessions: &[SessionSummary],
     episodes: &[EpisodeSummary],
 ) -> Result<Option<Vec<GameListedSeconds>>, String> {
+    game_listed_with(
+        view,
+        entries,
+        (sessions, episodes),
+        &mut SeriesReads::last_read(),
+    )
+}
+
+/// [`game_listed`] reading `session.game_listed` through `reads` (item 504: a compacted day is decoded once for its
+/// one-hour slices; the tests compare it with `SeriesReads::reference`).
+pub(crate) fn game_listed_with(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    (sessions, episodes): (&[SessionSummary], &[EpisodeSummary]),
+    reads: &mut SeriesReads,
+) -> Result<Option<Vec<GameListedSeconds>>, String> {
     let Some(e) = find(entries, "session.game_listed", EntityKey::system().as_str()) else {
         return Ok(None);
     };
@@ -1398,7 +1462,7 @@ fn game_listed(
             checkpoint()?;
             let main = foreground_is(view, from, to, image)?;
             let range = (Timestamp::from_micros(from), Timestamp::from_micros(to));
-            for (t, v) in values(view, e, range.0, range.1)? {
+            for (t, v) in values_with(reads, view, e, range)? {
                 if !slot(t, from).and_then(|i| main.get(i)).is_some_and(|m| *m) {
                     continue;
                 }
@@ -2522,8 +2586,6 @@ pub(crate) fn evaluate_bounded(
             })
             .collect(),
     };
-    // G-01: the System log as the collector's reader stored it; a read that fails passes none and is named below.
-    let log_read = optional(system_log(view, now))?;
     // Item 410: D16, D18 and D19 are optional: a read that fails passes nothing and is named below.
     let health_read = optional(drive_health(view, &entries, now))?;
     let power_read = optional(power_state(view, &entries, now))?;
@@ -2581,6 +2643,9 @@ pub(crate) fn evaluate_bounded(
         ),
         Err(e) => format!("read error ({e})"),
     };
+    // G-01: the System log as the collector's reader stored it; a read that fails passes none and is named below.
+    // Item 504: read in the part that names it (BC-3301).
+    let log_read = optional(system_log(view, now))?;
     let telemetry = Telemetry {
         memory: memory_read.summary,
         soc_voltage: soc_voltage(view, &entries, now)?,

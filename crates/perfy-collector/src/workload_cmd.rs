@@ -18,16 +18,17 @@
 //!   COMMIT ON or `thermal_limit` seconds, at most [`MAX_SCAN_HOURS`] of them;
 //! - per UTC day, the highest minute of memory use (commit or in use) outside stress-tool minutes (H1-01);
 //! - per game, the session peaks of its main process's GPU memory, local + non-local (H1-02);
-//! - over the GAME seconds of the UTC days whose rollups hold some (item 408, [`game_seconds`]): per GAME session, the
-//!   refresh rate Windows ran the display at (`session.display.refresh`), the display that showed the game
-//!   (`session.display.index`, item 466) and the power source of its seconds; the power source of the CAPPED,
-//!   `ecore_misplaced` and GPU `power` seconds (`power.ac`, written only with a battery); per game, the median headroom
-//!   of its CAPPED seconds.
+//! - over the GAME seconds of the UTC days whose rollups hold some (item 408, [`headroom_and_game_seconds`]): per
+//!   GAME session, the refresh rate Windows ran the display at (`session.display.refresh`), the display that showed
+//!   the game (`session.display.index`, item 466) and the power source of its seconds; the power source of the
+//!   CAPPED, `ecore_misplaced` and GPU `power` seconds (`power.ac`, written only with a battery); per game, the median
+//!   headroom of its CAPPED seconds.
 //!
 //! Resources are named without identifiers: GPU vendor and device id, disk model, `Wi-Fi` or `wired` for an
 //! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
 //! series.
 
+use crate::advice_reads::SeriesReads;
 use crate::advice_timing::mark;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
@@ -430,13 +431,55 @@ fn cross_day(w: Workload, day: Date) -> CrossDay {
 /// `clock_deficit` and without a stress tool give the medians of [`CoolingClocks`]. A clock read error leaves the
 /// clocks out, not the hour. N3V-F05: `tjmax_known` says that the CPU facts table gives the processor's TjMax; else
 /// the stored temperature limits of each block are read too.
+///
+/// Item 504 (F4 of the performance hunt): only the label series the scan uses are read ([`scan_metric`]: at most 8,
+/// 6 of the 16 of the 14-day measure store), where it read every label series of the catalogue, and each series
+/// keeps the blocks of its last read for the next block ([`SeriesReads::last_read`]: a compacted day whose blocks
+/// the scan reads one after the other is decoded once). The result is that of plain reads of every label series
+/// (`advice_reads_tests`), except that a read error of a label series the scan does not use no longer leaves the
+/// block's hours unread.
 fn cross_scan(
     view: &StoreView,
     entries: &[SeriesEntry],
     rollups: &[LabelRollup],
     shared: &crate::advice_cmd::StressHours,
-    (learned, tjmax_known): (Option<f64>, bool),
+    learned: (Option<f64>, bool),
 ) -> Result<CrossScan, String> {
+    cross_scan_with(
+        view,
+        entries,
+        rollups,
+        shared,
+        learned,
+        &mut SeriesReads::last_read(),
+    )
+}
+
+/// The label series the cross scan uses (item 504): [`CrossCount::hour`] reads the state, the workload, the tags and
+/// the roles of memory, commit and all-core CPU (`StoredLabel::on`); [`episode_references`] reads the stored
+/// reference clock and the all-core CPU score. The scan's labels of these series equal those of every series for
+/// what it reads of them.
+fn scan_metric(metric: &str) -> bool {
+    match metric {
+        "label.state" | "label.workload" | "label.tags" | record::REFERENCE_METRIC => true,
+        m => record::resource_metric(m).is_some_and(|(kind, role)| match kind {
+            ResourceKind::Mem | ResourceKind::Commit => role,
+            ResourceKind::CpuAll => true,
+            _ => false,
+        }),
+    }
+}
+
+/// [`cross_scan`] reading its series through `reads` (the tests compare it with `SeriesReads::reference`).
+pub(crate) fn cross_scan_with(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    rollups: &[LabelRollup],
+    shared: &crate::advice_cmd::StressHours,
+    (learned, tjmax_known): (Option<f64>, bool),
+    reads: &mut SeriesReads,
+) -> Result<CrossScan, String> {
+    let every = reads.every_label();
     let mut count = CrossCount {
         learned,
         tjmax_known,
@@ -475,20 +518,24 @@ fn cross_scan(
         };
         let from = Timestamp::from_micros(first.saturating_sub(preroll));
         let to = Timestamp::from_micros(last.saturating_add(HOUR_US));
-        let labels =
-            match crate::advice_cmd::optional(crate::timeline::stored_in(view, entries, from, to))?
-            {
-                Ok(labels) => labels,
-                Err(e) => {
-                    read.read += starts.len();
-                    read.unreadable += starts.len();
-                    read.error.get_or_insert(e);
-                    continue;
-                }
-            };
+        let labels = match crate::advice_cmd::optional(crate::timeline::stored_labels(
+            view,
+            entries,
+            (from, to),
+            |m| every || scan_metric(m),
+            reads,
+        ))? {
+            Ok(labels) => labels,
+            Err(e) => {
+                read.read += starts.len();
+                read.unreadable += starts.len();
+                read.error.get_or_insert(e);
+                continue;
+            }
+        };
         // A clock read error leaves the block without clocks (the stored tags count; N3A-F03: its inferred
         // power-limit seconds say nothing about the temperature).
-        count.clocks = match crate::advice_cmd::optional(clock_ids.read(view, from, to))? {
+        count.clocks = match crate::advice_cmd::optional(clock_ids.read(view, from, to, reads))? {
             Ok(clocks) => {
                 let references = episode_references(&labels, &clocks, since);
                 Some((clocks, references))
@@ -503,7 +550,7 @@ fn cross_scan(
         count.limits = if tjmax_known || count.clocks.is_none() {
             BTreeSet::new()
         } else {
-            match crate::advice_cmd::optional(clock_ids.limit_seconds(view, from, to))? {
+            match crate::advice_cmd::optional(clock_ids.limit_seconds(view, from, to, reads))? {
                 Ok(limits) => limits,
                 Err(e) => {
                     read.clock_error.get_or_insert(e);
@@ -764,11 +811,12 @@ impl ClockSeries {
         view: &StoreView,
         from: Timestamp,
         to: Timestamp,
+        reads: &mut SeriesReads,
     ) -> Result<BTreeSet<i64>, String> {
         let mut out = BTreeSet::new();
         for id in &self.limit {
-            for p in view
-                .read_series(*id, from, to)
+            for p in reads
+                .read(view, *id, from, to)
                 .map_err(ctx("temperature limits"))?
                 .points
             {
@@ -783,8 +831,14 @@ impl ClockSeries {
     /// The usable values of `[from, to)` by second; a value outside a physical range (a clock outside
     /// `signals::clock_mhz`, as the classifier reads it, N3C-F05; a temperature outside −40 to 200 °C) or not finite
     /// is no reading.
-    fn read(&self, view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Clocks, String> {
-        self.read_kept(view, from, to, true, |_| true)
+    fn read(
+        &self,
+        view: &StoreView,
+        from: Timestamp,
+        to: Timestamp,
+        reads: &mut SeriesReads,
+    ) -> Result<Clocks, String> {
+        self.read_kept(view, from, to, true, |_| true, reads)
     }
 
     /// [`ClockSeries::read`], keeping only the seconds `keep` accepts (N3C-F11), and the frequency only with `freq`.
@@ -796,6 +850,7 @@ impl ClockSeries {
         to: Timestamp,
         freq: bool,
         keep: impl Fn(i64) -> bool,
+        reads: &mut SeriesReads,
     ) -> Result<Clocks, String> {
         let mut out = Clocks::new();
         // Per second, each package's (load, clock).
@@ -814,8 +869,8 @@ impl ClockSeries {
             self.temp.iter().map(|id| (0, *id)).collect();
         for (ids, what) in [(busy_ids, 0), (freq_ids, 1), (&temp_ids, 2)] {
             for (package, id) in ids {
-                for p in view
-                    .read_series(*id, from, to)
+                for p in reads
+                    .read(view, *id, from, to)
                     .map_err(ctx("clocks"))?
                     .points
                 {
@@ -1155,7 +1210,7 @@ fn cool_start_clock(
         let fallback = day
             .iter()
             .any(|t| stored_from.is_none_or(|f| t.micros() < f));
-        let clocks = ids.read_kept(view, lo, hi, fallback, keep)?;
+        let clocks = ids.read_kept(view, lo, hi, fallback, keep, &mut SeriesReads::plain())?;
         let mut limit_at: BTreeMap<i64, f64> = BTreeMap::new();
         for id in &limits {
             for p in view.read_series(*id, lo, hi).map_err(ctx("limits"))?.points {
@@ -1566,12 +1621,56 @@ pub(crate) fn cpu_temperature_read(entries: &[SeriesEntry], from: Timestamp) -> 
 }
 
 /// The median headroom over the CAPPED seconds of each workload, and the same median per UTC day (D25, DEC-135).
-type Headroom = (Vec<(Workload, f64)>, Vec<HeadroomDay>);
+pub(crate) type Headroom = (Vec<(Workload, f64)>, Vec<HeadroomDay>);
 
 /// The upper median, as the headroom has always been reported.
 fn upper_median(mut v: Vec<f64>) -> Option<f64> {
     v.sort_by(f64::total_cmp);
     v.get(v.len() / 2).copied()
+}
+
+/// Values counted by value, for their [`upper_median`] without keeping one value per second (item 504, review
+/// 504-correctness-1, BC-3302): the headroom of the window's CAPPED seconds, which the one pass keeps while the GAME seconds
+/// keep the GAME ones too. BOUND: one entry per distinct value; `label.headroom` is stored to 0.001 (1,001 values
+/// from 0 to 1), where a vector took 8 bytes per CAPPED second (21 MB for a game capped all through the 30 days).
+#[derive(Debug, Default)]
+struct ValueCounts {
+    /// How many times each value was counted, by its key in the order of `f64::total_cmp` ([`total_key`]).
+    counts: BTreeMap<i64, u64>,
+    len: u64,
+}
+
+impl ValueCounts {
+    fn push(&mut self, v: f64) {
+        let n = self.counts.entry(total_key(v)).or_insert(0);
+        *n = n.saturating_add(1);
+        self.len = self.len.saturating_add(1);
+    }
+
+    /// The value [`upper_median`] gives for the values counted: the one at index `len / 2` in their sorted order.
+    fn upper_median(&self) -> Option<f64> {
+        let at = self.len / 2;
+        let mut before = 0u64;
+        for (key, n) in &self.counts {
+            before = before.saturating_add(*n);
+            if before > at {
+                return Some(f64::from_bits(total_bits(*key)));
+            }
+        }
+        None
+    }
+}
+
+/// The key of `v` whose integer order is the order of `f64::total_cmp`: the transform that function applies to the
+/// bits (a negative value has its other bits flipped).
+fn total_key(v: f64) -> i64 {
+    let bits = v.to_bits() as i64;
+    bits ^ ((((bits >> 63) as u64) >> 1) as i64)
+}
+
+/// The bits of the value whose [`total_key`] is `key`: the transform is its own inverse, as it keeps the sign bit.
+fn total_bits(key: i64) -> u64 {
+    (key ^ ((((key >> 63) as u64) >> 1) as i64)) as u64
 }
 
 /// The valid samples of a series over `[from, to)` into `out`, in time order with one sample per tick (the last
@@ -1610,27 +1709,30 @@ fn value_at(series: &[(i64, f64)], at: &mut usize, t: i64) -> Option<f64> {
     series.get(*at).filter(|p| p.0 == t).map(|p| p.1)
 }
 
-/// Item 254 (P-F01): the three label series are read one UTC day at a time into buffers used again for the next
-/// day, and only the headroom of the CAPPED seconds is kept for the window's medians. Before, each series of the 30
-/// days was read whole (2.6 million points of 32 bytes on a PC that is always on) and kept as a map by tick. The
-/// figures are those of the whole window: the same seconds, the same medians, in the same order.
+/// The headroom alone ([`HeadroomFold`]), through the one pass without GAME seconds
+/// ([`headroom_and_game_seconds`]; the tests' entry).
+#[cfg(test)]
 pub(crate) fn headroom(
     view: &StoreView,
     entries: &[SeriesEntry],
     from: Timestamp,
     to: Timestamp,
 ) -> Result<Headroom, String> {
-    let sys = EntityKey::system();
-    let (Some(h), Some(s), Some(w)) = (
-        find(entries, "label.headroom", sys.as_str()),
-        find(entries, "label.state", sys.as_str()),
-        find(entries, "label.workload", sys.as_str()),
-    ) else {
+    headroom_and_game_seconds(view, entries, (&[], &BTreeSet::new()), from, to).map(|(h, _)| h)
+}
+
+/// The headroom read alone, as the Advice read it before item 504: the reference of the one pass's tests.
+#[cfg(test)]
+pub(crate) fn headroom_alone(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Headroom, String> {
+    let Some((h, s, w)) = headroom_series(entries) else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let capped = f64::from(State::Capped.code());
-    let mut by: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
-    let mut days: BTreeMap<(u8, Date), HeadroomDay> = BTreeMap::new();
+    let mut fold = HeadroomFold::default();
     let (mut hs, mut ss, mut ws) = (Vec::new(), Vec::new(), Vec::new());
     for (a, b) in crate::advice_cmd::utc_days(from, to) {
         day_values(view, h, a, b, &mut hs)?;
@@ -1639,18 +1741,53 @@ pub(crate) fn headroom(
         }
         day_values(view, s, a, b, &mut ss)?;
         day_values(view, w, a, b, &mut ws)?;
+        fold.day(a, &hs, &ss, &ws);
+    }
+    Ok(fold.finish())
+}
+
+/// The headroom's series: `label.headroom`, `label.state` and `label.workload` of the system; `None` without one of
+/// them.
+fn headroom_series(entries: &[SeriesEntry]) -> Option<(&SeriesEntry, &SeriesEntry, &SeriesEntry)> {
+    let sys = EntityKey::system();
+    Some((
+        find(entries, "label.headroom", sys.as_str())?,
+        find(entries, "label.state", sys.as_str())?,
+        find(entries, "label.workload", sys.as_str())?,
+    ))
+}
+
+/// The headroom of the CAPPED seconds being counted: per workload code over the window, and per workload and UTC
+/// day. Item 254 (P-F01): the three label series are read one UTC day at a time into buffers used again for the next
+/// day, and only the headroom of the CAPPED seconds is kept for the window's medians. Before, each series of the 30
+/// days was read whole (2.6 million points of 32 bytes on a PC that is always on) and kept as a map by tick. The
+/// figures are those of the whole window: the same seconds, the same medians, in the same order. Item 504: read with
+/// the GAME seconds in one pass ([`headroom_and_game_seconds`]); the window's values are counted by value
+/// ([`ValueCounts`]), so that the pass does not keep the CAPPED GAME seconds' values twice (the GAME seconds keep them
+/// per game).
+#[derive(Default)]
+struct HeadroomFold {
+    by: BTreeMap<u8, ValueCounts>,
+    days: BTreeMap<(u8, Date), HeadroomDay>,
+}
+
+impl HeadroomFold {
+    /// Counts the CAPPED seconds of the UTC day from `a`, from its headroom, state and workload values (in time order,
+    /// one per tick).
+    fn day(&mut self, a: Timestamp, hs: &[(i64, f64)], ss: &[(i64, f64)], ws: &[(i64, f64)]) {
+        let capped = f64::from(State::Capped.code());
         // The capped seconds of this day, by workload code.
         let mut of_day: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
         let (mut si, mut wi) = (0usize, 0usize);
-        for &(t, v) in &hs {
-            let state = value_at(&ss, &mut si, t);
-            let code = value_at(&ws, &mut wi, t);
+        for &(t, v) in hs {
+            let state = value_at(ss, &mut si, t);
+            let code = value_at(ws, &mut wi, t);
             if state == Some(capped)
                 && let Some(code) = code.filter(|c| c.fract() == 0.0 && (0.0..=255.0).contains(c))
                 && v.is_finite()
             {
                 let code = code as u8;
-                by.entry(code).or_default().push(v);
+                self.by.entry(code).or_default().push(v);
                 of_day.entry(code).or_default().push(v);
             }
         }
@@ -1658,7 +1795,7 @@ pub(crate) fn headroom(
         for (code, v) in of_day {
             let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
             if let (Some(workload), Some(median)) = (Workload::from_code(code), upper_median(v)) {
-                days.insert(
+                self.days.insert(
                     (code, day),
                     HeadroomDay {
                         workload,
@@ -1670,11 +1807,15 @@ pub(crate) fn headroom(
             }
         }
     }
-    let overall = by
-        .into_iter()
-        .filter_map(|(code, v)| Some((Workload::from_code(code)?, upper_median(v)?)))
-        .collect();
-    Ok((overall, days.into_values().collect()))
+
+    fn finish(self) -> Headroom {
+        let overall = self
+            .by
+            .into_iter()
+            .filter_map(|(code, v)| Some((Workload::from_code(code)?, v.upper_median()?)))
+            .collect();
+        (overall, self.days.into_values().collect())
+    }
 }
 
 /// Item 408 (G-08): a `power.ac` sample (the battery source writes one every 5 s, LAP-04) stands for the seconds up to
@@ -1841,9 +1982,159 @@ impl ListedMonitors {
     }
 }
 
-/// Item 408 (RD-08, G-08, BC-3155): what the GAME seconds of the window read besides the labels and summaries, one UTC
-/// day at a time over the days whose rollups hold GAME seconds (`game_days`), each series read once per day into
-/// buffers used again for the next day (as [`headroom`]): per stored GAME session, the median of
+/// The GAME seconds alone ([`GameFold`], item 408), through the one pass with the headroom
+/// ([`headroom_and_game_seconds`]); a read error of the GAME seconds is its `Err` (the tests' entry).
+#[cfg(test)]
+pub(crate) fn game_seconds(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+    game_days: &BTreeSet<Date>,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<(GameSeconds, DisplaysRead), String> {
+    headroom_and_game_seconds(view, entries, (sessions, game_days), from, to)?.1
+}
+
+/// The GAME seconds read alone, as the Advice read them before item 504: the reference of the one pass's tests.
+#[cfg(test)]
+pub(crate) fn game_seconds_alone(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+    game_days: &BTreeSet<Date>,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<(GameSeconds, DisplaysRead), String> {
+    let Some(series) = GameSeries::of(entries) else {
+        return Ok((GameSeconds::default(), DisplaysRead::default()));
+    };
+    let mut fold = GameFold::new(view, &series, sessions, (from, to))?;
+    let mut days = DayValues::default();
+    for (a, b) in crate::advice_cmd::utc_days(from, to) {
+        if !game_days.contains(&Date::of(a)) {
+            continue;
+        }
+        fold.read_day(view, &series, (a, b), &mut days, Shared::default())?;
+    }
+    Ok(fold.finish())
+}
+
+/// What [`headroom_and_game_seconds`] read: the headroom, and the GAME seconds or the read error that left them out.
+pub(crate) type HeadroomAndGame = (Headroom, Result<(GameSeconds, DisplaysRead), String>);
+
+/// Item 504 (F4 of the performance hunt): the headroom of the CAPPED seconds ([`HeadroomFold`]) and the GAME seconds
+/// ([`GameFold`], item 408) in one pass over the UTC days of the window. A day's `label.headroom`, `label.state`
+/// and `label.workload` are read once for both, where each reader read them before; the results are those of the two
+/// reads (`advice_reads_tests`). The headroom's reads come first, as before: a read error of them ends the evaluation.
+/// A read error of the GAME seconds' own reads (and of a label series the headroom did not read that day) leaves the
+/// GAME seconds out with its error, an optional input, and the pass goes on for the headroom; an interrupted read ends
+/// the evaluation.
+pub(crate) fn headroom_and_game_seconds(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    (sessions, game_days): (&[SessionSummary], &BTreeSet<Date>),
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<HeadroomAndGame, String> {
+    let head = headroom_series(entries);
+    let mut headroom = HeadroomFold::default();
+    // The GAME seconds being counted; `Err` once one of their reads failed.
+    let mut game = match GameSeries::of(entries) {
+        Some(series) => {
+            let fold = GameFold::new(view, &series, sessions, (from, to))?;
+            Ok(Some((series, fold)))
+        }
+        None => Ok(None),
+    };
+    let mut days = DayValues::default();
+    for (a, b) in crate::advice_cmd::utc_days(from, to) {
+        let mut shared = Shared::default();
+        if let Some((h, s, w)) = head {
+            day_values(view, h, a, b, &mut days.headroom)?;
+            shared.headroom = true;
+            if !days.headroom.is_empty() {
+                day_values(view, s, a, b, &mut days.state)?;
+                day_values(view, w, a, b, &mut days.workload)?;
+                (shared.state, shared.workload) = (true, true);
+                headroom.day(a, &days.headroom, &days.state, &days.workload);
+            }
+        }
+        let read = match &mut game {
+            Ok(Some((series, fold))) if game_days.contains(&Date::of(a)) => {
+                Some(fold.read_day(view, series, (a, b), &mut days, shared))
+            }
+            _ => None,
+        };
+        if let Some(Err(e)) = read {
+            if perfy_store::interrupt::interrupted() {
+                return Err(e);
+            }
+            game = Err(e);
+        }
+    }
+    let game = match game {
+        Ok(Some((_, fold))) => Ok(fold.finish()),
+        Ok(None) => Ok((GameSeconds::default(), DisplaysRead::default())),
+        Err(e) => Err(e),
+    };
+    Ok((headroom.finish(), game))
+}
+
+/// The series the GAME seconds read: the workload and the state labels (without them nothing is read), the tags, the
+/// headroom, the refresh rate, the display index and the power source of the system.
+#[derive(Clone, Copy)]
+struct GameSeries<'a> {
+    workload: &'a SeriesEntry,
+    state: &'a SeriesEntry,
+    tags: Option<&'a SeriesEntry>,
+    headroom: Option<&'a SeriesEntry>,
+    refresh: Option<&'a SeriesEntry>,
+    index: Option<&'a SeriesEntry>,
+    power: Option<&'a SeriesEntry>,
+}
+
+impl<'a> GameSeries<'a> {
+    fn of(entries: &'a [SeriesEntry]) -> Option<GameSeries<'a>> {
+        let sys = EntityKey::system();
+        Some(GameSeries {
+            workload: find(entries, "label.workload", sys.as_str())?,
+            state: find(entries, "label.state", sys.as_str())?,
+            tags: find(entries, "label.tags", sys.as_str()),
+            headroom: find(entries, "label.headroom", sys.as_str()),
+            refresh: find(entries, "session.display.refresh", sys.as_str()),
+            index: find(entries, "session.display.index", sys.as_str()),
+            power: entries.iter().find(|e| {
+                e.metric == "power.ac" && e.entity == sys.as_str() && e.source == "battery"
+            }),
+        })
+    }
+}
+
+/// The values of one UTC day, in buffers used again for the next day.
+#[derive(Default)]
+struct DayValues {
+    workload: Vec<(i64, f64)>,
+    state: Vec<(i64, f64)>,
+    tags: Vec<(i64, f64)>,
+    headroom: Vec<(i64, f64)>,
+    refresh: Vec<(i64, f64)>,
+    index: Vec<(i64, f64)>,
+    power: Vec<(i64, f64)>,
+}
+
+/// The label series of [`DayValues`] that the headroom read that day for both readers.
+#[derive(Clone, Copy, Default)]
+struct Shared {
+    headroom: bool,
+    state: bool,
+    workload: bool,
+}
+
+/// The GAME seconds being counted. Item 408 (RD-08, G-08, BC-3155): what the GAME seconds of the window read
+/// besides the labels and summaries, one UTC day at a time over the days whose rollups hold GAME seconds
+/// (`game_days`), each series read once per day into buffers used again for the next day (as [`HeadroomFold`]): per
+/// stored GAME session, the median of
 /// `session.display.refresh` over its GAME seconds with a plausible value (`perfy_model::metrics::REFRESH_RANGE`) and
 /// its GAME seconds by power source (`power.ac`, the newest sample at or before the second within [`POWER_HOLD_US`]);
 /// the CAPPED, `ecore_misplaced` and GPU `power` GAME seconds by power source; per game (the session's
@@ -1854,181 +2145,212 @@ impl ListedMonitors {
 /// inventory snapshot in effect at each second ([`ListedMonitors`]), [`ShownOn::Unidentified`] when that snapshot names
 /// none (an inventory that cannot be read names none), with what that read left out ([`DisplaysRead`], for the Inputs
 /// paragraph). Without the label series nothing is read; a missing `session.display.refresh`, `session.display.index`
-/// or `power.ac` series reads as no value.
-pub(crate) fn game_seconds(
-    view: &StoreView,
-    entries: &[SeriesEntry],
-    sessions: &[SessionSummary],
-    game_days: &BTreeSet<Date>,
-    from: Timestamp,
-    to: Timestamp,
-) -> Result<(GameSeconds, DisplaysRead), String> {
-    let sys = EntityKey::system();
-    let (Some(ws), Some(ss)) = (
-        find(entries, "label.workload", sys.as_str()),
-        find(entries, "label.state", sys.as_str()),
-    ) else {
-        return Ok((GameSeconds::default(), DisplaysRead::default()));
-    };
-    let tags_e = find(entries, "label.tags", sys.as_str());
-    let head_e = find(entries, "label.headroom", sys.as_str());
-    let refresh_e = find(entries, "session.display.refresh", sys.as_str());
-    let index_e = find(entries, "session.display.index", sys.as_str());
-    let power_e = entries
-        .iter()
-        .find(|e| e.metric == "power.ac" && e.entity == sys.as_str() && e.source == "battery");
-    let game = f64::from(Workload::Game.code());
-    let capped = f64::from(State::Capped.code());
-    let ecore_bit = 1u64 << (Tag::EcoreMisplaced as u8);
-    let power_bit = 1u64 << (Tag::Power as u8);
-    let mut games: Vec<&SessionSummary> = sessions
-        .iter()
-        .filter(|s| s.workload == Workload::Game)
-        .collect();
-    games.sort_by_key(|s| s.start);
-    // Per session (in `games` order): its refresh readings, its power split and its seconds per monitor (items 466,
-    // 483).
-    let mut rates: Vec<Vec<f64>> = vec![Vec::new(); games.len()];
-    let mut powers: Vec<Option<PowerSplit>> = vec![None; games.len()];
-    let mut shown: Vec<BTreeMap<Option<usize>, u64>> = vec![BTreeMap::new(); games.len()];
-    // Item 483: the monitors of the snapshots in effect, read only with display readings to resolve. An inventory
-    // that cannot be read leaves every display unidentified (an interrupted read ends the scan, BC-975).
-    let monitors = if index_e.is_some() && !games.is_empty() {
-        // R483-F3: the newest snapshots when the window holds more than one read returns (the latest games count
-        // most), and a read error named in the Inputs paragraph.
-        match view.inventory_history_newest_with(from, to, |s| {
-            (s.taken_at.micros(), snapshot_monitors(&s))
-        }) {
-            Ok(read) => ListedMonitors::new(read, to),
-            Err(e) if perfy_store::interrupt::interrupted() => {
-                return Err(format!("inventory: {e}"));
+/// or `power.ac` series reads as no value. Item 504: read with the headroom in one pass
+/// ([`headroom_and_game_seconds`]).
+struct GameFold<'a> {
+    /// The stored GAME sessions, by start.
+    games: Vec<&'a SessionSummary>,
+    /// Per session (in `games` order): its refresh readings, its power split and its seconds per monitor (items 466,
+    /// 483).
+    rates: Vec<Vec<f64>>,
+    powers: Vec<Option<PowerSplit>>,
+    shown: Vec<BTreeMap<Option<usize>, u64>>,
+    monitors: ListedMonitors,
+    /// The snapshot in effect of `monitors`, moved forward as the seconds go.
+    mi: usize,
+    out: GameSeconds,
+    heads: BTreeMap<Option<String>, Vec<f64>>,
+}
+
+impl<'a> GameFold<'a> {
+    /// The fold of `sessions`' GAME seconds over `[from, to)`, with the monitors of the inventory snapshots when
+    /// display readings need them; `Err` only for an interrupted read.
+    fn new(
+        view: &StoreView,
+        series: &GameSeries<'_>,
+        sessions: &'a [SessionSummary],
+        (from, to): (Timestamp, Timestamp),
+    ) -> Result<GameFold<'a>, String> {
+        let mut games: Vec<&SessionSummary> = sessions
+            .iter()
+            .filter(|s| s.workload == Workload::Game)
+            .collect();
+        games.sort_by_key(|s| s.start);
+        // Item 483: the monitors of the snapshots in effect, read only with display readings to resolve. An inventory
+        // that cannot be read leaves every display unidentified (an interrupted read ends the scan, BC-975).
+        let monitors = if series.index.is_some() && !games.is_empty() {
+            // R483-F3: the newest snapshots when the window holds more than one read returns (the latest games count
+            // most), and a read error named in the Inputs paragraph.
+            match view.inventory_history_newest_with(from, to, |s| {
+                (s.taken_at.micros(), snapshot_monitors(&s))
+            }) {
+                Ok(read) => ListedMonitors::new(read, to),
+                Err(e) if perfy_store::interrupt::interrupted() => {
+                    return Err(format!("inventory: {e}"));
+                }
+                Err(e) => ListedMonitors::unread(e.to_string()),
             }
-            Err(e) => ListedMonitors::unread(e.to_string()),
+        } else {
+            ListedMonitors::default()
+        };
+        Ok(GameFold {
+            rates: vec![Vec::new(); games.len()],
+            powers: vec![None; games.len()],
+            shown: vec![BTreeMap::new(); games.len()],
+            games,
+            monitors,
+            mi: 0,
+            out: GameSeconds::default(),
+            heads: BTreeMap::new(),
+        })
+    }
+
+    /// Reads and counts the GAME seconds of the UTC day `[a, b)`: its workload labels first (a day without a GAME
+    /// second reads nothing more), then the day's other series, each once; the label series the headroom read that day
+    /// (`shared`) are taken from `days` instead of read again.
+    fn read_day(
+        &mut self,
+        view: &StoreView,
+        series: &GameSeries<'_>,
+        (a, b): (Timestamp, Timestamp),
+        days: &mut DayValues,
+        shared: Shared,
+    ) -> Result<(), String> {
+        let read = |e: Option<&SeriesEntry>, a, b, buf: &mut Vec<(i64, f64)>| match e {
+            Some(e) => day_values(view, e, a, b, buf),
+            None => {
+                buf.clear();
+                Ok(())
+            }
+        };
+        let game = f64::from(Workload::Game.code());
+        if !shared.workload {
+            day_values(view, series.workload, a, b, &mut days.workload)?;
         }
-    } else {
-        ListedMonitors::default()
-    };
-    let mut mi = 0usize;
-    let mut iv = Vec::new();
-    let mut out = GameSeconds::default();
-    let mut heads: BTreeMap<Option<String>, Vec<f64>> = BTreeMap::new();
-    let (mut wv, mut sv, mut tv, mut hv, mut rv, mut pv) = (
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let read = |e: Option<&SeriesEntry>, a, b, buf: &mut Vec<(i64, f64)>| match e {
-        Some(e) => day_values(view, e, a, b, buf),
-        None => {
-            buf.clear();
-            Ok(())
+        if !days.workload.iter().any(|(_, w)| *w == game) {
+            return Ok(());
         }
-    };
-    for (a, b) in crate::advice_cmd::utc_days(from, to) {
-        if !game_days.contains(&Date::of(a)) {
-            continue;
+        if !shared.state {
+            day_values(view, series.state, a, b, &mut days.state)?;
         }
-        day_values(view, ws, a, b, &mut wv)?;
-        if !wv.iter().any(|(_, w)| *w == game) {
-            continue;
+        read(series.tags, a, b, &mut days.tags)?;
+        if !shared.headroom {
+            read(series.headroom, a, b, &mut days.headroom)?;
         }
-        day_values(view, ss, a, b, &mut sv)?;
-        read(tags_e, a, b, &mut tv)?;
-        read(head_e, a, b, &mut hv)?;
-        read(refresh_e, a, b, &mut rv)?;
-        read(index_e, a, b, &mut iv)?;
+        read(series.refresh, a, b, &mut days.refresh)?;
+        read(series.index, a, b, &mut days.index)?;
         // The power sample of the day's first seconds can be up to one hold before midnight.
         let before = Timestamp::from_micros(a.micros().saturating_sub(POWER_HOLD_US));
-        read(power_e, before, b, &mut pv)?;
+        read(series.power, before, b, &mut days.power)?;
+        self.day(days);
+        Ok(())
+    }
+
+    /// Counts the GAME seconds of one day's values.
+    fn day(&mut self, days: &DayValues) {
+        let game = f64::from(Workload::Game.code());
+        let capped = f64::from(State::Capped.code());
+        let ecore_bit = 1u64 << (Tag::EcoreMisplaced as u8);
+        let power_bit = 1u64 << (Tag::Power as u8);
         let (mut si, mut ti, mut hi, mut ri, mut pi) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut ii = 0usize;
-        for &(t, w) in &wv {
+        for &(t, w) in &days.workload {
             if w != game {
                 continue;
             }
-            let state = value_at(&sv, &mut si, t);
-            let tags = value_at(&tv, &mut ti, t)
+            let state = value_at(&days.state, &mut si, t);
+            let tags = value_at(&days.tags, &mut ti, t)
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u64::MAX as f64)
                 .map_or(0, |v| v as u64);
-            let h = value_at(&hv, &mut hi, t).filter(|h| h.is_finite());
-            let hz = value_at(&rv, &mut ri, t)
+            let h = value_at(&days.headroom, &mut hi, t).filter(|h| h.is_finite());
+            let hz = value_at(&days.refresh, &mut ri, t)
                 .filter(|hz| perfy_model::metrics::REFRESH_RANGE.contains(*hz));
             // Item 483: the monitor at that index then (`None` inside: not identified).
-            let display = value_at(&iv, &mut ii, t)
+            let display = value_at(&days.index, &mut ii, t)
                 .and_then(display_index)
-                .map(|d| monitors.at(&mut mi, t, d));
-            let ac = latest_at(&pv, &mut pi, t, POWER_HOLD_US);
-            let at = games.partition_point(|s| s.start.micros() <= t);
+                .map(|d| self.monitors.at(&mut self.mi, t, d));
+            let ac = latest_at(&days.power, &mut pi, t, POWER_HOLD_US);
+            let at = self.games.partition_point(|s| s.start.micros() <= t);
             let session = at
                 .checked_sub(1)
-                .filter(|&i| games.get(i).is_some_and(|s| t <= s.end.micros()));
+                .filter(|&i| self.games.get(i).is_some_and(|s| t <= s.end.micros()));
             if let Some(i) = session {
-                if let (Some(hz), Some(v)) = (hz, rates.get_mut(i)) {
+                if let (Some(hz), Some(v)) = (hz, self.rates.get_mut(i)) {
                     v.push(hz);
                 }
-                if let Some(p) = powers.get_mut(i) {
+                if let Some(p) = self.powers.get_mut(i) {
                     add_power(p, ac);
                 }
-                if let (Some(d), Some(m)) = (display, shown.get_mut(i)) {
+                if let (Some(d), Some(m)) = (display, self.shown.get_mut(i)) {
                     let n = m.entry(d).or_insert(0);
                     *n = n.saturating_add(1);
                 }
             }
             let is_capped = state == Some(capped);
             if is_capped {
-                add_power(&mut out.capped_power, ac);
+                add_power(&mut self.out.capped_power, ac);
                 if let Some(h) = h {
                     let game = session
-                        .and_then(|i| games.get(i))
+                        .and_then(|i| self.games.get(i))
                         .and_then(|s| s.game_image())
                         .map(str::to_owned);
-                    heads.entry(game).or_default().push(h);
+                    self.heads.entry(game).or_default().push(h);
                 }
             }
             if tags & ecore_bit != 0 {
-                add_power(&mut out.ecore_power, ac);
+                add_power(&mut self.out.ecore_power, ac);
             }
             if tags & power_bit != 0 {
-                add_power(&mut out.gpu_limit_power, ac);
+                add_power(&mut self.out.gpu_limit_power, ac);
             }
         }
     }
-    out.sessions = games
-        .iter()
-        .zip(rates)
-        .zip(powers)
-        .zip(shown)
-        .filter_map(|(((s, r), power), shown)| {
-            let refresh_hz = median(r);
-            let display = most_seconds(&shown).map(|m| {
-                m.and_then(|i| monitors.names.get(i))
-                    .map_or(ShownOn::Unidentified, |n| ShownOn::Monitor(n.clone()))
-            });
-            (refresh_hz.is_some() || power.is_some() || display.is_some()).then_some(
-                SessionReadings {
-                    start: s.start,
-                    refresh_hz,
-                    power,
-                    display,
-                },
-            )
-        })
-        .collect();
-    out.game_headroom = heads
-        .into_iter()
-        .filter_map(|(game, v)| {
-            let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
-            Some(GameHeadroom {
-                game,
-                median: upper_median(v)?,
-                seconds,
+
+    fn finish(self) -> (GameSeconds, DisplaysRead) {
+        let GameFold {
+            games,
+            rates,
+            powers,
+            shown,
+            monitors,
+            mut out,
+            heads,
+            ..
+        } = self;
+        out.sessions = games
+            .iter()
+            .zip(rates)
+            .zip(powers)
+            .zip(shown)
+            .filter_map(|(((s, r), power), shown)| {
+                let refresh_hz = median(r);
+                let display = most_seconds(&shown).map(|m| {
+                    m.and_then(|i| monitors.names.get(i))
+                        .map_or(ShownOn::Unidentified, |n| ShownOn::Monitor(n.clone()))
+                });
+                (refresh_hz.is_some() || power.is_some() || display.is_some()).then_some(
+                    SessionReadings {
+                        start: s.start,
+                        refresh_hz,
+                        power,
+                        display,
+                    },
+                )
             })
-        })
-        .collect();
-    Ok((out, monitors.read))
+            .collect();
+        out.game_headroom = heads
+            .into_iter()
+            .filter_map(|(game, v)| {
+                let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
+                Some(GameHeadroom {
+                    game,
+                    median: upper_median(v)?,
+                    seconds,
+                })
+            })
+            .collect();
+        (out, monitors.read)
+    }
 }
 
 /// The series of `metric` on the discrete GPUs (inventory `gpu.N.kind`; every GPU when the inventory names none).
@@ -2135,19 +2457,21 @@ pub(crate) struct GameVramRead {
 }
 
 /// Fills `buf` (one slot per second of the slice from `from`) with the valid values of `e` over `[from, to)`, and
-/// `ticks` with their ticks when given; NaN where there is none.
+/// `ticks` with their ticks when given; NaN where there is none. Read through `reads` (item 504: the slice readers
+/// keep each series' last decoded blocks, so a compacted day is not decoded again for each one-hour slice).
 fn fill_slice(
     view: &StoreView,
     e: Option<&SeriesEntry>,
-    from: i64,
-    to: i64,
+    (from, to): (i64, i64),
     buf: &mut [f64],
     mut ticks: Option<&mut [i64]>,
+    reads: &mut SeriesReads,
 ) -> Result<(), String> {
     buf.fill(f64::NAN);
     let Some(e) = e else { return Ok(()) };
-    let read = view
-        .read_series(
+    let read = reads
+        .read(
+            view,
             e.id,
             Timestamp::from_micros(from),
             Timestamp::from_micros(to),
@@ -2210,7 +2534,7 @@ fn proc_gpu_peak(
     gpus: &[Holders<'_>],
     slices: &[(i64, i64)],
     member: impl Fn(&str) -> bool,
-    read: &mut GameVramRead,
+    (read, reads): (&mut GameVramRead, &mut SeriesReads),
 ) -> Result<SessionGpu, String> {
     use crate::advice_cmd::SLICE_SECONDS;
     let mut top: Vec<(f64, i64, u64, usize)> = Vec::with_capacity(PEAK_CANDIDATES);
@@ -2225,9 +2549,9 @@ fn proc_gpu_peak(
         crate::advice_cmd::checkpoint()?;
         for g in gpus {
             for (p, l, n) in g.ranks {
-                fill_slice(view, Some(p), from, to, &mut pid, Some(&mut ticks))?;
-                fill_slice(view, l, from, to, &mut local, None)?;
-                fill_slice(view, n, from, to, &mut nonlocal, None)?;
+                fill_slice(view, Some(p), (from, to), &mut pid, Some(&mut ticks), reads)?;
+                fill_slice(view, l, (from, to), &mut local, None, reads)?;
+                fill_slice(view, n, (from, to), &mut nonlocal, None, reads)?;
                 for (((p, lv), nv), tick) in pid.iter().zip(&local).zip(&nonlocal).zip(&ticks) {
                     if !(p.is_finite() && *p >= 1.0 && lv.is_finite() && *lv >= 0.0) {
                         continue;
@@ -2308,6 +2632,17 @@ fn game_vram(
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
 ) -> Result<GameVramFound, String> {
+    game_vram_with(view, entries, sessions, &mut SeriesReads::last_read())
+}
+
+/// [`game_vram`] reading its series through `reads` (item 504; the tests compare it with
+/// `SeriesReads::reference`).
+pub(crate) fn game_vram_with(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+    reads: &mut SeriesReads,
+) -> Result<GameVramFound, String> {
     let mut read = GameVramRead::default();
     let gpus = holders(entries);
     if gpus.is_empty() {
@@ -2335,7 +2670,7 @@ fn game_vram(
         read.sessions += 1;
         let key = perfy_analyze::signals::image_stem(image);
         let member = |image: &str| perfy_analyze::signals::image_stem(image) == key;
-        let found = proc_gpu_peak(view, &gpus, &slices, member, &mut read)?;
+        let found = proc_gpu_peak(view, &gpus, &slices, member, (&mut read, reads))?;
         if let Some(peak) = found.peak {
             by_image
                 .entry(sanitize::text(image, 64))
@@ -2473,6 +2808,17 @@ fn ai_placement_read(
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
 ) -> Result<(Option<AiPlacement>, Vec<AiProcess>), String> {
+    ai_placement_read_with(view, entries, sessions, &mut SeriesReads::last_read())
+}
+
+/// [`ai_placement_read`] reading its series through `reads` (item 504; the tests compare it with
+/// `SeriesReads::reference`).
+pub(crate) fn ai_placement_read_with(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+    reads: &mut SeriesReads,
+) -> Result<(Option<AiPlacement>, Vec<AiProcess>), String> {
     use crate::advice_cmd::SLICE_SECONDS;
     let sys = EntityKey::system();
     let tags = find(entries, "label.tags", sys.as_str());
@@ -2521,12 +2867,19 @@ fn ai_placement_read(
                     let Some(r) = buffers.next() else {
                         continue;
                     };
-                    fill_slice(view, Some(pid), from, to, &mut r.pid, Some(&mut r.ticks))?;
-                    fill_slice(view, local, from, to, &mut r.local, None)?;
-                    fill_slice(view, nonlocal, from, to, &mut r.nonlocal, None)?;
+                    fill_slice(
+                        view,
+                        Some(pid),
+                        (from, to),
+                        &mut r.pid,
+                        Some(&mut r.ticks),
+                        reads,
+                    )?;
+                    fill_slice(view, local, (from, to), &mut r.local, None, reads)?;
+                    fill_slice(view, nonlocal, (from, to), &mut r.nonlocal, None, reads)?;
                 }
             }
-            fill_slice(view, tags, from, to, &mut t, None)?;
+            fill_slice(view, tags, (from, to), &mut t, None, reads)?;
             for slot in 0..SLICE_SECONDS {
                 let mut best: Option<(f64, f64, u64)> = None;
                 for r in &ranks {
@@ -2629,7 +2982,7 @@ pub(crate) struct ReadNotes {
     /// LE-08: the AI process of each AI session the placement read (the most recent [`AI_PLACEMENT_SECONDS_MAX`] AI
     /// seconds), for the VRAM history line.
     pub ai_processes: Vec<AiProcess>,
-    /// Item 408: the error that ended the scan of the GAME seconds ([`game_seconds`]); the GAME items then read the
+    /// Item 408: the error that ended the scan of the GAME seconds ([`GameFold`]); the GAME items then read the
     /// preferred display mode and no power source, as for older data.
     pub game_seconds_error: Option<String>,
     /// Item 483 (R483-F3): what that scan read of the inventory's display lists, when it left displays unidentified.
@@ -2868,8 +3221,16 @@ pub(crate) fn telemetry_read(
         })
         .collect();
     mark("telemetry: sessions and episodes");
-    let (headroom, headroom_days) = headroom(view, &entries, from, to)?;
-    mark("telemetry: headroom");
+    // Item 504: the headroom and the GAME seconds in one pass over the label days (`headroom_and_game_seconds`); the
+    // GAME seconds are an optional input (item 408): their read error is kept for the Inputs paragraph.
+    let game_days: BTreeSet<Date> = out
+        .iter()
+        .filter(|d| d.workload == Workload::Game && d.seconds > 0)
+        .map(|d| d.day)
+        .collect();
+    let ((headroom, headroom_days), game_read) =
+        headroom_and_game_seconds(view, &entries, (&sessions, &game_days), from, to)?;
+    mark("telemetry: headroom and GAME seconds");
     // An optional input: a failing read leaves the RAM purchase unsized, nothing else; the Inputs paragraph names it.
     // N4-COL-01: read before the cross scan, which takes the hours it cannot read from the rollups, so that the scan
     // cannot spend the evaluation's bound of block reads first (`advice_cmd::STRESS_BLOCKS_MAX`).
@@ -2932,15 +3293,10 @@ pub(crate) fn telemetry_read(
     mark("game VRAM");
     let (ai_placement, ai_processes) = ai_placement_read(view, &entries, &sessions)?;
     notes.ai_processes = ai_processes;
-    // Item 408: an optional input; an interrupted read ends the evaluation (BC-975).
-    let game_days: BTreeSet<Date> = out
-        .iter()
-        .filter(|d| d.workload == Workload::Game && d.seconds > 0)
-        .map(|d| d.day)
-        .collect();
-    let game_seconds = match crate::advice_cmd::optional(game_seconds(
-        view, &entries, &sessions, &game_days, from, to,
-    ))? {
+    // Item 504 (BC-3301): each mark follows the reads it names; before, "telemetry: GAME seconds" came after the AI
+    // placement and the GAME seconds, and "AI placement" after the NVMe drives' reads.
+    mark("AI placement");
+    let game_seconds = match game_read {
         Ok((g, displays)) => {
             notes.game_displays = displays;
             g
@@ -2950,7 +3306,6 @@ pub(crate) fn telemetry_read(
             GameSeconds::default()
         }
     };
-    mark("telemetry: GAME seconds");
     // 249 (AR-08): the composite temperature peaks of the NVMe drives' thermal episodes; a read error passes none.
     let nvme_temp_peaks = crate::advice_cmd::optional(nvme_temp_peaks(view, &entries, &episodes))?
         .unwrap_or_default();
@@ -2981,7 +3336,7 @@ pub(crate) fn telemetry_read(
         game_seconds,
         cpu_temperature_read: Some(cpu_temperature_read(&entries, from)),
     };
-    mark("AI placement");
+    mark("telemetry: NVMe drives");
     Ok((telemetry, notes))
 }
 

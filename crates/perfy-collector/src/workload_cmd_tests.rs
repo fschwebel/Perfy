@@ -730,6 +730,35 @@ fn the_headroom_read_day_by_day_equals_the_read_of_the_window() {
     );
 }
 
+/// Item 504 (review 504-correctness-1): values counted by value give the upper median of the values sorted, to the
+/// bit: repeated values (stored to 0.001), negatives, zeros of both signs, infinities, NaNs, one value and none.
+#[test]
+fn values_counted_by_value_give_the_upper_median_of_the_values() {
+    perfy_testkit::check("value-counts-upper-median", 1000, |rng, _| {
+        let n = rng.below(40) as usize;
+        let values: Vec<f64> = (0..n)
+            .map(|_| match rng.below(10) {
+                0 => -0.0,
+                1 => 0.0,
+                2 => -(rng.range_i64(0, 2000) as f64) / 1000.0,
+                3 => [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN][rng.below(4) as usize],
+                4 => f64::from_bits(rng.next_u64()),
+                _ => rng.range_i64(0, 1000) as f64 / 1000.0,
+            })
+            .collect();
+        let mut counts = ValueCounts::default();
+        for v in &values {
+            counts.push(*v);
+        }
+        let (got, want) = (counts.upper_median(), upper_median(values.clone()));
+        if got.map(f64::to_bits) == want.map(f64::to_bits) {
+            Ok(())
+        } else {
+            Err(format!("{values:?}: {got:?} against {want:?}"))
+        }
+    });
+}
+
 /// `n` seconds of `template` on each of `days` days from 10:00 UTC, with the process `image` added.
 fn daily(template: &SecondInput, days: i64, n: i64, image: &str) -> Vec<SecondInput> {
     let mut t = template.clone();

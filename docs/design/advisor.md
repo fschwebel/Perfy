@@ -1327,8 +1327,9 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   battery: leave that one."; the note to raise the cap after the refresh step adds the same sentence.
   Item 408 (2026-11-22, RD-08, BC-3146, BC-3155, BC-3157; `advice::workload_rules::refresh`). **The rate.** The item
   compares frame rates with the rate Windows ran the display at (`session.display.refresh`, item 406): the collector
-  takes the median of that series over each GAME session's seconds (`workload_cmd::game_seconds`, raw data, no stored
-  change) and the item uses the latest session's, with the frame rates of the sessions Windows ran at that rate
+  takes the median of that series over each GAME session's seconds (`workload_cmd::headroom_and_game_seconds`,
+  `GameFold`; raw data, no stored change) and the item uses the latest session's, with the frame rates of the
+  sessions Windows ran at that rate
   (within 1 %, `SAME_RATE`); the sessions at another rate, or without a reading while others have one, are left out,
   and an evidence line counts them. Only without any reading (sessions stored before item 406, no agent) the
   monitor's preferred EDID mode stands in, and no text gives it as the running rate. The summary states the rate:
@@ -2592,8 +2593,9 @@ request).
   `ai_members` is left out, since no process block is decoded).
 - Names: GPU vendor and device id, disk model with its medium from the inventory's `disk.N.class` (else SSD when
   the disk has NVMe health series), `Wi-Fi` or `wired` for an interface.
-- The GAME seconds (item 408, `workload_cmd::game_seconds`, `WorkloadTelemetry::game_seconds`): one UTC day at a time
-  over the days whose rollups hold GAME seconds, the series `label.workload`, `label.state`, `label.tags`,
+- The GAME seconds (item 408; `workload_cmd::headroom_and_game_seconds`, `GameFold`, since item 504;
+  `WorkloadTelemetry::game_seconds`): one UTC day at a time over the days whose rollups hold GAME seconds, the series
+  `label.workload`, `label.state`, `label.tags`,
   `label.headroom`, `session.display.refresh`, `session.display.index` and `power.ac` (from 10 s before the day); per
   stored GAME session the median running refresh rate over its seconds with a value in `REFRESH_RANGE`, the monitor
   of most of its seconds (item 466: the display index, a whole number 0-15; item 483: resolved to `display.<n>.monitor`
@@ -2605,7 +2607,9 @@ request).
   CAPPED, `ecore_misplaced` and `power` GAME seconds by power source; per game the upper median of `label.headroom`
   over its CAPPED seconds. An optional input: a read error leaves it empty (the items then read the preferred mode and
   no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire
-  change: the series are the raw data of the window.
+  change: the series are the raw data of the window. Item 504: read in one pass with the headroom
+  (`workload_cmd::headroom_and_game_seconds`), which reads a day's `label.headroom`, `label.state` and
+  `label.workload` once for both.
 - D7 now gets the stored NET episodes tagged `wifi_degraded` and `wan_bound`, but only when the window has labels:
   a store without labels keeps D7 at insufficient evidence.
 - Test (`workload_cmd_tests.rs`, about 12 s): fixture seconds over 8 UTC days (ten F2 builds, three 120 s F14
@@ -2663,8 +2667,9 @@ request).
   left out. The adapter's memory under the busiest CPU process named Defender, xtask and test binaries as holding 14 GiB
   while a model ran (live audit of 0.1.448). Perfy stores no model name, so "per model" is the inference runtime's
   image. A failing read leaves the line out and nothing else.
-- A headroom trend on `GAME.display` (D25, DEC-135): the collector's `workload_cmd::headroom` also gives the median
-  H per UTC day over the CAPPED seconds (`WorkloadTelemetry::headroom_days`), and the item's note compares the
+- A headroom trend on `GAME.display` (D25, DEC-135): the collector's headroom read
+  (`workload_cmd::headroom_and_game_seconds`, `HeadroomFold`, since item 504) also gives the median H per UTC day
+  over the CAPPED seconds (`WorkloadTelemetry::headroom_days`), and the item's note compares the
   median of the per-day medians over the first and the second half of the days with a value ("Headroom trend:
   median H 0.25 over CAPPED GAME seconds from ... to ..., 0.50 from ... to ... (per-day medians): rising."), with
   the share trend's thresholds (4 days, 1 h per half, 0.10). No store or wire change: it is a note of the item.
@@ -2869,8 +2874,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
 
 - A worker evaluates on a below-normal thread of its own (not the query pool), one evaluation at a time. An
   evaluation still running after 60 s, or when the service stops, is interrupted (the store reads' interrupt,
-  BC-975); the previous result stays. Its memory is that of one evaluation, whose reads are bounded (BOUND), plus
-  the last result, a bounded `AdviceReply`, and the memo of sealed process blocks below.
+  BC-975); the previous result stays. Its memory is that of one evaluation, whose reads are bounded (BOUND) and
+  which keeps at most 16 MiB of decoded blocks for the reader under way (item 504, below), plus the last result, a
+  bounded `AdviceReply`, and the memo of sealed process blocks below.
 - Memo of sealed process blocks (item 503, 2026-12-20; `advice_memo`): the worker keeps, across its evaluations,
   the per-hour results of each sealed 4 h process block that an evaluation read whole through
   `advice_cmd::StressHours` (the stress-tool seconds and D4's commit holders), with what they were computed from:
@@ -2924,6 +2930,36 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   days of constant commit pressure +155 MiB and +97 MiB, what is left being the process rows of the four-hour
   blocks it reads for the stress tools and the holders (its series reads alone took 1.18 to 1.25 s before and 1.15
   to 1.22 s after, by turns on one store).
+- Reads within one evaluation (item 504, 2026-12-20; F4 of
+  [the performance hunt](review-notes/performance-hunt-2026-12-20.md)): the readers that read a series in many
+  short ranges keep the decoded sealed blocks of each series' last read for its next read (`advice_reads`, through
+  the `DecodedBlocks` of item 260): the one-hour slices of the game VRAM, the AI placement, the X3D placement and the
+  game list, the sessions of the VRAM history, and the blocks of the cross scan. A compacted day, or a 4 h block, is
+  thus decoded once for the reads that follow each other on it, where each slice decoded it again. The cross scan
+  reads only the label series it uses, at most 8 (`workload_cmd::scan_metric`: the state, the workload, the tags,
+  the stored reference clock, the roles of memory and commit, the role and score of all-core CPU), where it read
+  every label series of the catalogue. The headroom and the GAME seconds read the UTC days in one pass
+  (`workload_cmd::headroom_and_game_seconds`): a day's `label.headroom`, `label.state` and `label.workload` are read
+  once for both; a read error of the headroom still ends the evaluation, and one of the GAME seconds' own reads
+  still leaves only them out (tests with one series' read error and an interrupt, `advice_reads_tests`). The
+  headroom counts the values of the window's CAPPED seconds by value (`workload_cmd::ValueCounts`: one entry per
+  distinct value, `label.headroom` being stored to 0.001), where it kept 8 bytes per second, so that the pass does
+  not hold the CAPPED GAME seconds' values twice (the GAME seconds keep them per game): on 30 days with a game
+  capped all day the pass gained +56 MiB of private bytes at most, as the two passes did, against +88 MiB with
+  the values kept per second. Bound: a reader keeps at most 16 MiB of decoded blocks (`advice_reads::KEPT_BYTES`; a
+  block past it is decoded at each read), the readers run one after the other and each drops its blocks when it
+  ends, and nothing is kept from one evaluation to the next (that waits for a measurement on the PC's own data).
+  The results are those of the former reads: differential tests against plain reads of every label series and
+  against the two passes, on seeded stores with compacted days, the open block, sessions across a UTC midnight and
+  chunks that do not decode (`advice_reads_tests`; on the 14-day measure store, `advice_measure_tests`). One
+  exception: a read error of a label series the cross scan does not use no longer leaves the block's hours unread
+  (before, any label series' read error did). The cross scan goes through its blocks in the rank of their hours,
+  so it decodes a day again when it comes back to it after another day; keeping more than the last read did not
+  pay on the 14-day measure store (keeping every block that fits in 16 MiB made 240 decodes of ticks and chunk
+  blobs against 132 once full, keeping all of them, 25 MiB, the same 132). On that store the cross scan made 132
+  decodes against 912, the game VRAM 35 against 240, the AI placement 90 against 280; the later evaluations of a
+  release host took 0.61 to 0.74 s against 0.71 to 1.19 s (means 0.68 and 1.03 s, the memo on), the cross scan
+  0.24 to 0.29 s against 0.38 to 0.65 s ([overhead.md](../dev/overhead.md) §8.7).
 - `Advice` without a time answers at once from the kept result; its `at` is when it was computed, which the window
   shows as the result's age. It is refused with "the advice is being prepared; retry later"
   (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and starts an evaluation before the first result, and for

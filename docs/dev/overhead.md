@@ -6,7 +6,7 @@ below 100 MB per process. The section numbers below are cited by code comments a
 
 Status: v1, revised 2026-12-20. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
 service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice evaluation's of §8.5 and §8.6
+section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice evaluation's of §8.5 to §8.7
 (2026-11-15 and 2026-12-20); no later overhead run is recorded.
 
 | Subject | Current figure | Section |
@@ -18,7 +18,7 @@ section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice eva
 | Frame capture at 60-500 fps | 0.9-1.7 ms/s (7.1-11.5 ms/s before) | 5 |
 | GPU process memory counters | +0.35 ms/s | 6 |
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
-| Advice evaluation on a 14-day store | 2.1-2.2 s (8.7 s before ADVICE-BG and ADVICE-PARTS); the worker's later evaluations 1.34-1.36 s with its memo of sealed process blocks against 2.14-2.66 s without it, release, on a loaded PC | 8, 8.6 |
+| Advice evaluation on a 14-day store | 2.1-2.2 s (8.7 s before ADVICE-BG and ADVICE-PARTS); the worker's later evaluations 1.34-1.36 s with its memo of sealed process blocks against 2.14-2.66 s without it, release, on a loaded PC; with item 504's reads 0.61-0.74 s against 0.71-1.19 s, release, by turns on one store | 8, 8.6, 8.7 |
 | X.cooling cool-start read of 100 runs | 0.05 s (0.14-0.15 s before) | 8.4 |
 
 ## 1. Method
@@ -577,7 +577,73 @@ priority, so its parts include waiting for a processor); its reads are already b
   each evaluation without it, a loaded PC) gave 2.17 to 2.42 s without the memo against 0.88 to 1.28 s with it; an
   earlier run of one host of the change gave 0.78 and 0.79 s for its later evaluations.
 - What the later evaluations still decode (the change, release): the cross scan's label series, clocks and
-  temperature limits of the blocks it scans (0.77 to 0.79 s), the GAME seconds of the sessions (0.18 to 0.19 s),
-  the other parts (the game VRAM peaks, the label rollups, the cool-start clock and the CPU telemetry: 0.28 to
-  0.31 s together), D4's memory series per UTC day with the process block of its peak holder (0.06 to 0.07 s) and
-  H1-01's minute envelopes (0.02 s).
+  temperature limits of the blocks it scans (0.77 to 0.79 s), the AI placement and the GAME seconds of the
+  sessions (0.18 to 0.19 s together, see the correction below), the other parts (the game VRAM peaks, the label
+  rollups, the cool-start clock and the CPU telemetry: 0.28 to 0.31 s together), D4's memory series per UTC day with
+  the process block of its peak holder (0.06 to 0.07 s) and H1-01's minute envelopes (0.02 s).
+- Correction (item 504): the part named `telemetry: GAME seconds` in these logs timed the AI placement and the GAME
+  seconds together, and the part named `AI placement` timed the NVMe drives' reads, as the marks stood one read
+  late; the GAME seconds column above, and the 0.18 to 0.19 s of the bullet above, are therefore the AI placement
+  and the GAME seconds (the change's release logs of §8.7 give 0.05 to 0.07 s to each). The marks now name what
+  they time (`telemetry: headroom and GAME seconds`, `AI placement`, `telemetry: NVMe drives`).
+
+### 8.7 Reads within one evaluation (item 504, 2026-12-20)
+
+Item 504 (F4 of [the performance hunt](../design/review-notes/performance-hunt-2026-12-20.md)): the readers that
+read a series in many short ranges keep the decoded blocks of each series' last read (the cross scan, the game VRAM,
+the AI placement, the X3D placement, the game list and the VRAM history), the cross scan reads only the label
+series it uses (at most 8; 6 on the 14-day measure store, which has no all-core CPU labels), and the headroom and the
+GAME seconds read the UTC days in one pass ([advisor.md](../design/advisor.md), "Reads within one evaluation"). The
+14-day measure store of §8.6 has no `label.headroom`, no parked flags and no game list series, so its figures show
+the cross scan, the game VRAM and the AI placement only; the memory of the one pass is measured on a 30-day store of
+labels (the last bullets).
+
+- Decodes (each ticks blob and chunk blob decoded) and kept bytes, test profile (item 500)
+  (`advice_measure_tests::slow_bench_the_advice_reads_on_the_14_day_store`, each reader alone, plain and kept by
+  turns, twice; the plain reads counted through decoded blocks with no room):
+
+| Reader | Decodes, plain | Decodes, kept | Kept at most | Time, plain | Time, kept |
+|---|---:|---:|---:|---:|---:|
+| cross scan (plain: every label series) | 912 | 132 | 3,600 KiB | 0.87 s (1.59 s the first, cold) | 0.39 to 0.40 s |
+| game VRAM | 240 | 35 | 1,990 KiB | 0.12 s | 0.05 s |
+| AI placement | 280 | 90 | 3,426 KiB | 0.13 to 0.14 s | 0.09 s |
+
+- Keeping more than each series' last read, measured for the cross scan on the same store: every block that fits
+  in 16 MiB made 240 decodes (the 16 MiB full, later blocks were decoded at each read), every block (25.3 MiB at
+  most) 132, the same as the last read. The scan goes through its blocks in the rank of their hours, which on this
+  store keeps a day's blocks together; on a store whose ranks alternate between days, a day is decoded again at
+  each return to it, as before the item.
+- Benches of the heavy stores (test profile, each test alone, two runs before and after):
+  `slow_the_game_vram_read_of_a_heavy_gamer_stays_under_2_s` 113 and 130 ms before, 15.6 and 16.1 ms after;
+  `the_ai_placement_read_of_a_heavy_user_is_capped_and_bounded_in_time` 122 and 133 ms before, 20.0 and 20.6 ms
+  after.
+- Release console hosts (§8.6 method): the base a7b7c819 and the change, each on its own copy of one 14-day store
+  written up to the measurement time, run in turn for four rounds (base, change, base, change...), three
+  evaluations each, the memo on:
+
+| Host | Later evaluations (8) | Mean | Cross scan | Game VRAM | AI placement, GAME seconds and NVMe drives | First evaluations (4) |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 0.71 to 1.19 s | 1.03 s | 0.38 to 0.65 s (mean 0.57) | 0.06 to 0.09 s | 0.11 to 0.17 s | 1.94 to 2.57 s |
+| change | 0.61 to 0.74 s | 0.68 s | 0.24 to 0.29 s (mean 0.27) | 0.03 to 0.04 s | 0.11 to 0.14 s | 1.99 to 2.14 s |
+
+- Later evaluations 1.5 times faster by their means; the cross scan 2.1 times. The AI placement's own cost on this
+  store is mostly its process rows, which item 504 does not change. An earlier run of the change with the cross
+  scan keeping every block that fits (four rounds) gave 0.59 to 0.95 s against 0.86 to 1.14 s.
+- Memory: the decoded blocks a reader keeps count toward the evaluation's memory, at most 16 MiB
+  (`advice_reads::KEPT_BYTES`), 3.5 MiB at most on this store. The first evaluation of a process gained +82 MiB of
+  private bytes on the base and +81 MiB with the change (`slow_bench_the_advice_memo_on_the_14_day_store`, test
+  profile, both run the same day); the later evaluations of that bench (base +81, +58 and +59 MiB, change +72, +68
+  and +21 MiB) depend on the heap the earlier ones left and do not compare the reads.
+- Memory of the one pass of the headroom and the GAME seconds (review 504-correctness-1), the 30-day labels store
+  of `slow_the_headroom_and_soc_voltage_reads_hold_one_day_at_a_time` (label.headroom, state and workload each
+  second) with the GAME seconds read on every day, test profile, two runs each; private bytes gained at most:
+
+| Read | Game capped 4 h a day | Game capped all day |
+|---|---:|---:|
+| two passes, the headroom keeping a value per second (before item 504) | +16, +18 MiB | +56, +56 MiB |
+| one pass, the headroom keeping a value per second | +20, +22 MiB | +88, +88 MiB |
+| one pass, the headroom counting by value (`ValueCounts`, item 504) | +16, +18 MiB | +56, +56 MiB |
+
+- The one pass read the 30 days in 0.17 to 0.27 s (capped 4 h a day) and 0.31 to 0.38 s (all day), the two passes
+  in 0.30 to 0.32 s and 0.48 to 0.52 s. What is left in the all-day case is mostly the GAME seconds' own values
+  of the CAPPED seconds per game (8 bytes each), as before the item.

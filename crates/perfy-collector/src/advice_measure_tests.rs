@@ -469,6 +469,111 @@ fn slow_bench_the_advice_memo_on_the_14_day_store() {
     );
 }
 
+/// Item 504: on the store of [`slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline`], the
+/// cross scan, the game VRAM and the AI placement keeping the decoded blocks of each series' last read
+/// ([`crate::advice_reads`]) against their plain reads (the cross scan reading every label series; their decodes
+/// counted, [`crate::advice_reads::SeriesReads::counted_reference`]), by turns, twice. Prints the time of each read,
+/// its decodes and the most bytes of decoded blocks it kept (docs/dev/overhead.md
+/// section 8.7); asserts that the results are equal and that no reader kept more than
+/// [`crate::advice_reads::KEPT_BYTES`].
+#[test]
+fn slow_bench_the_advice_reads_on_the_14_day_store() {
+    use crate::advice_reads::{KEPT_BYTES, SeriesReads};
+    use perfy_analyze::advice::workload_rules::SessionSummary;
+    let temp = perfy_testkit::TestDir::new("advice-measure-reads");
+    let view = build(&temp.join("store").join("data"), END);
+    let entries = view.series().expect("catalogue");
+    let (from, to) = (
+        Timestamp::from_secs(END - 30 * DAY),
+        Timestamp::from_secs(END + 1),
+    );
+    let rollups = view
+        .label_rollups(perfy_store::rollup::Level::L1, from, to)
+        .expect("label rollups");
+    let sessions: Vec<SessionSummary> = view
+        .sessions(from, to)
+        .expect("sessions")
+        .rows
+        .into_iter()
+        .filter_map(|s| {
+            Some(SessionSummary {
+                workload: Workload::from_code(s.workload)?,
+                start: s.start,
+                end: s.end,
+                seconds: s.seconds,
+                limiters: Vec::new(),
+                peaks: Vec::new(),
+                means: Vec::new(),
+                top: s.top,
+                fps_p50: None,
+                fps_p1: None,
+                game: s.game,
+                fps_capped: None,
+            })
+        })
+        .collect();
+    let stress = crate::advice_cmd::StressHours::default();
+    let scan = |reads: &mut SeriesReads| {
+        let scan = crate::workload_cmd::cross_scan_with(
+            &view,
+            &entries,
+            &rollups.days,
+            &stress,
+            (None, false),
+            reads,
+        );
+        format!("{scan:?}")
+    };
+    let game_vram = |reads: &mut SeriesReads| {
+        format!(
+            "{:?}",
+            crate::workload_cmd::game_vram_with(&view, &entries, &sessions, reads)
+        )
+    };
+    let ai_placement = |reads: &mut SeriesReads| {
+        format!(
+            "{:?}",
+            crate::workload_cmd::ai_placement_read_with(&view, &entries, &sessions, reads)
+        )
+    };
+    // A reader: its name and its read through the reads given.
+    type Reader<'a> = (&'a str, &'a dyn Fn(&mut SeriesReads) -> String);
+    let readers: [Reader; 3] = [
+        ("cross scan", &scan),
+        ("game VRAM", &game_vram),
+        ("AI placement", &ai_placement),
+    ];
+    let (mut equal, mut peaks) = (Vec::new(), Vec::new());
+    for (what, read) in readers {
+        let mut outs = Vec::new();
+        for (way, reads) in [
+            (
+                "plain",
+                SeriesReads::counted_reference as fn() -> SeriesReads,
+            ),
+            ("kept", SeriesReads::last_read),
+            ("plain", SeriesReads::counted_reference),
+            ("kept", SeriesReads::last_read),
+        ] {
+            let mut reads = reads();
+            let start = std::time::Instant::now();
+            outs.push(read(&mut reads));
+            eprintln!(
+                "{what}, {way}: {:?}, {} decodes, {} KiB of decoded blocks kept at most",
+                start.elapsed(),
+                reads.decodes(),
+                reads.peak_bytes() / 1024
+            );
+            peaks.push(reads.peak_bytes());
+        }
+        equal.push(outs.windows(2).all(|w| w[0] == w[1]));
+    }
+    assert_eq!(
+        (equal, peaks.iter().all(|p| *p <= KEPT_BYTES)),
+        (vec![true; 3], true)
+    );
+}
+
 /// The private bytes this process gained at most while `f` ran (item 254, P-F01): `PrivateUsage` read every
 /// millisecond by a thread of its own, the highest reading minus the one taken just before `f`. Nextest runs each
 /// test in a process of its own, so nothing else allocates meanwhile. The large vectors of a read come from the
@@ -577,7 +682,9 @@ const DAY_READ_MAX: u64 = 32 * MIB;
 /// Item 254 (P-F01): the headroom and the SoC voltage are read one UTC day at a time. On 30 days of 1 Hz labels and
 /// SoC voltage each read holds a day of points, not the window, and gains less than [`DAY_READ_MAX`] of private
 /// bytes; the figures of both are those of the whole window. The test prints the time and the gain of each read
-/// (docs/dev/overhead.md has the measured values).
+/// (docs/dev/overhead.md has the measured values). Item 504: the headroom is read as the Advice reads it, in one pass
+/// with the GAME seconds of every day, which keep the CAPPED GAME seconds' values while the headroom counts its own
+/// by value (review 504-correctness-1); the gain covers both.
 #[test]
 fn slow_the_headroom_and_soc_voltage_reads_hold_one_day_at_a_time() {
     let temp = perfy_testkit::TestDir::new("advice-measure-labels");
@@ -588,10 +695,19 @@ fn slow_the_headroom_and_soc_voltage_reads_hold_one_day_at_a_time() {
     let now = Timestamp::from_secs(END);
     let from = Timestamp::from_secs(END - LABEL_DAYS * DAY);
     let to = Timestamp::from_micros(now.micros() + 1);
+    let game_days: std::collections::BTreeSet<perfy_analyze::advice::date::Date> = (0..=LABEL_DAYS)
+        .map(|d| {
+            perfy_analyze::advice::date::Date::of(Timestamp::from_secs(
+                END - (LABEL_DAYS - d) * DAY,
+            ))
+        })
+        .collect();
     let read = std::time::Instant::now();
-    let ((overall, days), headroom_peak) = peak_private_bytes(|| {
-        crate::workload_cmd::headroom(&view, &entries, from, to).expect("headroom")
+    let (((overall, days), game), headroom_peak) = peak_private_bytes(|| {
+        crate::workload_cmd::headroom_and_game_seconds(&view, &entries, (&[], &game_days), from, to)
+            .expect("headroom")
     });
+    assert!(game.is_ok(), "the GAME seconds read: {game:?}");
     let headroom_time = read.elapsed();
     let read = std::time::Instant::now();
     let (soc, soc_peak) = peak_private_bytes(|| {

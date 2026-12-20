@@ -59,16 +59,35 @@ pub(crate) fn stored_in(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<Vec<StoredLabel>, String> {
+    stored_labels(
+        view,
+        entries,
+        (from, to),
+        |_| true,
+        &mut crate::advice_reads::SeriesReads::plain(),
+    )
+}
+
+/// [`stored_in`] from the label series whose metric `wanted` accepts, read through `reads` (item 504: the Advice cross
+/// scan reads only the series it uses and keeps their decoded blocks for its next blocks). A label's fields of the
+/// series not read are unset.
+pub(crate) fn stored_labels(
+    view: &StoreView,
+    entries: &[perfy_store::catalogue::SeriesEntry],
+    (from, to): (Timestamp, Timestamp),
+    wanted: impl Fn(&str) -> bool,
+    reads: &mut crate::advice_reads::SeriesReads,
+) -> Result<Vec<StoredLabel>, String> {
     let labels: Vec<(&str, EntityKey, perfy_model::identity::SeriesId)> = entries
         .iter()
-        .filter(|e| e.group == LABEL_GROUP.id)
+        .filter(|e| e.group == LABEL_GROUP.id && wanted(&e.metric))
         .filter_map(|e| Some((e.metric.as_str(), EntityKey::parse(&e.entity).ok()?, e.id)))
         .collect();
     let mut by_tick: BTreeMap<i64, Vec<(usize, Option<f64>)>> = BTreeMap::new();
     for (k, (_, _, id)) in labels.iter().enumerate() {
         crate::advice_cmd::checkpoint()?;
-        for p in view
-            .read_series(*id, from, to)
+        for p in reads
+            .read(view, *id, from, to)
             .map_err(ctx("labels"))?
             .points
         {
