@@ -376,3 +376,56 @@ fn the_storage_tile_takes_the_drives_record_above_its_five_minutes() {
         }
     }
 }
+
+/// One NVMe drive over 100 s that reads 4 KiB/s and writes nothing.
+fn idle_ssd() -> TraceSource {
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let mut b = ScenarioBuilder::new("tile_top", "an idle drive", start, 100).expect("scenario");
+    let group = perfy_model::frame::GroupId(7);
+    b.group(group, 1_000_000).expect("group");
+    let drive = EntityKey::disk("Drive Alpha", "0000000000000001").expect("disk key");
+    for (metric, value) in [
+        ("disk.busy", 0.001),
+        ("disk.read.bytes", 4096.0),
+        ("disk.write.bytes", 0.0),
+    ] {
+        b.series(
+            group,
+            perfy_model::metrics::desc(metric, drive.clone(), "pdh").expect("catalogued"),
+            Signal::constant(value),
+        )
+        .expect("series");
+    }
+    TraceSource::new(b.build().expect("trace")).with_inventory(InventorySnapshot {
+        taken_at: end,
+        items: vec![
+            item("disk.0.class", "nvme"),
+            item("disk.0.model", "Drive Alpha"),
+        ],
+    })
+}
+
+/// Item 314 (BC-2957): the tile of an idle SSD (4 KiB/s, a record of 2 KiB/s) scales to one unit of the last decimal
+/// its scale is written with, 0.1 MB/s, and its corner and chart description say so, in both themes. Before, its
+/// stepped top was 0.005 MB/s and read "max 0.0 MB/s" and "0 to 0.0 MB/s".
+#[test]
+fn an_idle_drive_scales_its_tile_to_the_last_decimal_of_its_unit_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let source = idle_ssd().with_records(vec![(Component::Drives, record(2048.0))]);
+        let h = now_page(source, look, 1920.0);
+        let tenth = format!("{}\u{a0}MB/s", p.number(0.1, 1));
+        assert_eq!(
+            value_of(&h, &tile::corner_name("Storage")),
+            format!("max {tenth}")
+        );
+        let description = value_of(&h, &tile::chart_name("Storage"));
+        assert!(
+            description.ends_with(&format!(
+                "scale 0 to {tenth}. Chart scale: 0 to {tenth}, a round number above the last 5 minutes"
+            )),
+            "{description}"
+        );
+    }
+}

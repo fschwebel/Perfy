@@ -514,15 +514,19 @@ pub fn nice_step_ceil(x: f64) -> Option<f64> {
 const STEP_TOLERANCE: f64 = 1e-12;
 
 /// The top of a zero-based sparkline whose largest value is `max` (stored units): the smallest 1, 2, 5 x 10^n step
-/// of the display unit at or above it ("19 kbit/s" gives 20 kbit/s, 410 W gives 500 W), one display unit for no
-/// value above zero. A function of `max` alone: the top moves only when the maximum crosses a step.
+/// of the display unit at or above it ("19 kbit/s" gives 20 kbit/s, 410 W gives 500 W), and at least one unit of the
+/// last decimal its scale is written with (`format::least_top`, item 314: 0.1 MB/s for an idle drive, whose 0.005
+/// MB/s read "0 to 0.0 MB/s"); one display unit for no value above zero. A function of `max` alone: the top moves
+/// only when the maximum crosses a step.
 fn stepped_top(unit: Unit, metric: &str, max: f64) -> f64 {
     let max = max.max(0.0);
     let step = |typical: f64| {
         let factor = crate::ui::format::shown_scale(unit, metric, typical).factor;
         let shown = typical * factor;
         let top = if shown > 0.0 {
-            nice_step_ceil(shown * (1.0 - STEP_TOLERANCE)).unwrap_or(shown)
+            nice_step_ceil(shown * (1.0 - STEP_TOLERANCE))
+                .unwrap_or(shown)
+                .max(crate::ui::format::least_top(unit, metric, typical))
         } else {
             1.0
         };
@@ -540,8 +544,9 @@ fn stepped_top(unit: Unit, metric: &str, max: f64) -> f64 {
 /// - `limit`, when given, is the top (memory used against the installed total), the bottom is 0;
 /// - ratios 0-1 (0-100 %);
 /// - temperatures from the window's minimum floored to 10 °C to its maximum ceiled to 10 °C, at least 10 °C apart;
-/// - other values from 0 to the smallest 1, 2, 5 x 10^n step of the display unit at or above the maximum
-///   ([`stepped_top`]); a series with a negative value gets the symmetric range around 0.
+/// - other values from 0 to the smallest 1, 2, 5 x 10^n step of the display unit at or above the maximum, at least one
+///   unit of the last decimal the scale is written with ([`stepped_top`]); a series with a negative value gets the
+///   symmetric range around 0.
 ///
 /// `None` without a finite value.
 pub fn sparkline_range(
@@ -1219,6 +1224,87 @@ mod tests {
             sparkline_range(Unit::Byte, "mem.used", &[f64::NAN, f64::INFINITY], None),
             None
         );
+    }
+
+    /// Item 314 (BC-2957): a stepped top is at least one unit of the last decimal its scale is written with, so that the
+    /// scale reads its top exactly and above its bottom: an idle drive at 1 to 90 KiB/s scales to 0.1 MB/s, "0 to 0.1
+    /// MB/s"; 150 kB/s to 0.2 MB/s; 0.03 W to 0.1 W; a network rate of 0.4 bit/s to 1 bit/s. Before, 4 KiB/s scaled
+    /// to 0.005 MB/s, "0 to 0.0 MB/s", and 40 KiB/s to 0.05 MB/s, "0 to 0.1 MB/s".
+    #[test]
+    fn a_stepped_top_is_one_unit_of_its_scales_last_decimal_or_more() {
+        let p = crate::ui::format::FormatProfile::en_us();
+        let disk = "disk.read.bytes";
+        for (unit, metric, max, top, text) in [
+            (Unit::BytePerSecond, disk, 1024.0, 1e5, "0 to 0.1\u{a0}MB/s"),
+            (Unit::BytePerSecond, disk, 4096.0, 1e5, "0 to 0.1\u{a0}MB/s"),
+            (
+                Unit::BytePerSecond,
+                disk,
+                40_960.0,
+                1e5,
+                "0 to 0.1\u{a0}MB/s",
+            ),
+            (
+                Unit::BytePerSecond,
+                disk,
+                92_160.0,
+                1e5,
+                "0 to 0.1\u{a0}MB/s",
+            ),
+            (
+                Unit::BytePerSecond,
+                disk,
+                150_000.0,
+                2e5,
+                "0 to 0.2\u{a0}MB/s",
+            ),
+            (Unit::Watt, "cpu.ppt", 0.03, 0.1, "0 to 0.1\u{a0}W"),
+            (Unit::PerSecond, "frame.fps", 0.04, 0.1, "0 to 0.1\u{a0}fps"),
+            (
+                Unit::BytePerSecond,
+                "net.rx",
+                0.05,
+                0.125,
+                "0 to 1\u{a0}bit/s",
+            ),
+        ] {
+            let (lo, hi) = range(unit, metric, &[max]);
+            assert!(lo == 0.0 && close(hi, top), "{metric} {max}: {hi}");
+            assert_eq!(
+                p.range_compact(unit, metric, lo, hi),
+                text,
+                "{metric} {max}"
+            );
+        }
+    }
+
+    /// Item 314 (BC-2957): for any maximum from a billionth to ten billion of a rate, a power, a frame rate or an amount
+    /// of memory, the stepped top is at or above it and its scale writes it exactly, above zero.
+    #[test]
+    fn every_stepped_top_is_written_exactly() {
+        let p = crate::ui::format::FormatProfile::en_us();
+        let read = |text: &str| -> Option<f64> {
+            text.split('\u{a0}').next()?.replace(',', "").parse().ok()
+        };
+        for (unit, metric) in [
+            (Unit::BytePerSecond, "disk.read.bytes"),
+            (Unit::BytePerSecond, "net.rx"),
+            (Unit::Watt, "cpu.ppt"),
+            (Unit::PerSecond, "frame.fps"),
+            (Unit::Byte, "gpu.vram.used"),
+        ] {
+            for max in [1e-9, 3e-4, 0.004, 0.05, 0.3, 4.2, 77.0, 1234.0, 4.5e6, 7e9] {
+                let (_, top) = range(unit, metric, &[max]);
+                let shown = top * crate::ui::format::shown_scale(unit, metric, top).factor;
+                let text = p.top_compact(unit, metric, top);
+                let written = read(&text).unwrap_or(f64::NAN);
+                assert!(top >= max, "{metric} {max}: {top}");
+                assert!(
+                    written > 0.0 && close(written, shown),
+                    "{metric} {max}: {text} for {shown}"
+                );
+            }
+        }
     }
 
     /// A function of the window's maximum alone: a spike that leaves the window, or any value under the top, changes

@@ -165,8 +165,7 @@ impl FormatProfile {
     /// the fewest decimals that write the values ([`FormatProfile::quantity`] always writes the unit's own).
     pub fn range_compact(&self, unit: Unit, metric: &str, lo: f64, hi: f64) -> String {
         let s = shown_scale(unit, metric, lo.abs().max(hi.abs()));
-        let decimals =
-            resolution_decimals(metric, s.factor).map_or(s.decimals, |d| d.min(s.decimals));
+        let decimals = scale_decimals(&s, metric);
         format!(
             "{} to {}",
             self.compact(lo * s.factor, decimals),
@@ -178,9 +177,10 @@ impl FormatProfile {
     /// [`FormatProfile::range_compact`] from 0 ("20 kbit/s", "500 W", "283.5 MB/s", "144 Hz").
     pub fn top_compact(&self, unit: Unit, metric: &str, top: f64) -> String {
         let s = shown_scale(unit, metric, top.abs());
-        let decimals =
-            resolution_decimals(metric, s.factor).map_or(s.decimals, |d| d.min(s.decimals));
-        unit_or_bare(&self.compact(top * s.factor, decimals), s.symbol)
+        unit_or_bare(
+            &self.compact(top * s.factor, scale_decimals(&s, metric)),
+            s.symbol,
+        )
     }
 
     /// `v` with at most `decimals` decimals, fewer when the value is exact without them.
@@ -573,6 +573,27 @@ pub fn shown_scale(unit: Unit, metric: &str, typical: f64) -> DisplayScale {
         };
     }
     display_scale(unit, metric, typical)
+}
+
+/// The decimals the ends of a chart's scale take in display scale `s` for `metric` ([`FormatProfile::range_compact`],
+/// [`FormatProfile::top_compact`]): the scale's, at most those of the metric's resolution.
+fn scale_decimals(s: &DisplayScale, metric: &str) -> usize {
+    resolution_decimals(metric, s.factor).map_or(s.decimals, |d| d.min(s.decimals))
+}
+
+/// One unit of the last decimal of 0 to 3 decimals.
+const LAST_DECIMAL: [f64; 4] = [1.0, 0.1, 0.01, 0.001];
+
+/// The least top of a chart's scale of `metric` in `unit` around magnitude `typical` (stored units), in display units
+/// (item 314, BC-2957): one unit of the last decimal its ends are written with ([`FormatProfile::top_compact`]), 0.1
+/// MB/s for a drive's rate, 1 bit/s for a network rate under 1 kbit/s, 0.1 W. A top below it is written rounded:
+/// before, an idle drive's 0.005 MB/s read "0 to 0.0 MB/s" and 0.05 MB/s read "0.1 MB/s".
+pub fn least_top(unit: Unit, metric: &str, typical: f64) -> f64 {
+    let s = shown_scale(unit, metric, typical);
+    LAST_DECIMAL
+        .get(scale_decimals(&s, metric))
+        .copied()
+        .unwrap_or(0.001)
 }
 
 /// Whether `metric` is one of the classifier's saturation scores (`label.score.*`): a score from 0 to 1, not a

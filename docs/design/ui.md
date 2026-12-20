@@ -383,10 +383,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   against installed) 0 to the limit. Other non-negative quantities (rates, power, frame rate, counts, bytes) run from
   0 to the smallest 1, 2, 5 x 10^n step of the unit the tile writes (19 kbit/s gives 20 kbit/s, 4.3 Mbit/s 5 Mbit/s,
   410 W 500 W, 60.1 fps 100 fps) at or above the window's maximum; with no value above 0 the top is one unit. The top
-  is a function of the maximum alone: it grows at once on a new peak and shrinks only when the whole window is below
-  the lower step. Temperatures are not zero-based: from the minimum floored to a multiple of 10 °C to the maximum
+  is at least one unit of the last decimal its scale is written with (`format::least_top`, item 314, BC-2957): an idle
+  drive at 4 KiB/s scales to 0.1 MB/s, "0 to 0.1 MB/s"; before, it scaled to 0.005 MB/s and read "0 to 0.0 MB/s". The
+  top is a function of the maximum alone: it grows at once on a new peak and shrinks only when the whole window is
+  below the lower step. Temperatures are not zero-based: from the minimum floored to a multiple of 10 °C to the maximum
   ceiled to one, at least 10 °C apart. A series with a negative value gets the symmetric stepped range. Measurements'
-  charts have labelled axes and keep their own bounds (UIR-15, UIR-16). Tests: `widgets::tile`.
+  charts have labelled axes and keep their own bounds (UIR-15, UIR-16). Tests: `widgets::tile`
+  (`a_stepped_top_is_one_unit_of_its_scales_last_decimal_or_more`, `every_stepped_top_is_written_exactly`),
+  `ui_tile_top` (`an_idle_drive_scales_its_tile_to_the_last_decimal_of_its_unit_in_both_themes`).
   The tiles without a known maximum have a top of their own (TILE-TOP, DEC-251, item 479; `pages::now::tops`), so
   that a tile's full height means something one can read:
   - Frames: the highest refresh rate the display that shows the game advertises (its EDID facts
