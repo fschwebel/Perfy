@@ -25,6 +25,7 @@
 //! (they are not gaps on the raw tier, whose gaps follow the ticks).
 
 use crate::chunk::ChunkSample;
+use crate::event::GapSlack;
 use crate::jobs::{self, RETENTION_L1_KEY, RETENTION_RAW_KEY, ROLLUP_KEY};
 use crate::m4::{Column, Item, M4Builder, M4Error};
 use crate::open_block::OpenBlock;
@@ -94,6 +95,41 @@ pub struct QueryResult {
     pub gaps: Vec<Gap>,
     /// Stored rows that failed to decode (their data reads as a gap).
     pub corrupt: Vec<CorruptRow>,
+}
+
+/// The least join and window of a result's gaps, µs ([`QueryResult::gap_slack`]): the time a source may take, beyond
+/// its period, to give its first sample after a resume. Measured on the development PC over the 21 resumes stored in
+/// the 60 days to 2026-12-20 (each stored Suspend and Resume and every series' stored gaps around them, read over the
+/// pipe): the gaps of the series of a 1 s period ended at most 3.5 s after the Resume, 22 s for a disk latency series
+/// on the minute tier. A minute keeps that inside the sleep. The frame timing, the classifier's label series, the
+/// agent's game list and the disk latencies (no read or write) started 1 to 9 minutes after some resumes: a time
+/// without data of their own, which keeps its part.
+pub const MIN_GAP_SLACK_US: i64 = 60_000_000;
+
+impl QueryResult {
+    /// The margins of this result's gaps ([`crate::event::GapCauses::parts`]), µs:
+    ///
+    /// - the join, the longest piece of a gap that nothing explains and that still joins the sleep (or other cause)
+    ///   beside it: 2.5 times the series' period, and at least [`MIN_GAP_SLACK_US`]. A series' last tick comes at
+    ///   most a period before a Suspend. After a Resume, a counter's first sample is invalid (its baseline is dropped
+    ///   at the resume), so its first valid sample, which ends its gap on a rollup tier, is its second tick, up to two
+    ///   periods after the lane wakes; the half period allows for a lane that wakes late, as the gap limit does (1.5
+    ///   periods). Measured over the same 21 resumes: the gap of an NVMe counter (period 30 s, join 75 s) ended up to
+    ///   59.6 s after the Resume on the minute tier, and once 109.4 s, when the slow lane's first tick came late (that
+    ///   time stays no data); the volume series (period 60 s, join 150 s) 109.4 s; the ATA series (period 600 s)
+    ///   591.4 s;
+    /// - the window, how far from a gap's ends its events count: the join, and at least one bucket on a rollup tier,
+    ///   whose gaps are whole empty buckets: the Suspend and the Resume of a sleep lie in the partly filled buckets
+    ///   beside them, up to an hour away on the hour tier. The bucket stays out of the join, so a series' own hour
+    ///   without data beside a sleep of seconds keeps its part there.
+    pub fn gap_slack(&self) -> GapSlack {
+        let join = (self.period_us.saturating_mul(5) / 2).max(MIN_GAP_SLACK_US);
+        let bucket = self.tier.level().map_or(0, Level::bucket_us);
+        GapSlack {
+            window_us: join.max(bucket),
+            join_us: join,
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -86,8 +86,8 @@ pub fn silenced_source(trace: Trace, source: &str, seconds: i64) -> Trace {
 }
 
 /// `source` with `gap` in every series of `trace`: a gap of the collector's own (a sleep, a stop of recording), which
-/// the store reports for every series it records (`perfy_store::event::gap_cause` names each series' gap). A gap
-/// added to one series stands for a hole of that series alone.
+/// the store reports for every series it records (`perfy_store::event::gap_parts` names the parts of each series'
+/// gap). A gap added to one series stands for a hole of that series alone.
 pub fn with_collector_gap(
     source: TraceSource,
     trace: &Trace,

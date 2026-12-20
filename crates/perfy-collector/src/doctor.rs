@@ -26,8 +26,7 @@ use perfy_model::inventory::Snapshot;
 use perfy_model::sanitize::{self, Redaction};
 use perfy_model::status::ReasonCode;
 use perfy_model::time::Timestamp;
-use perfy_store::event::{Event, GapCause};
-use perfy_store::query::Gap;
+use perfy_store::event::{Event, GapPart};
 use perfy_store::view::StoreView;
 use perfy_win::exposure::Exposure;
 use std::path::Path;
@@ -259,8 +258,8 @@ pub struct Report {
     /// enumeration failed; `None` when not read (fixtures).
     pub adapters: Option<Result<Vec<AdapterRow>, String>>,
     pub self_cost: Option<SelfCostFacts>,
-    /// Gaps of the 1 s timeline in the window, with their cause, and how many there were.
-    pub gaps: (Vec<(Gap, GapCause)>, usize),
+    /// The last gaps of the 1 s timeline in the window, in parts with their cause, and how many parts there were.
+    pub gaps: (Vec<GapPart>, usize),
     /// The last committed tick of the 1 s timeline.
     pub last_sample: Option<Timestamp>,
     pub events: Vec<Event>,
@@ -446,16 +445,11 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
     if let Some((id, from, to)) = window
         && let Ok(result) = view.query_series(id, from, to, 1440)
     {
-        let total = result.gaps.len();
-        let listed: Vec<Gap> = result
-            .gaps
-            .into_iter()
-            .rev()
-            .take(MAX_LISTED)
-            .rev()
-            .collect();
-        let causes = view.gap_causes(&listed).unwrap_or_default();
-        report.gaps = (listed.into_iter().zip(causes).collect(), total);
+        // Item 311: each gap in parts, each named by what happened in it, as the window gets them.
+        let parts = crate::ipc::handlers::gap_parts(&view, &result);
+        let total = parts.len();
+        let listed = parts.into_iter().rev().take(MAX_LISTED).rev().collect();
+        report.gaps = (listed, total);
     }
     report.events = view.events(from, now).unwrap_or_default();
     report
@@ -885,13 +879,13 @@ pub fn render(r: &Report) -> String {
         r.last_sample.map_or_else(|| "none".to_owned(), format::utc)
     ));
     out.push_str(&format!("  gaps of the 1 s timeline: {total}\n"));
-    for (g, cause) in gaps {
+    for g in gaps {
         out.push_str(&format!(
             "    {} to {} ({}): {}\n",
             format::utc(g.from),
             format::utc(g.to),
             format::span(g.to.micros().saturating_sub(g.from.micros())),
-            cause.label()
+            g.cause.label()
         ));
     }
     let count = |f: fn(&Event) -> bool| r.events.iter().filter(|e| f(e)).count();

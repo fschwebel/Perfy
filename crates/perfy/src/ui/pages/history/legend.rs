@@ -199,7 +199,7 @@ pub fn at_cursor(
     if let Some(c) = super::chart::column_at(env, data, x, period) {
         return column_text(info, profile, c.last, c.min, c.max);
     }
-    match env.gaps.iter().find(|g| g.from <= x && x < g.to) {
+    match super::gaps::at(&env.gaps, x) {
         Some(g) => format!(
             "no data ({} {}\u{2013}{}, {})",
             gap_label(g.reason),

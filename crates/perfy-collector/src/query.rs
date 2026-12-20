@@ -7,8 +7,8 @@
 //! is valid or flagged (from the open block, else at the series' committed last tick, without a scan).
 //! Stage rows that cannot be replayed are skipped and counted (only the writer moves rows to quarantine).
 //!
-//! `history` labels each gap from the store events around it (suspend, disk full, clock step, or no data when
-//! nothing explains it: the collector was not running).
+//! `history` lists each gap in parts, each named from the store events around it (recording stopped, suspend, disk
+//! full, clock step, or no data when nothing explains it: the collector was not running), as the window gets them.
 //!
 //! `top` sums the stored process rows of each image name over the range (sealed process blobs and the open
 //! block): CPU share of every process's CPU time (the "other" buckets included), the mean number of logical
@@ -350,25 +350,26 @@ pub fn render_history(
     } else {
         out.push_str(&t.render());
     }
-    if result.gaps.is_empty() {
+    let parts = view
+        .gap_parts(&result.gaps, result.gap_slack())
+        .map_err(ctx("events"))?;
+    if parts.is_empty() {
         out.push_str("gaps: none\n");
     } else {
-        out.push_str(&format!("gaps: {}\n", result.gaps.len()));
-        let listed = &result.gaps[..result.gaps.len().min(MAX_GAPS_LISTED)];
-        let causes = view.gap_causes(listed).map_err(ctx("events"))?;
-        for (g, cause) in listed.iter().zip(causes) {
+        out.push_str(&format!("gaps: {}\n", parts.len()));
+        for g in parts.iter().take(MAX_GAPS_LISTED) {
             out.push_str(&format!(
                 "  {} to {} ({}): {}\n",
                 format::utc(g.from),
                 format::utc(g.to),
                 format::span(g.to.micros_since(g.from)),
-                cause.label()
+                g.cause.label()
             ));
         }
-        if result.gaps.len() > MAX_GAPS_LISTED {
+        if parts.len() > MAX_GAPS_LISTED {
             out.push_str(&format!(
                 "  ... and {} more\n",
-                result.gaps.len() - MAX_GAPS_LISTED
+                parts.len() - MAX_GAPS_LISTED
             ));
         }
     }

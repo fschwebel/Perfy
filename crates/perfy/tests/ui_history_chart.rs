@@ -1221,6 +1221,80 @@ fn the_cursor_in_a_gap_reads_its_cause_span_and_duration_in_both_themes() {
     }
 }
 
+/// Item 311: a hole of the Load around a sleep, which the store sends in parts that touch (no data, the sleep, no
+/// data), reads at the cursor by part, no data before and after the sleep and the sleep inside it, and the CPU load
+/// chart's line counts the no data and the sleep apart, in both themes. The Load's envelope holds the three parts
+/// alone: the trace source gives no gap of its own to a hole that the added gaps cover (`TraceSource::envelope`).
+/// Before, the store sent the hole as one sleep of its whole length, and the window joined touching gaps under the
+/// most specific cause: the line read "1 no data (13 min 29 s), 1 sleep (1 min 00 s)", the hole as one sleep.
+#[test]
+fn a_hole_around_a_sleep_reads_by_part_in_both_themes() {
+    use perfy_model::identity::EntityKey;
+    use perfy_wire::ui::{Gap, GapReason};
+    let mut trace = trace();
+    let end = last_tick(&trace);
+    let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
+    let load = trace
+        .header
+        .series
+        .iter()
+        .find(|s| {
+            s.desc.key.metric.as_str() == "cpu.busy"
+                && s.desc.key.entity == EntityKey::cpu_package(0)
+        })
+        .expect("the package's Load")
+        .id;
+    // No Load from 80 s to 20 s before the end; asleep from 55 s to 50 s before it.
+    for f in &mut trace.frames {
+        if f.tick >= at(80) && f.tick < at(20) {
+            f.samples.retain(|(id, _)| *id != load);
+        }
+    }
+    let gap = |from: i64, to: i64, reason| Gap {
+        from: at(from),
+        to: at(to),
+        reason,
+    };
+    for look in [DARK, LIGHT] {
+        let sleep = gap(55, 50, GapReason::Suspend);
+        let source = with_collector_gap(TraceSource::new(trace.clone()), &trace, sleep)
+            .with_gap(load, gap(80, 55, GapReason::Unknown))
+            .with_gap(load, gap(50, 20, GapReason::Unknown));
+        let (mut h, _) = first_chart_alone(source, look);
+        let pf = profile(look);
+        let mut read_at = |s: i64| {
+            let p =
+                transform(&h, 0).position_from_point(&egui_plot::PlotPoint::new(x_of(at(s)), 50.0));
+            h.event(egui::Event::PointerMoved(p));
+            h.run_steps(2);
+            value_of(&h, "Measurements CPU package 0: Load at cursor")
+        };
+        let read = [read_at(65), read_at(52), read_at(30)];
+        let part = |cause: &str, from: i64, to: i64, seconds: f64| {
+            format!(
+                "no data ({cause} {}\u{2013}{}, {})",
+                pf.time(at(from)),
+                pf.time(at(to)),
+                pf.duration(seconds)
+            )
+        };
+        assert_eq!(
+            read,
+            [
+                part("no data", 80, 55, 25.0),
+                part("sleep", 55, 50, 5.0),
+                part("no data", 50, 20, 30.0)
+            ]
+        );
+        let line = value_of(&h, "Measurements CPU load: gaps");
+        assert!(
+            line.starts_with("Gaps in range: 3 no data (")
+                && line.ends_with(", 1 sleep (5\u{a0}s)"),
+            "{line}"
+        );
+    }
+}
+
 /// UIR-28: the page's gap line counts the collector's own gaps (where its witness series all lack data: a sleep, which
 /// the store reports in every series) per cause once for the whole page, in both themes.
 #[test]
@@ -1467,10 +1541,10 @@ fn a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes() {
 }
 
 /// Item 296 (BC-2974): a witness of the collector without a sample in the range is left out of the page's gaps,
-/// whatever gap the store answers for it (one gap over the whole range, named after any event in it): the memory in
-/// use without a sample, with a sleep over the whole range, leaves the status line as it reads without that gap, in
-/// both themes. Before, the page took every gap of the collector's causes from any witness, so the status line read
-/// one sleep over the whole range.
+/// whatever gap the store answers for it (a service before item 311: one gap over the whole range, named after any
+/// event in it): the memory in use without a sample, with a sleep over the whole range, leaves the status line as it
+/// reads without that gap, in both themes. Before, the page took every gap of the collector's causes from any witness,
+/// so the status line read one sleep over the whole range.
 #[test]
 fn a_witness_without_samples_is_no_gap_of_the_page_in_both_themes() {
     let mut trace = fixture_trace();

@@ -188,10 +188,11 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   no pipe caller has that SID, so Sessions words such a change apart from a reader's (items 189, 192). A stop
   recorded this way is never dated before the stored last change: it is stored just after it, so that it becomes
   the last change and the next start does not store it again.
-  Gap labels: a gap whose start follows a stop with no later start, or that holds a stop, is "recording stopped"
-  (`GapCause::RecordingStopped`), before any other cause; `StoreView::gap_causes` reads the last recording change
-  at or before the first gap (`event::last_recording_change_within`, among the 10 000 newest rows before it, R476-B3,
-  §11) with the events of the range. Both kinds belong to the history tier (§10): a bounded history deletes them like the other events, except
+  Gap labels (§5): the part of a gap from a stop to the next start, or from the gap's start when the last change
+  before it is a stop, is "recording stopped" (`GapCause::RecordingStopped`), before any other cause;
+  `StoreView::gap_parts` reads the last recording change at or before the first gap's window
+  (`event::last_recording_change_within`, among the 10 000 newest rows before it, R476-B3, §11) with the events of the
+  range. Both kinds belong to the history tier (§10): a bounded history deletes them like the other events, except
   the recording change in force at its cutoff (the latest one before it that decodes), so a stop older than the
   history still labels the gaps of the ongoing stop and is still the host's record of the recording state at start;
   the changes it supersedes go, so at most one older row is kept.
@@ -222,12 +223,33 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   "assumed after the suspend timeout" and bit 1 "a Suspend time follows", then that time as a zigzag varint;
   `ts` = when the Resume was handled), written by the collector's sink through `FrameSender::event` and
   committed with the next stage row or flush (the Suspend therefore with the flush that acknowledges it).
-  Clock steps reported by the runtime use kind 1 without a group. `gap_cause` labels a gap (last tick before it
-  to first tick after it): a stop of recording first (#88, §4), then a Suspend or Resume in it (or a Resume whose
-  Suspend time is in it) makes it a suspend gap, then a disk-full episode overlapping it, then a forward clock step
-  in it; otherwise nothing explains it (the collector was not running; sessions arrive later). `StoreView::events`
-  and `StoreView::gap_causes` expose them; the UI pipe sends the cause with each gap since protocol 7
-  ([ipc.md](ipc.md) §6.5).
+  Clock steps reported by the runtime use kind 1 without a group. Gap parts (item 311, `event::GapCauses::parts`):
+  a gap (the last tick before it to the first tick after it, or empty buckets of a rollup tier) is cut where the
+  time an event explains begins or ends, and each part takes the cause that explains it, in this order: a stop of
+  recording (#88, §4: from the stop to the next start), a sleep (from a Suspend, the first of several in a row, or
+  the Suspend time a Resume carries, to the Resume; without a Resume, to the gap's end; a Resume with neither, from
+  the start of the gap that holds it or the Resume before it), a disk-full episode (its first failure to its end
+  tick), a forward clock step (its time less the step to its time); a part that nothing explains is no data (the
+  collector was not running, or a source had no data; sessions arrive later). Before, the whole gap took the cause
+  of any event inside it, so a hole of one series of 3 h around a sleep of 10 s was a sleep of 3 h, and a gap of
+  minute buckets whose Suspend and Resume lay in the partly filled minutes beside it was no data. Two margins
+  (`QueryResult::gap_slack`, `event::GapSlack`): the join, 2.5 times the series' period and at least a minute, is the
+  longest part that nothing explains and that still joins an explained neighbour, so the time from a series' last
+  sample to a Suspend and from a Resume to its first sample leaves no part of its own (a counter's first valid sample
+  after a resume is its second tick; the half period allows for a lane that wakes late); the window, the join and at
+  least a bucket on a rollup tier, bounds the events of a gap (the gap and the window on each side: a part depends on
+  nothing else, so a wider read changes no part), as the Suspend and Resume of a sleep lie in the partly filled
+  buckets beside the empty ones, up to an hour away on the hour tier. The bucket stays out of the join: with one
+  margin of an hour, a series' own two hours without data around a sleep of 10 s would read as a sleep of 2 hours on
+  the hour tier. Measured over the 21 resumes the development PC stored in the 60 days to
+  2026-12-20 (`query::MIN_GAP_SLACK_US`): the gaps of the 1 s series ended at most 3.5 s after the stored Resume
+  (22 s for a disk latency on the minute tier), those of an NVMe counter (period 30 s, join 75 s) up to 59.6 s after
+  it on the minute tier; once the slow lane's first tick came 109.4 s after a Resume, which its NVMe series keep as
+  no data. The frame timing, the classifier's label series, the agent's game list and the disk latencies start 1 to
+  9 minutes after some resumes: time without data of their own, which keeps its part. A gap without
+  extent has no part. `StoreView::events` and `StoreView::gap_parts` expose them; the UI pipe sends each part as a gap
+  with its cause since protocol 7 ([ipc.md](ipc.md) §6.5), and the window keeps touching parts of different causes
+  apart ([ui.md](ui.md), UIR-28).
 - Timestamps are stored once per sample group, not per series.
 - Process data: the per-second union of the top 8 processes per resource while ACTIVE, every 10 s while IDLE; instances
   keyed by (PID, CreateTime); image names interned (DEC-80: names, not paths). M2a.8: the process provider builds
@@ -1025,13 +1047,16 @@ Resolution = max(sensor LSB, analysis step):
   requests open their views with `StoreView::open_shared` (V5.11, `shared_open.rs`): one copy of the open block
   for every request, brought up to date inside each request's read transaction with the stage rows committed
   since the previous one, and equal to a rebuild of that snapshot ([../dev/overhead.md](../dev/overhead.md#45-queries)).
-  `StoreView::gap_causes` reads the events once for the ranges asked of a view (P-F14 of the 0.2.4 audit): each
-  series of a request asked with its own first and last gap and read the event table twice. A call whose gaps
-  lie in the range already read reads nothing; another one reads the range that covers both. A cause depends
-  only on the events inside its gap, the disk-full episodes that overlap it and the last recording change at or
-  before its start, so the wider read changes no cause (`gap_causes_are_read_once_for_the_range_they_cover`).
+  `StoreView::gap_parts` reads the events once for the ranges asked of a view (P-F14 of the 0.2.4 audit): each
+  series of a request asked with its own first and last gap and read the event table twice. A call whose gaps'
+  windows (each gap and the window margin on each side, §5) lie in the range already read reads nothing; another one
+  reads the range that covers both. A part depends only on the events within its gap's window, the disk-full episodes that
+  overlap it and the last recording change at or before its start, so the wider read changes no part
+  (`gap_causes_are_read_once_for_the_range_they_cover`, `the_parts_of_a_gap_depend_only_on_the_events_of_its_window`).
+  The events of a read are sorted kind by kind once (`event::GapCauses`), so a gap costs a few binary searches and the
+  events of its window, not a walk over every event read as before.
   R476-B3 (the class of R479-F1): the disk-full episodes that started before a range read (`event::load_range`,
-  for `Timeline`, `Advice`, `Sessions` and the gap causes) and the last recording change before the first gap
+  for `Timeline`, `Advice`, `Sessions` and the gap parts) and the last recording change before the first gap
   (`event::last_recording_change_within`) are looked for among the 10 000 newest event rows before that time
   (`event::LOOKBACK_ROWS`), picked from the `ts` index alone and then looked up by id. Both filtered on `kind`, which
   no index holds, and walked every older event row (185 ms over 1.5 million events, R479). A stop of recording or

@@ -249,7 +249,7 @@ v1 (M3a):
 | `Diagnostics` | `quick_check` (bool, M3a.1) | protocol version, uptime, time of the last committed stage, WAL size, `quick_check` result on demand, provider status, self-cost, storage efficiency |
 | `Catalog` | `epoch` | the series catalogue (series id, metric, entity, source, unit, kind, resolution) when the client's epoch is older |
 | `Inventory` | – | the latest inventory snapshot |
-| `QuerySeries` | `ids` ≤ 64, `from`, `to`, `px` ≤ 8192 | per pixel column first / min / max / last (M4), the tier used, gaps ([storage.md](storage.md) §11; over 1024 for a series, the gaps around its shortest stretches of data are joined, H3-06) |
+| `QuerySeries` | `ids` ≤ 64, `from`, `to`, `px` ≤ 8192 | per pixel column first / min / max / last (M4), the tier used, gaps in parts by cause ([storage.md](storage.md) §5, §11; over 1024 for a series, the parts of one gap, then the gaps around its shortest stretches of data are joined, H3-06, item 311) |
 | `Subscribe` | series ids or All | pushes of live samples from the 15-min live ring, tagged with `sub_id`; the ring also holds the online classifier's label frame of each second (group `labels`, after the store's queue: BC-310) |
 | `Unsubscribe` | `sub_id` | `Ack` |
 | `Cancel` | `req_id` | `Ack`; the cancelled request ends with `Error{Cancelled}` |
@@ -573,11 +573,13 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   the store read the reply came from; a request answers from it without a store read while both are the same,
   with the bytes of a reply read again. A failed read, or one that finds a series without a valid description,
   is not kept, and before the writer thread runs nothing is kept. A `QuerySeries` reply carries the coarsest tier among its series. Gap
-  reasons (plan step S6) come from the stored events around each gap after the merge to the wire's cap
-  (`StoreView::gap_causes`, [storage.md](storage.md) §4): 7 recording stopped, 2 suspend, 5 disk full, 6 time step,
-  otherwise 1 unknown; 3 service stopped and 4 crash are not told apart from unknown, and a failed event read gives
-  unknown for every gap (`ipc/handlers.rs` `gap_reason`). `QuerySeriesMeans` and `QuerySeriesCoverage` carry the
-  same reasons.
+  reasons (plan step S6) come from the stored events around each gap: since item 311 a gap is sent in parts that
+  touch, each with the cause of its own time (`StoreView::gap_parts`, [storage.md](storage.md) §5), then merged to
+  the wire's cap of 1024 per series, the parts of one gap first (no data lies between them), a merged gap taking the
+  highest-priority cause of what it joins (`ipc/handlers.rs` `merge_gaps`): 7 recording stopped, 2 suspend, 5 disk
+  full, 6 time step, otherwise 1 unknown; 3 service stopped and 4 crash are not told apart from unknown, and a failed
+  event read gives each gap whole as unknown (`ipc/handlers.rs` `gap_reason`, `gap_parts`). `QuerySeriesMeans` and
+  `QuerySeriesCoverage` carry the same reasons.
 - Store reads run on 4 above-normal threads with a queue of 16 (`Unavailable` when full) and a 5 s timeout
   (`Error{Timeout}`). The SQLite statements of a timed-out read are interrupted (`perfy_store::interrupt`,
   T3-F01: the caller repeats the interrupt for at most 250 ms until the job ends), and a job whose caller was

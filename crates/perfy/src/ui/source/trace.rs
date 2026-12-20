@@ -237,7 +237,8 @@ impl TraceSource {
         self
     }
 
-    /// Adds a gap with a cause to a series (the store records causes; a trace does not).
+    /// Adds a gap with a cause to a series (the store records causes; a trace does not). A hole of the trace that the
+    /// series' added gaps cover together gives no gap of its own: they stand for the store's answer there.
     pub fn with_gap(mut self, id: SeriesId, gap: Gap) -> TraceSource {
         self.extra_gaps.push((id, gap));
         self
@@ -395,9 +396,20 @@ impl TraceSource {
                 })
                 .or_insert(Column { index, ..item });
         }
-        for (gid, gap) in &self.extra_gaps {
-            if *gid == id && gap.to > from && gap.from < to && gaps.len() < MAX_GAPS {
-                gaps.push(*gap);
+        // The gaps added to the series stand for the store's answer over their time, which sends a gap in parts that
+        // touch and never one gap over another (item 311): a hole of the trace that they cover together gives no gap
+        // of its own.
+        let mut added: Vec<Gap> = self
+            .extra_gaps
+            .iter()
+            .filter(|(gid, _)| *gid == id)
+            .map(|(_, gap)| *gap)
+            .collect();
+        added.sort_by_key(|g| g.from);
+        gaps.retain(|g| !covered(&added, g.from, g.to));
+        for gap in added {
+            if gap.to > from && gap.from < to && gaps.len() < MAX_GAPS {
+                gaps.push(gap);
             }
         }
         gaps.sort_by_key(|g| g.from);
@@ -407,6 +419,18 @@ impl TraceSource {
             gaps,
         }
     }
+}
+
+/// Whether `gaps` (sorted by start) cover `[from, to]` together.
+fn covered(gaps: &[Gap], from: Timestamp, to: Timestamp) -> bool {
+    let mut reached = from;
+    for g in gaps {
+        if g.from > reached {
+            break;
+        }
+        reached = reached.max(g.to);
+    }
+    reached >= to
 }
 
 /// Input points per pixel column above which the store reads a coarser tier (`perfy_store::query::MAX_POINTS_PER_PX`).
@@ -984,6 +1008,61 @@ mod tests {
         assert_eq!(
             (gaps[1].from, gaps[1].to, gaps[1].reason),
             (cut_from, cut_to, GapReason::Unknown)
+        );
+    }
+
+    /// Item 311: a hole of the trace that the gaps added to its series cover together (the parts the store sends: no
+    /// data, a sleep, no data) gives no gap of its own, so the envelope holds the parts alone, as the store answers;
+    /// a hole they cover only in part keeps its gap.
+    #[test]
+    fn a_hole_the_added_gaps_cover_gives_no_gap_of_its_own() {
+        let s = source();
+        let (first, last) = s.span().expect("frames");
+        let id = s.trace().header.series[0].id;
+        let at = |secs: i64| {
+            first
+                .checked_add_micros(secs * 1_000_000)
+                .expect("in range")
+        };
+        // No sample of the first series from 20 s to 40 s and from 60 s to 70 s.
+        let mut trace = s.trace().clone();
+        for f in &mut trace.frames {
+            if (f.tick >= at(20) && f.tick < at(40)) || (f.tick >= at(60) && f.tick < at(70)) {
+                f.samples.retain(|(sid, _)| *sid != id);
+            }
+        }
+        let gap = |from: i64, to: i64, reason| Gap {
+            from: at(from),
+            to: at(to),
+            reason,
+        };
+        let parts = [
+            gap(20, 30, GapReason::Unknown),
+            gap(30, 32, GapReason::Suspend),
+            gap(32, 40, GapReason::Unknown),
+            gap(60, 65, GapReason::Suspend),
+        ];
+        let mut s = parts
+            .iter()
+            .fold(TraceSource::new(trace), |s, g| s.with_gap(id, *g));
+        s.connect().expect("connects");
+        let data = s
+            .query_series(&SeriesQuery {
+                ids: vec![id],
+                from: first,
+                to: last,
+                px: 100,
+            })
+            .expect("query");
+        assert_eq!(
+            data.series[0].gaps,
+            [
+                parts[0],
+                parts[1],
+                parts[2],
+                gap(60, 70, GapReason::Unknown),
+                parts[3]
+            ]
         );
     }
 

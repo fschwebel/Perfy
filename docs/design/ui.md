@@ -938,9 +938,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   while, is not the page's, whatever its cause, and a witness without a sample in the answer is left out (BC-2974: a
   hole of the Load alone was the status line's "no data", and every chart's line, which counts the page's gaps,
   equalled it and was left out; then a gap of the collector's causes from any witness was the page's, and as the
-  store names a series' gap after any event inside it, a witness without a sample over a week with one sleep read
-  "1 sleep (7 d 00 h)", and a hole of the Load of 3 h around a sleep of 10 s a sleep of 3 h). Until that answer is
-  there, or when it fails (a service without column
+  store named a series' gap after any event inside it before item 311, a witness without a sample over a week with
+  one sleep read "1 sleep (7 d 00 h)", and a hole of the Load of 3 h around a sleep of 10 s a sleep of 3 h). Since
+  item 311 the store sends such a gap in parts that touch, each named by what happened in it (no data, the sleep, no
+  data; [storage.md](storage.md) §5), and the window keeps them apart: its gaps are merged as they are shaded
+  (`gaps::merge`), where gaps of different causes overlap the overlap takes the most specific cause and the rest keeps
+  its own, and touching gaps of one cause are one, of different causes apart (before, touching and overlapping gaps
+  became one under the most specific cause, so the span before the first sample read as a sleep inside it); the
+  cursor read-out inside overlapping gaps names the most specific, then the shortest (`gaps::at`), and so does a
+  missing column of the estimated wall power. Until that answer is there, or when it fails (a service without column
   means), it counts the gaps every charted series reports and the time before the first sample of any of them, as
   before (`gaps::page_lacking`). Before, the page's line came from the charts' answers only, so that it depended on
   the charts shown (at 6 h, "1 no data (5 s)" on the Overview, "2 no data (24 min 54 s)" on "What limited my
@@ -961,6 +967,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `a_chart_gap_line_counts_its_values_and_shows_only_where_it_differs_in_both_themes`,
   `a_chart_counts_the_span_before_its_first_sample_in_both_themes`,
   `a_hole_in_the_load_alone_is_no_gap_of_the_page_in_both_themes`,
+  `a_hole_around_a_sleep_reads_by_part_in_both_themes`,
   `a_witness_without_samples_is_no_gap_of_the_page_in_both_themes`,
   `the_page_gaps_do_not_depend_on_the_charts_shown_in_both_themes`,
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`

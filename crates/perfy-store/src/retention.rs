@@ -12,7 +12,7 @@
 //!   their end), quarantined rows (by their data's time) and the System-log events (`system_event`, by their time;
 //!   G-01). Failpoint `retention.history.before_commit`.
 //!   Except the recording change in force at the cutoff (#88: the latest one before it that decodes): a stop older
-//!   than the history still explains the gaps of the ongoing stop ([`crate::event::gap_cause`]) and stays the
+//!   than the history still explains the gaps of the ongoing stop ([`crate::event::gap_parts`]) and stays the
 //!   host's record of the recording state at start; the changes it supersedes go. At most one such row is kept.
 //! - then, in one transaction, the image names (`proc_image`) that no instance and no process aggregate names any
 //!   more, except those of instances the writer has not committed yet.

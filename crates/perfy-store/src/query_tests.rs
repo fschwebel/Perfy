@@ -28,6 +28,48 @@ fn the_tier_rule_gives_the_research_thresholds() {
     assert_eq!(tier_for_span(MINUTE, 60 * DAY, px), Tier::Raw);
 }
 
+/// Item 311: the margins of a result's gaps, (window, join) in seconds by tier and period. The join is 2.5 periods and
+/// at least a minute on every tier; the window is the join, and at least a bucket on a rollup tier, so the hour tier
+/// finds the events an hour away while the join stays that of the period.
+#[test]
+fn the_gap_margins_follow_the_period_and_the_tier() {
+    let margins = |tier: Tier, period_us: i64| {
+        let slack = QueryResult {
+            tier,
+            period_us,
+            columns: Vec::new(),
+            gaps: Vec::new(),
+            corrupt: Vec::new(),
+        }
+        .gap_slack();
+        (slack.window_us / SECOND, slack.join_us / SECOND)
+    };
+    assert_eq!(
+        [
+            margins(Tier::Raw, SECOND),
+            margins(Tier::L1, SECOND),
+            margins(Tier::L2, SECOND),
+            margins(Tier::Raw, 30 * SECOND),
+            margins(Tier::L1, 30 * SECOND),
+            margins(Tier::L2, MINUTE),
+            margins(Tier::Raw, 10 * MINUTE),
+            margins(Tier::Raw, 0),
+            margins(Tier::Raw, i64::MAX),
+        ],
+        [
+            (60, 60),
+            (60, 60),
+            (3_600, 60),
+            (75, 75),
+            (75, 75),
+            (3_600, 150),
+            (1_500, 1_500),
+            (60, 60),
+            (i64::MAX / 2 / SECOND, i64::MAX / 2 / SECOND),
+        ]
+    );
+}
+
 fn policy() -> StagePolicy {
     StagePolicy {
         interval_us: HOUR,

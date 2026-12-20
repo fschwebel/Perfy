@@ -409,9 +409,7 @@ fn plot_data(
         let start = start_of(c);
         let end = start.saturating_add(grid.width_us);
         let middle = start.saturating_add(grid.width_us / 2);
-        let reason = reported
-            .iter()
-            .find(|g| g.from.micros() <= middle && middle < g.to.micros())
+        let reason = gaps::at(reported.iter().copied(), Timestamp::from_micros(middle))
             .map_or(GapReason::Unknown, |g| g.reason);
         match gaps.last_mut() {
             Some(g) if g.to.micros() == start && g.reason == reason => {
@@ -674,7 +672,7 @@ fn at_cursor(data: &HistoryData, t: Timestamp, p: &FormatProfile) -> String {
     if let Some(c) = chart::column_at(env, data, t, None) {
         return power::watts(p, f64::from(c.last));
     }
-    match env.gaps.iter().find(|g| g.from <= t && t < g.to) {
+    match gaps::at(&env.gaps, t) {
         Some(g) => format!(
             "no data ({} {}\u{2013}{}, {})",
             legend::gap_label(g.reason),
@@ -955,6 +953,48 @@ mod tests {
         let (segments, band) = chart::envelope_lines(env, &data, chart::Map::factor(1.0));
         assert_eq!(segments.len(), 3, "{segments:?}");
         assert!(no_band(band));
+    }
+
+    /// Item 311: a column without an estimate takes the most specific gap of the power inputs at its middle
+    /// (`gaps::at`): with no data of the CPU power from 0 to 60 s and a sleep of the card's power from 20 to 40 s, the
+    /// columns of the sleep read as the sleep, the others as no data. Before, the first gap in the list that held the
+    /// middle named the column, so the whole run read as no data.
+    #[test]
+    fn a_missing_column_takes_the_most_specific_input_gap_at_its_middle() {
+        let d = Derived {
+            points: vec![(0, 300.0), (70_000_000, 310.0)],
+            ..Derived::default()
+        };
+        let gap = |id: u32, from: i64, to: i64, reason| SeriesEnvelope {
+            id: SeriesId(id),
+            columns: Vec::new(),
+            gaps: vec![Gap {
+                from: at(from),
+                to: at(to),
+                reason,
+            }],
+        };
+        let answer = SeriesData {
+            tier: Tier::Raw,
+            series: vec![
+                gap(1, 0, 60, GapReason::Unknown),
+                gap(2, 20, 40, GapReason::Suspend),
+            ],
+        };
+        let data = plot_data(1, &grid(), &answer, &d, &sources());
+        let gaps: Vec<(Timestamp, Timestamp, GapReason)> = data.envelopes[&WALL]
+            .gaps
+            .iter()
+            .map(|g| (g.from, g.to, g.reason))
+            .collect();
+        assert_eq!(
+            gaps,
+            [
+                (at(10), at(20), GapReason::Unknown),
+                (at(20), at(40), GapReason::Suspend),
+                (at(40), at(70), GapReason::Unknown)
+            ]
+        );
     }
 
     /// Whether the band `chart::envelope_lines` gives for a series holds nothing to draw, whatever collection of

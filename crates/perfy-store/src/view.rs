@@ -17,7 +17,7 @@
 
 use crate::catalogue::{self, CatalogueError, GroupEntry, SeriesEntry};
 use crate::db::{self, Access, DbError};
-use crate::event::{self, Event, GapCause};
+use crate::event::{self, Event, GapCauses, GapPart, GapSlack};
 use crate::open_block::OpenBlock;
 use crate::proc_query::{self, ProcRead, TopBy, TopProcesses};
 use crate::query::{self, Gap, QueryError, QueryResult};
@@ -132,19 +132,19 @@ pub struct StoreView {
     replay: OnceCell<OpenRead>,
     /// What the queries of this snapshot share: the marks they read and the readers' cache of sealed days.
     memo: query::SnapshotMemo,
-    /// The events the gap causes were read with (see [`StoreView::gap_causes`]).
+    /// The events the gap parts were named from (see [`StoreView::gap_parts`]).
     gap_events: RefCell<Option<GapEvents>>,
-    /// Reads of the events by [`StoreView::gap_causes`] (test seam).
+    /// Reads of the events by [`StoreView::gap_parts`] (test seam).
     #[cfg(test)]
     gap_reads: std::cell::Cell<u32>,
 }
 
-/// The events of `[from, to]` as the gap causes read them: the last recording change at or before `from`,
-/// then the events of the range.
+/// The events of `[from, to]` as the gap parts read them: the last recording change at or before `from`, then the
+/// events of the range.
 struct GapEvents {
     from: Timestamp,
     to: Timestamp,
-    events: Vec<Event>,
+    causes: GapCauses,
 }
 
 impl StoreView {
@@ -437,22 +437,28 @@ impl StoreView {
         )?)
     }
 
-    /// The cause of each gap ([`event::gap_cause`]), from the events around them and the last recording change
-    /// before the first gap (whether recording was stopped when it began), looked for among the
-    /// [`event::LOOKBACK_ROWS`] newest rows before it (R476-B3).
+    /// The parts of each gap of `gaps`, in order, each named by what happened in it ([`event::GapCauses::parts`] with
+    /// `slack`, [`crate::query::QueryResult::gap_slack`]), from the events within `slack.window_us` of the gaps and
+    /// the last recording change before the first gap's window (whether recording was stopped then), looked for among
+    /// the [`event::LOOKBACK_ROWS`] newest rows before it (R476-B3).
     ///
     /// The events are read once for every range asked so far (P-F14 of the 0.2.4 audit): the series of one
     /// request ask for ranges that differ only by their first and last gap, and each call read the event table
-    /// twice. A call whose gaps lie within the range already read reads nothing; another one reads the range
-    /// that covers both. More events than a gap's own change no cause: a cause depends on the events inside its
-    /// gap, on the disk-full episodes that overlap it and on the last recording change at or before its start.
-    pub fn gap_causes(&self, gaps: &[Gap]) -> Result<Vec<GapCause>, ViewError> {
+    /// twice. A call whose gaps' windows lie within the range already read reads nothing; another one reads the
+    /// range that covers both. More events than a gap's own window change no part: a part depends on the events
+    /// within the window, on the disk-full episodes that overlap it and on the last recording change at or before
+    /// its start.
+    pub fn gap_parts(&self, gaps: &[Gap], slack: GapSlack) -> Result<Vec<GapPart>, ViewError> {
+        let reach = slack.window_us.max(0);
         let (Some(from), Some(to)) = (
             gaps.iter().map(|g| g.from).min(),
             gaps.iter().map(|g| g.to).max(),
         ) else {
             return Ok(Vec::new());
         };
+        // The gaps' windows.
+        let from = Timestamp::from_micros(from.micros().saturating_sub(reach));
+        let to = Timestamp::from_micros(to.micros().saturating_add(reach));
         let mut kept = self.gap_events.borrow_mut();
         let read = match kept.take() {
             Some(read) if read.from <= from && to <= read.to => read,
@@ -460,21 +466,25 @@ impl StoreView {
                 #[cfg(test)]
                 self.gap_reads.set(self.gap_reads.get() + 1);
                 let (from, to) = previous.map_or((from, to), |r| (r.from.min(from), r.to.max(to)));
-                // R476-B3: among the newest rows before the first gap, not every older row.
+                // R476-B3: among the newest rows before the first window, not every older row.
                 let mut events: Vec<Event> =
                     event::last_recording_change_within(&self.conn, from, event::LOOKBACK_ROWS)?
                         .into_iter()
                         .collect();
                 events.extend(self.events(from, to)?);
-                GapEvents { from, to, events }
+                GapEvents {
+                    from,
+                    to,
+                    causes: GapCauses::new(&events),
+                }
             }
         };
-        let causes = gaps
+        let parts = gaps
             .iter()
-            .map(|g| event::gap_cause(&read.events, g.from, g.to))
+            .flat_map(|g| read.causes.parts(g.from, g.to, slack))
             .collect();
         *kept = Some(read);
-        Ok(causes)
+        Ok(parts)
     }
 
     /// The episodes overlapping `[from, to)` ([`crate::labels::episodes`]).
@@ -709,7 +719,8 @@ impl StoreView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{BASE, HOUR, SECOND, fixture, frame, ts};
+    use crate::event::GapCause;
+    use crate::testutil::{BASE, HOUR, SECOND, desc, fixture, frame, ts};
     use crate::writer::StagePolicy;
     use perfy_model::frame::{GroupId, SampleFlags};
     use perfy_testkit::TestDir;
@@ -869,6 +880,15 @@ mod tests {
         assert_eq!(view.skipped_stage_rows().expect("replay"), 1);
     }
 
+    /// The causes of the parts of `result`'s gaps, with its slack.
+    fn causes(view: &StoreView, result: &QueryResult) -> Vec<GapCause> {
+        view.gap_parts(&result.gaps, result.gap_slack())
+            .expect("parts")
+            .into_iter()
+            .map(|p| p.cause)
+            .collect()
+    }
+
     /// A gap with a Suspend and a Resume record is a suspend gap; a gap without a record is unexplained.
     #[test]
     fn gaps_are_labelled_from_the_lifecycle_events() {
@@ -903,7 +923,7 @@ mod tests {
             .expect("query");
         assert_eq!(result.gaps.len(), 2, "{:?}", result.gaps);
         assert_eq!(
-            view.gap_causes(&result.gaps).expect("causes"),
+            causes(&view, &result),
             [GapCause::Suspend, GapCause::Unknown]
         );
         assert_eq!(
@@ -912,7 +932,235 @@ mod tests {
                 .len(),
             2
         );
-        assert!(view.gap_causes(&[]).expect("none").is_empty());
+        assert!(
+            view.gap_parts(&[], GapSlack::default())
+                .expect("none")
+                .is_empty()
+        );
+    }
+
+    /// Item 311: a hole of 20 minutes in one series around a sleep of a minute is, on the minute tier, no data, the
+    /// sleep and no data; the other series' gap there, whose Suspend and Resume lie in the partly filled minutes
+    /// beside it, is the sleep (it was no data); on the raw tier, where a gap is the group's missing ticks, the sleep
+    /// is one part with the ticks around it. The hour tier:
+    /// [`a_hole_around_a_sleep_is_split_at_the_sleep_on_the_hour_tier`].
+    #[test]
+    fn a_hole_around_a_sleep_is_split_at_the_sleep_on_the_minute_and_raw_tiers() {
+        let dir = TestDir::new("view-gap-parts");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let (holed, whole) = (series[&G1][0], series[&G1][1]);
+        let minute = 60 * SECOND;
+        // Asleep from 14:55 to 16:02: the last tick before at 14:50, the first after at 16:10. No sample of the
+        // first series from 5:00 to 25:00.
+        let (suspended, resumed) = (14 * minute + 55 * SECOND, 16 * minute + 2 * SECOND);
+        for i in 0..1_800 {
+            let t = i * SECOND;
+            if t > 14 * minute + 50 * SECOND && t < 16 * minute + 10 * SECOND {
+                continue;
+            }
+            let both = [
+                (holed, Some(1.0), SampleFlags::NONE),
+                (whole, Some(1.0), SampleFlags::NONE),
+            ];
+            let samples = if (5 * minute..25 * minute).contains(&t) {
+                &both[1..]
+            } else {
+                &both[..]
+            };
+            w.accept(&frame(G1, BASE + t, samples)).expect("accept");
+        }
+        w.record(Event::Suspend {
+            ts: ts(BASE + suspended),
+        });
+        w.record(Event::Resume {
+            ts: ts(BASE + resumed),
+            suspended_at: Some(ts(BASE + suspended)),
+            assumed: false,
+        });
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        // 1 800 ticks in 10 columns: more than 50 per column, so minute buckets; 600 in 100 columns: raw.
+        let half_hour = (0, 30 * minute);
+        assert_eq!(
+            [
+                tier_parts(&view, holed, half_hour, 10),
+                tier_parts(&view, whole, half_hour, 10),
+                tier_parts(&view, holed, (10 * minute, 20 * minute), 100)
+            ],
+            [
+                (
+                    query::Tier::L1,
+                    vec![
+                        (5 * minute, suspended, GapCause::Unknown),
+                        (suspended, resumed, GapCause::Suspend),
+                        (resumed, 25 * minute, GapCause::Unknown)
+                    ]
+                ),
+                (
+                    query::Tier::L1,
+                    vec![(15 * minute, 16 * minute, GapCause::Suspend)]
+                ),
+                (
+                    query::Tier::Raw,
+                    vec![(
+                        14 * minute + 50 * SECOND,
+                        16 * minute + 10 * SECOND,
+                        GapCause::Suspend
+                    )]
+                )
+            ]
+        );
+    }
+
+    /// The tier of `series`' answer over `[from, to)` (µs after [`BASE`]) in `px` columns, and the parts of its gaps
+    /// with the answer's slack (µs after [`BASE`]).
+    fn tier_parts(
+        view: &StoreView,
+        series: SeriesId,
+        (from, to): (i64, i64),
+        px: u32,
+    ) -> (query::Tier, Vec<(i64, i64, GapCause)>) {
+        let r = view
+            .query_series(series, ts(BASE + from), ts(BASE + to), px)
+            .expect("query");
+        let parts = view
+            .gap_parts(&r.gaps, r.gap_slack())
+            .expect("parts")
+            .into_iter()
+            .map(|p| (p.from.micros() - BASE, p.to.micros() - BASE, p.cause))
+            .collect();
+        (r.tier, parts)
+    }
+
+    /// Item 311, a group of a 60 s period. On the hour tier, a hole of 2 hours in one series around a sleep of 10 s is
+    /// no data, the sleep and no data: a series' own time without data joins a sleep within the join (2.5 periods, at
+    /// least a minute), not within the hour of a bucket, which named the 2 hours a sleep; and the empty hour inside a
+    /// sleep from 01:20 to 03:50, whose Suspend and Resume lie 40 and 50 minutes from it, is the sleep: the window
+    /// reaches a bucket. On the raw tier, the 70 s from a Resume to the group's first tick join the sleep: more than a
+    /// minute, within 2.5 periods.
+    #[test]
+    fn a_hole_around_a_sleep_is_split_at_the_sleep_on_the_hour_tier() {
+        let dir = TestDir::new("view-gap-parts-hour");
+        let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+        let minute = 60 * SECOND;
+        let slow = GroupId(4);
+        w.register_group(slow, "g4", minute).expect("group");
+        let [holed, whole] = ["g4.s0", "g4.s1"].map(|m| {
+            w.register_series(&desc(m, 1.0), slow, ts(BASE))
+                .expect("series")
+        });
+        // Asleep from 01:20:30 to 03:48:50 (the last tick at 01:20, the first after it at 03:50) and from 04:59:50 to
+        // 05:00; no sample of the first series from 04:00 to 06:00.
+        let (asleep, awake) = (
+            HOUR + 20 * minute + 30 * SECOND,
+            3 * HOUR + 48 * minute + 50 * SECOND,
+        );
+        let (nap, woke) = (5 * HOUR - 10 * SECOND, 5 * HOUR);
+        for i in 0..420 {
+            let t = i * minute;
+            if t > asleep && t < 3 * HOUR + 50 * minute {
+                continue;
+            }
+            let both = [
+                (holed, Some(1.0), SampleFlags::NONE),
+                (whole, Some(1.0), SampleFlags::NONE),
+            ];
+            let samples = if (4 * HOUR..6 * HOUR).contains(&t) {
+                &both[1..]
+            } else {
+                &both[..]
+            };
+            w.accept(&frame(slow, BASE + t, samples)).expect("accept");
+        }
+        for (suspended, resumed) in [(asleep, awake), (nap, woke)] {
+            w.record(Event::Suspend {
+                ts: ts(BASE + suspended),
+            });
+            w.record(Event::Resume {
+                ts: ts(BASE + resumed),
+                suspended_at: Some(ts(BASE + suspended)),
+                assumed: false,
+            });
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        // 420 ticks in 2 columns: more than 50 minutes per column, so hour buckets; 210 in 100 columns: raw.
+        let seven_hours = (0, 7 * HOUR);
+        assert_eq!(
+            [
+                tier_parts(&view, holed, seven_hours, 2),
+                tier_parts(&view, whole, seven_hours, 2),
+                tier_parts(&view, whole, (HOUR, 4 * HOUR + 30 * minute), 100)
+            ],
+            [
+                (
+                    query::Tier::L2,
+                    vec![
+                        (2 * HOUR, 3 * HOUR, GapCause::Suspend),
+                        (4 * HOUR, nap, GapCause::Unknown),
+                        (nap, woke, GapCause::Suspend),
+                        (woke, 6 * HOUR, GapCause::Unknown)
+                    ]
+                ),
+                (
+                    query::Tier::L2,
+                    vec![(2 * HOUR, 3 * HOUR, GapCause::Suspend)]
+                ),
+                (
+                    query::Tier::Raw,
+                    vec![(
+                        HOUR + 20 * minute,
+                        3 * HOUR + 50 * minute,
+                        GapCause::Suspend
+                    )]
+                )
+            ]
+        );
+    }
+
+    /// Item 311: on the raw tier of a 1 s group, the time from a Resume to the group's first tick joins the sleep up
+    /// to a minute ([`query::MIN_GAP_SLACK_US`]): 50 s do, 70 s are a part of their own, no data.
+    #[test]
+    fn the_time_from_a_resume_to_the_first_tick_joins_the_sleep_up_to_a_minute() {
+        let dir = TestDir::new("view-gap-join");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        // (Suspend, Resume, first tick after it), seconds.
+        let sleeps = [(100, 200, 250), (400, 500, 570)];
+        for i in 0..700 {
+            if sleeps.iter().any(|&(a, _, first)| i > a && i < first) {
+                continue;
+            }
+            w.accept(&frame(
+                G1,
+                BASE + i * SECOND,
+                &[(s, Some(1.0), SampleFlags::NONE)],
+            ))
+            .expect("accept");
+        }
+        for (suspended, resumed, _) in sleeps {
+            w.record(Event::Suspend {
+                ts: ts(BASE + suspended * SECOND),
+            });
+            w.record(Event::Resume {
+                ts: ts(BASE + resumed * SECOND),
+                suspended_at: Some(ts(BASE + suspended * SECOND)),
+                assumed: false,
+            });
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        assert_eq!(
+            tier_parts(&view, s, (0, 700 * SECOND), 70),
+            (
+                query::Tier::Raw,
+                vec![
+                    (100 * SECOND, 250 * SECOND, GapCause::Suspend),
+                    (400 * SECOND, 500 * SECOND, GapCause::Suspend),
+                    (500 * SECOND, 570 * SECOND, GapCause::Unknown)
+                ]
+            )
+        );
     }
 
     /// P-F14 of the 0.2.4 audit: a view reads the events of its gaps once per range. A stop of recording, a
@@ -960,10 +1208,17 @@ mod tests {
         w.stage().expect("flush");
         let path = dir.join("perfy.db");
         let view = StoreView::open(&path).expect("view");
-        let gaps = view
+        let result = view
             .query_series(s, ts(BASE), ts(BASE + 310 * SECOND), 31)
-            .expect("query")
-            .gaps;
+            .expect("query");
+        let (gaps, slack) = (&result.gaps, result.gap_slack());
+        let cause_of = |view: &StoreView, gaps: &[Gap]| -> Vec<GapCause> {
+            view.gap_parts(gaps, slack)
+                .expect("parts")
+                .into_iter()
+                .map(|p| p.cause)
+                .collect()
+        };
         let expected = [
             GapCause::RecordingStopped,
             GapCause::Suspend,
@@ -973,7 +1228,7 @@ mod tests {
         // A new view per gap: the cause of each gap read on its own.
         for (gap, cause) in gaps.iter().zip(expected) {
             let alone = StoreView::open(&path).expect("view");
-            assert_eq!(alone.gap_causes(&[*gap]).expect("cause"), [cause]);
+            assert_eq!(cause_of(&alone, &[*gap]), [cause]);
         }
         // One view, the middle gap first; (gaps asked, reads of the events so far).
         let asks: [(&[usize], u32); 6] = [
@@ -987,11 +1242,7 @@ mod tests {
         for (asked, reads) in asks {
             let these: Vec<Gap> = asked.iter().map(|i| gaps[*i]).collect();
             let causes: Vec<GapCause> = asked.iter().map(|i| expected[*i]).collect();
-            assert_eq!(
-                view.gap_causes(&these).expect("causes"),
-                causes,
-                "{asked:?}"
-            );
+            assert_eq!(cause_of(&view, &these), causes, "{asked:?}");
             assert_eq!(view.gap_reads.get(), reads, "{asked:?}");
         }
     }
@@ -1031,10 +1282,7 @@ mod tests {
             .query_series(s, ts(BASE), ts(BASE + 910 * SECOND), 91)
             .expect("query");
         assert_eq!(
-            (
-                view.gap_causes(&while_stopped.gaps).expect("causes"),
-                view.gap_causes(&around.gaps).expect("causes")
-            ),
+            (causes(&view, &while_stopped), causes(&view, &around)),
             (
                 vec![GapCause::RecordingStopped],
                 vec![GapCause::RecordingStopped, GapCause::Unknown]

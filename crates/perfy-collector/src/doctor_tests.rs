@@ -7,6 +7,7 @@ use perfy_model::identity::{EntityKey, SeriesId};
 use perfy_model::inventory::Item;
 use perfy_model::metrics;
 use perfy_store::db::{Access, open};
+use perfy_store::event::GapCause;
 use perfy_store::writer::{StagePolicy, Writer};
 use perfy_testkit::TestDir;
 
@@ -433,7 +434,7 @@ fn a_healthy_fixture_has_no_problem_and_the_command_succeeds() {
         "{mean} {p95}"
     );
     assert_eq!(r.gaps.1, 1, "the suspend gap");
-    assert_eq!(r.gaps.0[0].1, GapCause::Suspend);
+    assert_eq!(r.gaps.0[0].cause, GapCause::Suspend);
 }
 
 /// R28b-F02: the doctor lists the host's recorded exits with their parts, and a cause the host stays up

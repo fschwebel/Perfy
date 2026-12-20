@@ -8,7 +8,7 @@ use super::HistoryData;
 use crate::ui::model::SeriesInfo;
 use eframe::egui;
 use perfy_model::time::Timestamp;
-use perfy_wire::ui::{GapReason, SeriesEnvelope};
+use perfy_wire::ui::{Gap, GapReason, SeriesEnvelope};
 
 /// How a gap cause is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +36,17 @@ pub fn gap_pattern(reason: GapReason) -> GapPattern {
     }
 }
 
+/// The causes by [`rank`], lowest first.
+const BY_RANK: [GapReason; 7] = [
+    GapReason::Unknown,
+    GapReason::TimeStep,
+    GapReason::Suspend,
+    GapReason::ServiceStopped,
+    GapReason::RecordingStopped,
+    GapReason::DiskFull,
+    GapReason::Crash,
+];
+
 /// Which cause names an interval where gaps of several causes overlap: the most specific one.
 fn rank(reason: GapReason) -> u8 {
     match reason {
@@ -52,6 +63,15 @@ fn rank(reason: GapReason) -> u8 {
 
 /// A gap interval in microseconds since 1970: from, to and cause.
 pub type Interval = (i64, i64, GapReason);
+
+/// The gap of `gaps` that holds `t` (`from <= t < to`): where several do, the one of the most specific cause, as the
+/// shading names their common time ([`merge`]), then the shortest (item 311: the store sends a series' gaps in parts
+/// that do not overlap, but a gap of several series, or of an older service, may hold another).
+pub fn at<'a>(gaps: impl IntoIterator<Item = &'a Gap>, t: Timestamp) -> Option<&'a Gap> {
+    gaps.into_iter()
+        .filter(|g| g.from <= t && t < g.to)
+        .max_by_key(|g| (rank(g.reason), std::cmp::Reverse(g.to.micros_since(g.from))))
+}
 
 /// The intervals of `env` without data in an answer from `from` to `to`, sorted and merged: its gaps, and the span
 /// before its first column when no gap covers it (a reply need not report the span before a series' first sample).
@@ -78,25 +98,70 @@ fn first_sample(env: &SeriesEnvelope, data: &HistoryData) -> Option<i64> {
     Some(i64::try_from(start).unwrap_or(data.from.micros()))
 }
 
-/// Sorts intervals and merges the overlapping and adjacent ones; a merged interval keeps the highest-ranked cause.
-fn merge(mut v: Vec<Interval>) -> Vec<Interval> {
-    v.sort_by_key(|i| (i.0, i.1));
-    let mut out: Vec<Interval> = Vec::with_capacity(v.len());
-    for (a, b, r) in v {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => {
-                last.1 = last.1.max(b);
-                if rank(r) > rank(last.2) {
-                    last.2 = r;
-                }
-            }
-            _ => out.push((a, b, r)),
+/// Appends `piece` to `out`, joined to the last interval when it continues it with the same cause.
+fn push_joined(out: &mut Vec<Interval>, piece: Interval) {
+    match out.last_mut() {
+        Some(last) if last.1 == piece.0 && last.2 == piece.2 && piece.0 < piece.1 => {
+            last.1 = piece.1;
         }
+        _ => out.push(piece),
+    }
+}
+
+/// Sorts intervals and makes them disjoint: where several overlap, the piece takes the highest-ranked cause; pieces
+/// of one cause that touch are joined, and pieces of different causes stay apart, so that a gap the collector sends in
+/// parts (no data, a sleep inside it, no data: item 311) keeps each part's cause. An instant (a clock change) stays
+/// only outside every interval; an interval that ends before it starts is dropped.
+fn merge(v: Vec<Interval>) -> Vec<Interval> {
+    // The ends of the intervals: position, whether one starts there, the rank of its cause.
+    let mut ends: Vec<(i64, bool, u8)> = Vec::with_capacity(v.len().saturating_mul(2));
+    let mut instants: Vec<Interval> = Vec::new();
+    for (a, b, r) in v {
+        match a.cmp(&b) {
+            std::cmp::Ordering::Less => {
+                ends.push((a, true, rank(r)));
+                ends.push((b, false, rank(r)));
+            }
+            std::cmp::Ordering::Equal => instants.push((a, b, r)),
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+    ends.sort_unstable_by_key(|e| e.0);
+    // The intervals over the current piece, per rank.
+    let mut over = [0usize; BY_RANK.len()];
+    let mut out: Vec<Interval> = Vec::with_capacity(ends.len() / 2);
+    let mut at: Option<i64> = None;
+    for (x, starts, r) in ends {
+        let top = over
+            .iter()
+            .rposition(|n| *n > 0)
+            .and_then(|i| BY_RANK.get(i));
+        if let (Some(a), Some(top)) = (at, top)
+            && a < x
+        {
+            push_joined(&mut out, (a, x, *top));
+        }
+        if let Some(n) = over.get_mut(usize::from(r)) {
+            *n = if starts {
+                n.saturating_add(1)
+            } else {
+                n.saturating_sub(1)
+            };
+        }
+        at = Some(x);
+    }
+    let inside = |t: i64| out.iter().any(|&(a, b, _)| a <= t && t <= b);
+    let alone: Vec<Interval> = instants.into_iter().filter(|i| !inside(i.0)).collect();
+    if !alone.is_empty() {
+        out.extend(alone);
+        out.sort_by_key(|i| (i.0, i.1));
+        out.dedup();
     }
     out
 }
 
-/// The intersection of two sorted, merged lists, in one pass; a piece keeps the higher-ranked cause of the two.
+/// The intersection of two sorted, merged lists, in one pass; a piece keeps the higher-ranked cause of the two, and
+/// touching pieces of one cause are joined.
 fn intersect(x: &[Interval], y: &[Interval]) -> Vec<Interval> {
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
@@ -104,7 +169,7 @@ fn intersect(x: &[Interval], y: &[Interval]) -> Vec<Interval> {
         let (a, b) = (xi.0.max(yj.0), xi.1.min(yj.1));
         if a < b || (a == b && xi.0 == xi.1 && yj.0 == yj.1) {
             let r = if rank(yj.2) > rank(xi.2) { yj.2 } else { xi.2 };
-            out.push((a, b, r));
+            push_joined(&mut out, (a, b, r));
         }
         if xi.1 < yj.1 {
             i += 1;
@@ -180,10 +245,10 @@ pub fn page_lacking<'a>(
 /// data, each piece named by the most specific cause they report for it, with the time from the answer's start to
 /// their first sample ([`page_lacking`]). A sleep, a stop of recording, a full disk or a clock change leaves every
 /// witness without data, so it is in what they share. A hole of one of them alone, a provider that failed for a while,
-/// is not the collector's, whatever its cause (BC-2974): the store names a series' gap after any event inside it, so
-/// that a witness without a sample over a week with one sleep, or a hole of the Load of three hours around a sleep of
-/// 10 s, reads as a sleep over its whole length. When none of them has a sample, the gaps they all report, else the
-/// whole answer without data.
+/// is not the collector's, whatever its cause (BC-2974): a service before item 311 named a series' gap after any event
+/// inside it, so that a witness without a sample over a week with one sleep, or a hole of the Load of three hours
+/// around a sleep of 10 s, read as a sleep over its whole length; since item 311 the store sends such a gap in parts,
+/// the sleep apart. When none of them has a sample, the gaps they all report, else the whole answer without data.
 pub fn collector_lacking(data: &HistoryData) -> Vec<Interval> {
     if data.envelopes.values().any(|e| !e.columns.is_empty()) {
         return page_lacking([data], data.from);
@@ -296,12 +361,13 @@ fn leading(
         .filter_map(|e| first_sample(e, data))
         .min()?;
     let from = data.from.micros();
-    let covered = page
-        .iter()
-        .filter(|(a, b, _)| *a <= from && from < *b)
-        .map(|(_, b, _)| *b)
-        .max()
-        .unwrap_or(from);
+    // Through the page's gaps that follow each other from the start (the parts of one gap touch, item 311).
+    let covered = page.iter().fold(
+        from,
+        |at, &(a, b, _)| {
+            if a <= at && at < b { b } else { at }
+        },
+    );
     let column = data.to.micros_since(data.from) / i64::from(data.px.max(1));
     (first.saturating_sub(covered) > column.max(INSIDE_US)).then_some((covered, first))
 }
@@ -691,9 +757,10 @@ mod tests {
     }
 
     /// Item 296 (BC-2974): a witness without a sample in the answer is left out, whatever the gap the store answers for
-    /// it: one gap over the whole range, named after any event in it. The memory without a sample while the Load and
-    /// the collector's working set sample is no gap of the collector's. Before, a gap of the collector's causes
-    /// reported by any witness was the page's, and a week with a sleep of 10 s read "1 sleep (7 d 00 h)".
+    /// it (a service before item 311: one gap over the whole range, named after any event in it). The memory without a
+    /// sample while the Load and the collector's working set sample is no gap of the collector's. Before, a gap of the
+    /// collector's causes reported by any witness was the page's, and a week with a sleep of 10 s read
+    /// "1 sleep (7 d 00 h)".
     #[test]
     fn a_witness_without_samples_is_no_gap_of_the_collector() {
         let mut data = answer(&[
@@ -709,8 +776,9 @@ mod tests {
         assert_eq!(collector_lacking(&data), []);
     }
 
-    /// Item 296 (BC-2974): a hole of the Load of an hour, which the store names after the sleep of 10 s inside it, gives
-    /// the collector that sleep alone, which every witness reports. Before, the hour was the page's sleep.
+    /// Item 296 (BC-2974): a hole of the Load of an hour, which a service before item 311 names after the sleep of 10 s
+    /// inside it, gives the collector that sleep alone, which every witness reports. Before, the hour was the page's
+    /// sleep.
     #[test]
     fn a_long_hole_of_one_witness_leaves_the_collector_the_sleep_they_share() {
         let sleep = gap(1_000, 1_010, GapReason::Suspend);
@@ -777,6 +845,128 @@ mod tests {
         assert_eq!(
             chart_gaps(&refs, &data),
             [(s(20), s(30), GapReason::ServiceStopped)]
+        );
+    }
+
+    /// Item 311: a gap the collector sends in parts that touch (no data, a sleep inside it, no data) keeps each part's
+    /// cause in a series' intervals, in a chart's shading and in its count; before, the parts were joined into one
+    /// sleep over the whole hole.
+    #[test]
+    fn a_gap_sent_in_parts_keeps_each_part_and_its_cause() {
+        let infos = [info(1), info(2)];
+        let refs: Vec<&SeriesInfo> = infos.iter().collect();
+        let parts = vec![
+            gap(10, 20, GapReason::Unknown),
+            gap(20, 30, GapReason::Suspend),
+            gap(30, 40, GapReason::Unknown),
+        ];
+        let data = answer(&[
+            (1, parts.clone()),
+            (2, vec![gap(20, 30, GapReason::Suspend)]),
+        ]);
+        let want = [
+            (s(10), s(20), GapReason::Unknown),
+            (s(20), s(30), GapReason::Suspend),
+            (s(30), s(40), GapReason::Unknown),
+        ];
+        let env = &data.envelopes[&SeriesId(1)];
+        assert_eq!(lacking(env, &data), want);
+        assert_eq!(chart_lacking(&refs, &data, &[]), want);
+        assert_eq!(
+            chart_gaps(&refs, &data),
+            [(s(20), s(30), GapReason::Suspend)]
+        );
+    }
+
+    /// Item 311: where gaps of different causes overlap, the more specific cause names only the overlap: a sleep that
+    /// one series reports a little wider than another's parts (their ticks around it differ) leaves that series' no
+    /// data before and after it; before, every touching or overlapping gap became one sleep.
+    #[test]
+    fn overlapping_gaps_take_the_specific_cause_only_where_they_overlap() {
+        let merged = merge(vec![
+            (s(0), s(100), GapReason::Unknown),
+            (s(100), s(110), GapReason::Suspend),
+            (s(110), s(420), GapReason::Unknown),
+            (s(98), s(112), GapReason::Suspend),
+        ]);
+        assert_eq!(
+            merged,
+            [
+                (s(0), s(98), GapReason::Unknown),
+                (s(98), s(112), GapReason::Suspend),
+                (s(112), s(420), GapReason::Unknown)
+            ]
+        );
+        // Touching intervals of one cause are one; an instant stays only outside the intervals.
+        assert_eq!(
+            merge(vec![
+                (s(5), s(5), GapReason::TimeStep),
+                (s(0), s(10), GapReason::Unknown),
+                (s(10), s(20), GapReason::Unknown),
+                (s(30), s(30), GapReason::TimeStep),
+                (s(50), s(40), GapReason::Unknown),
+            ]),
+            [
+                (s(0), s(20), GapReason::Unknown),
+                (s(30), s(30), GapReason::TimeStep)
+            ]
+        );
+    }
+
+    /// Item 311: the intersection of a series in parts with one that reports the sleep alone is the sleep, once.
+    #[test]
+    fn an_intersection_joins_its_touching_pieces_of_one_cause() {
+        let x = [
+            (s(0), s(10), GapReason::Unknown),
+            (s(10), s(20), GapReason::Suspend),
+        ];
+        assert_eq!(
+            intersect(&x, &[(s(0), s(20), GapReason::Suspend)]),
+            [(s(0), s(20), GapReason::Suspend)]
+        );
+    }
+
+    /// Item 311 (BC-2974): the page's gaps that cover the answer's start in parts (no data, then a sleep) cover it
+    /// together: a chart whose first sample follows them within 5 s has no span of its own before it. Read from the
+    /// first part alone, the covered start ended at the sleep, and the chart counted 2 s of no data after it.
+    #[test]
+    fn the_page_parts_at_the_start_cover_it_together() {
+        let infos = [info(1)];
+        let refs: Vec<&SeriesInfo> = infos.iter().collect();
+        let mut data = answer(&[(1, Vec::new())]);
+        data.envelopes
+            .get_mut(&SeriesId(1))
+            .expect("series 1")
+            .columns[0]
+            .index = 22;
+        let page = [
+            (0, s(10), GapReason::Unknown),
+            (s(10), s(20), GapReason::Suspend),
+        ];
+        assert_eq!(chart_lacking(&refs, &data, &page), page);
+    }
+
+    /// Item 311: the gap at a time is the one that holds it, the most specific cause first and then the shortest, as
+    /// the shading names overlapping gaps; a gap does not hold its end. Before, the first gap that held it in the list.
+    #[test]
+    fn the_gap_at_a_time_is_the_most_specific_that_holds_it() {
+        let hole = gap(0, 60, GapReason::Unknown);
+        let parts = [
+            gap(0, 25, GapReason::Unknown),
+            gap(25, 30, GapReason::Suspend),
+            gap(30, 60, GapReason::Unknown),
+        ];
+        let all: Vec<Gap> = std::iter::once(hole).chain(parts).collect();
+        let at_s = |x: i64| at(&all, Timestamp::from_micros(s(x))).copied();
+        assert_eq!(
+            [at_s(10), at_s(27), at_s(30), at_s(59), at_s(60)],
+            [
+                Some(parts[0]),
+                Some(parts[1]),
+                Some(parts[2]),
+                Some(parts[2]),
+                None
+            ]
         );
     }
 

@@ -11,6 +11,7 @@ use perfy_model::status::SourceStatus;
 use perfy_model::time::{Clock, Timestamp};
 use perfy_model::units::{Resolution, Unit};
 use perfy_store::catalogue::SeriesEntry;
+use perfy_store::event::{GapCause, GapPart};
 use perfy_store::query::Tier as StoreTier;
 use perfy_store::shared_open::SharedOpenBlock;
 use perfy_store::view::StoreView;
@@ -1097,12 +1098,10 @@ pub fn query_coverage(
         if (t as u8) > (tier as u8) {
             tier = t;
         }
-        // H3-06 (BC-1054): a series with more gaps than the wire carries gets them merged, never a refusal of the
-        // whole chart.
-        let gaps = merge_gaps(&r.gaps, MAX_GAPS);
-        // S6 (#88): each gap with its cause from the stored events (recording stopped, suspend, disk full, clock
-        // step); a cause that cannot be read is Unknown, never a refusal of the chart.
-        let reasons = gap_reasons(&view, &gaps);
+        // S6 (#88), item 311: each gap in parts, each with its cause from the stored events (recording stopped,
+        // suspend, disk full, clock step); H3-06 (BC-1054): a series with more parts than the wire carries gets them
+        // merged, never a refusal of the chart.
+        let gaps = merge_gaps(&gap_parts(&view, &r), MAX_GAPS);
         let period_us = u64::try_from(r.period_us)
             .unwrap_or(1)
             .clamp(1, MAX_PERIOD_US);
@@ -1131,11 +1130,10 @@ pub fn query_coverage(
                 .collect(),
             gaps: gaps
                 .iter()
-                .zip(reasons)
-                .map(|(g, reason)| Gap {
+                .map(|g| Gap {
                     from: g.from,
                     to: g.to,
-                    reason,
+                    reason: gap_reason(g.cause),
                 })
                 .collect(),
         });
@@ -1145,8 +1143,7 @@ pub fn query_coverage(
 
 /// The wire reason of a stored gap cause (`ServiceStopped` and `Crash` are not told apart from `Unknown` by the
 /// store's events).
-pub(crate) fn gap_reason(cause: perfy_store::event::GapCause) -> GapReason {
-    use perfy_store::event::GapCause;
+pub(crate) fn gap_reason(cause: GapCause) -> GapReason {
     match cause {
         GapCause::RecordingStopped => GapReason::RecordingStopped,
         GapCause::Suspend => GapReason::Suspend,
@@ -1156,23 +1153,28 @@ pub(crate) fn gap_reason(cause: perfy_store::event::GapCause) -> GapReason {
     }
 }
 
-/// The reason of each of `gaps` from the store's events ([`StoreView::gap_causes`]); all `Unknown` when the
-/// events cannot be read.
-fn gap_reasons(view: &StoreView, gaps: &[perfy_store::query::Gap]) -> Vec<GapReason> {
-    match view.gap_causes(gaps) {
-        Ok(causes) if causes.len() == gaps.len() => causes.into_iter().map(gap_reason).collect(),
-        _ => vec![GapReason::Unknown; gaps.len()],
-    }
+/// The parts of `r`'s gaps, each named by what happened in it ([`StoreView::gap_parts`], item 311); when the events
+/// cannot be read, each gap whole as `Unknown`.
+pub(crate) fn gap_parts(view: &StoreView, r: &perfy_store::query::QueryResult) -> Vec<GapPart> {
+    view.gap_parts(&r.gaps, r.gap_slack()).unwrap_or_else(|_| {
+        r.gaps
+            .iter()
+            .map(|g| GapPart {
+                from: g.from,
+                to: g.to,
+                cause: GapCause::Unknown,
+            })
+            .collect()
+    })
 }
 
 /// H3-06 (BC-1054): `gaps` (in time order, not overlapping) as at most `max` gaps. Over the cap, the gaps around
 /// the shortest stretches of data are joined (ties: the earlier stretch first), so every missing second stays
 /// inside a gap: a chart over a year of daily sleeps shows the short stretches of data between close gaps as
-/// missing, never a missing stretch as data. `max` of 0 gives no gap.
-pub(crate) fn merge_gaps(
-    gaps: &[perfy_store::query::Gap],
-    max: usize,
-) -> Vec<perfy_store::query::Gap> {
+/// missing, never a missing stretch as data. The parts of one gap touch (no data between them, item 311), so they
+/// are joined first. A joined gap takes the highest-priority cause of the gaps it joins
+/// ([`GapCause::priority`]). `max` of 0 gives no gap.
+pub(crate) fn merge_gaps(gaps: &[GapPart], max: usize) -> Vec<GapPart> {
     if gaps.len() <= max {
         return gaps.to_vec();
     }
@@ -1195,11 +1197,16 @@ pub(crate) fn merge_gaps(
             *j = true;
         }
     }
-    let mut out: Vec<perfy_store::query::Gap> = Vec::with_capacity(max);
+    let mut out: Vec<GapPart> = Vec::with_capacity(max);
     let mut joining = false;
     for (g, joined) in gaps.iter().zip(&join) {
         match out.last_mut() {
-            Some(last) if joining => last.to = g.to,
+            Some(last) if joining => {
+                last.to = g.to;
+                if g.cause.priority() > last.cause.priority() {
+                    last.cause = g.cause;
+                }
+            }
             _ => out.push(*g),
         }
         joining = *joined;
@@ -1368,11 +1375,52 @@ o\such\perfy.db",
         assert_eq!(f32_of(0.5), 0.5);
     }
 
-    fn gap(from: i64, to: i64) -> perfy_store::query::Gap {
-        perfy_store::query::Gap {
+    fn part(from: i64, to: i64, cause: GapCause) -> GapPart {
+        GapPart {
             from: perfy_model::time::Timestamp::from_secs(from),
             to: perfy_model::time::Timestamp::from_secs(to),
+            cause,
         }
+    }
+
+    fn gap(from: i64, to: i64) -> GapPart {
+        part(from, to, GapCause::Unknown)
+    }
+
+    /// Item 311: over the cap, the parts of one gap (they touch) are joined before any stretch of data, with the
+    /// highest-priority cause of the parts joined: a sleep inside no data names the joined gap.
+    #[test]
+    fn the_parts_of_a_gap_are_joined_first_over_the_cap() {
+        use GapCause::{RecordingStopped, Suspend, Unknown};
+        let parts = [
+            part(0, 5, Unknown),
+            part(5, 8, Suspend),
+            part(8, 10, Unknown),
+            part(20, 30, RecordingStopped),
+            part(32, 40, Unknown),
+        ];
+        assert_eq!(merge_gaps(&parts, 5), parts.to_vec());
+        assert_eq!(
+            merge_gaps(&parts, 4),
+            [
+                part(0, 8, Suspend),
+                part(8, 10, Unknown),
+                part(20, 30, RecordingStopped),
+                part(32, 40, Unknown)
+            ]
+        );
+        assert_eq!(
+            merge_gaps(&parts, 3),
+            [
+                part(0, 10, Suspend),
+                part(20, 30, RecordingStopped),
+                part(32, 40, Unknown)
+            ]
+        );
+        assert_eq!(
+            merge_gaps(&parts, 2),
+            [part(0, 10, Suspend), part(20, 40, RecordingStopped)]
+        );
     }
 
     /// H3-06 (BC-1054): over the cap, the gaps around the shortest stretches of data are joined; within the cap
@@ -1391,32 +1439,59 @@ o\such\perfy.db",
         assert_eq!(merge_gaps(&gaps, 0), Vec::new());
     }
 
-    /// H3-06: 5000 gaps with random stretches become at most the cap, in order, without overlap, and every
-    /// original gap lies inside one of them (seeded, `perfy_testkit::check`).
+    /// H3-06, item 311: 5000 gaps and parts of gaps (a third of them touch the one before) with random stretches and
+    /// causes become at most the cap, in order, without overlap; every original lies inside one of them, which has
+    /// the highest-priority cause of those inside it (seeded, `perfy_testkit::check`).
     #[test]
     fn merged_gaps_cover_every_missing_second_within_the_cap() {
+        let causes = [
+            GapCause::Unknown,
+            GapCause::ClockStep,
+            GapCause::DiskFull,
+            GapCause::Suspend,
+            GapCause::RecordingStopped,
+        ];
         perfy_testkit::check("merge-gaps", 16, |rng, case| {
             let mut gaps = Vec::new();
             let mut t = 0i64;
             for _ in 0..5000 {
-                t += rng.range_i64(1, 100);
+                if !rng.chance(0.33) {
+                    t += rng.range_i64(1, 100);
+                }
                 let end = t + rng.range_i64(1, 100);
-                gaps.push(gap(t, end));
+                let cause = causes[rng.below(causes.len() as u64) as usize];
+                gaps.push(part(t, end, cause));
                 t = end;
             }
             let merged = merge_gaps(&gaps, MAX_GAPS);
-            let ordered = merged.windows(2).all(|w| match w {
-                [a, b] => a.to < b.from,
-                _ => true,
-            });
-            let covered = gaps
+            let ordered = merged.iter().all(|m| m.from < m.to)
+                && merged.windows(2).all(|w| match w {
+                    [a, b] => a.to <= b.from,
+                    _ => true,
+                });
+            // Each original inside a merged gap, in one walk; the highest priority inside each merged gap.
+            let (mut covered, mut i) = (true, 0);
+            let mut highest = vec![0u8; merged.len()];
+            for g in &gaps {
+                while merged.get(i).is_some_and(|m| m.to < g.to) {
+                    i += 1;
+                }
+                match (merged.get(i), highest.get_mut(i)) {
+                    (Some(m), Some(h)) if m.from <= g.from && g.to <= m.to => {
+                        *h = (*h).max(g.cause.priority());
+                    }
+                    _ => covered = false,
+                }
+            }
+            let named = merged
                 .iter()
-                .all(|g| merged.iter().any(|m| m.from <= g.from && g.to <= m.to));
-            if merged.len() == MAX_GAPS && ordered && covered {
+                .zip(&highest)
+                .all(|(m, h)| m.cause.priority() == *h);
+            if merged.len() == MAX_GAPS && ordered && covered && named {
                 Ok(())
             } else {
                 Err(format!(
-                    "case {case}: {} gaps, ordered {ordered}, covered {covered}",
+                    "case {case}: {} gaps, ordered {ordered}, covered {covered}, named {named}",
                     merged.len()
                 ))
             }

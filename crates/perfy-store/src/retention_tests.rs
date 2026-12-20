@@ -482,16 +482,29 @@ fn the_recording_change_in_force_survives_the_history_pass() {
         from: ts(BASE + 395 * DAY + 12 * HOUR),
         to: ts(BASE + 396 * DAY + 12 * HOUR),
     };
-    let causes = crate::view::StoreView::open(&dir.join("perfy.db"))
+    let parts = crate::view::StoreView::open(&dir.join("perfy.db"))
         .expect("view")
-        .gap_causes(&[gap])
-        .expect("causes");
+        .gap_parts(
+            &[gap],
+            event::GapSlack {
+                window_us: crate::query::MIN_GAP_SLACK_US,
+                join_us: crate::query::MIN_GAP_SLACK_US,
+            },
+        )
+        .expect("parts");
     assert_eq!(
         (
-            causes,
+            parts,
             event::last_recording_change(w.connection(), ts(TODAY + HOUR)).expect("last")
         ),
-        (vec![event::GapCause::RecordingStopped], Some(stop))
+        (
+            vec![event::GapPart {
+                from: gap.from,
+                to: gap.to,
+                cause: event::GapCause::RecordingStopped
+            }],
+            Some(stop)
+        )
     );
     let again = w.run_daily(ts(TODAY + HOUR), &p).expect("again");
     assert_eq!(again, JobReport::default(), "a second run changes nothing");

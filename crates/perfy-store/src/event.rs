@@ -6,9 +6,9 @@
 //! a small payload of varints (`bytes.rs`), decoded with the same bounds checks as every blob; the event's
 //! `ts` places it on the stored timeline.
 //!
-//! Gap labels (storage.md §5): [`gap_cause`] names why a gap of the timeline has no samples from the events
-//! around it: recording stopped, a suspend, a disk-full episode, a clock step, or nothing known (the collector was
-//! not running).
+//! Gap labels (storage.md §5): [`gap_parts`] cuts a gap of the timeline into parts, each named by what happened in
+//! it from the events around it: recording stopped, a suspend, a disk-full episode, a clock step, or nothing known
+//! (the collector was not running, or a source had no data).
 
 use crate::bytes::{DecodeError, Reader, Writer};
 use perfy_model::frame::GroupId;
@@ -588,20 +588,29 @@ pub(crate) fn load_range_looking_back(
     })
 }
 
-/// Why a gap of the timeline has no samples.
+/// Why a part of a gap of the timeline has no samples ([`gap_parts`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapCause {
-    /// A reader stopped recording (#88): the gap starts while stopped, or a stop lies in it.
+    /// A reader stopped recording (#88): from a stop to the next start.
     RecordingStopped,
-    /// The machine slept: a Suspend or Resume record lies in the gap.
+    /// The machine slept: from a Suspend to its Resume.
     Suspend,
-    /// Commits failed with SQLITE_FULL and frames were dropped.
+    /// Commits failed with SQLITE_FULL and frames were dropped: the episode's time.
     DiskFull,
-    /// The wall clock stepped forward.
+    /// The wall clock stepped forward: the time it skipped.
     ClockStep,
-    /// No record explains it (the collector was not running, or crashed).
+    /// No record explains it (the collector was not running or crashed, or a source had no data).
     Unknown,
 }
+
+/// The causes by [`GapCause::priority`], lowest first.
+const BY_PRIORITY: [GapCause; 5] = [
+    GapCause::Unknown,
+    GapCause::ClockStep,
+    GapCause::DiskFull,
+    GapCause::Suspend,
+    GapCause::RecordingStopped,
+];
 
 impl GapCause {
     pub fn label(self) -> &'static str {
@@ -613,54 +622,308 @@ impl GapCause {
             GapCause::Unknown => "no data",
         }
     }
-}
 
-/// The cause of the gap `[from, to]` (from the last tick before it to the first tick after it) according to
-/// `events`, in this order: recording stopped (the last recording change at or before `from` is a stop, or a stop
-/// lies in the gap; a reader's choice explains the gap before anything that happened during it), a Suspend or
-/// Resume in the gap (or a Resume whose Suspend is in it), a disk-full episode overlapping it, a forward clock step
-/// in it. `events` are in id order and include the last recording change before the gap
-/// ([`last_recording_change`]).
-pub fn gap_cause(events: &[Event], from: Timestamp, to: Timestamp) -> GapCause {
-    let inside = |t: Timestamp| t >= from && t <= to;
-    // The state at `from`: the latest change at or before it (the later row on equal times).
-    let mut state: Option<(Timestamp, bool)> = None;
-    let mut stop_inside = false;
-    for e in events {
-        if let Event::RecordingChange { ts, on, .. } = e {
-            if *ts <= from && state.is_none_or(|(t, _)| *ts >= t) {
-                state = Some((*ts, *on));
-            }
-            stop_inside |= !*on && inside(*ts);
+    /// Which cause names a piece of time that several explain, the highest: a reader's stop of recording explains
+    /// it before anything that happened meanwhile, then a sleep, a full disk and a clock step; 0 for
+    /// [`GapCause::Unknown`].
+    pub fn priority(self) -> u8 {
+        match self {
+            GapCause::Unknown => 0,
+            GapCause::ClockStep => 1,
+            GapCause::DiskFull => 2,
+            GapCause::Suspend => 3,
+            GapCause::RecordingStopped => 4,
         }
     }
-    if stop_inside || state.is_some_and(|(_, on)| !on) {
-        return GapCause::RecordingStopped;
+}
+
+/// A part of a gap and its cause ([`gap_parts`]), with `from < to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapPart {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub cause: GapCause,
+}
+
+/// The two margins of [`GapCauses::parts`], µs ([`crate::query::QueryResult::gap_slack`]). They differ on the hour
+/// tier: its gaps are whole empty hours, so a Suspend may lie up to an hour before a gap, while the time between a
+/// sleep and a series' own samples stays as short as on the other tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GapSlack {
+    /// The events within this of a gap's ends count (the gap's window): the partly filled bucket beside the empty
+    /// buckets of a rollup tier, the ticks around a sleep on the raw tier.
+    pub window_us: i64,
+    /// A piece of a gap that nothing explains, no longer than this and next to an explained one, joins it: the time
+    /// from a series' last sample to a Suspend and from a Resume to its first sample.
+    pub join_us: i64,
+}
+
+/// The parts of the gap `[from, to]` (the last tick before it to the first tick after it, or the empty buckets of a
+/// rollup tier) according to `events` ([`GapCauses::parts`]). `events` are in id order and include the last recording
+/// change at or before the gap's window ([`last_recording_change`]).
+pub fn gap_parts(
+    events: &[Event],
+    from: Timestamp,
+    to: Timestamp,
+    slack: GapSlack,
+) -> Vec<GapPart> {
+    GapCauses::new(events).parts(from, to, slack)
+}
+
+/// A piece of time in µs, `[start, end]`, and the cause that explains it.
+type Span = (i64, i64, GapCause);
+
+/// A suspend or a resume, as [`GapCauses`] keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sleep {
+    Suspend,
+    /// A resume, with the time of the Suspend it follows when the collector saw one.
+    Resume(Option<i64>),
+}
+
+/// The events that explain gaps, kind by kind and sorted by time, so that the parts of each gap
+/// ([`GapCauses::parts`]) cost a few binary searches and a walk over the events near it. Built once for the events of
+/// a read; equal times keep the id order, so the later row comes last.
+#[derive(Debug, Clone, Default)]
+pub struct GapCauses {
+    /// Recording changes: time, and whether recording started.
+    recording: Vec<(i64, bool)>,
+    sleeps: Vec<(i64, Sleep)>,
+    /// Disk-full episodes by start: start, end, and the latest end of this episode and the ones before it.
+    full: Vec<(i64, i64, i64)>,
+    /// Forward clock steps: time after the step, and the step.
+    steps: Vec<(i64, i64)>,
+}
+
+impl GapCauses {
+    /// The causes in `events` (any order of times; equal times in id order).
+    pub fn new(events: &[Event]) -> GapCauses {
+        let mut c = GapCauses::default();
+        for e in events {
+            match e {
+                Event::RecordingChange { ts, on, .. } => c.recording.push((ts.micros(), *on)),
+                Event::Suspend { ts } => c.sleeps.push((ts.micros(), Sleep::Suspend)),
+                Event::Resume {
+                    ts, suspended_at, ..
+                } => c.sleeps.push((
+                    ts.micros(),
+                    Sleep::Resume(suspended_at.map(Timestamp::micros)),
+                )),
+                Event::DiskFull { ts, until, .. } => {
+                    let (a, b) = (ts.micros(), until.micros());
+                    c.full.push((a.min(b), a.max(b), i64::MIN));
+                }
+                Event::TimeStep { ts, delta_us, .. } if *delta_us > 0 => {
+                    c.steps.push((ts.micros(), *delta_us));
+                }
+                _ => {}
+            }
+        }
+        // Stable sorts: equal times keep the id order.
+        c.recording.sort_by_key(|r| r.0);
+        c.sleeps.sort_by_key(|s| s.0);
+        c.full.sort_by_key(|f| f.0);
+        c.steps.sort_by_key(|s| s.0);
+        let mut latest = i64::MIN;
+        for f in &mut c.full {
+            latest = latest.max(f.1);
+            f.2 = latest;
+        }
+        c
     }
-    let suspend = events.iter().any(|e| match e {
-        Event::Suspend { ts } => inside(*ts),
-        Event::Resume {
-            ts, suspended_at, ..
-        } => inside(*ts) || suspended_at.is_some_and(inside),
-        _ => false,
-    });
-    if suspend {
-        return GapCause::Suspend;
+
+    /// The parts of the gap `[from, to]`, in time order and covering it, each named by what happened in it
+    /// (item 311): the gap is cut where the time a cause explains begins or ends, and each piece takes the
+    /// highest-priority cause that explains it ([`GapCause::priority`]), else [`GapCause::Unknown`]. Explained:
+    ///
+    /// - recording stopped: from a stop to the next start (the state at the window's start: the last change at or
+    ///   before it);
+    /// - suspend: from a Suspend, the first of several in a row, or else the Suspend time a Resume carries, to the
+    ///   Resume; without a Resume, to the gap's end; a Resume with neither explains the gap that holds it, from its
+    ///   start or the Resume before it in the window;
+    /// - disk full: the episode, from its first failure to its end tick;
+    /// - clock step: a forward step, from its time less the step to its time.
+    ///
+    /// Only the events within `slack.window_us` of the gap count (its window), with the disk-full episodes that
+    /// overlap it and the last recording change at or before it, so that a part does not depend on what else was
+    /// read, and an event in the partly filled bucket next to the empty buckets of a rollup tier still names them.
+    /// A piece that nothing explains, no longer than `slack.join_us` and next to an explained one, joins it: the one
+    /// before it, else the one after it; so the time from the last sample to a Suspend and from a Resume to the first
+    /// sample leave no part of their own, while a series' own time without data, longer than that, keeps its part
+    /// beside a sleep whatever the window ([`crate::query::QueryResult::gap_slack`]). An empty or inverted gap has
+    /// no part.
+    pub fn parts(&self, from: Timestamp, to: Timestamp, slack: GapSlack) -> Vec<GapPart> {
+        let (lo, hi) = (from.micros(), to.micros());
+        if hi <= lo {
+            return Vec::new();
+        }
+        let reach = slack.window_us.max(0);
+        let window = (lo.saturating_sub(reach), hi.saturating_add(reach));
+        let mut spans: Vec<Span> = Vec::new();
+        self.recording_spans(window, &mut spans);
+        self.sleep_spans((lo, hi), window, &mut spans);
+        self.full_spans(window, &mut spans);
+        self.step_spans(window, &mut spans);
+        absorb(paint((lo, hi), &spans), slack.join_us.max(0))
+            .into_iter()
+            .map(|(a, b, cause)| GapPart {
+                from: Timestamp::from_micros(a),
+                to: Timestamp::from_micros(b),
+                cause,
+            })
+            .collect()
     }
-    let full = events.iter().any(|e| match e {
-        Event::DiskFull { ts, until, .. } => *ts <= to && *until >= from,
-        _ => false,
-    });
-    if full {
-        return GapCause::DiskFull;
+
+    /// The times recording was stopped within `window`.
+    fn recording_spans(&self, (wlo, whi): (i64, i64), spans: &mut Vec<Span>) {
+        let first = self.recording.partition_point(|r| r.0 <= wlo);
+        // The state at the window's start: the latest change at or before it.
+        let mut stopped = match first.checked_sub(1).and_then(|i| self.recording.get(i)) {
+            Some((_, false)) => Some(wlo),
+            _ => None,
+        };
+        let changes = self.recording.get(first..).unwrap_or_default();
+        for &(t, on) in changes.iter().take_while(|r| r.0 <= whi) {
+            match (on, stopped) {
+                (false, None) => stopped = Some(t),
+                (true, Some(since)) => {
+                    spans.push((since, t, GapCause::RecordingStopped));
+                    stopped = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(since) = stopped {
+            spans.push((since, i64::MAX, GapCause::RecordingStopped));
+        }
     }
-    let step = events
-        .iter()
-        .any(|e| matches!(e, Event::TimeStep { ts, delta_us, .. } if inside(*ts) && *delta_us > 0));
-    if step {
-        return GapCause::ClockStep;
+
+    /// The times the machine slept, from the suspends and resumes within `window` of the gap `[lo, hi]`.
+    fn sleep_spans(&self, (lo, hi): (i64, i64), (wlo, whi): (i64, i64), spans: &mut Vec<Span>) {
+        let first = self.sleeps.partition_point(|s| s.0 < wlo);
+        let mut asleep: Option<i64> = None;
+        let mut woke: Option<i64> = None;
+        let sleeps = self.sleeps.get(first..).unwrap_or_default();
+        for &(t, sleep) in sleeps.iter().take_while(|s| s.0 <= whi) {
+            match sleep {
+                Sleep::Suspend => {
+                    asleep.get_or_insert(t);
+                }
+                Sleep::Resume(suspended_at) => {
+                    let since = match (asleep.take(), suspended_at) {
+                        (Some(a), Some(s)) => Some(a.min(s)),
+                        (a, s) => a.or(s),
+                    }
+                    // A Resume without a Suspend: since the gap's start or the Resume before it, in the gap that
+                    // holds it only.
+                    .or_else(|| (lo <= t && t <= hi).then(|| woke.map_or(lo, |w| w.max(lo))));
+                    if let Some(since) = since {
+                        spans.push((since.min(t), t, GapCause::Suspend));
+                    }
+                    woke = Some(t);
+                }
+            }
+        }
+        if let Some(since) = asleep.filter(|s| *s <= hi) {
+            spans.push((since, i64::MAX, GapCause::Suspend));
+        }
     }
-    GapCause::Unknown
+
+    /// The disk-full episodes that overlap `window`.
+    fn full_spans(&self, (wlo, whi): (i64, i64), spans: &mut Vec<Span>) {
+        let started = self.full.partition_point(|f| f.0 <= whi);
+        let started = self.full.get(..started).unwrap_or_default();
+        // The latest ends never decrease: the episodes before the first whose latest end reaches the window end
+        // before it.
+        let reaching = started.partition_point(|f| f.2 < wlo);
+        for &(a, b, _) in started.get(reaching..).unwrap_or_default() {
+            if b >= wlo {
+                spans.push((a, b, GapCause::DiskFull));
+            }
+        }
+    }
+
+    /// The time skipped by the forward clock steps within `window`.
+    fn step_spans(&self, (wlo, whi): (i64, i64), spans: &mut Vec<Span>) {
+        let first = self.steps.partition_point(|s| s.0 < wlo);
+        let steps = self.steps.get(first..).unwrap_or_default();
+        for &(t, delta) in steps.iter().take_while(|s| s.0 <= whi) {
+            spans.push((t.saturating_sub(delta), t, GapCause::ClockStep));
+        }
+    }
+}
+
+/// Appends `piece` to `pieces`, joined to the last one when it continues it with the same cause.
+fn push_joined(pieces: &mut Vec<Span>, piece: Span) {
+    match pieces.last_mut() {
+        Some(last) if last.1 == piece.0 && last.2 == piece.2 => last.1 = piece.1,
+        _ => pieces.push(piece),
+    }
+}
+
+/// `[lo, hi]` (`lo < hi`) cut at the ends of `spans` inside it, each piece named by the highest-priority span over
+/// it, else [`GapCause::Unknown`]; neighbours of one cause joined.
+fn paint((lo, hi): (i64, i64), spans: &[Span]) -> Vec<Span> {
+    // The ends of the spans, clipped to the gap: position, whether a span starts there, its cause.
+    let mut ends: Vec<(i64, bool, GapCause)> = Vec::with_capacity(spans.len().saturating_mul(2));
+    for &(a, b, cause) in spans {
+        let (a, b) = (a.max(lo), b.min(hi));
+        if a < b {
+            ends.push((a, true, cause));
+            ends.push((b, false, cause));
+        }
+    }
+    ends.sort_unstable_by_key(|e| e.0);
+    // The spans over the current piece, per priority.
+    let mut over = [0usize; BY_PRIORITY.len()];
+    let top = |over: &[usize]| {
+        over.iter()
+            .rposition(|n| *n > 0)
+            .and_then(|p| BY_PRIORITY.get(p).copied())
+            .unwrap_or(GapCause::Unknown)
+    };
+    let mut pieces: Vec<Span> = Vec::new();
+    let mut at = lo;
+    for (x, starts, cause) in ends {
+        if x > at {
+            push_joined(&mut pieces, (at, x, top(&over)));
+            at = x;
+        }
+        if let Some(n) = over.get_mut(usize::from(cause.priority())) {
+            *n = if starts {
+                n.saturating_add(1)
+            } else {
+                n.saturating_sub(1)
+            };
+        }
+    }
+    if at < hi {
+        push_joined(&mut pieces, (at, hi, top(&over)));
+    }
+    pieces
+}
+
+/// `pieces` ([`paint`]: contiguous, neighbours of different causes) with each unexplained piece no longer than `join`
+/// joined to the explained one before it, else to the one after it. Without an explained piece, unchanged.
+fn absorb(pieces: Vec<Span>, join: i64) -> Vec<Span> {
+    if pieces.iter().all(|p| p.2 == GapCause::Unknown) {
+        return pieces;
+    }
+    let mut out: Vec<Span> = Vec::with_capacity(pieces.len());
+    // The start of an unexplained piece at the gap's start, given to the next piece.
+    let mut carried: Option<i64> = None;
+    for (a, b, cause) in pieces {
+        if cause == GapCause::Unknown && b.saturating_sub(a) <= join {
+            // Its neighbours are explained: pieces of one cause were joined.
+            match out.last_mut() {
+                Some(last) => last.1 = b,
+                None => carried = Some(a),
+            }
+            continue;
+        }
+        push_joined(&mut out, (carried.take().unwrap_or(a), b, cause));
+    }
+    out
 }
 
 /// The statement of [`last_recording_change_within`]: the recording changes among the newest `?3` rows at or before
@@ -670,7 +933,7 @@ const RECORDING_NEAR_SQL: &str = "SELECT id, ts, coalesce(data, x'') FROM event 
      (SELECT id FROM event WHERE ts <= ?1 ORDER BY ts DESC, id DESC LIMIT ?3) AND kind = ?2";
 
 /// [`last_recording_change`] among the `rows` newest event rows at or before `at` (R476-B3, [`LOOKBACK_ROWS`]): the
-/// request paths' read ([`crate::view::StoreView::gap_causes`]); `None` when none of them is a recording change
+/// request paths' read ([`crate::view::StoreView::gap_parts`]); `None` when none of them is a recording change
 /// that decodes. The host's read at its start, which decides whether recording is stopped, keeps the whole walk.
 pub fn last_recording_change_within(
     conn: &Connection,
@@ -700,7 +963,7 @@ pub fn last_recording_change_within(
 }
 
 /// The latest recording change at or before `at` (the later row on equal times), if any: whether recording was
-/// stopped at `at` ([`gap_cause`]). Rows that fail to decode are skipped. Reads the `ts` index backwards from `at`
+/// stopped at `at` ([`gap_parts`]). Rows that fail to decode are skipped. Reads the `ts` index backwards from `at`
 /// to the first recording change, every older row when there is none: the host's read at its start; the request
 /// paths read [`last_recording_change_within`].
 pub fn last_recording_change(conn: &Connection, at: Timestamp) -> rusqlite::Result<Option<Event>> {
@@ -1176,85 +1439,504 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gap_causes_follow_the_events_in_and_around_the_gap() {
-        let t = Timestamp::from_micros;
-        let (from, to) = (t(100), t(200));
-        let cause = |events: &[Event]| gap_cause(events, from, to);
-        assert_eq!(cause(&[]), GapCause::Unknown);
-        assert_eq!(cause(&[Event::Suspend { ts: t(150) }]), GapCause::Suspend);
-        assert_eq!(cause(&[Event::Suspend { ts: t(250) }]), GapCause::Unknown);
-        let resume = |ts: i64, suspended_at: Option<i64>| Event::Resume {
-            ts: t(ts),
-            suspended_at: suspended_at.map(t),
-            assumed: false,
+    use GapCause::{ClockStep, DiskFull, RecordingStopped, Suspend, Unknown};
+
+    /// Parts of a gap as `(from, to, cause)`, µs.
+    type Parts = Vec<(i64, i64, GapCause)>;
+
+    /// The parts of the gap `[from, to]` (µs), with `slack_us` as both the window and the join.
+    fn parts(events: &[Event], gap: (i64, i64), slack_us: i64) -> Parts {
+        let slack = GapSlack {
+            window_us: slack_us,
+            join_us: slack_us,
         };
-        assert_eq!(cause(&[resume(199, None)]), GapCause::Suspend);
-        assert_eq!(
-            cause(&[resume(260, Some(120))]),
-            GapCause::Suspend,
-            "the Suspend time of a later Resume"
-        );
-        let full = |ts, until| Event::DiskFull {
-            ts: t(ts),
-            until: t(until),
-            dropped_frames: 3,
-        };
-        assert_eq!(cause(&[full(50, 120)]), GapCause::DiskFull);
-        assert_eq!(cause(&[full(50, 90)]), GapCause::Unknown);
-        let step = |ts, delta_us| Event::TimeStep {
-            ts: t(ts),
-            group: None,
-            delta_us,
-        };
-        assert_eq!(cause(&[step(150, 60)]), GapCause::ClockStep);
-        assert_eq!(
-            cause(&[step(150, -60)]),
-            GapCause::Unknown,
-            "a backward step leaves no gap"
-        );
-        assert_eq!(
-            cause(&[step(150, 60), full(50, 120), Event::Suspend { ts: t(110) }]),
-            GapCause::Suspend,
-            "a suspend explains the gap first"
-        );
-        assert_eq!(GapCause::Suspend.label(), "suspend");
+        parts_with(events, gap, slack)
     }
 
-    /// #88: a gap is "recording stopped" when the last recording change at or before its start is a stop, or a
-    /// stop lies in it; a later start, or a start alone, leaves the other causes.
-    #[test]
-    fn a_gap_after_a_stop_without_a_start_is_recording_stopped() {
+    /// The parts of the gap `[from, to]` (µs) with `slack`.
+    fn parts_with(events: &[Event], (from, to): (i64, i64), slack: GapSlack) -> Parts {
         let t = Timestamp::from_micros;
-        let (from, to) = (t(100), t(200));
-        let cause = |events: &[Event]| gap_cause(events, from, to);
-        let change = |ts: i64, on: bool| Event::RecordingChange {
-            ts: t(ts),
+        gap_parts(events, t(from), t(to), slack)
+            .into_iter()
+            .map(|p| (p.from.micros(), p.to.micros(), p.cause))
+            .collect()
+    }
+
+    fn suspend(ts: i64) -> Event {
+        Event::Suspend {
+            ts: Timestamp::from_micros(ts),
+        }
+    }
+
+    fn resume(ts: i64, suspended_at: Option<i64>) -> Event {
+        Event::Resume {
+            ts: Timestamp::from_micros(ts),
+            suspended_at: suspended_at.map(Timestamp::from_micros),
+            assumed: false,
+        }
+    }
+
+    fn full(ts: i64, until: i64) -> Event {
+        Event::DiskFull {
+            ts: Timestamp::from_micros(ts),
+            until: Timestamp::from_micros(until),
+            dropped_frames: 3,
+        }
+    }
+
+    fn step(ts: i64, delta_us: i64) -> Event {
+        Event::TimeStep {
+            ts: Timestamp::from_micros(ts),
+            group: None,
+            delta_us,
+        }
+    }
+
+    fn change(ts: i64, on: bool) -> Event {
+        Event::RecordingChange {
+            ts: Timestamp::from_micros(ts),
             on,
             sid: "S-1-5-21-1-2-3-1001".to_owned(),
-        };
+        }
+    }
+
+    /// Item 311: each cause names the time it explains in a gap, and nothing else of it: a sleep from its Suspend,
+    /// a disk-full episode until its end, a forward clock step over the time it skipped; the rest is no data. Where
+    /// causes overlap, a sleep names the time before a full disk and a clock step.
+    #[test]
+    fn each_cause_names_the_part_of_a_gap_it_explains() {
+        let gap = (100, 200);
+        let cases: [(Vec<Event>, Parts); 9] = [
+            (vec![], vec![(100, 200, Unknown)]),
+            (
+                vec![suspend(150)],
+                vec![(100, 150, Unknown), (150, 200, Suspend)],
+            ),
+            (vec![suspend(250)], vec![(100, 200, Unknown)]),
+            (
+                vec![full(50, 120)],
+                vec![(100, 120, DiskFull), (120, 200, Unknown)],
+            ),
+            (vec![full(50, 90)], vec![(100, 200, Unknown)]),
+            (
+                vec![step(150, 60)],
+                vec![(100, 150, ClockStep), (150, 200, Unknown)],
+            ),
+            // A backward step leaves no gap.
+            (vec![step(150, -60)], vec![(100, 200, Unknown)]),
+            (
+                vec![step(150, 60), full(50, 120), suspend(110)],
+                vec![(100, 110, DiskFull), (110, 200, Suspend)],
+            ),
+            (
+                vec![full(130, 170), step(190, 5)],
+                vec![
+                    (100, 130, Unknown),
+                    (130, 170, DiskFull),
+                    (170, 185, Unknown),
+                    (185, 190, ClockStep),
+                    (190, 200, Unknown),
+                ],
+            ),
+        ];
+        for (events, want) in cases {
+            assert_eq!(parts(&events, gap, 0), want, "{events:?}");
+        }
+        assert_eq!(Suspend.label(), "suspend");
+    }
+
+    /// Item 311 (the hole of BC-2974): a hole of 3 hours in a series around a sleep of 10 s is no data, a sleep of
+    /// 10 s, and no data; before, the whole hole was a sleep.
+    #[test]
+    fn a_sleep_in_the_middle_of_a_gap_names_only_its_own_time() {
+        let s = 1_000_000;
+        let events = [suspend(3_600 * s), resume(3_610 * s, Some(3_600 * s))];
+        let want = vec![
+            (0, 3_600 * s, Unknown),
+            (3_600 * s, 3_610 * s, Suspend),
+            (3_610 * s, 10_800 * s, Unknown),
+        ];
+        assert_eq!(parts(&events, (0, 10_800 * s), 0), want);
         assert_eq!(
+            parts(&events, (0, 10_800 * s), 60 * s),
+            want,
+            "the parts are longer than the slack"
+        );
+    }
+
+    /// Item 311: a gap that starts before a sleep keeps its own cause up to the Suspend (a full disk, nothing), and
+    /// one that goes on after the Resume its own cause after it.
+    #[test]
+    fn the_parts_before_and_after_a_sleep_keep_their_own_causes() {
+        let events = [full(0, 300), suspend(500), resume(900, Some(500))];
+        assert_eq!(
+            parts(&events, (0, 1_000), 0),
             [
-                cause(&[change(50, false)]),
-                cause(&[change(150, false)]),
-                cause(&[change(50, false), change(80, true)]),
-                cause(&[change(50, false), change(80, true), change(120, false)]),
-                cause(&[change(50, true)]),
-                cause(&[change(250, false)]),
-                cause(&[change(50, false), Event::Suspend { ts: t(150) }]),
-                cause(&[change(80, true), change(80, false)]),
-            ],
-            [
-                GapCause::RecordingStopped,
-                GapCause::RecordingStopped,
-                GapCause::Unknown,
-                GapCause::RecordingStopped,
-                GapCause::Unknown,
-                GapCause::Unknown,
-                GapCause::RecordingStopped,
-                GapCause::RecordingStopped,
+                (0, 300, DiskFull),
+                (300, 500, Unknown),
+                (500, 900, Suspend),
+                (900, 1_000, Unknown)
             ]
         );
+        // The Resume's Suspend time names the sleep when its Suspend lies before the window.
+        assert_eq!(
+            parts(&[resume(900, Some(-5_000))], (0, 1_000), 0),
+            [(0, 900, Suspend), (900, 1_000, Unknown)]
+        );
+    }
+
+    /// Item 311: repeated Suspends name the sleep from the first of them, nested sleeps their union, and two sleeps
+    /// in one gap each their own time, with the awake time between them no data.
+    #[test]
+    fn repeated_and_nested_suspends_name_the_whole_sleep() {
+        let gap = (50, 400);
+        assert_eq!(
+            parts(
+                &[suspend(100), suspend(150), resume(300, Some(150))],
+                gap,
+                0
+            ),
+            [(50, 100, Unknown), (100, 300, Suspend), (300, 400, Unknown)],
+            "repeated"
+        );
+        assert_eq!(
+            parts(
+                &[
+                    suspend(100),
+                    suspend(150),
+                    resume(200, Some(150)),
+                    resume(300, Some(100))
+                ],
+                gap,
+                0
+            ),
+            [(50, 100, Unknown), (100, 300, Suspend), (300, 400, Unknown)],
+            "nested"
+        );
+        let two = [
+            suspend(100),
+            resume(150, Some(100)),
+            suspend(250),
+            resume(300, Some(250)),
+        ];
+        assert_eq!(
+            parts(&two, gap, 0),
+            [
+                (50, 100, Unknown),
+                (100, 150, Suspend),
+                (150, 250, Unknown),
+                (250, 300, Suspend),
+                (300, 400, Unknown)
+            ],
+            "two sleeps"
+        );
+        // The awake time between them no longer than the slack joins the sleep before it, the time before the first
+        // Suspend the sleep after it.
+        assert_eq!(
+            parts(&two, (50, 500), 100),
+            [(50, 300, Suspend), (300, 500, Unknown)],
+            "two sleeps 100 µs apart"
+        );
+    }
+
+    /// Item 311: a Resume without a Suspend before it explains the gap that holds it from its start, or from the
+    /// Resume before it, to the Resume; outside the gap, or with a Suspend time after it, nothing.
+    #[test]
+    fn a_resume_without_a_suspend_names_the_gap_up_to_it() {
+        let gap = (50, 400);
+        assert_eq!(
+            parts(&[resume(300, None)], gap, 0),
+            [(50, 300, Suspend), (300, 400, Unknown)]
+        );
+        assert_eq!(
+            parts(&[resume(450, None)], gap, 100),
+            [(50, 400, Unknown)],
+            "after the gap, in its window"
+        );
+        assert_eq!(
+            parts(
+                &[suspend(100), resume(150, Some(100)), resume(300, None)],
+                gap,
+                0
+            ),
+            [(50, 100, Unknown), (100, 300, Suspend), (300, 400, Unknown)],
+            "after another sleep: since its Resume"
+        );
+        assert_eq!(
+            parts(&[resume(300, Some(350))], gap, 0),
+            [(50, 400, Unknown)],
+            "a Suspend time after its Resume"
+        );
+    }
+
+    /// Item 311: events at a gap's ends. A Suspend at its start or a Resume at its end name it whole, a Suspend at
+    /// its end or a Resume at its start nothing; an event outside the gap names it only within the slack (the
+    /// partly filled bucket of a rollup tier); and the time from the last tick to the Suspend and from the Resume to
+    /// the first tick, no longer than the slack, joins the sleep.
+    #[test]
+    fn events_at_the_ends_of_a_gap_name_it_within_the_slack() {
+        let gap = (1_000, 2_000);
+        let cases: [(Vec<Event>, i64, Parts); 9] = [
+            (vec![suspend(1_000)], 0, vec![(1_000, 2_000, Suspend)]),
+            (
+                vec![resume(2_000, Some(500))],
+                0,
+                vec![(1_000, 2_000, Suspend)],
+            ),
+            (vec![suspend(2_000)], 0, vec![(1_000, 2_000, Unknown)]),
+            (
+                vec![resume(1_000, Some(500))],
+                0,
+                vec![(1_000, 2_000, Unknown)],
+            ),
+            // In the bucket before the gap: within a slack of 60, not of 10.
+            (vec![suspend(970)], 60, vec![(1_000, 2_000, Suspend)]),
+            (vec![suspend(970)], 10, vec![(1_000, 2_000, Unknown)]),
+            // A Resume in the bucket after the gap, with its Suspend in the bucket before it.
+            (
+                vec![suspend(970), resume(2_030, Some(970))],
+                60,
+                vec![(1_000, 2_000, Suspend)],
+            ),
+            (
+                vec![suspend(970), resume(2_030, Some(970))],
+                0,
+                vec![(1_000, 2_000, Unknown)],
+            ),
+            // The ticks around a sleep: 4 µs before its Suspend, 3 µs after its Resume.
+            (
+                vec![suspend(1_004), resume(1_997, Some(1_004))],
+                5,
+                vec![(1_000, 2_000, Suspend)],
+            ),
+        ];
+        for (events, slack, want) in cases {
+            assert_eq!(parts(&events, gap, slack), want, "{events:?} {slack}");
+        }
+        assert_eq!(
+            parts(&[suspend(1_004), resume(1_997, Some(1_004))], gap, 0),
+            [
+                (1_000, 1_004, Unknown),
+                (1_004, 1_997, Suspend),
+                (1_997, 2_000, Unknown)
+            ],
+            "without slack"
+        );
+        assert_eq!(
+            parts(&[suspend(1_050), resume(1_997, Some(1_050))], gap, 5),
+            [(1_000, 1_050, Unknown), (1_050, 2_000, Suspend)],
+            "50 µs before the Suspend is longer than the slack"
+        );
+    }
+
+    /// Item 311: the window and the join are two margins. On the hour tier a gap is whole empty hours: a window of an
+    /// hour finds the Suspend of a sleep 40 minutes before such a gap, while a join of a minute leaves a series' own
+    /// hours without data beside a sleep of 10 s their part. With one margin of an hour for both, the 2 hours of a
+    /// series' own hole around that sleep read as one sleep.
+    #[test]
+    fn the_window_finds_the_events_and_the_join_bounds_what_joins_them() {
+        let (s, hour) = (1_000_000, 3_600_000_000);
+        let hourly = GapSlack {
+            window_us: hour,
+            join_us: 60 * s,
+        };
+        // A series' hole from 10:00 to 12:00 around a sleep from 11:00:00 to 11:00:10.
+        let short = [
+            suspend(11 * hour),
+            resume(11 * hour + 10 * s, Some(11 * hour)),
+        ];
+        let hole = (10 * hour, 12 * hour);
+        // Asleep from 01:20 to 03:50, seen in the empty hour from 02:00 to 03:00 of a series that sampled up to it.
+        let (asleep, awake) = (hour + 1_200 * s, 3 * hour + 3_000 * s);
+        let long = [suspend(asleep), resume(awake, Some(asleep))];
+        assert_eq!(
+            [
+                parts_with(&short, hole, hourly),
+                parts_with(&long, (2 * hour, 3 * hour), hourly),
+                parts(&short, hole, hour),
+            ],
+            [
+                vec![
+                    (10 * hour, 11 * hour, Unknown),
+                    (11 * hour, 11 * hour + 10 * s, Suspend),
+                    (11 * hour + 10 * s, 12 * hour, Unknown)
+                ],
+                vec![(2 * hour, 3 * hour, Suspend)],
+                vec![(10 * hour, 12 * hour, Suspend)],
+            ]
+        );
+    }
+
+    /// #88, item 311: a stop of recording names the gap from the stop, or from its start when recording was stopped
+    /// then, to the next start; a reader's stop names a sleep inside it; equal times take the later row.
+    #[test]
+    fn recording_stopped_names_the_time_from_a_stop_to_the_next_start() {
+        let gap = (100, 200);
+        let cases: [(Vec<Event>, Parts); 10] = [
+            (vec![change(50, false)], vec![(100, 200, RecordingStopped)]),
+            (
+                vec![change(150, false)],
+                vec![(100, 150, Unknown), (150, 200, RecordingStopped)],
+            ),
+            (
+                vec![change(50, false), change(80, true)],
+                vec![(100, 200, Unknown)],
+            ),
+            (
+                vec![change(50, false), change(80, true), change(120, false)],
+                vec![(100, 120, Unknown), (120, 200, RecordingStopped)],
+            ),
+            (vec![change(50, true)], vec![(100, 200, Unknown)]),
+            (vec![change(250, false)], vec![(100, 200, Unknown)]),
+            (
+                vec![change(50, false), suspend(150)],
+                vec![(100, 200, RecordingStopped)],
+            ),
+            (
+                vec![change(80, true), change(80, false)],
+                vec![(100, 200, RecordingStopped)],
+            ),
+            (
+                vec![change(80, false), change(80, true)],
+                vec![(100, 200, Unknown)],
+            ),
+            (
+                vec![change(120, false), suspend(130), change(180, true)],
+                vec![
+                    (100, 120, Unknown),
+                    (120, 180, RecordingStopped),
+                    (180, 200, Suspend),
+                ],
+            ),
+        ];
+        for (events, want) in cases {
+            assert_eq!(parts(&events, gap, 0), want, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn the_causes_are_ordered_by_their_priority() {
+        assert_eq!(BY_PRIORITY.map(GapCause::priority), [0, 1, 2, 3, 4]);
+    }
+
+    /// A time near `[0, 1000]`, now and then an extreme one.
+    fn at(rng: &mut perfy_testkit::Rng) -> i64 {
+        if rng.chance(0.05) {
+            rng.edgy_i64()
+        } else {
+            rng.range_i64(-200, 1_200)
+        }
+    }
+
+    /// An event of `rng`'s choice near `[0, 1000]`, now and then at an extreme time or with an extreme step.
+    fn any_event(rng: &mut perfy_testkit::Rng) -> Event {
+        match rng.below(6) {
+            0 => suspend(at(rng)),
+            1 => {
+                let ts = at(rng);
+                let since = rng.chance(0.7).then(|| at(rng));
+                resume(ts, since)
+            }
+            2 => {
+                let (ts, until) = (at(rng), at(rng));
+                full(ts, until)
+            }
+            3 => {
+                let ts = at(rng);
+                let delta = if rng.chance(0.1) {
+                    rng.edgy_i64()
+                } else {
+                    rng.range_i64(-300, 300)
+                };
+                step(ts, delta)
+            }
+            _ => {
+                let ts = at(rng);
+                change(ts, rng.chance(0.5))
+            }
+        }
+    }
+
+    /// Whatever the events, gap and slack, the parts cover the gap in order: the first starts at its start, each
+    /// starts where the one before it ends and ends after it starts, the last ends at its end, and neighbours have
+    /// different causes; an empty or inverted gap has none. No panic on extreme times.
+    #[test]
+    fn the_parts_cover_their_gap_whatever_the_events() {
+        perfy_testkit::check("gap-parts-cover", 2_000, |rng, _| {
+            let events: Vec<Event> = (0..rng.below(12)).map(|_| any_event(rng)).collect();
+            let (from, to) = if rng.chance(0.05) {
+                (rng.edgy_i64(), rng.edgy_i64())
+            } else {
+                (rng.range_i64(0, 500), rng.range_i64(400, 1_000))
+            };
+            let mut margin = || {
+                if rng.chance(0.05) {
+                    rng.edgy_i64()
+                } else {
+                    rng.range_i64(0, 200)
+                }
+            };
+            let slack = GapSlack {
+                window_us: margin(),
+                join_us: margin(),
+            };
+            let got = parts_with(&events, (from, to), slack);
+            if to <= from {
+                return got
+                    .is_empty()
+                    .then_some(())
+                    .ok_or_else(|| format!("{got:?} for an empty gap"));
+            }
+            let ordered = got.first().is_some_and(|p| p.0 == from)
+                && got.last().is_some_and(|p| p.1 == to)
+                && got.iter().all(|p| p.0 < p.1)
+                && got.windows(2).all(|w| w[0].1 == w[1].0 && w[0].2 != w[1].2);
+            ordered
+                .then_some(())
+                .ok_or_else(|| format!("{events:?} [{from}, {to}] {slack:?}: {got:?}"))
+        });
+    }
+
+    /// Item 311 (P-F14): the parts of a gap depend only on the events of its window (the gap and the slack on each
+    /// side), the disk-full episodes that overlap it and the last recording change at or before its start, so a view
+    /// that read a wider range names every gap as a view that read its window alone.
+    #[test]
+    fn the_parts_of_a_gap_depend_only_on_the_events_of_its_window() {
+        perfy_testkit::check("gap-parts-window", 2_000, |rng, _| {
+            let events: Vec<Event> = (0..rng.below(16)).map(|_| any_event(rng)).collect();
+            let (from, to) = (rng.range_i64(0, 500), rng.range_i64(501, 1_000));
+            let slack = GapSlack {
+                window_us: rng.range_i64(0, 200),
+                join_us: rng.range_i64(0, 200),
+            };
+            let (lo, hi) = (from - slack.window_us, to + slack.window_us);
+            // What a read of the window holds: its events, the overlapping episodes and the last change before it.
+            let before = events
+                .iter()
+                .filter(|e| matches!(e, Event::RecordingChange { ts, .. } if ts.micros() <= lo))
+                .max_by_key(|e| e.ts())
+                .cloned();
+            let mut read: Vec<Event> = before.into_iter().collect();
+            read.extend(
+                events
+                    .iter()
+                    .filter(|e| match e {
+                        Event::DiskFull { ts, until, .. } => {
+                            let (a, b) = (ts.micros(), until.micros());
+                            a.min(b) <= hi && a.max(b) >= lo
+                        }
+                        _ => (lo..=hi).contains(&e.ts().micros()),
+                    })
+                    .cloned(),
+            );
+            let (all, window) = (
+                parts_with(&events, (from, to), slack),
+                parts_with(&read, (from, to), slack),
+            );
+            (all == window).then_some(()).ok_or_else(|| {
+                format!("{events:?} [{from}, {to}] {slack:?}: {all:?} != {window:?}")
+            })
+        });
     }
 
     /// The latest recording change at or before a time is found however far back it is.

@@ -834,6 +834,112 @@ fn gaps_are_sent_with_their_stored_cause() {
     );
 }
 
+/// Item 311: on minute buckets, a series' hole of 20 minutes around a sleep of a minute is sent as three gaps that
+/// touch, no data, sleep and no data; and the gap of a series that sampled up to the sleep, which lies between the
+/// minutes of its Suspend and of its Resume, as the sleep. Before, the hole was one sleep and the other gap no data.
+#[test]
+fn a_hole_around_a_sleep_is_sent_in_parts_with_their_causes() {
+    use perfy_wire::ui::GapReason::{Suspend, Unknown};
+    let dir = TestDir::new("ipc-gap-parts");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    w.register_group(GroupId(1), "1s", 1_000_000)
+        .expect("group");
+    let desc = |metric: &str| SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new(metric).expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::Count,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    };
+    let [holed, whole] = ["test.holed", "test.whole"].map(|m| {
+        w.register_series(&desc(m), GroupId(1), Timestamp::from_secs(0))
+            .expect("series")
+    });
+    // A whole minute; asleep from 895 s to 962 s (ticks up to 890 s and from 970 s), and no sample of the first
+    // series from 300 s to 1500 s.
+    let t0 = 1_791_100_800i64;
+    let at = |s: i64| Timestamp::from_secs(t0 + s);
+    let sample = |id: SeriesId| {
+        (
+            id,
+            Sample {
+                value: Some(1.0),
+                flags: SampleFlags::NONE,
+            },
+        )
+    };
+    for s in (0..=890).chain(970..1_800) {
+        let mut samples = vec![sample(whole)];
+        if !(300..1_500).contains(&s) {
+            samples.push(sample(holed));
+        }
+        w.accept(&GroupFrame {
+            group: GroupId(1),
+            tick: at(s),
+            samples,
+        })
+        .expect("accept");
+    }
+    w.record(perfy_store::event::Event::Suspend { ts: at(895) });
+    w.record(perfy_store::event::Event::Resume {
+        ts: at(962),
+        suspended_at: Some(at(895)),
+        assumed: false,
+    });
+    w.stage().expect("stage");
+    let q = perfy_wire::ui::SeriesQuery {
+        ids: vec![holed, whole],
+        from: at(0),
+        to: at(1_800),
+        px: 10,
+    };
+    let shared = Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+    let coverage = handlers::query_coverage(&db, &shared, &q).expect("query");
+    let gaps: Vec<Vec<(i64, i64, perfy_wire::ui::GapReason)>> = coverage
+        .series
+        .iter()
+        .map(|e| {
+            e.gaps
+                .iter()
+                .map(|g| {
+                    (
+                        g.from.micros_since(at(0)) / 1_000_000,
+                        g.to.micros_since(at(0)) / 1_000_000,
+                        g.reason,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        (coverage.tier, gaps),
+        (
+            perfy_wire::ui::Tier::Minute,
+            vec![
+                vec![
+                    (300, 895, Unknown),
+                    (895, 962, Suspend),
+                    (962, 1_500, Unknown)
+                ],
+                vec![(900, 960, Suspend)]
+            ]
+        )
+    );
+    assert!(
+        perfy_wire::codec::to_bytes(&coverage.into_means().split().0).is_ok(),
+        "the reply fits the wire"
+    );
+}
+
 /// Records an inventory snapshot taken at `secs` with `items` in the store at `db`.
 fn record_inventory(db: &std::path::Path, secs: i64, items: &[(&str, &str)]) {
     let mut conn = open(db, Access::ReadWrite).expect("open");
