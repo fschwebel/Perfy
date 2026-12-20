@@ -6898,11 +6898,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "or_insert_with|unwrap_or_default\(\)|\.ok\(\)\.flatten\(\)|unwrap_or\(None\)"
   crates/perfy-collector/src
   crates/perfy-analyze/src`: caches and optional inputs filled from a read. Left: display-time defaults.
+  Since item 503: `rg -n "read_procs\(|for_each_sealed\(" crates/perfy-collector/src`, for each reader that drops
+  `corrupt`.
 - **Prevention**: a cache keeps `Result` per key and every consumer has an "unknown" branch.
 - **Regression test**: `crates/perfy-collector/src/advice_cmd.rs`
   `a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate`.
 - **Instances**:
   - 2026-10-14: D4 stress-tool hours (fixed by D4-ROBUST L3); `evaluate` history reads (fixed in M3, BC-975).
+  - item 503, 2026-12-20 (review R503): `advice_cmd::stress_hours` took a stored process block of the analysed group
+    that did not decode as hours with process rows and no stress tool, for D4, H1-01 and the cross scan, so a
+    stress-test second could become a daily commit peak (fixed: the read fails naming the block;
+    `the_hours_of_an_undecodable_block_do_not_read`,
+    `an_undecodable_block_never_makes_its_stress_minutes_a_memory_peak`,
+    `another_groups_undecodable_block_leaves_the_hours_readable`). Open: `foreground_is` (the X3D game list) and
+    `recompute::proc_seconds` (D4's peak holder) also drop `corrupt` (with item 504's track).
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -13399,6 +13408,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   instance.
 - **Search**: the values the window's model and widgets keep between passes (`ui::kept`): the CPU facts, the
   device names, the hardware support assessment and two text sizes.
+  Since item 509: a value that reads the clock keys on `Model::clock_key`.
 - **Prevention**: a kept value has a key that names every input its computation reads; the inputs carry revisions
   that change at every mutable access; debug builds compute a fresh value at each use and panic when it differs.
 - **Regression test**: `perfy` `ui::kept` tests (a key that misses an input is found by the first use), the model
@@ -13412,6 +13422,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     was complete, no shipped instance. Searched: the `Option<(key, value)>` fields of `crates/perfy/src/ui`: the
     lanes' columns (`columns_kept`) are keyed by the lanes' identity and the column width, all that `in_columns`
     reads; the other fields hold request ids.
+  - 2026-12-20 (item 509): Now's tiles and Power tile (`now::KeptStrip`) read the clock through the model (ages,
+    staleness, the connection's first seconds); their key holds `Model::clock_key`; without it `ui_now_pass`
+    `the_kept_tiles_equal_fresh_ones_at_every_reading_of_the_clock` panics. The power ring's estimates
+    (`power::KeptEstimates`, outside `ui::kept`) are compared with `ring_estimates` in debug builds; `Model::records`
+    and `power::Asked`'s answer became tracked parts.
+  - 2026-12-20 (item 509, review): the heights of Now's placed cards were kept under the card's title and width only, so
+    cards first laid out before the data arrived kept a few rows and the gallery's page was 1,284 points short; they are
+    now laid out again on a change of `now::CardsShape` and at least every 5 s
+    (`the_places_of_the_cards_follow_the_data`, `a_place_follows_the_data_within_five_seconds`).
 
 ### BC-2977 A kept answer refused while the back-off of its refresh runs
 
@@ -13582,6 +13601,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "UPDATE raw_chunk|UPDATE raw_ticks|DELETE FROM raw_chunk|DELETE FROM raw_ticks"
   crates/perfy-store/src`; for each rewrite of stored rows, do the decoded values change, and does a cache check
   those rows by count and id?
+  Since item 503, also `UPDATE proc_block|DELETE FROM proc_block` and the rewrites by table name a literal search misses
+  (`migrate.rs`'s `UPDATE {table} SET {column}` over `Blob::column`): for each rewrite, do the decoded values change,
+  and does a cache check those rows by identity (the sealed-days cache: ticks and chunk rows by count and newest id; the
+  Advice memo: `proc_block` by row id, start, counts and blob length)?
 - **Prevention**: a rewrite that changes the decoded values gives each rewritten row a new id above every other
   (`rmsdk_repair::apply_day`); rows a cache cannot see rewritten stay out of it (the sealed-days cache leaves out
   the label group, which the relabel rewrites).
@@ -13602,6 +13625,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Test: `perfy-collector` `host::store_watch_tests::the_store_watch_reports_the_end_of_a_repair_that_flagged_samples_once`.
     Checked, not affected: the totals of Diagnostics and Settings (item 258), read again every 10 minutes; the kept
     Inventory reply, which follows the inventory snapshots the repair does not touch.
+  - 2026-12-20 (item 503): the Advice worker's memo checks `proc_block` rows by identity (`proc_query::sealed_blocks`).
+    Checked, not affected: the seal (`ON CONFLICT DO NOTHING`), retention and the quarantine (the row goes), the blob
+    migration (same decoded values). Rule written in storage.md §11: a value-changing rewrite of a process block gives
+    it a new row id.
 
 ### BC-2987 An error classification that matches only some wrappings of an error
 
@@ -17942,6 +17969,50 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - 2026-12-20 (item 512): `xtask` (`repo_root`), run through main's target folder after an integration gate there
     (fixed: the guard; the integration worktree builds into its own target folder). Checked: the shipped programs do
     not read `CARGO_MANIFEST_DIR` (its uses are in tests and build scripts).
+  - 2026-12-20 (same integration): the shared target folder also kept build-script outputs and test binaries built in
+    the integration worktree, whose absolute paths (`app.manifest`, `perfy.res`, `env!("CARGO_MANIFEST_DIR")`) named it:
+    once it was removed, main's gate failed to link perfy-broker and perfy-agent (Cargo hashes workspace members by
+    their path relative to the workspace, so both worktrees share every unit) until every tracked file of main was
+    touched and rebuilt.
+
+### BC-3300 A result kept across requests whose key leaves out one of its inputs
+
+- **Class**: a result computed from stored data is kept across requests or evaluations and given again while its key
+  matches, but the key, or the rule that expires kept results, leaves out an input of the computation (rows of another
+  group or table, a request parameter, the order that breaks ties, ticks still in the open block or the stage rows,
+  the clock the expiry should follow), so a later request gets a result that a fresh computation of the same snapshot
+  does not give, or loses what it should keep.
+- **Seen in**: item 503, 2026-12-20, the Advice worker's memo of sealed process blocks, before it shipped:
+  `advice_cmd::stress_hours` read the instances of every group's process rows in its range, and their order set the
+  image indices that break ties between D4's holders of equal bytes, so a memo keyed by the analysed group's stored
+  blocks alone could have given a result another group's rows had changed; review R503 then found the cut of old
+  blocks counted from the request's time, so an evaluation as of a time ahead emptied the memo.
+- **Search**: each state that outlives a request in the collector and the store (`rg -n "Mutex<|OnceLock<|memo|cache"
+  crates/perfy-collector/src crates/perfy-store/src`, the `SharedOpenBlock` versions, `SnapshotMemo`, the sealed-days
+  cache, the Advice memo): list every input of what it keeps (tables and rows read, parameters, the open block, the
+  marks) and check that the key or an invalidation covers it, and that its expiry follows the service's clock rather
+  than a time a request supplies.
+- **Prevention**: the key holds the identity of every stored row read (id, span, counts, length, read without
+  decoding) and every parameter; data the open block or the stage rows may still hold is never kept; expiry follows the
+  service's clock, a requested time only narrows it; equality tests compare requests with the kept state against fresh
+  ones across new ticks and seals, retention, rewrites, failed and interrupted reads, and each condition of the key and
+  of the expiry is removed once to check that a test fails.
+- **Regression test**: `perfy-collector` `advice_cmd::tests::stress_hours_depend_on_the_analysed_groups_rows_only`;
+  `advice_memo_tests::kept_evaluations_equal_fresh_ones_after_retention_deleted_old_blocks`,
+  `..._when_the_wanted_seconds_of_a_kept_block_changed`, `..._after_more_ticks_and_a_new_seal`,
+  `an_evaluation_as_of_a_time_ahead_leaves_the_next_one_as_of_now_its_blocks`,
+  `an_evaluation_through_the_worker_drops_the_blocks_older_than_any_evaluation_reads`; `perfy-store`
+  `proc_query::tests::sealed_blocks_names_the_blocks_a_read_decodes`.
+- **Instances**:
+  - item 503, 2026-12-20: the instance order of `stress_hours` (fixed: only the analysed group's rows and instances
+    are read).
+  - item 503, review R503: the cut of old blocks counted from the request's time (fixed: from the earlier of it and
+    the service's clock, `Job::now`).
+  - item 503, review R503: the identity reads the record, not the blob's pages, so a kept block damaged in place under
+    the same identity is answered as it was read (accepted and documented; pinned by
+    `a_kept_block_damaged_in_place_is_answered_as_it_was_read`).
+  - Checked and left: D4's peak holder (`holder_at` through `recompute::proc_seconds`) reads every group's instances,
+    but their order does not change the largest row it picks, and it is not kept.
 
 ### BC-3320 A strict comparison with the smallest value used as "no lower bound"
 
@@ -17988,3 +18059,50 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 508, 2026-12-20: the window's GPU memory users (guarded before the commit). Checked and safe:
     `ipc::agent_session` (pipe client), `gamestore::packaged` (foreground window), `window::find_peer_windows` and
     `token::open_process_query` (window list), `rstmgr` (tests only), `perfy-probe` (class-5 snapshot).
+
+### BC-3341 A dense chart drawn at its pixels' centres, its peaks lowered
+
+- **Class**: a filled area through the samples of a series, drawn as one quad per segment between samples, is
+  rasterised at each pixel's centre (egui hands a mesh to the GPU without feathering; the window has no
+  multisampling): a one-sample peak between two centres is drawn at the line's height at the centre, up to about half
+  its height too low, at every scale, and how low changes as the samples move under the pixel grid.
+- **Seen in**: item 509, 2026-12-20: Now's tile charts; drawn in pixel columns, single columns of the README image's
+  Network and Storage charts rise by up to 68 pixels of a 190-pixel tile.
+- **Search**: `rg -n "colored_vertex|Mesh::default|convex_polygon" crates/perfy/src/ui`: the heat strip (one cell per
+  logical processor), the lanes and Advice's rows (runs and markers); Measurements draws egui_plot lines (anti-aliased
+  strokes through every point) over the store's per-column minimum and maximum.
+- **Prevention**: one quad per pixel whose centre lies in the chart, filled up to the line's highest point over the
+  pixel (`widgets::tile::chart_columns`).
+- **Regression test**: `perfy`
+  `ui::widgets::tile::tests::a_one_sample_peak_fills_its_pixel_up_to_its_height_at_every_scale` and
+  `every_pixel_of_a_run_is_filled_up_to_the_line_over_it` (both fail with the per-segment mesh and with columns of no
+  width), `a_column_per_pixel_keeps_every_extreme_of_the_line`, `one_sample_is_a_bar_and_two_runs_share_a_pixel_once`,
+  `absurd_values_give_columns_inside_the_chart_or_none`.
+- **Instances**:
+  - item 509, 2026-12-20: the tile charts (fixed; the first version drew columns only where samples were denser than
+    pixels, which left the defect at 125 % and above, review 509).
+
+### BC-3342 Layout skipped outside the view, gone for accessibility clients and Tab
+
+- **Class**: a page skips the layout of what lies outside its view to save its cost; egui builds the accessibility
+  tree and the Tab order from the widgets laid out in the pass, so a screen reader no longer finds those values and Tab
+  no longer reaches those buttons; Shift+Tab from no focus starts at the last widget laid out; and a skip that takes
+  fewer automatic ids than the layout changes the id of every later widget (focus, presses and hovers follow ids).
+- **Seen in**: item 509, 2026-12-20, Now's cards drawn as their place: the Shift+Tab start and the shifted ids were
+  found by its review and tests; prevented before it shipped.
+- **Search**: `rg -n "is_rect_visible|clip_rect\(\)" crates/perfy/src/ui`: every other check comes after the widget's
+  response and node are made and skips only painting (kit.rs side-bar entries, Advice and Components rows, the AI
+  card's bar, the lanes, the tile charts, Bottlenecks' bars).
+- **Prevention**: skip only while AccessKit is off and no widget has the keyboard focus
+  (`widgets::may_place_hidden_cards`); always lay out the page's last card; give a place the automatic id a laid-out
+  card takes (`skip_ahead_auto_ids`); never skip in a pass egui will discard; lay out every card in a pass that sets a
+  scroll target.
+- **Regression test**: `perfy` `ui_now_pass` `with_accesskit_on_every_card_is_laid_out`,
+  `with_the_keyboard_focus_every_card_is_laid_out`,
+  `shift_tab_from_no_focus_reaches_the_pages_last_button_as_without_placing`,
+  `with_accesskit_off_the_cards_outside_the_view_keep_their_place`,
+  `a_tile_click_scrolls_to_its_card_after_a_card_above_changed_while_placed`;
+  `ui::widgets::tests::a_card_outside_the_view_keeps_its_place` (ids after the cards),
+  `a_pass_to_be_discarded_places_no_card_and_keeps_no_height`.
+- **Instances**:
+  - item 509, 2026-12-20: Now's paired cards, board card and Processes card (guarded).
