@@ -18,9 +18,15 @@ const GRID_SPACING_MIN: f64 = 8.0;
 /// The least distance between two labelled time marks, in points.
 pub const TIME_LABEL_GAP: f64 = 90.0;
 
-/// The least distance between two labelled value marks, in points, and the least for a fourth one.
+/// The least distance between two labelled value marks, in points, and the least for a finer step that gives a third
+/// mark ([`value_grid`]).
 const VALUE_LABEL_GAP: f64 = 40.0;
 const VALUE_LABEL_MIN: f64 = 24.0;
+
+/// egui_plot's label threshold on a value axis, in points (`AxisHints::label_spacing` of a y axis, 20 to 30; the
+/// chart's `LABEL_SPACING` starts at it): marks this close or closer carry no label, and labels fade in up to 30
+/// points. [`value_grid`] takes a finer step down to it when its step gives fewer than two marks (item 314, BC-3381).
+pub(super) const VALUE_LABEL_SHOWN: f64 = 20.0;
 
 /// Unlabelled grid lines are drawn at least this far apart and stay closer than egui_plot's label threshold
 /// (60 points on x, 20 on y), so that they never carry a label.
@@ -442,12 +448,19 @@ fn mark_count(lo: f64, hi: f64, step: f64) -> usize {
 const MAX_VALUE_MARKS: usize = 400;
 
 /// The value grid of a plot spanning `lo` to `hi` at `points_per_value`, on an axis whose unit is written with
-/// `decimals` (its display scale's): labelled marks on 1-2-2.5-5 steps at least 40 points apart, 3 to 5 of them where
-/// the height allows, and unlabelled lines between them. A labelled step is a whole number of the unit's last decimal
+/// `decimals` (its display scale's): labelled marks on 1-2-2.5-5 steps and unlabelled lines between them. The labelled
+/// step is the finest whose marks stand at least 40 points apart; a coarser one while it gives more than five marks;
+/// a finer one while it gives fewer than three, if that one's marks stand at least 24 points apart and number five at
+/// most; and, while it gives fewer than two, any finer one that egui_plot labels (more than 20 points apart,
+/// [`VALUE_LABEL_SHOWN`]), as one mark gives no scale. A labelled step is a whole number of the unit's last decimal
 /// ([`exact_decimals`], at most [`most_decimals`]; item 314, BC-2957), so that its marks are written exactly and no
-/// two read alike; values that move by less than [`least_step`] get fewer marks, and their automatic bounds reach two
+/// two read alike. Neighbouring steps then stand at most 2.5 times apart (2 and 5 units of the last decimal, without
+/// the 2.5 between them), so on a plot of 100 points or more a range that holds two multiples of [`least_step`] gets
+/// two labelled marks or more; values that move by less have their automatic bounds reach two
 /// (`chart::value_bounds`). Before, the step followed the height alone: a voltage over 1 mV was marked by 0.5 mV and
-/// read "1,100 V", "1,101 V", "1,101 V"; by 2.5 mV a mark of 1.1025 V read "1,103 V".
+/// read "1,100 V", "1,101 V", "1,101 V"; by 2.5 mV a mark of 1.1025 V read "1,103 V". Then the step went down only to
+/// marks 24 points apart, and a Small chart's plot (103 points) of 1.1012 to 1.1095 V took the 5 mV step, of which
+/// the range holds one mark: it read "1,105 V" alone, its 2 mV marks 22.6 points apart (BC-3381).
 pub fn value_grid(lo: f64, hi: f64, points_per_value: f64, decimals: usize) -> Vec<GridMark> {
     let span = hi - lo;
     if !(span.is_finite() && span > 0.0 && points_per_value.is_finite() && points_per_value > 0.0) {
@@ -471,8 +484,14 @@ pub fn value_grid(lo: f64, hi: f64, points_per_value: f64, decimals: usize) -> V
     while i + 1 < steps.len() && count(at(i)) > 5 {
         i += 1;
     }
-    while i > 0 && count(at(i)) < 3 && at(i - 1) * points_per_value >= VALUE_LABEL_MIN {
-        if count(at(i - 1)) > 5 {
+    while i > 0 {
+        let (marks, gap) = (count(at(i)), at(i - 1) * points_per_value);
+        let finer = if marks < 2 {
+            gap > VALUE_LABEL_SHOWN
+        } else {
+            marks < 3 && gap >= VALUE_LABEL_MIN
+        };
+        if !finer || count(at(i - 1)) > 5 {
             break;
         }
         i -= 1;
@@ -529,9 +548,12 @@ pub(super) fn least_marks(lo: f64, hi: f64, decimals: usize) -> usize {
 }
 
 /// The values the automatic bounds of an axis whose unit is written with `decimals` reach for drawn values from `lo`
-/// to `hi` (item 314): the multiples of its least step ([`least_step`]) at or below `lo` and at or above `hi`, so that
-/// two marks frame values that move by less than that step. `None` when both are one multiple (values of no height,
-/// which egui_plot widens by the time span), or for values that are not finite or not in order.
+/// to `hi` (item 314): the multiple of its least step ([`least_step`]) at or below `lo` and the one at or above `hi`,
+/// so that two marks frame the values. `None` when the two are one multiple (`lo` and `hi` one value on a multiple),
+/// or for values that are not finite or not in order. A flat value off the multiples, a stored 1.1 V for one
+/// (1.100 000 023 8 as an `f32`), gets the two around it: the caller keeps flat lines, which egui_plot widens by the
+/// time span, out of the reach (`chart::value_bounds` asks for it only when the bounds egui_plot would show hold fewer
+/// than two marks of the step).
 pub(super) fn least_reach(lo: f64, hi: f64, decimals: usize) -> Option<(f64, f64)> {
     if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
         return None;
@@ -1250,6 +1272,35 @@ mod tests {
         assert_eq!(least_step(usize::MAX), 1e-6, "at most six");
     }
 
+    /// Item 314: the reach of automatic bounds is the multiple of the least step at or below the values and the one at
+    /// or above them, also for a flat value off the multiples (a stored 1.1 V is 1.100 000 023 8 as an `f32`), and
+    /// none only for one value on a multiple, or values that are not finite or not in order: the caller keeps flat
+    /// lines out (`chart::value_bounds`).
+    #[test]
+    fn the_reach_is_the_multiples_around_the_values_unless_they_are_one_multiple() {
+        let close = |got: Option<(f64, f64)>, want: (f64, f64)| matches!(got, Some((a, b)) if (a - want.0).abs() < 1e-12 && (b - want.1).abs() < 1e-12);
+        let stored = f64::from(1.1f32);
+        for (lo, hi, want) in [
+            (1.1004, 1.1006, (1.100, 1.101)),
+            (1.1001, 1.1019, (1.100, 1.102)),
+            (1.1004, 1.1004, (1.100, 1.101)),
+            (stored, stored, (1.100, 1.101)),
+            (1.1, 1.1013, (1.100, 1.102)),
+        ] {
+            let got = least_reach(lo, hi, 3);
+            assert!(close(got, want), "{lo}..{hi}: {got:?}");
+        }
+        for (lo, hi) in [
+            (1.1, 1.1),
+            (0.0, 0.0),
+            (1.2, 1.1),
+            (f64::NAN, 1.1),
+            (1.1, f64::INFINITY),
+        ] {
+            assert_eq!(least_reach(lo, hi, 3), None, "{lo}..{hi}");
+        }
+    }
+
     /// Item 291 (BC-2957): the marks of a volt axis by 0.005 V take three decimals, the unit's, so that neighbours read
     /// apart: "1,100 V", "1,105 V", "1,110 V" for a SoC voltage over 13 mV on a 160-point chart. Before, the marks
     /// had two decimals at most and neighbours read the same.
@@ -1359,6 +1410,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Item 314 (BC-3381): an axis whose range holds two multiples of its least step or more labels two marks or more
+    /// (more than 20 points apart, where egui_plot labels them) on plots of 100 points or more: every range of 2 to 30
+    /// least steps by 0.05 of one, at six offsets, on plots of 100 to 119 points (a Small chart's are 103 to 106) and
+    /// on those of the other sizes, for units of 0 to 3 decimals; and a seeded sweep of 2 to 200 000 least steps on
+    /// plots of 100 to 600 points. Before, a range of about 8.3 to 10 least steps on a plot of 100 to 119 points took
+    /// the step of 5 least steps, which it holds once, as the 2.5 step is not written exactly and the 2 step stood
+    /// under the 24 points asked for a third mark: 1 890 of the 185 130 ranges here had one mark or none, and
+    /// 1.10078 to 1.10992 V on 103 points read "1,105 V" alone.
+    #[test]
+    fn a_range_over_two_least_steps_labels_two_marks() {
+        let labelled = |lo: f64, hi: f64, height: f64, decimals: usize| -> usize {
+            let ppv = height / (hi - lo);
+            value_grid(lo, hi, ppv, decimals)
+                .iter()
+                .filter(|m| m.step_size * ppv > 20.0)
+                .count()
+        };
+        let mut short = Vec::new();
+        // (unit decimals, a value of its range): volts, GHz, dBm (written whole, marked to 0.01), a load in percent
+        // and a power of 10 kW.
+        for (decimals, at) in [(3, 1.1), (2, 4.6), (0, -60.0), (1, 45.0), (1, 1e4)] {
+            let least = least_step(decimals);
+            for height in [
+                100.0, 103.0, 105.0, 106.0, 110.0, 115.0, 119.0, 153.0, 156.0, 243.0, 246.0,
+            ] {
+                for steps in (40..=600).map(|k| f64::from(k) * 0.05) {
+                    for offset in [0.0, 0.13, 0.37, 0.5, 0.71, 0.9] {
+                        let lo = at + offset * least;
+                        let hi = lo + steps * least;
+                        if labelled(lo, hi, height, decimals) < 2 {
+                            short.push((decimals, lo, hi, height));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            short.is_empty(),
+            "{} axes with one mark or none, the first {:?}",
+            short.len(),
+            short.iter().take(5).collect::<Vec<_>>()
+        );
+        perfy_testkit::check("history-axis-two-marks", 20_000, |rng, _| {
+            let decimals = usize::try_from(rng.below(4)).unwrap_or(0);
+            let least = least_step(decimals);
+            let magnitude = 10f64.powf(rng.unit_f64() * 6.0 - 2.0);
+            let lo = if rng.chance(0.5) {
+                magnitude
+            } else {
+                -magnitude
+            };
+            let hi = lo + least * 2.0 * 10f64.powf(rng.unit_f64() * 5.0);
+            let height = 100.0 + rng.unit_f64() * 500.0;
+            let n = labelled(lo, hi, height, decimals);
+            if n < 2 {
+                return Err(format!(
+                    "{n} marks for {lo}..{hi} ({decimals} decimals) in {height}"
+                ));
+            }
+            Ok(())
+        });
     }
 
     /// Item 314 (BC-2957): the axes of a chart with two units take no step finer than their unit's last decimal: a

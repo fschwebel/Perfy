@@ -10,8 +10,9 @@
 //! labels them ([`paint_axes`]); the marks it will label are also given to the column ([`marks_of`]).
 
 use super::axis::{
-    SharedAxis, dual_spacer, from_zero, least_marks, least_reach, right_formatter, shared_axis,
-    temperature_bounds, time_spacer, value_spacer, x_formatter, x_of, y_formatter,
+    SharedAxis, VALUE_LABEL_SHOWN, dual_spacer, from_zero, least_marks, least_reach,
+    right_formatter, shared_axis, temperature_bounds, time_spacer, value_spacer, x_formatter, x_of,
+    y_formatter,
 };
 use super::column::{ChartMarks, TimeColumn};
 use super::defaults;
@@ -732,8 +733,9 @@ fn tails_range(tails: &[(Style, String, SeriesId, Segments)]) -> Option<(f64, f6
 }
 
 /// egui_plot's spacing of a value axis's labelled marks, in points (`AxisHints::label_spacing` of a y axis): marks
-/// closer than the first have no label, a label between the two is faded.
-const LABEL_SPACING: (f32, f32) = (20.0, 30.0);
+/// closer than the first have no label, a label between the two is faded. The first is the one `axis::value_grid`
+/// steps down to for a second mark ([`VALUE_LABEL_SHOWN`]).
+const LABEL_SPACING: (f32, f32) = (VALUE_LABEL_SHOWN as f32, 30.0);
 
 /// egui_plot's least grid spacing (`Plot::grid_spacing`), in points: the value span it gives a spacer is this many
 /// points' worth.
@@ -796,7 +798,9 @@ pub(super) fn labelled_marks(
 pub(super) struct ValueBounds {
     pub fixed: Option<(f64, f64)>,
     /// What automatic bounds include: 0 for a unit that starts at zero and for an empty chart, 1 for an empty chart,
-    /// and the multiples of the axis's least step around values that move by less than it (item 314).
+    /// and, when the bounds would otherwise hold fewer than two marks of the axis's least step, its multiples around
+    /// the drawn values (item 314, [`value_bounds`]): around values that move by less than the step, and by up to
+    /// almost two of it (1.1001 to 1.1019 V reach 1.100 and 1.102 V).
     pub include: [Option<f64>; 4],
 }
 
@@ -3061,6 +3065,9 @@ mod tests {
         assert!(close(tiny, (0.0, 0.01)), "{tiny:?}");
         let live = reach(Unit::Volt, 3, (1.1004, 1.1006), Some((1.1006, 1.1013)));
         assert!(close(live, (1.100, 1.102)), "{live:?}");
+        // Values that move by almost two steps: their bounds, 5 % added, hold one mark (1.101 V).
+        let nearly_two = reach(Unit::Volt, 3, (1.1001, 1.1019), None);
+        assert!(close(nearly_two, (1.100, 1.102)), "{nearly_two:?}");
         for (unit, decimals, drawn) in [
             (Unit::Volt, 3, (1.100, 1.101)),
             (Unit::Volt, 3, (1.1, 1.3)),
@@ -3275,12 +3282,16 @@ mod tests {
         (marks, range)
     }
 
-    /// Item 314 (BC-2957): a chart's value axis labels at least two marks that read apart and exactly, with one number
-    /// of decimals at most its unit's, on the plots of the three chart sizes: a SoC voltage over 1 mV, within it
-    /// (minute averages), over 1.2 mV and over 10 mV; a clock over 1 and 3 MHz; power within 4 mW and over 87 W; a
-    /// fractional count; a Wi-Fi signal over 1 dBm; flat series, which egui_plot widens by the time span; a load and a
+    /// Item 314 (BC-2957, BC-3381): a chart's value axis labels at least two marks that read apart and exactly, with
+    /// one number of decimals at most its unit's, on each plot height of the three chart sizes ([`plot_heights`], with
+    /// egui's label of 15 points and the window's of 17: 103 to 106, 153 to 156 and 243 to 246 points): a SoC voltage
+    /// over 1 mV, within it (minute averages), over 1.2 mV, over 8 to 8.3 mV off the round values and over 10 mV; a
+    /// clock over 1 and 3 MHz and over 80 to 83 MHz; power within 4 mW and over 87 W; a fractional count; a Wi-Fi
+    /// signal over 1 dBm and over 0.08 dBm; flat series, which egui_plot widens by the time span; a load and a
     /// temperature (fixed bounds); huge ranges. Before, a voltage over 1 mV read "1,100 V", "1,101 V", "1,101 V", a
-    /// clock over 3 MHz "4,60 GHz" four times and the fractional count "0,00" four times.
+    /// clock over 3 MHz "4,60 GHz" four times and the fractional count "0,00" four times; then, on a Small chart's
+    /// plot (103 to 106 points), the voltage over 8.3 mV read "1,105 V" alone and the clock over 83 MHz "4,55 GHz"
+    /// alone (BC-3381).
     #[test]
     fn a_value_axis_labels_two_marks_that_read_apart_and_exactly() {
         let volts = display_scale(Unit::Volt, "cpu.voltage.soc", 1.1);
@@ -3294,10 +3305,17 @@ mod tests {
             ("voltage over 1 mV", Unit::Volt, volts, (1.100, 1.101)),
             ("voltage within 1 mV", Unit::Volt, volts, (1.1004, 1.1006)),
             ("voltage over 1.2 mV", Unit::Volt, volts, (1.1004, 1.1016)),
+            ("voltage over 8.3 mV", Unit::Volt, volts, (1.1012, 1.1095)),
+            ("voltage over 8.1 mV", Unit::Volt, volts, (1.1012, 1.1093)),
+            ("voltage over 8 mV", Unit::Volt, volts, (1.101, 1.109)),
+            ("core voltage over 8 mV", Unit::Volt, volts, (1.201, 1.209)),
             ("voltage over 10 mV", Unit::Volt, volts, (1.100, 1.110)),
             ("flat voltage", Unit::Volt, volts, (1.2, 1.2)),
             ("clock over 1 MHz", Unit::Hertz, ghz, (2.5, 2.501)),
             ("clock over 3 MHz", Unit::Hertz, ghz, (4.601, 4.604)),
+            ("clock over 83 MHz", Unit::Hertz, ghz, (4.512, 4.595)),
+            ("clock over 82 MHz", Unit::Hertz, ghz, (4.611, 4.693)),
+            ("clock over 80 MHz", Unit::Hertz, ghz, (4.51, 4.59)),
             ("flat clock", Unit::Hertz, ghz, (4.6, 4.6)),
             ("power within 4 mW", Unit::Watt, watts, (0.001, 0.004)),
             ("power", Unit::Watt, watts, (3.0, 90.0)),
@@ -3309,6 +3327,12 @@ mod tests {
                 dbm,
                 (-61.0, -60.0),
             ),
+            (
+                "Wi-Fi signal over 0.08 dBm",
+                Unit::DecibelMilliwatt,
+                dbm,
+                (-60.092, -60.009),
+            ),
             ("load", Unit::Ratio, load, (12.0, 80.0)),
             (
                 "temperature within 0.1 °C",
@@ -3319,8 +3343,15 @@ mod tests {
             ("huge count", Unit::Count, count, (0.0, 1e15)),
             ("absurd count", Unit::Count, count, (-1e30, 1e30)),
         ];
+        // Each height egui_plot gives the plot of a chart of each size, with egui's label (15 points) and the
+        // window's (17 points): the first frame's and the settled one.
+        let heights: Vec<f32> = super::super::compose::ChartSize::ALL
+            .iter()
+            .flat_map(|size| [15.0, 17.0].map(|label| plot_heights(size.height(), label)))
+            .flatten()
+            .collect();
         for (name, unit, scale, drawn) in cases {
-            for height in [106.0, 156.0, 246.0] {
+            for &height in &heights {
                 let (marks, range) = left_marks(unit, &scale, drawn, height);
                 assert!(
                     marks.len() >= 2,
@@ -3416,6 +3447,153 @@ mod tests {
                     h.output().shapes.iter().map(|c| c.shape.clone()).collect();
                 let (left, _) = painted_marks(&shapes, *transform.frame());
                 assert_eq!(left, texts, "{name} {theme:?}");
+            }
+        }
+    }
+
+    /// What a chart of `infos` over `data`, `height` points high, paints in `theme` once its plot has settled (four
+    /// frames), as the page draws it (the time column measures its marks, [`axis_marks`], then the chart is drawn): the
+    /// texts beside its plot ([`painted_marks`]: left, right), the height of the plot and the height of an axis label;
+    /// with the window's fonts and look when `look` is set, else egui's.
+    fn painted_chart(
+        infos: &[SeriesInfo],
+        data: &HistoryData,
+        height: f32,
+        theme: egui::Theme,
+        look: bool,
+    ) -> ((Vec<String>, Vec<String>), f32, f32) {
+        let (infos, data) = (infos.to_vec(), data.clone());
+        let profile = FormatProfile::day_first();
+        let hidden = BTreeSet::new();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(900.0, 400.0))
+            .with_pixels_per_point(1.0)
+            .with_theme(theme)
+            .build_ui_state(
+                move |ui, label: &mut f32| {
+                    if look {
+                        ui.ctx().set_fonts(crate::ui::fonts::embedded());
+                        if crate::ui::fonts::embedded_in_effect(ui.ctx()) {
+                            crate::ui::look::install(ui.ctx(), crate::ui::look::SLATE);
+                        }
+                    }
+                    let refs: Vec<&SeriesInfo> = infos.iter().collect();
+                    let view = ChartView {
+                        index: 0,
+                        title: "Chart",
+                        height,
+                        infos: &refs,
+                        data: &data,
+                        hidden: &hidden,
+                        range: (data.from, data.to),
+                        profile: &profile,
+                        cursor: None,
+                        pinned: false,
+                        held: false,
+                        live: None,
+                        column: TimeColumn::default(),
+                    };
+                    *label = label_height(ui);
+                    let marks = axis_marks(ui, &view, *label);
+                    let column =
+                        super::super::column::measure(ui, std::slice::from_ref(&marks), &[]);
+                    draw_chart(ui, &ChartView { column, ..view });
+                },
+                0.0,
+            );
+        h.run_steps(4);
+        let frame = *egui_plot::PlotMemory::load(&h.ctx, plot_id(0))
+            .expect("plot memory")
+            .transform()
+            .frame();
+        let shapes: Vec<egui::Shape> = h.output().shapes.iter().map(|c| c.shape.clone()).collect();
+        (painted_marks(&shapes, frame), frame.height(), *h.state())
+    }
+
+    /// Item 314 (BC-3381): a Small chart (120 points) of values that span about nine units of their unit's last
+    /// decimal paints two marks or more on its settled plot (105 points with egui's style, 103 with the window's look),
+    /// on the 2 mV and 20 MHz steps, written exactly: a SoC voltage from 1.1012 to 1.1095 V reads "1,102 V" to
+    /// "1,108 V", a clock from 4.512 to 4.595 GHz "4,52 GHz" to "4,58 GHz"; in both themes. Before, the 2.5 mV step
+    /// was left out (not written exactly with three decimals), the 2 mV marks stood 22.6 to 23 points apart, under
+    /// the 24 points asked for a third mark, and the axis took the 5 mV step, of which the range holds one mark: it
+    /// painted "1,105 V" alone and "4,55 GHz" alone.
+    #[test]
+    fn a_small_chart_of_values_over_nine_least_steps_paints_two_marks_in_both_themes() {
+        let cases = [
+            (
+                package_series(2, "cpu.voltage.soc"),
+                vec![1.1012, 1.1095, 1.105, 1.1012],
+                ["1,102", "1,104", "1,106", "1,108"].map(|n| format!("{n}\u{a0}V")),
+            ),
+            (
+                package_series(5, "cpu.freq.actual"),
+                vec![4.512e9, 4.595e9, 4.55e9, 4.53e9],
+                ["4,52", "4,54", "4,56", "4,58"].map(|n| format!("{n}\u{a0}GHz")),
+            ),
+        ];
+        let small = super::super::compose::ChartSize::Small.height();
+        let mut plots: Vec<(bool, f32)> = Vec::new();
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            for look in [false, true] {
+                for (info, values, texts) in &cases {
+                    let name = info.metric();
+                    let data = answer_of(&[(info.id.0, values.clone())]);
+                    let ((left, _), plot, label) =
+                        painted_chart(std::slice::from_ref(info), &data, small, theme, look);
+                    assert!(
+                        (plot - plot_heights(small, label)[1]).abs() < 0.5,
+                        "{name} {theme:?} look {look}: a plot of {plot} points, not settled"
+                    );
+                    assert_eq!(left, texts, "{name} {theme:?} look {look} on {plot} points");
+                    plots.push((look, plot));
+                }
+            }
+        }
+        // The window's label is taller than egui's, so its plot is lower: both settled heights were drawn.
+        let highest = |look: bool| {
+            plots
+                .iter()
+                .filter(|p| p.0 == look)
+                .map(|p| p.1)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert!(highest(true) < highest(false), "{plots:?}");
+    }
+
+    /// Item 314 (BC-2957): each axis of a chart with two units takes its own unit's decimals, for its step and for its
+    /// marks (`chart_axes`, `marks_of`, `paint_axes`): a SoC voltage over 0.4 mV (three decimals) and a power within
+    /// 4 mW (one, so marks of two) read "1,100 V" to "1,104 V" by 1 mV and "0,00 W" to "0,04 W" by 0.01 W, the voltage
+    /// on the left axis or on the right one; in both themes. With the first unit's decimals given to the right axis in
+    /// `chart_axes`, the power on the right read "0,00 W" three times and "0,01 W" twice, the voltage on the right
+    /// "1,10 V" to "1,14 V" by 10 mV, and this test was the only one of the package to fail.
+    #[test]
+    fn each_axis_of_a_two_unit_chart_takes_its_units_decimals_in_both_themes() {
+        let (soc, ppt) = (
+            package_series(2, "cpu.voltage.soc"),
+            package_series(1, "cpu.ppt"),
+        );
+        let data = answer_of(&[
+            (2, vec![1.1, 1.1002, 1.1004, 1.1001]),
+            (1, vec![0.001, 0.004, 0.002, 0.003]),
+        ]);
+        let volts: Vec<String> = ["1,100", "1,101", "1,102", "1,103", "1,104"]
+            .map(|n| format!("{n}\u{a0}V"))
+            .to_vec();
+        let watts: Vec<String> = ["0,00", "0,01", "0,02", "0,03", "0,04"]
+            .map(|n| format!("{n}\u{a0}W"))
+            .to_vec();
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            for (infos, sides) in [
+                ([soc.clone(), ppt.clone()], (&volts, &watts)),
+                ([ppt.clone(), soc.clone()], (&watts, &volts)),
+            ] {
+                let first = infos[0].metric().to_owned();
+                let (painted, _, _) = painted_chart(&infos, &data, 170.0, theme, false);
+                assert_eq!(
+                    (&painted.0, &painted.1),
+                    sides,
+                    "{first} on the left, {theme:?}"
+                );
             }
         }
     }

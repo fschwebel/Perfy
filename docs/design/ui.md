@@ -1073,15 +1073,25 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the millivolt, clocks are written to 10 MHz in GHz). Automatic bounds that would hold fewer than two marks of the
   least step reach its multiples around the drawn values (`axis::least_reach`, `chart::value_bounds`): a SoC voltage
   that moves between 1.1004 and 1.1006 V is drawn between "1.100 V" and "1.101 V", nearly flat, and a clock that
-  moves by 3 MHz between "4.60 GHz" and "4.61 GHz". A flat line keeps egui_plot's widening by the time span. Before,
-  the step followed the plot's height alone: a voltage over 1 mV was marked by 0.5 mV and read "1.100 V", "1.101 V",
-  "1.101 V", a mark of 1.1025 V by 2.5 mV read "1.103 V", the clock read "4.60 GHz" four times, and the right axis of
-  a chart with two units over 0.4 mV read "1.100 V" five times. Tests: `axis::tests`
+  moves by 3 MHz between "4.60 GHz" and "4.61 GHz". A flat line keeps egui_plot's widening by the time span. Without
+  the 2.5 step at the least step's decade, the steps there go from 2 to 5 units of the last decimal; a step that gives
+  fewer than two marks gives way to a finer one wherever egui_plot labels its marks (more than 20 points apart,
+  `axis::VALUE_LABEL_SHOWN`), not only from 24 points as for a third mark, so on a plot of 100 points or more any
+  range that holds two multiples of the least step has two labelled marks or more. Labels 20 to 30 points apart are
+  faded, as egui_plot fades them. Before, the step followed the plot's height alone: a voltage over 1 mV was marked by
+  0.5 mV and read "1.100 V", "1.101 V", "1.101 V", a mark of 1.1025 V by 2.5 mV read "1.103 V", the clock read
+  "4.60 GHz" four times, and the right axis of a chart with two units over 0.4 mV read "1.100 V" five times; then a
+  Small chart (a plot of 103 to 106 points) of values over 8.6 to 10 least steps took the 5-unit step and read one
+  mark, "1.105 V" alone for 1.1012 to 1.1095 V (BC-3381). Tests: `axis::tests`
   `no_axis_marks_a_step_finer_than_its_units_last_decimal`, `the_marks_of_a_volt_axis_over_one_millivolt_read_apart`,
   `a_two_unit_axis_marks_no_step_finer_than_its_units_last_decimal`,
-  `a_step_is_written_exactly_with_a_whole_number_of_its_last_decimal`; `chart::tests`
-  `automatic_bounds_reach_two_marks_of_the_least_step`, `a_value_axis_labels_two_marks_that_read_apart_and_exactly`,
-  `a_chart_of_values_within_their_last_decimal_draws_them_between_two_marks_in_both_themes`.
+  `a_step_is_written_exactly_with_a_whole_number_of_its_last_decimal`, `a_range_over_two_least_steps_labels_two_marks`,
+  `the_reach_is_the_multiples_around_the_values_unless_they_are_one_multiple`; `chart::tests`
+  `automatic_bounds_reach_two_marks_of_the_least_step`, `a_value_axis_labels_two_marks_that_read_apart_and_exactly`
+  (each plot height of the three chart sizes),
+  `a_chart_of_values_within_their_last_decimal_draws_them_between_two_marks_in_both_themes`,
+  `a_small_chart_of_values_over_nine_least_steps_paints_two_marks_in_both_themes`,
+  `each_axis_of_a_two_unit_chart_takes_its_units_decimals_in_both_themes`.
 - Time marks (UIR-16, item 295, `axis::time_step`): the charts' time axes, Bottlenecks' lanes and the overview of the
   whole history take one step rule, the first step whose marks stand at least 90 points apart: 1 s to 30 s, 1 min to
   30 min, 1 h to 12 h, a local day, two days, a week (on Mondays), then the local start of every 1, 2, 3 or 6 months
