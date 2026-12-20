@@ -521,6 +521,18 @@ fn slow_bench_rollup_and_compaction() {
 /// One tick of a 1 Hz group of `ids` (a third nearly constant, a third ±100 LSB, a third random in
 /// 0-1,000 LSB, as `open_block`'s memory test) with 16 process rows (an idle desktop, overhead.md §4.2).
 fn desktop_tick(w: &mut Writer, rng: &mut Rng, ids: &[SeriesId], values: &mut [i64], tick: i64) {
+    desktop_tick_with(w, rng, ids, values, tick, 16);
+}
+
+/// [`desktop_tick`] with `procs` process rows.
+fn desktop_tick_with(
+    w: &mut Writer,
+    rng: &mut Rng,
+    ids: &[SeriesId],
+    values: &mut [i64],
+    tick: i64,
+    procs: u64,
+) {
     for (k, v) in values.iter_mut().enumerate() {
         *v = match k % 3 {
             0 => (*v + rng.range_i64(-1, 1)).clamp(0, 1_000),
@@ -534,7 +546,7 @@ fn desktop_tick(w: &mut Writer, rng: &mut Rng, ids: &[SeriesId], values: &mut [i
         .map(|(id, v)| (*id, Some(*v as f64 / 10.0), SampleFlags::NONE))
         .collect();
     const IMAGES: [&str; 4] = ["a.exe", "b.exe", "c.exe", "d.exe"];
-    let rows: Vec<crate::testutil::TestRow> = (0..16u64)
+    let rows: Vec<crate::testutil::TestRow> = (0..procs)
         .map(|p| {
             (
                 100 + p,
@@ -681,6 +693,172 @@ fn slow_bench_shared_open_block() {
             if rebuild { "rebuild" } else { "shared" },
             ms.join(", ")
         );
+    }
+}
+
+/// The store of [`slow_bench_shared_open_block_late_in_the_day`]: 280 series at 1 Hz with `procs` process rows per
+/// tick, 20 series at 2 s and 10 at 5 s (groups sealed daily), from 00:00 UTC on, with a stage commit after every
+/// 5 s.
+struct Day {
+    w: Writer,
+    fast: Vec<SeriesId>,
+    slow: Vec<(GroupId, i64, Vec<SeriesId>)>,
+    procs: u64,
+    rng: Rng,
+    values: Vec<i64>,
+    /// The next tick.
+    t: i64,
+}
+
+impl Day {
+    const FAST: usize = 280;
+
+    fn new(dir: &TestDir, procs: u64) -> Day {
+        let policy = StagePolicy {
+            interval_us: i64::MAX,
+            max_pending_samples: usize::MAX,
+            ..StagePolicy::default()
+        };
+        let (mut w, fast) = wide_writer(dir, Day::FAST, policy);
+        // Commits without a flush: the times measured are the readers', and the day's 14,400 commits write no
+        // more than they must.
+        w.connection()
+            .pragma_update(None, "synchronous", "OFF")
+            .expect("synchronous");
+        let slow = [(2u16, 2 * SECOND, 20usize), (3, 5 * SECOND, 10)]
+            .into_iter()
+            .map(|(g, period, n)| {
+                let group = GroupId(g);
+                w.register_group(group, &format!("every {} s", period / SECOND), period)
+                    .expect("group");
+                let ids = (0..n)
+                    .map(|i| {
+                        w.register_series(&desc(&format!("g{g}.m{i}"), 0.1), group, ts(BASE))
+                            .expect("series")
+                    })
+                    .collect();
+                (group, period, ids)
+            })
+            .collect();
+        Day {
+            w,
+            fast,
+            slow,
+            procs,
+            rng: Rng::new(505),
+            values: vec![500; Day::FAST],
+            t: BASE,
+        }
+    }
+
+    /// Feeds every second before `until`, with a stage commit after every 5 s.
+    fn run_to(&mut self, until: i64) {
+        while self.t < until {
+            let t = self.t;
+            desktop_tick_with(
+                &mut self.w,
+                &mut self.rng,
+                &self.fast,
+                &mut self.values,
+                t,
+                self.procs,
+            );
+            for (group, period, ids) in &self.slow {
+                if (t - BASE) % period == 0 {
+                    let samples: Vec<_> = ids
+                        .iter()
+                        .map(|id| {
+                            (
+                                *id,
+                                Some(self.rng.range_i64(0, 1000) as f64 / 10.0),
+                                SampleFlags::NONE,
+                            )
+                        })
+                        .collect();
+                    self.w.accept(&frame(*group, t, &samples)).expect("accept");
+                }
+            }
+            self.t += SECOND;
+            if (self.t - BASE) % (5 * SECOND) == 0 {
+                self.w.stage().expect("stage");
+            }
+        }
+    }
+}
+
+/// Item 505 (F5 of the performance hunt of 2026-12-20, P-F09 of the 0.2.4 audit): a store request's shared open
+/// block while the stage rows pile up. Every stage row holds a tick of a group sealed daily, so the 4 h seals of the
+/// 1 Hz group delete none, and the rows grow by 720 an hour until 00:00 UTC. At 01:00, 10:00 and 19:55 UTC (720,
+/// 7,200 and 14,340 rows; 19:55 so that the 30 commits that follow stay before the 20:00 seal), times a request
+/// without a stage commit since the previous one ("same") and one after a stage commit of 5 s ("extend"), each on
+/// a connection of its own, as a pipe request opens one. Two row sizes: 16 process rows per tick give rows of
+/// about 4.4 kB, which SQLite stores with an overflow page (a leaf cell of about 0.5 kB), and 8 give rows of about
+/// 3.9 kB, one per 4 KiB leaf page.
+#[test]
+fn slow_bench_shared_open_block_late_in_the_day() {
+    use crate::shared_open::SharedOpenBlock;
+    for procs in [16, 8] {
+        let dir = TestDir::new("bench-stage-rows");
+        let mut day = Day::new(&dir, procs);
+        let fill = Instant::now();
+        for (label, until) in [
+            ("01:00", HOUR),
+            ("10:00", 10 * HOUR),
+            ("19:55", 19 * HOUR + 55 * 60 * SECOND),
+        ] {
+            day.run_to(BASE + until);
+            let (rows, bytes): (i64, i64) = reader_snapshot(&dir)
+                .query_row(
+                    "SELECT count(*), coalesce(sum(length(data)), 0) FROM stage",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("stage rows");
+            let at = format!(
+                "{procs} process rows per tick, {label} UTC, {rows} stage rows of {:.0} B",
+                bytes as f64 / rows.max(1) as f64
+            );
+            println!(
+                "BENCH {at}: filled in {:.0} s",
+                fill.elapsed().as_secs_f64()
+            );
+            let shared = SharedOpenBlock::new();
+            let first = timed(|| {
+                shared.read(&reader_snapshot(&dir)).expect("first");
+            });
+            println!(
+                "BENCH {at}: first request (a rebuild) {:.0} ms",
+                first.as_secs_f64() * 1e3
+            );
+            bench(
+                &format!("{at}: request without a commit since the last"),
+                30,
+                || {
+                    let conn = reader_snapshot(&dir);
+                    timed(|| {
+                        std::hint::black_box(shared.read(&conn).expect("same"));
+                    })
+                },
+            );
+            bench(
+                &format!("{at}: request after one stage commit (5 s)"),
+                30,
+                || {
+                    let next = day.t + 5 * SECOND;
+                    day.run_to(next);
+                    let conn = reader_snapshot(&dir);
+                    timed(|| {
+                        std::hint::black_box(shared.read(&conn).expect("extend"));
+                    })
+                },
+            );
+            let stats = shared.stats();
+            assert_eq!(
+                (stats.rebuilt, stats.same, stats.extended, stats.not_kept),
+                (1, 30, 30, 0),
+                "{stats:?}"
+            );
+        }
     }
 }
 

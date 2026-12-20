@@ -3,35 +3,57 @@
 //! A reader on its own connection sees the writer's open block only through the committed stage rows
 //! ([`reader::open_block_from_stage`]). Rebuilt for each request, that costs the whole block (10-15 MB
 //! near the end of a 4 h block) and 100-300 ms, per running request (BC-150). [`SharedOpenBlock`] keeps the
-//! last replay instead, as a [`Version`]: the block and, per stage row it replayed, the row's identity and
-//! the last tick of each group it holds. Each request brings it up to date inside its own read
-//! transaction: it reads the sealed-until marks, the series catalogue and the stage index (`id`, `t0`,
-//! `t1`, `length(data)`, no blob), then
+//! last replay instead, as a [`Version`]: the block, the largest stage row id of its snapshot and, per sample
+//! group, the last row whose replay restored ticks of the group. Each request brings it up to date inside its own
+//! read transaction. It reads the writer epoch, the sealed-until marks, the series catalogue and the largest stage
+//! row id, never the whole stage index: the rows that hold a tick of a group sealed daily stay until 00:00 UTC,
+//! 720 an hour, and with 14,340 of them a request took a median of 11 to 57 ms, most of it reading their index
+//! (item 505, overhead.md §4.5). Then
 //!
-//! - **same**: the index and the marks are the version's: the version is used as it is;
-//! - **extend**: the marks did not move back and every row of the version that the marks do not cover is
-//!   still there, unchanged, before every other row: a clone of the version (it shares the packed data,
-//!   V5.10) drops the ticks the raised marks cover ([`OpenBlock::take_front`]) and replays only the other
-//!   rows, read with `id >` the last row kept;
-//! - otherwise (**rebuild**): a replay of every row from an empty version, as before. This is the first
-//!   request, and a snapshot older than the version (its marks lower, or rows of the version missing): that
-//!   request gets its own rebuilt block, and the newer version stays current (R8-F01).
+//! - **same**: the epoch, the marks and the largest id are the version's: the version is used as it is;
+//! - **extend**: no mark moved back, and a mark rose or the largest id grew: a clone of the version (it shares
+//!   the packed data, V5.10) drops the ticks the raised marks cover ([`OpenBlock::take_front`]) and replays the
+//!   rows after the last row of the version that the marks do not cover, read with `id >` that row;
+//! - otherwise (**rebuild**): a replay of every row from an empty version. This is the first request, a change
+//!   of writer epoch, and a snapshot older than the version (its epoch or a mark lower, a group missing, or with
+//!   the same marks a smaller largest id): that request gets its own rebuilt block, and the newer version stays
+//!   current (R8-F01).
 //!
-//! Writer epoch (R8-F02): the snapshot also holds the writer epoch (`job_state` `writer/epoch`), which every
-//! writer start and every quarantined stage row increments. A version is extended only within its epoch; an
-//! older epoch is an older snapshot, a newer one a rebuild that replaces the version.
-//!
-//! One snapshot (BC-99): every input comes from the caller's read transaction, and a version is used only
-//! when it is what a full replay of that snapshot gives: the result equals
+//! One snapshot (BC-99): every input comes from the caller's read transaction, and the result equals
 //! [`reader::open_block_from_stage`] on the same connection (property test in `shared_open_tests.rs`). The
-//! argument for the row identities: within one epoch, the writer deletes a stage row only when the
-//! sealed-until marks cover every tick it holds (the seal's transaction raises the mark and deletes the rows
-//! it covers); a quarantine or another writer's start changes the epoch. So
-//! a row of a version that the snapshot's marks do not cover cannot have been deleted, and its id still
-//! names the same row (the key is checked as well); a covered row's id may name a new row (SQLite reuses
-//! the largest id once its row is deleted), which is then replayed like any new row. A version is kept only
-//! if every row replayed: with a row that does not, the request gets its own result (its rows counted as
-//! skipped, as before) and the next request extends the same version again.
+//! argument rests on what changes the stage rows within one writer epoch (`job_state` `writer/epoch`, R8-F02):
+//!
+//! 1. A stage commit inserts a row. SQLite numbers it after every row present (`id INTEGER PRIMARY KEY` without
+//!    AUTOINCREMENT: the largest id plus one), so the id of a deleted row comes back once no larger id remains.
+//! 2. A seal raises a group's mark and, in the same transaction, deletes the rows that the marks then cover
+//!    (every tick of the row before its group's mark). A seal always raises a mark.
+//! 3. The rewrite of older blob formats (`migrate::rewrite_pass`, in the writer's maintenance passes) writes a
+//!    row's bytes again, with the same groups, ticks and samples.
+//! 4. Everything else increments the epoch in its transaction: a writer's start
+//!    ([`crate::writer::Writer::resume`]; a second writer on the file starts the same way) and the quarantine of a
+//!    stage row ([`crate::quarantine::move_row`]).
+//!
+//! So between the version's snapshot and a snapshot of the same epoch with the same marks, only stage commits
+//! were made, in one direction or the other: the snapshot with the larger largest id holds the other's rows and
+//! the rows after that id, and with the same largest id both hold the same rows. With a mark raised, the snapshot
+//! is the newer one: every row of the version that its marks do not cover is still there, unchanged, and every
+//! row inserted since comes after the last of them, `after`. The rows after `after` are new rows and rows of the
+//! version that the marks cover, which restore nothing. To find `after` without the rows, the version keeps per
+//! group the last row whose replay restored ticks of the group: a replay restores only ticks at or after the mark
+//! and after those the block holds ([`OpenBlock::restore`]), so the restored ticks of a group grow with the row
+//! id, and a group's mark leaves a row of the group uncovered only if it leaves that last row uncovered. A version
+//! is kept only if every row replayed: with a row that does not, the request gets its own result (its rows counted
+//! as skipped, as a rebuild counts them) and the next request extends the same version again.
+//!
+//! Not detected: a change of the stage rows within one epoch that none of 1-4 makes, that is another program
+//! writing the database while the collector runs (only SYSTEM, the Administrators and the collector's service may
+//! write the data folder, security-architecture.md). The shared copy may then keep the samples of a row deleted or
+//! rewritten that way, or miss a row that the writer then numbers like a deleted one, until the seal that covers
+//! those rows or the next writer start, which rebuilds it. The writer seals from its own memory, neither from the
+//! stage rows nor from this copy. Still found: a mark that moved back, a missing group, with the same marks a
+//! largest id below the version's (taken for an older snapshot) and, after a seal, a largest id below the last row
+//! that the marks leave uncovered (a rebuild). Up to item 505, each request compared the version with the whole
+//! stage index (ids, tick spans and sizes).
 //!
 //! Concurrency: the mutex guards only the pointer to the current version (no reading, decoding or copying
 //! under it). A request holds its version through an `Arc` for as long as its view lives, so an update by
@@ -48,31 +70,19 @@ use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
 use rusqlite::Connection;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-
-/// What identifies a stage row besides its id: its tick span and its size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RowKey {
-    t0: i64,
-    t1: i64,
-    len: i64,
-}
-
-/// A stage row replayed into a version.
-#[derive(Debug, Clone)]
-struct Applied {
-    key: RowKey,
-    /// The last tick of each group in the row (all of it, sealed part included).
-    last: Vec<(GroupId, Timestamp)>,
-}
 
 /// The open block as one snapshot's stage rows and marks replay it.
 #[derive(Debug, Default)]
 pub struct Version {
     block: OpenBlock,
-    rows: BTreeMap<i64, Applied>,
+    /// The largest stage row id of the snapshot (`None`: no stage row).
+    last_id: Option<i64>,
+    /// Per sample group, the last stage row whose replay restored ticks of the group: its id and its last tick
+    /// of the group. An entry the group's mark covers is dropped, so there is at most one entry per group.
+    latest: BTreeMap<GroupId, (i64, Timestamp)>,
     /// The sealed-until mark of every group of the snapshot.
     marks: BTreeMap<GroupId, Option<Timestamp>>,
     /// The writer epoch of the snapshot ([`crate::writer::EPOCH_KEY`]).
@@ -137,12 +147,13 @@ pub struct SharedOpenBlock {
     not_kept: AtomicU64,
 }
 
-/// What a snapshot holds, without the stage blobs.
+/// What a snapshot holds, without the stage rows.
 struct Snapshot {
     epoch: Option<i64>,
     series: Vec<(SeriesId, SeriesInfo)>,
     marks: BTreeMap<GroupId, Option<Timestamp>>,
-    index: BTreeMap<i64, RowKey>,
+    /// The largest stage row id (`None`: no stage row).
+    last_id: Option<i64>,
 }
 
 impl Snapshot {
@@ -176,114 +187,98 @@ impl Snapshot {
             };
             marks.insert(group, seal::sealed_until(conn, group)?);
         }
-        let mut index = BTreeMap::new();
-        {
-            let mut st = conn.prepare("SELECT id, t0, t1, length(data) FROM stage ORDER BY id")?;
-            let mut rows = st.query([])?;
-            while let Some(r) = rows.next()? {
-                index.insert(
-                    r.get::<_, i64>(0)?,
-                    RowKey {
-                        t0: r.get(1)?,
-                        t1: r.get(2)?,
-                        len: r.get(3)?,
-                    },
-                );
-            }
-        }
+        // One step down the rowid tree, whatever the number of rows.
+        let last_id = conn.query_row("SELECT max(id) FROM stage", [], |r| r.get(0))?;
         Ok(Snapshot {
             epoch: crate::writer::epoch(conn)?,
             series,
             marks,
-            index,
+            last_id,
         })
     }
 
     fn mark(&self, group: GroupId) -> Option<Timestamp> {
         self.marks.get(&group).copied().flatten()
     }
+
+    /// Whether the snapshot's mark of `group` leaves a row whose last tick of the group is `last` uncovered.
+    fn leaves(&self, group: GroupId, last: Timestamp) -> bool {
+        self.mark(group).is_none_or(|m| last >= m)
+    }
 }
 
 /// How a snapshot relates to a version.
 enum Plan {
     Same,
-    /// Keep these rows of the version; replay the snapshot's rows after `after` (the last row kept).
+    /// Replay the snapshot's rows after `after` (`None`: every row) onto a clone of the version.
     Extend {
-        kept: BTreeSet<i64>,
         after: Option<i64>,
     },
-    /// The version cannot be extended to the snapshot. `older`: the snapshot is older than the version (a
-    /// mark lower, or a row the marks do not cover gone), so the rebuilt block is not kept (R8-F01);
-    /// otherwise the stage rows changed in a way the writer does not change them, and the rebuild replaces
-    /// the version.
+    /// The version cannot be extended to the snapshot. `older`: the snapshot is older than the version, so the
+    /// rebuilt block is not kept (R8-F01); otherwise the stage rows are not what the writer leaves, and the
+    /// rebuild replaces the version.
     Rebuild {
         older: bool,
     },
 }
 
 fn plan(version: &Version, snap: &Snapshot) -> Plan {
-    // Another writer run, or a stage row quarantined: the row identities no longer hold (R8-F02).
+    // Another writer run, or a stage row quarantined: what the version replayed may have changed (R8-F02).
     if snap.epoch != version.epoch {
         return Plan::Rebuild {
             older: snap.epoch < version.epoch,
         };
     }
+    let mut raised = false;
     for (group, mark) in &version.marks {
-        // `None` (nothing sealed) is below every mark; a group never disappears.
+        // `None` (nothing sealed) is below every mark.
         match snap.marks.get(group) {
-            Some(now) if now >= mark => {}
-            Some(_) => return Plan::Rebuild { older: true },
-            None => return Plan::Rebuild { older: false },
+            Some(now) if now == mark => {}
+            Some(now) if now > mark => raised = true,
+            // A mark never moves back and a group is never deleted: the snapshot is older.
+            _ => return Plan::Rebuild { older: true },
         }
     }
-    let covered = |row: &Applied| {
-        row.last
-            .iter()
-            .all(|(g, last)| snap.mark(*g).is_some_and(|m| *last < m))
-    };
-    let mut kept = BTreeSet::new();
-    let mut dropped = 0usize;
-    for (id, row) in &version.rows {
-        if covered(row) {
-            dropped += 1;
-            continue;
-        }
-        match snap.index.get(id) {
-            Some(key) if *key == row.key => {
-                kept.insert(*id);
-            }
-            // A row the marks do not cover is gone: the snapshot is older (the writer deletes only covered
-            // rows, W2 of the R8 review).
-            None => return Plan::Rebuild { older: true },
-            Some(_) => return Plan::Rebuild { older: false },
+    // A group registered since the version's snapshot; one with a mark was sealed since.
+    let mut added = false;
+    for (group, mark) in &snap.marks {
+        if !version.marks.contains_key(group) {
+            added = true;
+            raised |= mark.is_some();
         }
     }
-    let after = kept.last().copied();
-    let mut new_rows = snap.index.keys().filter(|id| !kept.contains(id));
-    if let Some(after) = after
-        && new_rows.clone().any(|id| *id <= after)
-    {
+    if !raised {
+        // No seal between the two snapshots: only stage commits, each numbering its row after every row present.
+        return match snap.last_id.cmp(&version.last_id) {
+            std::cmp::Ordering::Less => Plan::Rebuild { older: true },
+            std::cmp::Ordering::Equal if !added => Plan::Same,
+            _ => Plan::Extend {
+                after: version.last_id,
+            },
+        };
+    }
+    // A seal since: the snapshot is the newer one. The last row of the version that its marks do not cover is
+    // the last row of its group among the version's entries (module documentation).
+    let after = version
+        .latest
+        .iter()
+        .filter(|(group, (_, last))| snap.leaves(**group, *last))
+        .map(|(_, (id, _))| *id)
+        .max();
+    // That row is still there, so no id is larger than the snapshot's largest (`None` is below every id).
+    if after > snap.last_id {
         return Plan::Rebuild { older: false };
     }
-    let marks_same = version.marks.len() == snap.marks.len()
-        && version
-            .marks
-            .iter()
-            .all(|(g, m)| snap.marks.get(g) == Some(m));
-    if dropped == 0 && new_rows.next().is_none() && marks_same {
-        return Plan::Same;
-    }
-    Plan::Extend { kept, after }
+    Plan::Extend { after }
 }
 
 /// Brings a clone of `base` to the snapshot: registers the catalogue, drops the ticks the raised marks
-/// cover and the rows they cover, and replays the rows after `after`. Returns the version and the number of
-/// rows that did not replay.
+/// cover, and replays the rows after `after` (`None`: every row). Returns the version and the number of rows
+/// that did not replay.
 fn extend(
     conn: &Connection,
     base: &Version,
     snap: &Snapshot,
-    kept: &BTreeSet<i64>,
     after: Option<i64>,
 ) -> Result<(Version, usize), ReadError> {
     let mut block = base.block.clone();
@@ -300,26 +295,39 @@ fn extend(
             block.take_front(*group, n);
         }
     }
-    let mut rows: BTreeMap<i64, Applied> = base
-        .rows
+    let mut latest: BTreeMap<GroupId, (i64, Timestamp)> = base
+        .latest
         .iter()
-        .filter(|(id, _)| kept.contains(id))
-        .map(|(id, row)| (*id, row.clone()))
+        .filter(|(group, (_, last))| snap.leaves(**group, *last))
+        .map(|(group, entry)| (*group, *entry))
         .collect();
     let mut skipped = 0;
-    let mut st = conn.prepare("SELECT id, data FROM stage WHERE id > ?1 ORDER BY id")?;
-    let mut found = st.query([after.unwrap_or(i64::MIN)])?;
+    // Without a bound when every row is replayed: `id > i64::MIN` would leave out a row numbered `i64::MIN`.
+    let mut st = match after {
+        Some(_) => conn.prepare("SELECT id, data FROM stage WHERE id > ?1 ORDER BY id")?,
+        None => conn.prepare("SELECT id, data FROM stage ORDER BY id")?,
+    };
+    let mut found = match after {
+        Some(after) => st.query([after])?,
+        None => st.query([])?,
+    };
     while let Some(r) = found.next()? {
         let id: i64 = r.get(0)?;
-        let blob: Vec<u8> = r.get(1)?;
-        let Some(key) = snap.index.get(&id).copied() else {
-            // Not possible within one transaction; count it rather than trust the version.
+        // Not possible within one read transaction (a row committed after the snapshot's own reads): counted,
+        // so that no version names a largest id below a row it holds.
+        if snap.last_id.is_none_or(|last| id > last) {
             skipped += 1;
             continue;
-        };
+        }
+        let blob: Vec<u8> = r.get(1)?;
         match block.replay_stage_row(&blob, |g| snap.marks.get(&g).copied()) {
             Ok(last) => {
-                rows.insert(id, Applied { key, last });
+                for (group, tick) in last {
+                    // The row restored ticks of the group exactly when its last one is at or after the mark.
+                    if snap.leaves(group, tick) {
+                        latest.insert(group, (id, tick));
+                    }
+                }
             }
             Err(_) => skipped += 1,
         }
@@ -327,7 +335,8 @@ fn extend(
     Ok((
         Version {
             block,
-            rows,
+            last_id: snap.last_id,
+            latest,
             marks: snap.marks.clone(),
             epoch: snap.epoch,
         },
@@ -365,29 +374,35 @@ impl SharedOpenBlock {
     /// transaction open around this call and every read of the result, BC-99).
     pub fn read(&self, conn: &Connection) -> Result<OpenRead, ReadError> {
         let snap = Snapshot::read(conn)?;
+        self.read_after(conn, &snap)
+    }
+
+    /// [`SharedOpenBlock::read`] once the snapshot's catalogue, marks, epoch and largest id are read: uses, extends
+    /// or rebuilds the current version, and keeps the result when it may.
+    fn read_after(&self, conn: &Connection, snap: &Snapshot) -> Result<OpenRead, ReadError> {
         let base = self.current();
         let empty = Version::default();
         let mut keep = true;
-        let (from, kept, after) = match base.as_ref().map(|v| (v, plan(v, &snap))) {
+        let (from, after) = match base.as_ref().map(|v| (v, plan(v, snap))) {
             Some((v, Plan::Same)) => {
                 self.same.fetch_add(1, Ordering::Relaxed);
                 return Ok(OpenRead::Shared(Arc::clone(v)));
             }
-            Some((v, Plan::Extend { kept, after })) => {
+            Some((v, Plan::Extend { after })) => {
                 self.extended.fetch_add(1, Ordering::Relaxed);
-                (&**v, kept, after)
+                (&**v, after)
             }
             Some((_, Plan::Rebuild { older })) => {
                 self.rebuilt.fetch_add(1, Ordering::Relaxed);
                 keep = !older;
-                (&empty, BTreeSet::new(), None)
+                (&empty, None)
             }
             None => {
                 self.rebuilt.fetch_add(1, Ordering::Relaxed);
-                (&empty, BTreeSet::new(), None)
+                (&empty, None)
             }
         };
-        let (version, skipped) = extend(conn, from, &snap, &kept, after)?;
+        let (version, skipped) = extend(conn, from, snap, after)?;
         if skipped > 0 {
             self.not_kept.fetch_add(1, Ordering::Relaxed);
             return Ok(OpenRead::Own(StageReplay {

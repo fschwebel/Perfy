@@ -4,14 +4,15 @@ Measured CPU and memory cost of Perfy's processes against the V5 budget of [test
 mean at most 15 ms of CPU per second of wall time (1.5 % of one core, DEC-81), p95 at most 20 ms/s, private bytes
 below 100 MB per process. The section numbers below are cited by code comments and by other documents.
 
-Status: v1, revised 2026-11-07. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
-service; agent, broker, helpers and PresentMon only through the soak records); no later overhead run is recorded.
+Status: v1, revised 2026-12-20. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
+service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
+section 4.5, benched again on 2026-12-20 (item 505); no later overhead run is recorded.
 
 | Subject | Current figure | Section |
 |---|---|---|
 | Console host, all native providers, idle desktop | 12.4-12.6 ms/s mean, p95 17-19 ms/s, private bytes at most 13.2 MB over 10 min | 2, 4.6 |
 | Private bytes over a 4 h block | under 35 MB outside the daily job; daily job peak 51 MB (partial day) | 4.3, 4.4 |
-| Pipe store requests | 2-6 ms each from one shared copy of the open block (233 ms and 9 MB each before) | 4.5 |
+| Pipe store requests | bringing the shared copy of the open block up to date: a median of 0.05-1.0 ms for one request at a time, 1.0-1.8 ms each for four at once after a stage commit, measured up to 19:55 UTC; the first request after a start is a rebuild, 0.2-0.3 s and 0.9-2.5 s at 14,340 stage rows (before item 505, 11-57 ms per request at 19:55 UTC; before V5.11, 233 ms and 9 MB each) | 4.5 |
 | Frame capture at 60-500 fps | 0.9-1.7 ms/s (7.1-11.5 ms/s before) | 5 |
 | GPU process memory counters | +0.35 ms/s | 6 |
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
@@ -192,17 +193,48 @@ process still rebuilds it. Measured in `perfy-store`'s `slow_bench_shared_open_b
 277 series at 1 Hz, 16 process rows per tick, the open block 3 h 30 min old and 8.9 MB packed; heap bytes from the
 store's own accounting, `OpenBlock::heap_bytes` and `shared_bytes`):
 
-| Request | Rebuild per request (before) | Shared copy (V5.11) |
-|---|---|---|
-| one request, no stage commit since the previous one | 233 ms median, 239 ms p95; 9.0 MB held for the request | 2.2 ms median, 3.2 ms p95 (reading the marks, the catalogue and the stage index); nothing copied |
-| one request after a stage commit (5 s of samples) | the same | 3.4 ms median, 4.3 ms p95; a version owns 0.72 MB, shares the rest |
-| four requests at once after a stage commit | 330-351 ms each; 4 x 9.0 MB | 4.4-5.7 ms each; one 8.9 MB copy, plus 0.72 MB per version still held by a running request |
-| first request after the collector starts | 233 ms | 367 ms (a rebuild, then kept) |
+| Request | Rebuild per request (before) | Shared copy (V5.11) | Shared copy, item 505 (2026-12-20, three runs) |
+|---|---|---|---|
+| one request, no stage commit since the previous one | 233 ms median, 239 ms p95; 9.0 MB held for the request | 2.2 ms median, 3.2 ms p95 (reading the marks, the catalogue and the stage index); nothing copied | 0.05-0.09 ms median, p95 up to 0.11 ms (the marks, the catalogue and the largest stage row id) |
+| one request after a stage commit (5 s of samples) | the same | 3.4 ms median, 4.3 ms p95; a version owns 0.72 MB, shares the rest | 0.55-0.62 ms median, p95 up to 0.80 ms; the same 0.72 MB |
+| four requests at once after a stage commit | 330-351 ms each; 4 x 9.0 MB | 4.4-5.7 ms each; one 8.9 MB copy, plus 0.72 MB per version still held by a running request | 1.0-1.8 ms each |
+| first request after the collector starts | 233 ms | 367 ms (a rebuild, then kept) | 200-255 ms (a rebuild) |
 
 The copy is held from the first request on (about 9-15 MB at the end of a block, the size of the writer's own open
 block) and replaced at each later request that sees new stage rows. In-process pipe test:
 `ipc::tests::os_pipe_queries_share_one_open_block`. Not measured: the private bytes of the installed service under a
 multi-client load (the 72 h soak, M10, measures the service).
+
+Item 505 (2026-12-20): the stage rows that hold a tick of a group sealed daily stay until 00:00 UTC (P-F09 of the
+0.2.4 audit), 720 an hour, and up to item 505 each request read the whole stage index (`id`, `t0`, `t1`,
+`length(data)`) into a map and compared it with the version's rows. A request now reads the writer epoch, the marks,
+the series catalogue and the largest stage row id, and decides "same" or "extend" from them and from one entry per
+sample group (the argument is in the module documentation of `shared_open.rs`). Measured in `perfy-store`'s
+`slow_bench_shared_open_block_late_in_the_day` (release build, 2026-12-20; 280 series at 1 Hz, 20 at 2 s and 10 at
+5 s, a stage commit every 5 s; "same": no stage commit since the previous request, "extend": one stage commit of 5 s
+since; each request on a connection of its own). Each run gives the median of 30 requests; the table gives the range
+of those medians over three runs of the build before item 505 (the base commit with this bench) and three of the
+build after, run alternately. The medians of one build's three runs differ by up to 2.1 times.
+
+| Stage rows (UTC time) | Rows of 4.4 kB (16 process rows per tick): same / extend, before | After | Rows of 3.9 kB (8 process rows per tick): same / extend, before | After |
+|---|---|---|---|---|
+| 720 (01:00) | 0.36-0.39 / 0.69-1.00 ms | 0.06-0.09 / 0.56-0.70 ms | 1.9-2.4 / 2.1-2.6 ms | 0.06-0.12 / 0.41-0.69 ms |
+| 7,200 (10:00) | 4.4-6.3 / 5.5-7.9 ms | 0.07-0.12 / 0.57-0.78 ms | 19.8-25.9 / 26.0-27.4 ms | 0.12-0.16 / 0.55-0.73 ms |
+| 14,340 (19:55) | 11.3-12.6 / 12.3-17.1 ms | 0.07-0.16 / 0.76-0.99 ms | 39.9-52.4 / 41.8-56.7 ms | 0.12-0.16 / 0.62-0.85 ms |
+
+- Before, most of a request was the index read, which walks every leaf page of the stage table: one page per row
+  when the row fits a 4 KiB page (3.9 kB), about one per 8 rows when the row has an overflow page (4.4 kB; its leaf
+  cell then holds about 0.5 kB). At 19:55 UTC, in one run with a temporary breakdown of the same bench: the read alone
+  7.8 ms (4.4 kB rows) and 48.9 ms (3.9 kB rows), the map 0.9 and 2.2 ms more, the comparison with the version's rows
+  3.6-4.1 ms; the series catalogue (310 series) 0.10 ms and the marks and epoch (3 groups) 0.08 ms.
+- After, "same" is these fixed reads. "Extend" adds the clone of the version's block (its ticks and the open interval
+  of its columns, which grow with the block, not with the stage rows) and the replay of the new row; its p95 reached
+  1.27 ms.
+- The installed service used 6.0-7.2 ms of CPU per `perfy export` of one series at 13:09 UTC on 2026-12-20 (about
+  9,400 stage rows), in the range of the 4.4 kB rows (inferred: the service's row sizes were not read).
+- A version keeps one entry per sample group instead of one per stage row (about 2 MB at 14,400 rows, estimated from
+  the entry layout: a B-tree entry of 56 B and a vector of the row's groups).
+- The first request after a start is still a rebuild: 0.9-2.5 s at 14,340 rows in these runs.
 
 ### 4.6 CPU (V5, DEC-81)
 
@@ -220,8 +252,10 @@ each. A query costs its rebuild time (section 4.5) on a query thread.
 
 ### 4.7 Open points and budget
 
-- P1, store requests: done (V5.10-V5.12, section 4.5): one shared copy of the open block, brought up to date inside
-  each request's read transaction; requests take milliseconds and the copy is held once.
+- P1, store requests: done (V5.10-V5.12, section 4.5): one shared copy of the open block, held once and brought up
+  to date inside each request's read transaction. Since item 505 that takes a median of 0.05-1.0 ms for one request
+  at a time and 1.0-1.8 ms each for four at once after a stage commit, measured up to 19:55 UTC; the first request
+  after a start is a rebuild (0.2-0.3 s, and 0.9-2.5 s at 14,340 stage rows).
 - P2, daily process aggregates (SG4 decoder track, `procs.rs`): open. `aggregate_day` still decodes one 4 h process
   block into ticks (up to 36 MB at 24 rows/s). Aggregating from the decoder's per-instance columns would remove it.
 - Budget: the 100 MB target holds for the measured loads without a change of budget. Estimate for the installed
