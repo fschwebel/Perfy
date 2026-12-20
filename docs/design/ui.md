@@ -63,7 +63,15 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   shared with the cache (`Arc`), not copied. Over an answer of 4 096 runs a pass takes 2.4 ms instead of 4.4 ms
   (Details on: 4.0 instead of 6.6 ms; 5 min strips: 2.2 instead of 5.2 ms; release build, `ui_pass_cost`
   `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest is drawing the lanes' shapes. Tests:
-  `timeline::built_tests`, `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`. Now's seven tiles
+  `timeline::built_tests`, `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`. Measurements' lanes
+  item reads the same cache the same way (item 317): it reads the answer again only when the cache holds another,
+  and keeps its lanes (`history::context::Built`) under the revision of the answer read, `Model::device_names_key`
+  and the theme's visuals, where each pass computed a fingerprint of the runs (55 µs over 4 096 runs). Over an answer
+  of 4 096 runs, the first pass of a second of Measurements takes 1.34 ms instead of 1.42 through the test harness
+  and 1.09 ms instead of 1.14 as the window draws it (release build, `ui_pass_cost`
+  `slow_bench_pass_cost_measurements_4096_runs`, median of 12 interleaved runs under other builds' load). Tests:
+  `history::context::tests::the_lanes_are_built_once_per_answer` and `the_kept_lanes_follow_each_of_their_inputs`.
+  Now's seven tiles
   (item 509, `now::KeptStrip`) are kept under the model's revisions (`Model::revisions`: catalogue, live rings,
   status, inventory, drive numbers, the tiles' records), the latest and first ticks, the connection's state, the
   followed drive, what the clock decides (`Model::clock_key`: each series' freshness, whether it is recently valid
@@ -755,7 +763,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     which gives the item the range asked, `context::PageView::asked`), and read through two accessors,
     `HistoryState::timeline_runs` (the range the answer
     covers and the answer) and `HistoryState::timeline_error`. The lanes are built once per answer, theme and
-    inventory and kept (the answer is fingerprinted at each frame, not cloned); a run's segment keeps its whole point
+    inventory and kept (the answer is read from the cache only when the cache holds another, and the lanes are kept
+    under its revision, item 317; not cloned); a run's segment keeps its whole point
     columns, and a column where shorter runs meet takes a gap of the Not recorded lane or a limited run of the Limited
     by lane that touches it (as Bottlenecks draws every run at least a point wide, a short sleep gap or limited burst
     stays visible; BC-175), else the fill that covers most of it, or none when the time without a run covers more, so

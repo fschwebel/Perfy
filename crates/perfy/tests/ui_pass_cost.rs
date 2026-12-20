@@ -5,7 +5,8 @@
 //! nothing new to show (a pass for the pointer, a tooltip or a second repaint). Each page is timed twice: through the
 //! test harness, which keeps AccessKit on and builds the accessibility tree of every widget at each pass, and as the
 //! window draws it with no accessibility client, at the top of the page (`BENCH pass window <page>`: no harness,
-//! AccessKit off; item 509).
+//! AccessKit off; item 509). The gallery's service answers no Timeline request, so Bottlenecks and Measurements'
+//! lanes item draw no runs there: two more tests time them over an answer of 4 096 runs (P-F21, item 317).
 //!
 //! It prints and asserts nothing about time. Slow tier, to be read from a release build:
 //! `cargo nextest run --release -p perfy --test ui_pass_cost --profile slow --no-capture`.
@@ -162,7 +163,12 @@ fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
 
 /// The window's bench: [`bench`] without the harness, `size` points at 100 %.
 fn window(size: egui::Vec2) -> Bench {
-    let (app, replay) = gallery(None);
+    window_with(size, None)
+}
+
+/// [`window`] whose service answers `timeline` to every Timeline request.
+fn window_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
+    let (app, replay) = gallery(timeline);
     let ctx = egui::Context::default();
     ctx.set_os(egui::os::OperatingSystem::Windows);
     let mut input = egui::RawInput {
@@ -421,4 +427,23 @@ fn slow_bench_pass_cost_bottlenecks_4096_runs() {
     time_page(&mut b, "Bottlenecks, 4096 runs, 5 min strips, Details");
     let period = value_of(b.harness(), "Visible period");
     assert!(period.starts_with("Visible period (6"), "{period}");
+}
+
+/// Item 317: the cost of a pass of Measurements whose lanes item (the Overview's first item) holds an answer of
+/// 4 096 runs, through the test harness and as the window draws it with no accessibility client.
+#[test]
+fn slow_bench_pass_cost_measurements_4096_runs() {
+    let size = egui::vec2(SIZE[0], SIZE[1]);
+    let mut b = bench_with(size, Some(large_timeline()));
+    b.app_mut().page = Page::History;
+    time_page(&mut b, "Measurements, 4096 runs");
+    // The lanes are drawn from the answer: their legend counts its seconds.
+    let shares = value_of(
+        b.harness(),
+        &perfy::ui::pages::history::lanes_node("shares"),
+    );
+    assert!(shares.starts_with("Limited by, over"), "{shares}");
+    let mut w = window_with(size, Some(large_timeline()));
+    w.app_mut().page = Page::History;
+    time_page(&mut w, "window Measurements, 4096 runs");
 }

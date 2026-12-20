@@ -376,29 +376,6 @@ fn a_session_zooms_with_a_ten_percent_margin() {
     let _ = session_zoom(&odd, Timestamp::from_micros(i64::MAX));
 }
 
-/// The fingerprint changes with what the lanes are built from (a run's state, the theme, the model's device names:
-/// the inventory, and the catalogue that numbers the adapters) and stays while it does not (a run's confidence is
-/// not drawn without shading).
-#[test]
-fn the_fingerprint_follows_what_the_lanes_are_built_from() {
-    use LabelState::{Limited, Unconstrained};
-    let reply = reply_of(&[
-        (10, Limited, Some("GPU"), Some(2)),
-        (5, Unconstrained, None, None),
-    ]);
-    let base = fingerprint(&reply, true, (1, 1));
-    assert_eq!(base, fingerprint(&reply.clone(), true, (1, 1)));
-    let mut other = reply.clone();
-    other.runs[1].state = LabelState::Capped;
-    assert_ne!(base, fingerprint(&other, true, (1, 1)));
-    assert_ne!(base, fingerprint(&reply, false, (1, 1)));
-    assert_ne!(base, fingerprint(&reply, true, (2, 1)), "another inventory");
-    assert_ne!(base, fingerprint(&reply, true, (1, 2)), "another catalogue");
-    let mut confidence = reply.clone();
-    confidence.runs[0].confidence = Some(0.1);
-    assert_eq!(base, fingerprint(&confidence, true, (1, 1)));
-}
-
 /// A segment `[from, to)` of fill `n` (a grey of that level) without text.
 fn seg(from: i64, to: i64, n: u8) -> lanes::Segment {
     lanes::Segment {
@@ -660,8 +637,19 @@ fn page_with(reply: TimelineReply) -> egui_kittest::Harness<'static, App> {
     h
 }
 
-/// Item 298 (DEC-214 step 10): the lanes are built once per answer, not at every frame, and their columns are kept
-/// while the answer and the column width stay; nothing of the answer is cloned to draw it.
+/// The lanes the page keeps now.
+fn kept_lanes(h: &egui_kittest::Harness<'static, App>) -> Arc<Built> {
+    h.state()
+        .history
+        .context
+        .built
+        .kept()
+        .expect("built by a pass")
+}
+
+/// Item 298 (DEC-214 step 10), item 317: the lanes are built once per answer, not at every frame, and their columns
+/// are kept while the answer and the column width stay; a pass that finds the same answer in the cache does not read
+/// it again. "Refresh" asks the service again: its answer, equal or not, is another one, read and built once.
 #[test]
 fn the_lanes_are_built_once_per_answer() {
     use LabelState::{Limited, Unconstrained};
@@ -669,7 +657,6 @@ fn the_lanes_are_built_once_per_answer() {
         (10, Limited, Some("GPU"), Some(2)),
         (5, Unconstrained, None, None),
     ]));
-    assert_eq!(h.state().history.lanes_builds(), 1);
     let columns = |h: &egui_kittest::Harness<'static, App>| {
         h.state()
             .history
@@ -678,14 +665,89 @@ fn the_lanes_are_built_once_per_answer() {
             .as_ref()
             .map(|(_, _, l)| Arc::clone(l))
     };
-    let before = columns(&h).expect("drawn");
+    let (lanes, before) = (kept_lanes(&h), columns(&h).expect("drawn"));
+    let revision = h.state().history.timeline_revision();
     h.run_steps(20);
-    assert_eq!(h.state().history.lanes_builds(), 1, "once per answer");
+    assert_eq!(h.state().history.timeline_revision(), revision, "read once");
+    assert!(Arc::ptr_eq(&lanes, &kept_lanes(&h)), "once per answer");
     assert!(Arc::ptr_eq(&before, &columns(&h).expect("drawn")), "kept");
+    h.state_mut().timelines.refresh();
+    // A pass asks again, a later one reads the answer.
+    h.run_steps(4);
+    let again = h.state().history.timeline_revision();
+    assert_ne!(again, revision, "the answer of the refresh is read");
+    let rebuilt = kept_lanes(&h);
+    assert!(!Arc::ptr_eq(&lanes, &rebuilt), "built for it");
+    h.run_steps(10);
+    assert_eq!(h.state().history.timeline_revision(), again);
+    assert!(Arc::ptr_eq(&rebuilt, &kept_lanes(&h)), "and kept");
+}
+
+/// Draws the page after a change of `what`, then checks that the lanes it keeps equal lanes built now from the answer
+/// it holds, the model's device names and the theme's visuals, and that the change changed them (so that a key that
+/// missed it would have shown the lanes of before); returns the lanes built now.
+fn check_lanes(h: &mut egui_kittest::Harness<'static, App>, what: &str, before: &Built) -> Built {
+    h.run();
+    let visuals = h.ctx.global_style().visuals.clone();
+    let app = h.state();
+    let (_, reply) = app.history.timeline_runs().expect("an answer");
+    let fresh = build(reply, &app.model.device_names(), &visuals);
+    assert_eq!(*kept_lanes(h), fresh, "{what}");
+    assert_ne!(&fresh, before, "{what} changes the lanes");
+    fresh
+}
+
+/// BC-2976, item 317: the lanes the page keeps equal lanes built from their inputs after a change of each input of
+/// their key: another answer held, the theme, and the inventory, which names the GPU a run is limited by.
+#[test]
+fn the_kept_lanes_follow_each_of_their_inputs() {
+    use LabelState::{Limited, Unconstrained};
+    let gpu = reply_of(&[
+        (10, Limited, Some("GPU 1002:7550"), Some(2)),
+        (5, Unconstrained, None, None),
+    ]);
+    let mut h = page_with(gpu.clone());
+    let first = kept_lanes(&h);
+    // Another answer, held as one read from the cache.
+    let mut other = gpu;
+    other.runs[1].state = LabelState::Capped;
+    let range = (other.from, other.to);
+    h.state_mut()
+        .history
+        .hold_timeline_answer(range, Ok(Arc::new(other)));
+    let mut before = check_lanes(&mut h, "another answer", &first);
+    let app = h.state_mut();
+    let prefs = crate::ui::prefs::Prefs {
+        theme: egui::ThemePreference::Light,
+        ..app.prefs
+    };
+    app.set_prefs(prefs);
+    before = check_lanes(&mut h, "the theme", &before);
+    let items = [
+        ("gpu.count", "1"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.kind", "discrete"),
+    ];
+    h.state_mut()
+        .model
+        .apply(crate::ui::source::Event::Inventory(Some(
+            perfy_wire::ui::InventorySnapshot {
+                taken_at: at(0),
+                items: items
+                    .iter()
+                    .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                        key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                        value: (*v).to_owned(),
+                    })
+                    .collect(),
+            },
+        )));
+    check_lanes(&mut h, "the inventory", &before);
 }
 
 /// Item 298 (BC-2976): in a debug build, kept lanes that differ from the lanes their key's inputs give, as after a
-/// key that misses an input, fail at their next use, as a `Kept` value does.
+/// key that misses an input, fail at their next use (`Kept::get`).
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "BC-2976")]
@@ -694,15 +756,17 @@ fn kept_lanes_that_differ_from_fresh_ones_fail_in_a_debug_build() {
     let mut h = page_with(reply_of(&[(10, Limited, Some("GPU"), Some(2))]));
     let app = h.state_mut();
     let v = visuals();
-    let key = {
-        let (_, reply) = app.history.timeline_runs().expect("an answer");
-        fingerprint(reply, v.dark_mode, app.model.device_names_key())
+    let key = BuiltKey {
+        answer: app.history.timeline_revision(),
+        devices: app.model.device_names_key(),
+        visuals: v.clone(),
     };
     let stale = build(
         &reply_of(&[(5, Unconstrained, None, None)]),
         &Arc::default(),
         &v,
     );
-    app.history.context.built = Some((key, Arc::new(stale)));
+    app.history.context.built = Kept::default();
+    let _ = app.history.context.built.get(key, || Arc::new(stale));
     let _ = kept(app, &v);
 }

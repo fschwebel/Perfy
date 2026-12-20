@@ -6,9 +6,10 @@
 //! - Data: the Timeline runs of the page range, only through [`HistoryState::timeline_runs`] and
 //!   [`HistoryState::timeline_error`], with the range asked for the page range ([`PageView::asked`]; the request is
 //!   sent while the page has the item, `limiters::request`). The lanes are built once per answer, theme and device
-//!   names (the model's, `Model::device_names`), and kept ([`LanesView`]): the answer is fingerprinted at each frame,
-//!   never cloned. They are drawn in columns of one point, at most one rectangle per column and lane ([`by_column`]),
-//!   worked out once per answer and column width.
+//!   names (the model's, `Model::device_names`), and kept ([`LanesView`], [`BuiltKey`]): under the revision of the
+//!   answer read from the window's Timeline cache (item 317), so that a pass neither clones the answer nor reads its
+//!   runs to tell whether it changed. They are drawn in columns of one point, at most one rectangle per column and lane
+//!   ([`by_column`]), worked out once per answer and column width.
 //! - Layout: the names stand in the left gutter of the page's time column and the plot over the charts' time axis
 //!   (`TimeColumn::plot_x`, SD7: the gutter is the widest of the value marks, the lane names and the heat strip's row
 //!   labels, at most 200 points; a longer name is elided, whole on hover). The legend stands beside the lanes in the
@@ -39,6 +40,7 @@ use super::{Chart, HistoryState, views};
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::kept::Kept;
 use crate::ui::lanes::{self, Fill, Lane};
 use crate::ui::model::Model;
 use crate::ui::pages::timeline;
@@ -108,18 +110,29 @@ struct Built {
     idle: Fill,
 }
 
+/// What the lanes are built from beside the answer itself: every input of [`build`] (BC-2976).
+#[derive(Debug, Clone, PartialEq)]
+struct BuiltKey {
+    /// The revision of the answer the page holds (`HistoryState::timeline_revision`): another one at each answer read
+    /// from the window's Timeline cache (item 317).
+    answer: u64,
+    /// `Model::device_names_key`: the inventory, which names the GPUs and drives of the runs, and the catalogue, which
+    /// numbers the adapters (item 302).
+    devices: (u64, u64),
+    /// The theme's visuals, which give the lanes' and the swatches' colours.
+    visuals: egui::Visuals,
+}
+
 /// The item's state: the lanes of the latest answer drawn, and the one-time offer of item 298's migration.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LanesView {
-    /// The fingerprint of what the lanes were built from ([`fingerprint`]) and the lanes.
-    built: Option<(u64, Arc<Built>)>,
+    /// The lanes, built once per [`BuiltKey`] ([`kept`]).
+    built: Kept<BuiltKey, Arc<Built>>,
     /// The lanes as drawn ([`columns_kept`]): of which lanes, in columns of how many µs.
     drawn: Option<(Arc<Built>, i64, Arc<Vec<Lane>>)>,
     /// A chart list stored before item 298 is to get the lanes item at its top if it is the former Overview
     /// ([`HistoryState::offer_lanes`]).
     offered: bool,
-    /// How many times the lanes were built (tests: once per answer, not at every frame).
-    builds: u64,
 }
 
 impl HistoryState {
@@ -173,59 +186,6 @@ impl HistoryState {
             self.context.offered = false;
         }
     }
-
-    /// How many times the lanes item built its lanes from an answer (tests).
-    pub fn lanes_builds(&self) -> u64 {
-        self.context.builds
-    }
-}
-
-/// A 64-bit FNV-1a fold, to fingerprint an answer at each frame without hashing it through SipHash (4 096 runs).
-struct Fnv(u64);
-
-impl Fnv {
-    fn new() -> Fnv {
-        Fnv(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn word(&mut self, w: u64) {
-        self.0 = (self.0 ^ w).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-
-    fn signed(&mut self, w: i64) {
-        self.word(u64::from_ne_bytes(w.to_ne_bytes()));
-    }
-
-    fn text(&mut self, s: &str) {
-        for b in s.bytes() {
-            self.word(u64::from(b));
-        }
-        self.word(0x1_0000);
-    }
-}
-
-/// The fingerprint of what the lanes and the share keys are built from: the answer's range and runs (their span,
-/// labelled seconds, state, limiter, workload and reason), the theme and the key of the model's device names
-/// (`Model::device_names_key`: the inventory, and the catalogue that numbers the adapters, item 302).
-fn fingerprint(reply: &TimelineReply, dark: bool, devices: (u64, u64)) -> u64 {
-    let mut f = Fnv::new();
-    f.signed(reply.from.micros());
-    f.signed(reply.to.micros());
-    f.word(u64::from(reply.workload.map_or(0, |w| u16::from(w) + 1)));
-    f.word(u64::from(dark));
-    f.word(devices.0);
-    f.word(devices.1);
-    f.word(reply.runs.len() as u64);
-    for r in &reply.runs {
-        f.signed(r.from.micros());
-        f.signed(r.to.micros());
-        f.word(u64::from(r.seconds));
-        f.word(u64::from(r.state as u8));
-        f.word(u64::from(r.workload.map_or(0, |w| u16::from(w) + 1)));
-        f.text(r.limiter.as_ref().map_or("", |l| l.as_str()));
-        f.text(r.reason.as_ref().map_or("", |l| l.as_str()));
-    }
-    f.0
 }
 
 /// The lanes and share keys of `reply` (`devices` name the GPUs and drives, `visuals` give the theme's colours).
@@ -891,32 +851,22 @@ fn hover_text(
     lines.join("\n")
 }
 
-/// The lanes of the answer `reply` built and kept by the page, built again only when the answer, the theme or the
-/// model's device names changed (BC-2976: the key names every input of the lanes).
-///
-/// The page keeps them itself, not in a `kept::Kept`, so debug builds check the key as `Kept::get` does: kept lanes
-/// are built again at each use and compared, and a key that misses an input of [`build`] fails at once.
-fn kept(app: &mut App, visuals: &egui::Visuals) -> Option<Arc<Built>> {
-    let names = app.model.device_names_key();
+/// The lanes of the answer the page holds, built and kept by the page under their [`BuiltKey`]: built again only when
+/// another answer is read from the cache, or the theme or the model's device names changed; `None` before an answer
+/// and after an error.
+/// Item 317: the key holds the answer's revision, not a fingerprint of its runs, which each pass computed over up to
+/// 4 096 runs. Debug builds build the lanes again at each use and compare (`Kept::get`, BC-2976).
+fn kept(app: &App, visuals: &egui::Visuals) -> Option<Arc<Built>> {
     let h = &app.history;
     let (_, reply) = h.timeline_runs()?;
-    let key = fingerprint(reply, visuals.dark_mode, names);
-    if let Some((k, built)) = &h.context.built
-        && *k == key
-    {
-        #[cfg(debug_assertions)]
-        assert!(
-            **built == build(reply, &app.model.device_names(), visuals),
-            "BC-2976: the kept lanes differ from fresh ones, so their key misses an input"
-        );
-        return Some(Arc::clone(built));
-    }
-    let devices = app.model.device_names();
-    let built = Arc::new(build(reply, &devices, visuals));
-    let view = &mut app.history.context;
-    view.built = Some((key, Arc::clone(&built)));
-    view.builds = view.builds.saturating_add(1);
-    Some(built)
+    let key = BuiltKey {
+        answer: h.timeline_revision(),
+        devices: app.model.device_names_key(),
+        visuals: visuals.clone(),
+    };
+    Some(h.context.built.get(key, || {
+        Arc::new(build(reply, &app.model.device_names(), visuals))
+    }))
 }
 
 /// Draws the item's body under its header (inside its fault boundary): without an answer a line in its place

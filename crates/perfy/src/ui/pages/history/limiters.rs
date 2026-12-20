@@ -11,9 +11,14 @@
 //! Item 299: the limiter shares of "What limited my machine?" in one line (item 296) left the page with the scores'
 //! chart they stood over; the lanes' legend gives the shares, every one of them or an "Other" share (BC-135: the line
 //! listed at most six and left out those under 0.5 % without counting them).
+//!
+//! Item 317: the answer is read from the cache only when the cache holds another one ([`cache::TimelineCache::revised`],
+//! as Bottlenecks reads it since P-F21 of the 0.2.4 audit), and its revision ([`HistoryState::timeline_revision`])
+//! keys what the lanes item builds from it, so that no pass reads the runs to tell whether they changed.
 
 use super::HistoryState;
 use crate::ui::app::App;
+use crate::ui::kept::Tracked;
 use crate::ui::pages::timeline::{self, cache};
 use crate::ui::source::SourceError;
 use perfy_model::time::Timestamp;
@@ -24,7 +29,11 @@ type Range = (Timestamp, Timestamp);
 /// The latest answer read from the window's Timeline cache, with the range it was asked for.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Limiters {
-    answer: Option<(Range, Result<std::sync::Arc<TimelineReply>, SourceError>)>,
+    /// The answer and its range, shared with the cache (`Arc`); its revision changes when another answer is read.
+    answer: Tracked<Option<(Range, cache::Answer)>>,
+    /// The cache's revision of the answer in `answer` ([`cache::TimelineCache::revised`]): it is read again only when
+    /// the cache holds another.
+    read: Option<u64>,
 }
 
 impl HistoryState {
@@ -32,7 +41,7 @@ impl HistoryState {
     /// for (the page range's last 31 days at most) and the answer, kept while a newer range is asked; `None` before an
     /// answer and after an error ([`HistoryState::timeline_error`]).
     pub(crate) fn timeline_runs(&self) -> Option<((Timestamp, Timestamp), &TimelineReply)> {
-        match &self.limiters.answer {
+        match &*self.limiters.answer {
             Some((range, Ok(reply))) => Some((*range, reply)),
             _ => None,
         }
@@ -40,10 +49,23 @@ impl HistoryState {
 
     /// Why the latest Timeline request of Measurements failed, if it did (item 298).
     pub(crate) fn timeline_error(&self) -> Option<&SourceError> {
-        match &self.limiters.answer {
+        match &*self.limiters.answer {
             Some((_, Err(e))) => Some(e),
             _ => None,
         }
+    }
+
+    /// The revision of the answer [`HistoryState::timeline_runs`] and [`HistoryState::timeline_error`] give: another
+    /// one at each answer read from the window's Timeline cache, none at a pass that finds the same answer there
+    /// (item 317).
+    pub(super) fn timeline_revision(&self) -> u64 {
+        self.limiters.answer.revision()
+    }
+
+    /// Holds `answer` for `range` as an answer read from the window's Timeline cache (tests).
+    #[cfg(test)]
+    pub(super) fn hold_timeline_answer(&mut self, range: Range, answer: cache::Answer) {
+        *self.limiters.answer = Some((range, answer));
     }
 }
 
@@ -80,9 +102,9 @@ impl Asked {
 
 /// Asks the runs of the page range of the window's Timeline cache, unless it holds them or a request of them is in
 /// flight, while the page has the lanes item (item 298, whatever the view: "What limited my machine?" holds it too,
-/// item 299), and keeps the latest answer for the page ([`HistoryState::timeline_runs`]); not during a burst of wheel
-/// steps, whose range is asked once it settles. Returns the request ([`Asked`]), from which the lanes item tells the
-/// parts of the range it does not show (SD9).
+/// item 299), and keeps the latest answer for the page ([`HistoryState::timeline_runs`]), read again only when the cache
+/// holds another (item 317); not during a burst of wheel steps, whose range is asked once it settles. Returns the
+/// request ([`Asked`]), from which the lanes item tells the parts of the range it does not show (SD9).
 pub(super) fn request(app: &mut App) -> Asked {
     let range = app.history.timeline_range(app.range_end());
     let key = timeline::runs_key(range, None, None);
@@ -92,8 +114,12 @@ pub(super) fn request(app: &mut App) -> Asked {
         return asked;
     }
     cache::ask(app, key);
-    if let Some(answer) = app.timelines.answer(&key) {
-        app.history.limiters.answer = Some((key.range(), answer.clone()));
+    if let Some((revision, answer)) = app.timelines.revised(&key) {
+        let limiters = &mut app.history.limiters;
+        if limiters.read != Some(revision) {
+            *limiters.answer = Some((key.range(), answer.clone()));
+            limiters.read = Some(revision);
+        }
     }
     Asked {
         in_flight: app.timelines.is_pending(&key),
