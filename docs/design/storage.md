@@ -576,9 +576,13 @@ Resolution = max(sensor LSB, analysis step):
   mark `label_rollup` (failpoint `label_rollup.before_commit`, covered by the job crash test); a re-run writes
   the same blobs. Raw retention waits for the mark, so labels are rolled up before their raw days go. The
   current day is computed on the fly from raw data and the open block (`label_rollup::load`,
-  `StoreView::label_rollups`). Tested: L2 buckets are the sums of their L1 buckets, the blob round-trips and
-  survives 10^5 arbitrary inputs, the stored rollup equals the live one, the overlaps equal a per-second count, and
-  the version 1 golden decodes without overlaps.
+  `StoreView::label_rollups`), and the readers keep the part of it that comes from sealed rows (§11, item 507). A
+  rollup reads only the label series it counts (state, workload, confidence, tags, version and the roles; not the
+  scores, the reason, the headroom or the reference clock), so a row of another label series that does not decode
+  no longer keeps a day's rollups from being written again by the relabel. Tested: L2 buckets are the sums of their
+  L1 buckets, the blob round-trips and survives 10^5 arbitrary inputs, the stored rollup equals the live one, the
+  overlaps equal a per-second count, the version 1 golden decodes without overlaps, and the rollups equal those of
+  the implementation before item 507 on random records and random stores (`label_rollup_reference.rs`).
 - Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, one of
   the rewrites of sealed raw rows besides compaction and the blob migration (the other is the repair below). Per
   sealed block of the `labels` group, one transaction replaces its `label.*` chunks (same keys; the ticks row is
@@ -920,8 +924,10 @@ Resolution = max(sensor LSB, analysis step):
   `SharedOpenBlock`, so for every view opened with `open_shared`) per series, level and day, and used only by a
   snapshot that holds the sealed rows it was computed from: the same sealed-until mark, and the same count and
   newest row id of the day's ticks rows of the group and of the day's chunk rows of the series (a seal moves the
-  mark; a compaction, a quarantined row and a retention pass change a count). The relabel rewrites the chunks
-  of the label group in place under the same row ids, so series of that group are never kept; the repair of the
+  mark; a compaction, a quarantined row and a retention pass change a count). The relabel writes the chunks of the
+  label group again (it deletes each one and inserts its new bytes; SQLite gives the inserted row the deleted one's id
+  when that id was the largest), so its rewrite can leave the count and the newest id as they were, and series of
+  that group are never kept; the repair of the
   Ryzen Master records (§10) gives each chunk it rewrites a new row id, so a day it rewrote is computed again. A read
   that met a corrupt row is not kept; an entry outlives a row that became corrupt after it was computed until the next seal
   or until the writer moves the row aside. A day in which no sealed block of the group starts (the days before
@@ -942,6 +948,49 @@ Resolution = max(sensor LSB, analysis step):
   process block with other values gives it a new row id, as the repair does for chunks; otherwise the memo goes on
   answering the values it read. A block damaged on disk under the same identity is answered as it was read until
   retention deletes it, the memo's cut of old blocks or its byte bound drops it, or the service restarts.
+  Label rollups of the days computed from raw data (item 507, `label_rollup::load`, `sealed_label_days.rs`): a
+  rollup reads only the label series it counts (§10), decodes each sealed block's ticks once for all of them, and
+  counts the seconds in dense columns (one slot per tick) and one accumulator per bucket; the rollups equal those of
+  the implementation before item 507 (`label_rollup_reference.rs`; differential tests on random records and on random
+  stores with gaps, a UTC midnight, the open block, ticks inside the second, spoiled values, label series in two
+  groups, rows that do not decode and ticks read twice). A tick read twice (sealed rows over the open block, or sealed
+  blocks over one another: a store the writer did not write, since a seal raises the group's sealed-until mark and
+  deletes the stage rows it covers in one transaction) is one second, as one key of the earlier per-second map was:
+  the slots are then the group's ticks sorted and merged, each field takes the last value read (a series' sealed
+  blocks by start, then its part of the open block), and each role series gives every valid role it holds at that
+  second. The buckets of the sealed rows of a day after the `label_rollup` mark (today, and
+  yesterday until the daily job ran) are kept by the readers' shared state (inside `SharedOpenBlock`) per day and
+  level, with what they were computed from: the series read (id, group, resolution and field of each) with the
+  resources the roles name, and, per sealed block of the day, its start, its tick count, the bytes of its ticks row
+  and the bytes of the chunk of each series read. A read uses an entry only when its snapshot holds the same series
+  and the same rows byte for byte, the row ids aside. Bytes, not row ids and lengths: the relabel's rewrite can keep a
+  chunk's id, its length and the day's row counts (above; BC-2986, BC-3300), and a chunk written again with the same
+  bytes changes nothing. A seal, a relabel, a row moved to quarantine, a compaction or a retention pass changes the
+  rows; a new label series changes the series. The open block's part of the day is computed at each read and its
+  buckets added to the kept ones, also for a bucket that both parts fill: the open block holds the group's ticks after
+  every sealed one, so no second is in both parts. A store whose open block's first tick of the day is not after the
+  last sealed one (sealed rows over the open block) is computed at once, where a tick of both parts counts once. Only
+  label series of one group are kept this way (the collector writes them in the `labels` group; with several groups a
+  second's record joins series of several groups, and the day is computed at each read). A read that met a corrupt
+  row keeps nothing, so every read reports the row until the writer moves it aside; unlike the sealed days above, a
+  row that becomes corrupt after it was kept changes its bytes and is read again; a read lists each failing row
+  once. Bound: 8 MiB counted (the rows' bytes, the buckets with their lists, the series). The entries of the oldest
+  days leave first, an entry older than every day kept is not kept once the bound is reached, and an entry larger
+  than the bound is not kept: a read keeps today and, until the daily job ran, yesterday, and when the mark lags a
+  31-day read keeps the newest days that fit (about 10 full days of minute buckets) instead of evicting each day
+  before the next read asks for it. A read drops the entries of the days before the mark. Measured
+  ([../dev/overhead.md](../dev/overhead.md#45-queries)): today's rollup at 23:30 UTC took 117-138 ms per request
+  before item 507, 11-14 ms with the series read and the dense columns alone, and 2.2-2.8 ms with the kept part (one
+  entry of 0.62 MiB). Tested: `load_equals_the_earlier_implementation_on_random_stores` (two reads through views on
+  one shared state equal the earlier implementation), `a_tick_read_twice_is_one_second_as_before`,
+  `the_daily_job_counts_a_tick_of_two_sealed_blocks_once`,
+  `a_minute_split_between_sealed_rows_and_the_open_block_is_added_up`,
+  `merged_buckets_of_two_parts_equal_those_of_the_whole`,
+  `kept_days_answer_as_fresh_reads_through_the_changes_of_the_store` (more ticks, a seal, a chunk written again under
+  its id with the same length, a chunk that does not decode, another tick count, a deleted chunk, a new label series,
+  a block's rows deleted, the daily job), `shared_reads_from_several_threads_answer_as_fresh_reads` (four readers while
+  the writer stages, seals and chunks are written again), `the_kept_days_hold_at_most_max_bytes`,
+  `a_read_of_more_days_than_the_bound_keeps_the_newest`.
   Statements per series: a view reads each job mark, each group's sealed-until mark and each group-day's ticks
   rows once for its snapshot (`query::SnapshotMemo`), and a query reads the series' group and resolution once.
   The raw tier takes two statements per series (one inside the open block), a rollup tier three, where each

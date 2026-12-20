@@ -938,3 +938,129 @@ fn slow_bench_relabel_reads_of_a_day() {
         );
     }
 }
+
+/// The store of [`slow_bench_label_rollups_of_a_timeline_per_minute`]: the classifier's 26 label series
+/// (`testutil::classifier_labels`) each second in the `labels` group, with real-looking workloads
+/// (`testutil::LabelGen`). `days` days before today are sealed 4 h blocks written directly (the PC off from 01:00 to
+/// 07:00 UTC each day), with their label rollups stored by the daily job's label step; today runs from 00:00 to
+/// 20:00 UTC in five sealed blocks (with a 20-minute sleep from 13:00) and from 20:00 to 23:30 in the writer's open
+/// block, staged. Returns the writer and the end of the data (23:30 UTC today).
+fn label_store(dir: &TestDir, days: i64) -> (Writer, i64) {
+    use crate::testutil::{
+        LABEL_GROUP, LabelGen, classifier_labels, label_gen_frame, register_labels, seal_labels,
+    };
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    let defs = classifier_labels();
+    let ids = register_labels(&mut w, LABEL_GROUP, &defs);
+    let mut labels = LabelGen::new(507);
+    let today = BASE + days * DAY;
+    let night = |t: i64| (HOUR..7 * HOUR).contains(&(t - BASE).rem_euclid(DAY));
+    seal_labels(
+        w.connection(),
+        LABEL_GROUP,
+        (&ids, &defs),
+        &mut labels,
+        (BASE, today),
+        |t| !night(t),
+    );
+    let mut report = crate::label_rollup::LabelJobReport::default();
+    crate::label_rollup::roll_up_days(w.connection(), ts(today), &mut report, &mut Vec::new())
+        .expect("label rollups");
+    assert_eq!(report.days.len(), usize::try_from(days).expect("days"));
+    let sleep = today + 13 * HOUR..today + 13 * HOUR + 20 * 60 * SECOND;
+    seal_labels(
+        w.connection(),
+        LABEL_GROUP,
+        (&ids, &defs),
+        &mut labels,
+        (today, today + 20 * HOUR),
+        |t| !sleep.contains(&t),
+    );
+    let end = today + 23 * HOUR + 30 * 60 * SECOND;
+    let mut t = today + 20 * HOUR;
+    while t < end {
+        w.accept(&label_gen_frame(LABEL_GROUP, t, &ids, &mut labels))
+            .expect("accept");
+        t += SECOND;
+    }
+    w.stage().expect("stage");
+    (w, end)
+}
+
+/// Item 507 (F7 of the performance hunt of 2026-12-20; the first part of row 312): the label rollups a per-minute
+/// Timeline reads (Timeline, Bottlenecks, Measurements' lanes and the Sessions detail over more than 6 h), at 23:30
+/// UTC with 30 days before today ([`label_store`]): today alone, and 31 days (30 stored days and today). Each request
+/// on a view of its own, its open block replayed before the timed part: views opened without the readers' shared
+/// state (`StoreView::open`: nothing of a day is kept between requests), then views on it
+/// (`StoreView::open_shared`, as a pipe request opens one: the first request computes today's sealed part and keeps
+/// it, the next ones take it). The implementation before item 507 reads both kinds of views the same way.
+#[test]
+fn slow_bench_label_rollups_of_a_timeline_per_minute() {
+    use crate::shared_open::SharedOpenBlock;
+    use crate::view::StoreView;
+    let dir = TestDir::new("bench-label-rollups");
+    let fill = Instant::now();
+    let (_w, end) = label_store(&dir, 30);
+    let path = dir.join("perfy.db");
+    println!(
+        "BENCH label rollups: store filled in {:.1} s, {:.1} MB",
+        fill.elapsed().as_secs_f64(),
+        std::fs::metadata(&path).map_or(0, |m| m.len()) as f64 / 1e6
+    );
+    let today = rollup::day_start(ts(end));
+    let shared = std::sync::Arc::new(SharedOpenBlock::new());
+    for (views, kept) in [
+        ("views without the shared state", false),
+        ("views on the shared state", true),
+    ] {
+        for (label, from) in [
+            ("today, 00:00 to 23:30 UTC", today),
+            ("31 days", ts(end - 31 * DAY)),
+        ] {
+            let request = || {
+                let view = if kept {
+                    StoreView::open_shared(&path, &shared)
+                } else {
+                    StoreView::open(&path)
+                }
+                .expect("view");
+                view.skipped_stage_rows().expect("replay");
+                let mut read = None;
+                let time = timed(|| {
+                    read = Some(
+                        view.label_rollups(Level::L1, from, ts(end))
+                            .expect("rollups"),
+                    );
+                });
+                (time, read.expect("read"))
+            };
+            let (first, read) = request();
+            let seconds: u64 = read
+                .days
+                .iter()
+                .flat_map(|d| &d.buckets)
+                .map(|b| u64::from(b.seconds))
+                .sum();
+            println!(
+                "BENCH label rollups per minute, {label}, {views}: first request {:.1} ms ({} days, {seconds} \
+                 labelled seconds)",
+                first.as_secs_f64() * 1e3,
+                read.days.len()
+            );
+            bench(
+                &format!("label rollups per minute, {label}, {views}"),
+                20,
+                || request().0,
+            );
+        }
+    }
+    let stats = shared.sealed_label_day_stats();
+    println!(
+        "BENCH kept sealed part of the label rollups: {} hits, {} misses, {} entries, {:.2} MiB",
+        stats.hits,
+        stats.misses,
+        stats.entries,
+        stats.bytes as f64 / f64::from(1 << 20)
+    );
+}

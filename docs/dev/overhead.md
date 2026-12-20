@@ -6,14 +6,15 @@ below 100 MB per process. The section numbers below are cited by code comments a
 
 Status: v1, revised 2026-12-20. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
 service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 (item 505), and the Advice evaluation's of §8.5 and §8.6 (2026-11-15 and
-2026-12-20); no later overhead run is recorded.
+section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice evaluation's of §8.5 and §8.6
+(2026-11-15 and 2026-12-20); no later overhead run is recorded.
 
 | Subject | Current figure | Section |
 |---|---|---|
 | Console host, all native providers, idle desktop | 12.4-12.6 ms/s mean, p95 17-19 ms/s, private bytes at most 13.2 MB over 10 min | 2, 4.6 |
 | Private bytes over a 4 h block | under 35 MB outside the daily job; daily job peak 51 MB (partial day) | 4.3, 4.4 |
 | Pipe store requests | bringing the shared copy of the open block up to date: a median of 0.05-1.0 ms for one request at a time, 1.0-1.8 ms each for four at once after a stage commit, measured up to 19:55 UTC; the first request after a start is a rebuild, 0.2-0.3 s and 0.9-2.5 s at 14,340 stage rows (before item 505, 11-57 ms per request at 19:55 UTC; before V5.11, 233 ms and 9 MB each) | 4.5 |
+| Label rollups of a per-minute Timeline at 23:30 UTC | today 2.2-2.8 ms, 31 days 9.1-12.5 ms per request with today's sealed part kept (before item 507, 117-138 and 124-148 ms) | 4.5 |
 | Frame capture at 60-500 fps | 0.9-1.7 ms/s (7.1-11.5 ms/s before) | 5 |
 | GPU process memory counters | +0.35 ms/s | 6 |
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
@@ -237,6 +238,44 @@ build after, run alternately. The medians of one build's three runs differ by up
   the entry layout: a B-tree entry of 56 B and a vector of the row's groups).
 - The first request after a start is still a rebuild: 0.9-2.5 s at 14,340 rows in these runs.
 
+Item 507 (2026-12-20, F7 of the [performance hunt](../design/review-notes/performance-hunt-2026-12-20.md)): the label
+rollups that a per-minute Timeline reads (Timeline, Bottlenecks, Measurements' lanes and the Sessions detail over more
+than 6 h; the Advice's telemetry reads 30 days of them too). Up to item 507 each request computed today's rollup from
+raw data: every `label.*` series of the day was read (26 on a PC with one GPU, one disk and one network interface, of
+which a rollup counts 14), each sealed block's ticks were decoded once per series, and the samples were joined in a
+map keyed by the second, then counted in a map per bucket. Since item 507 a rollup reads only the 14 series it
+counts, decodes each block's ticks once, and counts in dense columns and one accumulator per bucket (storage.md §11);
+the readers' shared state keeps the buckets of today's sealed rows, keyed by the rows' bytes, and a request computes
+only the open block's part. Measured in `perfy-store`'s `slow_bench_label_rollups_of_a_timeline_per_minute`
+(release build, `--profile slow --cargo-profile release`; the classifier's 26 label series every second with
+real-looking workloads (`testutil::LabelGen`): 30 days before today with the PC off from 01:00 to 07:00 UTC and their
+label rollups stored, then today from 00:00 to 23:30 UTC with a 20-minute sleep, in five sealed 4 h blocks and 3 h
+30 min in the open block; 25 MB on disk). Each run gives the median of 20 requests, each on a view of its own whose
+open block is replayed before the timed part; the table gives the range of the medians over three runs of the build
+before item 507 and three of the build after, run alternately. "Views without the shared state" (`StoreView::open`)
+keep nothing between requests: they measure the series read and the dense columns alone.
+
+| Request (minute buckets) | Before | After, views without the shared state | After, views on the shared state |
+|---|---|---|---|
+| Today, 00:00 to 23:30 UTC | 116.9-137.6 ms | 11.1-14.4 ms | 2.2-2.8 ms |
+| 31 days (30 stored days and today) | 123.7-148.2 ms | 19.9-25.6 ms | 9.1-12.5 ms |
+
+- The first request on the shared state computes today's sealed part and keeps it: 12.1-18.2 ms. The next ones use
+  it while the day's sealed rows of the 14 series stay the same; a seal (every 4 h), the relabel of one of the day's
+  blocks, a row moved aside or a new label series computes it again once.
+- Kept: one entry of 0.62 MiB for 20 h of sealed blocks (the minute buckets, and the bytes of the 5 ticks rows and
+  70 chunks they were computed from); the bound is 8 MiB (`sealed_label_days::MAX_BYTES`).
+- After the review of item 507 (a tick read twice merged into one slot, oldest days evicted first), two more runs of
+  each build alternately, on a busier PC: before 196-198 ms (today) and 200-208 ms (31 days); after 15.4-15.7 and
+  27.1-28.8 ms without the shared state, 3.4-3.6 and 12.7-13.0 ms with it. The ratios are those of the table.
+- What a request on the shared state still does: it reads the day's sealed rows of the 14 series and compares their
+  bytes with the kept ones, computes the open block's part (3 h 30 min here) and copies the kept buckets into its
+  answer. A 31-day request also decodes the 30 stored rollups, 7-10 ms of its 9-12 ms (30 days of 1,080 non-empty
+  minute buckets, the PC being off from 01:00 to 07:00, with their lists, allocated for each request).
+- Row 312's first part (the collector's cost of a 31-day per-minute Timeline at each range change) is answered by the
+  31-day row: 124-148 ms of store reads per request before item 507, 9-12 ms after, on this store at 23:30 UTC. The
+  reply's other reads (runs, episodes, sessions, events) are not timed here.
+
 ### 4.6 CPU (V5, DEC-81)
 
 `slow_v5_overhead_of_the_console_host` (no pipe, 600 s after 60 s), 2026-10-06, one after the other on an idle
@@ -264,8 +303,9 @@ each. A query costs its rebuild time (section 4.5) on a query thread.
   30-35 MB held, plus the seal (2-9 MB), the daily job (up to about 40 MB at 24 rows/s) and the shared open-block
   copy of the store requests (about 15 MB once a client has queried), which do not normally coincide: at most about
   90 MB. Four store clients querying without pause add about 1 MB per running request to the shared copy (before
-  V5.11: about 95-110 MB). The 2 h soak run of 2026-10-13 on 0.1.302 (DEC-141, [runs/M10-soak.md](runs/M10-soak.md))
-  kept private bytes flat under 100 MB.
+  V5.11: about 95-110 MB). The kept sealed part of the label rollups (item 507, section 4.5) adds about 0.6 MiB per
+  day it holds (today, and yesterday until the daily job), at most 8 MiB. The 2 h soak run of 2026-10-13 on 0.1.302
+  (DEC-141, [runs/M10-soak.md](runs/M10-soak.md)) kept private bytes flat under 100 MB.
 
 ## 5. Frame capture (PresentMon frames)
 

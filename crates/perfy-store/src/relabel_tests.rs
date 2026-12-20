@@ -430,8 +430,15 @@ fn the_day_rollups_are_written_again() {
     );
     let conn = w.connection();
     let stored = label_rollup::load(conn, None, Level::L1, ts(BASE), ts(BASE + DAY)).expect("load");
-    let seconds = label_rollup::read_seconds(conn, None, ts(BASE), ts(BASE + DAY)).expect("read");
-    let live = label_rollup::compute(Level::L1, ts(BASE), &seconds.seconds, &seconds.resources);
+    // Computed again from the relabelled rows, by the implementation before item 507.
+    let seconds = crate::label_rollup_reference::read_seconds(conn, None, ts(BASE), ts(BASE + DAY))
+        .expect("read");
+    let live = crate::label_rollup_reference::compute(
+        Level::L1,
+        ts(BASE),
+        &seconds.seconds,
+        &seconds.resources,
+    );
     assert_eq!(
         stored.days,
         std::slice::from_ref(&live),
@@ -766,15 +773,15 @@ fn a_crash_before_the_commit_leaves_the_block_as_it_was() {
     assert_eq!(pending(&w, &labels, NEW), [32, 24, 0]);
 }
 
-/// N3R-F03: on a rolled-up day with a sealed label row that does not decode, the relabel keeps the day's stored label
-/// rollups instead of writing them from the rows that still decode; the numeric rollups of the rewritten series,
-/// whose own rows decode, are written again.
+/// N3R-F03: on a rolled-up day with a sealed row that the label rollups read (here `label.tags`) and that does not
+/// decode, the relabel keeps the day's stored label rollups instead of writing them from the rows that still decode;
+/// the numeric rollups of the rewritten series, whose own rows decode, are written again.
 #[test]
 fn a_day_with_a_row_that_does_not_decode_keeps_its_rollups() {
     let dir = TestDir::new("relabel-rollups-kept");
     let (mut w, series, labels) = store(&dir);
     let extra = w
-        .register_series(&desc("label.headroom", 0.001), LABELS, ts(BASE))
+        .register_series(&desc("label.tags", 1.0), LABELS, ts(BASE))
         .expect("series");
     w.connection()
         .execute(
@@ -830,6 +837,53 @@ fn a_day_with_a_row_that_does_not_decode_keeps_its_rollups() {
         4,
         "label.state's own rows decode: its rollups are the new labels'"
     );
+}
+
+/// Item 507: a label series the rollups do not read (`label.headroom`) takes no part in them, so a sealed row of it
+/// that does not decode no longer keeps the day's older label rollups: the relabel writes them again, equal to those
+/// computed from the relabelled rows.
+#[test]
+fn a_row_the_label_rollups_do_not_read_does_not_keep_them() {
+    let dir = TestDir::new("relabel-rollups-unread");
+    let (mut w, series, labels) = store(&dir);
+    let extra = w
+        .register_series(&desc("label.headroom", 0.001), LABELS, ts(BASE))
+        .expect("series");
+    w.connection()
+        .execute(
+            "INSERT INTO raw_chunk (series, block_start, valid_count, min_value, max_value, data) \
+             VALUES (?1, ?2, 1, 0, 0, x'5046020001')",
+            (i64::from(extra.0), BASE),
+        )
+        .expect("a chunk that does not decode");
+    let r = rewrite(&w, &labels, &series, BASE);
+    let done = w.relabel_block(&r).expect("relabel");
+    assert!(
+        matches!(
+            done,
+            Applied::Done {
+                label_rollup: true,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    let conn = w.connection();
+    let stored = label_rollup::load(conn, None, Level::L1, ts(BASE), ts(BASE + DAY)).expect("load");
+    let seconds = crate::label_rollup_reference::read_seconds(conn, None, ts(BASE), ts(BASE + DAY))
+        .expect("read");
+    assert_eq!(
+        seconds.corrupt.len(),
+        1,
+        "the headroom's row does not decode"
+    );
+    let live = crate::label_rollup_reference::compute(
+        Level::L1,
+        ts(BASE),
+        &seconds.seconds,
+        &seconds.resources,
+    );
+    assert_eq!(stored.days, std::slice::from_ref(&live));
 }
 
 /// N3R-F04: a rewrite holds the labels its plan read; applied a second time it is `Stale`, and its rows are not

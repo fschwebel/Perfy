@@ -131,6 +131,56 @@ fn blob<'a>(r: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<&'a [
     })
 }
 
+/// The ticks of the ticks row `id` of the sealed block that starts at `start`, checked against the row's
+/// `tick_count` (T4-F06); a row that fails is returned as corrupt.
+pub(crate) fn decode_ticks_row(
+    start: i64,
+    id: i64,
+    tick_count: i64,
+    blob: &[u8],
+) -> Result<Vec<Timestamp>, CorruptRow> {
+    let corrupt = |reason: String| CorruptRow {
+        origin: Origin::RawTicks,
+        id,
+        ts: Timestamp::from_micros(start),
+        reason,
+    };
+    let decoded = decode_ticks(blob).map_err(|e: TicksError| corrupt(e.to_string()))?;
+    if i64::try_from(decoded.len()).ok() != Some(tick_count) {
+        return Err(corrupt(format!(
+            "{} ticks for a row of {} ticks",
+            decoded.len(),
+            tick_count
+        )));
+    }
+    Ok(decoded)
+}
+
+/// The samples of the chunk row `id` of the sealed block that starts at `start` and holds `ticks` ticks; a row that
+/// fails to decode or holds another number of samples is returned as corrupt.
+pub(crate) fn decode_chunk_row(
+    start: i64,
+    id: i64,
+    blob: &[u8],
+    ticks: usize,
+) -> Result<Vec<ChunkSample>, CorruptRow> {
+    let corrupt = |reason: String| CorruptRow {
+        origin: Origin::RawChunk,
+        id,
+        ts: Timestamp::from_micros(start),
+        reason,
+    };
+    let samples = decode_chunk(blob).map_err(|e: ChunkError| corrupt(e.to_string()))?;
+    if samples.len() != ticks {
+        return Err(corrupt(format!(
+            "{} samples for {} ticks",
+            samples.len(),
+            ticks
+        )));
+    }
+    Ok(samples)
+}
+
 /// Decodes one sealed block of a series, or takes it from the kept blocks, and appends its samples of
 /// `[from, to)` to `points`; with `kept`, a block decoded here is kept in `columns` when it fits. A missing chunk
 /// means every sample is invalid; a row that fails to decode is returned as corrupt and nothing of it is kept.
@@ -142,32 +192,13 @@ fn decode_block(
     columns: &mut Vec<KeptColumn>,
     points: &mut Vec<(Timestamp, ChunkSample)>,
 ) -> Result<(), CorruptRow> {
-    let corrupt = |origin, id, reason: String| CorruptRow {
-        origin,
-        id,
-        ts: Timestamp::from_micros(block.start),
-        reason,
-    };
     let ticks: Arc<KeptTicks> = match block.ticks {
         TicksRow::Kept(t) => t,
         TicksRow::Bytes(blob) => {
             if let Some(k) = kept.as_deref_mut() {
                 k.count_decode();
             }
-            let decoded = decode_ticks(&blob).map_err(|e: TicksError| {
-                corrupt(Origin::RawTicks, block.ticks_id, e.to_string())
-            })?;
-            if i64::try_from(decoded.len()).ok() != Some(block.tick_count) {
-                return Err(corrupt(
-                    Origin::RawTicks,
-                    block.ticks_id,
-                    format!(
-                        "{} ticks for a row of {} ticks",
-                        decoded.len(),
-                        block.tick_count
-                    ),
-                ));
-            }
+            let decoded = decode_ticks_row(block.start, block.ticks_id, block.tick_count, &blob)?;
             let t = KeptTicks {
                 blob,
                 tick_count: block.tick_count,
@@ -193,15 +224,7 @@ fn decode_block(
             if let Some(k) = kept.as_deref_mut() {
                 k.count_decode();
             }
-            let samples = decode_chunk(&blob)
-                .map_err(|e: ChunkError| corrupt(Origin::RawChunk, id, e.to_string()))?;
-            if samples.len() != ticks.ticks.len() {
-                return Err(corrupt(
-                    Origin::RawChunk,
-                    id,
-                    format!("{} samples for {} ticks", samples.len(), ticks.ticks.len()),
-                ));
-            }
+            let samples = decode_chunk_row(block.start, id, &blob, ticks.ticks.len())?;
             points.extend(
                 range
                     .iter()

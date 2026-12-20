@@ -24,6 +24,8 @@ pub mod inventory;
 pub mod jobs;
 pub mod kept_blocks;
 pub mod label_rollup;
+#[cfg(test)]
+pub(crate) mod label_rollup_reference;
 pub mod labels;
 pub mod last_names;
 pub mod m4;
@@ -46,6 +48,7 @@ pub mod rmsdk_repair;
 pub mod rollup;
 pub mod seal;
 pub mod sealed_days;
+pub mod sealed_label_days;
 pub mod shared_open;
 pub mod stage;
 pub mod stats;

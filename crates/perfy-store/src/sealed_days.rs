@@ -11,8 +11,11 @@
 //! An entry is used only by a snapshot that holds the sealed rows it was computed from ([`Rows`]): the same
 //! sealed-until mark of the series' group, and the same count and newest row id of the day's ticks rows of the
 //! group and of the day's chunk rows of the series. A seal moves the mark; a day compaction, a quarantined row
-//! and a retention pass change a count. The relabel rewrites the chunks of the label group in place, under the
-//! same row ids, so the caller never asks for a series of that group ([`crate::relabel::LABEL_GROUP_ID`]). The
+//! and a retention pass change a count. The relabel writes the chunks of the label group again (it deletes each one
+//! and inserts its new bytes; SQLite gives the inserted row the deleted one's id when that id was the largest), so its
+//! rewrite can leave the count and the newest id as they were, and the caller never asks for a series of that group
+//! ([`crate::relabel::LABEL_GROUP_ID`]; the label rollups keep their sealed part by its bytes,
+//! [`crate::sealed_label_days`]). The
 //! one-time repair of the Ryzen Master records ([`crate::rmsdk_repair`]) rewrites chunks under new row ids, each
 //! above every other, so the newest id of a day it rewrote changes and an entry computed before it is not used
 //! after it (BC-2986). A

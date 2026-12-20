@@ -7,11 +7,26 @@
 //! `label_rollup`; one transaction per day; failpoint `label_rollup.before_commit`; a re-run replaces a day's
 //! rows with the same blobs), before raw retention, which waits for the mark ([`labelled_until`]). The current
 //! day (and yesterday before the job ran) is computed from raw data and the open block by the same function
-//! ([`load`]).
+//! ([`load`]); the readers keep the part of such a day that comes from sealed rows
+//! ([`crate::sealed_label_days`]).
 //!
 //! The store reads the records without the classifier's types: a resource is its `label.role.<kind>` suffix and
 //! its entity key, a state, workload or reason a code, the tags a bitset. Values that are not valid codes are
 //! ignored (a second without a valid state is not counted).
+//!
+//! What a rollup reads (item 507, F7 of the performance hunt of 2026-12-20): only the series it counts
+//! ([`Inputs`]: state, workload, confidence, tags, version and the roles, 14 of the classifier's 26 series on a PC
+//! with one GPU, one disk and one network interface; not the scores, the reason, the headroom or the reference
+//! clock). Each sealed block's ticks are decoded once for all of them and the samples go into dense columns, one
+//! slot per tick ([`Records`]), then into one accumulator per bucket of the day ([`Buckets`]); a map per second and
+//! a map per bucket did this before. The rollups are those of the earlier implementation, which
+//! `label_rollup_reference.rs` keeps for the differential tests: when several series give one field at a tick, the
+//! last in catalogue order decides it (an invalid value clears it), and each role series adds its role in that
+//! order (the first dominant one is the second's dominant resource). A tick read twice (sealed rows over the open
+//! block, or sealed blocks over one another, in a store the writer did not write) is one second as well: each field
+//! takes the last value read (a series' sealed blocks by start, then its part of the open block), and a role series
+//! adds each valid role it gives at that second. Counts and sums saturate (BC-66: four stored
+//! confidences at the largest value the writer stores, 2^62 LSB, in one bucket overflowed the sum).
 //!
 //! Blob (version 2; no envelope, like the inventory snapshot): level (varint), the resources of the day
 //! (count, then kind suffix and entity key as length-prefixed UTF-8), the non-empty buckets (count, then per
@@ -29,17 +44,20 @@
 //! the tests check them against `perfy_analyze`.
 
 use crate::bytes::{DecodeError, Reader, Writer};
-use crate::catalogue::{self, CatalogueError};
 use crate::failpoint;
 use crate::jobs::{JobError, mark, set_mark};
-use crate::open_block::OpenBlock;
+use crate::open_block::{OpenBlock, OpenColumns};
 use crate::quarantine::CorruptRow;
-use crate::reader::read_series;
+use crate::reader::{ReadError, decode_chunk_row, decode_ticks_row};
 use crate::rollup::{DAY_US, Level, day_start};
+use crate::sealed_label_days::SealedLabelDays;
 use perfy_model::frame::GroupId;
+use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
+use perfy_model::units::Resolution;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Every day before this mark has its label rollups.
 pub const LABEL_ROLLUP_KEY: &str = "label_rollup";
@@ -140,6 +158,16 @@ impl LabelBucket {
         (self.confidence_n > 0)
             .then(|| self.confidence_sum as f64 / CONFIDENCE_PER_ONE / f64::from(self.confidence_n))
     }
+
+    /// The bytes its lists hold on the heap (for the bound of the kept days).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.versions.capacity() * size_of::<u32>()
+            + self.combos.capacity() * size_of::<(Combo, u32)>()
+            + self.on.capacity() * size_of::<(usize, u32)>()
+            + self.tags.capacity() * size_of::<(u8, u32)>()
+            + self.overlaps.capacity() * size_of::<(u8, u32)>()
+    }
 }
 
 /// The label rollup of one day and level.
@@ -169,111 +197,829 @@ fn code(v: Option<f64>) -> Option<u8> {
         .map(|x| x as u8)
 }
 
-/// Per-second records of a range, the resources they name, and the corrupt sealed rows met.
-pub struct Seconds {
-    pub seconds: Vec<(Timestamp, LabelSecond)>,
-    pub resources: Vec<(String, String)>,
-    pub corrupt: Vec<CorruptRow>,
+/// What a label series gives the per-second record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    State,
+    Workload,
+    Confidence,
+    Tags,
+    Version,
+    /// The role of resource `resource` of [`Inputs::resources`], in role column `column` of [`Records::roles`].
+    Role {
+        resource: usize,
+        column: usize,
+    },
 }
 
-/// The per-second records of `[from, to)` from the label series, and the resources they name.
-pub fn read_seconds(
-    conn: &Connection,
-    block: Option<&OpenBlock>,
-    from: Timestamp,
-    to: Timestamp,
-) -> Result<Seconds, JobError> {
-    let entries = catalogue::load(conn).map_err(catalogue_error)?;
-    let label: Vec<_> = entries
+/// A series a label rollup reads.
+#[derive(Debug, Clone, PartialEq)]
+struct Input {
+    id: SeriesId,
+    group: GroupId,
+    resolution: Resolution,
+    field: Field,
+    /// The index of the series among the inputs of its group ([`BlockRows::chunks`]).
+    in_group: usize,
+}
+
+/// The series a label rollup reads, in catalogue (id) order: `label.state`, `label.workload`, `label.confidence`,
+/// `label.tags`, `label.version` and every `label.role.*`, in any group; and the resources the roles name, the kind
+/// suffix and entity key of every `label.role.*` series, sorted. The other `label.*` series (the scores, the reason,
+/// the headroom and the reference clock) count for nothing in a rollup and are not read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Inputs {
+    series: Vec<Input>,
+    resources: Vec<(String, String)>,
+    /// The groups of the series, in the order they first appear.
+    groups: Vec<GroupId>,
+    /// The number of role series.
+    role_columns: usize,
+}
+
+impl Inputs {
+    /// The series of `group`, in catalogue order (the order of [`BlockRows::chunks`]).
+    fn of_group(&self, group: GroupId) -> Vec<SeriesId> {
+        self.series
+            .iter()
+            .filter(|i| i.group == group)
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// Inputs that name `resources` and read no series (tests of the kept days).
+    #[cfg(test)]
+    pub(crate) fn naming(resources: &[(&str, &str)]) -> Inputs {
+        Inputs {
+            resources: resources
+                .iter()
+                .map(|(k, e)| ((*k).to_owned(), (*e).to_owned()))
+                .collect(),
+            ..Inputs::default()
+        }
+    }
+
+    /// The bytes held on the heap (for the bound of the kept days).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.series.capacity() * std::mem::size_of::<Input>()
+            + self.groups.capacity() * std::mem::size_of::<GroupId>()
+            + self.resources.capacity() * std::mem::size_of::<(String, String)>()
+            + self
+                .resources
+                .iter()
+                .map(|(k, e)| k.capacity() + e.capacity())
+                .sum::<usize>()
+    }
+}
+
+/// The series of the label rollups ([`Inputs`]), from the catalogue of `conn`.
+pub(crate) fn read_inputs(conn: &Connection) -> Result<Inputs, JobError> {
+    // The metric names that start with `label.`, from their index ('/' follows '.').
+    let rows: Vec<(u32, String, String, i64, f64)> = {
+        let mut st = conn.prepare(
+            "SELECT s.id, m.name, e.stable_key, s.sample_group, s.scale FROM series s \
+             JOIN metric m ON m.id = s.metric JOIN entity e ON e.id = s.entity \
+             WHERE m.name >= 'label.' AND m.name < 'label/' ORDER BY s.id",
+        )?;
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    let resources: Vec<(String, String)> = rows
         .iter()
-        .filter(|e| e.metric.starts_with("label."))
-        .collect();
-    let resources: Vec<(String, String)> = label
-        .iter()
-        .filter_map(|e| {
+        .filter_map(|(_, metric, entity, _, _)| {
             Some((
-                e.metric.strip_prefix("label.role.")?.to_owned(),
-                e.entity.clone(),
+                metric.strip_prefix("label.role.")?.to_owned(),
+                entity.clone(),
             ))
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut seconds: BTreeMap<i64, LabelSecond> = BTreeMap::new();
-    let mut corrupt = Vec::new();
-    for e in label {
-        // R2-F03: `read_series` checks the job's interrupt at its head.
-        let read = read_series(conn, block, e.id, from, to)?;
-        corrupt.extend(read.corrupt);
-        let role_of = e
-            .metric
-            .strip_prefix("label.role.")
-            .and_then(|s| resources.iter().position(|r| r.0 == s && r.1 == e.entity));
-        for p in read.points {
-            let Some(v) = p.value else { continue };
-            let s = seconds.entry(p.ts.micros()).or_default();
-            match e.metric.as_str() {
-                "label.state" => s.state = code(Some(v)),
-                "label.workload" => s.workload = code(Some(v)),
-                "label.confidence" => {
-                    s.confidence = (v.is_finite() && v >= 0.0)
-                        .then(|| (v * CONFIDENCE_PER_ONE).round() as u64);
-                }
-                "label.tags" => {
-                    s.tags = if v.is_finite() && v >= 0.0 && v < 2f64.powi(63) {
-                        v as u64
-                    } else {
-                        0
-                    };
-                }
-                "label.version" => {
-                    s.version =
-                        (v.is_finite() && v >= 0.0 && v <= f64::from(u32::MAX)).then_some(v as u32);
-                }
-                _ => {
-                    if let (Some(i), Some(role)) = (role_of, code(Some(v))) {
-                        s.roles.push((i, role));
+    let mut out = Inputs {
+        resources,
+        ..Inputs::default()
+    };
+    for (id, metric, entity, group, scale) in &rows {
+        let id = SeriesId(*id);
+        let field = match metric.as_str() {
+            "label.state" => Field::State,
+            "label.workload" => Field::Workload,
+            "label.confidence" => Field::Confidence,
+            "label.tags" => Field::Tags,
+            "label.version" => Field::Version,
+            m => {
+                let Some(kind) = m.strip_prefix("label.role.") else {
+                    continue;
+                };
+                let Ok(resource) = out.resources.binary_search_by(|(k, e)| {
+                    (k.as_str(), e.as_str()).cmp(&(kind, entity.as_str()))
+                }) else {
+                    continue;
+                };
+                let column = out.role_columns;
+                out.role_columns += 1;
+                Field::Role { resource, column }
+            }
+        };
+        let resolution = Resolution::new(*scale).ok_or(ReadError::BadScale(id))?;
+        let group = u16::try_from(*group)
+            .map(GroupId)
+            .map_err(|_| ReadError::UnknownSeries(id))?;
+        if !out.groups.contains(&group) {
+            out.groups.push(group);
+        }
+        let in_group = out.series.iter().filter(|i| i.group == group).count();
+        out.series.push(Input {
+            id,
+            group,
+            resolution,
+            field,
+            in_group,
+        });
+    }
+    Ok(out)
+}
+
+/// The rows of a sealed block that a label rollup reads: the ticks row, and the chunk row of each input of the
+/// block's group (`None`: no chunk, every sample invalid).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BlockRows {
+    start: i64,
+    ticks_id: i64,
+    tick_count: i64,
+    ticks: Vec<u8>,
+    /// Per input of the group, in the order of [`Inputs::of_group`]: the chunk row's id and bytes.
+    chunks: Vec<Option<(i64, Vec<u8>)>>,
+}
+
+impl BlockRows {
+    /// Whether `other` holds the same rows byte for byte, their ids aside: a rollup computes the same from both. A row
+    /// written again under the same id and with the same length differs in its bytes (BC-2986).
+    pub(crate) fn same_bytes(&self, other: &BlockRows) -> bool {
+        self.start == other.start
+            && self.tick_count == other.tick_count
+            && self.ticks == other.ticks
+            && self.chunks.len() == other.chunks.len()
+            && self
+                .chunks
+                .iter()
+                .zip(&other.chunks)
+                .all(|(a, b)| match (a, b) {
+                    (None, None) => true,
+                    (Some((_, a)), Some((_, b))) => a == b,
+                    _ => false,
+                })
+    }
+
+    /// Rows of the block at `start` whose ticks row holds `bytes` bytes, without chunks (tests of the kept days).
+    #[cfg(test)]
+    pub(crate) fn of_size(start: i64, bytes: usize) -> BlockRows {
+        BlockRows {
+            start,
+            ticks_id: 0,
+            tick_count: 0,
+            ticks: vec![0; bytes],
+            chunks: Vec::new(),
+        }
+    }
+
+    /// The bytes held on the heap (for the bound of the kept days).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.ticks.capacity()
+            + self.chunks.capacity() * std::mem::size_of::<Option<(i64, Vec<u8>)>>()
+            + self
+                .chunks
+                .iter()
+                .flatten()
+                .map(|(_, b)| b.capacity())
+                .sum::<usize>()
+    }
+}
+
+/// The sealed blocks of `group` that start in `[from, to)`, with the chunk rows of `series` (the inputs of the
+/// group). For a range that starts at a UTC midnight these are the blocks the reader reads for it
+/// (`reader::read_sealed`: every block from the start of the day on, as none of them is followed by a block that
+/// starts at or before `from`).
+fn sealed_rows(
+    conn: &Connection,
+    group: GroupId,
+    series: &[SeriesId],
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<BlockRows>, JobError> {
+    let mut blocks: Vec<BlockRows> = {
+        let mut st = conn.prepare(
+            "SELECT block_start, id, tick_count, data FROM raw_ticks \
+             WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start",
+        )?;
+        st.query_map((i64::from(group.0), from.micros(), to.micros()), |r| {
+            Ok(BlockRows {
+                start: r.get(0)?,
+                ticks_id: r.get(1)?,
+                tick_count: r.get(2)?,
+                ticks: r.get(3)?,
+                chunks: vec![None; series.len()],
+            })
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    if blocks.is_empty() {
+        return Ok(blocks);
+    }
+    let mut st = conn.prepare(
+        "SELECT block_start, id, data FROM raw_chunk \
+         WHERE series = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start",
+    )?;
+    for (j, id) in series.iter().enumerate() {
+        // R2-F03: the read stops at the next series once its job's caller gave up.
+        crate::interrupt::check()?;
+        let mut rows = st.query((i64::from(id.0), from.micros(), to.micros()))?;
+        let mut b = 0;
+        while let Some(r) = rows.next()? {
+            let start: i64 = r.get(0)?;
+            while blocks.get(b).is_some_and(|x| x.start < start) {
+                b += 1;
+            }
+            if let Some(slot) = blocks
+                .get_mut(b)
+                .filter(|x| x.start == start)
+                .and_then(|x| x.chunks.get_mut(j))
+            {
+                *slot = Some((r.get(1)?, r.get(2)?));
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// The ticks of a group in the open block inside a range, and the group's columns.
+#[derive(Debug, Clone, Copy)]
+struct OpenPart<'a> {
+    /// The ticks inside the range.
+    ticks: &'a [Timestamp],
+    /// The index of the first of them among the group's ticks in the open block.
+    first: usize,
+    columns: &'a OpenColumns,
+}
+
+/// The part of the open block of `group` inside `[from, to)` (`None`: the open block holds no tick of the group).
+fn open_part(
+    block: Option<&OpenBlock>,
+    group: GroupId,
+    (from, to): (Timestamp, Timestamp),
+) -> Option<OpenPart<'_>> {
+    let (ticks, columns) = block?.group(group)?;
+    let first = ticks.partition_point(|t| *t < from);
+    let end = ticks.partition_point(|t| *t < to).max(first);
+    Some(OpenPart {
+        ticks: ticks.get(first..end)?,
+        first,
+        columns,
+    })
+}
+
+/// Whether the reader reads no sealed block of `group` for a range that starts at `from`: the open block holds a
+/// tick of the group at or before it (`reader::read_samples_with`).
+fn in_open_block(block: Option<&OpenBlock>, group: GroupId, from: Timestamp) -> bool {
+    block
+        .and_then(|b| b.group(group))
+        .is_some_and(|(ticks, _)| ticks.first().is_some_and(|t| *t <= from))
+}
+
+/// One group's part of a range: its sealed blocks and its part of the open block.
+struct GroupPart<'a> {
+    group: GroupId,
+    blocks: &'a [BlockRows],
+    open: Option<OpenPart<'a>>,
+}
+
+/// The per-second records of a range as dense columns: one slot per tick of the groups read, in time order.
+#[derive(Debug, Default)]
+struct Records {
+    ticks: Vec<Timestamp>,
+    state: Vec<Option<u8>>,
+    workload: Vec<Option<u8>>,
+    /// In units of 0.001.
+    confidence: Vec<Option<u64>>,
+    tags: Vec<u64>,
+    version: Vec<Option<u32>>,
+    /// Per role series ([`Field::Role`]), in catalogue order: its resource, and its role code at each slot.
+    roles: Vec<(usize, Vec<Option<u8>>)>,
+    /// The further roles of a role series at a slot it gives more than once, as (slot, role column, role code) in
+    /// the order read, sorted by slot and column once every series is read: a tick read twice (sealed rows over the
+    /// open block, or sealed blocks over one another, which the writer never writes) is one second, at which the
+    /// per-second map kept every valid role.
+    extra_roles: Vec<(usize, usize, u8)>,
+}
+
+/// Sets `column[slot]`.
+fn set_at<T>(column: &mut [T], slot: usize, value: T) {
+    if let Some(c) = column.get_mut(slot) {
+        *c = value;
+    }
+}
+
+impl Records {
+    fn new(ticks: Vec<Timestamp>, inputs: &Inputs) -> Records {
+        let n = ticks.len();
+        let mut roles = vec![(0, Vec::new()); inputs.role_columns];
+        for i in &inputs.series {
+            if let Field::Role { resource, column } = i.field
+                && let Some(c) = roles.get_mut(column)
+            {
+                *c = (resource, vec![None; n]);
+            }
+        }
+        Records {
+            ticks,
+            state: vec![None; n],
+            workload: vec![None; n],
+            confidence: vec![None; n],
+            tags: vec![0; n],
+            version: vec![None; n],
+            roles,
+            extra_roles: Vec::new(),
+        }
+    }
+
+    /// Records the value `v` of a series of `field` at `slot`, as the per-second map did: the series are read in
+    /// catalogue order (each one's sealed blocks by start, then its part of the open block), the last value of a field
+    /// at a slot decides it (a value that is no valid code or number clears it), and a role series gives its role
+    /// when the value is a valid code, each time it gives one at the slot.
+    fn set(&mut self, field: Field, slot: usize, v: f64) {
+        match field {
+            Field::State => set_at(&mut self.state, slot, code(Some(v))),
+            Field::Workload => set_at(&mut self.workload, slot, code(Some(v))),
+            Field::Confidence => set_at(
+                &mut self.confidence,
+                slot,
+                (v.is_finite() && v >= 0.0).then(|| (v * CONFIDENCE_PER_ONE).round() as u64),
+            ),
+            Field::Tags => set_at(
+                &mut self.tags,
+                slot,
+                if v.is_finite() && v >= 0.0 && v < 2f64.powi(63) {
+                    v as u64
+                } else {
+                    0
+                },
+            ),
+            Field::Version => set_at(
+                &mut self.version,
+                slot,
+                (v.is_finite() && v >= 0.0 && v <= f64::from(u32::MAX)).then_some(v as u32),
+            ),
+            Field::Role { column, .. } => {
+                if let Some(role) = code(Some(v))
+                    && let Some(c) = self
+                        .roles
+                        .get_mut(column)
+                        .and_then(|(_, codes)| codes.get_mut(slot))
+                {
+                    match c {
+                        None => *c = Some(role),
+                        // The series gives this second again: only its own column holds a value at the slot.
+                        Some(_) => self.extra_roles.push((slot, column, role)),
                     }
                 }
             }
         }
     }
-    Ok(Seconds {
-        seconds: seconds
-            .into_iter()
-            .map(|(t, s)| (Timestamp::from_micros(t), s))
-            .collect(),
-        resources,
-        corrupt,
+
+    /// The roles at `slot` in the order the per-second map gave them (role series in catalogue order, each one's
+    /// values in the order read), for a slot with further roles: `extra` is the run of [`Records::extra_roles`] at
+    /// `slot`.
+    fn roles_with_extra(&self, slot: usize, extra: &[(usize, usize, u8)]) -> Vec<(usize, u8)> {
+        let mut out = Vec::new();
+        for (column, (resource, codes)) in self.roles.iter().enumerate() {
+            if let Some(Some(role)) = codes.get(slot) {
+                out.push((*resource, *role));
+            }
+            out.extend(
+                extra
+                    .iter()
+                    .filter(|(_, c, _)| *c == column)
+                    .map(|(_, _, role)| (*resource, *role)),
+            );
+        }
+        out
+    }
+}
+
+/// Where a sealed block's run of ticks inside a range lies.
+struct BlockRun {
+    /// The block's tick count (its chunks hold as many samples).
+    len: usize,
+    /// The run among the block's ticks.
+    first: usize,
+    end: usize,
+    /// The index of the run's first tick among the group's ticks of the range.
+    at: usize,
+}
+
+/// Whether `ticks` strictly increase.
+fn increasing(ticks: &[Timestamp]) -> bool {
+    ticks.windows(2).all(|w| match w {
+        [a, b] => a < b,
+        _ => true,
     })
 }
 
-fn catalogue_error(e: CatalogueError) -> JobError {
-    JobError::Catalogue(e)
+/// The records of `[from, to)` from `parts`, one per group of the inputs, with the sealed rows that fail to decode
+/// (each once). As in the reader, a block whose ticks row fails gives no tick, and a chunk that fails gives its
+/// series no value in its block. A tick is one slot, as it was one key of the per-second map, also when two groups
+/// have it or one group has it twice (sealed rows over the open block, or sealed blocks over one another, which the
+/// writer never writes); the slots are then the merged ticks, else one group's ticks as they are.
+fn records(
+    inputs: &Inputs,
+    parts: &[GroupPart<'_>],
+    (from, to): (Timestamp, Timestamp),
+) -> Result<(Records, Vec<CorruptRow>), JobError> {
+    let mut corrupt = Vec::new();
+    // Per part: the group's ticks of the range, the run of each sealed block (`None`: its ticks row failed) and the
+    // index at which the open block's ticks begin.
+    let mut layouts: Vec<(Vec<Timestamp>, Vec<Option<BlockRun>>, usize)> =
+        Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut ticks = Vec::new();
+        let mut runs = Vec::with_capacity(part.blocks.len());
+        for b in part.blocks {
+            crate::interrupt::check()?;
+            match decode_ticks_row(b.start, b.ticks_id, b.tick_count, &b.ticks) {
+                Ok(decoded) => {
+                    let first = decoded.partition_point(|t| *t < from);
+                    let end = decoded.partition_point(|t| *t < to).max(first);
+                    runs.push(Some(BlockRun {
+                        len: decoded.len(),
+                        first,
+                        end,
+                        at: ticks.len(),
+                    }));
+                    ticks.extend_from_slice(decoded.get(first..end).unwrap_or_default());
+                }
+                Err(row) => {
+                    corrupt.push(row);
+                    runs.push(None);
+                }
+            }
+        }
+        let open_at = ticks.len();
+        if let Some(open) = &part.open {
+            ticks.extend_from_slice(open.ticks);
+        }
+        layouts.push((ticks, runs, open_at));
+    }
+    // The slots: the ticks of one group as they are when they increase, else the ticks of every group merged.
+    let (slots, maps): (Vec<Timestamp>, Vec<Option<Vec<usize>>>) = match layouts.as_mut_slice() {
+        [(ticks, _, _)] if increasing(ticks) => (std::mem::take(ticks), vec![None]),
+        many => {
+            let mut all: Vec<Timestamp> = many
+                .iter()
+                .flat_map(|(t, _, _)| t.iter().copied())
+                .collect();
+            all.sort_unstable();
+            all.dedup();
+            let maps = many
+                .iter()
+                .map(|(t, _, _)| {
+                    Some(
+                        t.iter()
+                            .map(|x| all.binary_search(x).unwrap_or(0))
+                            .collect(),
+                    )
+                })
+                .collect();
+            (all, maps)
+        }
+    };
+    let mut records = Records::new(slots, inputs);
+    for input in &inputs.series {
+        crate::interrupt::check()?;
+        let Some(p) = parts.iter().position(|p| p.group == input.group) else {
+            continue;
+        };
+        let (Some(part), Some((_, runs, open_at)), Some(map)) =
+            (parts.get(p), layouts.get(p), maps.get(p))
+        else {
+            continue;
+        };
+        let slot = |i: usize| match map {
+            Some(m) => m.get(i).copied(),
+            None => Some(i),
+        };
+        for (b, run) in part.blocks.iter().zip(runs) {
+            let (Some(run), Some(Some((id, bytes)))) = (run, b.chunks.get(input.in_group)) else {
+                continue;
+            };
+            crate::interrupt::check()?;
+            match decode_chunk_row(b.start, *id, bytes, run.len) {
+                Ok(samples) => {
+                    let inside = samples.get(run.first..run.end).unwrap_or_default();
+                    for (k, s) in inside.iter().enumerate() {
+                        if let (Some(q), Some(i)) = (s.value, slot(run.at + k)) {
+                            records.set(input.field, i, input.resolution.dequantize(q));
+                        }
+                    }
+                }
+                Err(row) => corrupt.push(row),
+            }
+        }
+        if let Some(open) = &part.open
+            && let Some(column) = open.columns.get(&input.id)
+        {
+            let samples = column.iter_from(open.first).take(open.ticks.len());
+            for (k, s) in samples.enumerate() {
+                if let (Some(q), Some(i)) = (s.value, slot(open_at + k)) {
+                    records.set(input.field, i, input.resolution.dequantize(q));
+                }
+            }
+        }
+    }
+    // A stable sort: the roles of one series at one slot stay in the order read.
+    records
+        .extra_roles
+        .sort_by_key(|(slot, column, _)| (*slot, *column));
+    Ok((records, corrupt))
 }
 
-/// A bucket being built: the bucket, its combinations, ON-seconds, tag seconds, versions and overlap seconds.
-type Acc = (
-    LabelBucket,
-    BTreeMap<Combo, u32>,
-    BTreeMap<usize, u32>,
-    BTreeMap<u8, u32>,
-    BTreeSet<u32>,
-    BTreeMap<u8, u32>,
-);
-
-/// Whether second `s` holds overlap `o`; `of_kind[i]` tells whether resource `i` is of one of its kinds.
-fn holds(o: &Overlap, of_kind: &[bool], s: &LabelSecond) -> bool {
-    o.tag < 64
-        && s.tags & (1u64 << o.tag) != 0
-        && s.roles.iter().any(|(i, role)| {
-            of_kind.get(*i).copied().unwrap_or(false)
-                && if o.dominant {
-                    *role == 3
-                } else {
-                    matches!(role, 1..=3)
-                }
+/// The records of the UTC day `day` from raw data and `block`, with the sealed rows that fail to decode.
+fn day_records(
+    conn: &Connection,
+    block: Option<&OpenBlock>,
+    inputs: &Inputs,
+    day: Timestamp,
+) -> Result<(Records, Vec<CorruptRow>), JobError> {
+    let range = (
+        day,
+        Timestamp::from_micros(day.micros().saturating_add(DAY_US)),
+    );
+    let rows: Vec<Vec<BlockRows>> = inputs
+        .groups
+        .iter()
+        .map(|g| {
+            if in_open_block(block, *g, day) {
+                Ok(Vec::new())
+            } else {
+                sealed_rows(conn, *g, &inputs.of_group(*g), range)
+            }
         })
+        .collect::<Result<_, JobError>>()?;
+    let parts: Vec<GroupPart<'_>> = inputs
+        .groups
+        .iter()
+        .zip(&rows)
+        .map(|(g, blocks)| GroupPart {
+            group: *g,
+            blocks,
+            open: open_part(block, *g, range),
+        })
+        .collect();
+    records(inputs, &parts, range)
+}
+
+/// Adds `n` to the count of `key` in `list`, sorted by key.
+fn add_count<K: Ord + Copy>(list: &mut Vec<(K, u32)>, key: K, n: u32) {
+    match list.binary_search_by(|(k, _)| k.cmp(&key)) {
+        Ok(i) => {
+            if let Some((_, c)) = list.get_mut(i) {
+                *c = c.saturating_add(n);
+            }
+        }
+        Err(i) => list.insert(i, (key, n)),
+    }
+}
+
+/// Adds `v` to the sorted set `set`.
+fn add_version(set: &mut Vec<u32>, v: u32) {
+    if let Err(i) = set.binary_search(&v) {
+        set.insert(i, v);
+    }
+}
+
+/// A second with a valid state, as a bucket counts it.
+struct Second<R> {
+    state: u8,
+    workload: Option<u8>,
+    confidence: Option<u64>,
+    tags: u64,
+    version: Option<u32>,
+    /// The roles in the order the series give them: (resource, role code).
+    roles: R,
+}
+
+/// One bucket being built.
+#[derive(Debug, Clone)]
+struct Acc {
+    seconds: u32,
+    confidence_n: u32,
+    confidence_sum: u64,
+    /// Sorted.
+    versions: Vec<u32>,
+    /// Sorted by combination.
+    combos: Vec<(Combo, u32)>,
+    /// Sorted by resource.
+    on: Vec<(usize, u32)>,
+    tags: [u32; 64],
+    overlaps: [u32; OVERLAPS.len()],
+}
+
+impl Acc {
+    fn new() -> Acc {
+        Acc {
+            seconds: 0,
+            confidence_n: 0,
+            confidence_sum: 0,
+            versions: Vec::new(),
+            combos: Vec::new(),
+            on: Vec::new(),
+            tags: [0; 64],
+            overlaps: [0; OVERLAPS.len()],
+        }
+    }
+
+    /// Counts one second; `of_kind[k][i]` tells whether resource `i` is of a kind of overlap `k`. The dominant
+    /// resource is the first role 3 the series give.
+    fn add<R: Iterator<Item = (usize, u8)>>(&mut self, s: Second<R>, of_kind: &[Vec<bool>]) {
+        self.seconds = self.seconds.saturating_add(1);
+        if let Some(c) = s.confidence {
+            self.confidence_n = self.confidence_n.saturating_add(1);
+            self.confidence_sum = self.confidence_sum.saturating_add(c);
+        }
+        if let Some(v) = s.version {
+            add_version(&mut self.versions, v);
+        }
+        let mut dominant = None;
+        let mut held = [false; OVERLAPS.len()];
+        for (i, role) in s.roles {
+            if role == 3 && dominant.is_none() {
+                dominant = Some(i);
+            }
+            let on = matches!(role, 1..=3);
+            if on {
+                add_count(&mut self.on, i, 1);
+            }
+            for ((h, o), kinds) in held.iter_mut().zip(&OVERLAPS).zip(of_kind) {
+                *h |= o.tag < 64
+                    && s.tags & (1u64 << o.tag) != 0
+                    && kinds.get(i).copied().unwrap_or(false)
+                    && if o.dominant { role == 3 } else { on };
+            }
+        }
+        add_count(
+            &mut self.combos,
+            Combo {
+                state: s.state,
+                dominant,
+                workload: s.workload,
+            },
+            1,
+        );
+        let mut bits = s.tags;
+        while bits != 0 {
+            if let Some(n) = self.tags.get_mut(bits.trailing_zeros() as usize) {
+                *n = n.saturating_add(1);
+            }
+            bits &= bits - 1;
+        }
+        for (n, h) in self.overlaps.iter_mut().zip(held) {
+            if h {
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+
+    fn finish(self, index: usize) -> LabelBucket {
+        LabelBucket {
+            index,
+            seconds: self.seconds,
+            confidence_n: self.confidence_n,
+            confidence_sum: self.confidence_sum,
+            versions: self.versions,
+            combos: self.combos,
+            on: self.on,
+            tags: (0u8..).zip(self.tags).filter(|(_, n)| *n > 0).collect(),
+            overlaps: OVERLAPS
+                .iter()
+                .zip(self.overlaps)
+                .filter(|(_, n)| *n > 0)
+                .map(|(o, n)| (o.code, n))
+                .collect(),
+        }
+    }
+}
+
+/// The buckets of one day at one level being built: one accumulator per bucket of the day.
+struct Buckets {
+    level: Level,
+    day: Timestamp,
+    accs: Vec<Option<Acc>>,
+    /// Per overlap of [`OVERLAPS`], whether each resource is of one of its kinds.
+    of_kind: Vec<Vec<bool>>,
+}
+
+impl Buckets {
+    fn new(level: Level, day: Timestamp, resources: &[(String, String)]) -> Buckets {
+        Buckets {
+            level,
+            day,
+            accs: (0..level.rows()).map(|_| None).collect(),
+            of_kind: OVERLAPS
+                .iter()
+                .map(|o| {
+                    resources
+                        .iter()
+                        .map(|(kind, _)| o.kinds.contains(&kind.as_str()))
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    /// Counts the second `s` at `t` in its bucket; a second outside the day is left out.
+    fn add<R: Iterator<Item = (usize, u8)>>(&mut self, t: Timestamp, s: Second<R>) {
+        let Some(offset) = t
+            .micros()
+            .checked_sub(self.day.micros())
+            .filter(|o| (0..DAY_US).contains(o))
+        else {
+            return;
+        };
+        let index = usize::try_from(offset / self.level.bucket_us()).unwrap_or(usize::MAX);
+        if let Some(acc) = self.accs.get_mut(index) {
+            acc.get_or_insert_with(Acc::new).add(s, &self.of_kind);
+        }
+    }
+
+    /// The buckets with a second, by index.
+    fn finish(self) -> Vec<LabelBucket> {
+        self.accs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, a)| Some(a?.finish(i)))
+            .collect()
+    }
+}
+
+/// The rollup of `day` at `level` from its records.
+fn rollup_of(
+    level: Level,
+    day: Timestamp,
+    records: &Records,
+    resources: &[(String, String)],
+) -> LabelRollup {
+    let mut buckets = Buckets::new(level, day, resources);
+    // The further roles not yet passed, sorted by slot.
+    let mut extra = records.extra_roles.as_slice();
+    for (slot, t) in records.ticks.iter().enumerate() {
+        let here = extra.partition_point(|(s, _, _)| *s <= slot);
+        let (at_slot, rest) = extra.split_at(here);
+        extra = rest;
+        let Some(Some(state)) = records.state.get(slot).copied() else {
+            continue;
+        };
+        let workload = records.workload.get(slot).copied().flatten();
+        let confidence = records.confidence.get(slot).copied().flatten();
+        let tags = records.tags.get(slot).copied().unwrap_or(0);
+        let version = records.version.get(slot).copied().flatten();
+        if at_slot.is_empty() {
+            let roles = records
+                .roles
+                .iter()
+                .filter_map(|(resource, codes)| Some((*resource, codes.get(slot).copied()??)));
+            buckets.add(
+                *t,
+                Second {
+                    state,
+                    workload,
+                    confidence,
+                    tags,
+                    version,
+                    roles,
+                },
+            );
+        } else {
+            let roles = records.roles_with_extra(slot, at_slot).into_iter();
+            buckets.add(
+                *t,
+                Second {
+                    state,
+                    workload,
+                    confidence,
+                    tags,
+                    version,
+                    roles,
+                },
+            );
+        }
+    }
+    LabelRollup {
+        level,
+        day,
+        resources: resources.to_vec(),
+        buckets: buckets.finish(),
+        overlaps_counted: true,
+    }
 }
 
 /// The rollup of one day and level from its per-second records.
@@ -283,75 +1029,69 @@ pub fn compute(
     seconds: &[(Timestamp, LabelSecond)],
     resources: &[(String, String)],
 ) -> LabelRollup {
-    let mut buckets: BTreeMap<usize, Acc> = BTreeMap::new();
-    let end = day.micros() + DAY_US;
-    // Per overlap, whether each resource is of one of its kinds.
-    let of_kind: Vec<Vec<bool>> = OVERLAPS
-        .iter()
-        .map(|o| {
-            resources
-                .iter()
-                .map(|(kind, _)| o.kinds.contains(&kind.as_str()))
-                .collect()
-        })
-        .collect();
+    let mut buckets = Buckets::new(level, day, resources);
     for (t, s) in seconds {
-        if t.micros() < day.micros() || t.micros() >= end {
-            continue;
-        }
         let Some(state) = s.state else { continue };
-        let index = ((t.micros() - day.micros()) / level.bucket_us()) as usize;
-        let (b, combos, on, tags, versions, overlaps) = buckets.entry(index).or_default();
-        b.index = index;
-        b.seconds += 1;
-        if let Some(c) = s.confidence {
-            b.confidence_n += 1;
-            b.confidence_sum += c;
-        }
-        if let Some(v) = s.version {
-            versions.insert(v);
-        }
-        let dominant = s.roles.iter().find(|(_, r)| *r == 3).map(|(i, _)| *i);
-        *combos
-            .entry(Combo {
+        buckets.add(
+            *t,
+            Second {
                 state,
-                dominant,
                 workload: s.workload,
-            })
-            .or_default() += 1;
-        for (i, role) in &s.roles {
-            if matches!(role, 1..=3) {
-                *on.entry(*i).or_default() += 1;
-            }
-        }
-        for bit in 0..64u8 {
-            if s.tags & (1 << bit) != 0 {
-                *tags.entry(bit).or_default() += 1;
-            }
-        }
-        for (o, k) in OVERLAPS.iter().zip(&of_kind) {
-            if holds(o, k, s) {
-                *overlaps.entry(o.code).or_default() += 1;
-            }
-        }
+                confidence: s.confidence,
+                tags: s.tags,
+                version: s.version,
+                roles: s.roles.iter().copied(),
+            },
+        );
     }
     LabelRollup {
         level,
         day,
         resources: resources.to_vec(),
-        buckets: buckets
-            .into_values()
-            .map(|(mut b, combos, on, tags, versions, overlaps)| {
-                b.combos = combos.into_iter().collect();
-                b.on = on.into_iter().collect();
-                b.tags = tags.into_iter().collect();
-                b.versions = versions.into_iter().collect();
-                b.overlaps = overlaps.into_iter().collect();
-                b
-            })
-            .collect(),
+        buckets: buckets.finish(),
         overlaps_counted: true,
     }
+}
+
+/// The bucket of the seconds of `a` and `b`, two buckets of one index whose seconds differ.
+fn sum_buckets(mut a: LabelBucket, b: LabelBucket) -> LabelBucket {
+    a.seconds = a.seconds.saturating_add(b.seconds);
+    a.confidence_n = a.confidence_n.saturating_add(b.confidence_n);
+    a.confidence_sum = a.confidence_sum.saturating_add(b.confidence_sum);
+    for v in b.versions {
+        add_version(&mut a.versions, v);
+    }
+    for (c, n) in b.combos {
+        add_count(&mut a.combos, c, n);
+    }
+    for (i, n) in b.on {
+        add_count(&mut a.on, i, n);
+    }
+    for (t, n) in b.tags {
+        add_count(&mut a.tags, t, n);
+    }
+    for (o, n) in b.overlaps {
+        add_count(&mut a.overlaps, o, n);
+    }
+    a
+}
+
+/// The buckets of a day from those of two parts of its seconds that share no second (the sealed rows and the open
+/// block): every bucket of either, those of one index summed, as one pass over both parts counts them.
+fn merge_buckets(a: &[LabelBucket], b: Vec<LabelBucket>) -> Vec<LabelBucket> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut b = b.into_iter().peekable();
+    for x in a {
+        while let Some(y) = b.next_if(|y| y.index < x.index) {
+            out.push(y);
+        }
+        out.push(match b.next_if(|y| y.index == x.index) {
+            Some(y) => sum_buckets(x.clone(), y),
+            None => x.clone(),
+        });
+    }
+    out.extend(b);
+    out
 }
 
 fn put_text(w: &mut Writer, t: &str) {
@@ -569,33 +1309,39 @@ pub struct LabelJobReport {
 /// Writes (or writes again) both levels of the label rollups of `day` from its sealed per-second records, in the
 /// caller's transaction (the daily job). Returns the corrupt sealed rows met.
 pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, JobError> {
-    let end = Timestamp::from_micros(day.micros() + DAY_US);
-    let read = read_seconds(conn, None, day, end)?;
-    store_day(conn, day, &read)?;
-    Ok(read.corrupt)
+    let inputs = read_inputs(conn)?;
+    let (records, corrupt) = day_records(conn, None, &inputs, day)?;
+    store_day(conn, day, &records, &inputs.resources)?;
+    Ok(corrupt)
 }
 
-/// [`write_day`] only when every sealed label row of the day decodes and none of the day's sealed rows is in
-/// quarantine (the relabel, N3R-F03, N3R-F18): otherwise the stored rollups stay as they are (rollups are kept
+/// [`write_day`] only when every sealed row the rollups read of the day decodes and none of the day's sealed rows is
+/// in quarantine (the relabel, N3R-F03, N3R-F18): otherwise the stored rollups stay as they are (rollups are kept
 /// forever; partial ones would lose the seconds of the rows that do not decode or were moved away) and the result is
-/// false.
+/// false. A label series the rollups do not read ([`Inputs`]) takes no part in them, whether its rows decode or not.
 pub fn write_day_if_whole(conn: &Connection, day: Timestamp) -> Result<bool, JobError> {
     let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
     if crate::quarantine::holds_sealed_rows(conn, day, end)? {
         return Ok(false);
     }
-    let read = read_seconds(conn, None, day, end)?;
-    if !read.corrupt.is_empty() {
+    let inputs = read_inputs(conn)?;
+    let (records, corrupt) = day_records(conn, None, &inputs, day)?;
+    if !corrupt.is_empty() {
         return Ok(false);
     }
-    store_day(conn, day, &read)?;
+    store_day(conn, day, &records, &inputs.resources)?;
     Ok(true)
 }
 
 /// Both levels of a day's label rollups from its per-second records.
-fn store_day(conn: &Connection, day: Timestamp, read: &Seconds) -> Result<(), JobError> {
+fn store_day(
+    conn: &Connection,
+    day: Timestamp,
+    records: &Records,
+    resources: &[(String, String)],
+) -> Result<(), JobError> {
     for level in Level::ALL {
-        let r = compute(level, day, &read.seconds, &read.resources);
+        let r = rollup_of(level, day, records, resources);
         conn.execute(
             "INSERT INTO label_rollup (level, day, data) VALUES (?1, ?2, ?3) \
              ON CONFLICT (level, day) DO UPDATE SET data = excluded.data",
@@ -669,7 +1415,115 @@ pub struct LabelRead {
     /// Stored rollups that failed to decode (their days are computed from raw data when it still exists),
     /// and sealed rows that failed to decode.
     pub corrupt_days: Vec<Timestamp>,
+    /// The sealed rows of the series a rollup reads that failed to decode, each once (item 507: a ticks row was
+    /// listed once per series, and the rows of every `label.*` series).
     pub corrupt: Vec<CorruptRow>,
+}
+
+/// What [`live_day`] computes: a day's rollup and the sealed rows that failed to decode.
+struct DayRollup {
+    rollup: LabelRollup,
+    corrupt: Vec<CorruptRow>,
+}
+
+/// The rollup of the UTC day `day` at `level` from raw data and `block`, with the sealed rows that fail to decode.
+/// With `kept` and inputs of one group, the part that comes from sealed rows is taken from `kept` when it was computed
+/// from the same inputs and rows, and kept there otherwise ([`kept_day`]).
+fn live_day(
+    conn: &Connection,
+    block: Option<&OpenBlock>,
+    inputs: &Inputs,
+    (level, day): (Level, Timestamp),
+    kept: Option<&SealedLabelDays>,
+) -> Result<DayRollup, JobError> {
+    if let (Some(kept), [group]) = (kept, inputs.groups.as_slice())
+        && let Some(r) = kept_day(conn, block, inputs, *group, (level, day), kept)?
+    {
+        return Ok(r);
+    }
+    let (records, corrupt) = day_records(conn, block, inputs, day)?;
+    Ok(DayRollup {
+        rollup: rollup_of(level, day, &records, &inputs.resources),
+        corrupt,
+    })
+}
+
+/// [`live_day`] for inputs of one group: the buckets of the day's sealed rows, from `kept` when it holds them for the
+/// same inputs and rows (else computed, and kept when no row failed to decode), with those of the open block's part,
+/// computed each time and added bucket by bucket ([`merge_buckets`]). The two parts share no second: the open block
+/// holds the group's ticks after every sealed one. `None` when the day is to be computed at once: the open block holds
+/// a tick of the group at or before the start of the day (no sealed block is read), or its first tick of the day is
+/// not after the last sealed one. Only a store the writer did not write gives the second case (sealed rows over the
+/// open block); the two parts may then share a tick, which added buckets would count twice and [`records`] counts
+/// once.
+fn kept_day(
+    conn: &Connection,
+    block: Option<&OpenBlock>,
+    inputs: &Inputs,
+    group: GroupId,
+    (level, day): (Level, Timestamp),
+    kept: &SealedLabelDays,
+) -> Result<Option<DayRollup>, JobError> {
+    if in_open_block(block, group, day) {
+        return Ok(None);
+    }
+    let range = (
+        day,
+        Timestamp::from_micros(day.micros().saturating_add(DAY_US)),
+    );
+    let rows = sealed_rows(conn, group, &inputs.of_group(group), range)?;
+    let (sealed, last, corrupt) = match kept.get((day, level), inputs, &rows) {
+        Some(entry) => (Arc::clone(&entry.buckets), entry.last_tick, Vec::new()),
+        None => {
+            let part = GroupPart {
+                group,
+                blocks: &rows,
+                open: None,
+            };
+            let (records, corrupt) = records(inputs, &[part], range)?;
+            let last = records.ticks.last().copied();
+            let buckets: Arc<[LabelBucket]> = rollup_of(level, day, &records, &inputs.resources)
+                .buckets
+                .into();
+            // A read that met a corrupt row is not kept: every request reports the row until the writer moves it
+            // aside.
+            if corrupt.is_empty() {
+                kept.put(
+                    (day, level),
+                    crate::sealed_label_days::Entry::new(
+                        inputs.clone(),
+                        rows,
+                        Arc::clone(&buckets),
+                        last,
+                    ),
+                );
+            }
+            (buckets, last, corrupt)
+        }
+    };
+    let open = open_part(block, group, range);
+    if let (Some(last), Some(first)) = (last, open.and_then(|o| o.ticks.first().copied()))
+        && first <= last
+    {
+        return Ok(None);
+    }
+    let part = GroupPart {
+        group,
+        blocks: &[],
+        open,
+    };
+    let (records, _) = records(inputs, &[part], range)?;
+    let open_buckets = rollup_of(level, day, &records, &inputs.resources).buckets;
+    Ok(Some(DayRollup {
+        rollup: LabelRollup {
+            level,
+            day,
+            resources: inputs.resources.clone(),
+            buckets: merge_buckets(&sealed, open_buckets),
+            overlaps_counted: true,
+        },
+        corrupt,
+    }))
 }
 
 /// The label rollups of the UTC days overlapping `[from, to)`: stored for days before the `label_rollup` mark,
@@ -681,16 +1535,35 @@ pub fn load(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<LabelRead, JobError> {
+    load_in(conn, block, None, level, (from, to))
+}
+
+/// [`load`], with the part of the days after the `label_rollup` mark (today, and yesterday until the daily job ran)
+/// that comes from sealed rows taken from `kept` and kept there (the readers' shared state,
+/// [`crate::sealed_label_days`]): the same result. A day before the mark is read from its stored rollup, or
+/// computed at each read when it has none (a day without labels, or whose stored rollup does not decode).
+pub(crate) fn load_in(
+    conn: &Connection,
+    block: Option<&OpenBlock>,
+    kept: Option<&SealedLabelDays>,
+    level: Level,
+    (from, to): (Timestamp, Timestamp),
+) -> Result<LabelRead, JobError> {
     let mut out = LabelRead::default();
     if to <= from {
         return Ok(out);
     }
     let done = mark(conn, LABEL_ROLLUP_KEY)?.map_or(i64::MIN, Timestamp::micros);
+    // The days before the mark are read from their stored rollups from now on.
+    if let Some(kept) = kept {
+        kept.forget_before(Timestamp::from_micros(done));
+    }
+    let mut inputs: Option<Inputs> = None;
     let mut day = day_start(from);
     while day < to {
         // R2-F03: a 31-day read stops at the next day once its caller gave up.
         crate::interrupt::check()?;
-        let end = Timestamp::from_micros(day.micros() + DAY_US);
+        let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
         let stored: Option<Vec<u8>> = if day.micros() < done {
             conn.query_row(
                 "SELECT data FROM label_rollup WHERE level = ?1 AND day = ?2",
@@ -711,17 +1584,24 @@ pub fn load(
                 if matches!(other, Some(Err(_))) {
                     out.corrupt_days.push(day);
                 }
-                let Seconds {
-                    seconds,
-                    resources,
-                    corrupt: mut bad,
-                } = read_seconds(conn, block, day, end)?;
-                out.corrupt.append(&mut bad);
-                let r = compute(level, day, &seconds, &resources);
-                if !r.buckets.is_empty() {
-                    out.days.push(r);
+                // The catalogue is read once for the days computed.
+                let inputs: &Inputs = match &mut inputs {
+                    Some(i) => i,
+                    empty => empty.insert(read_inputs(conn)?),
+                };
+                let kept = kept.filter(|_| day.micros() >= done);
+                let DayRollup {
+                    rollup,
+                    mut corrupt,
+                } = live_day(conn, block, inputs, (level, day), kept)?;
+                out.corrupt.append(&mut corrupt);
+                if !rollup.buckets.is_empty() {
+                    out.days.push(rollup);
                 }
             }
+        }
+        if end <= day {
+            break;
         }
         day = end;
     }

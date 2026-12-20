@@ -509,7 +509,10 @@ impl StoreView {
         )?)
     }
 
-    /// The label rollups of the UTC days overlapping `[from, to)` ([`crate::label_rollup::load`]).
+    /// The label rollups of the UTC days overlapping `[from, to)` ([`crate::label_rollup::load`]). A view opened with
+    /// [`StoreView::open_shared`] takes the part of the computed days that comes from sealed rows from the readers'
+    /// shared state when it holds them, and keeps it there otherwise ([`crate::sealed_label_days`], item 507): the
+    /// same result.
     pub fn label_rollups(
         &self,
         level: crate::rollup::Level,
@@ -517,7 +520,12 @@ impl StoreView {
         to: Timestamp,
     ) -> Result<crate::label_rollup::LabelRead, ViewError> {
         let block = self.block()?;
-        crate::label_rollup::load(&self.conn, Some(block), level, from, to).map_err(ViewError::Job)
+        let kept = self
+            .shared
+            .as_deref()
+            .map(SharedOpenBlock::sealed_label_days);
+        crate::label_rollup::load_in(&self.conn, Some(block), kept, level, (from, to))
+            .map_err(ViewError::Job)
     }
 
     /// The process instances of `ids` ([`proc_query::instances`]).

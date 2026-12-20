@@ -141,6 +141,9 @@ pub struct SharedOpenBlock {
     /// The sealed part of the days a tiered query computes, kept for every view of this database
     /// ([`crate::sealed_days`]).
     sealed_days: Arc<crate::sealed_days::SealedDays>,
+    /// The sealed part of the label rollups of the days computed from raw data, kept for every view of this
+    /// database ([`crate::sealed_label_days`]).
+    sealed_label_days: crate::sealed_label_days::SealedLabelDays,
     same: AtomicU64,
     extended: AtomicU64,
     rebuilt: AtomicU64,
@@ -425,6 +428,16 @@ impl SharedOpenBlock {
     /// How the cache of sealed days answered so far, and what it holds.
     pub fn sealed_day_stats(&self) -> crate::sealed_days::SealedDayStats {
         self.sealed_days.stats()
+    }
+
+    /// The readers' kept sealed part of the label rollups of this database.
+    pub(crate) fn sealed_label_days(&self) -> &crate::sealed_label_days::SealedLabelDays {
+        &self.sealed_label_days
+    }
+
+    /// How the kept sealed part of the label rollups answered so far, and what it holds.
+    pub fn sealed_label_day_stats(&self) -> crate::sealed_label_days::SealedLabelDayStats {
+        self.sealed_label_days.stats()
     }
 
     /// How the requests were answered so far.

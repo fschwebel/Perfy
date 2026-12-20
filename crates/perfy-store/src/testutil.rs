@@ -463,6 +463,382 @@ pub fn dump_history(conn: &Connection) -> Vec<String> {
     out
 }
 
+/// The `labels` sample group (storage.md §4: id 10, 1 s), as the collector registers it.
+pub const LABEL_GROUP: GroupId = GroupId(10);
+
+/// The resource kinds of the classifier's label series (`perfy_analyze::record::suffix`), in its order.
+pub const LABEL_KINDS: [&str; 9] = [
+    "cpu_all", "cpu_1t", "mem", "commit", "mem_bw", "gpu", "vram", "disk", "net",
+];
+
+/// One label series: its metric, entity and LSB.
+#[derive(Debug, Clone)]
+pub struct LabelDef {
+    pub metric: String,
+    pub entity: EntityKey,
+    pub lsb: f64,
+}
+
+impl LabelDef {
+    pub fn new(metric: &str, entity: EntityKey, lsb: f64) -> LabelDef {
+        LabelDef {
+            metric: metric.to_owned(),
+            entity,
+            lsb,
+        }
+    }
+
+    pub fn desc(&self) -> SeriesDesc {
+        SeriesDesc {
+            key: SeriesKey {
+                metric: MetricName::new(&self.metric).expect("metric"),
+                entity: self.entity.clone(),
+                source: SourceName::new("analytics").expect("source"),
+            },
+            unit: Unit::Count,
+            kind: SeriesKind::Gauge,
+            resolution: Resolution::new(self.lsb).expect("resolution"),
+            counter_bits: None,
+        }
+    }
+}
+
+/// The entity a resource kind of [`LABEL_KINDS`] is stored on: the CPU package, the memory, one GPU, one disk and
+/// one network interface.
+pub fn label_entity(kind: &str) -> EntityKey {
+    match kind {
+        "cpu_all" | "cpu_1t" => EntityKey::cpu_package(0),
+        "mem" | "commit" | "mem_bw" => EntityKey::memory(),
+        "gpu" | "vram" => EntityKey::gpu("PCI\\VEN_ABCD&DEV_0001").expect("gpu"),
+        "disk" => EntityKey::disk("Example SSD", "SERIAL0042").expect("disk"),
+        _ => EntityKey::net("{9f8e7d6c-5b4a-4321-8fed-cba987654321}").expect("net"),
+    }
+}
+
+/// The classifier's 26 label series of a PC with one GPU, one disk and one network interface, in the order
+/// `perfy_analyze::record::series` gives them: the 7 of the system, a score and a role per resource of
+/// [`LABEL_KINDS`], and the CPU_ALL run's reference clock (analytics.md §11.1).
+pub fn classifier_labels() -> Vec<LabelDef> {
+    let mut out: Vec<LabelDef> = [
+        ("label.state", 1.0),
+        ("label.workload", 1.0),
+        ("label.reason", 1.0),
+        ("label.confidence", 1e-3),
+        ("label.headroom", 1e-3),
+        ("label.tags", 1.0),
+        ("label.version", 1.0),
+    ]
+    .into_iter()
+    .map(|(m, lsb)| LabelDef::new(m, EntityKey::system(), lsb))
+    .collect();
+    for kind in LABEL_KINDS {
+        let entity = label_entity(kind);
+        out.push(LabelDef::new(
+            &format!("label.score.{kind}"),
+            entity.clone(),
+            1e-3,
+        ));
+        out.push(LabelDef::new(&format!("label.role.{kind}"), entity, 1.0));
+    }
+    out.push(LabelDef::new(
+        "label.clock.reference",
+        EntityKey::cpu_package(0),
+        5e5,
+    ));
+    out
+}
+
+/// Registers `defs` in `group` (registered first, at 1 s); returns their ids in the same order.
+pub fn register_labels(w: &mut Writer, group: GroupId, defs: &[LabelDef]) -> Vec<SeriesId> {
+    w.register_group(group, &format!("labels {}", group.0), SECOND)
+        .expect("group");
+    defs.iter()
+        .map(|d| {
+            w.register_series(&d.desc(), group, ts(BASE))
+                .expect("series")
+        })
+        .collect()
+}
+
+/// What a stretch of [`LabelGen`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Idle,
+    Office,
+    Build,
+    Game,
+    Media,
+    Ai,
+    Vr,
+}
+
+/// Real-looking per-second labels of [`classifier_labels`]: stretches of 2 to 90 minutes of idle time, office
+/// work, a build, a game, a video, a local AI model and VR, with the classifier's state, workload and reason codes,
+/// a confidence, scores that follow the roles, a dominant resource that changes now and then, and tags that come
+/// and go (the overlaps' `air_link` and `ecore_misplaced` among them).
+pub struct LabelGen {
+    rng: perfy_testkit::Rng,
+    activity: Activity,
+    /// Seconds left in the stretch.
+    left: u32,
+    /// Seconds since the stretch began.
+    run: u32,
+    scores: [f64; 9],
+}
+
+impl LabelGen {
+    pub fn new(seed: u64) -> LabelGen {
+        LabelGen {
+            rng: perfy_testkit::Rng::new(seed),
+            activity: Activity::Idle,
+            left: 0,
+            run: 0,
+            scores: [0.1; 9],
+        }
+    }
+
+    fn next_stretch(&mut self) {
+        const WEIGHTS: [(Activity, u64); 7] = [
+            (Activity::Idle, 30),
+            (Activity::Office, 25),
+            (Activity::Build, 12),
+            (Activity::Game, 15),
+            (Activity::Media, 10),
+            (Activity::Ai, 5),
+            (Activity::Vr, 3),
+        ];
+        let mut pick = self.rng.below(100);
+        self.activity = Activity::Idle;
+        for (a, w) in WEIGHTS {
+            if pick < w {
+                self.activity = a;
+                break;
+            }
+            pick -= w;
+        }
+        self.left = 60 * self.rng.range_i64(2, 90) as u32;
+        self.run = 0;
+    }
+
+    /// The values of the next second in the order of [`classifier_labels`] (SI units; `None`: no value).
+    pub fn next_second(&mut self) -> Vec<Option<f64>> {
+        if self.left == 0 {
+            self.next_stretch();
+        }
+        self.left -= 1;
+        self.run += 1;
+        let (cpu_all, cpu_1t, mem, commit, mem_bw, gpu, vram, disk, net) =
+            (0, 1, 2, 3, 4, 5, 6, 7, 8);
+        let r = &mut self.rng;
+        let pick =
+            |r: &mut perfy_testkit::Rng, p: f64, a: u8, b: u8| if r.chance(p) { a } else { b };
+        let mut on: Vec<usize> = Vec::new();
+        let mut tags = 0u64;
+        let tag = |r: &mut perfy_testkit::Rng, bit: u8, p: f64| -> u64 {
+            if r.chance(p) { 1 << bit } else { 0 }
+        };
+        let (state, workload, dominant): (u8, Option<u8>, Option<usize>) = match self.activity {
+            Activity::Idle => {
+                if r.chance(0.05) {
+                    on.push(mem);
+                }
+                tags |= tag(r, 8, 0.02);
+                (1, None, None)
+            }
+            Activity::Office => {
+                if r.chance(0.3) {
+                    on.push(cpu_1t);
+                }
+                if r.chance(0.1) {
+                    on.push(net);
+                }
+                (pick(r, 0.9, 3, 1), r.chance(0.5).then_some(7), None)
+            }
+            Activity::Build => {
+                for (k, p) in [(mem, 0.5), (disk, 0.2), (commit, 0.1)] {
+                    if r.chance(p) {
+                        on.push(k);
+                    }
+                }
+                tags |= tag(r, 7, 0.3) | tag(r, 5, 0.1) | tag(r, 13, 0.05);
+                let state = pick(r, 0.9, 2, 3);
+                let dominant = (state == 2).then(|| if r.chance(0.85) { cpu_all } else { mem });
+                (state, Some(3), dominant)
+            }
+            Activity::Game => {
+                for (k, p) in [(cpu_1t, 0.6), (vram, 0.4), (gpu, 0.3)] {
+                    if r.chance(p) {
+                        on.push(k);
+                    }
+                }
+                tags |= tag(r, 21, 0.2) | tag(r, 18, 0.05) | tag(r, 38, 0.1) | tag(r, 16, 0.05);
+                let state = if r.chance(0.7) {
+                    2
+                } else {
+                    pick(r, 0.67, 4, 3)
+                };
+                let dominant = (state == 2).then(|| if r.chance(0.7) { gpu } else { cpu_1t });
+                (state, Some(2), dominant)
+            }
+            Activity::Media => {
+                for (k, p) in [(gpu, 0.5), (net, 0.6)] {
+                    if r.chance(p) {
+                        on.push(k);
+                    }
+                }
+                tags |= tag(r, 19, 0.1);
+                (pick(r, 0.7, 3, 4), Some(6), None)
+            }
+            Activity::Ai => {
+                for (k, p) in [(vram, 0.8), (mem_bw, 0.3)] {
+                    if r.chance(p) {
+                        on.push(k);
+                    }
+                }
+                tags |= 1
+                    << if (self.run / 30).is_multiple_of(2) {
+                        32
+                    } else {
+                        33
+                    };
+                tags |= tag(r, 35, 0.1) | tag(r, 31, 0.05);
+                (2, Some(4), Some(if r.chance(0.6) { gpu } else { vram }))
+            }
+            Activity::Vr => {
+                for (k, p) in [(net, 0.7), (cpu_1t, 0.4)] {
+                    if r.chance(p) {
+                        on.push(k);
+                    }
+                }
+                tags |= tag(r, 30, 0.5) | tag(r, 18, 0.05);
+                let state = pick(r, 0.8, 2, 3);
+                let dominant = (state == 2).then(|| if r.chance(0.6) { gpu } else { net });
+                (state, Some(1), dominant)
+            }
+        };
+        let reason = match state {
+            2 => Some(if r.chance(0.8) { 1.0 } else { 2.0 }),
+            4 => Some(5.0),
+            _ => r.chance(0.02).then_some(8.0),
+        };
+        let confidence = if state == 1 {
+            0.9 + 0.1 * r.unit_f64()
+        } else {
+            0.5 + 0.5 * r.unit_f64()
+        };
+        let headroom = matches!(
+            self.activity,
+            Activity::Game | Activity::Media | Activity::Vr
+        )
+        .then(|| 0.6 * r.unit_f64());
+        let mut out = vec![
+            Some(f64::from(state)),
+            workload.map(f64::from),
+            reason,
+            Some(confidence),
+            headroom,
+            Some(tags as f64),
+            Some(20.0),
+        ];
+        for (k, score) in self.scores.iter_mut().enumerate() {
+            let role = if dominant == Some(k) {
+                3
+            } else if on.contains(&k) {
+                pick(r, 0.9, 1, 2)
+            } else {
+                0
+            };
+            let target = [0.1, 0.7, 0.7, 0.95][usize::from(role)];
+            *score =
+                (*score + (target - *score) * 0.1 + 0.02 * (r.unit_f64() - 0.5)).clamp(0.0, 1.5);
+            out.push(Some(*score));
+            out.push(Some(f64::from(role)));
+        }
+        out.push(
+            (self.activity == Activity::Build && self.run > 10)
+                .then(|| 4.8e9 + 1e6 * r.range_i64(0, 3) as f64),
+        );
+        out
+    }
+}
+
+/// Writes the labels of the seconds of `[from, to)` that `keep` keeps as sealed blocks of `group`, written directly
+/// (4 h blocks, `from` and `to` on the 4 h grid, a block without a second left out), with the group's
+/// sealed-until mark at `to`. `ids` and `defs` are [`register_labels`]'s.
+pub fn seal_labels(
+    conn: &Connection,
+    group: GroupId,
+    (ids, defs): (&[SeriesId], &[LabelDef]),
+    labels: &mut LabelGen,
+    (from, to): (i64, i64),
+    keep: impl Fn(i64) -> bool,
+) {
+    let mut block = from;
+    while block < to {
+        let ticks: Vec<i64> = (block..block + crate::seal::BLOCK_4H_US)
+            .step_by(1_000_000)
+            .filter(|t| keep(*t))
+            .collect();
+        insert_label_block(conn, group, (ids, defs), labels, block, &ticks);
+        block += crate::seal::BLOCK_4H_US;
+    }
+    crate::seal::set_sealed_until(conn, group, ts(to)).expect("mark");
+}
+
+/// Writes one sealed block of `group` that starts at `start` and holds `ticks` (increasing), with the next seconds of
+/// `labels`, directly and without moving the group's sealed-until mark; nothing without a tick.
+pub fn insert_label_block(
+    conn: &Connection,
+    group: GroupId,
+    (ids, defs): (&[SeriesId], &[LabelDef]),
+    labels: &mut LabelGen,
+    start: i64,
+    ticks: &[i64],
+) {
+    if ticks.is_empty() {
+        return;
+    }
+    let resolutions: Vec<Resolution> = defs
+        .iter()
+        .map(|d| Resolution::new(d.lsb).expect("lsb"))
+        .collect();
+    let mut columns: Vec<Vec<ChunkSample>> = vec![Vec::new(); ids.len()];
+    for _ in ticks {
+        for ((column, value), resolution) in columns
+            .iter_mut()
+            .zip(labels.next_second())
+            .zip(&resolutions)
+        {
+            column.push(crate::open_block::quantize_sample(
+                *resolution,
+                value,
+                SampleFlags::NONE,
+            ));
+        }
+    }
+    let ticks: Vec<Timestamp> = ticks.iter().map(|t| ts(*t)).collect();
+    let sealed =
+        crate::seal::encode_block_from(group, ts(start), &ticks, ids.iter().copied().zip(columns))
+            .expect("block");
+    crate::seal::insert_block(conn, &sealed).expect("insert");
+}
+
+/// The frame of `group` at `tick` with the next second of `labels` for `ids` (SI values, as the classifier sends
+/// them).
+pub fn label_gen_frame(
+    group: GroupId,
+    tick: i64,
+    ids: &[SeriesId],
+    labels: &mut LabelGen,
+) -> GroupFrame {
+    let samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = ids
+        .iter()
+        .zip(labels.next_second())
+        .map(|(id, v)| (*id, v, SampleFlags::NONE))
+        .collect();
+    frame(group, tick, &samples)
+}
+
 /// The `detail` lines of `EXPLAIN QUERY PLAN sql` (parameters unbound, so NULL).
 pub fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
     let mut st = conn
