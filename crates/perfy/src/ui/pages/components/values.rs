@@ -4,11 +4,13 @@
 //! tile shows them so (UIR-07: a value whose input is stale or estimated); the board, the cooling and the battery
 //! have no tile and take their current values here, from the series their rows list. A value that is not there reads
 //! as a dash; while the window shows no live values (DEC-119) the whole line is a dash.
+//!
+//! The page reads the tiles of Now's kept strip (`now::KeptStrip`, item 515), once per pass for all its rows: they
+//! are built again when what they read changes (a second of data, a whole second of an age), not at each pass.
 
 use crate::ui::app::NO_LIVE_VALUE;
 use crate::ui::format::FormatProfile;
 use crate::ui::model::{Domain, Model, SeriesInfo};
-use crate::ui::pages::now;
 use crate::ui::widgets::tile::Tile;
 
 /// The separator between two key values.
@@ -89,9 +91,15 @@ fn highest_text(
     })
 }
 
-/// The key values of the row `title`, each with its weak flag; `None` for a row without live values (Display, OS,
-/// Other).
-pub fn key_values(model: &Model, profile: &FormatProfile, title: &str) -> Option<Vec<KeyValue>> {
+/// The key values of the row `title`, each with its weak flag, those of CPU, GPU, Memory, Frame timing, Storage and
+/// Network read from `tiles`, the tiles of Now's strip for `model` and `profile` (`now::tiles`); `None` for a row
+/// without live values (Display, OS, Other).
+pub fn key_values(
+    model: &Model,
+    profile: &FormatProfile,
+    title: &str,
+    tiles: &[(Domain, Tile)],
+) -> Option<Vec<KeyValue>> {
     let live = !matches!(title, "Display" | "OS" | "Other");
     if !live {
         return None;
@@ -100,10 +108,9 @@ pub fn key_values(model: &Model, profile: &FormatProfile, title: &str) -> Option
     if !model.live_values_shown() {
         return Some(vec![dash()]);
     }
-    let tiles = now::tiles(model, profile);
     let parts: Vec<KeyValue> = match title {
         "CPU" => {
-            let t = tile(&tiles, Domain::Cpu);
+            let t = tile(tiles, Domain::Cpu);
             let mut v = vec![headline(t, "Load")];
             match line(t, "Tctl") {
                 Some(tctl) => v.push(tctl),
@@ -114,7 +121,7 @@ pub fn key_values(model: &Model, profile: &FormatProfile, title: &str) -> Option
             v
         }
         "GPU" => {
-            let t = tile(&tiles, Domain::Gpu);
+            let t = tile(tiles, Domain::Gpu);
             let mut v = vec![headline(t, "Load")];
             // The hotspot without its 15-minute maximum, which the row has no room for (its age, before the
             // maximum, stays).
@@ -126,19 +133,19 @@ pub fn key_values(model: &Model, profile: &FormatProfile, title: &str) -> Option
             v
         }
         "Memory" => {
-            let t = tile(&tiles, Domain::Memory);
+            let t = tile(tiles, Domain::Memory);
             let mut v = vec![headline(t, "Used")];
             v.extend(line(t, "Commit"));
             v
         }
         "Frame timing" => {
-            let t = tile(&tiles, Domain::Frames);
+            let t = tile(tiles, Domain::Frames);
             let mut v = vec![headline(t, "")];
             v.extend(line(t, "p99 frame time"));
             v
         }
         "Storage" => {
-            let t = tile(&tiles, Domain::Disk);
+            let t = tile(tiles, Domain::Disk);
             // "Active time · <drive>": the value's name, without the drive (the row names the drives).
             let name = t
                 .and_then(|t| secondary(t, "Drive"))
@@ -149,7 +156,7 @@ pub fn key_values(model: &Model, profile: &FormatProfile, title: &str) -> Option
             v
         }
         "Network" => {
-            let t = tile(&tiles, Domain::Network);
+            let t = tile(tiles, Domain::Network);
             vec![line(t, "Direction").unwrap_or_else(dash)]
         }
         "BIOS and board" => vec![
@@ -179,3 +186,7 @@ pub fn key_values(model: &Model, profile: &FormatProfile, title: &str) -> Option
     };
     Some(parts)
 }
+
+#[cfg(test)]
+#[path = "values_tests.rs"]
+mod tests;

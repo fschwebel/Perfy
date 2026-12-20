@@ -88,9 +88,15 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   load, 2026-12-20): a pass with nothing new to show 2.91 to 2.52 ms through the test harness (AccessKit on) and
   2.28 to 1.84 ms as the window draws it with no accessibility client; the first pass of a second of data, which builds
   the tiles again, does not change (3.55 and 3.63 ms; 2.85 and 2.89 ms). Tests: `ui_now_pass`,
-  `power::tests::the_kept_estimates_compute_only_the_ticks_whose_inputs_changed`. In debug
-  builds, so in every test, a kept value is computed again at each use and compared: a key that misses an input fails
-  a test instead of showing the value of before (BC-2976).
+  `power::tests::the_kept_estimates_compute_only_the_ticks_whose_inputs_changed`. Components reads the key values of
+  its rows from the same kept strip (item 515), taken once per pass with the live model, where each row with live
+  values (up to nine) built the six tiles at each pass; while Now is paused, Now and Components each build the strip
+  of their own model in their first pass. Measured with `ui_pass_cost` (release, 176 series, 1280 x 900 points,
+  median of 10 interleaved runs under other builds' load, 2026-12-20): a pass of Components with nothing new to show
+  1.69 to 0.53 ms through the test harness and 1.58 to 0.45 ms as the window draws it, the first pass of a second of
+  data 1.81 to 0.95 ms and 1.69 to 0.84 ms; Now's passes do not change. Tests:
+  `ui::pages::components::values::tests`. In debug builds, so in every test, a kept value is computed again at each
+  use and compared: a key that misses an input fails a test instead of showing the value of before (BC-2976).
 
 ### 1.1 Single instance (2026-10-09)
 
@@ -1492,10 +1498,10 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   Now's tile ("Active time 3 %" or "Read and write 38.5 MB/s", DEC-182) and its latency, Network "Received ... · sent
   ...", BIOS and board "Hottest sensor 61.1 °C" (named inputs only), Cooling "Coolant 34.8 °C · Fastest fan 1 566 rpm",
   Battery "Charge 85 %". CPU, GPU, Memory, Frame timing, Storage and Network take them from Now's tiles
-  (`now::tiles`), so both pages show the same figures, a value that is not current with its age and in the weak
-  colour as on the tile ("Load 68.9 %, 21 s old · Hotspot 80.9 °C, 21 s old", item 343; the separators keep the text
-  colour); the board, cooling and battery values are the highest current reading. Display, OS and Other have no
-  values line.
+  (`now::tiles`, read from Now's kept strip once per pass, item 515, section 1), so both pages show the same figures,
+  a value that is not current with its age and in the weak colour as on the tile ("Load 68.9 %, 21 s old · Hotspot
+  80.9 °C, 21 s old", item 343; the separators keep the text colour); the board, cooling and battery values are the
+  highest current reading. Display, OS and Other have no values line.
 - **Open row**: a click opens the row in place, indented under its name, with three sections in this order, each
   headed in bold (`<name>: Details`, `<name>: Live values`, `<name>: What Perfy reads`), and a line under it:
   - Details: the inventory facts of its group (`sensors::inventory_rows`), or "The inventory lists nothing for this

@@ -474,6 +474,14 @@ fn list(
         .as_ref()
         .and_then(Option::as_ref)
         .map(crate::ui::facts::from_snapshot);
+    // Item 515: the key values read the tiles of Now's strip, kept from one pass to the next (`now::KeptStrip`) and
+    // taken once for all the rows: built again when what they read changes, not at each pass for each row with live
+    // values. While the window shows no live values every values line is a dash, read from no tile.
+    let strip = model.live_values_shown().then(|| {
+        app.now_strip
+            .get(model, &app.profile, &app.view.power, &app.now_power)
+    });
+    let tiles: &[(Domain, widgets::tile::Tile)] = strip.as_ref().map_or(&[], |s| &s.tiles);
     let mut toggled: Vec<String> = Vec::new();
     let mut asked = reads::Asked::default();
     kit::card(ui, None, |ui| {
@@ -481,7 +489,7 @@ fn list(
             let key = open_key(d.section);
             let open = app.view.sections.get(&key).copied().unwrap_or(false);
             let device = device(d.section, d.srow, facts.as_ref());
-            let values = values::key_values(model, &app.profile, d.section.title);
+            let values = values::key_values(model, &app.profile, d.section.title, tiles);
             let chip = d.srow.and_then(|r| {
                 chip(r.state).map(|(word, tone)| row::Chip {
                     word,

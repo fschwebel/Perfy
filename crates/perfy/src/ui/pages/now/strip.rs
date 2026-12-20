@@ -154,12 +154,22 @@ struct StripKey {
 /// The strip kept from one pass to the next (item 509, P-F06 of the 0.2.4 audit): built again when something it is
 /// built from changes ([`StripKey`]): once per second of data while values arrive and at each whole second of a
 /// written age, not at each pass that the pointer, a tooltip or a second repaint drives (60 to 240 a second while the
-/// pointer moves). Debug builds compare the kept strip with a fresh one at each use (`ui::kept`).
+/// pointer moves). Now draws it, and Components reads its key values from its tiles (item 515), each page with its
+/// own model (Now's held one while paused); one page is drawn per pass. Debug builds compare the kept strip with a
+/// fresh one at each use (`ui::kept`).
 #[derive(Debug, Default)]
 pub struct KeptStrip {
     strip: Kept<StripKey, Arc<Strip>>,
     /// The estimates of the power tile's ring, computed again only where their inputs changed.
     estimates: crate::ui::power::KeptEstimates,
+}
+
+#[cfg(test)]
+impl KeptStrip {
+    /// The strip kept now, whatever its key; `None` before the first [`KeptStrip::get`].
+    pub(crate) fn kept(&self) -> Option<Arc<Strip>> {
+        self.strip.kept()
+    }
 }
 
 impl KeptStrip {
