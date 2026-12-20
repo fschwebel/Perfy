@@ -2555,8 +2555,12 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
   GAME session that an `x3d_misplaced` episode overlaps, M2, BC-976), the seconds at which Windows listed it as a
   game and did not (`session.game_listed`, from the agent's read of `HKCU\System\GameConfigStore\Children`,
   undocumented), counted only while that game is the stored foreground process; an unknown second is not counted. A
-  game is "not listed" when its not-listed seconds are at least its listed ones; the Game Bar step is given when one
-  misplaced game is not listed, the check when a listing is unknown, nothing when every one is listed.
+  slice whose stored process block of the analysed group does not decode makes the whole list a read error, for
+  every misplaced game, named in the Inputs paragraph, until that block is older than the 20 h read or the daily job
+  quarantines it; the step is then the check (L3, BC-977; before, that block's seconds counted as seconds in which
+  the game did not have the foreground, and the other seconds decided). A game is "not listed" when its not-listed
+  seconds are at least its listed ones; the Game Bar step is given when one misplaced game is not listed, the check
+  when a listing is unknown, nothing when every one is listed.
 - Platform facts added for these rules (as of 2026-10-03, 90 days): the RX 9070 VRAM bandwidth (640 GB/s), the
   9950X3D line-up and the AM5 horizon, the MPG X870E CARBON WIFI capacity (256 GB, unverified). Product names
   appear only while the fact is valid; then the item keeps the category.

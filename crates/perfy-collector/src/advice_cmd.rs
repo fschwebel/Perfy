@@ -494,6 +494,35 @@ fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
     stress_hours(view, hour, 1, None).map(|mut r| r.hours.pop().unwrap_or_default())
 }
 
+/// L3 (BC-977): an error naming the first stored block of the analysed group in `[from, to)` that `procs` (a read of
+/// that range) could not decode; another group's block does not count, as only the analysed group's rows are used.
+/// Its seconds are unknown, never seconds with process rows and no stress tool or no foreground: the readers that
+/// call it fail their read, so that their existing path for rows that did not read applies and names the block.
+fn undecodable_block(
+    view: &StoreView,
+    procs: &perfy_store::proc_query::ProcRead,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<(), String> {
+    if procs.corrupt.is_empty() {
+        return Ok(());
+    }
+    let analysed: std::collections::BTreeSet<i64> = view
+        .proc_blocks(crate::analytics::ANALYSED_GROUP, from, to)
+        .map_err(ctx("process rows"))?
+        .iter()
+        .map(|b| b.id)
+        .collect();
+    match procs.corrupt.iter().find(|c| analysed.contains(&c.id)) {
+        Some(bad) => Err(format!(
+            "process rows: the block of {} does not decode ({})",
+            crate::format::utc(bad.ts),
+            bad.reason
+        )),
+        None => Ok(()),
+    }
+}
+
 /// One read of process rows by [`stress_hours`].
 struct ProcHours {
     /// Per UTC hour: its stress-tool seconds and D4's commit holders.
@@ -532,21 +561,7 @@ fn stress_hours(
     let to = Timestamp::from_micros(first.saturating_add(n).saturating_mul(HOUR_US));
     let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
     let whole = procs.corrupt.is_empty();
-    if !whole {
-        let analysed: std::collections::BTreeSet<i64> = view
-            .proc_blocks(crate::analytics::ANALYSED_GROUP, from, to)
-            .map_err(ctx("process rows"))?
-            .iter()
-            .map(|b| b.id)
-            .collect();
-        if let Some(bad) = procs.corrupt.iter().find(|c| analysed.contains(&c.id)) {
-            return Err(format!(
-                "process rows: the block of {} does not decode ({})",
-                crate::format::utc(bad.ts),
-                bad.reason
-            ));
-        }
-    }
+    undecodable_block(view, &procs, from, to)?;
     let ids = procs
         .ticks
         .iter()
@@ -1310,16 +1325,18 @@ fn misplaced_games<'a>(
 }
 
 /// The seconds of the slice `[from, to)` (µs) whose stored foreground process is `image` (case-insensitive), one
-/// slot per second.
+/// slot per second. L3 (BC-977): a stored block of the analysed group in the slice that does not decode fails the
+/// read ([`undecodable_block`]), so that the game list is left out and the Inputs paragraph names the block; its
+/// seconds read as "not the foreground" before.
 fn foreground_is(
     view: &StoreView,
     from: i64,
     to: i64,
     image: &str,
 ) -> Result<[bool; SLICE_SECONDS], String> {
-    let procs = view
-        .read_procs(Timestamp::from_micros(from), Timestamp::from_micros(to))
-        .map_err(ctx("process rows"))?;
+    let (start, end) = (Timestamp::from_micros(from), Timestamp::from_micros(to));
+    let procs = view.read_procs(start, end).map_err(ctx("process rows"))?;
+    undecodable_block(view, &procs, start, end)?;
     let analysed = || {
         procs
             .ticks
@@ -1346,7 +1363,10 @@ fn foreground_is(
 /// [`SessionSummary::game_image`]), the seconds at which Windows listed it as a game (`session.game_listed` 1) and
 /// did not (0), counting only the seconds in which that game was the stored foreground process, over the most recent
 /// [`X3D_GAME_SECONDS_MAX`] seconds of those sessions; `None` without the series. Seconds without a value (the
-/// agent did not know) are not counted, and a game without a counted second is left out.
+/// agent did not know) are not counted, and a game without a counted second is left out. A slice whose stored
+/// process block does not decode fails the read, as any read error does (L3, BC-977; [`foreground_is`]): one such
+/// block in the slices read leaves the whole list out, for every misplaced game, until it is older than those slices
+/// or the daily job quarantines it.
 fn game_listed(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -3489,6 +3509,110 @@ mod tests {
             "no misplaced game"
         );
         assert_eq!(game_listed(&view, &[], &sessions, &episodes), Ok(None));
+    }
+
+    /// L3 (BC-977, follow-up of review 503B-robustness-1): a misplaced game's slice whose sealed process block does
+    /// not decode is unknown, never seconds in which the game did not have the foreground: the game list does not
+    /// read, and its error names the block (the Inputs paragraph shows it as the list's read error).
+    #[test]
+    fn an_undecodable_process_block_leaves_the_game_list_unread() {
+        use perfy_analyze::advice::workload_rules::ResourceRef;
+        use perfy_analyze::label::Tags;
+        use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_model::process::{
+            Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
+        };
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        // 2026-10-03T08:00:00Z: a 4 h block boundary.
+        const T0: i64 = 1_791_014_400;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-game-listed-undecodable");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = crate::analytics::ANALYSED_GROUP;
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let d = metrics::desc("session.game_listed", EntityKey::system(), "agent").expect("series");
+        let id = w
+            .register_series(&d, g, Timestamp::from_secs(T0))
+            .expect("register");
+        // game.exe has the foreground and is listed for 100 s; a tick 4 h later seals their block.
+        for i in (0..100i64).chain([4 * 3600]) {
+            let tick = Timestamp::from_secs(T0 + i);
+            let section = ProcessSection {
+                group: g,
+                tick,
+                activity: Activity::Unknown,
+                data: ProcessTick {
+                    rows: vec![ProcessRow {
+                        pid: 1000,
+                        create_time: 1000,
+                        parent_pid: 4,
+                        image: std::sync::Arc::from("Game.exe"),
+                        cpu_time: Some(156_250),
+                        working_set: 1 << 30,
+                        private_bytes: 1 << 30,
+                        io_read_bytes: Some(0),
+                        io_write_bytes: Some(0),
+                        threads: 4,
+                        max_thread_busy: None,
+                        busiest_thread_id: None,
+                        saturated_threads: 0,
+                        gpu: None,
+                        session: None,
+                        in_run: false,
+                        run_render: false,
+                    }],
+                    other: OtherBucket::default(),
+                    foreground: Some((1000, 1000)),
+                },
+            };
+            let sample = Sample {
+                value: Some(1.0),
+                flags: SampleFlags::NONE,
+            };
+            w.accept_with_processes(
+                &GroupFrame {
+                    group: g,
+                    tick,
+                    samples: vec![(id, sample)],
+                },
+                Some(&section),
+            )
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        w.connection()
+            .execute(
+                "UPDATE proc_block SET tick_count = tick_count + 1 WHERE block_start = ?1",
+                [T0 * 1_000_000],
+            )
+            .expect("corrupt");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let sessions = [SessionSummary {
+            top: vec![("game.exe".to_owned(), 0.8)],
+            ..game(T0, 0, 100)
+        }];
+        let episodes = [EpisodeSummary {
+            resource: ResourceRef::new(ResourceKind::Cpu1T, "CPU"),
+            start: Timestamp::from_secs(T0 + 10),
+            end: Timestamp::from_secs(T0 + 50),
+            sustained: true,
+            tags: {
+                let mut t = Tags::EMPTY;
+                t.insert(Tag::X3dMisplaced);
+                t
+            },
+            workload: Some(Workload::Game),
+            top: Vec::new(),
+        }];
+        let listed = game_listed(&view, &entries, &sessions, &episodes);
+        assert!(
+            listed.as_ref().is_err_and(|e| e
+                .starts_with("process rows: the block of 2026-10-03T08:00:00Z does not decode")),
+            "{listed:?}"
+        );
     }
 
     /// L3 (BC-977): an hour whose process rows do not read keeps its error; its high seconds are unknown, not peak
