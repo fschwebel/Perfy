@@ -1711,7 +1711,9 @@ fn a_stored_sensors_page_opens_components() {
 }
 
 /// DEC-212, AGENTS.md section 15: Components draws with every row open whatever the status says: sources of unknown
-/// names, every reason, absurd values; each open row keeps its three sections.
+/// names, every reason, absurd values; each open row keeps its three sections. The page's fault is read after its
+/// first draw and after each row's press (BC-3430): read once after all the presses, a fault that one press raised
+/// could be gone, forgotten at the page's next draw without a panic (a later press on the notice's "Try again now").
 #[test]
 fn every_open_row_draws_with_unknown_sources_and_absurd_values() {
     perfy_testkit::check("ui-components-rows-hostile", 8, |rng, _| {
@@ -1732,12 +1734,21 @@ fn every_open_row_draws_with_unknown_sources_and_absurd_values() {
         let source = TraceSource::new(trace)
             .with_status(status)
             .with_inventory(inventory(&THIS_MACHINE));
-        let h = on_components(source, DARK);
-        if h.state()
-            .page_fault(perfy::ui::app::Page::Components)
-            .is_some()
-        {
-            return Err("the page failed".to_owned());
+        let mut h = source_harness(source, DARK);
+        open(&mut h, "Components");
+        tall(&mut h);
+        let rows = component_rows(&h);
+        // None: the page as first drawn; then each row as pressed.
+        for pressed in std::iter::once(None).chain(rows.iter().map(Some)) {
+            if let Some(row) = pressed {
+                h.get_by_role_and_label(egui::accesskit::Role::Button, row)
+                    .click();
+                h.run();
+            }
+            if let Some(fault) = h.state().page_fault(perfy::ui::app::Page::Components) {
+                let at = pressed.map_or("its first draw", String::as_str);
+                return Err(format!("the page failed at {at}: {}", fault.message));
+            }
         }
         for row in component_rows(&h) {
             let title = row.trim_start_matches("Component: ");
