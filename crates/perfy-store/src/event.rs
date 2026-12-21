@@ -1315,8 +1315,10 @@ mod tests {
             Event::decode(0, 8, &[5, 1, b'a', 0]).is_err(),
             "CPU time without a run"
         );
-        assert!(
-            Event::decode(0, 8, &[8, 1, b'a', 0]).is_err(),
+        // Bit 4 is unknown (bit 3 announces a run's root: bits 8 without the root are cut short).
+        assert_eq!(
+            Event::decode(0, 8, &[16, 1, b'a', 0]),
+            Err(DecodeError::Invalid("mark bits")),
             "unknown mark bits"
         );
         let mut long = vec![1, 65];
@@ -1325,6 +1327,101 @@ mod tests {
         assert!(Event::decode(0, 8, &long).is_err(), "label above 64 bytes");
         // Group id 65536 + 1 does not fit.
         assert!(Event::decode(0, 1, &[0x81, 0x80, 0x04, 0]).is_err());
+    }
+
+    /// What [`each_text_one_byte_over_its_limit_is_refused_by_its_size`] reads of a text: the name and the limit that
+    /// its refusal gives, whether `event` decodes to itself with the text at the limit, and how the payload with one
+    /// byte more is read; `event` builds the text's event with the text of the length given.
+    fn read_at_and_over(
+        what: &'static str,
+        max: usize,
+        event: impl Fn(usize) -> Event,
+    ) -> (&'static str, usize, bool, Result<Event, DecodeError>) {
+        let decode = |e: &Event| Event::decode(e.ts().micros(), e.kind() as i64, &e.payload());
+        let at = event(max);
+        (what, max, decode(&at) == Ok(at), decode(&event(max + 1)))
+    }
+
+    /// Item 520: each text of an event payload is read up to its limit, and one byte more is refused by its size, with
+    /// the text's name and limit; the SID of each of the four kinds that carry one is checked on its own.
+    #[test]
+    fn each_text_one_byte_over_its_limit_is_refused_by_its_size() {
+        let t = Timestamp::from_micros(0);
+        let mark = |label: String, sid: String| Event::Mark {
+            ts: t,
+            stop: false,
+            label,
+            sid,
+            run: None,
+            root: None,
+        };
+        let answers = [
+            read_at_and_over("inventory key", inventory::MAX_KEY, |n| {
+                Event::InventoryChange {
+                    ts: t,
+                    key: "k".repeat(n),
+                    old: None,
+                    new: Some(String::new()),
+                }
+            }),
+            read_at_and_over("inventory value", inventory::MAX_VALUE, |n| {
+                Event::InventoryChange {
+                    ts: t,
+                    key: "k".to_owned(),
+                    old: Some("v".repeat(n)),
+                    new: None,
+                }
+            }),
+            read_at_and_over("inventory value", inventory::MAX_VALUE, |n| {
+                Event::InventoryChange {
+                    ts: t,
+                    key: "k".to_owned(),
+                    old: Some(String::new()),
+                    new: Some("w".repeat(n)),
+                }
+            }),
+            read_at_and_over("annotation text", MAX_ANNOTATION_BYTES, |n| {
+                Event::Annotation {
+                    ts: t,
+                    to: t,
+                    kind: 1,
+                    text: "a".repeat(n),
+                    sid: String::new(),
+                }
+            }),
+            read_at_and_over("caller SID", MAX_SID_BYTES, |n| Event::Annotation {
+                ts: t,
+                to: t,
+                kind: 1,
+                text: String::new(),
+                sid: "S".repeat(n),
+            }),
+            read_at_and_over("mark label", MAX_LABEL_BYTES, |n| {
+                mark("l".repeat(n), String::new())
+            }),
+            read_at_and_over("caller SID", MAX_SID_BYTES, |n| {
+                mark(String::new(), "S".repeat(n))
+            }),
+            read_at_and_over("caller SID", MAX_SID_BYTES, |n| Event::RecordingChange {
+                ts: t,
+                on: true,
+                sid: "S".repeat(n),
+            }),
+            read_at_and_over("caller SID", MAX_SID_BYTES, |n| Event::RetentionChange {
+                ts: t,
+                old: 1,
+                new: 2,
+                sid: "S".repeat(n),
+            }),
+        ];
+        let wanted = answers.clone().map(|(what, max, _, _)| {
+            let refusal = DecodeError::TooLarge {
+                what,
+                max: max as u64,
+            };
+            (what, max, true, Err(refusal))
+        });
+        assert_eq!(answers, wanted);
     }
 
     /// Sessions review Info item: over the cap the newest rows are read, in id order, with the count left out.

@@ -482,10 +482,14 @@ Specifications of the controls under test:
   campaigns guard that both accepted and refused inputs occur. Arbitrary bytes almost never form a valid blob: the
   inventory blob's arbitrary-bytes campaign guards instead that a share of its cases reaches the items' decoder; the
   stage, process and `pcol` ones have no guard (the stage and process ones keep their counts small to reach the
-  inner decoders). The event payloads' arbitrary bytes follow a start of a valid payload of each kind; both event
-  campaigns check that every payload the decoder accepts is the encoding of a valid event of the row's kind, and
-  guard, kind by kind, that a stated share of the cases reaches the kind's decoder past the payload's first field
-  (the shares measured are in the test file). A panic is reported with its replay seed. The event payloads and the inventory snapshots are read
+  inner decoders). The event campaigns start from a valid event of each kind or, in one case in 10, the same event
+  with one text 1 to 16 bytes over its limit; the mutation campaign also flips one of the low 5 bits of the first byte
+  (the kinds' bits and states) in one case in 10, and the arbitrary bytes follow a start of the payload. Both check
+  that every payload the decoder accepts is the encoding of a valid event of the row's kind and that a payload that
+  holds the length of a text over its limit is refused by that text's size, and guard, kind by kind, that a stated
+  share of the cases reaches the kind's decoder past the payload's first field and, text by text, that a stated share
+  of the cases with that text over its limit holds its length (the shares measured are in the test file). A panic is
+  reported with its replay seed. The event payloads and the inventory snapshots are read
   through a size cap that SQLite applies from the row's header (item 330, BC-3327); the tests
   `event::tests::oversized_event_payloads_are_refused_without_being_read` and
   `inventory::tests::an_oversized_blob_is_refused_without_being_read` run their reads under a SQLite heap limit
