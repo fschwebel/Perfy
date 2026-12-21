@@ -1843,6 +1843,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     load; `frame.capture.cpu` read 0 most seconds; the supervisor now reads the child's cycles.
   - M6b.7 2026-10-06: the analytics harness fed the live-mode classifier faster than real time and its 64-second
     queue dropped seconds; the harness uses the lossless mode.
+  - item 522's first gate run (216e8ffd), 2026-12-21: perfy-collector
+    `system_log::tests::a_batch_the_store_refused_is_sent_again_first` gives the provider a store wait of 50 ms
+    (`with_store_wait`) for all three of its samples, the last of which must reach a real store's writer thread; under
+    the gate's load it failed after 5.4 s (the writer thread did not answer in time) and passed alone in 0.15 s. Open
+    (next step 566).
 
 ### BC-91 Retry without backoff on a condition that can persist
 
@@ -2715,6 +2720,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `rg -n "\.collect::<Vec<.*>>\(\)|collect::<Result<Vec" crates/perfy-store/src` around reads of `raw_chunk`,
   `proc_block` and `stage`; for each hit, ask how large the range can be and whether the values are kept or only
   passed on.
+  Also the reads of `inventory_snapshot` (`rg -n "inventory_history|history_with|each_row" crates`), for a read or a
+  caller that keeps every decoded snapshot of its range.
 - **Prevention**: keep long-lived data packed (`open_column.rs`, `open_procs.rs`, the live ring) and walk ranges
   one series, block or segment at a time (`seal::encode_block_from`, `procs::encode_proc_block_from`,
   `proc_query::for_each_sealed`); state the bound in bytes per sample or per row next to the type.
@@ -2738,6 +2745,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     indexes (8 bytes each, 6.9 MB for a day block whose every record is refused) and counted neither them nor the
     block's ticks in its bound (fixed: one bit per sample, `rmsdk_repair::Fix`, and everything held counted; test
     `rmsdk_repair::tests::the_bytes_of_a_block_count_what_it_holds`).
+  - item 517 (be61161e), 2026-12-21: `recompute::InputStream::open` (Explain, the relabel replay) read every inventory
+    snapshot of its range through `inventory::history`, up to 1 001 decoded snapshots of about 4.8 MB each at the item
+    limits, before it mapped each to its facts. Fixed: the store maps each snapshot as it is decoded
+    (`StoreView::inventory_history_with_left_out`), and the keep-all `inventory::history` and
+    `StoreView::inventory_history` are removed. Private bytes gained over 100 snapshots of 4 096 items: 40.8-41.1 MB
+    before, 0.07-0.65 MB after. Tests:
+    `recompute::facts_tests::the_recompute_holds_one_decoded_inventory_snapshot_at_a_time`, perfy-store
+    `inventory::tests::a_history_read_maps_each_snapshot_before_it_decodes_the_next`.
 
 ### BC-151 A long-lived vector that keeps the capacity of its peak
 
@@ -12057,7 +12072,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     workloads ran on the development PC, after 20 s (the test's `WAIT` bound; the message was not kept); it passed
     alone in 0.04 s and in item 332's gate (7621 of 7621 tests, no retry). Failed a third time on 2026-12-21, in the
     first gate of item 530 (7ebf2d8a), under load: "a frame: Timeout" after 20.0 s, the message of the first failure; it
-    passed alone in 0.04 s and in the second gate on the same tree. Open (next step 545): a stress run under load.
+    passed alone in 0.04 s and in the second gate on the same tree. Failed three times more on 2026-12-21 under gate
+    load, "a frame: Timeout" after 20 s each: in the second gate runs of items 522 (216e8ffd; 12 test threads, at
+    position 5245 of 8472, raised inside the test's `Harness::frame` helper, so the message does not say which of the
+    test's two `h.frame()` calls timed out) and 517 (be61161e), and in the first of item 546 (acc7b54e); each passed
+    alone (0.02 s) and in the next gate run. Open (next step 545): a stress run under load.
 
 ### BC-2908 A staged step that moves aside a folder an installed component owns
 
@@ -17940,10 +17959,20 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   of 40").
 - **Regression test**: `perfy-analyze` `advice::workload_rules::config_tests`
   `x_nvme_from_the_temperature_alone_is_no_slowdown`.
-- **Instances**: 2026-12-06 (R472-F4): X.nvme's "did not rise" (fixed); and its recurrence, which then took the
-  length of every episode when the read ones were at 0 s (fixed: only the episodes not read count by their
-  length; `x_nvme_counts_by_length_only_the_episodes_not_read`). Left: X.nvme's temperature peak, a maximum over
-  the episodes read, is worded "in those episodes"; it can only understate the peak.
+- **Instances**:
+  - 2026-12-06 (R472-F4): X.nvme's "did not rise" (fixed); and its recurrence, which then took the length of every
+    episode when the read ones were at 0 s (fixed: only the episodes not read count by their length;
+    `x_nvme_counts_by_length_only_the_episodes_not_read`). Left: X.nvme's temperature peak, a maximum over the episodes
+    read, is worded "in those episodes"; it can only understate the peak.
+  - review of item 517 (517-correctness-2, 517-tests-4), 2026-12-21, before the item's commit (be61161e): the new
+    documents and doc comments said that the facts before a refused snapshot stay in effect and that the snapshot in
+    effect at a range's start is "the newest one before it that decodes", while the read examines the 16 newest rows
+    before the range (`BEFORE_SQL ... LIMIT 16`); behind 16 refused rows the recompute started from
+    `MachineFacts::default()` and the note named only the refused rows. Fixed: `FactsLeftOut::start_unread` and the
+    note's clause "no row read before the range decodes (at most the 16 newest are read), so the recompute started
+    without machine facts"; analytics.md §11.3 and §12, `recompute::FactsLeftOut` and `relabel::PlanStats` state the
+    16-row window. Test: `recompute::facts_tests::behind_16_refused_rows_the_recompute_starts_without_facts_and_says_so`
+    (15 and 16 refused rows; fails without the clause), and the property test's start case.
 
 ### BC-3269 A reaction wired to one of two paths that deliver the same event
 
@@ -18823,7 +18852,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   or "no snapshot stored" when none decoded.
 - **Search**: `rg -n
   "if let Ok\(.*(stored|decode)|(stored|decode)\(.*\)\.ok\(\)|let Ok\(.*\) =\s*(crate::)?\w*::?(stored|decode)"
-  crates/perfy-store/src` outside tests; `rg -n "\.events\(|events_read\(|inventory_history\("
+  crates/perfy-store/src` outside tests; `rg -n
+  "\.events\(|events_read\(|inventory_history_with(_left_out)?\(|inventory_history_newest_with\("
   crates/perfy-collector/src` for callers that take only the rows of a read that counts; for each read, whether it
   returns a count of the rows it skipped and the newest one's reason (`HistoryRead::skipped` and `reason`,
   `LatestRead::refused`, `EventRead::refused` and `refused_before`, `labels::Read::corrupt`) and whether a caller with a
@@ -18872,8 +18902,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     Compare's runs (`compare_cmd::runs`) and the Advice's inventory changes (`advice_cmd::evaluate_bounded`) read
     through `view.events`, which drops it (fixed in 676f2949: the notes, a not-checked line per side, the Inputs line;
     the cool-start clock reads the newest of the changes' rows again, comment at `workload_cmd::cool_start_clock`).
-  - Open (next step 517): `inventory::history` drops `HistoryRead::skipped` and `reason` for Explain and the relabel
-    replay (`recompute::InputStream::open`).
+  - item 517 (be61161e), 2026-12-21: `recompute::InputStream::open` dropped `HistoryRead::skipped`, `reason` and
+    `truncated` (fixed: `recompute::FactsLeftOut`, a note of the Explain trace, and in the relabel worker a log line for
+    the first three blocks of a pass and a count of all of them in the pass's totals). Tests:
+    `timeline::tests::explain_names_the_inventory_snapshots_it_could_not_read`,
+    `relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted`,
+    `relabel_worker::tests::only_the_first_blocks_of_a_pass_replayed_without_an_inventory_snapshot_are_logged` (fails
+    with 4 lines without the log limit),
+    `recompute::facts_tests::the_read_names_the_rows_it_refused_and_a_range_with_more_rows_than_it_reads`.
   - Open (next step 554): the window's Compare page (`crates/perfy/src/ui/pages/compare.rs`) says
     "No perfy run in the last 30 days" from the events-left-out note alone (`glossary::events_left_out`), so a refused
     stop mark, now named in its own note, does not make it say that a run may be missing.
@@ -18934,16 +18970,25 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   same sealed label store 20 times; perfy-collector's Compare tests replayed the same builds 5 times and the
   game-then-build store twice, 11 to 17 s each on 8 test threads.
 - **Search**: the fixture builders of the test modules (`rg -n "fn [a-z_]*(store|live|replayed)[a-z_]*\(" crates`, kept
-  to test code) and, for each, the calls with the same arguments; the slowest tests of a gate log that share a setup.
-  For a fixture kept as a template, how its build ends: a store copied as one file needs its log folded first (`rg -n
-  "fs::copy\(" crates`, kept to test code: a copy of `perfy.db` without its `-wal`). Both searches widened from a
-  file-name glob on 2026-12-21 (BC-3444), not run again since.
+  to test code) and, for each, its calls with the same arguments in the whole crate, since other test modules of the
+  binary import a `pub(crate)` builder (item 522: `relabel::tests::live` and `live_unsealed`, called from
+  `relabel_worker_tests.rs` and `timeline_tests.rs`), and through the functions that build one from their own arguments
+  (`compare_cmd_tests.rs` `versions_differ_across_raise_14` built `live_with_facts`); a fixture that two tests of one
+  run build is an instance when its build takes a second or more (a cheaper one costs about what its copy and its
+  one-thread group cost); the slowest tests of a gate log that share a setup. For a fixture kept as a template, how its
+  build ends: a store copied as one file needs its log folded first (`rg -n "fs::copy\(" crates`, kept to test code: a
+  copy of `perfy.db` without its `-wal`). Both searches widened from a file-name glob on 2026-12-21 (BC-3444), not run
+  again since.
 - **Prevention**: `perfy_testkit::template::copy_into` builds the fixture once per build of the test binary, in a
   `TestDir` under the system temporary folder (BC-3335), and copies it into each test's directory; a build that did not
-  finish fails the run's other tests at once (BC-91); the tests of a template share a nextest test group of one thread,
-  one group per template (`.config/nextest.toml`); a store fixture stages its open block before its build ends, and a
-  test compares a copy with a fresh build; a store copied as one file has its log folded first (`compare_cmd_tests.rs`
-  `copy_folded`), since a writer that closes while another connection is open leaves its last commits in the log.
+  finish fails the run's other tests at once (BC-91); the tests of a template share a nextest test group of one thread
+  (`.config/nextest.toml`), one group per template unless its tests also copy a template of another group (a test
+  runs in one group: `relabel-template` holds three templates, `live-f10d` two); `copy_into` names the groups of its
+  template and fails at once, under nextest, a test outside them (BC-3450); a large group's tests get a time limit
+  sized for them (BC-3451); a store fixture stages its open block before its build ends, and a test compares a copy
+  with a fresh build; a store copied as one file has its log folded first (perfy-collector `relabel_tests.rs`
+  `copy_folded`, moved there by item 522), since a writer that closes while another connection is open leaves its
+  last commits in the log.
 - **Regression test**: perfy-testkit `template::tests::tests_that_ask_at_the_same_time_build_it_once` (fails without the
   lock), `a_template_is_made_while_another_one_is_being_built` (fails with one shared lock),
   `a_build_that_panics_leaves_no_template`, `a_new_build_removes_the_templates_of_the_earlier_one`,
@@ -18953,7 +18998,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `relabel::tests::the_copied_template_holds_what_its_writer_held` (fails when the build does not stage; the failure
   names the first differing tick); perfy-collector
   `compare_cmd::tests::a_template_copy_holds_the_commits_left_in_the_log` (1 mark of 3 with a copy of the main file
-  alone), `a_store_whose_log_a_reader_keeps_is_not_copied`.
+  alone), `a_store_whose_log_a_reader_keeps_is_not_copied`; the group check: BC-3450's.
 - **Instances**:
   - item 510 (e009c2d5), 2026-12-21: perfy-store `relabel_tests.rs` `store_with`; perfy-collector `compare_cmd_tests.rs`
     `store` and `game_then_build`: summed per-test time 90.2 s to 23.5 s (8 test threads, three interleaved runs,
@@ -18965,9 +19010,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     Searched: the other copies of a store in tests take the log along (`relabel::tests::copy`, `jobs_tests` and
     `retention_tests` `copy_db`, `datadir` `rows_still_in_the_log_are_in_the_moved_file`) or fold it first
     (`rmsdk_repair_tests`); `slow_relabel_measure_store` copies after every connection closed.
-  - Found by the search, left open: perfy-collector `relabel_tests.rs`, where 9 tests build the same live store
-    (`live(_, &f10d(4 * 3600 - 1500), false)`), about 4 s each on 8 test threads; they read only its database (`h.dir`),
-    so the same template applies.
+  - item 522 (216e8ffd), 2026-12-21: perfy-collector's live F10d stores, now templates of `relabel_tests.rs`
+    `live_template`: `f10d_live` (`live(_, &f10d(4 * 3600 - 1500), false)`, built by 25 tests: 11 of
+    `relabel_tests.rs`, where item 510's search counted 9, 12 of `relabel_worker_tests.rs` and 2 Explain tests of
+    `timeline_tests.rs`; one of them also built the daily variant, now `live-f10d-daily`), `f10d_gap_live`
+    (`f10d_with_gap`, 2 tests) and `f10d_open_live` (`live_unsealed(_, &f10d(8 * 3600 - 1500))`, 2 tests); groups
+    `live-f10d`, `live-f10d-gap` and `live-f10d-open`. The 29 tests' summed time went from 130.9-139.3 s to
+    28.0-29.5 s alone, and from 132.8-138.4 s to 37.8-43.0 s in runs of the whole unit-test binary (8 test threads,
+    three interleaved runs from nextest archives, templates built in each run).
+  - review 522-correctness-1 of 216e8ffd (d18132f0), 2026-12-21: found by the class search in the same binary,
+    `workload_cmd_tests.rs` `heavy_store(_, 0, 0, 7)` (the two cross-scan tests, 3.0 to 5.0 s each) and the raise-14
+    store of `compare_cmd_tests.rs` on a machine listing its second drive as `B Fixture HDD` (the plain and damaged
+    tests, 1.5 to 2.7 s each): templates `heavy-week` (`heavy_week`, its log folded) and `compare-raise-14-plain`
+    (`raise_14_plain_store`), groups of their name; the 4 tests summed 8.9-15.5 s before and 4.0-6.0 s after (8 test
+    threads, three interleaved runs from nextest archives, templates built in each run). Checked and left, each build
+    at most 0.06 to 0.33 s (the fastest test that makes it, gates of 2026-12-21): perfy-store `rmsdk_repair_tests.rs`
+    `store_in` (18 tests) and `empty_store` (5), `migrate_tests.rs` `store_with_older_blocks` (6) and
+    `store_with_numbered_older_blocks(_, &[i64::MIN, 7])` (2), perfy-collector `inventory_store(_, &[(0, PLAIN)])`
+    (2). Not instances: perfy-store `bench_tests.rs` `store_of_today(_, 30)` (two `slow_bench_*` tests of the slow
+    tier); `heavy_store(_, 22, 178, 7)` (a default-tier and a slow-tier test, never in one run); perfy-analyze
+    `through_the_store` (other inputs at each call); the window harnesses of perfy's UI tests (`stored_window`,
+    `stored_page`), which are not files.
 
 ### BC-3334 Tests whose store flushes every commit while they check rows, not durability
 
@@ -20062,6 +20125,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - review of item 116, 2026-12-21 (116-correctness-1), before the commit (549bc0cc): the first fix took the SDK's
     series as proof that the broker runs and named the IntelMSR reads "not present". A stopped broker stores the same
     samples.
+  - review of item 546, 2026-12-21 (546-correctness-1, 546-tests-1), before the commit (acc7b54e): PresentMon was
+    counted missing from the series the recompute bound for its range, which leaves out every series without a sample in
+    it; its provider writes nothing without a frame target.
 - **Search**:
   - `rg -n "has\.(contains|insert)|sources\.contains|first_ts|last_ts" crates/perfy-analyze/src
     crates/perfy-collector/src`.
@@ -20069,6 +20135,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - The providers' descriptions (`rg -n "fn describe" crates/perfy-collector/src crates/perfy-collect/src`).
   - For each, check whether a statement that a source works, is missing or that its component runs rests on its samples'
     values or only on its series, and whether the provider describes its series only while its component works.
+  - The replays that bind series by span (`rg -n "last_ts|first_ts" crates/perfy-collector/src/recompute.rs`): for each
+    source listed without series, whether its provider writes a sample at least every few seconds while it works.
 - **Prevention**:
   - A source counts as present only from a usable value of its samples over a stated window (`mapper::Seen`,
     `SOURCE_WINDOW_US`, tied to `recompute::WARM_UP_SECONDS` by a test).
@@ -20079,17 +20147,28 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - The flags travel with the values to the mapper (`Mapper::map_flagged`, `slow_flagged`).
   - A guard test names every source of a metric the mapper reads (`every_source_of_a_read_metric_is_named`).
   - Each CPU limit source gets its own entry, and `explain::missing_sources` keeps the vendor's.
+  - A source whose provider writes nothing for long spans while it works (PresentMon without a frame target) is counted
+    present from its series stored anywhere in the store, not from those bound for the range
+    (`Layout::note_stored_outside`, called by `recompute::InputStream::open`).
 - **Regression test**: default tier.
   - perfy-analyze `mapper::tests::a_source_that_sends_only_errors_is_missing_with_its_state`,
     `a_stale_source_is_missing_as_stale`, `a_source_with_a_reading_in_the_window_is_not_missing`,
     `a_source_is_missing_once_its_last_reading_is_older_than_the_window`,
     `each_cpu_misses_the_limit_source_of_its_vendor`,
     `a_limit_source_without_series_gets_no_reason_the_stored_data_cannot_tell`,
-    `adlx_is_missing_for_the_agent_when_no_agent_runs`.
+    `adlx_is_missing_for_the_agent_when_no_agent_runs`; item 546: `adlx_is_missing_only_on_a_pc_with_an_amd_gpu`,
+    `adlx_is_named_for_the_agent_once_its_last_value_leaves_the_window`,
+    `presentmon_without_series_gets_no_reason_the_stored_data_cannot_tell`,
+    `presentmon_is_not_named_while_its_series_are_stored_outside_the_range`.
   - perfy-collector `timeline::tests::explain_names_a_source_that_sends_only_errors_as_missing`,
-    `explain_names_a_stale_source_as_missing`, `explain_names_no_source_that_gave_a_reading`.
+    `explain_names_a_stale_source_as_missing`, `explain_names_no_source_that_gave_a_reading`; item 546:
+    `explain_guesses_no_reason_for_amd_gpu_library_without_series_while_the_agent_runs`,
+    `explain_names_no_frame_timing_once_the_last_game_left_the_recomputed_range`,
+    `explain_names_frame_timing_without_any_series_in_the_store`.
   - With the naming disabled, the error, stale and window tests fail; with the reasons taken from the series, the
-    limit-source and ADLX tests fail.
+    limit-source and ADLX tests fail. Without the recompute's note of the series stored outside its range,
+    `explain_names_no_frame_timing_once_the_last_game_left_the_recomputed_range` and
+    `explain_names_frame_timing_errors_only_within_the_window` fail.
 - **Instances**:
   - item 116 (549bc0cc), 2026-12-21:
     - `Mapper::unavailable`'s source list (fixed: named from the samples' flags).
@@ -20100,17 +20179,28 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - AMD's GPU library's reason, "not present" whenever the agent's session series existed, which the collector
       describes from its start with or without an agent (found by this class's search; fixed: decided from the agent's
       usable values over the window).
-  - Open (next step 546; integration review of item 116's late part, 2026-12-21): with the agent's
-    session values usable, AMD's GPU library without series reads "not present", which the stored samples cannot tell
-    from ADLX refused, turned off or failing to open, and so it reads for up to 300 s after the agent stops.
+  - item 546 (acc7b54e), 2026-12-21: with the agent's session values usable, AMD's GPU library without series read "not
+    present", which the stored samples cannot tell from ADLX refused, turned off or failing to open; it read so for up
+    to 300 s after the agent stopped too (integration review of item 116's late part, 116adlx-1; fixed:
+    `Missing::NotStored`).
+  - item 546, found by this class's search: PresentMon without series read "not present", which the stored data cannot
+    tell from the launcher's refusal or a start that failed (fixed: `Missing::NotStored`).
+  - review of item 546 (546-correctness-1, 546-tests-1): PresentMon was counted missing from the recompute's bound
+    series; from 300 s after the last game, Explain named it on every second while the capture ran without a target,
+    against the documented rule (fixed: `InputStream::open` notes the series stored outside its range,
+    `Layout::note_stored_outside`).
   - Open (next step 547; the same review): `Layout::new` marks AMD's GPU library present by field whatever the
     provider, so the NVML series of an NVIDIA GPU hide an AMD GPU's library without series (shown by a scratch test).
   - Checked and left:
     - D14's power limits: `advice_cpu::power_limits`; `PowerLimitSummary::has_data` needs a value.
     - The SoC voltage fold: `advice_cmd::soc_voltage` folds usable values.
     - `Layout`'s NVMe and Wi-Fi index sets: device kinds, not source health.
-    - The agent's own entry and PresentMon's: listed only without any series, which happens only without their providers
-      (both describe their series from the collector's start); with series they are named from their samples.
+    - The agent's own entry: listed only without any series; the collector describes its session series from its start
+      and writes them every second (SOURCE_ERROR without an agent), so they lie in every recomputed range.
+    - The broker's limit sources and AMD's GPU library: their series carry a sample at least every 3 s while their
+      provider runs (SOURCE_ERROR included), so series outside the range are a source that gave nothing then.
+    - The `last_ts` reads of advice_cmd and workload_cmd (`gpu_power_limit_read`, `cpu_temperature_read`, the drives'
+      free space): they ask whether a reading was taken in the window, which is what they report.
     - The window's off-source wording: `perfy::ui::off::lost` uses the catalogue only to name what is lost.
     - `perfy report`, doctor and the hardware report: live source statuses.
     - Compare's coverage: labelled seconds.
@@ -20798,3 +20888,277 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     folder), BC-2891 (the glob and the `mod tests` of `crates/perfy-collector/src/ipc`). Widened to all of `crates`,
     kept to test code, with the integration of item 523; not run again with the wider scope, so the instances they
     missed are unknown (next step 561).
+  - item 522's fix (d18132f0), 2026-12-21: the BC-3451 entry, drafted on a base without BC-3444, searched the waits with
+    `--glob '*tests*.rs'`, and the BC-3333 text drafted there kept the two globs that main had widened; both integrated
+    with the searches over all of `crates`, kept to test code. BC-3451's search run that way on d18132f0 finds one wait
+    of 120 s or more, `ipc/tests.rs` `slow_while_marked`, as its entry says.
+
+### BC-3450 A nextest override that lists its tests by name, so a new or renamed test runs without its setting
+
+- **Class**: an override of `.config/nextest.toml` gives a setting (a test group, a time limit, the threads a test
+  takes) to the tests its filter names one by one; a test added later that needs the same setting, or one renamed,
+  falls outside the filter and runs without it, and nothing reports it when the test still passes: a test that copies
+  a template waits for the build in a test thread instead of in its group.
+- **Seen in**: review of item 522, 2026-12-21 (522-robustness-2, 522-tests-1): perfy-collector
+  `compare_cmd::tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named` (item 514, b340bdfb,
+  made beside item 510's groups) copies the template `compare-builds` and was in no group: in the runs that built
+  the template it waited 6.7 to 15.6 s for the build in a test thread.
+- **Search**: the overrides of `.config/nextest.toml` whose filters name tests (`test(=`, a test name in a regular
+  expression) and, for each setting, the tests that need it: the callers of the fixture or resource that motivated it
+  (`rg -n "template::copy_into" crates`), the other tests of the module.
+- **Prevention**: a test checks the setting it needs where nextest gives it to the test:
+  `perfy_testkit::template::copy_into` takes the groups of its template and, under nextest, fails at once a test
+  whose `NEXTEST_TEST_GROUP` is none of them, before the build; a filter by module (`test(/^relabel::tests::/)`)
+  where every test of the module needs the setting.
+- **Regression test**: perfy-testkit
+  `template::tests::only_a_test_outside_the_groups_of_its_template_is_stopped_before_the_build` (a child process in
+  `@global` is stopped before the build; one in any of the groups, or without nextest, reaches it; fails when the
+  check is left out of `copy_into` or reads another variable).
+- **Instances**:
+  - review of item 522 (d18132f0), 2026-12-21: the Compare test above (fixed: added to the `compare-builds`
+    override); item 522's check (`relabel_tests.rs` `in_group`, for the live templates only, without a test) moved
+    into `copy_into`, so every template user names its groups (perfy-store `relabel_tests.rs` `store_with`;
+    perfy-collector `compare_cmd_tests.rs` `template`, `relabel_tests.rs` `live_template`, `workload_cmd_tests.rs`
+    `heavy_week`). Checked, no check possible: the 300 s limit of three fsync-bound perfy-store tests (BC-87) and the
+    threads of the two heavy-gamer Advice tests of the slow profile (BC-1050) are given by name, and nextest gives a
+    test neither its limit nor its threads; a renamed one runs with the defaults and fails under load.
+  - integration of items 517 and 522, 2026-12-21 (fd7bd484): item 517's test
+    `relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted`, written in parallel,
+    copied the live-f10d template outside its group; the integration gate found it with a compile error of the same
+    merge (item 522 had removed the helpers' imports), and a scan of the 30 tests that copy a live template now finds
+    none outside its group.
+
+### BC-3451 A one-thread test group whose tests keep the profile's time limit
+
+- **Class**: a nextest test group of one thread runs its tests one after another, so a regression that hangs them all
+  (a pass that never ends, a read that never returns) holds the run for the group's number of tests times their
+  limit, the profile's 120 s made for any test, while the group's tests take seconds; and a wait of such a test
+  longer than that limit never reports what it waited for, since nextest ends the test first.
+- **Seen in**: review of item 522, 2026-12-21 (522-robustness-1): the 25 tests of `live-f10d` could hold a gate for
+  50 min; seven of them waited up to 300 s for the relabel worker's pass to end.
+- **Search**: the groups of `.config/nextest.toml` with `max-threads = 1`, the tests each holds
+  (`cargo nextest show-config test-groups`) and their longest time in a gate log; the waits of those tests
+  (`rg -n "Instant::now\(\) \+ Duration::from_secs\(" crates`, kept to test code) against their limit.
+- **Prevention**: a group of many short tests gets a limit sized on their longest time under load (`slow-timeout` in
+  its override; a filter that leaves out `slow_` tests where the module may hold one, since a default override
+  outranks the slow profile's limit), and their waits give up within it (`relabel_worker_tests.rs` `STATE_WAIT`);
+  testing.md section 3 states each template group's bound.
+- **Regression test**: none: a setting of the configuration, checked with a scratch crate under nextest 0.9.151 (an
+  override's limit ends grouped tests one after another; a default override outranks the slow profile's limit).
+- **Instances**:
+  - review of item 522 (d18132f0), 2026-12-21: `live-f10d`, `live-f10d-gap`, `live-f10d-open` and
+    `relabel-template` (fixed: 60 s a test; their longest took 7.5 s and 1.2 s in the gates of 2026-12-21): at most
+    25 and 26 min for the two large groups, instead of 50 and 52; the relabel worker tests' waits of 300, 120 and
+    30 s are now 25 s. Left at 120 s: `compare-builds` (5 tests, 10 min; its build took 11 s in a gate),
+    `compare-game-then-build`, `heavy-week` and `compare-raise-14-plain` (2 tests each, 4 min). Checked: the other
+    waits of 120 s or more in tests (`ipc/tests.rs` `slow_while_marked`) stand for a slow scan that the test
+    interrupts, not for a state it waits for.
+
+### BC-3456 A result kept for each row of a range read, bounded only by the row's own limits
+
+- **Class**: a caller maps each row of a range read to a result and keeps the results of the whole range. The result
+  copies the row's lists and texts whole, so only the stored row's limits bound it (an inventory snapshot: 4 096 items
+  of up to 1 024 bytes), not what the writer ever writes or what the caller uses, and the number of rows the read
+  returns multiplies it.
+- **Seen in**: item 330's review (TM-91 residual), fixed by item 517 (be61161e) on 2026-12-21:
+  `MachineFacts::from_items` kept every GPU, disk and core group of a snapshot with its texts whole, up to 4.6 MB per
+  snapshot at the item limits (4 096 GPUs of 1 024-byte device ids, measured), and the recompute (Explain, the relabel
+  replay) keeps the facts of up to 1 001 snapshots.
+- **Search**: the callers of the range reads that map each row and keep the results (`rg -n
+  "inventory_history(_newest)?_with(_left_out)?\(|last_names\(" crates`, and the event range reads); for each list and
+  text of the mapped result, find its bound: the writer's limit, or only the row's.
+- **Prevention**: a result kept per row caps each list and each text at the most the writer produces, each cap stated
+  with its source (`mapper::MAX_GPU_FACTS`, `MAX_DISK_FACTS`, `MAX_GROUP_FACTS`, `MAX_GPU_DEVICE`, `MAX_DISK_MODEL`),
+  with texts cut at a character boundary; the bound of a range's results is measured by a test whose bound is the
+  documented figure with a small margin and whose rows follow the caps, so that a raised cap, or a text kept with more
+  capacity than its cut, fails it until the documents are revised
+  (`slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`).
+- **Regression test**: perfy-analyze `mapper::tests::the_facts_of_a_snapshot_at_the_item_limits_keep_the_caps` (fails
+  without the caps), `texts_over_their_cap_are_cut_at_a_character_boundary`, `a_device_id_cut_at_its_cap_matches_no_gpu`
+  (fails with a 9-byte device cap), `the_facts_keep_every_device_and_text_up_to_their_caps`; perfy-collector
+  `recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb` (slow tier; 54.0-54.2 MB,
+  fails at 85.0 MB with 256 core groups).
+- **Instances**:
+  - item 517 (be61161e), 2026-12-21: `MachineFacts::from_items` (fixed: 54.0-54.2 MB for 1 001 snapshots at the caps;
+    the linear deduplication of its L3 list took 27.2 ms per snapshot of 4 096 core groups, 1.6 ms at the cap). The
+    review (517-tests-1) found the test's first bound, 100 MB, loose enough to pass at 85.0 MB with 256 core groups, and
+    its rows written for 64 of each whatever the caps (fixed before the commit).
+  - Checked, left: `workload_cmd::snapshot_monitors` keeps up to 16 `display.N.monitor` texts per snapshot, which the
+    collector writes as 8 bytes (`perfy_collect::inventory::display_items`): about 17 MB for 1 001 snapshots at the item
+    limits (estimated), below DEC-81's 100 MB. `compare_cmd::reached_read` keeps a time and a bool per snapshot (not
+    affected).
+
+### BC-3457 What a read left out, reported for a consumer that used only part of the range read
+
+- **Class**: a read covers more than its caller ends up using, and the caller reports the read's counts of the rows it
+  left out (refused, past its row limit) as its own. It names rows that changed nothing it produced, and sends a reader
+  to results that are right.
+- **Seen in**: review of item 517 (517-correctness-1), 2026-12-21, before the item's commit (be61161e): the relabel
+  reads the machine facts of a block up to 24 h past it (`relabel::MAX_TAIL`), and its replay stops minutes after the
+  block once nothing that began in it is open. The worker counted and logged a block as "replayed without all of their
+  inventory snapshots" for a refused row up to 24 h after the last second the replay stepped (up to six 4 h blocks per
+  row), and a read cut past 1 000 rows anywhere in those 24 h named a cut for each of them.
+- **Search**: reads whose range ends at a cap or a look-ahead rather than at what the caller uses, and whose `skipped`,
+  `refused`, `truncated` or `left_out` the caller reports: `rg -n "MAX_TAIL|facts_to|skipped|truncated|left_out"
+  crates/perfy-collector/src/relabel.rs crates/perfy-collector/src/recompute.rs crates/perfy-collector/src/timeline.rs
+  crates/perfy-collector/src/compare_cmd.rs crates/perfy-collector/src/workload_cmd.rs`; for each count reported,
+  compare the range it was counted over with the range its result depends on.
+- **Prevention**: the read gives each row it left out with its time (`inventory::history_with_left_out`, `LeftOutRows`,
+  at most 1 016 rows) and the time of the first row it did not read, and the caller bounds its report by what it used
+  (`recompute::FactsLeftOut::stepped_until`: the rows taken before the last second the replay stepped, and the read's
+  cut only when its first unread row is before that second).
+- **Regression test**: perfy-collector
+  `relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted` (a refused row at 06:00,
+  after both replays' last second at 04:23: each block named 2 rows with that row's reason without the bound),
+  `recompute::facts_tests::a_replay_names_only_the_rows_left_out_before_the_last_second_it_stepped`; perfy-store
+  `inventory::tests::a_history_read_gives_each_row_it_left_out_and_the_first_row_it_did_not_read`.
+- **Instances**:
+  - review of item 517 (be61161e), 2026-12-21: the relabel's read of the facts (`relabel::plan_block_with`; fixed before
+    the commit).
+  - Open (next step 564; checked and left by item 517's review): Explain's note names the rows left out
+    over its recomputed range, which ends 80 s after the explained second (`LOOKAHEAD` + 1 + `RUN_END_SECONDS` + 1),
+    while the explained second's trace is settled 2 s after it when the seconds after it are consecutive: a row taken in
+    between is named although it changed nothing in that trace (the note speaks of the recomputed range). Bounding it
+    needs the second whose push settled the trace, inside `recompute::Stored::explain`.
+  - Checked, not affected: Compare (`compare_cmd::reached_read`) takes any row left out of its units' range as "cannot
+    tell", and the Advice displays (`workload_cmd::ListedMonitors`) read the window they resolve.
+
+### BC-3458 Two workloads called alternating in memory while one keeps its memory through the other's turn
+
+- **Class**: a design text or a threat-model row says that the memory peaks of two workloads of one process cannot add
+  up because they never run at the same time (read turns, a lock, a pause), and compares the larger peak alone with the
+  process's budget. One of them keeps memory allocated across its yield points (a plan's engine with the facts of its
+  range, decoded blocks kept from one slice to the next), and that memory adds to the other's peak.
+- **Seen in**: review of item 517 (517-robustness-1, 517-tests-2), 2026-12-21, before the item's commit (be61161e):
+  TM-93 and analytics.md §14 said that the relabel's and the Advice evaluation's peaks "cannot add up" since the read
+  turns. The relabel keeps the machine facts of its replay's range in `LabelEngine::pending` for its block's whole plan,
+  also while `Pacer::pace` hands the read turn to an evaluation: up to 54.2 MB at the caps of
+  `MachineFacts::from_items`, about 119 MiB with the 7-day evaluation's 67.4 MiB (estimated by addition), above DEC-81's
+  95.4 MiB. The slow test's documentation compared the facts alone with DEC-81's budget for the whole process.
+- **Search**: the texts that rule out a sum of memory peaks by a turn or an exclusion (`rg -n "cannot add up|never read
+  together|take turns|peaks" docs/design docs/security docs/dev/overhead.md`); then, for each side, what it keeps
+  allocated across a yield point (`pace(`, `rest(`, `release(`, the waits of `read_turns`): its engine, kept decoded
+  blocks (`keep_blocks`), slices, caches.
+- **Prevention**: a text that rules out a sum names what each side keeps between its turns, with its bound and its
+  source (TM-93's N3R-F20 residual, analytics.md §14); a bound measured for one component is compared with that
+  component's documented figure, not with the process's budget.
+- **Regression test**: none for the texts (documents). perfy-collector
+  `recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb` holds the figure the texts
+  give for the facts.
+- **Instances**:
+  - review of item 517 (be61161e), 2026-12-21: TM-93 ("their memory peaks cannot add up") and analytics.md §14 ("their
+    peaks cannot add up"), and the slow test's documentation (fixed before the commit: "the peaks of their reads"; the
+    N3R-F20 residual and §14 list what a plan holds while an evaluation runs).
+  - found by the search, 2026-12-21: the decoded blocks a relabel plan keeps from one slice to the next since item 260
+    (2026-11-17; at most 32 MiB, `relabel::KEPT_BLOCKS`, 25.3 MiB measured over a compacted day of 200 series), which
+    the N3R-F20 residual (2026-10-16) did not list; with the 7-day evaluation's 67.4 MiB, about 93 MiB (estimated),
+    2 MiB below the budget before the per-slice state (documented in TM-93 and §14 by item 517; the sum is not measured:
+    open, next step 563).
+
+### BC-3459 A text that sends its reader to a page names the thing from its own list, not as that page shows it
+
+- **Class**: two lists name the same things for users: the page's own (About, Sources: a display name per source id;
+  Components: the services and readings in the window's words) and a text's (Explain's `Source::name` and its reasons'
+  words). They are kept apart, here in two crates, because the collector's crates could not read the window's table. The
+  text sends the reader to the page by a name the page does not show, and the two lists drift further with each
+  addition.
+- **Seen in**: integration review of item 116 (116adlx-3, 2026-12-21): 18 of the 19 Explain names matched no About,
+  Sources row ("PDH GPU counters" for "GPU and disk counters", "IP Helper" for "Network adapters", "WLAN API" for
+  "Wi-Fi"), while the lines end with "About, Sources says its current state"; item 116 added 9 of these names. Review of
+  item 546 (546-tests-2, 546-tests-4), before the commit (acc7b54e): the first fix named PawnIO's two parts by register
+  terms ("AMD SMN reads", "Intel MSR reads") that no page shows, and the broker's reason named "the Perfy broker
+  service", which the window calls "Perfy's hardware sensors service".
+- **Search**: the user texts that point to a page or a row (`rg -n "About, Sources|Components says|the row " crates`,
+  outside tests), and how each names its thing: through the page's table (`source_names::display_name`, the glossary,
+  `support.rs`'s sentences) or a list of its own. Then any second list of display names for one kind of thing (`rg -n
+  "fn name\(self\)|fn part\(self\)" crates/perfy-analyze crates/perfy-collector`), compared with the page's table and
+  words.
+- **Prevention**: one table, in the lowest crate both writers depend on (`perfy_model::source_names`, which the window
+  re-exports). The text names its thing through that table (`Source::name` from `Source::id`), adding a part only where
+  one row holds two of the text's things, named by what it reads in the window's words. A name the text shares with the
+  window but cannot take from the table is a constant that a window test ties to the window's text
+  (`explain::BROKER_SERVICE`, `explain::SERVICE_STATE_PAGE`). A test in each crate ties the text's names to the table.
+- **Regression test**: default tier. perfy-analyze
+  `mapper::tests::each_named_source_is_named_by_the_row_of_its_catalogue_source`,
+  `every_source_the_mapper_names_is_listed`, `a_part_names_each_source_of_a_shared_row`, and `tests/explain.rs`
+  `every_missing_source_is_named_by_its_about_sources_row`; perfy
+  `ui::source_names::tests::explain_names_each_source_by_its_about_sources_row`,
+  `ui::support::tests::explain_sends_the_reader_to_the_components_line_of_a_service_not_installed`; perfy-model
+  `source_names::tests::each_row_has_its_own_id_and_name`. With Explain's own names back for 2 sources, the first, the
+  fourth and the window's names test fail; with a wrong id, `every_source_of_a_read_metric_is_named`,
+  `every_source_the_mapper_names_is_listed` and the explain test fail.
+- **Instances**:
+  - item 546 (acc7b54e), 2026-12-21: Explain's missing-source names (fixed: the table's row names); the parts of
+    PawnIO's row (fixed: "CPU temperature (Tctl)", "Intel CPU temperatures, throttle reasons and power limits"); the
+    broker service's name in the broker's reason (fixed: "Perfy's hardware sensors service").
+  - Checked, not instances: `app::AGENT_ROW` names the row "Perfy agent"; the off and support texts start with
+    `display_name` or a component name that the row's name contains ("PawnIO"); `power::missing_text` names "the Perfy
+    agent" (a row) and "the AMD or NVIDIA graphics driver", whose rows "AMD GPU (ADLX)" and "NVIDIA GPU (NVML)" start
+    with the vendor's name; the advice texts name "PawnIO" and "the Ryzen Master SDK" as components, not rows; doctor's
+    "PawnIO:" warning; Explain's coverage entry "missing: SDK" names a score input and points to no page.
+
+### BC-3460 A stored time's cause worded as a present live state, or as a cause the stored data cannot show
+
+- **Class**: a text about a past time (a stored second) takes the words written for a live state
+  (`ReasonCode::describe`, the logs' and doctor's text), or names a cause more precise than the stored data shows. It
+  then reads as a statement about now, or sends the reader to the wrong fix: the reader cannot tell then from now, looks
+  for a state that was not the cause, and is not told where the current state is shown.
+- **Seen in**: integration review of item 116 (116adlx-5, 2026-12-21): "ADLX (the Perfy agent is not running in this
+  session)" for a second hours before, with the agent running now; also "Ryzen Master SDK (the Perfy broker service is
+  not running)". Review of item 546 (546-robustness-1, 546-tests-2, 546-tests-3), before the commit (acc7b54e): the
+  first rewording said "Perfy's hardware sensors service was not running", given only without any series of the broker's
+  sources, which an installed service writes whether it runs or not (so the cause is a service not installed, or rarely
+  one the collector could not use: connection thread not started, service query failed), and "the Perfy agent was not
+  running", while the collector counts the console session's agent alone (an agent in a Remote Desktop session counts as
+  not running).
+- **Search**: `rg -n "\.describe\(\)" crates/perfy-analyze/src crates/perfy-collector/src crates/perfy/src`, then for
+  each use, whether the text is about a stored time (Explain, Sessions & events, Compare, reports over a range); for
+  each reason such a text gives, every condition the code gives it under (`rg -n "ReasonCode::"
+  crates/perfy-analyze/src/mapper.rs`), and whether the words are true under each.
+- **Prevention**: a text about a stored time gets its own words, in the past tense, states only what holds under every
+  condition it is given under, and says where the current state is shown when the cause is a state that can change
+  (`explain::unavailable_text`: About, Sources; Components for a service that is not installed, which About, Sources
+  does not list). `describe()` stays for logs, doctor and the hardware report.
+- **Regression test**: default tier. perfy-analyze `tests/explain.rs`
+  `a_source_not_available_at_the_second_is_worded_for_that_second` and the golden `explain-f3.txt`; perfy-collector
+  `timeline::tests::explain_names_amd_gpu_library_for_the_agent_that_was_not_running`; perfy
+  `ui::support::tests::explain_sends_the_reader_to_the_components_line_of_a_service_not_installed`. With `describe()`
+  back, the first test, the golden and `cpu_support`'s
+  `n3c_f10_intel_without_the_broker_misses_the_msr_reads_not_the_sdk` fail.
+- **Instances**:
+  - item 546 (acc7b54e), 2026-12-21 (fixed): Explain's `Missing::Unavailable` lines for NoAgentInSession ("no Perfy
+    agent was running in the session shown on the computer's own screen; About, Sources says its current state") and
+    BrokerNotRunning ("Perfy's hardware sensors service was not installed, or Perfy could not reach it; Components says
+    its current state"). BuiltWithoutFeature keeps the present tense ("this build of Perfy does not include it"), since
+    it is about the build. A reason the mapper does not give still falls back to `describe()`.
+  - Checked, not instances: `perfy report --hardware` and `own_words` (live statuses); `power::missing_text` for a
+    session, which says what Perfy reads, not a state at that time.
+
+### BC-3461 A rule over a time window whose tests stay inside the window
+
+- **Class**: a decision drawn from state kept over a window (a usable value counts for 300 s, a fault flag counts for
+  300 s) is tested only with inputs inside the window: one mapped second, or far inside. A rule that ignores the bound,
+  or takes the state at any age, then passes every test; and a test at the edge of the rule's own unit can hold while
+  the product, which reads only the window's stored data, behaves otherwise at the same edge.
+- **Seen in**: integration review of item 116 (116adlx-4, checked by a mutation): with `agent_reads` changed to
+  `seen.value.is_some()`, the 3 ADLX tests and all perfy-analyze tests still passed. This class's search in item 546
+  found that `Seen::missing` with its faults taken at any age also passed every test. Review of item 546 (546-tests-1),
+  before the commit (acc7b54e): the mapper test pinned PresentMon's fault window at seconds 301/302, while through the
+  recompute the source was still named at 302 (its series left the recomputed range, BC-3419).
+- **Search**: `rg -n "micros_since\(.*\) <=?" crates/perfy-analyze/src crates/perfy-collector/src` and the window
+  constants (`SOURCE_WINDOW_US`, `CARRY_US`). For each, look for a test with one input on each side of the bound, at the
+  unit and through the store when the recompute applies it, or mutate the bound and run the default tier.
+- **Prevention**: every windowed rule has a test at its edge, the last input inside the window counting and the first
+  outside not; a rule that the recompute applies also has one through the store.
+- **Regression test**: default tier. perfy-analyze
+  `mapper::tests::adlx_is_named_for_the_agent_once_its_last_value_leaves_the_window` (with the agent at any age:
+  NotStored at second 302) and `a_fault_older_than_the_window_names_no_source` (with faults at any age: PresentMon named
+  at second 302); perfy-collector `timeline::tests::explain_names_frame_timing_errors_only_within_the_window` (without
+  the recompute's note of the series outside its range: named at 302).
+- **Instances**:
+  - item 546 (acc7b54e), 2026-12-21: `agent_reads` and `Seen::missing`'s fault window (tests added; neither has a code
+    defect); PresentMon's fault window through the recompute (fixed with BC-3419's instance; test added).
+  - Checked, not instances, each tested at its edge: `Seen::missing`'s value window (300 s / 301 s); the hold of
+    readings written once (`CARRY_US`); a slower group's use window (the SATA tests, exact second ranges); the
+    compressed-memory growth (an adjacent second / a gap).
+  - Not searched: windows outside the mapper's missing-source list (tag rules, advice).
