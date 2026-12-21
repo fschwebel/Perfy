@@ -66,18 +66,14 @@ fn a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working() {
         "{notice}"
     );
     assert_eq!(failures_of(&h, Page::Advice), Some(1));
-    // The side bar and the top line are intact, and every other page draws its content.
-    for page in [
-        "Now",
-        "Measurements",
-        "Bottlenecks",
-        "Compare",
-        "About",
-        "Settings",
-    ] {
-        open(&mut h, page);
-        assert!(!has_value(&h, NOTICE), "{page}");
-        assert!(h.state().faults_on(h.state().page).is_empty(), "{page}");
+    // The side bar and the top line are intact, and every other page draws its content: each page of the side bar but
+    // Advice, from `Page::ALL` (BC-3428: the list written here by hand had no Sessions & events, Components or Know
+    // your PC).
+    for page in Page::ALL.into_iter().filter(|p| *p != Page::Advice) {
+        open(&mut h, page.title());
+        assert_eq!(h.state().page, page);
+        assert!(!has_value(&h, NOTICE), "{}", page.title());
+        assert!(h.state().faults_on(page).is_empty(), "{}", page.title());
     }
     open(&mut h, "Now");
     let expected = expected_now(h.state(), &trace());
@@ -271,7 +267,8 @@ fn slow_every_page_draws_hostile_data_campaign() {
 /// Item 526 (BC-3428): the settings generator draws every choice without a pending change, and with one each choice
 /// that has a longer choice to keep (Keep summaries too); the longest has none. It panicked with "below(0)" on a
 /// pending change of the longest choice, Keep everything, and never drew one for Keep summaries, so the campaign
-/// above drew nothing from item 206 (2026-11-10) to item 526.
+/// above stopped at its first case that drew such a change (case 27 of 100 on the generator of 2026-12-09) and did not
+/// complete from item 206 (2026-11-10) to item 526.
 #[test]
 fn hostile_settings_draw_every_choice_with_and_without_a_pending_change() {
     use perfy_model::retention::Choice;

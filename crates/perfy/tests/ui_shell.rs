@@ -1580,36 +1580,32 @@ fn weak_text_meets_the_contrast_floor_in_both_themes() {
 
 /// DEC-119: a stopped service is plain on every page: a "Service stopped" badge beside the title, the banner with its
 /// heading, and every page but Settings and About dimmed (opacity is not in the AccessKit tree: the shell's decision is
-/// read). A connected window has neither badge nor banner and is not dimmed. In both themes.
+/// read). A connected window has neither badge nor banner and is not dimmed. In both themes. Every page of the side
+/// bar, from `Page::ALL` (BC-3428: the list written here by hand had no Sessions & events, Components or Know your
+/// PC).
 #[test]
 fn a_stopped_service_shows_its_badge_and_banner_on_every_page_in_both_themes() {
-    use perfy::ui::app::{BANNER_HEADING, DIMMED_OPACITY, SERVICE_BADGE};
+    use perfy::ui::app::{BANNER_HEADING, DIMMED_OPACITY, Page, SERVICE_BADGE};
     for look in [DARK, LIGHT] {
         let endpoint = Endpoint::console(&perfy_ipc::name::test_name()).expect("valid name");
         let (mut h, _) = clocked_harness(PipeSource::new(endpoint), look);
-        for page in [
-            "Measurements",
-            "Bottlenecks",
-            "Compare",
-            "Advice",
-            "About",
-            "Settings",
-            "Now",
-        ] {
-            open(&mut h, page);
-            assert_eq!(value_of(&h, SERVICE_BADGE), "Service stopped", "{page}");
+        for page in Page::ALL {
+            let title = page.title();
+            open(&mut h, title);
+            assert_eq!(h.state().page, page);
+            assert_eq!(value_of(&h, SERVICE_BADGE), "Service stopped", "{title}");
             assert_eq!(
                 value_of(&h, BANNER_HEADING),
                 "The Perfy service is not running",
-                "{page}"
+                "{title}"
             );
-            assert!(h.query_by_label("Disconnected banner").is_some(), "{page}");
-            let expected = if page == "Settings" || page == "About" {
+            assert!(h.query_by_label("Disconnected banner").is_some(), "{title}");
+            let expected = if matches!(page, Page::Settings | Page::About) {
                 1.0
             } else {
                 DIMMED_OPACITY
             };
-            assert_eq!(h.state().page_opacity(), expected, "{page}");
+            assert_eq!(h.state().page_opacity(), expected, "{title}");
         }
         let connected = trace_harness(look);
         assert!(!has_value(&connected, SERVICE_BADGE));
