@@ -1121,7 +1121,10 @@ pub(crate) mod tests {
             }
             Ok(())
         });
-        assert!(items_reached > 30_000, "{items_reached} reached the items");
+        // BC-3412: one replayed case reaches the items at most once.
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(items_reached > 30_000, "{items_reached} reached the items");
+        }
     }
 
     /// R18-F01: the check of keys new to the inventory reads the stored snapshots once per writer, not once
