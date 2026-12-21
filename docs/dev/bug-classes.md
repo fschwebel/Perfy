@@ -3243,9 +3243,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `score_lanes::tests::a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again`.
   - Item 310 2026-12-21 (389e764c, 37abc147): the whole-history overview, which "Refresh" did not ask at all (fixed with
     BC-3392), then a pass kept from before the refresh, sent as it was (BC-3394).
-  - Open (next step 527): the Explain panel and the explained second's record (key: the selected second). "Refresh"
-    leaves a failed Explain until another second is selected. Re-explaining through `explain` would select the second
-    again and move Measurements' cursor, so the fix needs a request that does not select.
+  - Item 527 2026-12-21 (358a6192, 2e187685): the Explain panel and the explained second's record (key: the selected
+    second). "Refresh", F5 and a new connection did not ask them, so a refused Explain read "The explanation could not
+    be made" until another second was selected. The second now keeps the count of "Refresh" and the connection it was
+    asked on (`timeline::Explained`), and `show` asks it again through `ask_second`, which does not select (through
+    `explain`, Measurements' cursor would have gone back to the second); a new connection asks it once the connection's
+    settings are known (BC-3432) and not while a request of it is in flight (BC-3431), and the panel keeps its answer
+    meanwhile (BC-3433). Tests: `ui_timeline` `refresh_and_f5_ask_a_refused_explain_and_record_again_in_both_themes`
+    (pressed on either page), `a_new_connection_asks_a_refused_explain_and_record_again_in_both_themes`,
+    `asking_the_second_explained_again_moves_neither_it_nor_measurements_cursor_in_both_themes`,
+    `a_second_selected_before_the_timeline_answer_is_asked_once_in_both_themes`.
   - Left (item 310): the series picker's presence, keyed by the range. A past range's presence does not change, and a
     refusal only leaves the hint out.
 
@@ -13269,6 +13276,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     and Now's power, a session's energy, the minute record), `Compare` and `Advice` are never replaced in the queue,
     and every answer path clears their owner's pending state; `Settings`, `HistorySpan`, `Health` and
     `AdviceStatus` name no request and are asked again on a timer.
+  - 2026-12-21 (item 527, 2e187685): the Explain of Bottlenecks' explained second asked again with its answer kept on
+    the panel (`timeline::Asking::Again`, BC-3433): replaced unsent by a newer Explain, it would have left that answer
+    on the panel, and `explain_again` asks again only from "Explaining"; `TimelineState::superseded` sets the panel back
+    to "Explaining" (prevented; `timeline::tests::an_explain_asked_again_and_replaced_unsent_is_asked_again` fails
+    without it).
 
 ### BC-2964 A page-wide pass over the charts that reads only their series answers
 
@@ -17655,7 +17667,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   known" with why.
 - **Regression test**: `perfy` `ui_pages_other` (a recorded trace, which serves no settings, keeps the default),
   `ui_recording` (an older service keeps the default).
-- **Instances**: 2026-12-06 (item 447): About's Retention row (fixed).
+- **Instances**:
+  - 2026-12-06 (item 447): About's Retention row (fixed).
+  - Open (next step 556; item 527's class search, 2026-12-21): the expired sentence of Bottlenecks'
+    Explain panel (`timeline::raw_expired_text` of `raw_days`) names the default 30 days while the settings of the
+    connection are unknown or their request failed, whatever the history size; display only, drawn in each frame
+    (Explain's cutoff takes the default only from a service without settings since 2e187685,
+    `timeline::explain_cutoff`).
 
 ### BC-3253 A byte index stepped by one after a character search
 
@@ -19300,8 +19318,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (its key changes every 120 s); Advice and Settings (a time set at every request); the store span and Sessions (once
     per connection or per settings); Health (a timer); the page gaps (each round of the charts); the series picker's
     presence (per range: a refusal only leaves the "no data in range" hint out, and nothing false is shown).
-  - Open (next step 527): Bottlenecks' Explain panel and the explained second's record
-    (`TimelineState::explained`): a failed Explain stays until another second is selected (BC-221).
+  - 2026-12-21 (item 527, 358a6192): Bottlenecks' Explain panel and the explained second's record
+    (`TimelineState::explained`): a failed Explain stayed until another second was selected; it is now asked again after
+    "Refresh", F5 and a new connection (fixed with BC-221).
 
 ### BC-3393 A cache bounded in entries whose entries' sizes span orders of magnitude
 
@@ -20387,6 +20406,115 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - `common::draw_page` and its callers in `ui_cpu_families` and `ui_off`: two runs, no press.
     - `ui_recording`'s and `ui_learn` `no_fault`'s `page_fault` reads come after content checks of the same page, which
       fail while its notice shows.
+
+### BC-3431 A request made while the service is away, recorded on no connection, taken for an earlier connection's
+
+- **Class**: a page keeps with its request the connection it is made on (`Model::connected_at`, none while the service
+  is away) and compares it with the current connection to tell an answer of an earlier connection. The session keeps a
+  request made while the service is away in its queue and sends it on the next connection (one queued while the
+  connection changed, or held while the service is busy, goes on the new one too). The answer, which came over the
+  current connection, is then taken for an earlier connection's: asked again, cleared with a note, or noted "From before
+  the disconnection". The same happens when only some answers of a request record their connection (an Explain, not the
+  record asked with it), or when the comparison runs while the request is still in the session's queue.
+- **Seen in**: item 527, 2026-12-21 (358a6192): keyed by the connection it was asked on, Bottlenecks' explained second
+  clicked while the service was away would have been asked twice on the next connection (prevented before the commit).
+  The same rule was in Advice and Compare (6f97e249). The review of the item (527-correctness-2, 527-robustness-2) found
+  two more paths of the explained second: a second past the raw retention asks its record alone, whose answer did not
+  record the connection, so its minute's means were read twice; and when the first status refresh of the next connection
+  timed out, the session held the kept requests while the window, connected, asked the second again, and the service
+  read the record twice (the session replaces only an Explain not sent yet).
+- **Search**: every state of `crates/perfy/src/ui` that keeps `Model::connected_at` with a request (`rg -n
+  "connected_at" crates/perfy/src/ui`); whether that request can be sent while the service is not connected (no
+  `is_connected()` before `app.send`); whether every answer of the request records the connection, and whether a new
+  connection asks again while the request is still in flight.
+- **Prevention**: record the connection an answer came over when it is taken (`TimelineCache::accept`,
+  `TimelineState::accept_explain`, `accept_record`, `accept_record_means`, `AdviceState::accept`, `CompareState::accept`
+  take `Model::connected_at`); ask nothing again on a new connection while a request of the same thing is in flight
+  (`TimelineState::stale_second`); or send nothing while the service is not connected.
+- **Regression test**: `ui_timeline` `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`,
+  `a_second_past_the_retention_clicked_while_the_service_is_away_is_read_once_in_both_themes`,
+  `a_second_clicked_while_away_is_asked_once_after_a_busy_reconnection_in_both_themes`; `ui_advice`
+  `advice_asked_while_the_service_is_away_is_shown_once_connected_in_both_themes`; `ui_compare`
+  `a_comparison_asked_while_the_service_is_away_has_no_disconnection_note_in_both_themes` (each failed before its fix);
+  `perfy` `timeline::tests::the_second_explained_is_stale_after_a_refresh_or_on_another_connection`,
+  `timeline::scores::tests::an_answer_to_the_record_counts_the_second_as_asked_on_its_connection`,
+  `advice::tests::an_answer_belongs_to_the_connection_it_came_over`,
+  `compare::tests::a_result_belongs_to_the_connection_its_answer_came_over`.
+- **Instances**:
+  - 2026-12-21 (item 527, 358a6192): Bottlenecks' explained second (prevented).
+  - 2026-12-21 (item 527, 6f97e249): Advice, opened while the service was away or asked by Compare for its anchors: the
+    answer was cleared with "The advice from before the reconnection was cleared; it is loaded again" and asked again
+    (fixed). Compare: a comparison asked while away read "From before the disconnection" (fixed).
+  - 2026-12-21 (item 527, 2e187685): the explained second's record past the raw retention, read twice on the next
+    connection; a second clicked while away and asked again while the session held its queue after a busy reconnection,
+    its record read twice (fixed).
+  - Checked and left: the Timeline cache, the score lanes, the overview, Sessions, the store span (`ask_span`), Health,
+    Now's records and the settings send nothing while the service is not connected.
+
+### BC-3432 A decision taken from a default before the value it needs is known, and not taken again once it is
+
+- **Class**: a page decides from a value the window asks of the service (a setting) and takes its default while the
+  value is not known: before the first answer, after a connection clears it to ask it again, or after a failed request.
+  The outcome is kept (a request not sent, a view chosen, a key recorded), and nothing decides again when the value
+  arrives, so a PC set otherwise keeps the default's outcome.
+- **Seen in**: the review of item 527, 2026-12-21 (527-correctness-1, 527-robustness-1): a new connection while
+  Bottlenecks was shown asked the explained second again in the first frame, which `Model::apply` had left without
+  settings; with the default 30 days, a second 40 days old under "Keep everything" read "No second-by-second detail is
+  stored for this second", unasked, until another selection or "Refresh". A click on the lanes kept from before made the
+  same decision between a connection and its settings answer (seconds while the service is busy), and after a failed
+  settings request.
+- **Search**: every reader of a value that `Model::apply` clears at each connection or that starts unknown (`rg -n
+  "model\.(settings|history_span|records|health)" crates/perfy/src/ui`, `raw_days(`): does it draw from the value in
+  each frame, or decide once and keep the outcome?
+- **Prevention**: decide once the value is known: wait for it (`timeline::show` asks the explained second again only
+  once `Model::settings` holds the connection's answer); where the decision cannot wait, take the default only from a
+  source that does not serve the value (`Unsupported`) and otherwise let the service decide (`timeline::explain_cutoff`:
+  no cutoff, the service answers "no stored data" for a second it does not hold).
+- **Regression test**: `ui_timeline` `a_new_connection_on_bottlenecks_asks_an_old_second_kept_forever_in_both_themes`,
+  `a_new_connection_on_bottlenecks_leaves_a_second_past_the_retention_unasked_in_both_themes`,
+  `a_second_clicked_before_the_settings_of_a_connection_are_known_is_asked_in_both_themes`; `perfy`
+  `timeline::tests::the_explain_cutoff_waits_for_the_settings_of_the_connection` (each failed before its fix).
+- **Instances**:
+  - 2026-12-21 (item 527, 2e187685): Bottlenecks' explained second asked again on a new connection (fixed: once the
+    settings are known); a second selected before the settings of a connection are known or after their request failed
+    (fixed: asked of the service).
+  - Checked and left: About's Retention row, the History size card, Advice's history line, the Health section, Now's
+    records and `Model::recording_stopped` draw from the value in each frame; `ask_settings` and `ask_span` ask while it
+    is unknown; the History size card's shortening asks for confirmation without the store's span
+    (`recording::deletes_something`), the safe side, at each choice. The Explain panel's expired sentence, drawn in each
+    frame, names the default 30 days while the settings are unknown or failed (display only; an instance of BC-3260,
+    next step 556).
+
+### BC-3433 A shown answer replaced by its loading state while the same thing is asked again
+
+- **Class**: a view asked again for what it shows ("Refresh", F5, a new connection) replaces the answer on screen with
+  its loading state until the new answer comes. The widgets of the answer leave the screen meanwhile: egui drops the
+  keyboard focus of a widget not drawn in a frame, and under a busy service the answer gives way to "Loading" for
+  seconds, then to an error if the request times out.
+- **Seen in**: the review of item 527, 2026-12-21 (527-robustness-3, 527-tests-4): asking Bottlenecks' explained second
+  again set the Explain panel to "Explaining", so "Refresh", F5 and a new connection took the fold "How Perfy decided"
+  off the panel until the answer, and with it the focus of a keyboard or screen-reader user on the fold; the lanes on
+  the same page keep their answer ("Updating").
+- **Search**: each state that asks again what it shows (`rg -n "fn refresh|take_page_refresh|refreshes\(\)|connected_at"
+  crates/perfy/src/ui/pages`) and what its view draws while the new request is in flight: the answer kept, or a loading
+  line?
+- **Prevention**: keep the answer drawn while the same thing is asked again and replace it when the new answer or error
+  comes (`timeline::Asking::Again`; the Timeline cache's stale answer, "Updating"); a loading line only for something
+  not shown yet.
+- **Regression test**: `ui_timeline` `the_answer_stays_shown_while_the_second_is_asked_again_in_both_themes`,
+  `f5_leaves_the_keyboard_focus_on_the_trace_fold_in_both_themes` (both failed before the fix); `perfy`
+  `timeline::tests::an_explain_asked_again_and_replaced_unsent_is_asked_again` (a kept answer whose request is replaced
+  unsent gives way to "Explaining", so that it is asked again, BC-2963).
+- **Instances**:
+  - 2026-12-21 (item 527, 2e187685): Bottlenecks' Explain panel (fixed).
+  - Open (next step 555): Sessions & events' open session: "Refresh" and F5 clear its episodes and
+    energy (`SessionsState::refresh`), which read "Loading the episodes from the service" and "Energy (estimated):
+    loading" until the answer; the lines hold no widget that takes the focus.
+  - Checked and left: Bottlenecks' lanes and Measurements' lanes item (the Timeline cache keeps a stale answer,
+    "Updating"); Measurements' charts (each answer stays until the new one replaces it); Advice (a background refresh
+    keeps the answer; a reconnection clears it on purpose, with a note, as an answer of another connection); Compare (a
+    result stays with its request); Health and Now's records (cleared at each connection on purpose: another
+    connection's service and store).
 
 ### BC-3434 A path argument joined part by part to a root, so an absolute path with a drive becomes drive-relative
 
