@@ -23,10 +23,11 @@
 //!   local time (LUI-41; `Explain` explains a
 //!   second; episodes have no id). A click on the lanes selects and explains a second; with the lanes focused,
 //!   Left and Right move to the previous or next run, Shift+Left and Shift+Right to the previous or next
-//!   episode (the panel follows), Enter explains the cursor's second and End ("Now") returns to now. A second older than the raw retention
-//!   the service's settings give ([`raw_days`], [`raw_cutoff`]: 1, 7 or 30 days, or forever) is not asked, and one
-//!   the collector holds no raw data for shows the same sentence ([`raw_expired_text`]) with its label, episode
-//!   and session.
+//!   episode (the panel follows), Enter explains the cursor's second and End ("Now") returns to now. "Refresh", F5
+//!   and a new connection ask the second explained again, without selecting it (`ask_second`, item 527). A second
+//!   older than the raw retention the service's settings give ([`raw_days`], [`raw_cutoff`]: 1, 7 or 30 days, or
+//!   forever) is not asked, and one the collector holds no raw data for shows the same sentence
+//!   ([`raw_expired_text`]) with its label, episode and session.
 //! - Under the lanes: the visible period's shares and the events. DEC-139: no Runs, Episodes or Sessions lists; a
 //!   click on a lane (or Enter, Left and Right) explains the run, the episode and the session under it in the
 //!   Explain panel, which is the lanes' text equivalent and links to Sessions & events.
@@ -536,6 +537,17 @@ impl ExplainView {
     }
 }
 
+/// The second explained and when it was asked (item 527): the count of "Refresh" and F5 on either page
+/// (`HistoryState::refreshes`) and the connection (`Model::connected_at`) it was asked on, or its Explain answered
+/// over. Another count or another connection asks its Explain and its record again ([`ask_second`]), as the score
+/// lanes are keyed (item 310, BC-221).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Explained {
+    at: Timestamp,
+    refresh: u64,
+    connection: Option<Timestamp>,
+}
+
 /// The Timeline page's state. The range, "Follow live", "Back" and the selected second are the time context it
 /// shares with Measurements (`HistoryState`, item 297); its answers are the window's Timeline cache's ([`cache`]).
 #[derive(Debug, Clone, Default)]
@@ -560,8 +572,9 @@ pub struct TimelineState {
     /// The tessellation of the lanes of `built`, kept under the same key and the plot's geometry (item 312).
     drawn: lanes::KeptDrawing<BuiltKey>,
     /// The second last explained (asked, or found past the raw retention), whatever its answer: the selected second
-    /// of the shared time context is explained when it is another (item 297).
-    explained: Option<Timestamp>,
+    /// of the shared time context is explained when it is another (item 297), and the second is asked again after
+    /// "Refresh", F5 or a new connection (item 527).
+    explained: Option<Explained>,
     explain_pending: Option<(u64, Timestamp)>,
     pub explain: Option<ExplainView>,
     /// The stored record of the explained second (item 282).
@@ -592,12 +605,18 @@ impl TimelineState {
 }
 
 impl TimelineState {
-    /// Takes the answer to the latest Explain request; others are ignored. "No stored data" from the collector is
-    /// the raw-expired case; "process rows not read" a stored second whose process list it could not read.
+    /// Takes the answer to the latest Explain request, which came over `connection` (`Model::connected_at`); others are
+    /// ignored. "No stored data" from the collector is the raw-expired case; "process rows not read" a stored second
+    /// whose process list it could not read.
+    ///
+    /// Item 527: the second explained counts as asked on `connection`, so that a request the session sent on a later
+    /// connection than the one it was made on (made while the service was away, or queued while the connection
+    /// changed) is not asked again on it.
     pub fn accept_explain(
         &mut self,
         request: u64,
         result: Result<ExplainReply, SourceError>,
+        connection: Option<Timestamp>,
     ) -> bool {
         let Some((id, at)) = self.explain_pending else {
             return false;
@@ -606,6 +625,9 @@ impl TimelineState {
             return false;
         }
         self.explain_pending = None;
+        if let Some(e) = self.explained.as_mut().filter(|e| e.at == at) {
+            e.connection = connection;
+        }
         self.explain = Some(match result {
             Ok(r) => ExplainView::Answer(r),
             Err(e) if e.kind == ErrorKind::Server && e.detail.contains("no stored data") => {
@@ -637,6 +659,14 @@ impl TimelineState {
             Some(ExplainView::Pending(at)) if self.explain_pending.is_none() => Some(at),
             _ => None,
         }
+    }
+
+    /// The second explained when "Refresh" or F5 (the count `refresh`) or a new connection (`connection`) came since
+    /// it was asked: its Explain and its record are asked again (item 527).
+    fn stale_second(&self, refresh: u64, connection: Option<Timestamp>) -> Option<Timestamp> {
+        self.explained
+            .filter(|e| (e.refresh, e.connection) != (refresh, connection))
+            .map(|e| e.at)
     }
 
     /// The strip size in effect for a range `len_us` long ([`strip_size`]).
@@ -676,12 +706,23 @@ fn whole_second(at: Timestamp) -> Timestamp {
     Timestamp::from_micros(at.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
 }
 
-/// Selects `at` (floored to its second) on both pages (item 297) and explains it, unless its raw data has expired;
-/// asks its stored record too (its minute's means past the raw retention, item 282).
+/// Selects `at` (floored to its second) on both pages (item 297) and explains it ([`ask_second`]).
 fn explain(app: &mut App, at: Timestamp) {
     let at = whole_second(at);
     app.history.select_second(at);
-    app.timeline.explained = Some(at);
+    ask_second(app, at);
+}
+
+/// Explains `at`, unless its raw data has expired, and asks its stored record (its minute's means past the raw
+/// retention, item 282), without selecting it: after a selection ([`explain`]), and again after "Refresh", F5 or a
+/// new connection (item 527), which leave the selected second and Measurements' cursor where they are. The count of
+/// "Refresh" and the connection it is asked on are kept with the second ([`Explained`]).
+fn ask_second(app: &mut App, at: Timestamp) {
+    app.timeline.explained = Some(Explained {
+        at,
+        refresh: app.history.refreshes(),
+        connection: app.model.connected_at,
+    });
     let cutoff = raw_cutoff(app.clock.now_utc(), raw_days(app.model.settings.as_ref()));
     if cutoff.is_some_and(|c| at < c) {
         app.timeline.explain_pending = None;
@@ -2399,9 +2440,19 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         && let Some(at) = app.history.selected_second().map(whole_second)
         && reply.from <= at
         && at < reply.to
-        && app.timeline.explained != Some(at)
+        && app.timeline.explained.map(|e| e.at) != Some(at)
     {
         explain(app, at);
+    }
+    // Item 527 (BC-221, BC-3392): "Refresh" or F5 on either page and a new connection ask the second explained again,
+    // its Explain and its record, once, without selecting it (Measurements' cursor stays where it is). Before, a failed
+    // Explain read "The explanation could not be made" until another second was selected.
+    if app.model.is_connected()
+        && let Some(at) = app
+            .timeline
+            .stale_second(app.history.refreshes(), app.model.connected_at)
+    {
+        ask_second(app, at);
     }
     for (i, n) in reply.notes.iter().enumerate() {
         widgets::named_value(
@@ -4784,13 +4835,14 @@ mod tests {
             explain_pending: Some((5, t(10))),
             ..TimelineState::default()
         };
-        assert!(!s.accept_explain(4, Err(SourceError::new(ErrorKind::Server, "x"))));
+        assert!(!s.accept_explain(4, Err(SourceError::new(ErrorKind::Server, "x")), None));
         assert!(s.accept_explain(
             5,
             Err(SourceError::new(
                 ErrorKind::Server,
                 "server error BadRequest: no stored data at 2026-08-01T00:00:00Z (raw data is kept 30 days)"
-            ))
+            )),
+            None
         ));
         assert_eq!(s.explain, Some(ExplainView::Expired(t(10))));
     }
@@ -4804,7 +4856,7 @@ mod tests {
                 explain_pending: Some((5, t(10))),
                 ..TimelineState::default()
             };
-            assert!(s.accept_explain(5, Err(SourceError::new(ErrorKind::Server, detail))));
+            assert!(s.accept_explain(5, Err(SourceError::new(ErrorKind::Server, detail)), None));
             s.explain
         };
         let detail = "process rows not read at 2026-10-04T04:01:40Z: the process block of 2026-10-04T04:00:00Z \
@@ -4822,6 +4874,38 @@ mod tests {
             )
         );
     }
+
+    /// Item 527: the second explained is asked again after "Refresh" or F5 and on another connection than the one it
+    /// was asked on; an Explain answered over a later connection (asked while the service was away) counts as asked
+    /// on it.
+    #[test]
+    fn the_second_explained_is_stale_after_a_refresh_or_on_another_connection() {
+        let (first, second) = (Some(t(1)), Some(t(2)));
+        let mut s = TimelineState {
+            explained: Some(Explained {
+                at: t(10),
+                refresh: 3,
+                connection: None,
+            }),
+            explain_pending: Some((5, t(10))),
+            ..TimelineState::default()
+        };
+        let stale = |s: &TimelineState| {
+            [
+                s.stale_second(3, first),
+                s.stale_second(4, first),
+                s.stale_second(3, second),
+            ]
+        };
+        assert_eq!(stale(&s), [Some(t(10)); 3], "asked while away");
+        assert!(s.accept_explain(5, Err(SourceError::new(ErrorKind::Server, "x")), first));
+        assert_eq!(
+            stale(&s),
+            [None, Some(t(10)), Some(t(10))],
+            "answered over the first connection"
+        );
+    }
+
     /// What the collector does to a range before it checks the limit (`timeline_wire::timeline`): `from` is floored
     /// and `to` ceiled to whole units (seconds or minutes), and the widened range must not exceed the limit.
     fn collector_accepts(range: (Timestamp, Timestamp), per: TimelinePer) -> bool {

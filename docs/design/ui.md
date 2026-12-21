@@ -1326,8 +1326,19 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Measurements ("What limited this?", or a click on its lanes item, item 298) is selected on the lanes and explained
   when Bottlenecks shows it and its lanes
   hold it, once per second (compared with the second last asked, not with the answer's own); the pointer on
-  Measurements' charts selects nothing (E2 of the item's review). Over protocol 2 the page shows the "older service"
-  sentence. Not yet: opening Compare
+  Measurements' charts selects nothing (E2 of the item's review). "Refresh" or F5 on either page and a new connection
+  ask the second explained again, its Explain and its stored record, the next time Bottlenecks is drawn and once
+  (item 527, BC-221, BC-3392: before, a failed Explain read "The explanation could not be made" until another second
+  was selected): the second keeps the count of "Refresh" and the connection it was asked on (or its Explain answered
+  over: a second clicked while the service was away is asked once on the next connection), and is asked without
+  being selected again, so that the selected second and Measurements' cursor stay where they are; a second selected
+  after the refresh is asked once, by its selection. Tests: `ui_timeline`
+  `refresh_and_f5_ask_a_refused_explain_and_record_again_in_both_themes`,
+  `a_new_connection_asks_a_refused_explain_and_record_again_in_both_themes`,
+  `asking_the_second_explained_again_moves_neither_it_nor_measurements_cursor_in_both_themes`,
+  `a_second_selected_before_the_timeline_answer_is_asked_once_in_both_themes`,
+  `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`. Over protocol 2 the page shows the
+  "older service" sentence. Not yet: opening Compare
   from a segment (the per-resource S̃ bars are in the Explain panel, item 282).
 - Details on click (DEC-139, TL-NO-LISTS): the page has no Runs, Episodes or Sessions list under the lanes (the full
   lists are on Sessions & events). A click or Enter on the lanes, or a Left, Right or Shift step, explains the second

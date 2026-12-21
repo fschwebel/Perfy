@@ -391,6 +391,14 @@ struct Labelled {
     /// The Timeline reply moved to end a minute before the range asked ends, as the service answers the range it is
     /// asked; otherwise the fixture's own range.
     anchored: bool,
+    /// While set, the service refuses Explain and the record of a second ([`store_refusal`], item 527); cleared, it
+    /// answers them again.
+    refusing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The refusal of a service that cannot read its store, while [`Labelled::refusing`] is set.
+fn store_refusal() -> SourceError {
+    SourceError::new(ErrorKind::Server, "Internal: the store could not be read")
 }
 
 impl Labelled {
@@ -425,9 +433,14 @@ impl Labelled {
                 drives: Vec::new(),
                 score_error: None,
                 anchored: false,
+                refusing: Arc::default(),
             },
             asked,
         )
+    }
+
+    fn is_refusing(&self) -> bool {
+        self.refusing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn not_gone(&self) -> Result<(), SourceError> {
@@ -546,6 +559,9 @@ impl DataSource for Labelled {
                 series,
             });
         }
+        if self.is_refusing() {
+            return Err(store_refusal());
+        }
         // A second without a raw record but with a minute's means: the store answers from the minute tier.
         let raw = self.records.get(&q.from.micros());
         let minute = self
@@ -648,6 +664,9 @@ impl DataSource for Labelled {
     fn explain(&mut self, at: Timestamp) -> Result<ExplainReply, SourceError> {
         self.older()?;
         self.asked.lock().expect("lock").explains.push(at);
+        if self.is_refusing() {
+            return Err(store_refusal());
+        }
         match &self.explain_error {
             Some(e) => Err(e.clone()),
             None => Ok(ExplainReply {
@@ -3686,9 +3705,20 @@ fn clocked(
     source: Labelled,
     look: Look,
 ) -> (Harness<'static, App>, Arc<perfy_model::time::ManualClock>) {
+    clocked_feed(
+        Box::new(perfy::ui::source::session::InlineFeed::new(source)),
+        look,
+    )
+}
+
+/// A harness over `feed` in `look` whose clock the test moves, from the trace's last tick.
+fn clocked_feed(
+    feed: Box<dyn perfy::ui::source::session::Feed>,
+    look: Look,
+) -> (Harness<'static, App>, Arc<perfy_model::time::ManualClock>) {
     let clock = Arc::new(perfy_model::time::ManualClock::new(last_tick(&trace())));
     let app = App::new(perfy::ui::app::AppConfig {
-        feed: Box::new(perfy::ui::source::session::InlineFeed::new(source)),
+        feed,
         clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
         zone: zone(),
         prefs_store: None,
@@ -4240,6 +4270,13 @@ fn gpu_source(look: Look) -> Harness<'static, App> {
 
 /// [`gpu_source`] with what the collector was asked.
 fn gpu_source_asked(look: Look) -> (Harness<'static, App>, Arc<Mutex<Asked>>) {
+    let (source, asked) = gpu_labelled();
+    (timeline_harness(source, look), asked)
+}
+
+/// The source of [`gpu_source`]: the `seconds` runs with the limited one on the GPU, and the record of each of its
+/// seconds.
+fn gpu_labelled() -> (Labelled, Arc<Mutex<Asked>>) {
     let mut reply = seconds();
     reply.runs[2].limiter = Some(name("GPU 1002:7550"));
     reply.runs[2].workload = Some(2);
@@ -4248,7 +4285,7 @@ fn gpu_source_asked(look: Look) -> (Harness<'static, App>, Arc<Mutex<Asked>>) {
     for s in 64..180 {
         source.records.insert(t(s).micros(), gpu_second());
     }
-    (timeline_harness(source, look), asked)
+    (source, asked)
 }
 
 /// Explains the second `s` of the fixtures, as "What limited this?" does.
@@ -5026,6 +5063,370 @@ fn the_workload_filter_keeps_the_wait_of_a_refused_score_range_in_both_themes() 
             status.starts_with("The saturation scores of the range could not be loaded"),
             "{status}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Item 527 (BC-221, BC-3392): "Refresh", F5 and a new connection ask the second explained again.
+
+/// A window on Bottlenecks over the source of [`gpu_source`] whose service refused the Explain and the record of the
+/// second clicked on the lanes.
+struct Refused {
+    h: Harness<'static, App>,
+    asked: Arc<Mutex<Asked>>,
+    /// Cleared, the service answers Explain and the record again.
+    refusing: Arc<std::sync::atomic::AtomicBool>,
+    /// The window's clock, which the test moves.
+    clock: Arc<perfy_model::time::ManualClock>,
+    /// The second explained.
+    at: Timestamp,
+    /// The requests of one record of a second (one per 64 series).
+    per_record: usize,
+}
+
+impl Refused {
+    /// The service answers Explain and the record of a second again.
+    fn answer(&self) {
+        self.refusing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The seconds the service was asked to explain.
+    fn explains(&self) -> Vec<Timestamp> {
+        self.asked.lock().expect("lock").explains.clone()
+    }
+
+    /// The records of the second explained the service was asked, in whole records.
+    fn records(&self) -> usize {
+        let parts = self
+            .asked
+            .lock()
+            .expect("lock")
+            .label_queries
+            .iter()
+            .filter(|q| q.px == 1 && q.from == self.at)
+            .count();
+        parts / self.per_record.max(1)
+    }
+}
+
+/// [`Refused`] in `look`, the second explained refused once of each.
+fn refused(look: Look) -> Refused {
+    let (source, asked) = gpu_labelled();
+    let refusing = Arc::clone(&source.refusing);
+    refusing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut h, clock) = clocked(source, look);
+    open(&mut h, "Bottlenecks");
+    click_lanes(&mut h);
+    let at = asked
+        .lock()
+        .expect("lock")
+        .explains
+        .last()
+        .copied()
+        .expect("the second clicked");
+    let per_record = asked
+        .lock()
+        .expect("lock")
+        .label_queries
+        .iter()
+        .filter(|q| q.px == 1 && q.from == at)
+        .count();
+    assert!(per_record > 0, "its record is asked");
+    assert_eq!(
+        value_of(&h, "Explain status"),
+        "The explanation could not be made: Internal: the store could not be read"
+    );
+    assert_eq!(
+        value_of(&h, "Explain scores status"),
+        "The saturation scores of this second could not be read: Internal: the store could not be read"
+    );
+    Refused {
+        h,
+        asked,
+        refusing,
+        clock,
+        at,
+        per_record,
+    }
+}
+
+/// Asserts that the Explain panel of `h` shows its second's answers, the classifier's trace and the score rows, and no
+/// failure.
+fn assert_explained(h: &Harness<'static, App>) {
+    assert!(
+        !has_value(h, "Explain status"),
+        "{}",
+        value_of(h, "Explain status")
+    );
+    assert!(
+        !has_value(h, "Explain scores status"),
+        "{}",
+        value_of(h, "Explain scores status")
+    );
+    assert!(
+        h.query_by_label(perfy::ui::pages::timeline::TRACE_FOLD)
+            .is_some(),
+        "the classifier's trace"
+    );
+    assert!(!score_rows(h).is_empty(), "the score rows");
+}
+
+/// "Reconnect" on About: the window connects to the service again.
+fn reconnect(h: &mut Harness<'static, App>) {
+    open(h, "About");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
+        .scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
+        .click();
+    h.run_steps(4);
+}
+
+/// Item 527 (BC-221, BC-3392): "Refresh" and F5 ask the second explained again, its Explain and its record, once, and
+/// the panel shows their answers; the refusals are not asked again at every frame meanwhile. Before, the refusals
+/// stayed ("The explanation could not be made") until another second was selected. In both themes.
+#[test]
+fn refresh_and_f5_ask_a_refused_explain_and_record_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for f5 in [false, true] {
+            let mut r = refused(look);
+            r.h.run_steps(6);
+            assert_eq!(
+                (r.explains().len(), r.records()),
+                (1, 1),
+                "not at every frame"
+            );
+            r.answer();
+            if f5 {
+                r.h.key_press(egui::Key::F5);
+            } else {
+                r.h.get_by_label("Refresh").click();
+            }
+            r.h.run_steps(4);
+            assert_eq!(r.explains(), vec![r.at, r.at], "f5 {f5}: asked again");
+            assert_eq!(r.records(), 2, "f5 {f5}: the record asked again");
+            assert_explained(&r.h);
+            assert_eq!(value_of(&r.h, "Explain heading"), profile(look).time(r.at));
+            r.h.run_steps(6);
+            assert_eq!((r.explains().len(), r.records()), (2, 2), "f5 {f5}: once");
+        }
+    }
+}
+
+/// Item 527 (BC-221, BC-3392): a new connection asks the second explained again, its Explain and its record, the next
+/// time Bottlenecks is drawn: not while About is shown, at once when Bottlenecks is opened again, and once. In both
+/// themes.
+#[test]
+fn a_new_connection_asks_a_refused_explain_and_record_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut r = refused(look);
+        r.answer();
+        // Another connection, a second later on the window's clock.
+        r.clock.advance_micros(1_000_000);
+        reconnect(&mut r.h);
+        assert_eq!(
+            (r.explains().len(), r.records()),
+            (1, 1),
+            "asked on Bottlenecks only"
+        );
+        open(&mut r.h, "Bottlenecks");
+        r.h.run_steps(4);
+        assert_eq!(r.explains(), vec![r.at, r.at], "asked again");
+        assert_eq!(r.records(), 2, "the record asked again");
+        assert_explained(&r.h);
+        r.h.run_steps(6);
+        assert_eq!((r.explains().len(), r.records()), (2, 2), "once");
+    }
+}
+
+/// Item 527: asking the second explained again moves neither it nor Measurements' cursor. The pointer moved the cursor
+/// on a chart of Measurements; "Refresh" on Bottlenecks then asks the second explained, which stays selected on the
+/// lanes and in the panel, and Measurements' readout keeps the second the pointer left. Asked through a selection,
+/// the second would have placed Measurements' cursor on it again. In both themes.
+#[test]
+fn asking_the_second_explained_again_moves_neither_it_nor_measurements_cursor_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(recent());
+        let refusing = Arc::clone(&source.refusing);
+        refusing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let explains = || asked.lock().expect("lock").explains.clone();
+        let at = explains().last().copied().expect("a second");
+        let second = profile(look).time(at);
+        assert!(value_of(&h, "Explain status").starts_with("The explanation could not be made"));
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        // About four minutes before the end of the 15 minutes, a minute before the second explained.
+        let plot = history_plot_frames(&h)[0];
+        h.event(egui::Event::PointerMoved(egui::pos2(
+            plot.left() + plot.width() * 0.73,
+            plot.center().y,
+        )));
+        h.run_steps(3);
+        let pointed = value_of(&h, "Measurements cursor");
+        assert_ne!(pointed, format!("Cursor: {second}"));
+        open(&mut h, "Bottlenecks");
+        refusing.store(false, std::sync::atomic::Ordering::SeqCst);
+        h.get_by_label("Refresh").click();
+        h.run_steps(4);
+        assert_eq!(
+            explains(),
+            vec![at, at],
+            "the second explained, asked again"
+        );
+        assert!(!has_value(&h, "Explain status"), "answered");
+        assert_eq!(value_of(&h, "Explain heading"), second);
+        assert!(
+            value_of(&h, "Bottlenecks lanes").starts_with(&second),
+            "still selected on the lanes"
+        );
+        open(&mut h, "Measurements");
+        measurements_answered(&mut h);
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            pointed,
+            "{look:?}: the second the pointer left"
+        );
+    }
+}
+
+/// A feed over the real session that logs the seconds of the Explain commands the window sends, and whose rounds run
+/// only while `open` is set: meanwhile the commands wait in the session's queue and nothing is answered, as while it
+/// serves a long request.
+struct Logged {
+    feed: perfy::ui::source::session::InlineFeed<Labelled>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+    explains: Arc<Mutex<Vec<Timestamp>>>,
+}
+
+impl perfy::ui::source::session::Feed for Logged {
+    fn send(&mut self, command: perfy::ui::source::Command) {
+        if let perfy::ui::source::Command::Explain { at, .. } = &command {
+            self.explains.lock().expect("lock").push(*at);
+        }
+        self.feed.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<perfy::ui::source::Event> {
+        if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            self.feed.poll()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// A window over [`Logged`] and the `recent` runs, on a clock the test moves, on Measurements with its cursor placed
+/// on the second explained on Bottlenecks ("Show in Measurements").
+struct Logging {
+    h: Harness<'static, App>,
+    clock: Arc<perfy_model::time::ManualClock>,
+    /// The switch of the session's rounds.
+    rounds: Arc<std::sync::atomic::AtomicBool>,
+    /// The seconds of the Explain commands sent.
+    sent: Arc<Mutex<Vec<Timestamp>>>,
+    /// The second explained.
+    at: Timestamp,
+}
+
+/// [`Logging`] in `look`.
+fn logging(look: Look) -> Logging {
+    let (source, _) = Labelled::new(recent());
+    let rounds = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sent: Arc<Mutex<Vec<Timestamp>>> = Arc::default();
+    let feed = Logged {
+        feed: perfy::ui::source::session::InlineFeed::new(source),
+        open: Arc::clone(&rounds),
+        explains: Arc::clone(&sent),
+    };
+    let (mut h, clock) = clocked_feed(Box::new(feed), look);
+    open(&mut h, "Bottlenecks");
+    click_lanes(&mut h);
+    let at = sent
+        .lock()
+        .expect("lock")
+        .last()
+        .copied()
+        .expect("the second clicked");
+    // Through AccessKit, so that no pointer rests on a plot of Measurements once the page switches.
+    h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+        .click_accesskit();
+    h.run();
+    measurements_answered(&mut h);
+    Logging {
+        h,
+        clock,
+        rounds,
+        sent,
+        at,
+    }
+}
+
+/// Item 527: a second selected after "Refresh" or a new connection, before the Timeline answer they ask again has come,
+/// is asked once, by its selection. The session is held from the trigger until after the selection, so that the
+/// Timeline answer comes after it: "What limited this?" selects and explains the second, Bottlenecks shows the
+/// Timeline answer when it comes, and the window sends no other Explain. In both themes.
+#[test]
+fn a_second_selected_before_the_timeline_answer_is_asked_once_in_both_themes() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for look in [DARK, LIGHT] {
+        for reconnecting in [false, true] {
+            let mut w = logging(look);
+            if reconnecting {
+                w.clock.advance_micros(1_000_000);
+                reconnect(&mut w.h);
+                w.rounds.store(false, SeqCst);
+                // As "What limited this?" does, on Measurements, which the window has not drawn on the new
+                // connection.
+                perfy::ui::pages::timeline::open_second(w.h.state_mut(), w.at);
+            } else {
+                w.rounds.store(false, SeqCst);
+                w.h.get_by_label("Refresh").click();
+                w.h.run();
+                w.h.get_by_label("What limited this?").click();
+            }
+            w.h.run_steps(3);
+            assert_eq!(w.h.state().page, perfy::ui::app::Page::Timeline);
+            assert_eq!(value_of(&w.h, "Explain status"), "Explaining");
+            w.rounds.store(true, SeqCst);
+            w.h.run_steps(6);
+            assert!(
+                !has_value(&w.h, "Explain status"),
+                "reconnecting {reconnecting}: answered"
+            );
+            assert_eq!(
+                *w.sent.lock().expect("lock"),
+                vec![w.at, w.at],
+                "reconnecting {reconnecting}: the click on the lanes and the selection"
+            );
+        }
+    }
+}
+
+/// Item 527: a second clicked while the service is away is asked once the window is connected again: the session sends
+/// the request it kept on the new connection, and the answer, which came over that connection, is not asked again.
+/// Recorded on the connection it was made on, the second would have been asked twice. In both themes.
+#[test]
+fn a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let gone = Arc::clone(&source.gone);
+        let mut h = timeline_harness(source, look);
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        h.run();
+        assert!(has_value(&h, "Bottlenecks note"), "the service is away");
+        click_lanes(&mut h);
+        let explains = || asked.lock().expect("lock").explains.clone();
+        assert!(explains().is_empty(), "kept by the session");
+        assert_eq!(value_of(&h, "Explain status"), "Explaining");
+        gone.store(false, std::sync::atomic::Ordering::SeqCst);
+        h.get_by_label("Reconnect now").click();
+        h.run_steps(6);
+        assert!(!has_value(&h, "Bottlenecks note"), "connected again");
+        assert_eq!(explains().len(), 1, "{:?}", explains());
+        assert!(!has_value(&h, "Explain status"), "answered");
     }
 }
 

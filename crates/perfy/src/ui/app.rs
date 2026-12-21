@@ -810,7 +810,8 @@ impl App {
                         .accept(request, result, self.model.connected_at);
                 }
                 Some(Event::Explain { request, result }) => {
-                    self.timeline.accept_explain(request, result);
+                    self.timeline
+                        .accept_explain(request, result, self.model.connected_at);
                 }
                 Some(Event::Sessions { request, result }) => {
                     self.sessions.accept(request, result);
