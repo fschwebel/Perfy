@@ -884,7 +884,7 @@ pub fn oversize(path: &Path, update: &str, bytes: usize) {
     assert_eq!(mode("WAL"), "wal");
 }
 
-/// Item 518 (BC-3425): runs `update` on the store at `path` while the definition of `table` has `strict` replaced by
+/// Item 518 (BC-3426): runs `update` on the store at `path` while the definition of `table` has `strict` replaced by
 /// `loose` and is not STRICT, so that the update can store what only a damaged file holds (a value of another type,
 /// NULL in a NOT NULL column: one flipped bit of a value's serial type); the definition is restored afterwards, so
 /// that `db::open` accepts the file again. The store's other connections must be closed. Returns the rows changed.

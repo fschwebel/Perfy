@@ -105,8 +105,8 @@ pub fn holds_sealed_rows(
 /// row no longer exists (already moved). Only a blob is copied, and only up to its origin's cap
 /// ([`Origin::max_blob`]): a longer blob would be read whole by the copy, which every read of it refuses (item 518,
 /// BC-3327, BC-3425), and a value that is no blob (NULL, or another type in a damaged file) cannot be stored in the
-/// quarantine's `data BLOB NOT NULL`, so the move of such a row failed. The quarantine row keeps an empty blob in their
-/// place, and its reason, which the read's refusal gave, names the cap or the value that is no blob.
+/// quarantine's `data BLOB NOT NULL`, so the move of such a row failed (BC-3426). The quarantine row keeps an empty
+/// blob in their place, and its reason, which the read's refusal gave, names the cap or the value that is no blob.
 pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<i64>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let table = row.origin.table();
@@ -157,7 +157,7 @@ mod tests {
     use perfy_model::frame::{GroupId, SampleFlags};
     use perfy_testkit::TestDir;
 
-    /// Item 518 (BC-3425): chunk rows whose value is no blob, which only a damaged file holds (a text after one
+    /// Item 518 (BC-3426): chunk rows whose value is no blob, which only a damaged file holds (a text after one
     /// flipped bit of its serial type, NULL, an integer, a real), are reported by the reader and all moved to
     /// quarantine, each with an empty blob; the reader then reads their blocks with the series' samples invalid and
     /// reports nothing. The quarantine's `data BLOB NOT NULL` refused such a value as it was: the first move failed,
