@@ -7,17 +7,20 @@
 //! strictly increasing in time. The writer passes its open block; a reader without one (another
 //! connection) sees the sealed part only, or rebuilds the writer's open block from the committed stage rows
 //! ([`open_block_from_stage`]). A sealed row that fails to decode is skipped (its block reads as a gap) and
-//! reported, so that the writer can move it to quarantine ([`crate::writer::Writer::quarantine`]).
+//! reported, so that the writer can move it to quarantine ([`crate::writer::Writer::quarantine`]); so is a row
+//! whose blob is longer than its kind's cap (`ticks::MAX_BLOB`, `chunk::MAX_BLOB`), which is refused unread (item
+//! 518, BC-3327).
 //! [`latest`] finds the latest sample of a series without a scan, from the open block or from the
 //! series' committed last tick (`series.last_ts`).
 
+use crate::bytes::DecodeError;
 use crate::catalogue;
-use crate::chunk::{ChunkError, ChunkSample, decode_chunk};
+use crate::chunk::{ChunkError, ChunkSample, chunk_data, decode_chunk};
 use crate::kept_blocks::{DecodedBlocks, KeptColumn, KeptTicks};
 use crate::open_block::{OpenBlock, SeriesInfo};
 use crate::quarantine::{CorruptRow, Origin};
 use crate::seal::{self, BLOCK_DAY_US, block_start};
-use crate::ticks::{TicksError, decode_ticks};
+use crate::ticks::{TicksError, decode_ticks, ticks_data};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -100,18 +103,22 @@ fn point(ts: Timestamp, sample: ChunkSample, resolution: Resolution) -> RawPoint
     }
 }
 
-/// The ticks of one fetched block: the row's bytes, or the kept ticks when the row holds their bytes.
+/// The ticks of one fetched block: the row's bytes, the kept ticks when the row holds their bytes, or why the row's
+/// blob was refused unread (item 518: longer than `ticks::MAX_BLOB`, or no blob).
 enum TicksRow {
     Bytes(Vec<u8>),
     Kept(Arc<KeptTicks>),
+    Refused(DecodeError),
 }
 
-/// The chunk of one fetched block: none (every sample is invalid), the row's id and bytes, or the kept column
-/// when the row holds its bytes.
+/// The chunk of one fetched block: none (every sample is invalid), the row's id and bytes, the kept column when the
+/// row holds its bytes, or the row's id and why its blob was refused unread (item 518: longer than
+/// `chunk::MAX_BLOB`, or no blob).
 enum ChunkRow {
     Missing,
     Bytes(i64, Vec<u8>),
     Kept(KeptColumn),
+    Refused(i64, DecodeError),
 }
 
 /// One sealed block of a series as fetched.
@@ -124,20 +131,14 @@ struct BlockRows {
     chunk: ChunkRow,
 }
 
-/// A blob column of a fetched row (`None` for NULL).
-fn blob<'a>(r: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<&'a [u8]>> {
-    r.get_ref(i)?.as_blob_or_null().map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Blob, Box::new(e))
-    })
-}
-
 /// The ticks of the ticks row `id` of the sealed block that starts at `start`, checked against the row's
-/// `tick_count` (T4-F06); a row that fails is returned as corrupt.
+/// `tick_count` (T4-F06); a row that fails, or whose blob a capped read refused (`blob` is its reason, item 518), is
+/// returned as corrupt.
 pub(crate) fn decode_ticks_row(
     start: i64,
     id: i64,
     tick_count: i64,
-    blob: &[u8],
+    blob: Result<&[u8], &DecodeError>,
 ) -> Result<Vec<Timestamp>, CorruptRow> {
     let corrupt = |reason: String| CorruptRow {
         origin: Origin::RawTicks,
@@ -145,6 +146,7 @@ pub(crate) fn decode_ticks_row(
         ts: Timestamp::from_micros(start),
         reason,
     };
+    let blob = blob.map_err(|e| corrupt(e.to_string()))?;
     let decoded = decode_ticks(blob).map_err(|e: TicksError| corrupt(e.to_string()))?;
     if i64::try_from(decoded.len()).ok() != Some(tick_count) {
         return Err(corrupt(format!(
@@ -157,11 +159,12 @@ pub(crate) fn decode_ticks_row(
 }
 
 /// The samples of the chunk row `id` of the sealed block that starts at `start` and holds `ticks` ticks; a row that
-/// fails to decode or holds another number of samples is returned as corrupt.
+/// fails to decode, holds another number of samples or whose blob a capped read refused (`blob` is its reason, item
+/// 518) is returned as corrupt.
 pub(crate) fn decode_chunk_row(
     start: i64,
     id: i64,
-    blob: &[u8],
+    blob: Result<&[u8], &DecodeError>,
     ticks: usize,
 ) -> Result<Vec<ChunkSample>, CorruptRow> {
     let corrupt = |reason: String| CorruptRow {
@@ -170,6 +173,7 @@ pub(crate) fn decode_chunk_row(
         ts: Timestamp::from_micros(start),
         reason,
     };
+    let blob = blob.map_err(|e| corrupt(e.to_string()))?;
     let samples = decode_chunk(blob).map_err(|e: ChunkError| corrupt(e.to_string()))?;
     if samples.len() != ticks {
         return Err(corrupt(format!(
@@ -194,11 +198,16 @@ fn decode_block(
 ) -> Result<(), CorruptRow> {
     let ticks: Arc<KeptTicks> = match block.ticks {
         TicksRow::Kept(t) => t,
+        TicksRow::Refused(e) => {
+            return decode_ticks_row(block.start, block.ticks_id, block.tick_count, Err(&e))
+                .map(|_| ());
+        }
         TicksRow::Bytes(blob) => {
             if let Some(k) = kept.as_deref_mut() {
                 k.count_decode();
             }
-            let decoded = decode_ticks_row(block.start, block.ticks_id, block.tick_count, &blob)?;
+            let decoded =
+                decode_ticks_row(block.start, block.ticks_id, block.tick_count, Ok(&blob))?;
             let t = KeptTicks {
                 blob,
                 tick_count: block.tick_count,
@@ -220,11 +229,14 @@ fn decode_block(
             points.extend(range.iter().copied().zip(column.samples.iter_from(first)));
             columns.push(column);
         }
+        ChunkRow::Refused(id, e) => {
+            decode_chunk_row(block.start, id, Err(&e), ticks.ticks.len())?;
+        }
         ChunkRow::Bytes(id, blob) => {
             if let Some(k) = kept.as_deref_mut() {
                 k.count_decode();
             }
-            let samples = decode_chunk_row(block.start, id, &blob, ticks.ticks.len())?;
+            let samples = decode_chunk_row(block.start, id, Ok(&blob), ticks.ticks.len())?;
             points.extend(
                 range
                     .iter()
@@ -375,14 +387,19 @@ fn read_sealed(
     let lowest = block_start(from, BLOCK_DAY_US);
     let blocks: Vec<BlockRows> = {
         let known = kept.as_deref();
-        let mut st = conn.prepare(
-            "SELECT t.block_start, t.id, t.data, c.id, c.data, t.tick_count FROM raw_ticks t \
+        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
+        let mut st = conn.prepare(concat!(
+            "SELECT t.block_start, t.id, ",
+            ticks_data!("t.data"),
+            ", c.id, ",
+            chunk_data!("c.data"),
+            ", t.tick_count FROM raw_ticks t \
              LEFT JOIN raw_chunk c ON c.series = ?1 AND c.block_start = t.block_start \
              WHERE t.sample_group = ?2 AND t.block_start >= ?3 AND t.block_start < ?4 \
              AND NOT EXISTS (SELECT 1 FROM raw_ticks n WHERE n.sample_group = t.sample_group \
              AND n.block_start > t.block_start AND n.block_start <= ?5) \
-             ORDER BY t.block_start",
-        )?;
+             ORDER BY t.block_start"
+        ))?;
         st.query_map(
             (
                 i64::from(series.0),
@@ -394,33 +411,39 @@ fn read_sealed(
             |r| {
                 let start: i64 = r.get(0)?;
                 let tick_count: i64 = r.get(5)?;
-                let ticks_blob = blob(r, 2)?.unwrap_or_default();
-                let same_ticks = known
-                    .and_then(|k| k.same_ticks(group, start, ticks_blob, tick_count))
+                let ticks_blob = crate::ticks::stored(r.get_ref(2)?);
+                let same_ticks = ticks_blob
+                    .as_ref()
+                    .ok()
+                    .and_then(|b| known.and_then(|k| k.same_ticks(group, start, b, tick_count)))
                     .map(Arc::clone);
                 let chunk_id: Option<i64> = r.get(3)?;
-                let chunk = match (chunk_id, blob(r, 4)?) {
-                    (Some(id), Some(bytes)) => {
-                        // The kept column is used only with the kept ticks it was checked against.
-                        let same = same_ticks.as_ref().and_then(|t| {
-                            taken.iter().position(|c| {
-                                c.start == start && Arc::ptr_eq(&c.ticks, t) && c.chunk == bytes
-                            })
-                        });
-                        match same {
-                            Some(i) => ChunkRow::Kept(taken.swap_remove(i)),
-                            None => ChunkRow::Bytes(id, bytes.to_vec()),
+                let chunk = match chunk_id {
+                    None => ChunkRow::Missing,
+                    Some(id) => match crate::chunk::stored(r.get_ref(4)?) {
+                        Err(e) => ChunkRow::Refused(id, e),
+                        Ok(bytes) => {
+                            // The kept column is used only with the kept ticks it was checked against.
+                            let same = same_ticks.as_ref().and_then(|t| {
+                                taken.iter().position(|c| {
+                                    c.start == start && Arc::ptr_eq(&c.ticks, t) && c.chunk == bytes
+                                })
+                            });
+                            match same {
+                                Some(i) => ChunkRow::Kept(taken.swap_remove(i)),
+                                None => ChunkRow::Bytes(id, bytes.to_vec()),
+                            }
                         }
-                    }
-                    _ => ChunkRow::Missing,
+                    },
                 };
                 Ok(BlockRows {
                     start,
                     ticks_id: r.get(1)?,
                     tick_count,
-                    ticks: match same_ticks {
-                        Some(t) => TicksRow::Kept(t),
-                        None => TicksRow::Bytes(ticks_blob.to_vec()),
+                    ticks: match (same_ticks, ticks_blob) {
+                        (Some(t), _) => TicksRow::Kept(t),
+                        (None, Ok(bytes)) => TicksRow::Bytes(bytes.to_vec()),
+                        (None, Err(e)) => TicksRow::Refused(e),
                     },
                     chunk,
                 })

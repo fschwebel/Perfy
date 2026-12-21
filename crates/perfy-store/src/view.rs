@@ -688,7 +688,8 @@ impl StoreView {
         Ok(crate::relabel::read_label_block(&self.conn, labels, start)?)
     }
 
-    /// The chunk blob of a series in the block starting at `start` (`None`: no chunk).
+    /// The chunk blob of a series in the block starting at `start` (`None`: no chunk); a blob refused by its size cap
+    /// is [`crate::relabel::RelabelError::Corrupt`] ([`crate::relabel::label_chunk`], item 518).
     pub fn label_chunk(
         &self,
         series: SeriesId,
@@ -697,7 +698,18 @@ impl StoreView {
         Ok(crate::relabel::label_chunk(&self.conn, series, start)?)
     }
 
-    /// The ticks row of a sealed block: its blob and tick count.
+    /// The chunk of a series in the block starting at `start` as a rewrite's identity of the labels its plan read
+    /// ([`crate::relabel::chunk_read`]: a blob refused by its size cap is known by its row and length, item 518).
+    pub fn chunk_read(
+        &self,
+        series: SeriesId,
+        start: Timestamp,
+    ) -> Result<crate::relabel::ChunkRead, ViewError> {
+        Ok(crate::relabel::chunk_read(&self.conn, series, start)?)
+    }
+
+    /// The ticks row of a sealed block: its blob and tick count; a blob refused by its size cap is
+    /// [`crate::relabel::RelabelError::Corrupt`] ([`crate::relabel::ticks_row`], item 518).
     pub fn ticks_row(
         &self,
         group: perfy_model::frame::GroupId,

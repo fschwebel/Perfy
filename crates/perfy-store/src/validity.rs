@@ -43,6 +43,19 @@ fn varint_len(mut v: u64) -> usize {
     n
 }
 
+/// The most bytes [`encode_validity`] writes for `n` samples (item 518): ALL and NONE take one byte, RUNS is written
+/// only when it is no longer than the bitmap, and BITMAP takes one byte and ⌈n / 8⌉.
+pub const fn max_validity_len(n: usize) -> usize {
+    1 + n.div_ceil(8)
+}
+
+/// The most bytes [`encode_flags`] writes for `n` samples (item 518): the exception count, then per exception its
+/// index gap and its flag byte. An exception after a gap of `g` samples takes at most `2 (g + 1)` bytes and covers
+/// `g + 1` samples, so the exceptions take at most two bytes per sample (every sample flagged).
+pub const fn max_flags_len(n: usize) -> usize {
+    crate::bytes::varint_len(n as u64) + 2 * n
+}
+
 /// Appends the validity of `valid` (its length is stored elsewhere, in the chunk header).
 pub fn encode_validity(valid: &[bool], w: &mut Writer) {
     if valid.iter().all(|&v| v) {
@@ -207,6 +220,39 @@ mod tests {
                 Ok(())
             } else {
                 Err(format!("mask of {n} differs"))
+            }
+        });
+    }
+
+    /// Item 518: the validity and the flag exceptions of `n` samples take at most [`max_validity_len`] and
+    /// [`max_flags_len`] bytes, whatever the mask and the flags (every sample flagged included).
+    #[test]
+    fn the_validity_and_the_flags_fit_their_bounds() {
+        check("validity-max-len", 20_000, |rng, _| {
+            let n = rng.below(1_000) as usize;
+            let mask = random_mask(rng, n);
+            let share = [0.0, 0.1, 1.0][rng.below(3) as usize];
+            let flags: Vec<SampleFlags> = (0..n)
+                .map(|_| {
+                    if rng.chance(share) {
+                        SampleFlags::from_bits(1 + rng.below(127) as u8)
+                            .unwrap_or(SampleFlags::STALE)
+                    } else {
+                        SampleFlags::NONE
+                    }
+                })
+                .collect();
+            let (mut v, mut f) = (Writer::new(), Writer::new());
+            encode_validity(&mask, &mut v);
+            encode_flags(&flags, &mut f);
+            if v.len() <= max_validity_len(n) && f.len() <= max_flags_len(n) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{n} samples: validity {}, flags {}",
+                    v.len(),
+                    f.len()
+                ))
             }
         });
     }

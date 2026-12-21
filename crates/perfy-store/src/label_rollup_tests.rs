@@ -65,6 +65,60 @@ fn resources(n: usize) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The longest rollup of `level` that [`decode`] accepts: [`MAX_RESOURCES`] resources of [`MAX_TEXT`] bytes, every
+/// bucket of the level, each with every count at its cap and every value at its widest varint (item 518).
+fn widest(level: Level) -> LabelRollup {
+    let text = |c: char| c.to_string().repeat(MAX_TEXT);
+    let last = MAX_RESOURCES - 1;
+    let bucket = |index: usize| LabelBucket {
+        index,
+        seconds: u32::MAX,
+        confidence_n: u32::MAX,
+        confidence_sum: u64::MAX,
+        versions: vec![u32::MAX; MAX_VERSIONS],
+        combos: vec![
+            (
+                Combo {
+                    state: u8::MAX,
+                    dominant: Some(last),
+                    workload: Some(u8::MAX),
+                },
+                u32::MAX
+            );
+            MAX_COMBOS
+        ],
+        on: vec![(last, u32::MAX); MAX_RESOURCES],
+        tags: (0..MAX_TAGS as u8).map(|bit| (bit, u32::MAX)).collect(),
+        overlaps: OVERLAPS.iter().map(|o| (o.code, u32::MAX)).collect(),
+    };
+    LabelRollup {
+        level,
+        day: ts(BASE),
+        resources: vec![(text('k'), text('e')); MAX_RESOURCES],
+        buckets: (0..level.rows()).map(bucket).collect(),
+        overlaps_counted: true,
+    }
+}
+
+/// Item 518: the longest L2 rollup the decoder accepts takes exactly [`max_blob`] bytes, and decodes to itself.
+#[test]
+fn the_longest_l2_rollup_takes_its_cap_and_decodes() {
+    let widest = widest(Level::L2);
+    let blob = encode(&widest);
+    assert_eq!(
+        (blob.len(), decode(widest.day, &blob)),
+        (max_blob(Level::L2), Ok(widest))
+    );
+}
+
+/// Item 518: the longest L1 rollup fits under [`max_blob`]: the cap counts each bucket's index gap at two bytes, as
+/// the 1 440 buckets allow, where every bucket present takes one (65 MB of rollup, hence the slow tier).
+#[test]
+fn slow_the_longest_l1_rollup_fits_under_its_cap() {
+    let len = encode(&widest(Level::L1)).len();
+    assert_eq!(len, max_blob(Level::L1) - Level::L1.rows());
+}
+
 #[test]
 fn hourly_buckets_are_the_sums_of_their_minutes() {
     check("label-rollup-l1-l2", 20, |rng, _| {

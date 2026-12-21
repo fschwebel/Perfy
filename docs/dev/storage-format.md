@@ -162,8 +162,9 @@ version >= 1, per group in the same order: process tick count, per tick:
 ```
 
 Caps: 1 024 groups, 65 536 ticks per group, 8 192 series per group, 2^20 samples and 2^18 process rows per blob.
-Unknown presence bits are refused. Goldens: `stage-v0.hex`, `stage-v1.hex`, `stage-v2.hex` (decoded),
-`stage-v3.hex` (encoder output).
+Unknown presence bits are refused. These caps bound no blob below SQLite's limit of 10^9 bytes (1 024 groups of
+65 536 ticks with their process ticks exceed it), so the readers have no size cap for a stage blob (item 518).
+Goldens: `stage-v0.hex`, `stage-v1.hex`, `stage-v2.hex` (decoded), `stage-v3.hex` (encoder output).
 
 ### 5.3 Chunk blob (kind 2)
 
@@ -174,13 +175,19 @@ validity: 0 ALL | 1 NONE | 2 RUNS: run count, run lengths alternating valid/inva
 flag exceptions: count, then per sample with flags: index gap (varint, from the previous index + 1), flag byte
 ```
 
-The encoder takes the smaller of RUNS and BITMAP. Goldens: `chunk-v0-{empty,const,rle,for64}.hex`.
+The encoder takes the smaller of RUNS and BITMAP. A blob has at most 10 706 972 bytes (`chunk::MAX_BLOB`, item 518):
+an upper bound, each part at its most for 2^20 samples (a validity bitmap, 64-bit FOR64 residuals, every sample
+flagged); the largest chunk, 2^20 valid samples of 64-bit residuals, each flagged, takes more than 98 % of it. The
+readers refuse a longer one by its length, which SQLite reads from the row's header, without reading it into memory.
+Goldens: `chunk-v0-{empty,const,rle,for64}.hex`.
 
 ### 5.4 Ticks blob (kind 3)
 
 `n` (varint ≤ 2^20), then the `n` tick microseconds as a value column whose codec is the envelope's codec byte.
-Ticks are strictly increasing. Regular 1 Hz ticks are FOR64 order 2 with zero residuals: 249 B for a 4 h block.
-Golden: `ticks-v0.hex`.
+Ticks are strictly increasing. Regular 1 Hz ticks are FOR64 order 2 with zero residuals: 249 B for a 4 h block. A
+blob has at most 8 478 744 bytes (`ticks::MAX_BLOB`, item 518: an upper bound, 2^20 ticks of 64-bit FOR64 residuals;
+strictly increasing ticks, whose gaps sum to less than 2^64, keep the residuals of their 8 192 frames to about 53
+bits, about 7 MB), and the readers refuse a longer one unread, as chunks. Golden: `ticks-v0.hex`.
 
 ### 5.5 Process blob (kind 5)
 
@@ -214,10 +221,12 @@ The encoder writes one segment per walk over the ticks (instances in id order, a
 (`MAX_SEGMENT_ROWS`; a compile-time assertion ties `ENCODE_BATCH_ROWS` and the tick cap to it). The decoder
 refuses a segment whose counts sum above it before it decodes any row column (T4-F06).
 
-Caps: 2^20 ticks and instances, 2^22 rows, 32 rows per tick. Version 0 (before M8.13) decodes without foreground
-and GPU values, version 1 (before DEC-99 item 4) without processes in a run, version 2 (before PROC-CODEC) with
-the per-instance layout. Goldens: `proc-block-v0.hex`, `proc-block-v1.hex`, `proc-block-v2.hex`,
-`proc-block-v2-batches.hex` (decoded), `proc-block-v3.hex`, `proc-block-v3-segments.hex` (encoder output).
+Caps: 2^20 ticks and instances, 2^22 rows, 32 rows per tick. They allow a blob of about 0.41 GB at version 3, and
+more in the per-instance layout of version 2, so the readers have no size cap for a process blob (item 518).
+Version 0 (before M8.13) decodes without foreground and GPU values, version 1 (before DEC-99 item 4) without
+processes in a run, version 2 (before PROC-CODEC) with the per-instance layout. Goldens: `proc-block-v0.hex`,
+`proc-block-v1.hex`, `proc-block-v2.hex`, `proc-block-v2-batches.hex` (decoded), `proc-block-v3.hex`,
+`proc-block-v3-segments.hex` (encoder output).
 
 ### 5.6 Quantization
 
@@ -250,7 +259,9 @@ one column per histogram bucket (edges + 1) if bit 1
 Values are quantized LSBs; the sum is the exact i128 sum. Rows count the valid samples that are not IMPLAUSIBLE
 (DEC-125); rollups stored before DEC-125 counted every valid sample, which then had no IMPLAUSIBLE flag. The
 decoder checks per row min ≤ p95 ≤ max, count·min ≤ sum ≤ count·max, n_hot ≤ count and histogram total = count.
-Goldens: `rollup-l1-v0.hex`, `rollup-l2-v0.hex`.
+A blob has at most 81 674 bytes (`rollup::MAX_BLOB`, item 518: an upper bound, an L1 rollup of seven columns of
+1 440 64-bit values; L2 takes at most 16 085), and the edges of `metric.histogram_edges` at most 512 (64 edges); the
+readers refuse a longer value unread. Goldens: `rollup-l1-v0.hex`, `rollup-l2-v0.hex`.
 
 ### 6.2 Label rollup blob
 
@@ -268,12 +279,19 @@ of kind `net` ON (role 1, 2 or 3), VR.airlink's; 1 the seconds with tag 38 (`eco
 `overlaps_counted` false: its overlaps were not measured, and the advice reads them as such, never as zero. Unknown,
 repeated or unordered codes are refused. Label rollups are not part of the blob rewrite (§8): a version 1 row stays
 until the relabel or the daily job writes its day again. A build before version 2 refuses a version 2 row: its
-readers count the day as corrupt and compute it from raw data while that exists (`label_rollup::load`). Goldens:
-`label-rollup-v1.hex` (decoded) and `label-rollup-v2.hex` (encoder output).
+readers count the day as corrupt and compute it from raw data while that exists (`label_rollup::load`). A blob has
+at most 65 185 958 bytes at L1 and 2 121 542 at L2 (`label_rollup::max_blob`, item 518): every count at the
+decoder's cap and every varint at its widest, which is the longest blob the decoder accepts at L2 and 1 440 bytes
+more than it at L1 (each bucket's index gap counted at two bytes, where the 1 440 buckets of a full day take one);
+the read refuses a longer one unread, as a day that does not decode. Goldens: `label-rollup-v1.hex` (decoded) and
+`label-rollup-v2.hex` (encoder output).
 
 ### 6.3 Episode and session blobs
 
-No envelope (`labels.rs`); shares and scores in 0.01 % units (varint), frame rates in 0.001 fps.
+No envelope (`labels.rs`); shares and scores in 0.01 % units (varint), frame rates in 0.001 fps. A top-images blob
+has at most 66 306 bytes and a summary 266 860 (`labels::MAX_TOP_BLOB`, `labels::MAX_SUMMARY_BLOB`, item 518: the
+longest the decoder accepts, every list at 64 items of 1 024-byte texts and every value at its widest varint); the
+readers refuse a longer one unread and leave its row out as one that does not decode.
 
 - `episode.top` (version 1): image count (≤ 64), then per image its name (≤ 1024 B) and share.
 - `workload_session.summary` (version 4 since D-15, item 391; version 3 since GAME-TARGET, item 274; version 2 since

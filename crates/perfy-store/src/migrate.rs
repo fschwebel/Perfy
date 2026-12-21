@@ -17,7 +17,11 @@
 //!   blocks and session summaries. Label rollups have two versions and are not rewritten: a version 1 row stays
 //!   until the daily job or the relabel writes its day again (storage-format.md section 6.2, R398-F01). The
 //!   other blobs (inventory, episode top images, event payloads) have one version only. Quarantined rows are
-//!   left as they are.
+//!   left as they are. Item 518 (BC-3327): a chunk, ticks, rollup or summary blob longer than its kind's cap is
+//!   refused unread, as one that does not decode. Its version is not read either (a part of a blob cannot be read
+//!   without reading it whole): a blob that a later build wrote longer than this build's cap is moved to quarantine,
+//!   or left for a summary, instead of stopping the migration as a newer blob does ([`MigrateError::NewerBlob`]);
+//!   the readers already take any row of a newer format, which they cannot decode, as one that does not decode.
 //!
 //! The rewrite runs table by table in transactions of at most [`BATCH`] rows on a connection of this build's
 //! schema ([`db::open`], which refuses a file of another schema), in passes bounded by a [`Budget`]
@@ -27,16 +31,17 @@
 //! writer continues it in its maintenance passes on its own connection, with a row and time budget per pass,
 //! until the [`REWRITE_KEY`] mark says this build's versions are reached. Failpoint `migrate.before_commit`.
 
-use crate::chunk::{decode_chunk, encode_chunk};
+use crate::capped::CappedBlob;
+use crate::chunk::{chunk_data, decode_chunk, encode_chunk};
 use crate::db::{self, Access, DbError};
 use crate::envelope::BlobKind;
 use crate::failpoint;
-use crate::labels::{self, SessionRow};
+use crate::labels::{self, SessionRow, summary_data};
 use crate::procs::{self, decode_proc_block, encode_proc_block};
 use crate::quarantine::{self, CorruptRow, Origin};
-use crate::rollup;
+use crate::rollup::{self, rollup_data};
 use crate::stage::{self, decode_stage, encode_stage};
-use crate::ticks::{decode_ticks, encode_ticks};
+use crate::ticks::{decode_ticks, encode_ticks, ticks_data};
 use perfy_model::time::Timestamp;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -162,6 +167,33 @@ impl Blob {
         }
     }
 
+    /// What a read of the blob column selects (item 518, BC-3327): the value through its kind's size cap, so that a
+    /// longer blob is refused unread; the column itself for the stage rows and the process blocks, whose encoders'
+    /// limits bound no blob usefully below SQLite's own limit (storage.md §7, "Blob size caps").
+    fn value_sql(self) -> &'static str {
+        match self {
+            Blob::Stage | Blob::Processes => "data",
+            Blob::Chunk => chunk_data!("data"),
+            Blob::Ticks => ticks_data!("data"),
+            Blob::Rollup => rollup_data!("data"),
+            Blob::SessionSummary => summary_data!(),
+        }
+    }
+
+    /// The blob of a row as [`Blob::value_sql`] selects it in column 0: its bytes, or why its size cap refused it
+    /// unread (also a value that is no blob). A stage row or a process block that is no blob is an error, as it was.
+    fn read(self, r: &rusqlite::Row<'_>) -> rusqlite::Result<CappedBlob> {
+        let value = r.get_ref(0)?;
+        let stored = match self {
+            Blob::Stage | Blob::Processes => return Ok(Ok(r.get(0)?)),
+            Blob::Chunk => crate::chunk::stored(value),
+            Blob::Ticks => crate::ticks::stored(value),
+            Blob::Rollup => rollup::stored(value),
+            Blob::SessionSummary => labels::stored_summary_bytes(value),
+        };
+        Ok(stored.map(<[u8]>::to_vec))
+    }
+
     /// The format version a stored blob says it has (the envelope's version byte, or the first byte of a
     /// summary); `None` for bytes too short or of another envelope kind.
     pub fn version_of(self, bytes: &[u8]) -> Option<u8> {
@@ -188,7 +220,8 @@ pub enum MigrateError {
     /// No step moves the schema on from this version.
     NoStep(i64),
     /// A blob of a format version newer than this build writes (a later build wrote it): the migration stops
-    /// before any write of its batch, and the row is not quarantined.
+    /// before any write of its batch, and the row is not quarantined. Only a blob within its kind's size cap has its
+    /// version read (item 518): a longer one, newer or not, is refused unread as one that does not decode.
     NewerBlob {
         blob: Blob,
         row: i64,
@@ -306,6 +339,7 @@ impl Plan {
     }
 
     /// Rows whose blob a later build wrote: the migration stops at the first of them ([`MigrateError::NewerBlob`]).
+    /// A blob longer than its kind's size cap counts as of no version, whoever wrote it (item 518).
     pub fn newer(&self) -> u64 {
         self.blobs
             .iter()
@@ -345,18 +379,19 @@ fn checked(path: &Path) -> Result<(i64, Vec<&'static SchemaStep>), MigrateError>
 
 fn count_blobs(conn: &Connection, plan: &mut Plan) -> Result<(), MigrateError> {
     for blob in Blob::ALL {
-        let (table, column) = blob.column();
-        let mut st = conn.prepare(&format!("SELECT {column} FROM {table}"))?;
+        let (table, _) = blob.column();
+        let mut st = conn.prepare(&format!("SELECT {} FROM {table}", blob.value_sql()))?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            let bytes: Vec<u8> = r.get(0)?;
-            let version = blob.version_of(&bytes);
+            // A blob longer than its kind's cap (item 518) has no version that can be read: it does not decode.
+            let bytes = blob.read(r)?;
+            let version = bytes.as_deref().ok().and_then(|b| blob.version_of(b));
             *plan.blobs.entry((blob, version)).or_default() += 1;
             // Only a kind with no quarantine origin is decoded here (session summaries, small): the migration
             // leaves its undecodable rows in place, so they are not work to do.
             if blob.origin().is_none()
                 && version.is_none_or(|v| v < blob.current())
-                && reencode(blob, &bytes).is_err()
+                && bytes.map_or(true, |b| reencode(blob, &b).is_err())
             {
                 *plan.undecodable.entry(blob).or_default() += 1;
             }
@@ -636,19 +671,30 @@ pub fn rewrite_pass(
         // The batch's transaction, opened by its first change (a batch of current blobs writes nothing).
         let mut open = false;
         let walked = (|| -> Result<(), MigrateError> {
-            let mut read = conn.prepare(&format!("SELECT {column} FROM {table} WHERE id = ?1"))?;
+            let mut read = conn.prepare(&format!(
+                "SELECT {} FROM {table} WHERE id = ?1",
+                blob.value_sql()
+            ))?;
             let mut write =
                 conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"))?;
             for id in &batch {
-                let bytes: Vec<u8> = read.query_row([id], |r| r.get(0))?;
-                if let Some(version) = blob.version_of(&bytes).filter(|v| *v > blob.newest()) {
-                    return Err(MigrateError::NewerBlob {
-                        blob,
-                        row: *id,
-                        version,
-                    });
-                }
-                match reencode(blob, &bytes) {
+                // Item 518 (BC-3327): a blob longer than its kind's cap is refused unread: it does not decode.
+                let reencoded = match read.query_row([id], |r| blob.read(r))? {
+                    Err(refused) => Err(refused.to_string()),
+                    Ok(bytes) => {
+                        if let Some(version) =
+                            blob.version_of(&bytes).filter(|v| *v > blob.newest())
+                        {
+                            return Err(MigrateError::NewerBlob {
+                                blob,
+                                row: *id,
+                                version,
+                            });
+                        }
+                        reencode(blob, &bytes)
+                    }
+                };
+                match reencoded {
                     Ok(Some(new)) => {
                         if !open {
                             conn.execute_batch("BEGIN IMMEDIATE")?;

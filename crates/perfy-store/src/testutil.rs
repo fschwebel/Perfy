@@ -864,6 +864,72 @@ pub fn label_gen_frame(
     frame(group, tick, &samples)
 }
 
+/// Item 518 (BC-3327): sets one row's blob to `bytes` zero bytes with `update`, an UPDATE that changes one row and
+/// takes the size as `?1`. On a connection of its own, without a journal, so that the blob is written to the file
+/// once (these blobs are megabytes long); the store's other connections must be closed, and the store is in WAL
+/// mode again afterwards.
+pub fn oversize(path: &Path, update: &str, bytes: usize) {
+    let conn = Connection::open(path).expect("open");
+    let mode = |m: &str| -> String {
+        conn.query_row(&format!("PRAGMA journal_mode = {m}"), [], |r| r.get(0))
+            .expect("journal mode")
+    };
+    assert_eq!(mode("OFF"), "off", "no other connection");
+    conn.pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+    let changed = conn
+        .execute(update, [i64::try_from(bytes).expect("size")])
+        .expect("oversize");
+    assert_eq!(changed, 1, "{update}");
+    assert_eq!(mode("WAL"), "wal");
+}
+
+/// Item 518 (BC-3425): runs `update` on the store at `path` while the definition of `table` has `strict` replaced by
+/// `loose` and is not STRICT, so that the update can store what only a damaged file holds (a value of another type,
+/// NULL in a NOT NULL column: one flipped bit of a value's serial type); the definition is restored afterwards, so
+/// that `db::open` accepts the file again. The store's other connections must be closed. Returns the rows changed.
+pub fn loosened(path: &Path, table: &str, (strict, loose): (&str, &str), update: &str) -> usize {
+    let definition = |sql: &str| {
+        let conn = Connection::open(path).expect("open");
+        conn.execute_batch("PRAGMA writable_schema = ON")
+            .expect("writable schema");
+        let changed = conn
+            .execute(
+                "UPDATE sqlite_schema SET sql = ?1 WHERE type = 'table' AND name = ?2",
+                (sql, table),
+            )
+            .expect("definition");
+        assert_eq!(changed, 1, "{table}");
+    };
+    let original: String = Connection::open(path)
+        .expect("open")
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )
+        .expect("definition");
+    let lax = original.replace(strict, loose).replace(") STRICT", ")");
+    assert!(lax != original && !lax.contains("STRICT"), "{original}");
+    definition(&lax);
+    let changed = Connection::open(path)
+        .expect("open")
+        .execute(update, [])
+        .expect("update");
+    definition(&original);
+    changed
+}
+
+/// Item 518: sets SQLite's heap limit to `bytes` (`PRAGMA hard_heap_limit`) and returns the limit it reads back. The
+/// limit is the whole process's: only a test that runs alone in a process of its own sets it
+/// (`inventory::tests::fresh`).
+pub fn heap_limit(conn: &Connection, bytes: i64) -> i64 {
+    conn.query_row(&format!("PRAGMA hard_heap_limit = {bytes}"), [], |r| {
+        r.get(0)
+    })
+    .expect("heap limit")
+}
+
 /// The `detail` lines of `EXPLAIN QUERY PLAN sql` (parameters unbound, so NULL).
 pub fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
     let mut st = conn

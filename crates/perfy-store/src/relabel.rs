@@ -16,10 +16,15 @@
 //! whose inputs are gone keep their older labels).
 //!
 //! Decoding is bounded and never panics: a row that does not decode is an error for its block, never a crash
-//! (AGENTS.md §15).
+//! (AGENTS.md §15). A blob longer than its kind's cap (`ticks::MAX_BLOB`, `chunk::MAX_BLOB`), or a value that is no
+//! blob, is refused unread as a row that does not decode, [`RelabelError::Corrupt`] (item 518, BC-3327), so that the
+//! worker records its block as kept, as for any row of the block that does not decode; a refused `label.version`
+//! chunk is known by its row and length ([`ChunkRead::Refused`]), with which that record applies (N3R-F04).
 
+use crate::bytes::DecodeError;
+use crate::capped::CappedBlob;
 use crate::catalogue::{self, CatalogueError, SeriesSpan};
-use crate::chunk::{ChunkSample, decode_chunk, encode_chunk};
+use crate::chunk::{ChunkSample, chunk_data, decode_chunk, encode_chunk};
 use crate::failpoint;
 use crate::jobs::{self, JobError};
 use crate::label_rollup;
@@ -28,7 +33,7 @@ use crate::open_block::OpenBlock;
 use crate::reader::{ReadError, read_samples};
 use crate::rollup::{DAY_US, day_start};
 use crate::seal::SealedChunk;
-use crate::ticks::decode_ticks;
+use crate::ticks::{decode_ticks, ticks_data};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -243,37 +248,104 @@ pub fn label_seconds(conn: &Connection, labels: &LabelSeries) -> rusqlite::Resul
     })
 }
 
-/// The stored ticks row of a block: its blob and tick count (`None`: no such block).
+/// A blob that a read refused by its size cap, or a value that is no blob (item 518, BC-3327), as a row of the block
+/// that does not decode.
+fn refused(reason: &DecodeError) -> RelabelError {
+    RelabelError::Corrupt(reason.to_string())
+}
+
+/// The stored ticks row of a block: its blob and tick count (`None`: no such block). A blob longer than
+/// `ticks::MAX_BLOB`, or a value that is no blob, is refused unread: [`RelabelError::Corrupt`] (item 518, BC-3327).
 pub fn ticks_row(
     conn: &Connection,
     group: GroupId,
     start: Timestamp,
-) -> rusqlite::Result<Option<(Vec<u8>, u64)>> {
+) -> Result<Option<(Vec<u8>, u64)>, RelabelError> {
+    let row: Option<(CappedBlob, u64)> = conn
+        .query_row(
+            concat!(
+                "SELECT ",
+                ticks_data!("data"),
+                ", tick_count FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2"
+            ),
+            (i64::from(group.0), start.micros()),
+            |r| {
+                Ok((
+                    crate::ticks::stored(r.get_ref(0)?).map(<[u8]>::to_vec),
+                    u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(blob, n)| Ok((blob.map_err(|e| refused(&e))?, n)))
+        .transpose()
+}
+
+/// The chunk of a series in a block as a read found it (item 518): the blob, or a blob that its size cap refused,
+/// known without reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkRead {
+    /// No chunk: every sample of the series is invalid in the block.
+    Missing,
+    Blob(Vec<u8>),
+    /// A blob longer than `chunk::MAX_BLOB`, or a value that is no blob, refused unread (BC-3327): its row id and its
+    /// length in bytes (`None`: NULL), which SQLite reads from the row's header, and the refusal.
+    Refused {
+        row: i64,
+        bytes: Option<i64>,
+        reason: DecodeError,
+    },
+}
+
+impl From<Option<Vec<u8>>> for ChunkRead {
+    /// A chunk blob as read (`None`: no chunk).
+    fn from(blob: Option<Vec<u8>>) -> ChunkRead {
+        blob.map_or(ChunkRead::Missing, ChunkRead::Blob)
+    }
+}
+
+/// The chunk of `series` in the block that starts at `start`, through its size cap ([`ChunkRead`]). A refused blob is
+/// known by its row and length, so that the labels a rewrite applies to (N3R-F04) also have an identity when their
+/// `label.version` chunk is refused: the block's kept record then applies while the row is the one its plan found.
+pub fn chunk_read(
+    conn: &Connection,
+    series: SeriesId,
+    start: Timestamp,
+) -> rusqlite::Result<ChunkRead> {
     conn.query_row(
-        "SELECT data, tick_count FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
-        (i64::from(group.0), start.micros()),
+        concat!(
+            "SELECT id, octet_length(data), ",
+            chunk_data!("data"),
+            " FROM raw_chunk WHERE series = ?1 AND block_start = ?2"
+        ),
+        (i64::from(series.0), start.micros()),
         |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-            ))
+            Ok(match crate::chunk::stored(r.get_ref(2)?) {
+                Ok(blob) => ChunkRead::Blob(blob.to_vec()),
+                Err(reason) => ChunkRead::Refused {
+                    row: r.get(0)?,
+                    bytes: r.get(1)?,
+                    reason,
+                },
+            })
         },
     )
     .optional()
+    .map(|read| read.unwrap_or(ChunkRead::Missing))
 }
 
-/// The chunk blob of a series in a block (`None`: no chunk, every sample invalid).
+/// The chunk blob of a series in a block (`None`: no chunk, every sample invalid). A blob longer than
+/// `chunk::MAX_BLOB`, or a value that is no blob, is refused unread: [`RelabelError::Corrupt`] (item 518, BC-3327).
 pub fn label_chunk(
     conn: &Connection,
     series: SeriesId,
     start: Timestamp,
-) -> rusqlite::Result<Option<Vec<u8>>> {
-    conn.query_row(
-        "SELECT data FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
-        (i64::from(series.0), start.micros()),
-        |r| r.get(0),
-    )
-    .optional()
+) -> Result<Option<Vec<u8>>, RelabelError> {
+    match chunk_read(conn, series, start)? {
+        ChunkRead::Missing => Ok(None),
+        ChunkRead::Blob(blob) => Ok(Some(blob)),
+        ChunkRead::Refused { reason, .. } => Err(refused(&reason)),
+    }
 }
 
 /// The samples of a chunk blob for a block of `n` ticks (none: every sample invalid).
@@ -323,7 +395,8 @@ impl LabelBlock {
     }
 }
 
-/// Reads a sealed block of the label group (`None`: no such block); a row that does not decode is an error.
+/// Reads a sealed block of the label group (`None`: no such block); a row that does not decode, or whose blob is
+/// longer than its kind's cap (refused unread, item 518), is an error.
 pub fn read_label_block(
     conn: &Connection,
     labels: &LabelSeries,
@@ -455,10 +528,11 @@ pub struct Rewrite {
     /// them are replaced, and every inserted row starts in one, so the rows of kept seconds, of later hours and of a
     /// block gone from the day stay (N3R-F03).
     pub replace_rows_in: Vec<(Timestamp, Timestamp)>,
-    /// The block's `label.version` series and its chunk blob as the plan read them (`None` blob: no chunk): the
-    /// rewrite applies only to those labels, so a rewrite applied a second time (after a commit timeout, the same
-    /// plan queued twice) is `Stale` instead of inserting its rows again (N3R-F04).
-    pub labels_read: Option<(SeriesId, Option<Vec<u8>>)>,
+    /// The block's `label.version` series and its chunk as the plan read it ([`chunk_read`]): the rewrite applies only
+    /// to those labels, so a rewrite applied a second time (after a commit timeout, the same plan queued twice) is
+    /// `Stale` instead of inserting its rows again (N3R-F04). A chunk refused by its size cap is known by its row and
+    /// length (item 518): the kept record of its block applies while they are unchanged.
+    pub labels_read: Option<(SeriesId, ChunkRead)>,
 }
 
 /// The runs of consecutive ticks whose `mask` is set, each as `[first tick, last tick + 1 µs)`. A run also ends
@@ -584,8 +658,11 @@ pub(crate) fn apply(
         return Err(RelabelError::Invalid("a group other than the label group"));
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let Some((ticks_blob, tick_count)) = ticks_row(&tx, rewrite.group, rewrite.start)? else {
-        return Ok(Applied::Stale);
+    let (ticks_blob, tick_count) = match ticks_row(&tx, rewrite.group, rewrite.start) {
+        Ok(Some(row)) => row,
+        // Gone, or refused by its size cap (item 518): a plan never reads such a row, so it is not the one planned.
+        Ok(None) | Err(RelabelError::Corrupt(_)) => return Ok(Applied::Stale),
+        Err(e) => return Err(e),
     };
     if ticks_blob != rewrite.ticks_blob {
         return Ok(Applied::Stale);
@@ -604,7 +681,7 @@ pub(crate) fn apply(
                 "labels read from a series other than the version",
             ));
         }
-        if label_chunk(&tx, *series, rewrite.start)? != *read {
+        if chunk_read(&tx, *series, rewrite.start)? != *read {
             return Ok(Applied::Stale);
         }
     }

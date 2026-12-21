@@ -22,11 +22,15 @@
 //!   version N refuses a version N summary: its readers leave the row out as one that does not decode, and its
 //!   migration stops at it as a newer blob.
 //!
-//! Decoding is bounded (every count capped before allocation, trailing bytes rejected) and never panics.
+//! Decoding is bounded (every count capped before allocation, trailing bytes rejected) and never panics. Every read
+//! selects a blob through its size cap ([`MAX_TOP_BLOB`], [`MAX_SUMMARY_BLOB`]): a longer one is refused unread, and
+//! its row is left out as one that does not decode (item 518, BC-3327).
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::capped;
 use perfy_model::time::Timestamp;
 use rusqlite::Connection;
+use rusqlite::types::ValueRef;
 
 /// Version byte of the episode blob and of version 1 session summaries.
 const VERSION: u8 = 1;
@@ -52,6 +56,99 @@ pub const MAX_ROWS: usize = 10_000;
 const SHARE_PER_ONE: f64 = 10_000.0;
 /// Frame rates are stored in units of 0.001 fps (this many per fps).
 const FPS_PER_ONE: f64 = 1_000.0;
+
+/// The most bytes of a text as [`put_text`] writes it and [`get_text`] reads it.
+const MAX_TEXT_LEN: usize = varint_len(MAX_TEXT as u64) + MAX_TEXT;
+/// The most bytes of a list of shares as [`get_shares`] reads it: the count, then per image its name and a share of
+/// any varint (a share above 1, which an earlier build could write, is read and left out, BC-3133).
+const MAX_SHARES_LEN: usize =
+    varint_len(MAX_LIST as u64) + MAX_LIST * (MAX_TEXT_LEN + varint_len(u64::MAX));
+/// The most bytes of a `u32` count of seconds.
+const SECONDS_LEN: usize = varint_len(u32::MAX as u64);
+
+/// The most bytes of `episode.top` (item 518, BC-3327): the longest blob [`decode_top`] accepts, a version byte and
+/// [`MAX_LIST`] images of [`MAX_TEXT`] bytes with their shares at the widest varint; it holds every blob
+/// [`encode_top`] writes for a row [`EpisodeRow::valid`] accepts, and the rows earlier builds wrote. 66 306 bytes.
+/// Every read of the table refuses a longer blob unread ([`top_data!`]).
+pub const MAX_TOP_BLOB: usize = 1 + MAX_SHARES_LEN;
+
+/// The most bytes of `workload_session.summary` (item 518, BC-3327): the longest blob [`decode_summary`] accepts
+/// (version 4, every count at [`MAX_LIST`], every text at [`MAX_TEXT`] bytes, every varint at its widest: a `u32`
+/// count of seconds 5 bytes, a share, score or rate 10): the version byte, the states, limiters, peaks and means,
+/// the top images, the flags byte, two rates, the game and the capped frame rate. It holds every blob
+/// [`encode_summary`] writes for a row [`SessionRow::valid`] accepts, and the rows earlier builds wrote (versions 1
+/// to 3 are shorter). 266 860 bytes. Every read of the table refuses a longer blob unread ([`summary_data!`]).
+pub const MAX_SUMMARY_BLOB: usize = 1
+    + varint_len(MAX_LIST as u64)
+    + MAX_LIST * (1 + SECONDS_LEN)
+    + varint_len(MAX_LIST as u64)
+    + MAX_LIST * (1 + MAX_TEXT_LEN + SECONDS_LEN)
+    + varint_len(MAX_LIST as u64)
+    + MAX_LIST * (1 + MAX_TEXT_LEN + varint_len(u64::MAX))
+    + varint_len(MAX_LIST as u64)
+    + MAX_LIST * (1 + MAX_TEXT_LEN + varint_len(u64::MAX) + SECONDS_LEN)
+    + MAX_SHARES_LEN
+    + 1
+    + 2 * varint_len(u64::MAX)
+    + MAX_TEXT_LEN
+    + SECONDS_LEN
+    + varint_len(u64::MAX);
+
+// `top_data!` and `summary_data!` state the caps as numbers: a change of the limits fails the build until they are
+// updated.
+const _: () = assert!(MAX_TOP_BLOB == 66_306 && MAX_SUMMARY_BLOB == 266_860);
+
+/// Why an episode's top images longer than [`MAX_TOP_BLOB`] are refused.
+const TOP_TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "episode top images size in bytes",
+    max: MAX_TOP_BLOB as u64,
+};
+
+/// Why a session summary longer than [`MAX_SUMMARY_BLOB`] is refused.
+const SUMMARY_TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "session summary size in bytes",
+    max: MAX_SUMMARY_BLOB as u64,
+};
+
+/// The value of `episode.top` that every read selects in its place (item 518, [`crate::capped::capped_blob!`] with
+/// the cap [`MAX_TOP_BLOB`] written as a number): the blob when it has at most that many bytes, else -1, unread.
+macro_rules! top_data {
+    () => {
+        crate::capped::capped_blob!("top", "66306")
+    };
+}
+// For the test of the numbers (`capped::tests`); the reads of this module use the macro in place.
+#[cfg(test)]
+pub(crate) use top_data;
+
+/// The value of `workload_session.summary` that every read selects in its place (item 518, with the cap
+/// [`MAX_SUMMARY_BLOB`] written as a number): the blob when it has at most that many bytes, else -1, unread.
+macro_rules! summary_data {
+    () => {
+        crate::capped::capped_blob!("summary", "266860")
+    };
+}
+pub(crate) use summary_data;
+
+/// An episode's top images as [`top_data!`] selects them, decoded; a blob longer than [`MAX_TOP_BLOB`] and a value
+/// that is no blob are refused with their reason.
+fn stored_top(value: ValueRef<'_>) -> Result<Vec<(String, f64)>, DecodeError> {
+    const NO_BLOB: &str = "episode top images that are no blob";
+    decode_top(capped(value, TOP_TOO_LONG, NO_BLOB)?.ok_or(DecodeError::Invalid(NO_BLOB))?)
+}
+
+/// A session summary as [`summary_data!`] selects it, decoded into `row`; a blob longer than [`MAX_SUMMARY_BLOB`]
+/// and a value that is no blob are refused with their reason.
+pub(crate) fn stored_summary(row: &mut SessionRow, value: ValueRef<'_>) -> Result<(), DecodeError> {
+    let data = stored_summary_bytes(value)?;
+    decode_summary(row, data)
+}
+
+/// The bytes of a session summary as [`summary_data!`] selects it (refused as [`stored_summary`] refuses them).
+pub(crate) fn stored_summary_bytes(value: ValueRef<'_>) -> Result<&[u8], DecodeError> {
+    const NO_BLOB: &str = "session summary that is no blob";
+    capped(value, SUMMARY_TOO_LONG, NO_BLOB)?.ok_or(DecodeError::Invalid(NO_BLOB))
+}
 
 /// A limiter episode (analytics.md §8 d, §11.2).
 #[derive(Debug, Clone, PartialEq)]
@@ -443,16 +540,17 @@ pub fn episodes(
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<Read<EpisodeRow>> {
-    let mut st = conn.prepare(
-        "SELECT id, resource, entity, start_ts, end_ts, sustained, tags, confidence, workload, version, top \
-         FROM episode WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3",
-    )?;
+    // Item 518 (BC-3327): the top images through their size cap, so a longer blob is refused unread.
+    let mut st = conn.prepare(concat!(
+        "SELECT id, resource, entity, start_ts, end_ts, sustained, tags, confidence, workload, version, ",
+        top_data!(),
+        " FROM episode WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3"
+    ))?;
     let mut out = Read::default();
     let mut rows = st.query((from.micros(), to.micros(), MAX_ROWS as i64))?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
-        let blob: Vec<u8> = r.get(10)?;
-        let Ok(top) = decode_top(&blob) else {
+        let Ok(top) = stored_top(r.get_ref(10)?) else {
             out.corrupt.push(id);
             continue;
         };
@@ -480,17 +578,18 @@ pub fn sessions(
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<Read<SessionRow>> {
-    let mut st = conn.prepare(
-        "SELECT id, workload, start_ts, end_ts, seconds, version, summary FROM workload_session \
-         WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3",
-    )?;
+    // Item 518 (BC-3327): the summary through its size cap, so a longer blob is refused unread.
+    let mut st = conn.prepare(concat!(
+        "SELECT id, workload, start_ts, end_ts, seconds, version, ",
+        summary_data!(),
+        " FROM workload_session WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3"
+    ))?;
     let mut out = Read::default();
     let mut rows = st.query((from.micros(), to.micros(), MAX_ROWS as i64))?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
         let mut row = session_row(r)?;
-        let blob: Vec<u8> = r.get(6)?;
-        match decode_summary(&mut row, &blob) {
+        match stored_summary(&mut row, r.get_ref(6)?) {
             Ok(()) => out.rows.push(row),
             Err(_) => out.corrupt.push(id),
         }
@@ -533,8 +632,7 @@ pub fn longest_sessions(
         let id: i64 = r.get(0)?;
         out.total = u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0);
         let mut row = session_row(r)?;
-        let blob: Vec<u8> = r.get(6)?;
-        match decode_summary(&mut row, &blob) {
+        match stored_summary(&mut row, r.get_ref(6)?) {
             Ok(()) => out.read.rows.push(row),
             Err(_) => out.read.corrupt.push(id),
         }
@@ -546,7 +644,7 @@ pub fn longest_sessions(
 /// placeholders enter the text). SOAK-REVIEW-FIX L1 (BC-942): the ids of the longest `?3` are ranked first
 /// (the sort holds ids and keys, not summaries), only those rows are read, and the count is a scalar subquery
 /// of the same statement. A window count (`count(*) OVER ()`) would materialise every row of the range,
-/// summary blobs included, before the limit.
+/// summary blobs included, before the limit. Item 518: the summary through its size cap ([`summary_data!`]).
 fn longest_sql(n: usize) -> String {
     let codes = (4..n.saturating_add(4))
         .map(|i| format!("?{i}"))
@@ -554,10 +652,11 @@ fn longest_sql(n: usize) -> String {
         .join(",");
     let range = format!("end_ts > ?1 AND start_ts < ?2 AND workload IN ({codes})");
     format!(
-        "SELECT id, workload, start_ts, end_ts, seconds, version, summary, \
+        "SELECT id, workload, start_ts, end_ts, seconds, version, {}, \
          (SELECT count(*) FROM workload_session WHERE {range}) FROM workload_session WHERE id IN \
          (SELECT id FROM workload_session WHERE {range} ORDER BY seconds DESC, start_ts DESC, id DESC LIMIT ?3) \
-         ORDER BY seconds DESC, start_ts DESC, id DESC"
+         ORDER BY seconds DESC, start_ts DESC, id DESC",
+        summary_data!()
     )
 }
 

@@ -17,14 +17,15 @@
 //! - Progress ([`Progress`], RELABEL-PROGRESS, DEC-170): the stored label seconds done and left over the whole
 //!   store, from each listing, the blocks settled since and the ticks the current plan has replayed, and why it does
 //!   not progress ([`Status::pause`]); every change is published to the self-cost series `self.relabel.*`.
-//! - AGENTS.md §15: a block that cannot be planned (a row that does not decode, a panic of the classifier, caught
-//!   per block) is logged and recorded as kept for the version, and the pass goes on; a block whose commit is refused
-//!   for a reason that may last (a refused rewrite, a constraint, a damaged page) is failed the same way after
-//!   [`REFUSALS`] refusals; a block whose commit fails for a full disk or a writer that does not answer stays pending
-//!   for the next pass, and no block is planned while the writer reports a full disk. A block whose plans meet
-//!   [`TRANSIENTS`] transient errors in a row is skipped until the process restarts, so the pass can end; the Advice
-//!   Inputs line of the process counts the skipped blocks. Nothing here stops the online classifier, the writer, the
-//!   samplers or the pipes.
+//! - AGENTS.md §15: a block that cannot be planned (a row that does not decode or is longer than its size cap, item
+//!   518; a panic of the classifier, caught per block) is logged and recorded as kept for the version, and the pass
+//!   goes on; a block whose commit is refused for a reason that may last (a refused rewrite, a constraint, a damaged
+//!   page) is failed the same way after [`REFUSALS`] refusals; a block whose commit fails for a full disk or a writer
+//!   that does not answer stays pending for the next pass, and no block is planned while the writer reports a full
+//!   disk. A block whose plans meet [`TRANSIENTS`] transient errors in a row is skipped until the process restarts, so
+//!   the pass can end, and so at once is a block that cannot be recorded as kept (the store refuses the record, or
+//!   its ticks row is longer than its size cap); the Advice Inputs line of the process counts the skipped blocks.
+//!   Nothing here stops the online classifier, the writer, the samplers or the pipes.
 
 use crate::read_turns::ReadTurns;
 use crate::relabel::{Host, PlanError, PlanStats, Planned, plan_block, sealed, sealed_end};
@@ -38,7 +39,7 @@ use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId};
 use perfy_model::inventory::Snapshot;
 use perfy_model::log::Logger;
 use perfy_model::time::Timestamp;
-use perfy_store::relabel::{Applied, PendingBlock, Rewrite};
+use perfy_store::relabel::{Applied, ChunkRead, PendingBlock, Rewrite};
 use perfy_store::writer_thread::{FrameSender, RelabelRefusal};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -775,24 +776,27 @@ pub(crate) struct PlannedBlock {
     pub group: perfy_model::frame::GroupId,
     pub start: Timestamp,
     pub ticks_blob: Vec<u8>,
-    /// The `label.version` series and its chunk blob in the block (N3R-F04).
-    pub labels_read: (SeriesId, Option<Vec<u8>>),
+    /// The `label.version` series and its chunk in the block (N3R-F04); a chunk longer than its size cap is known by
+    /// its row and length (item 518).
+    pub labels_read: (SeriesId, ChunkRead),
 }
 
-/// Reads the block a plan is about to read.
-fn planned_block(db: &Path, start: Timestamp) -> Result<Option<PlannedBlock>, String> {
+/// Reads the block a plan is about to read. A ticks row longer than its size cap (refused unread, item 518) is a
+/// [`PlanError::Block`]: a lasting cause, and the block cannot be recorded as kept, since its kept record must find
+/// that row unchanged ([`keep`]).
+fn planned_block(db: &Path, start: Timestamp) -> Result<Option<PlannedBlock>, PlanError> {
     let view = sealed(db)?;
     let Some(labels) = view.label_series().map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     let Some((ticks_blob, _)) = view
         .ticks_row(labels.group, start)
-        .map_err(|e| e.to_string())?
+        .map_err(crate::relabel::row_error("ticks row"))?
     else {
         return Ok(None);
     };
     let version = view
-        .label_chunk(labels.version, start)
+        .chunk_read(labels.version, start)
         .map_err(|e| e.to_string())?;
     Ok(Some(PlannedBlock {
         group: labels.group,
@@ -999,9 +1003,20 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                     progressed = true;
                     continue;
                 }
-                Err(e) => {
+                Err(PlanError::Transient(e)) => {
                     transient(o, status, block.start, &e, &mut logged, &mut per_block);
                     settle(per_block.settled(block.start, Settled::Pending));
+                    continue;
+                }
+                // Item 518: its ticks row is longer than its size cap, a lasting cause, and without that row the
+                // block cannot be recorded as kept: it is skipped until the process restarts at once.
+                Err(PlanError::Block(e)) => {
+                    per_block.transients.remove(&block.start.micros());
+                    if failed(o, status, block.start, None, &e) {
+                        per_block.give_up(block.start);
+                    }
+                    progressed = true;
+                    settle(per_block.settled(block.start, Settled::Done));
                     continue;
                 }
             };
@@ -1038,7 +1053,7 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                             if n >= REFUSALS {
                                 per_block.refusals.remove(&block.start.micros());
                                 let why = format!("the store refused its rewrite {n} times: {e}");
-                                if failed(o, status, &planned, &why) {
+                                if failed(o, status, block.start, Some(&planned), &why) {
                                     per_block.give_up(block.start);
                                 }
                                 progressed = true;
@@ -1092,7 +1107,7 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                 }
                 Outcome::Planned(Planned::Stopped) => return,
                 Outcome::Failed(e) => {
-                    if failed(o, status, &planned, &e) {
+                    if failed(o, status, block.start, Some(&planned), &e) {
                         per_block.give_up(block.start);
                     }
                     progressed = true;
@@ -1222,16 +1237,32 @@ fn end_pass(o: &Options, status: &Mutex<Status>) {
 }
 
 /// A block that cannot be planned or whose rewrite the store refuses: logged, recorded as kept for the version so that
-/// the relabel goes on. True when the store refused that record too for a reason that may last: the caller then skips
-/// the block until the process restarts.
-fn failed(o: &Options, status: &Mutex<Status>, block: &PlannedBlock, e: &str) -> bool {
-    let at = crate::format::utc(block.start);
+/// the relabel goes on. True when the block cannot be recorded as kept, the caller then skipping it until the process
+/// restarts: the store refused the record for a reason that may last, or there is no record to send (`block`
+/// `None`: the block's ticks row, which the record must find unchanged, is longer than its size cap, item 518).
+fn failed(
+    o: &Options,
+    status: &Mutex<Status>,
+    start: Timestamp,
+    block: Option<&PlannedBlock>,
+    e: &str,
+) -> bool {
+    let at = crate::format::utc(start);
     o.log
         .warn("relabel", &format!("block {at} keeps its labels: {e}"));
     set_status(status, |s| {
         s.totals.failed += 1;
         s.last_error = Some(e.to_owned());
     });
+    let Some(block) = block else {
+        o.log.warn(
+            "relabel",
+            &format!(
+                "block {at} not recorded as kept: the record needs its ticks row, refused unread"
+            ),
+        );
+        return true;
+    };
     match keep(&*o.sender, o.version, block) {
         Ok(Applied::Done { .. }) => false,
         Ok(Applied::Stale) => {

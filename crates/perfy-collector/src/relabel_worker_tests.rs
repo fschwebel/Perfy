@@ -531,12 +531,18 @@ struct Rig {
 impl Rig {
     /// The aged F10d store, the 00:00 and 04:00 blocks pending.
     fn new(name: &str) -> Rig {
+        Rig::damaged(name, |_| {})
+    }
+
+    /// [`Rig::new`], with `damage` done to the store before the writer thread opens it.
+    fn damaged(name: &str, damage: impl FnOnce(&Path)) -> Rig {
         let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
         let h = live(&format!("{name}-live"), &inputs, false);
         let dir = TestDir::new(name);
         let db = copy(&h.dir.join("perfy.db"), &dir);
         age(&db);
         assert_eq!(pending_starts(&db).len(), 2);
+        damage(&db);
         Rig::open(dir, db)
     }
 
@@ -860,6 +866,103 @@ fn a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends() {
         ),
         (true, 2 * u64::from(TRANSIENTS), 2, true, Some((0, pending))),
         "{status:?}\n{line}"
+    );
+}
+
+/// Sets one row of the label block at `start` to `bytes` zero bytes, as a damaged or tampered store holds it: the ticks
+/// row (`metric` `None`) or the chunk of the label series `metric`.
+fn oversize_label_row(db: &Path, start: Timestamp, metric: Option<&str>, bytes: usize) {
+    let conn = perfy_store::db::open(db, perfy_store::db::Access::ReadWrite).expect("open");
+    let (bytes, group) = (
+        i64::try_from(bytes).expect("size"),
+        i64::from(perfy_store::relabel::LABEL_GROUP_ID.0),
+    );
+    let changed = match metric {
+        None => conn.execute(
+            "UPDATE raw_ticks SET data = zeroblob(?1) WHERE sample_group = ?2 AND block_start = ?3",
+            (bytes, group, start.micros()),
+        ),
+        Some(metric) => conn.execute(
+            "UPDATE raw_chunk SET data = zeroblob(?1) WHERE block_start = ?3 AND series = \
+             (SELECT s.id FROM series s JOIN metric m ON m.id = s.metric WHERE s.sample_group = ?2 \
+             AND m.name = ?4)",
+            (bytes, group, start.micros(), metric),
+        ),
+    }
+    .expect("oversize");
+    assert_eq!(changed, 1, "{metric:?} at {start:?}");
+}
+
+/// Item 518: the 04:00 block's `label.version` chunk and the 00:00 block's `label.confidence` chunk one byte longer
+/// than a chunk's size cap (refused unread). Neither block can be planned: each is recorded as kept for the version,
+/// as a block whose rows do not decode (the kept record of the 04:00 block knows its version chunk by its row and
+/// length), and the pass ends with nothing skipped. Before, both refusals were transient errors: each block was
+/// planned three times (the 00:00 block replayed in full each time), then skipped until the process restarted,
+/// never recorded.
+#[test]
+fn blocks_whose_label_chunks_exceed_their_cap_are_kept_and_the_pass_ends() {
+    let over = perfy_store::chunk::MAX_BLOB + 1;
+    let mut rig = Rig::damaged("relabel-oversized-chunks", |db| {
+        oversize_label_row(
+            db,
+            Timestamp::from_secs(T0 + 4 * 3600),
+            Some("label.version"),
+            over,
+        );
+        oversize_label_row(db, Timestamp::from_secs(T0), Some("label.confidence"), over);
+    });
+    let mut worker = rig.worker(Arc::new(rig.sender()));
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (
+            ended,
+            status.totals.failed,
+            status.totals.transient,
+            crate::relabel::skipped_blocks(),
+            pending_starts(&rig.db),
+        ),
+        (true, 2, 0, 0, Vec::new()),
+        "{status:?}"
+    );
+}
+
+/// Item 518: the 00:00 block's ticks row one byte longer than its size cap (refused unread). The block can be neither
+/// planned nor recorded as kept (the record must find that row unchanged): it is failed once and skipped until the
+/// process restarts, the 04:00 block is relabelled and the pass ends. Before, the refusal was a transient error,
+/// planned three times before the block was skipped.
+#[test]
+fn a_block_whose_ticks_row_exceeds_its_cap_is_skipped_at_once_and_the_pass_ends() {
+    let first = Timestamp::from_secs(T0);
+    let mut rig = Rig::damaged("relabel-oversized-ticks", |db| {
+        oversize_label_row(db, first, None, perfy_store::ticks::MAX_BLOB + 1);
+    });
+    let ticks = listing(&rig.db)
+        .blocks
+        .iter()
+        .find(|b| b.start == first)
+        .map(|b| b.tick_count);
+    let mut worker = rig.worker(Arc::new(rig.sender()));
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (
+            ended,
+            (
+                status.totals.failed,
+                status.totals.transient,
+                status.totals.blocks
+            ),
+            crate::relabel::skipped_blocks(),
+            pending_starts(&rig.db),
+            status.progress.map(|p| (p.left(), Some(p.skipped))),
+        ),
+        (true, (1, 0, 1), 1, vec![first], Some((0, ticks))),
+        "{status:?}"
     );
 }
 

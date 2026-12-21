@@ -493,7 +493,21 @@ Specifications of the controls under test:
   through a size cap that SQLite applies from the row's header (item 330, BC-3327); the tests
   `event::tests::oversized_event_payloads_are_refused_without_being_read` and
   `inventory::tests::an_oversized_blob_is_refused_without_being_read` run their reads under a SQLite heap limit
-  smaller than the oversized value.
+  smaller than the oversized value. So are the raw ticks and chunks, rollups, histogram edges, label rollups, episode
+  top images and session summaries (item 518): the tests `capped::read_tests::oversized_raw_rows_…`,
+  `oversized_label_rows_…`, `oversized_small_rows_are_refused_without_being_read` and
+  `rmsdk_repair::tests::oversized_rows_are_refused_without_being_read` run every read of these kinds, and the copy into
+  quarantine, the same way, each in a process of its own; each was run once with the caps lifted, and each of its
+  reads then failed for lack of memory. The oversized values (8.5 to 10.7 MB for the raw rows, 2.2 MB for the others;
+  about 70 MB a run in all) are written once, without a journal (`testutil::oversize`). Each kind's test that a blob
+  at or near the largest its writer can write fits under its cap (`ticks`, `chunk`, `rollup`, `label_rollup`,
+  `labels`, with the bounds of `for64::max_len` and `validity`) runs in the default tier, except the 65 MB L1 label
+  rollup (`slow_the_longest_l1_rollup_fits_under_its_cap`). A value that is no blob, which only a damaged file holds,
+  is written with the table's definition loosened for the update and restored after it (`testutil::loosened`):
+  `quarantine::tests::values_that_are_no_blob_are_moved_to_quarantine_with_an_empty_blob`. The relabel worker's
+  outcome for label rows over their caps is tested in perfy-collector
+  (`relabel_worker::tests::blocks_whose_label_chunks_exceed_their_cap_are_kept_and_the_pass_ends`,
+  `a_block_whose_ticks_row_exceeds_its_cap_is_skipped_at_once_and_the_pass_ends`).
 - **Build hardening**: `cargo xtask hardening` on every release exe (DYNAMIC_BASE, HIGH_ENTROPY_VA, NX and GUARD_CF
   from DllCharacteristics; CETCOMPAT from debug-directory type 20; `DependentLoadFlags` with
   LOAD_LIBRARY_SEARCH_SYSTEM32 from the load configuration, `/DEPENDENTLOADFLAG:0x800`; no test-double code; imports

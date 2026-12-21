@@ -1,6 +1,7 @@
 //! Quarantine: a stored row whose blob fails to decode (or whose content contradicts the catalogue) is moved
 //! to the `quarantine` table with the reason, and a `Quarantine` event is recorded, in one transaction. The
-//! data is kept for inspection; startup and queries continue without it.
+//! data is kept for inspection, except a blob longer than its origin's cap, which is not read, and a value that is no
+//! blob (item 518); startup and queries continue without it.
 
 use crate::event::{self, Event};
 use perfy_model::time::Timestamp;
@@ -24,6 +25,17 @@ impl Origin {
             Origin::RawChunk => "raw_chunk",
             Origin::Rollup => "rollup",
             Origin::ProcBlock => "proc_block",
+        }
+    }
+
+    /// The size cap of the origin's blobs (item 518, BC-3327): every read refuses a longer blob unread, and so does
+    /// the copy into quarantine. `None` for the stage rows and the process blocks, which have none.
+    pub fn max_blob(self) -> Option<usize> {
+        match self {
+            Origin::Stage | Origin::ProcBlock => None,
+            Origin::RawTicks => Some(crate::ticks::MAX_BLOB),
+            Origin::RawChunk => Some(crate::chunk::MAX_BLOB),
+            Origin::Rollup => Some(crate::rollup::MAX_BLOB),
         }
     }
 }
@@ -90,14 +102,28 @@ pub fn holds_sealed_rows(
 }
 
 /// Moves `row` to the quarantine table and records the event; returns the quarantine id, or `None` if the
-/// row no longer exists (already moved).
+/// row no longer exists (already moved). Only a blob is copied, and only up to its origin's cap
+/// ([`Origin::max_blob`]): a longer blob would be read whole by the copy, which every read of it refuses (item 518,
+/// BC-3327, BC-3425), and a value that is no blob (NULL, or another type in a damaged file) cannot be stored in the
+/// quarantine's `data BLOB NOT NULL`, so the move of such a row failed. The quarantine row keeps an empty blob in their
+/// place, and its reason, which the read's refusal gave, names the cap or the value that is no blob.
 pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<i64>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let table = row.origin.table();
+    // `typeof` and `octet_length` read the type and the length from the record header, without the value
+    // (`capped::capped_blob!`).
+    let data = match row.origin.max_blob() {
+        Some(max) => {
+            format!(
+                "CASE WHEN typeof(data) = 'blob' AND octet_length(data) <= {max} THEN data ELSE x'' END"
+            )
+        }
+        None => "CASE WHEN typeof(data) = 'blob' THEN data ELSE x'' END".to_owned(),
+    };
     let copied = tx.execute(
         &format!(
             "INSERT INTO quarantine (ts, origin, origin_id, reason, data) \
-             SELECT ?1, ?2, id, ?3, data FROM {table} WHERE id = ?4"
+             SELECT ?1, ?2, id, ?3, {data} FROM {table} WHERE id = ?4"
         ),
         (row.ts.micros(), table, &row.reason, row.id),
     )?;
@@ -124,10 +150,110 @@ pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, proc_section, ts};
+    use crate::testutil::{
+        BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, loosened, proc_section, ts,
+    };
     use crate::writer::StagePolicy;
     use perfy_model::frame::{GroupId, SampleFlags};
     use perfy_testkit::TestDir;
+
+    /// Item 518 (BC-3425): chunk rows whose value is no blob, which only a damaged file holds (a text after one
+    /// flipped bit of its serial type, NULL, an integer, a real), are reported by the reader and all moved to
+    /// quarantine, each with an empty blob; the reader then reads their blocks with the series' samples invalid and
+    /// reports nothing. The quarantine's `data BLOB NOT NULL` refused such a value as it was: the first move failed,
+    /// and the rows after it stayed.
+    #[test]
+    fn values_that_are_no_blob_are_moved_to_quarantine_with_an_empty_blob() {
+        use crate::chunk::ChunkSample;
+        use crate::open_block::Columns;
+        use crate::seal::{encode_block, insert_block};
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-no-blob");
+        let (w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        // Five sealed 4 h blocks, one tick a minute.
+        for block in 0..5 {
+            let start = BASE + block * 4 * HOUR;
+            let ticks: Vec<_> = (0..240).map(|i| ts(start + i * 60 * SECOND)).collect();
+            let columns: Columns = series[&G1]
+                .iter()
+                .map(|id| {
+                    let sample = ChunkSample {
+                        value: Some(1),
+                        flags: SampleFlags::NONE,
+                    };
+                    (*id, vec![sample; ticks.len()])
+                })
+                .collect();
+            let block = encode_block(G1, ts(start), &ticks, &columns).expect("block");
+            insert_block(w.connection(), &block).expect("insert");
+        }
+        drop(w);
+        let path = dir.join("perfy.db");
+        let damaged = loosened(
+            &path,
+            "raw_chunk",
+            ("data BLOB NOT NULL", "data BLOB"),
+            &format!(
+                "UPDATE raw_chunk SET data = CASE block_start WHEN {} THEN 'text in place of a blob' \
+                 WHEN {} THEN NULL WHEN {} THEN 7 ELSE 2.5 END WHERE series = {} AND block_start < {}",
+                BASE,
+                BASE + 4 * HOUR,
+                BASE + 8 * HOUR,
+                s.0,
+                BASE + 16 * HOUR
+            ),
+        );
+        let mut w = crate::writer::Writer::resume(
+            crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+            StagePolicy::default(),
+        )
+        .expect("writer");
+        // The points read, those with a value, and the rows reported.
+        let read = |w: &crate::writer::Writer| {
+            let read =
+                crate::reader::read_series(w.connection(), None, s, ts(BASE), ts(BASE + DAY))
+                    .expect("read");
+            let valued = read.points.iter().filter(|p| p.value.is_some()).count();
+            (read.points.len(), valued, read.corrupt)
+        };
+        let before = read(&w);
+        let moved = w.quarantine(&before.2).map_err(|e| e.to_string());
+        let quarantined: Vec<(String, String, String, i64)> = w
+            .connection()
+            .prepare(
+                "SELECT origin, reason, typeof(data), length(data) FROM quarantine ORDER BY id",
+            )
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let after = read(&w);
+        let no_blob = (
+            "raw_chunk".to_owned(),
+            "invalid data: chunk row value that is no blob".to_owned(),
+            "blob".to_owned(),
+            0,
+        );
+        // Before the move the four blocks read as gaps; after it, as blocks whose samples of the series are invalid.
+        assert_eq!(
+            (
+                damaged,
+                (before.0, before.1, before.2.len()),
+                moved,
+                quarantined,
+                (after.0, after.1, after.2.len())
+            ),
+            (
+                4,
+                (240, 240, 4),
+                Ok(4),
+                vec![no_blob.clone(), no_blob.clone(), no_blob.clone(), no_blob],
+                (1200, 240, 0)
+            )
+        );
+    }
 
     /// Item 513 (BC-3401): `rows_in` lists the process block the writer moved to quarantine by its block start and
     /// reason, only within its range and only for its origin.

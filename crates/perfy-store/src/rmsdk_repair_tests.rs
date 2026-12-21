@@ -2348,3 +2348,79 @@ fn a_dry_run_again_after_a_kill_judges_with_the_planned_fields() {
         assert_eq!(flagged_at(&w, edc, BASE + k * STEP), Some(true), "{k}");
     }
 }
+
+/// Item 518 (BC-3327): the ticks row of day 0's first block and the chunk of the first `rmsdk` series in day 1's first
+/// block are one byte longer than their caps. Under a SQLite heap limit below both blobs, the repair's block read
+/// refuses each of them unread with the cap as its reason and reads the store's other blocks, and the repair counts
+/// both days as days with a row that does not decode, judges nothing and flags nothing (a day with such a row is left
+/// as it is). The block read failed for lack of memory when it read the blobs whole. In a process of its own
+/// (`inventory::tests::fresh`).
+#[test]
+fn oversized_rows_are_refused_without_being_read() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str = "rmsdk_repair::tests::oversized_rows_are_refused_without_being_read";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    let dir = TestDir::new("rmsdk-repair-oversized");
+    let first = {
+        let store = store_in(dir.path());
+        store.rmsdk[0].1
+    };
+    let path = dir.join("perfy.db");
+    crate::testutil::oversize(
+        &path,
+        &format!(
+            "UPDATE raw_ticks SET data = zeroblob(?1) WHERE sample_group = 1 AND block_start = {BASE}"
+        ),
+        crate::ticks::MAX_BLOB + 1,
+    );
+    crate::testutil::oversize(
+        &path,
+        &format!(
+            "UPDATE raw_chunk SET data = zeroblob(?1) WHERE series = {} AND block_start = {}",
+            first.0,
+            BASE + DAY
+        ),
+        crate::chunk::MAX_BLOB + 1,
+    );
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let limit = crate::testutil::heap_limit(&conn, 8 << 20);
+    let target = targets(&conn)
+        .expect("targets")
+        .into_iter()
+        .find(|t| t.group == GROUP)
+        .expect("target");
+    // Day 0's six blocks and day 1's five sealed ones (20:00 to 21:00 is in the open block).
+    let blocks: Vec<Result<usize, String>> = (0..11)
+        .map(
+            |i| match read_block(&conn, &target, ts(BASE + i * 4 * HOUR)).expect("read") {
+                Ok(Some(block)) => Ok(block.ticks.len()),
+                Ok(None) => Err("no block".to_owned()),
+                Err(reason) => Err(reason),
+            },
+        )
+        .collect();
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    // The writer that built the store kept 20:00 to 21:00 of day 1 unstaged: every stored record is sealed, so the
+    // first pass sets the cover and runs the dry run.
+    let mut w = Writer::resume(conn, policy).expect("resume");
+    let counts = match passes(&mut w, 8).pop() {
+        Some(Progress::Done { plan, done, .. }) => Ok((
+            (plan.corrupt_days, plan.judged, plan.samples),
+            (done.samples, done.chunks),
+        )),
+        other => Err(format!("{other:?}")),
+    };
+    let block = Ok(4 * 360);
+    let mut expected = vec![block.clone(); 11];
+    expected[0] = Err("ticks: ticks blob size in bytes exceeds the limit of 8478744".to_owned());
+    expected[6] = Err("chunk: chunk blob size in bytes exceeds the limit of 10706972".to_owned());
+    assert_eq!(
+        (limit, blocks, counts),
+        (8 << 20, expected, Ok(((2, 0, 0), (0, 0))))
+    );
+}

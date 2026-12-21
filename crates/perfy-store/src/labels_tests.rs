@@ -43,6 +43,91 @@ pub(crate) fn session(start_s: i64, len_s: i64) -> SessionRow {
     }
 }
 
+/// Item 518: the largest top images and summary the writer stores (a valid row at every limit) fit under the caps, and
+/// the longest ones the decoder accepts (every list at [`MAX_LIST`], every text at [`MAX_TEXT`] bytes, every share,
+/// score and rate at its widest varint, every flag set) take exactly [`MAX_TOP_BLOB`] and [`MAX_SUMMARY_BLOB`] bytes
+/// and decode.
+#[test]
+fn the_longest_label_blobs_take_the_caps() {
+    let name = |c: char| c.to_string().repeat(MAX_TEXT);
+    let top = vec![(name('i'), 1.0); MAX_LIST];
+    let rate = Some(999_999.999);
+    let largest = SessionRow {
+        seconds: u32::MAX,
+        states: vec![(u8::MAX, u32::MAX); MAX_LIST],
+        limiters: vec![(u8::MAX, name('l'), u32::MAX); MAX_LIST],
+        peaks: vec![(u8::MAX, name('p'), 1.0); MAX_LIST],
+        means: vec![(u8::MAX, name('m'), 1.0, u32::MAX); MAX_LIST],
+        top: top.clone(),
+        fps_p50: rate,
+        fps_p1: rate,
+        game: Some(name('g')),
+        fps_capped: Some(CappedFps {
+            seconds: u32::MAX,
+            p50: rate,
+        }),
+        ..session(0, 60)
+    };
+    let written = (
+        largest.valid(),
+        encode_top(&top).len() <= MAX_TOP_BLOB,
+        encode_summary(&largest).len() <= MAX_SUMMARY_BLOB,
+    );
+    let shares = |w: &mut Writer, c: char| {
+        w.varint(MAX_LIST as u64);
+        for _ in 0..MAX_LIST {
+            put_text(w, &name(c));
+            w.varint(u64::MAX);
+        }
+    };
+    let mut t = Writer::new();
+    t.u8(VERSION);
+    shares(&mut t, 'i');
+    let longest_top = t.into_vec();
+    let seconds = u64::from(u32::MAX);
+    let mut s = Writer::new();
+    s.u8(SUMMARY_VERSION);
+    s.varint(MAX_LIST as u64);
+    for _ in 0..MAX_LIST {
+        s.u8(u8::MAX);
+        s.varint(seconds);
+    }
+    for (c, values) in [
+        ('l', &[seconds][..]),
+        ('p', &[u64::MAX]),
+        ('m', &[u64::MAX, seconds]),
+    ] {
+        s.varint(MAX_LIST as u64);
+        for _ in 0..MAX_LIST {
+            s.u8(u8::MAX);
+            put_text(&mut s, &name(c));
+            values.iter().for_each(|v| s.varint(*v));
+        }
+    }
+    shares(&mut s, 'i');
+    s.u8(FLAG_FPS_P50 | FLAG_FPS_P1 | FLAG_GAME | FLAG_FPS_CAPPED);
+    s.varint(u64::MAX);
+    s.varint(u64::MAX);
+    put_text(&mut s, &name('g'));
+    s.varint(seconds);
+    s.varint(u64::MAX);
+    let longest_summary = s.into_vec();
+    let mut row = session(0, 60);
+    let decoded = (
+        longest_top.len(),
+        decode_top(&longest_top).is_ok(),
+        longest_summary.len(),
+        decode_summary(&mut row, &longest_summary).is_ok(),
+    );
+    assert_eq!(
+        (written, decoded),
+        (
+            (true, true, true),
+            (MAX_TOP_BLOB, true, MAX_SUMMARY_BLOB, true)
+        )
+    );
+}
+
 #[test]
 fn episodes_and_sessions_are_committed_with_the_stage_row_and_read_by_range() {
     let dir = TestDir::new("labels-rows");

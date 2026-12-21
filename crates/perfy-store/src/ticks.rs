@@ -8,15 +8,53 @@
 //! 1 Hz. Jittered ticks pack the jitter. Ticks must be strictly increasing; the decoder checks it, caps the
 //! count before allocating and rejects trailing bytes.
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::capped;
 use crate::envelope::{self, BlobKind, EnvelopeError};
 use crate::for64::{self, Codec};
 use crate::validity::MAX_CHUNK_SAMPLES;
 use perfy_model::time::Timestamp;
+use rusqlite::types::ValueRef;
 use std::fmt;
 
 /// Format version written by [`encode_ticks`] and accepted by [`decode_ticks`].
 pub const VERSION: u8 = 0;
+
+/// An upper bound of the bytes of a ticks blob (item 518, BC-3327): for [`MAX_CHUNK_SAMPLES`] ticks, the most
+/// [`encode_ticks`] encodes, the envelope, the tick count and the ticks at their widest ([`for64::max_len`]: 64-bit
+/// residuals in every frame). Strictly increasing ticks cannot have such residuals in every frame: their gaps sum to
+/// less than 2^64, which keeps the residuals of their 8 192 frames to about 53 bits each (zigzag included), about
+/// 7 MB. 8 478 744 bytes. Every read of `raw_ticks` refuses a longer blob unread ([`ticks_data!`]).
+pub const MAX_BLOB: usize =
+    envelope::OVERHEAD + varint_len(MAX_CHUNK_SAMPLES as u64) + for64::max_len(MAX_CHUNK_SAMPLES);
+
+// `ticks_data!` states the cap as a number: a change of the limits fails the build until it is updated.
+const _: () = assert!(MAX_BLOB == 8_478_744);
+
+/// Why a ticks blob longer than [`MAX_BLOB`] is refused.
+pub const TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "ticks blob size in bytes",
+    max: MAX_BLOB as u64,
+};
+
+/// Why a ticks value that is no blob is refused (NULL included: the column is NOT NULL).
+const NO_BLOB: &str = "ticks row value that is no blob";
+
+/// The value of a `raw_ticks` row's `data` column `$col` that every read selects in its place (item 518,
+/// [`crate::capped::capped_blob!`] with the cap [`MAX_BLOB`] written as a number): the blob when it has at most that
+/// many bytes, else -1, unread. [`stored`] reads what it selects.
+macro_rules! ticks_data {
+    ($col:literal) => {
+        crate::capped::capped_blob!($col, "8478744")
+    };
+}
+pub(crate) use ticks_data;
+
+/// The blob of a ticks row as [`ticks_data!`] selects it; a blob longer than [`MAX_BLOB`] (selected as -1) and a
+/// value that is no blob are refused with their reason.
+pub(crate) fn stored(value: ValueRef<'_>) -> Result<&[u8], DecodeError> {
+    capped(value, TOO_LONG, NO_BLOB)?.ok_or(DecodeError::Invalid(NO_BLOB))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicksError {
@@ -134,6 +172,23 @@ mod tests {
                 Err(format!("{n} ticks differ after a round trip"))
             }
         });
+    }
+
+    /// Item 518: a ticks blob of [`MAX_CHUNK_SAMPLES`] ticks, the most a blob holds, whose gaps vary at random up to
+    /// 2^43 µs (44-bit residuals in every frame, about 5.8 MB), fits under [`MAX_BLOB`]. It is a large blob, not the
+    /// largest: the cap assumes 64-bit residuals in every frame, where strictly increasing ticks allow about 53 bits.
+    #[test]
+    fn a_ticks_blob_of_the_most_ticks_fits_under_the_cap() {
+        let mut rng = perfy_testkit::Rng::new(518);
+        let mut t = i64::MIN;
+        let ticks: Vec<Timestamp> = (0..MAX_CHUNK_SAMPLES)
+            .map(|_| {
+                t += rng.range_i64(1, 1 << 43);
+                Timestamp::from_micros(t)
+            })
+            .collect();
+        let len = encode_ticks(&ticks).expect("encode").len();
+        assert!(len <= MAX_BLOB && len * 100 > MAX_BLOB * 65, "{len} bytes");
     }
 
     #[test]

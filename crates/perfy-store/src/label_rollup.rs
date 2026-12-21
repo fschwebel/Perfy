@@ -43,7 +43,9 @@
 //! and kind suffixes are the classifier's codes, which never change their meaning (storage-format.md §10 rule 2);
 //! the tests check them against `perfy_analyze`.
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::CappedBlob;
+use crate::chunk::chunk_data;
 use crate::failpoint;
 use crate::jobs::{JobError, mark, set_mark};
 use crate::open_block::{OpenBlock, OpenColumns};
@@ -51,6 +53,7 @@ use crate::quarantine::CorruptRow;
 use crate::reader::{ReadError, decode_chunk_row, decode_ticks_row};
 use crate::rollup::{DAY_US, Level, day_start};
 use crate::sealed_label_days::SealedLabelDays;
+use crate::ticks::ticks_data;
 use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -73,6 +76,52 @@ const MAX_COMBOS: usize = 4096;
 const MAX_VERSIONS: usize = 16;
 /// Texts (kind suffix, entity key) at most.
 const MAX_TEXT: usize = 512;
+/// Tags of one bucket at most (the bits of `label.tags`).
+const MAX_TAGS: usize = 64;
+
+/// An upper bound of the bytes of a stored label rollup of `level` (item 518, BC-3327), from the decoder's caps: each
+/// count at its cap ([`MAX_RESOURCES`], one bucket per row of the level, [`MAX_VERSIONS`], [`MAX_COMBOS`],
+/// [`MAX_TAGS`], the [`OVERLAPS`]) and each varint at its widest (a `u32` count of seconds 5 bytes, the confidence
+/// sum 10, a bucket's index gap as wide as the level's rows allow). It is the longest blob [`decode`] accepts at L2,
+/// and 1 440 bytes more than it at L1, whose 1 440 buckets, all present, take one byte of gap each. [`encode`] writes
+/// no other layout and leaves its counts to the rollup, so the bound also holds every blob it writes that can be read
+/// back; version 1 blobs, without the overlaps, are shorter. 65 185 958 bytes for L1, 2 121 542 for L2. The read of a
+/// stored rollup refuses a longer blob unread.
+pub const fn max_blob(level: Level) -> usize {
+    let rows = level.rows();
+    let small = varint_len(u32::MAX as u64);
+    let text = varint_len(MAX_TEXT as u64) + MAX_TEXT;
+    let resources = varint_len(MAX_RESOURCES as u64) + MAX_RESOURCES * 2 * text;
+    let combo = 1 + varint_len(MAX_RESOURCES as u64) + 1 + small;
+    let bucket = varint_len(rows as u64)
+        + 2 * small
+        + varint_len(u64::MAX)
+        + varint_len(MAX_VERSIONS as u64)
+        + MAX_VERSIONS * small
+        + varint_len(MAX_COMBOS as u64)
+        + MAX_COMBOS * combo
+        + varint_len(MAX_RESOURCES as u64)
+        + MAX_RESOURCES * (varint_len(MAX_RESOURCES as u64 - 1) + small)
+        + varint_len(MAX_TAGS as u64)
+        + MAX_TAGS * (1 + small)
+        + varint_len(OVERLAPS.len() as u64)
+        + OVERLAPS.len() * (1 + small);
+    1 + varint_len(level.seconds() as u64) + resources + varint_len(rows as u64) + rows * bucket
+}
+
+// The read binds the cap of the level it asks for.
+const _: () = assert!(max_blob(Level::L1) == 65_185_958 && max_blob(Level::L2) == 2_121_542);
+
+/// Why a stored rollup of `level` longer than [`max_blob`] is refused.
+fn too_long(level: Level) -> DecodeError {
+    DecodeError::TooLarge {
+        what: "label rollup size in bytes",
+        max: max_blob(level) as u64,
+    }
+}
+
+/// Why a stored rollup value that is no blob is refused (NULL included: the column is NOT NULL).
+const NO_BLOB: &str = "label rollup that is no blob";
 /// Confidence sums are kept in units of 0.001 (the resolution of `label.confidence`).
 const CONFIDENCE_PER_ONE: f64 = 1000.0;
 
@@ -343,15 +392,16 @@ pub(crate) fn read_inputs(conn: &Connection) -> Result<Inputs, JobError> {
 }
 
 /// The rows of a sealed block that a label rollup reads: the ticks row, and the chunk row of each input of the
-/// block's group (`None`: no chunk, every sample invalid).
+/// block's group (`None`: no chunk, every sample invalid). A blob longer than its kind's cap is not read: it is the
+/// reason it was refused (item 518, BC-3327), and the row reads as one that does not decode.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BlockRows {
     start: i64,
     ticks_id: i64,
     tick_count: i64,
-    ticks: Vec<u8>,
+    ticks: CappedBlob,
     /// Per input of the group, in the order of [`Inputs::of_group`]: the chunk row's id and bytes.
-    chunks: Vec<Option<(i64, Vec<u8>)>>,
+    chunks: Vec<Option<(i64, CappedBlob)>>,
 }
 
 impl BlockRows {
@@ -380,20 +430,20 @@ impl BlockRows {
             start,
             ticks_id: 0,
             tick_count: 0,
-            ticks: vec![0; bytes],
+            ticks: Ok(vec![0; bytes]),
             chunks: Vec::new(),
         }
     }
 
     /// The bytes held on the heap (for the bound of the kept days).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.ticks.capacity()
-            + self.chunks.capacity() * std::mem::size_of::<Option<(i64, Vec<u8>)>>()
+        self.ticks.as_ref().map_or(0, Vec::capacity)
+            + self.chunks.capacity() * std::mem::size_of::<Option<(i64, CappedBlob)>>()
             + self
                 .chunks
                 .iter()
                 .flatten()
-                .map(|(_, b)| b.capacity())
+                .map(|(_, b)| b.as_ref().map_or(0, Vec::capacity))
                 .sum::<usize>()
     }
 }
@@ -409,16 +459,19 @@ fn sealed_rows(
     (from, to): (Timestamp, Timestamp),
 ) -> Result<Vec<BlockRows>, JobError> {
     let mut blocks: Vec<BlockRows> = {
-        let mut st = conn.prepare(
-            "SELECT block_start, id, tick_count, data FROM raw_ticks \
-             WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start",
-        )?;
+        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
+        let mut st = conn.prepare(concat!(
+            "SELECT block_start, id, tick_count, ",
+            ticks_data!("data"),
+            " FROM raw_ticks \
+             WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start"
+        ))?;
         st.query_map((i64::from(group.0), from.micros(), to.micros()), |r| {
             Ok(BlockRows {
                 start: r.get(0)?,
                 ticks_id: r.get(1)?,
                 tick_count: r.get(2)?,
-                ticks: r.get(3)?,
+                ticks: crate::ticks::stored(r.get_ref(3)?).map(<[u8]>::to_vec),
                 chunks: vec![None; series.len()],
             })
         })?
@@ -427,10 +480,12 @@ fn sealed_rows(
     if blocks.is_empty() {
         return Ok(blocks);
     }
-    let mut st = conn.prepare(
-        "SELECT block_start, id, data FROM raw_chunk \
-         WHERE series = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start",
-    )?;
+    let mut st = conn.prepare(concat!(
+        "SELECT block_start, id, ",
+        chunk_data!("data"),
+        " FROM raw_chunk \
+         WHERE series = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start"
+    ))?;
     for (j, id) in series.iter().enumerate() {
         // R2-F03: the read stops at the next series once its job's caller gave up.
         crate::interrupt::check()?;
@@ -446,7 +501,10 @@ fn sealed_rows(
                 .filter(|x| x.start == start)
                 .and_then(|x| x.chunks.get_mut(j))
             {
-                *slot = Some((r.get(1)?, r.get(2)?));
+                *slot = Some((
+                    r.get(1)?,
+                    crate::chunk::stored(r.get_ref(2)?).map(<[u8]>::to_vec),
+                ));
             }
         }
     }
@@ -646,7 +704,7 @@ fn records(
         let mut runs = Vec::with_capacity(part.blocks.len());
         for b in part.blocks {
             crate::interrupt::check()?;
-            match decode_ticks_row(b.start, b.ticks_id, b.tick_count, &b.ticks) {
+            match decode_ticks_row(b.start, b.ticks_id, b.tick_count, b.ticks.as_deref()) {
                 Ok(decoded) => {
                     let first = decoded.partition_point(|t| *t < from);
                     let end = decoded.partition_point(|t| *t < to).max(first);
@@ -713,7 +771,7 @@ fn records(
                 continue;
             };
             crate::interrupt::check()?;
-            match decode_chunk_row(b.start, *id, bytes, run.len) {
+            match decode_chunk_row(b.start, *id, bytes.as_deref(), run.len) {
                 Ok(samples) => {
                     let inside = samples.get(run.first..run.end).unwrap_or_default();
                     for (k, s) in inside.iter().enumerate() {
@@ -1237,7 +1295,7 @@ pub fn decode(day: Timestamp, data: &[u8]) -> Result<LabelRollup, DecodeError> {
             }
             b.on.push((i, small(&mut r, "on seconds")?));
         }
-        let k = r.count("tags", 64)?;
+        let k = r.count("tags", MAX_TAGS as u64)?;
         for _ in 0..k {
             let bit = r.u8()?;
             if bit >= 64 {
@@ -1564,17 +1622,32 @@ pub(crate) fn load_in(
         // R2-F03: a 31-day read stops at the next day once its caller gave up.
         crate::interrupt::check()?;
         let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
-        let stored: Option<Vec<u8>> = if day.micros() < done {
+        // Item 518 (BC-3327): the blob through the size cap of its level, so a longer one is refused unread, and
+        // decoded as it is read.
+        let stored: Option<Result<LabelRollup, DecodeError>> = if day.micros() < done {
             conn.query_row(
-                "SELECT data FROM label_rollup WHERE level = ?1 AND day = ?2",
-                (level.seconds(), day.micros()),
-                |r| r.get(0),
+                concat!(
+                    "SELECT ",
+                    crate::capped::capped_blob!("data", "?3"),
+                    " FROM label_rollup WHERE level = ?1 AND day = ?2"
+                ),
+                (
+                    level.seconds(),
+                    day.micros(),
+                    i64::try_from(max_blob(level)).unwrap_or(i64::MAX),
+                ),
+                |r| {
+                    Ok(
+                        crate::capped::capped(r.get_ref(0)?, too_long(level), NO_BLOB)
+                            .and_then(|b| decode(day, b.ok_or(DecodeError::Invalid(NO_BLOB))?)),
+                    )
+                },
             )
             .optional()?
         } else {
             None
         };
-        match stored.map(|b| decode(day, &b)) {
+        match stored {
             Some(Ok(r)) => {
                 if !r.buckets.is_empty() {
                     out.days.push(r);

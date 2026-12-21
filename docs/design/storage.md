@@ -186,9 +186,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   way (`slow_bench_event_range_read_at_its_cap`, `slow_bench_last_changes_on_two_years_of_events`): a range read at
   its cap of 50 000 marks 41.1 to 42.8 ms against 39.0 to 48.8 ms before (the length test costs 0.4 ms of the
   statement's 15.2 ms of steps over those rows), and `last_changes` over 100 000 rows 15.2 to 15.5 ms (15.7 to
-  16.1 ms before). The store's other blob reads (raw ticks and chunks, stage rows, process blocks, label episodes
-  and sessions, rollups, the format statistics and the blob rewrite) still read a blob whole before their decoders'
-  caps apply: a residual of [threat-model.md](../security/threat-model.md) TM-91.
+  16.1 ms before). Item 518 caps the store's other blob reads the same way (§7, "Blob size caps"), except those of
+  the stage rows and the process blocks: a residual of [threat-model.md](../security/threat-model.md) TM-91.
 - Annotations and marks (M7b.3, `event.rs`, from the pipe requests of [ipc.md](ipc.md) §6.3 v2): kind 7
   `Annotation` (`ts` = its start; payload: end as a zigzag varint, kind code, text ≤ 480 B and the caller's SID
   ≤ 184 B, both length-prefixed) and kind 8 `Mark` (`ts` = arrival; payload: a varint with bit 0 "stop", bit 1 "run
@@ -493,6 +492,68 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   RLE or FOR64). Values are quantized LSBs. The decoder caps every count, rejects trailing bytes and refuses a row
   unless min ≤ p95 ≤ max, count·min ≤ sum ≤ count·max, n_hot ≤ count and the histogram total equals count. Goldens:
   `tests/golden/rollup-l1-v0.hex`, `rollup-l2-v0.hex`.
+- **Blob size caps** (item 518, BC-3327; the inventory snapshots and event payloads since item 330, §4): every read of
+  a stored blob selects it through a test of its byte length (`capped::capped_blob!`, `octet_length`, which SQLite
+  answers from the row's header without reading the value), so that a value longer than its kind's cap is refused
+  unread, with the cap as its reason, where reading it took up to SQLite's limit of 10^9 bytes into memory before the
+  decoder's caps applied. Each cap is an upper bound of the longest blob of its kind, computed in the code from the
+  encoder's limits (raw ticks and chunks, rollups, edges) or, where the encoder leaves its counts to its callers, from
+  the decoder's (label rollups, episode top images, session summaries, which also holds the rows earlier builds
+  wrote), so that no blob the writer writes is refused; each statement states it as a number, which a test ties to the
+  constant:
+
+  | Kind | Cap (bytes) | How it is derived |
+  |---|---|---|
+  | raw ticks (`ticks::MAX_BLOB`) | 8 478 744 | 2^20 ticks: the envelope (9), the count (3) and the FOR64 encoding of order 1 at its widest (`for64::max_len`: 64-bit residuals, a base and a width per frame of 128); strictly increasing ticks, whose gaps sum to less than 2^64, keep the residuals of their 8 192 frames to about 53 bits, about 7 MB |
+  | raw chunk (`chunk::MAX_BLOB`) | 10 706 972 | 2^20 samples: the envelope, the count, a validity bitmap (1 + 2^17), the values as above and two bytes of flag exceptions per sample; every sample valid takes a one-byte validity, so the largest chunk takes more than 98 % of it |
+  | rollup (`rollup::MAX_BLOB`) | 81 674 | an L1 rollup: seven columns of 1 440 64-bit values (count, minimum, maximum, the two halves of the sum, p95, hot count); L2 with its 65 histogram columns takes at most 16 085 |
+  | histogram edges (`rollup::MAX_EDGES_BLOB`) | 512 | 64 edges of 8 bytes |
+  | label rollup (`label_rollup::max_blob`) | 65 185 958 (L1), 2 121 542 (L2) | the decoder's caps, the encoder leaving the counts to the rollup: 1 024 resources of two 512-byte texts, then per bucket of the level 16 versions, 4 096 combinations, 1 024 ON counts, 64 tags and the 2 overlaps, every value at its widest varint; the longest blob the decoder accepts at L2, and 1 440 bytes more at L1 (each bucket's index gap counted at two bytes, where a full day's 1 440 buckets take one); the read binds the cap of the level it asks for |
+  | episode top images (`labels::MAX_TOP_BLOB`) | 66 306 | 64 images of 1 024-byte names with a share at its widest varint (as earlier builds could write; a share above 1 is left out on read) |
+  | session summary (`labels::MAX_SUMMARY_BLOB`) | 266 860 | version 4, every list at 64 items of 1 024-byte texts, every share, score and rate at its widest varint |
+
+  Tests encode a blob at or near the largest of each kind and check that it fits: the chunk's takes more than 98 % of
+  its cap, the L2 label rollup, the top images and the summary take theirs exactly, the L1 label rollup its cap less
+  1 440 bytes, and the ticks test encodes 2^20 ticks of random gaps below 2^43 µs (about 5.8 MB). A refused row goes
+  the read's way for a row that does not decode: the raw reader, the compaction, the label rollups and the daily job
+  report it and the writer moves it to quarantine; the format statistics count it as undecodable; the Ryzen Master
+  repair skips its day (counted); the relabel takes it as a row of its label block that does not decode
+  (`relabel::RelabelError::Corrupt`), so its worker records the block as kept for the version (a refused
+  `label.version` chunk is known to the record's check by its row id and length, `relabel::ChunkRead`), except a block
+  whose ticks row is refused, which no kept record can name: that block is skipped until the service restarts; the
+  rollup and label rollup reads report the day (a gap, or the day computed again from raw data); the rollup parameters
+  leave the edges out, as edges that do not decode; the episode and session reads leave the row out
+  (`labels::Read::corrupt`); the migration's plan counts it as of no version, and its blob rewrite moves it to
+  quarantine (raw rows, rollups) or leaves it (summaries, which have no quarantine origin). The version of a refused
+  blob is not read: a blob that a later build wrote longer than this build's cap is taken as one that does not decode,
+  not as a newer blob that stops the migration (`MigrateError::NewerBlob`), as the readers take any newer row. The
+  copy into quarantine (`quarantine::move_row`) copies a blob only up to its origin's cap, and no value that is no
+  blob (NULL, or a value of another type in a damaged file), which the quarantine's `data BLOB NOT NULL` refuses: the
+  quarantine row keeps an empty blob in their place, and the reason. The rollup reads decode each blob as they read
+  it, one at a time. The caps bound each blob, not a read: the raw reader holds every block row of its range before it
+  decodes them (at most 19.2 MB per block, about 115 MB for a day of 4 h blocks of one series), and the label rollups
+  every ticks row and input chunk of their range, again at each request for today (about 0.95 GB for six 4 h blocks
+  with the 14 inputs of a PC with one GPU, one disk and one network interface). Stage rows and process blocks have no
+  cap: their encoders' limits bound no blob usefully below SQLite's limit (a stage blob may hold 1 024 groups of
+  65 536 ticks with their process ticks, more than 10^9 bytes; a process block of 2^20 ticks and 2^22 rows of 64-bit
+  values reaches about 0.41 GB at version 3, and more in the per-instance columns of version 2). Both are residuals of
+  [threat-model.md](../security/threat-model.md) TM-91.
+
+  Cost, measured on 2026-12-21 (release build; in-process A/B of the raw reader's statement against the bare columns,
+  12 alternated rounds a run, three runs a measurement, each started once the processor load was below 20 % between
+  other builds; the 200 series of a 1 Hz group read in the 48 half-hour slices of a day): the length test adds at most
+  0.9 µs to the execution of the statement (one row, two blobs; within the spread of runs) and 1.1 to 2.9 µs to its
+  compilation (+16 to +35 %), which every read does. A read of kept blocks (`read_series_kept`: the relabel's and
+  Advice's reads), which decodes nothing, took 4 to 11 µs more, +5 to +9 % (52 to 114 µs before; significant in four
+  of six measurements); a read that decodes a 4 h block 1 to 5 µs more, +1 to +4 % (148 to 165 µs before; within the
+  spread of runs). With the binaries before and after the change run in turn, reads that decode a day block (about
+  0.8 ms each) took 0.8 % more (`slow_bench_relabel_reads_of_a_day`, three runs), and the queries as long as before
+  (`slow_bench_queries`, medians of five runs: 4 h 1.09 ms against 1.16, a day 2.27 against 2.32, 30 days of L1 2.84
+  against 2.86), as do the label rollups (`slow_bench_label_rollups_of_a_timeline_per_minute`) and 20 reads of a
+  day's label rows (+1 to +2 %), within the spread of runs. So the kept reads are the one path that the cap slows by
+  more than 3 %. A statement prepared once and reused for the reads of a view would take the compilation out of each
+  read, the cap's included, and leave the cap its execution cost; the compilation is 6 to 10 µs of each read without
+  the cap.
 - The codec byte keeps the format open: a later codec can be added without rewriting existing chunks.
 - Tests: golden fixtures for every format version; property tests over constant, monotone, random-walk and bursty
   sequences, i64 extremes, random validity masks and flags, and jittered or gapped timestamps.
@@ -1354,7 +1415,10 @@ Resolution = max(sensor LSB, analysis step):
 - Corrupt rows (M1a.20): at startup, a stage row that fails to decode, or names a series or group the catalogue
   does not have, or does not follow the open block, is moved to the `quarantine` table (one transaction with a
   `Quarantine` event, kind 3) and replay continues. The raw reader skips a sealed ticks or chunk row that fails to
-  decode (that block reads as a gap for the series) and reports it; `Writer::quarantine` moves such rows aside.
+  decode (that block reads as a gap for the series) and reports it; `Writer::quarantine` moves such rows aside. A
+  row whose blob is longer than its kind's cap (§7, "Blob size caps") goes the same way without being read, and its
+  quarantine row keeps an empty blob; so does a row whose value is no blob (NULL, or a value of another type in a
+  damaged file), which the quarantine's `data BLOB NOT NULL` would refuse.
 - Installed service (V6): after a kill, the last committed sample is no earlier than the kill time − 5 s and
   `quick_check` passes after the SCM restart; after a reboot, the last sample is at most 5 s before the shutdown event
   in the System log; a sleep writes a gap marker.

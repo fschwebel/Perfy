@@ -2,15 +2,16 @@
 //! series class, for `bench-format` and the format freeze (`docs/dev/storage-format.md`).
 //!
 //! Unlike [`crate::stats::efficiency`] (aggregate queries only, cheap enough for `doctor`), this reads and decodes
-//! every sealed chunk, ticks and process blob, so it also times the decoders. A raw sample is one slot of a stored
+//! every sealed chunk, ticks and process blob, so it also times the decoders. A chunk or ticks blob longer than its
+//! kind's cap is refused unread and counted as undecodable (item 518, BC-3327). A raw sample is one slot of a stored
 //! chunk (valid or not), as in `stats`. The series class is the quantity of the resolution table (storage.md §9),
 //! taken from the metric's unit and name; the label series of the classifier (source `analytics`) are a class of
 //! their own.
 
-use crate::chunk::decode_chunk;
+use crate::chunk::{chunk_data, decode_chunk};
 use crate::for64::Codec;
 use crate::procs::decode_proc_block;
-use crate::ticks::decode_ticks;
+use crate::ticks::{decode_ticks, ticks_data};
 use perfy_model::units::Unit;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -139,15 +140,22 @@ pub fn format_stats(conn: &Connection) -> Result<FormatStats, StatsError> {
     let mut decode_time = Duration::ZERO;
     let mut series_of_class: BTreeMap<&'static str, BTreeMap<i64, f64>> = BTreeMap::new();
     {
-        let mut st = conn.prepare(
-            "SELECT c.series, c.valid_count, c.data, s.scale, s.source, m.name, m.unit FROM raw_chunk c \
-             JOIN series s ON s.id = c.series JOIN metric m ON m.id = s.metric",
-        )?;
+        // Item 518 (BC-3327): each blob through its size cap; a longer one is refused unread and counted as
+        // undecodable.
+        let mut st = conn.prepare(concat!(
+            "SELECT c.series, c.valid_count, ",
+            chunk_data!("c.data"),
+            ", s.scale, s.source, m.name, m.unit FROM raw_chunk c \
+             JOIN series s ON s.id = c.series JOIN metric m ON m.id = s.metric"
+        ))?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             let series: i64 = r.get(0)?;
             let valid = u(r.get(1)?);
-            let data: Vec<u8> = r.get(2)?;
+            let Ok(data) = crate::chunk::stored(r.get_ref(2)?) else {
+                out.undecodable += 1;
+                continue;
+            };
             let scale: f64 = r.get(3)?;
             let source: String = r.get(4)?;
             let metric: String = r.get(5)?;
@@ -155,7 +163,7 @@ pub fn format_stats(conn: &Connection) -> Result<FormatStats, StatsError> {
                 .ok()
                 .and_then(Unit::from_code);
             let start = Instant::now();
-            let decoded = decode_chunk(&data);
+            let decoded = decode_chunk(data);
             decode_time += start.elapsed();
             let Ok(samples) = decoded else {
                 out.undecodable += 1;
@@ -194,15 +202,20 @@ pub fn format_stats(conn: &Connection) -> Result<FormatStats, StatsError> {
         entry.resolutions = res;
     }
     {
-        let mut st = conn.prepare(
-            "SELECT t.data, g.period_us FROM raw_ticks t JOIN sample_group g ON g.id = t.sample_group",
-        )?;
+        let mut st = conn.prepare(concat!(
+            "SELECT ",
+            ticks_data!("t.data"),
+            ", g.period_us FROM raw_ticks t JOIN sample_group g ON g.id = t.sample_group"
+        ))?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            let data: Vec<u8> = r.get(0)?;
+            let Ok(data) = crate::ticks::stored(r.get_ref(0)?) else {
+                out.undecodable += 1;
+                continue;
+            };
             let period: i64 = r.get(1)?;
             let start = Instant::now();
-            let decoded = decode_ticks(&data);
+            let decoded = decode_ticks(data);
             decode_time += start.elapsed();
             let Ok(ticks) = decoded else {
                 out.undecodable += 1;

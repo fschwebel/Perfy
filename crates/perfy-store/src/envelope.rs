@@ -12,6 +12,8 @@ use std::fmt;
 const MAGIC: [u8; 2] = *b"PF";
 const HEADER_LEN: usize = 5;
 const CRC_LEN: usize = 4;
+/// The bytes an envelope adds to its payload: the header and the checksum (the caps of the blob sizes, BC-3327).
+pub const OVERHEAD: usize = HEADER_LEN + CRC_LEN;
 
 /// What a blob contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

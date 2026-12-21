@@ -29,6 +29,21 @@ impl Codec {
     }
 }
 
+/// The most bytes [`encode`] writes for `n` values (item 518: the caps of the stored blob sizes). No value: EMPTY,
+/// nothing. One value: CONST, one zigzag varint (10 bytes at most). More: CONST, or the smaller of RLE and FOR64, so
+/// at most the first-order FOR64 encoding: the order byte, the first value (10 bytes), the common divisor (at most
+/// [`MAX_GCD`], 9 bytes), then per frame of up to [`FRAME`] residuals the base (10 bytes), the width byte and the
+/// packed residuals (8 bytes each at width 64).
+pub const fn max_len(n: usize) -> usize {
+    match n {
+        0 => 0,
+        1 => 10,
+        _ => {
+            1 + 10 + crate::bytes::varint_len(MAX_GCD) + 11 * (n - 1).div_ceil(FRAME) + 8 * (n - 1)
+        }
+    }
+}
+
 /// Encodes `values` with the smallest applicable codec.
 pub fn encode(values: &[i64]) -> (Codec, Vec<u8>) {
     if values.is_empty() {
@@ -334,6 +349,22 @@ pub(crate) mod tests {
                 values.len()
             ))
         }
+    }
+
+    /// Item 518: [`max_len`] bounds what [`encode`] writes for `n` values, whatever their shape (random 64-bit values
+    /// included, which fill FOR64's widest frames); the caps of the stored blob sizes are computed from it.
+    #[test]
+    fn max_len_bounds_every_encoding() {
+        check("for64-max-len", 20_000, |rng, _| {
+            let n = rng.below(1_000) as usize;
+            let values = shaped(rng, n);
+            let len = encode(&values).1.len();
+            if len <= max_len(n) {
+                Ok(())
+            } else {
+                Err(format!("{n} values took {len} bytes, above {}", max_len(n)))
+            }
+        });
     }
 
     #[test]

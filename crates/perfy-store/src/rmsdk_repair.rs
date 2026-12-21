@@ -76,16 +76,18 @@
 //!   the values of its target series as `f64` with one flag each, one decoded chunk and one bit per sample to flag
 //!   (about 10.7 MB for a day block of 86 400 ticks and ten series). The apply holds less: the columns are gone when
 //!   it decodes and encodes a chunk again. A block holds at most 2^20 ticks (`decode_ticks`, `decode_chunk`): about
-//!   0.13 GB plus its blobs.
+//!   0.13 GB plus its blobs, each at most its kind's cap (`ticks::MAX_BLOB`, `chunk::MAX_BLOB`, item 518).
 //!
-//! Decoding never panics: a row that does not decode skips its day (counted), as the daily job does.
+//! Decoding never panics: a row that does not decode, or whose blob is longer than its kind's cap (refused unread,
+//! item 518), skips its day (counted), as the daily job does.
 
+use crate::capped::CappedBlob;
 use crate::catalogue;
-use crate::chunk::{ChunkSample, decode_chunk, encode_chunk};
+use crate::chunk::{ChunkSample, chunk_data, decode_chunk, encode_chunk};
 use crate::failpoint;
 use crate::jobs::{self, JobError};
 use crate::rollup::{DAY_US, day_start};
-use crate::ticks::decode_ticks;
+use crate::ticks::{decode_ticks, ticks_data};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
 use perfy_model::rmsdk::{self, Field, Refusal, Reported, Verdict};
@@ -900,23 +902,36 @@ struct Block {
     blobs: Vec<Option<Vec<u8>>>,
 }
 
-/// Reads a block (`Ok(None)`: gone); `Err` with the reason for a row that does not decode.
+/// Reads a block (`Ok(None)`: gone); `Err` with the reason for a row that does not decode, or whose blob is longer
+/// than its kind's cap (refused unread, item 518, BC-3327).
 fn read_block(
     conn: &Connection,
     target: &Target,
     start: Timestamp,
 ) -> Result<Result<Option<Block>, String>, RepairError> {
-    let row: Option<(Vec<u8>, i64)> = conn
+    let row: Option<(CappedBlob, i64)> = conn
         .query_row(
-            "SELECT data, tick_count FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+            concat!(
+                "SELECT ",
+                ticks_data!("data"),
+                ", tick_count FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2"
+            ),
             (i64::from(target.group.0), start.micros()),
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    crate::ticks::stored(r.get_ref(0)?).map(<[u8]>::to_vec),
+                    r.get(1)?,
+                ))
+            },
         )
         .optional()?;
     let Some((ticks_blob, tick_count)) = row else {
         return Ok(Ok(None));
     };
-    let ticks = match decode_ticks(&ticks_blob) {
+    let decoded = ticks_blob
+        .map_err(|e| e.to_string())
+        .and_then(|b| decode_ticks(&b).map_err(|e| e.to_string()));
+    let ticks = match decoded {
         Ok(t) => t,
         Err(e) => return Ok(Err(format!("ticks: {e}"))),
     };
@@ -926,14 +941,22 @@ fn read_block(
             ticks.len()
         )));
     }
-    let mut chunk =
-        conn.prepare("SELECT data FROM raw_chunk WHERE series = ?1 AND block_start = ?2")?;
+    let mut chunk = conn.prepare(concat!(
+        "SELECT ",
+        chunk_data!("data"),
+        " FROM raw_chunk WHERE series = ?1 AND block_start = ?2"
+    ))?;
     let mut blobs = Vec::with_capacity(target.series.len());
     for (series, _, _) in &target.series {
-        let blob: Option<Vec<u8>> = chunk
-            .query_row((i64::from(series.0), start.micros()), |r| r.get(0))
+        let blob = chunk
+            .query_row((i64::from(series.0), start.micros()), |r| {
+                Ok(crate::chunk::stored(r.get_ref(0)?).map(<[u8]>::to_vec))
+            })
             .optional()?;
-        blobs.push(blob);
+        match blob.transpose() {
+            Ok(blob) => blobs.push(blob),
+            Err(e) => return Ok(Err(format!("chunk: {e}"))),
+        }
     }
     Ok(Ok(Some(Block { ticks, blobs })))
 }

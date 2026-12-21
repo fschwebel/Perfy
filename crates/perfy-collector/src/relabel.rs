@@ -150,11 +150,17 @@ fn label_catalogue(
 
 /// A read error of the block's label rows: lasting when they do not decode, transient otherwise.
 fn block_error(e: perfy_store::view::ViewError) -> PlanError {
-    match e {
+    row_error("label block")(e)
+}
+
+/// A read error of one of the block's own rows, after `what`: lasting ([`PlanError::Block`]) when the row does not
+/// decode or is longer than its kind's size cap (refused unread, item 518), transient otherwise.
+pub(crate) fn row_error(what: &str) -> impl Fn(perfy_store::view::ViewError) -> PlanError + '_ {
+    move |e| match e {
         perfy_store::view::ViewError::Relabel(perfy_store::relabel::RelabelError::Corrupt(m)) => {
-            PlanError::Block(format!("label block: {m}"))
+            PlanError::Block(format!("{what}: {m}"))
         }
-        other => PlanError::Transient(format!("label block: {other}")),
+        other => PlanError::Transient(format!("{what}: {other}")),
     }
 }
 
@@ -573,7 +579,8 @@ pub(crate) fn plan_block_with(
         }
         let mut old = Vec::with_capacity(r.columns.len());
         for id in r.columns.keys() {
-            old.push(view.label_chunk(*id, a).map_err(ctx("label chunk"))?);
+            // A chunk longer than its size cap is a row of the block that does not decode (item 518).
+            old.push(view.label_chunk(*id, a).map_err(row_error("label chunk"))?);
         }
         old
     };
@@ -606,7 +613,7 @@ pub(crate) fn plan_block_with(
         .zip(&old_chunks)
         .find(|(id, _)| **id == labels.version)
         .and_then(|(_, blob)| blob.clone());
-    rewrite.labels_read = Some((labels.version, version_read));
+    rewrite.labels_read = Some((labels.version, version_read.into()));
     Ok(Planned::Rewrite(Box::new(rewrite), stats))
 }
 

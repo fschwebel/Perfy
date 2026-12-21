@@ -188,7 +188,7 @@ fn rewrite(w: &Writer, labels: &LabelSeries, series: &[(String, SeriesId)], star
     out.replace_rows_in = runs_of(&block.ticks, &mask, STEP);
     out.labels_read = Some((
         labels.version,
-        label_chunk(conn, labels.version, ts(start)).expect("version chunk"),
+        chunk_read(conn, labels.version, ts(start)).expect("version chunk"),
     ));
     for (m, id) in series {
         let res = labels
@@ -1023,7 +1023,7 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
         "a series that is not a label series"
     );
     let mut r = rewrite(&w, &labels, &series, start);
-    r.labels_read = Some((groups[&GroupId(1)][0], None));
+    r.labels_read = Some((groups[&GroupId(1)][0], ChunkRead::Missing));
     assert!(
         w.relabel_block(&r).is_err(),
         "labels read from another series"

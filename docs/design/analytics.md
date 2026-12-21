@@ -981,11 +981,14 @@ before it runs as a service (AGENTS.md §6).
   reads, the comparison goes on; `compare_cmd::reached`, one verdict for both sides). On other machines a unit of
   version 13 and one of 14 stay comparable. Timeline and Explain show the
   new labels; Explain's "labelled by an older version" note remains for kept seconds.
-- **Failure isolation (AGENTS.md §15).** A block that cannot be relabelled (its own label rows do not decode or do
-  not fit its ticks, or the classifier panics, caught per block) is logged once and recorded as kept for the version,
-  with the ticks row read before its plan, so a block changed since is not recorded (N3R-F01); the relabel goes on
-  with the next block. Any other error of a plan (a view that does not open, a read error, a registration that times
-  out while the daily job holds the writer) is transient: the block stays pending for the next pass; after 3 such
+- **Failure isolation (AGENTS.md §15).** A block that cannot be relabelled (its own label rows do not decode, are
+  longer than their size caps and refused unread (item 518), or do not fit its ticks, or the classifier panics, caught
+  per block) is logged once and recorded as kept for the version, with the ticks row and the `label.version` chunk
+  read before its plan (a chunk refused by its cap known by its row and length), so a block changed since is not
+  recorded (N3R-F01); the relabel goes on with the next block. A block whose ticks row is refused by its cap cannot be
+  recorded: it is skipped until the process restarts. Any other error of a plan (a view that does not open, a read
+  error, a registration that times out while the daily job holds the writer) is transient: the block stays pending
+  for the next pass; after 3 such
   errors in a row (`relabel_worker::TRANSIENTS`; a damaged page of an input or a refused registration lasts) the
   block is skipped until the process restarts, so the pass can end (N3R-F19). A plan checks
   in its last view that the block's ticks row is still the one it read; a block compacted or deleted during its plan

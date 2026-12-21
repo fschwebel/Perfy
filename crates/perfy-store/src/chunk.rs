@@ -9,17 +9,60 @@
 //! (for example RUNS where BITMAP would be smaller, a non-minimal FOR64 base or width): no part of the
 //! design compares re-encoded bytes, and the golden tests pin the encoder's own output.
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::capped;
 use crate::envelope::{self, BlobKind, EnvelopeError};
 use crate::for64::{self, Codec};
 use crate::validity::{
-    MAX_CHUNK_SAMPLES, decode_flags, decode_validity, encode_flags, encode_validity,
+    MAX_CHUNK_SAMPLES, decode_flags, decode_validity, encode_flags, encode_validity, max_flags_len,
+    max_validity_len,
 };
 use perfy_model::frame::SampleFlags;
+use rusqlite::types::ValueRef;
 use std::fmt;
 
 /// Format version written by [`encode_chunk`] and accepted by [`decode_chunk`].
 pub const VERSION: u8 = 0;
+
+/// An upper bound of the bytes of a chunk blob (item 518, BC-3327): each part at its most for
+/// [`MAX_CHUNK_SAMPLES`] samples, the most [`encode_chunk`] encodes: the envelope, the sample count, the validity
+/// ([`max_validity_len`], a bitmap), the values ([`for64::max_len`], every sample valid) and the flag exceptions
+/// ([`max_flags_len`], every sample flagged). The parts are not all at their most at once (every sample valid takes a
+/// one-byte validity): the largest chunk takes more than 98 % of it. 10 706 972 bytes. Every read of `raw_chunk`
+/// refuses a longer blob unread ([`chunk_data!`]).
+pub const MAX_BLOB: usize = envelope::OVERHEAD
+    + varint_len(MAX_CHUNK_SAMPLES as u64)
+    + max_validity_len(MAX_CHUNK_SAMPLES)
+    + for64::max_len(MAX_CHUNK_SAMPLES)
+    + max_flags_len(MAX_CHUNK_SAMPLES);
+
+// `chunk_data!` states the cap as a number: a change of the limits fails the build until it is updated.
+const _: () = assert!(MAX_BLOB == 10_706_972);
+
+/// Why a chunk blob longer than [`MAX_BLOB`] is refused.
+pub const TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "chunk blob size in bytes",
+    max: MAX_BLOB as u64,
+};
+
+/// Why a chunk value that is no blob is refused (NULL included: the column is NOT NULL).
+const NO_BLOB: &str = "chunk row value that is no blob";
+
+/// The value of a `raw_chunk` row's `data` column `$col` that every read selects in its place (item 518,
+/// [`crate::capped::capped_blob!`] with the cap [`MAX_BLOB`] written as a number): the blob when it has at most that
+/// many bytes, else -1, unread. [`stored`] reads what it selects.
+macro_rules! chunk_data {
+    ($col:literal) => {
+        crate::capped::capped_blob!($col, "10706972")
+    };
+}
+pub(crate) use chunk_data;
+
+/// The blob of a chunk row as [`chunk_data!`] selects it; a blob longer than [`MAX_BLOB`] (selected as -1) and a
+/// value that is no blob are refused with their reason.
+pub(crate) fn stored(value: ValueRef<'_>) -> Result<&[u8], DecodeError> {
+    capped(value, TOO_LONG, NO_BLOB)?.ok_or(DecodeError::Invalid(NO_BLOB))
+}
 
 /// One stored sample: its quantized value (`None` when the sample is invalid) and its flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +209,23 @@ mod tests {
             value,
             flags: SampleFlags::NONE,
         }
+    }
+
+    /// Item 518: the largest chunk the encoder writes fits under [`MAX_BLOB`]: [`MAX_CHUNK_SAMPLES`] samples, the most
+    /// a chunk holds, every one valid with a random 64-bit value (FOR64's widest frames) and flagged (two bytes of
+    /// flag exceptions per sample); it takes more than 98 % of the cap.
+    #[test]
+    fn the_largest_chunk_fits_under_the_cap() {
+        let mut rng = Rng::new(518);
+        let largest: Vec<ChunkSample> = (0..MAX_CHUNK_SAMPLES)
+            .map(|_| ChunkSample {
+                value: Some(rng.next_u64() as i64),
+                flags: SampleFlags::from_bits(1 + rng.below(127) as u8)
+                    .unwrap_or(SampleFlags::STALE),
+            })
+            .collect();
+        let len = encode_chunk(&largest).expect("encode").len();
+        assert!(len <= MAX_BLOB && len * 100 > MAX_BLOB * 98, "{len} bytes");
     }
 
     fn golden(name: &str) -> PathBuf {

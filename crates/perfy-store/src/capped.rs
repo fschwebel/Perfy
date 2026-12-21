@@ -7,10 +7,23 @@
 //!
 //! The test costs one `octet_length` per row: measured on 2026-12-20 (release build, 50 000 event rows, the statement
 //! stepped 15 times, interleaved), 15.6 ms against 15.2 ms for the bare column, where a test of the type and the length
-//! (`typeof` and `length`) took 17.0 ms.
+//! (`typeof` and `length`) took 17.0 ms. Measured again for item 518 (2026-12-21, in-process A/B of the raw reader's
+//! statement, which tests two blobs; storage.md §7, "Blob size caps"): its execution takes at most 0.9 µs more per
+//! row, within the spread of runs, and its compilation, which each read does, 1.1 to 2.9 µs more (+16 to +35 %). A read
+//! that decodes nothing (kept blocks: the relabel, Advice) then costs 4 to 11 µs more, +5 to +9 %, above the 3 % set
+//! for a cap on a hot read; a read that decodes its blocks less, in proportion to its work.
 //!
-//! Readers: the inventory snapshots (`inventory::stored_data!`, cap `inventory::MAX_BLOB`) and the event payloads
-//! (`event::event_data!`, cap `event::MAX_PAYLOAD`).
+//! Readers (item 330): the inventory snapshots (`inventory::stored_data!`, cap `inventory::MAX_BLOB`) and the event
+//! payloads (`event::event_data!`, cap `event::MAX_PAYLOAD`). Item 518: the raw ticks and chunks (`ticks::ticks_data!`,
+//! `chunk::chunk_data!`; the reader, the relabel, the Ryzen Master repair, the compaction, the label rollups, the
+//! format statistics and the blob rewrite), the rollups and the histogram edges (`rollup::rollup_data!`,
+//! `rollup::edges_data!`), the stored label rollups (`label_rollup::max_blob` of the level read, bound as a
+//! parameter), the episodes' top images and the session summaries (`labels::top_data!`, `labels::summary_data!`), and
+//! the copy of a row into quarantine (`quarantine::move_row`, which keeps an empty blob in place of a longer one or of
+//! a value that is no blob). Each cap is an upper bound of the longest blob of its kind, computed from the encoder's
+//! limits or, where the encoder leaves its counts to its callers, from the decoder's (storage.md §7, "Blob size
+//! caps"). The stage rows and the process blocks have no cap: their encoders' limits bound no blob usefully below
+//! SQLite's own limit of 10^9 bytes (a stage blob may exceed it, a process block reach about 0.41 GB).
 
 use crate::bytes::DecodeError;
 use rusqlite::types::ValueRef;
@@ -50,10 +63,34 @@ pub(crate) fn capped<'a>(
     }
 }
 
+/// A row's blob as a capped read takes it: its bytes, or why the read refused it unread (longer than its kind's cap,
+/// or a value that is no blob; item 518).
+pub(crate) type CappedBlob = Result<Vec<u8>, DecodeError>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    /// Item 518: each kind's capped read states its cap as a number, so that its statements stay constants; that
+    /// number is the kind's cap. The constants' assertions fail the build when the limits change the caps; this fails
+    /// when a number is left behind.
+    #[test]
+    fn every_cap_written_as_a_number_is_its_kinds_cap() {
+        let states = |sql: &str, cap: usize| sql.contains(&format!(" > {cap} THEN -1 "));
+        assert!(
+            states(crate::ticks::ticks_data!("data"), crate::ticks::MAX_BLOB)
+                && states(crate::chunk::chunk_data!("data"), crate::chunk::MAX_BLOB)
+                && states(crate::rollup::rollup_data!("data"), crate::rollup::MAX_BLOB)
+                && states(crate::rollup::edges_data!(), crate::rollup::MAX_EDGES_BLOB)
+                && states(crate::labels::top_data!(), crate::labels::MAX_TOP_BLOB)
+                && states(
+                    crate::labels::summary_data!(),
+                    crate::labels::MAX_SUMMARY_BLOB
+                )
+                && states(crate::event::event_data!(), crate::event::MAX_PAYLOAD)
+        );
+    }
 
     /// What [`capped_blob!`] selects with a cap of 4 bytes, read through [`capped`]: a blob of at most 4 bytes (an
     /// empty one included) whole, a longer blob or text as too long, NULL as `None`, and a short text, an integer and
@@ -100,3 +137,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "capped_tests.rs"]
+mod read_tests;

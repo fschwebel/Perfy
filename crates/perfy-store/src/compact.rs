@@ -7,8 +7,9 @@
 //! compacted when the group has more than one row in it, or one row that does not start at midnight, and
 //! only if the day block costs fewer bytes: its blobs plus [`ROW_OVERHEAD_BYTES`] per row against the
 //! same for the 4 h rows (FOR64 frames make the blobs of a day about as large as those of its blocks; long
-//! gaps inside a day can make the day's ticks larger). A group-day holding a row that fails to decode is
-//! left as it is and reported. Days older than the raw
+//! gaps inside a day can make the day's ticks larger). A group-day holding a row that fails to decode, or whose
+//! blob is longer than its kind's cap (refused unread, item 518), is left as it is and reported. Days older than the
+//! raw
 //! retention window are skipped (retention deletes them). Mark `compact`: every day before it is done.
 //!
 //! The incremental vacuum (`PRAGMA incremental_vacuum`, possible because the database uses
@@ -16,12 +17,13 @@
 //! its own transaction, at most once per `every_days` days (every night by default; mark `vacuum`: the UTC
 //! day of the last complete vacuum).
 
-use crate::chunk::{ChunkSample, decode_chunk};
+use crate::capped::CappedBlob;
+use crate::chunk::{ChunkSample, chunk_data, decode_chunk};
 use crate::failpoint;
 use crate::quarantine::{CorruptRow, Origin};
 use crate::rollup::{DAY_US, day_start};
 use crate::seal::{BLOCK_DAY_US, block_span_us, encode_block_from, insert_block};
-use crate::ticks::decode_ticks;
+use crate::ticks::{decode_ticks, ticks_data};
 use crate::validity::MAX_CHUNK_SAMPLES;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
@@ -56,14 +58,15 @@ const INVALID: ChunkSample = ChunkSample {
     flags: SampleFlags::NONE,
 };
 
-/// A stored chunk: row id, series, block start and blob.
-type ChunkRow = (i64, SeriesId, i64, Vec<u8>);
+/// A stored chunk: row id, series, block start and blob, or why the blob was refused unread (item 518: longer than
+/// `chunk::MAX_BLOB`, or no blob).
+type ChunkRow = (i64, SeriesId, i64, CappedBlob);
 
-/// One stored 4 h block of a group.
+/// One stored 4 h block of a group: its ticks blob, or why it was refused unread (item 518).
 struct Block {
     start: i64,
     ticks_id: i64,
-    ticks: Vec<u8>,
+    ticks: CappedBlob,
 }
 
 /// The groups sealed in 4 h blocks.
@@ -110,15 +113,18 @@ fn compact_group_day(
 ) -> rusqlite::Result<Outcome> {
     let (from, to) = (day.micros(), day.micros() + DAY_US);
     let blocks: Vec<Block> = {
-        let mut st = conn.prepare(
-            "SELECT block_start, id, data FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 \
-             AND block_start < ?3 ORDER BY block_start",
-        )?;
+        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
+        let mut st = conn.prepare(concat!(
+            "SELECT block_start, id, ",
+            ticks_data!("data"),
+            " FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 \
+             AND block_start < ?3 ORDER BY block_start"
+        ))?;
         st.query_map((i64::from(group.0), from, to), |r| {
             Ok(Block {
                 start: r.get(0)?,
                 ticks_id: r.get(1)?,
-                ticks: r.get(2)?,
+                ticks: crate::ticks::stored(r.get_ref(2)?).map(<[u8]>::to_vec),
             })
         })?
         .collect::<Result<_, _>>()?
@@ -135,18 +141,24 @@ fn compact_group_day(
     let mut ticks: Vec<Timestamp> = Vec::new();
     let mut bounds = Vec::with_capacity(blocks.len());
     for b in &blocks {
-        bytes_before += b.ticks.len() as u64;
-        match decode_ticks(&b.ticks) {
+        let decoded = match &b.ticks {
+            Ok(blob) => {
+                bytes_before += blob.len() as u64;
+                decode_ticks(blob).map_err(|e| e.to_string())
+            }
+            Err(refused) => Err(refused.to_string()),
+        };
+        match decoded {
             Ok(t) => {
                 bounds.push((b.start, ticks.len(), t.len()));
                 ticks.extend(t);
             }
-            Err(e) => {
+            Err(reason) => {
                 corrupt.push(CorruptRow {
                     origin: Origin::RawTicks,
                     id: b.ticks_id,
                     ts: Timestamp::from_micros(b.start),
-                    reason: e.to_string(),
+                    reason,
                 });
                 return Ok(Outcome::Nothing);
             }
@@ -158,11 +170,13 @@ fn compact_group_day(
     // V5 (docs/dev/overhead.md): the chunks are read and decoded one series at a time. A day column of a
     // 1 Hz series is 2 MB as samples; the columns of every series of a group at once took hundreds of MB.
     // What stays is one column and the encoded day chunks (at most the size of the 4 h chunks).
-    let mut st = conn.prepare(
-        "SELECT c.id, c.series, c.block_start, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
+    let mut st = conn.prepare(concat!(
+        "SELECT c.id, c.series, c.block_start, ",
+        chunk_data!("c.data"),
+        " FROM raw_chunk c JOIN series s ON s.id = c.series \
          WHERE s.sample_group = ?1 AND c.block_start >= ?2 AND c.block_start < ?3 \
-         ORDER BY c.series, c.block_start",
-    )?;
+         ORDER BY c.series, c.block_start"
+    ))?;
     let mut rows = st.query((i64::from(group.0), from, to))?;
     #[cfg(test)]
     let (interrupt, mut reads) = (conn.get_interrupt_handle(), 0u64);
@@ -175,7 +189,12 @@ fn compact_group_day(
             reads += 1;
         }
         match rows.next()? {
-            Some(r) => Ok(Some((r.get(0)?, SeriesId(r.get(1)?), r.get(2)?, r.get(3)?))),
+            Some(r) => Ok(Some((
+                r.get(0)?,
+                SeriesId(r.get(1)?),
+                r.get(2)?,
+                crate::chunk::stored(r.get_ref(3)?).map(<[u8]>::to_vec),
+            ))),
             None => Ok(None),
         }
     };
@@ -187,12 +206,13 @@ fn compact_group_day(
         let series = ahead.as_ref()?.1;
         let mut column = vec![INVALID; ticks.len()];
         while let Some((id, _, start, blob)) = ahead.take_if(|(_, s, _, _)| *s == series) {
-            bytes_before += blob.len() as u64;
+            bytes_before += blob.as_ref().map_or(0, |b| b.len() as u64);
             chunk_rows += 1;
             let ts = Timestamp::from_micros(start);
-            let reason = match bounds.iter().find(|(s, _, _)| *s == start) {
-                None => Some("a chunk without ticks".to_owned()),
-                Some(&(_, offset, n)) => match decode_chunk(&blob) {
+            let reason = match (bounds.iter().find(|(s, _, _)| *s == start), blob) {
+                (_, Err(refused)) => Some(refused.to_string()),
+                (None, Ok(_)) => Some("a chunk without ticks".to_owned()),
+                (Some(&(_, offset, n)), Ok(blob)) => match decode_chunk(&blob) {
                     Ok(samples) if samples.len() == n => {
                         column[offset..offset + n].copy_from_slice(&samples);
                         None

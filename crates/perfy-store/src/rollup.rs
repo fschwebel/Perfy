@@ -19,13 +19,15 @@
 //! allocating, rejects trailing bytes and checks each row (min <= p95 <= max, count * min <= sum <=
 //! count * max, n_hot <= count, histogram total = count).
 
-use crate::bytes::{DecodeError, Reader, Writer};
+use crate::bytes::{DecodeError, Reader, Writer, varint_len};
+use crate::capped::capped;
 use crate::envelope::{self, BlobKind, EnvelopeError};
 use crate::for64::{self, Codec};
 use crate::quarantine::{CorruptRow, Origin};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
@@ -35,6 +37,94 @@ pub const VERSION: u8 = 0;
 pub const DAY_US: i64 = 86_400_000_000;
 /// The most histogram edges a metric may have.
 pub const MAX_EDGES: usize = 64;
+
+/// The most bytes of a column of `n` values ([`put_column`]): its codec byte and the values ([`for64::max_len`]).
+const fn max_column_len(n: usize) -> usize {
+    1 + for64::max_len(n)
+}
+
+/// An upper bound of the bytes [`encode`] writes for a rollup of `level` (item 518, BC-3327): the envelope, the
+/// level, the flags, a hot threshold, the edges and the histogram on L2 ([`MAX_EDGES`] edges, one bucket more), and
+/// every column at its longest for one value per row of the level: the count, minimum, maximum, the two halves of the
+/// sum, p95, the hot count and the buckets.
+pub const fn max_blob(level: Level) -> usize {
+    let rows = level.rows();
+    let (edges, buckets) = match level {
+        Level::L1 => (0, 0),
+        Level::L2 => (varint_len(MAX_EDGES as u64) + 8 * MAX_EDGES, MAX_EDGES + 1),
+    };
+    envelope::OVERHEAD
+        + varint_len(level.seconds() as u64)
+        + 1
+        + 8
+        + edges
+        + (7 + buckets) * max_column_len(rows)
+}
+
+/// An upper bound of the bytes of a stored rollup blob, of either level (item 518): [`max_blob`] of L1, whose 1 440
+/// rows outweigh the histogram of L2 (81 674 bytes against 16 085). Every read of the `rollup` table refuses a longer
+/// blob unread ([`rollup_data!`]).
+pub const MAX_BLOB: usize = if max_blob(Level::L1) > max_blob(Level::L2) {
+    max_blob(Level::L1)
+} else {
+    max_blob(Level::L2)
+};
+
+// `rollup_data!` states the cap as a number: a change of the limits fails the build until it is updated.
+const _: () = assert!(MAX_BLOB == 81_674 && max_blob(Level::L2) == 16_085);
+
+/// Why a rollup blob longer than [`MAX_BLOB`] is refused.
+pub const TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "rollup blob size in bytes",
+    max: MAX_BLOB as u64,
+};
+
+/// Why a rollup value that is no blob is refused (NULL included: the column is NOT NULL).
+const NO_BLOB: &str = "rollup that is no blob";
+
+/// The value of a `rollup` row's `data` column `$col` that every read selects in its place (item 518,
+/// [`crate::capped::capped_blob!`] with the cap [`MAX_BLOB`] written as a number): the blob when it has at most that
+/// many bytes, else -1, unread.
+macro_rules! rollup_data {
+    ($col:literal) => {
+        crate::capped::capped_blob!($col, "81674")
+    };
+}
+pub(crate) use rollup_data;
+
+/// The blob of a rollup row as [`rollup_data!`] selects it; a blob longer than [`MAX_BLOB`] (selected as -1) and a
+/// value that is no blob are refused with their reason.
+pub(crate) fn stored(value: ValueRef<'_>) -> Result<&[u8], DecodeError> {
+    capped(value, TOO_LONG, NO_BLOB)?.ok_or(DecodeError::Invalid(NO_BLOB))
+}
+
+/// The most bytes of `metric.histogram_edges` (item 518): [`MAX_EDGES`] edges of 8 bytes ([`edges_to_blob`]); a
+/// longer value is refused unread, as edges that are ignored ([`series_params`]).
+pub const MAX_EDGES_BLOB: usize = 8 * MAX_EDGES;
+
+// `edges_data!` states the cap as a number: a change of the limits fails the build until it is updated.
+const _: () = assert!(MAX_EDGES_BLOB == 512);
+
+/// Why edges longer than [`MAX_EDGES_BLOB`] are refused.
+const EDGES_TOO_LONG: DecodeError = DecodeError::TooLarge {
+    what: "histogram edges size in bytes",
+    max: MAX_EDGES_BLOB as u64,
+};
+
+/// Why edges whose length is not a whole number of `f64` values are refused.
+const EDGES_UNEVEN: DecodeError = DecodeError::Invalid("histogram edges of an uneven length");
+
+/// The value of `metric.histogram_edges` (of the metric `m`) that [`series_params`] selects in its place (item 518,
+/// with the cap [`MAX_EDGES_BLOB`] written as a number): the edges when they have at most that many bytes, else -1,
+/// unread.
+macro_rules! edges_data {
+    () => {
+        crate::capped::capped_blob!("m.histogram_edges", "512")
+    };
+}
+// For the test of the numbers (`capped::tests`); the read of this module uses the macro in place.
+#[cfg(test)]
+pub(crate) use edges_data;
 
 const FLAG_HOT: u8 = 1;
 const FLAG_HISTOGRAM: u8 = 2;
@@ -558,24 +648,38 @@ pub fn series_params(
     conn: &Connection,
     series: SeriesId,
 ) -> rusqlite::Result<Option<(Resolution, RollupParams)>> {
-    let row: Option<(f64, Option<f64>, Option<Vec<u8>>)> = conn
+    // Item 518 (BC-3327): the edges through their size cap, so a longer value is refused unread (and ignored, as
+    // edges that do not decode).
+    type Edges = Result<Option<Vec<f64>>, DecodeError>;
+    let row: Option<(f64, Option<f64>, Edges)> = conn
         .query_row(
-            "SELECT s.scale, m.hot_threshold, m.histogram_edges FROM series s \
-             JOIN metric m ON m.id = s.metric WHERE s.id = ?1",
+            concat!(
+                "SELECT s.scale, m.hot_threshold, ",
+                edges_data!(),
+                " FROM series s JOIN metric m ON m.id = s.metric WHERE s.id = ?1"
+            ),
             [i64::from(series.0)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                let edges = capped(r.get_ref(2)?, EDGES_TOO_LONG, "edges that are no blob")
+                    .map(|b| b.map(edges_from_blob));
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    edges.and_then(|e| e.map(|e| e.ok_or(EDGES_UNEVEN)).transpose()),
+                ))
+            },
         )
         .optional()?;
     Ok(row.and_then(|(scale, hot, edges)| {
         let resolution = Resolution::new(scale)?;
         // Parameters are validated when they are set; anything else is ignored rather than trusted.
-        let params = match edges.as_deref().map(edges_from_blob) {
-            Some(None) => None,
-            Some(Some(edges)) => Some(RollupParams {
+        let params = match edges {
+            Err(_) => None,
+            Ok(Some(edges)) => Some(RollupParams {
                 hot_threshold: hot,
                 edges,
             }),
-            None => Some(RollupParams {
+            Ok(None) => Some(RollupParams {
                 hot_threshold: hot,
                 edges: Vec::new(),
             }),
@@ -654,7 +758,8 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 /// The stored rollups of a series at one level for the days in `[from_day, to_day)`, in day order;
-/// rows that fail to decode are reported as corrupt (their days read as gaps).
+/// rows that fail to decode, or whose blob is longer than [`MAX_BLOB`] (refused unread, item 518), are reported as
+/// corrupt (their days read as gaps).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StoredRollups {
     pub days: Vec<(Timestamp, Rollup)>,
@@ -668,39 +773,39 @@ pub fn load(
     from_day: Timestamp,
     to_day: Timestamp,
 ) -> rusqlite::Result<StoredRollups> {
-    let mut st = conn.prepare(
-        "SELECT id, day, data FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 \
-         ORDER BY day",
-    )?;
-    let rows: Vec<(i64, i64, Vec<u8>)> = st
-        .query_map(
-            (
-                level.seconds(),
-                i64::from(series.0),
-                from_day.micros(),
-                to_day.micros(),
-            ),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?
-        .collect::<Result<_, _>>()?;
+    // Item 518 (BC-3327): each blob through its size cap, decoded as it is read (one blob at a time).
+    let mut st = conn.prepare(concat!(
+        "SELECT id, day, ",
+        rollup_data!("data"),
+        " FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 ORDER BY day"
+    ))?;
+    let mut rows = st.query((
+        level.seconds(),
+        i64::from(series.0),
+        from_day.micros(),
+        to_day.micros(),
+    ))?;
     let mut out = StoredRollups::default();
-    for (id, day, blob) in rows {
-        let day = Timestamp::from_micros(day);
-        match decode(&blob) {
-            Ok(rollup) if rollup.level == level => out.days.push((day, rollup)),
-            Ok(_) => out.corrupt.push(CorruptRow {
-                origin: Origin::Rollup,
-                id,
-                ts: day,
-                reason: "rollup level differs from its row".to_owned(),
-            }),
-            Err(e) => out.corrupt.push(CorruptRow {
-                origin: Origin::Rollup,
-                id,
-                ts: day,
-                reason: e.to_string(),
-            }),
-        }
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let day = Timestamp::from_micros(r.get(1)?);
+        let decoded = stored(r.get_ref(2)?)
+            .map_err(|e| e.to_string())
+            .and_then(|blob| decode(blob).map_err(|e| e.to_string()));
+        let reason = match decoded {
+            Ok(rollup) if rollup.level == level => {
+                out.days.push((day, rollup));
+                continue;
+            }
+            Ok(_) => "rollup level differs from its row".to_owned(),
+            Err(reason) => reason,
+        };
+        out.corrupt.push(CorruptRow {
+            origin: Origin::Rollup,
+            id,
+            ts: day,
+            reason,
+        });
     }
     Ok(out)
 }

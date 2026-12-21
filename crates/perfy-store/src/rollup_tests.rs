@@ -144,6 +144,49 @@ fn random_samples(rng: &mut Rng, day: i64) -> Vec<(Timestamp, i64)> {
     out
 }
 
+/// Item 518: the largest rollup of each level fits under that level's bound: every row full of random 64-bit values
+/// (FOR64's widest frames), a hot count, and on L2 the histogram of [`MAX_EDGES`] edges; the stored cap is L1's. The
+/// most edges a metric holds take [`MAX_EDGES_BLOB`] bytes.
+#[test]
+fn the_largest_rollups_fit_under_the_cap() {
+    let mut rng = Rng::new(518);
+    let mut largest = |level: Level, edges: Vec<f64>| {
+        let buckets = if edges.is_empty() { 0 } else { edges.len() + 1 };
+        let rows = (0..level.rows())
+            .map(|_| RollupRow {
+                count: rng.next_u64() as u32 | 1,
+                min: rng.next_u64() as i64,
+                max: rng.next_u64() as i64,
+                sum: i128::from(rng.next_u64() as i64) << 32,
+                p95: rng.next_u64() as i64,
+                n_hot: rng.next_u64() as u32,
+                hist: (0..buckets).map(|_| rng.next_u64() as u32).collect(),
+            })
+            .collect();
+        let rollup = Rollup {
+            level,
+            params: RollupParams {
+                hot_threshold: Some(1.0),
+                edges,
+            },
+            rows,
+        };
+        encode(&rollup).expect("encode").len()
+    };
+    let edges: Vec<f64> = (0..MAX_EDGES).map(|i| i as f64).collect();
+    let sizes = (
+        largest(Level::L1, Vec::new()),
+        largest(Level::L2, edges.clone()),
+    );
+    assert!(
+        sizes.0 <= max_blob(Level::L1)
+            && sizes.1 <= max_blob(Level::L2)
+            && MAX_BLOB == max_blob(Level::L1)
+            && edges_to_blob(&edges).len() == MAX_EDGES_BLOB,
+        "{sizes:?}"
+    );
+}
+
 #[test]
 fn rollups_equal_the_naive_oracle() {
     check("rollup-oracle", 60, |rng, case| {
