@@ -6,7 +6,7 @@
 //! which the caller passes with [`super::evaluate_with`].
 
 use super::cpus::{self, CpuMatch, CpuVendor};
-use super::inputs::{AcPower, IgpuUse, PowerLimitSummary, Telemetry};
+use super::inputs::{AcPower, IgpuUse, NotRead, PowerLimitSummary, Telemetry};
 use super::lookback::{CPU_DAYS, WORKLOAD_DAYS};
 use super::rules::{
     BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor, is_laptop, note_laptop,
@@ -88,11 +88,14 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         return g.finish(item);
     };
     let installed = installed_ram(&mut g, inv);
+    // Item 530 (BC-3441): the RAM of an older reading is not the RAM Windows sees now when the newest reading could not
+    // be read (LC-07), so it is not named then.
     let usable = telemetry
         .memory
         .as_ref()
         .map(|m| m.ram_bytes)
-        .filter(|b| *b > 0 && installed.is_none_or(|i| *b <= i));
+        .filter(|b| *b > 0 && installed.is_none_or(|i| *b <= i))
+        .filter(|_| telemetry.not_read_of(&["mem.total"], None).is_none());
     if let Some(b) = usable {
         g.evidence.push(Evidence::telemetry(
             "mem.total",
@@ -143,7 +146,33 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         .iter()
         .find(|u| u.gpu == **igpu)
         .filter(|u| u.usable());
+    // Item 530 (BC-977): readings of their use, or of the labels that tell the seconds in use, that could not be read
+    // may hold the use the others do not show: no "almost no work" from the others, and no "not recorded yet" or "too
+    // little active time" when they are what is missing (review 530-tests-6).
+    let unread: Vec<&NotRead> = telemetry
+        .not_read
+        .iter()
+        .filter(|n| {
+            !n.oldest
+                && (n.metric == "label.state"
+                    || (n.metric.starts_with("gpu.util.") && n.entity == format!("gpu.{igpu}")))
+        })
+        .collect();
+    let not_read = |mut g: Gather<'_>, mut item: Item| {
+        g.missing.extend(unread.iter().map(|n| n.missing()));
+        item.confidence = None;
+        item.why = None;
+        item.summary = format!(
+            "The integrated graphics reserve {}{of_ram}, but some readings of their use could not be read, so Perfy \
+             cannot tell whether they are needed.",
+            gib_text(reserve)
+        );
+        g.finish(item)
+    };
     let Some(u) = usage else {
+        if !unread.is_empty() {
+            return not_read(g, item);
+        }
         g.missing.push(format!(
             "telemetry gpu.util.3d of the integrated GPU (gpu.{igpu}) over the last {CPU_DAYS} days"
         ));
@@ -166,6 +195,9 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         ),
     ));
     if u.active_seconds < IGPU_ACTIVE_MIN_SECONDS {
+        if !unread.is_empty() {
+            return not_read(g, item);
+        }
         g.missing.push(format!(
             "at least 1 h of active time with the integrated GPU's use recorded ({} so far)",
             words::duration(u.active_seconds)
@@ -230,6 +262,9 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
             gib_text(reserve)
         );
         return g.finish(item);
+    }
+    if !unread.is_empty() {
+        return not_read(g, item);
     }
     item.state = State::Advised;
     // 249: at most medium: a program or screen that needs them later (an encoder, a second screen) is not known.
@@ -493,9 +528,26 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
         actions.push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
     }
     // 249 (AR-06): a power-saving setting on a laptop that runs on battery most of the time saves the battery as
-    // designed: a note for games, not advice.
-    let on_battery = ac.filter(|a| a.mostly_on_battery() && is_laptop(inv));
+    // designed: a note for games, not advice. Review 530-robustness-2 (BC-977, BC-3442): the seconds of `power.ac`
+    // that could not be read are on neither power source; they may all have been on AC power, so "most of the time
+    // on battery" needs the battery seconds read to outnumber the AC seconds read plus them. Otherwise the power source
+    // is not known, as when it is not recorded.
     let efficiency = mode.is_some_and(is_efficiency_mode);
+    let ac_unread = telemetry.not_read_of(&["power.ac"], None);
+    let on_battery = ac.filter(|a| {
+        is_laptop(inv)
+            && match ac_unread {
+                None => a.mostly_on_battery(),
+                Some(n) => AcPower {
+                    on_ac_seconds: a.on_ac_seconds.saturating_add(n.seconds),
+                    on_battery_seconds: a.on_battery_seconds,
+                }
+                .mostly_on_battery(),
+            }
+    });
+    if let Some(n) = ac_unread.filter(|_| is_laptop(inv) && (saver || efficiency)) {
+        g.missing.push(n.missing());
+    }
     if let Some(a) = on_battery.filter(|_| saver || efficiency) {
         g.evidence.push(Evidence::telemetry(
             "power.ac",
@@ -671,9 +723,27 @@ fn watts(v: f64) -> String {
     format!("{:.0} W", v.floor())
 }
 
-pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
+/// D14's series, read through the broker (`advice_cpu::power_limits`).
+const D14_SERIES: [&str; 4] = [
+    "cpu.pl1.limit",
+    "cpu.pl2.limit",
+    "cpu.pl1.time",
+    "cpu.throttle",
+];
+
+/// D14 over the broker's limits. Review 530-correctness-2 (BC-977, BC-3443): `telemetry` gives D14's series whose
+/// readings could not be read (`Telemetry::not_read`): a limit whose newest reading may be in a block that does not
+/// decode is passed as `None`, which D14 never takes for a limit the register did not give. With such a limit, D14
+/// concludes only the advice the limits read show; "nothing to change", "recorded none" and "gave no value" are not
+/// said, and the readings are named as missing inputs.
+pub fn d14(inv: Inv<'_>, telemetry: &Telemetry, limits: Option<&PowerLimitSummary>) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D14, Check::DayZero, State::InsufficientEvidence, "");
+    let unread: Vec<&NotRead> = D14_SERIES
+        .iter()
+        .filter_map(|s| telemetry.not_read_of(&[s], None))
+        .collect();
+    let unread_of = |series: &str| unread.iter().copied().find(|n| n.metric == series);
     let written = g.note("cpu.vendor");
     if written.is_none() {
         g.note("cpu.name");
@@ -767,6 +837,14 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         return g.finish(item);
     }
     let Some(l) = limits.filter(|l| l.has_data()) else {
+        // Review 530-correctness-2: readings that could not be read are no PawnIO that recorded none.
+        if !unread.is_empty() {
+            g.missing.extend(unread.iter().map(|n| n.missing()));
+            item.summary = "Readings of the processor's power-limit registers could not be read, so the power limits \
+                            are not checked."
+                .to_owned();
+            return g.finish(item);
+        }
         // CS-D7: most Intel machines have no PawnIO; an insufficient-evidence card on each would be noise.
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
@@ -786,13 +864,32 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         words::duration(l.throttle_seconds)
     );
     for (series, v) in [("cpu.pl1.limit", pl1), ("cpu.pl2.limit", pl2)] {
-        match v {
-            Some(v) => g
+        match (v, unread_of(series)) {
+            (Some(v), _) => g
                 .evidence
                 .push(Evidence::telemetry(series, format!("{v:.3} W, {span}"))),
-            None => g.missing.push(format!("telemetry {series}")),
+            // Review 530-correctness-2: the newest reading could not be read.
+            (None, Some(n)) => g.missing.push(n.missing()),
+            (None, None) => g.missing.push(format!("telemetry {series}")),
         }
     }
+    // The other series whose readings could not be read (the time window, the throttle mask) are named too.
+    for n in unread
+        .iter()
+        .filter(|n| !matches!(n.metric.as_str(), "cpu.pl1.limit" | "cpu.pl2.limit"))
+    {
+        g.missing.push(n.missing());
+    }
+    // Review 530-correctness-2: a limit not passed because its newest reading could not be read (not a limit the
+    // register gave no value for).
+    let not_known: Vec<&str> = [
+        ("PL1 (the long-duration power limit)", pl1, "cpu.pl1.limit"),
+        ("PL2 (the short-duration power limit)", pl2, "cpu.pl2.limit"),
+    ]
+    .into_iter()
+    .filter(|(_, v, series)| v.is_none() && unread_of(series).is_some())
+    .map(|(name, _, _)| name)
+    .collect();
     if let Some(t) = l.tau_s.filter(|t| t.is_finite() && *t > 0.0) {
         g.evidence.push(Evidence::telemetry(
             "cpu.pl1.time",
@@ -804,9 +901,13 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         ));
     }
     if pl1.is_none() && pl2.is_none() {
-        item.summary =
+        item.summary = if not_known.is_empty() {
             "The processor's power limits were not read: its power-limit register gave no value."
-                .to_owned();
+                .to_owned()
+        } else {
+            "The newest readings of the processor's power limits could not be read, so they are not checked."
+                .to_owned()
+        };
         return g.finish(item);
     }
     let row = cpu_row(inv);
@@ -878,10 +979,26 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         .to_owned(),
     );
     if !fires {
-        item.state = State::Ok;
         let within = figure.map_or_else(String::new, |(what, value)| {
             format!(", within {what}, {value}")
         });
+        // Review 530-correctness-2: a limit whose newest reading could not be read may be above Intel's figure.
+        if !not_known.is_empty() {
+            item.confidence = None;
+            item.why = None;
+            item.summary = format!(
+                "The board sets {}{within}, but the newest reading of {} could not be read, so {} not checked.",
+                limits_text(pl1, pl2),
+                join_and(&not_known),
+                if not_known.len() == 1 {
+                    "it is"
+                } else {
+                    "they are"
+                }
+            );
+            return g.finish(item);
+        }
+        item.state = State::Ok;
         item.summary = format!(
             "The board sets {}{within}: nothing to change.",
             limits_text(pl1, pl2)

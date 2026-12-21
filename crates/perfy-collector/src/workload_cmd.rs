@@ -1650,20 +1650,21 @@ fn memory_need(
     Ok((Peaks::of(&peaks), stress.read))
 }
 
-/// The valid samples of a series over `[from, to)`, by tick.
+/// The valid samples of a series over `[from, to)`, by tick, and the spans of the range whose samples are not known
+/// (item 530, BC-977: a stored block that does not decode).
 fn values(
     view: &StoreView,
     e: &SeriesEntry,
     from: Timestamp,
     to: Timestamp,
-) -> Result<BTreeMap<i64, f64>, String> {
-    Ok(view
-        .read_series(e.id, from, to)
-        .map_err(ctx("read"))?
+) -> Result<(BTreeMap<i64, f64>, Vec<UnreadSpan>), String> {
+    let read = crate::advice_reads::read_known(view, e, from, to).map_err(ctx("read"))?;
+    let values = read
         .points
         .iter()
         .filter_map(|p| p.usable().map(|v| (p.ts.micros(), v)))
-        .collect())
+        .collect();
+    Ok((values, read.unread))
 }
 
 fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'a SeriesEntry> {
@@ -2562,25 +2563,36 @@ fn discrete_series<'a>(
 }
 
 /// The highest dedicated VRAM of the discrete GPU during each AI session (H1-03: per session, for a typical peak).
+/// Item 530 (BC-977): the seconds of a stored block that does not decode are left out of the session's peak and counted
+/// (named in the Inputs paragraph); before, they read as seconds without a reading. The peaks are evidence only, a
+/// lower bound that sizes nothing (advisor.md §12.2b), so a peak of the seconds read stays one.
 fn ai_vram_peak(
     view: &StoreView,
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
-) -> Result<Option<Peaks>, String> {
+) -> Result<(Option<Peaks>, UnreadSeconds), String> {
     let gpus = discrete_series(view, entries, "gpu.vram.dedicated")?;
     let mut peaks: Vec<(Timestamp, u64)> = Vec::new();
+    let mut not_read = UnreadSeconds::default();
     for s in sessions.iter().filter(|s| s.workload == Workload::Ai) {
         let mut peak: Option<f64> = None;
+        let mut unread: Vec<UnreadSpan> = Vec::new();
         for e in &gpus {
-            for v in values(view, e, s.start, s.end)?.into_values() {
+            let (v, spans) = values(view, e, s.start, s.end)?;
+            unread.extend(spans);
+            for v in v.into_values() {
                 peak = Some(peak.map_or(v, |p| p.max(v)));
             }
         }
+        not_read.add(
+            crate::advice_reads::span_seconds(&unread),
+            unread.first().map(|u| u.cause.as_str()),
+        );
         if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
             peaks.push((s.start, p as u64));
         }
     }
-    Ok(Peaks::of(&peaks))
+    Ok((Peaks::of(&peaks), not_read))
 }
 
 /// The median of `v` (the lower middle value for an even count).
@@ -3260,6 +3272,14 @@ pub(crate) struct ReadNotes {
     pub game_seconds_error: Option<String>,
     /// Item 483 (R483-F3): what that scan read of the inventory's display lists, when it left displays unidentified.
     pub game_displays: DisplaysRead,
+    /// Item 530 (BC-977): the seconds of the AI sessions whose `gpu.vram.dedicated` did not read, left out of their
+    /// adapter peaks (H1-03, evidence only).
+    pub ai_vram_not_read: UnreadSeconds,
+    /// Item 530: the seconds of the NVMe thermal episodes read whose `disk.temp` did not read, left out of the drives'
+    /// peaks; and the episodes whose `disk.throttle.time` did not read, not listed (X.nvme counts them by their length,
+    /// as episodes whose counters were not read).
+    pub nvme_temp_not_read: UnreadSeconds,
+    pub nvme_throttle_not_read: UnreadSeconds,
 }
 
 /// The Inputs line of the cool-start clock (DEC-152): what it read and what it learned; empty after a read error
@@ -3459,6 +3479,34 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
     out
 }
 
+/// Item 530 (BC-977): the seconds these reads left out because a block of a series they read does not decode, one part
+/// each, for the one Inputs line that names them with the day-0 CPU telemetry's (`advice_cmd`; review 530-tests-5: one
+/// line each pushed the last of the reply's 16 Inputs lines out): "dedicated GPU memory during the AI sessions: 7200 s
+/// (gpu.vram.dedicated: the block of ... does not decode (...))".
+pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(e) = &n.ai_vram_not_read.cause {
+        out.push(format!(
+            "dedicated GPU memory during the AI sessions: {} s ({e})",
+            n.ai_vram_not_read.seconds
+        ));
+    }
+    if let Some(e) = &n.nvme_temp_not_read.cause {
+        out.push(format!(
+            "temperature of the NVMe drives in their thermal episodes: {} s ({e})",
+            n.nvme_temp_not_read.seconds
+        ));
+    }
+    if let Some(e) = &n.nvme_throttle_not_read.cause {
+        out.push(format!(
+            "thermal-management time of the NVMe drives: {} s of their thermal episodes, those episodes counted by \
+             their length ({e})",
+            n.nvme_throttle_not_read.seconds
+        ));
+    }
+    out
+}
+
 /// The telemetry summary over `[now − WORKLOAD_DAYS, now]` (the tests' entry; the Advice reads [`telemetry_read`]).
 #[cfg(test)]
 pub(crate) fn telemetry(view: &StoreView, now: Timestamp) -> Result<WorkloadTelemetry, String> {
@@ -3589,13 +3637,14 @@ pub(crate) fn telemetry_read(
     )?;
     let cooling = cooling.map(|c| CoolingClocks { learned, ..c });
     mark("cross scan");
-    let ai_vram = ai_vram_peak(view, &entries, &sessions)?;
+    let (ai_vram, ai_vram_not_read) = ai_vram_peak(view, &entries, &sessions)?;
     mark("telemetry: AI VRAM");
     let mut notes = ReadNotes {
         scan,
         cool,
         minutes,
         memory_need_error,
+        ai_vram_not_read,
         ..ReadNotes::default()
     };
     // An optional input as well: without it GAME.vram names the missing input and buys nothing; the Inputs paragraph
@@ -3635,11 +3684,14 @@ pub(crate) fn telemetry_read(
         }
     };
     // 249 (AR-08): the composite temperature peaks of the NVMe drives' thermal episodes; a read error passes none.
-    let nvme_temp_peaks = crate::advice_cmd::optional(nvme_temp_peaks(view, &entries, &episodes))?
-        .unwrap_or_default();
+    let (nvme_temp_peaks, nvme_temp_not_read) =
+        crate::advice_cmd::optional(nvme_temp_peaks(view, &entries, &episodes))?
+            .unwrap_or_default();
     // Item 454: the drives' thermal-management seconds in those episodes; a read error passes none.
-    let nvme_throttle =
+    let (nvme_throttle, nvme_throttle_not_read) =
         crate::advice_cmd::optional(nvme_throttle(view, &entries, &episodes))?.unwrap_or_default();
+    notes.nvme_temp_not_read = nvme_temp_not_read;
+    notes.nvme_throttle_not_read = nvme_throttle_not_read;
     let telemetry = WorkloadTelemetry {
         from,
         to: now,
@@ -3759,17 +3811,24 @@ fn throttle_bound(from: i64, to: i64) -> u64 {
     u64::try_from(us / 1_000_000).unwrap_or(0)
 }
 
+/// What [`nvme_throttle`] read: per episode listed its start, its drive's model and its thermal-management seconds, and
+/// the seconds of the episodes not listed because a block of their counters does not decode (item 530).
+pub(crate) type ThrottleRead = (Vec<(Timestamp, String, u64)>, UnreadSeconds);
+
 /// Item 454 (review 447, B2-01): per NVMe `nvme_thermal` episode read ([`newest_nvme_thermal`]: the newest
 /// [`NVME_TEMP_EPISODES`], each read for [`NVME_TEMP_SECONDS`] at most), its start, its drive's model and the seconds
 /// of its drive's thermal-management counters (`disk.throttle.time`) over [`throttle_window`], capped by
 /// [`throttle_bound`]; an episode whose drive has no such series is not listed. Episodes name the drive by its
 /// model only, so with two drives of one model the larger of their counts is taken, never their sum. The
-/// evaluation's interrupt is checked before each read.
+/// evaluation's interrupt is checked before each read. Item 530 (BC-977): an episode whose window holds a stored block
+/// of one of those counters that does not decode is not listed, and its unread seconds are counted: X.nvme then counts
+/// it by its length, as an episode whose counters were not read. Before, the deltas of that block read as no thermal
+/// management, so an episode could count 0 s, and a store whose episodes all read 0 s concluded "temperature only".
 pub(crate) fn nvme_throttle(
     view: &StoreView,
     entries: &[SeriesEntry],
     episodes: &[EpisodeSummary],
-) -> Result<Vec<(Timestamp, String, u64)>, String> {
+) -> Result<ThrottleRead, String> {
     let counters: Vec<(&SeriesEntry, String)> = entries
         .iter()
         .filter(|e| e.metric == "disk.throttle.time")
@@ -3779,40 +3838,55 @@ pub(crate) fn nvme_throttle(
         })
         .collect();
     let mut out = Vec::new();
+    let mut not_read = UnreadSeconds::default();
     let thermal = newest_nvme_thermal(episodes);
     for ep in &thermal {
         let (from, to) = throttle_window(ep, &thermal);
         let bound = throttle_bound(from, to);
         let mut counted: Option<u64> = None;
+        let mut unread: Vec<UnreadSpan> = Vec::new();
         for (series, _) in counters.iter().filter(|(_, m)| *m == ep.resource.name) {
             crate::advice_cmd::checkpoint()?;
-            let read = view
-                .read_series(
-                    series.id,
-                    Timestamp::from_micros(from),
-                    Timestamp::from_micros(to.saturating_add(1)),
-                )
-                .map_err(|e| format!("disk.throttle.time: {e}"))?;
+            let read = crate::advice_reads::read_known(
+                view,
+                series,
+                Timestamp::from_micros(from),
+                Timestamp::from_micros(to.saturating_add(1)),
+            )
+            .map_err(|e| format!("disk.throttle.time: {e}"))?;
+            unread.extend(read.unread);
             let seconds =
                 throttle_seconds(read.points.iter().filter_map(|p| p.usable())).min(bound);
             counted = Some(counted.map_or(seconds, |c| c.max(seconds)));
+        }
+        if !unread.is_empty() {
+            not_read.add(
+                crate::advice_reads::span_seconds(&unread),
+                unread.first().map(|u| u.cause.as_str()),
+            );
+            continue;
         }
         if let Some(seconds) = counted {
             out.push((ep.start, ep.resource.name.clone(), seconds));
         }
     }
-    Ok(out)
+    Ok((out, not_read))
 }
 
 /// 249 (AR-08): per NVMe drive (its model, as the episodes name it), the highest usable `disk.temp` in its
 /// `nvme_thermal` episodes; bounded to [`NVME_TEMP_EPISODES`] episodes of [`NVME_TEMP_SECONDS`] each (BC-975), with
-/// the evaluation's interrupt checked before each read.
+/// the evaluation's interrupt checked before each read. Item 530 (BC-977): the seconds of a stored block that does not
+/// decode are left out of the peak and counted (the Inputs paragraph names them); before, they read as seconds without
+/// a reading. The peak is X.nvme's "up to N °C" of the episodes, which a peak of the seconds read still is.
 pub(crate) fn nvme_temp_peaks(
     view: &StoreView,
     entries: &[SeriesEntry],
     episodes: &[EpisodeSummary],
-) -> Result<Vec<(String, f64)>, String> {
+) -> Result<(Vec<(String, f64)>, UnreadSeconds), String> {
     let mut peaks: BTreeMap<String, f64> = BTreeMap::new();
+    // Item 530: the spans of every read, counted once at the end (two drives of one model, or two episodes, may read
+    // the same block). BOUND: one per block read that does not decode.
+    let mut unread: Vec<UnreadSpan> = Vec::new();
     let temps: Vec<(&SeriesEntry, String)> = entries
         .iter()
         .filter(|e| e.metric == "disk.temp")
@@ -3829,13 +3903,14 @@ pub(crate) fn nvme_temp_peaks(
         );
         for (series, _) in temps.iter().filter(|(_, m)| *m == ep.resource.name) {
             crate::advice_cmd::checkpoint()?;
-            let read = view
-                .read_series(
-                    series.id,
-                    ep.start,
-                    Timestamp::from_micros(end.saturating_add(1)),
-                )
-                .map_err(|e| format!("disk.temp: {e}"))?;
+            let read = crate::advice_reads::read_known(
+                view,
+                series,
+                ep.start,
+                Timestamp::from_micros(end.saturating_add(1)),
+            )
+            .map_err(|e| format!("disk.temp: {e}"))?;
+            unread.extend(read.unread);
             for v in read
                 .points
                 .iter()
@@ -3849,5 +3924,10 @@ pub(crate) fn nvme_temp_peaks(
             }
         }
     }
-    Ok(peaks.into_iter().collect())
+    let mut not_read = UnreadSeconds::default();
+    not_read.add(
+        crate::advice_reads::span_seconds(&unread),
+        unread.first().map(|u| u.cause.as_str()),
+    );
+    Ok((peaks.into_iter().collect(), not_read))
 }

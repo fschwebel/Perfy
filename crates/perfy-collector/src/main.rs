@@ -30,6 +30,8 @@ mod advice_measure_tests;
 mod advice_memo;
 #[cfg(test)]
 mod advice_memo_tests;
+#[cfg(test)]
+mod advice_points_tests;
 mod advice_reads;
 #[cfg(test)]
 mod advice_reads_tests;

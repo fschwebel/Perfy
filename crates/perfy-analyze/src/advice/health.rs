@@ -29,7 +29,7 @@
 //!   support sites publish one for their drives); Perfy names no product.
 
 use super::date::{Date, utc_minute_text};
-use super::inputs::{CounterSpan, DiskProtocol, Telemetry};
+use super::inputs::{CounterSpan, DiskProtocol, NotRead, Telemetry};
 use super::rules::Inv;
 use super::words;
 use super::{Check, Evidence, Item, RuleId, Severity, State};
@@ -277,13 +277,26 @@ fn read_span_text(seconds: u64) -> String {
     }
 }
 
-/// D16 on one drive named `name`.
-fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>) -> Found {
+/// The series D16 reads, counts and states.
+const SERIES: [&str; 7] = [
+    "disk.reallocated",
+    "disk.pending",
+    "disk.uncorrectable",
+    "disk.media_errors",
+    "disk.critical_warning",
+    "disk.spare",
+    "disk.wear",
+];
+
+/// D16 on one drive named `name`. Item 530 (BC-977): `unread` holds its series with readings that could not be read;
+/// a count among them gives what its readings read show (a rise, a warning) but no "has not risen" or "unchanged".
+fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>, unread: &[&NotRead]) -> Found {
     let mut f = Found::default();
     for (count, span) in d.counts() {
         let Some(c) = span.filter(|c| usable_count(c.first) && usable_count(c.last)) else {
             continue;
         };
+        let partial = unread.iter().any(|n| n.metric == count.series());
         f.read = true;
         let over = read_seconds(c);
         f.counted_over = Some(f.counted_over.map_or(over, |o| o.min(over)));
@@ -318,6 +331,8 @@ fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>) -> Found {
                 "On {name}, {} rose in the last {D16_RISE_DAYS} days and is back to 0.",
                 count.name()
             ));
+        } else if partial {
+            // Item 530: not judged (named by `d16`).
         } else if c.last > 0 {
             f.watched.push(if c.first == c.last {
                 format!(
@@ -440,22 +455,43 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let mut read = 0usize;
     // 432: the shortest time any error count of any drive was read over.
     let mut counted_over: Option<u64> = None;
+    // Item 530 (BC-977): the drives with readings that could not be read, and those series: what their readings read
+    // show is said, but they are never among the drives that report nothing.
+    let mut not_judged: Vec<String> = Vec::new();
+    let mut unread_series: Vec<&NotRead> = Vec::new();
     for d in drives {
         let mut evidence = Vec::new();
         let name = match letters(inv, &d.model, &mut evidence) {
             Some(v) => format!("the {} drive ({v})", d.model),
             None => format!("the {} drive", d.model),
         };
-        let f = judge(d, &name, &mut evidence);
+        let unread: Vec<&NotRead> = telemetry
+            .not_read
+            .iter()
+            .filter(|n| n.entity == d.model && SERIES.contains(&n.metric.as_str()))
+            .collect();
+        let f = judge(d, &name, &mut evidence, &unread);
         item.evidence.extend(evidence);
+        if !unread.is_empty() {
+            if !not_judged.contains(&name) {
+                not_judged.push(name.clone());
+            }
+            for n in unread {
+                if !unread_series.contains(&n) {
+                    unread_series.push(n);
+                }
+            }
+        }
         if !f.read {
             continue;
         }
         read = read.saturating_add(1);
-        counted_over = match (counted_over, f.counted_over) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        if !not_judged.contains(&name) {
+            counted_over = match (counted_over, f.counted_over) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
         item.notes.extend(f.notes);
         if !f.advised.is_empty() {
             warning |= f.warning;
@@ -469,16 +505,47 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             ));
         }
         watched.extend(f.watched);
-        if f.facts.is_empty() {
+        if not_judged.contains(&name) {
+            // Item 530: named below, never as a drive that reports nothing.
+        } else if f.facts.is_empty() {
             fine.push(name);
         } else {
             fine.push(format!("{name} ({})", f.facts.join(", ")));
         }
     }
-    if read == 0 {
+    // Item 530: what could not be read is a missing input, whatever the verdict.
+    item.missing
+        .extend(unread_series.iter().map(|n| n.missing()));
+    let unjudged = (!not_judged.is_empty()).then(|| {
+        format!(
+            "The health readings of {} could not all be read, so {} not judged.",
+            and_list(&not_judged),
+            if not_judged.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            }
+        )
+    });
+    if read == 0 && unjudged.is_none() {
         item.missing.push(MISSING.to_owned());
         item.summary = "No drive health readings of the last 30 days are stored.".to_owned();
         return item;
+    }
+    if let Some(sentence) = unjudged {
+        if advised.is_empty() && watched.is_empty() {
+            // Item 530: no verdict that no drive reports anything while one is not judged.
+            item.summary = if fine.is_empty() {
+                sentence
+            } else {
+                format!(
+                    "No drive reports a warning at its latest reading: {}. {sentence}",
+                    and_list(&fine)
+                )
+            };
+            return item;
+        }
+        item.notes.push(sentence);
     }
     item.confidence = Some(ConfidenceClass::High);
     item.why = Some(READ.to_owned());

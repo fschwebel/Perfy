@@ -169,26 +169,80 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
             ),
         ));
     }
+    // Review 530-tests-6 (BC-977, BC-3443): a newest reading that may be in a stored block that does not decode is not
+    // passed, and `Telemetry::not_read` names it: D18 says that it could not be read, never that it is not recorded.
+    let saver_unread = telemetry
+        .not_read_of(&["power.saver"], None)
+        .filter(|_| saver.is_none());
+    let mode_unread = telemetry
+        .not_read_of(&["power.effective_mode"], None)
+        .filter(|_| mode.is_none());
+    let ac_unread = telemetry
+        .not_read_of(&["power.ac"], None)
+        .filter(|_| ac.is_none());
     if plan.is_none() && saver.is_none() && mode.is_none() {
         g.missing.push("inventory power.plan".to_owned());
-        g.missing.push(format!(
-            "telemetry power.effective_mode and power.saver of the last {POWER_HOURS} h"
-        ));
-        item.summary =
-            "The power plan, the power mode and Energy saver are not recorded.".to_owned();
+        let not_read: Vec<String> = [
+            ("the power mode", mode_unread),
+            ("Energy saver", saver_unread),
+        ]
+        .into_iter()
+        .filter_map(|(what, n)| n.map(|n| (what, n)))
+        .map(|(what, n)| {
+            g.missing.push(n.missing());
+            what.to_owned()
+        })
+        .collect();
+        if not_read.is_empty() {
+            g.missing.push(format!(
+                "telemetry power.effective_mode and power.saver of the last {POWER_HOURS} h"
+            ));
+            item.summary =
+                "The power plan, the power mode and Energy saver are not recorded.".to_owned();
+        } else {
+            let mut absent = vec!["the power plan".to_owned()];
+            if mode_unread.is_none() {
+                g.missing.push(format!(
+                    "telemetry power.effective_mode of the last {POWER_HOURS} h with a power mode"
+                ));
+                absent.push("the power mode".to_owned());
+            }
+            if saver_unread.is_none() {
+                g.missing
+                    .push(format!("telemetry power.saver of the last {POWER_HOURS} h"));
+                absent.push("Energy saver".to_owned());
+            }
+            item.summary = format!(
+                "{} {} not recorded, and the newest {} of {} could not be read, so the power settings are not \
+                 checked.",
+                capitalise(&and_list(&absent)),
+                if absent.len() == 1 { "is" } else { "are" },
+                if not_read.len() == 1 {
+                    "reading"
+                } else {
+                    "readings"
+                },
+                and_list(&not_read)
+            );
+        }
         return g.finish(item);
     }
     if plan.is_none() {
         g.missing.push("inventory power.plan".to_owned());
     }
-    if saver.is_none() {
-        g.missing
-            .push(format!("telemetry power.saver of the last {POWER_HOURS} h"));
+    match (saver, saver_unread) {
+        (Some(_), _) => {}
+        (None, Some(n)) => g.missing.push(n.missing()),
+        (None, None) => g
+            .missing
+            .push(format!("telemetry power.saver of the last {POWER_HOURS} h")),
     }
-    if mode.is_none() {
-        g.missing.push(format!(
+    match (mode, mode_unread) {
+        (Some(_), _) => {}
+        (None, Some(n)) => g.missing.push(n.missing()),
+        (None, None) => g.missing.push(format!(
             "telemetry power.effective_mode of the last {POWER_HOURS} h with a power mode"
-        ));
+        )),
     }
     let battery = p.battery || is_laptop(inv);
     if let Some(r) = ac.filter(|_| battery) {
@@ -254,18 +308,21 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
         });
     }
     if findings.is_empty() {
-        // Only what was read is judged; the rest is named as not checked.
-        let (mut checked, mut unread) = (Vec::new(), Vec::new());
+        // Only what was read is judged; the rest is named as not checked. Review 530-tests-6: a newest reading that
+        // could not be read is named so, apart from those that are not recorded.
+        let (mut checked, mut unread, mut not_read) = (Vec::new(), Vec::new(), Vec::new());
         match plan {
             Some(_) => checked.push(plan_text(plan, guid)),
             None => unread.push("the power plan".to_owned()),
         }
         match mode.and_then(|(_, c)| mode_name(c)) {
             Some(m) => checked.push(format!("the power mode is {m}")),
+            None if mode_unread.is_some() => not_read.push("the power mode".to_owned()),
             None => unread.push("the power mode".to_owned()),
         }
         match saver {
             Some(_) => checked.push("Energy saver is off".to_owned()),
+            None if saver_unread.is_some() => not_read.push("Energy saver".to_owned()),
             None => unread.push("Energy saver".to_owned()),
         }
         item.state = State::Ok;
@@ -281,15 +338,24 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
             .to_owned(),
         );
         item.summary = format!("{}: nothing to change.", capitalise(&and_list(&checked)));
+        let they = |n: usize| if n == 1 { "it is" } else { "they are" };
         if !unread.is_empty() {
             item.summary.push_str(&format!(
                 " Perfy has no recent reading of {}, so {} not checked.",
                 and_list(&unread),
-                if unread.len() == 1 {
-                    "it is"
+                they(unread.len())
+            ));
+        }
+        if !not_read.is_empty() {
+            item.summary.push_str(&format!(
+                " The newest {} of {} could not be read, so {} not checked.",
+                if not_read.len() == 1 {
+                    "reading"
                 } else {
-                    "they are"
-                }
+                    "readings"
+                },
+                and_list(&not_read),
+                they(not_read.len())
             ));
         }
         return g.finish(item);
@@ -318,12 +384,22 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
             );
         }
         None => {
-            g.missing
-                .push("telemetry power.ac (whether the laptop was plugged in)".to_owned());
+            // Review 530-tests-6: a newest reading of the power source that could not be read is named so.
+            match ac_unread {
+                Some(n) => g.missing.push(n.missing()),
+                None => g
+                    .missing
+                    .push("telemetry power.ac (whether the laptop was plugged in)".to_owned()),
+            }
             item.summary = format!(
-                "{}, but whether the laptop was plugged in at the latest reading is not recorded: on battery these \
-                 settings save the battery as designed.",
-                capitalise(&and_list(&listed))
+                "{}, but whether the laptop was plugged in at the latest reading is {}: on battery these settings \
+                 save the battery as designed.",
+                capitalise(&and_list(&listed)),
+                if ac_unread.is_some() {
+                    "not known (the newest reading of the power source could not be read)"
+                } else {
+                    "not recorded"
+                }
             );
         }
         Some(true) => {

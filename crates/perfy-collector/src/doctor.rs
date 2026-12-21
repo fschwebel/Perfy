@@ -176,6 +176,10 @@ pub struct SelfCostFacts {
     /// Mean busy time of the relabel after a classifier upgrade, seconds per tick (`self.relabel.busy`, part of
     /// the CPU time; N3R-F09); `None` without the series.
     pub relabel: Option<f64>,
+    /// Item 530 (BC-977): the seconds of the window whose self-cost samples did not read (a stored block that does not
+    /// decode), left out of the figures above, and the first cause; a latest value that such a block may hold is
+    /// `None`.
+    pub not_read: crate::advice_reads::UnreadSeconds,
 }
 
 /// What the PawnIO line of the report says (TM-59, SG5-01).
@@ -334,19 +338,23 @@ fn percentile_95(sorted: &[f64]) -> Option<f64> {
     sorted.get(rank - 1).copied()
 }
 
-/// The valid values of the series (`metric`, source `collector`) over `[from, to)`.
+/// The valid values of the series (`metric`, source `collector`) over `[from, to)`, by tick (µs) in time order. Item
+/// 530 (BC-977): the spans of the range whose samples did not read (a stored block that does not decode) are added to
+/// `unread`; before, they read as seconds without a sample.
 fn collector_values(
     view: &StoreView,
     entries: &[perfy_store::catalogue::SeriesEntry],
     metric: &str,
-    from: Timestamp,
-    to: Timestamp,
-) -> Option<Vec<f64>> {
+    (from, to): (Timestamp, Timestamp),
+    unread: &mut Vec<crate::advice_reads::UnreadSpan>,
+) -> Option<Vec<(i64, f64)>> {
     let e = entries
         .iter()
         .find(|e| e.metric == metric && e.source == "collector")?;
-    let read = view.read_series(e.id, from, to).ok()?;
-    Some(read.points.iter().filter_map(|p| p.usable()).collect())
+    let read = crate::advice_reads::read_known(view, e, from, to).ok()?;
+    let values = read.usable();
+    unread.extend(read.unread);
+    Some(values)
 }
 
 fn self_cost(
@@ -356,27 +364,48 @@ fn self_cost(
 ) -> Option<SelfCostFacts> {
     let from = Timestamp::from_micros(now.micros().saturating_sub(SELF_COST_WINDOW_US));
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
-    let cpu_values = collector_values(view, entries, "self.cpu.time", from, to)?;
-    let mut sorted = cpu_values.clone();
+    let mut unread = Vec::new();
+    let cpu_values = collector_values(view, entries, "self.cpu.time", (from, to), &mut unread)?;
+    let mut sorted: Vec<f64> = cpu_values.iter().map(|p| p.1).collect();
     sorted.sort_by(f64::total_cmp);
     let cpu = percentile_95(&sorted).map(|p95| {
         let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
         (mean, p95, sorted.len())
     });
-    let last = |metric: &str| {
-        collector_values(view, entries, metric, from, to)?
-            .last()
-            .copied()
+    // Item 530: the latest value is not known when a block after it (or, without a value, any block) did not read.
+    let mut last = |metric: &str| {
+        let mut spans = Vec::new();
+        let values = collector_values(view, entries, metric, (from, to), &mut spans)?;
+        let latest = values.last().copied();
+        let after = match latest {
+            Some((t, _)) => crate::advice_reads::unread_after(&spans, t),
+            None => spans.clone(),
+        };
+        unread.extend(spans);
+        latest.filter(|_| after.is_empty()).map(|(_, v)| v)
     };
+    let (working_set, private_bytes, handles, threads) = (
+        last("self.mem.working_set"),
+        last("self.mem.private"),
+        last("self.handles"),
+        last("self.threads"),
+    );
+    let relabel = collector_values(view, entries, "self.relabel.busy", (from, to), &mut unread)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().map(|p| p.1).sum::<f64>() / v.len() as f64);
+    let mut not_read = crate::advice_reads::UnreadSeconds::default();
+    not_read.add(
+        crate::advice_reads::span_seconds(&unread),
+        unread.first().map(|u| u.cause.as_str()),
+    );
     Some(SelfCostFacts {
         cpu,
-        working_set: last("self.mem.working_set"),
-        private_bytes: last("self.mem.private"),
-        handles: last("self.handles"),
-        threads: last("self.threads"),
-        relabel: collector_values(view, entries, "self.relabel.busy", from, to)
-            .filter(|v| !v.is_empty())
-            .map(|v| v.iter().sum::<f64>() / v.len() as f64),
+        working_set,
+        private_bytes,
+        handles,
+        threads,
+        relabel,
+        not_read,
     })
 }
 
@@ -995,6 +1024,15 @@ pub fn render(r: &Report) -> String {
                 opt(c.handles, 0, ""),
                 opt(c.threads, 0, "")
             ));
+            // Item 530 (BC-977): the samples a stored block that does not decode held, left out above ("-" for a
+            // latest value it may hold).
+            if let Some(cause) = c.not_read.cause.as_ref().filter(|_| c.not_read.seconds > 0) {
+                out.push_str(&format!(
+                    "  not read: {} s of samples, left out ({})\n",
+                    c.not_read.seconds,
+                    shown(cause)
+                ));
+            }
         }
     }
     out.push_str("\nGaps and events (last 24 h)\n");

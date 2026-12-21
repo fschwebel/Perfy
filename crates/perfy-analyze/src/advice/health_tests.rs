@@ -438,3 +438,104 @@ fn the_advice_ends_when_the_count_stops_rising_for_30_days() {
     let after = eval(vec![sata(span(8, 16, 0))]);
     assert_eq!(after.state, State::Watching { until: None });
 }
+
+/// Item 530 (BC-977): an entry of `Telemetry::not_read` for `metric` of the drive `model`, of 4 h.
+fn not_read(metric: &str, model: &str) -> NotRead {
+    NotRead {
+        metric: metric.to_owned(),
+        entity: model.to_owned(),
+        seconds: 4 * 3600,
+        cause: format!(
+            "{metric}: the block of 2026-10-03T04:00:00Z does not decode (bad checksum)"
+        ),
+        oldest: false,
+    }
+}
+
+/// [`eval`] with `entries` not read.
+fn eval_not_read(drives: Vec<DriveHealth>, entries: Vec<NotRead>) -> Item {
+    let inv = inventory();
+    d16(
+        Inv(Some(&inv)),
+        &Telemetry {
+            drive_health: drives,
+            not_read: entries,
+            ..Telemetry::default()
+        },
+    )
+}
+
+/// Item 530 (BC-977): a drive with readings that could not be read (its newest warning here) is never among the drives
+/// that report nothing: with no other finding the item concludes nothing and says what holds for the others. Before,
+/// the same drives gave "No error count rose ... and no drive reports a warning".
+#[test]
+fn a_drive_with_readings_not_read_is_never_one_that_reports_nothing() {
+    let drives = || vec![sata(span(0, 0, 0)), nvme(0.0, 1.0, 0.03)];
+    assert_eq!(eval(drives()).state, State::Ok);
+    let item = eval_not_read(
+        drives(),
+        vec![not_read("disk.critical_warning", "Fixture NVMe 2TB")],
+    );
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(item.confidence.is_none() && !item.concludes());
+    assert_eq!(
+        item.summary,
+        "No drive reports a warning at its latest reading: the Fixture HDD 6TB drive (D:). The health readings of the \
+         Fixture NVMe 2TB drive (C:) could not all be read, so it is not judged."
+    );
+    assert!(
+        item.missing.iter().any(|m| m.starts_with(
+            "telemetry disk.critical_warning of Fixture NVMe 2TB: 4.0 h of readings could not be read"
+        )),
+        "{:?}",
+        item.missing
+    );
+    plain(&item);
+    // The only drive not judged, and one without a reading read at all: named, never "not stored".
+    let item = eval_not_read(
+        vec![DriveHealth::new("Fixture NVMe 2TB", DiskProtocol::Nvme)],
+        vec![not_read("disk.media_errors", "Fixture NVMe 2TB")],
+    );
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert_eq!(
+        item.summary,
+        "The health readings of the Fixture NVMe 2TB drive (C:) could not all be read, so it is not judged."
+    );
+}
+
+/// Item 530 (BC-977, BC-3404): what the readings read show stays: a rise of the other drive is advised, a count with
+/// readings not read gives no "has not risen", and the drive not judged is a note.
+#[test]
+fn a_drive_not_judged_leaves_the_others_findings() {
+    let item = eval_not_read(
+        vec![sata(span(8, 16, 2)), nvme(0.0, 1.0, 0.03)],
+        vec![not_read("disk.wear", "Fixture NVMe 2TB")],
+    );
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.notes.iter().any(|n| n
+            == "The health readings of the Fixture NVMe 2TB drive (C:) could not all be read, so it is not judged."),
+        "{:?}",
+        item.notes
+    );
+    plain(&item);
+    // A count above zero that did not rise in the readings read: no "has not risen" while some did not read.
+    let watched = || vec![sata(span(16, 16, 0))];
+    assert_eq!(eval(watched()).state, State::Watching { until: None });
+    let item = eval_not_read(
+        watched(),
+        vec![not_read("disk.reallocated", "Fixture HDD 6TB")],
+    );
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        !item.summary.contains("has not risen") && !item.summary.contains("unchanged"),
+        "{}",
+        item.summary
+    );
+    // A rise in the readings read is still advised.
+    let item = eval_not_read(
+        vec![sata(span(8, 16, 2))],
+        vec![not_read("disk.reallocated", "Fixture HDD 6TB")],
+    );
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+}

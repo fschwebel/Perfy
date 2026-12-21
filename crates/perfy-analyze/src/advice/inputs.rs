@@ -736,6 +736,86 @@ pub struct Telemetry {
     pub wired_links: Vec<super::wired_link::WiredLink>,
     /// D17 (item 419): the free space of each disk with a recent `disk.free` reading; empty when none was recorded.
     pub drive_free: Vec<super::system_volume::DriveFree>,
+    /// Item 530 (BC-977): the series of the inputs above, and of the CPU telemetry of D12 to D14
+    /// ([`CpuTelemetry`]), whose stored readings did not all read in the window read ([`NotRead`]); empty when every
+    /// one read.
+    pub not_read: Vec<NotRead>,
+}
+
+/// Item 530 (BC-977): a stored series of a day-0 input with readings that could not be read: a stored block of it in
+/// the window read does not decode. The input leaves those readings out (of its peaks, sums and counts; a newest
+/// reading they may hold is not passed), so it can show what the readings read show, never that something did not
+/// happen: a rule that reads the series states no absence from it (no "below the limit", "has not risen" or "no
+/// warning" for its entity) and names it as a missing input. The collector passes an entry only for a series whose
+/// unread readings can change what the rule reads from it (a newest reading only when a reading after the newest one
+/// read did not read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotRead {
+    /// The series' metric (`mem.commit`).
+    pub metric: String,
+    /// The series' entity as the inputs name it: the model of a disk (never its serial), `mem`, `sys` or `cpu/pkg0`;
+    /// for a network interface, which the inputs do not name, empty, or `#` and the series' catalogue number where
+    /// each interface is an entry of its own (`net.link.rx`, one per adapter for D19). As the inputs carry it, not
+    /// sanitised (review 530-correctness-4): a rule compares it with the model of its own input (`DiskSummary::model`,
+    /// `DriveHealth::model`), and the texts are sanitised where they are written, as the rules' other texts.
+    pub entity: String,
+    /// The seconds of the window whose readings did not read (the union of the blocks' spans within it); 0 for a read
+    /// that failed whole (D19's links on a read error of their optional read).
+    pub seconds: u64,
+    /// The first such block and why: "mem.commit: the block of 2026-10-04T08:00:00Z does not decode (...)", or the read
+    /// error.
+    pub cause: String,
+    /// Review 530-correctness-3: the readings not read are the oldest kept ones of the series, before its first reading
+    /// read and before the window the rule judges, with readings read between them and that window: they change
+    /// nothing the rule counts over its window, only which reading is the oldest kept. Only D6 reads such an entry
+    /// (a link error count over every kept reading); [`Telemetry::not_read_of`] leaves it out.
+    pub oldest: bool,
+}
+
+impl NotRead {
+    /// The missing input a rule names for it: "telemetry mem.commit: 4.0 h of readings could not be read (mem.commit:
+    /// the block of ... does not decode (...))"; with a disk's model, "telemetry disk.crc_errors of <model>: ...".
+    pub fn missing(&self) -> String {
+        // A disk is named by its model; the other entities are those of the metric's one device.
+        let of = if self.metric.starts_with("disk.") && !self.entity.is_empty() {
+            format!(" of {}", self.entity)
+        } else {
+            String::new()
+        };
+        // A read that failed whole (an optional read's error): no time to name.
+        if self.seconds == 0 {
+            return format!(
+                "telemetry {}{of}: could not be read ({})",
+                self.metric, self.cause
+            );
+        }
+        format!(
+            "telemetry {}{of}: {} of readings could not be read ({})",
+            self.metric,
+            super::words::duration(self.seconds),
+            self.cause
+        )
+    }
+}
+
+impl Telemetry {
+    /// Item 530: the first entry of [`Telemetry::not_read`] of one of `metrics`, of the entity `entity` when given,
+    /// whose readings not read may change what a rule reads over its window (not an [`NotRead::oldest`] one).
+    pub fn not_read_of(&self, metrics: &[&str], entity: Option<&str>) -> Option<&NotRead> {
+        self.not_read.iter().find(|n| {
+            !n.oldest
+                && metrics.contains(&n.metric.as_str())
+                && entity.is_none_or(|e| n.entity == e)
+        })
+    }
+
+    /// Review 530-correctness-3: the [`NotRead::oldest`] entry of `metric` of `entity`: the oldest kept readings of
+    /// the series did not read.
+    pub fn oldest_not_read_of(&self, metric: &str, entity: &str) -> Option<&NotRead> {
+        self.not_read
+            .iter()
+            .find(|n| n.oldest && n.metric == metric && n.entity == entity)
+    }
 }
 
 /// Labelled seconds of the telemetry window that tell whether a day-0 step applies (H1-07, H1-22): D4 names WSL and

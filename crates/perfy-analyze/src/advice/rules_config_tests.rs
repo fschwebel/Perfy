@@ -245,7 +245,11 @@ fn d14_does_not_apply_to_a_laptop_chassis() {
         tau_s: None,
     };
     let laptop = with(base, &LAPTOP);
-    let item = d14(Inv(Some(&laptop)), Some(&limits));
+    let item = d14(
+        Inv(Some(&laptop)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits),
+    );
     assert_eq!(item.state, State::NotApplicable);
     assert!(
         item.summary.starts_with("This PC is a laptop"),
@@ -254,7 +258,12 @@ fn d14_does_not_apply_to_a_laptop_chassis() {
     );
     let desktop = snap(base);
     assert_eq!(
-        d14(Inv(Some(&desktop)), Some(&limits)).state,
+        d14(
+            Inv(Some(&desktop)),
+            &crate::advice::inputs::Telemetry::default(),
+            Some(&limits)
+        )
+        .state,
         State::Advised
     );
 }

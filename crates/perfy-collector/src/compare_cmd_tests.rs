@@ -401,8 +401,8 @@ fn compare_means_ignore_implausible_samples() {
     let mean = mean_of(
         &view,
         &[e],
-        Timestamp::from_secs(T0),
-        Timestamp::from_secs(T0 + 10),
+        (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 10)),
+        &mut Vec::new(),
     )
     .expect("mean");
     assert_eq!(mean, Some(50.0));
@@ -1121,7 +1121,11 @@ fn a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts() {
         (&names, &sources),
         Reached::ALL,
         &mut u,
-        (&mut mix, &mut UnreadSeconds::default()),
+        (
+            &mut mix,
+            &mut UnreadSeconds::default(),
+            &mut UnreadSeconds::default(),
+        ),
     )
     .expect("complete");
     let labels = crate::timeline::stored(&view, u.start, u.end)

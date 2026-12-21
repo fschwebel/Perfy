@@ -780,7 +780,11 @@ fn limits(pl1: Option<f64>, pl2: Option<f64>) -> PowerLimitSummary {
 #[test]
 fn d14_says_when_the_board_sets_no_effective_limit() {
     let s = snap(RAPTOR);
-    let item = d14(Inv(Some(&s)), Some(&limits(Some(4095.875), Some(4095.875))));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(4095.875), Some(4095.875))),
+    );
     assert_eq!(
         (item.state, item.severity),
         (State::Advised, Severity::Info)
@@ -802,7 +806,11 @@ fn d14_says_when_the_board_sets_no_effective_limit() {
     assert!(item.actions[0].contains("select Intel Default Settings"));
     assert!(!item.actions[0].contains("Baseline"));
     no_problems(&item);
-    let above = d14(Inv(Some(&s)), Some(&limits(Some(253.0), Some(320.0))));
+    let above = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(253.0), Some(320.0))),
+    );
     assert_eq!(above.state, State::Advised);
     assert!(
         above
@@ -832,7 +840,11 @@ fn d14_does_not_apply_to_a_laptop_processor() {
             Some(limits(Some(25.0), Some(44.0))),
             Some(limits(Some(4095.875), Some(4095.875))),
         ] {
-            let item = d14(Inv(Some(&s)), l.as_ref());
+            let item = d14(
+                Inv(Some(&s)),
+                &crate::advice::inputs::Telemetry::default(),
+                l.as_ref(),
+            );
             assert_eq!(item.state, State::NotApplicable, "{name} {l:?}");
             assert!(item.actions.is_empty(), "{name}: {:?}", item.actions);
             assert!(
@@ -858,7 +870,11 @@ fn d14_does_not_apply_to_a_laptop_processor() {
         ("cpu.name", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"),
         ("cpu.vendor", "GenuineIntel"),
     ]);
-    let item = d14(Inv(Some(&s)), Some(&limits(Some(25.0), Some(44.0))));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(25.0), Some(44.0))),
+    );
     assert!(
         item.summary.ends_with(
             "so this check does not apply. The PC maker sets PL1 (the long-duration power limit) to 25 W and PL2 \
@@ -872,7 +888,11 @@ fn d14_does_not_apply_to_a_laptop_processor() {
 #[test]
 fn d14_passes_within_intels_figure() {
     let s = snap(RAPTOR);
-    let item = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(253.0))));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(125.0), Some(253.0))),
+    );
     assert_eq!(item.state, State::Ok);
     assert_eq!(
         full(&item),
@@ -882,7 +902,11 @@ fn d14_passes_within_intels_figure() {
          from Perfy's CPU table and have not been checked against Intel's product pages yet."
     );
     let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900KF")]);
-    let item = d14(Inv(Some(&alder)), Some(&limits(Some(125.0), Some(241.0))));
+    let item = d14(
+        Inv(Some(&alder)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(125.0), Some(241.0))),
+    );
     assert_eq!(
         item.state,
         State::Ok,
@@ -907,7 +931,11 @@ fn d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1() {
         ("Intel(R) Core(TM) Ultra 9 285K", 250.0),
     ] {
         let s = snap(&[("cpu.name", name), ("cpu.vendor", "GenuineIntel")]);
-        let at_turbo = d14(Inv(Some(&s)), Some(&limits(Some(turbo), Some(turbo))));
+        let at_turbo = d14(
+            Inv(Some(&s)),
+            &crate::advice::inputs::Telemetry::default(),
+            Some(&limits(Some(turbo), Some(turbo))),
+        );
         assert_eq!(
             at_turbo.state,
             State::InsufficientEvidence,
@@ -935,7 +963,11 @@ fn d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1() {
         no_problems(&at_turbo);
         // PL2 above the maximum turbo power, or no effective limit: advised, the step names the PL2 figure only.
         for (pl1, pl2) in [(turbo, turbo + 50.0), (4095.875, 4095.875)] {
-            let item = d14(Inv(Some(&s)), Some(&limits(Some(pl1), Some(pl2))));
+            let item = d14(
+                Inv(Some(&s)),
+                &crate::advice::inputs::Telemetry::default(),
+                Some(&limits(Some(pl1), Some(pl2))),
+            );
             assert_eq!(item.state, State::Advised, "{name} {pl2}: {}", item.summary);
             assert!(
                 item.summary
@@ -951,11 +983,19 @@ fn d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1() {
             );
             no_problems(&item);
         }
-        let within = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(turbo))));
+        let within = d14(
+            Inv(Some(&s)),
+            &crate::advice::inputs::Telemetry::default(),
+            Some(&limits(Some(125.0), Some(turbo))),
+        );
         assert_eq!(within.state, State::Ok, "{name}: {}", within.summary);
     }
     let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K")]);
-    let item = d14(Inv(Some(&alder)), Some(&limits(Some(241.0), Some(241.0))));
+    let item = d14(
+        Inv(Some(&alder)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(241.0), Some(241.0))),
+    );
     assert_eq!(
         item.summary,
         "The board sets PL1 and PL2 (the long- and short-duration power limits) to 241 W; Intel's documents give no \
@@ -964,7 +1004,11 @@ fn d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1() {
     // A model whose PL1 figure no source disputes keeps the comparison: the Core i5-12400's base power, 65 W (Intel's
     // recommended PL1 for its 6+0 core 65 W line, with a 28 s time window).
     let locked = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400")]);
-    let item = d14(Inv(Some(&locked)), Some(&limits(Some(117.0), Some(117.0))));
+    let item = d14(
+        Inv(Some(&locked)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(117.0), Some(117.0))),
+    );
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert!(
         item.summary
@@ -977,6 +1021,7 @@ fn d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1() {
     let other = snap(&[("cpu.name", "Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz")]);
     let item = d14(
         Inv(Some(&other)),
+        &crate::advice::inputs::Telemetry::default(),
         Some(&limits(Some(4095.875), Some(4095.875))),
     );
     assert_eq!(item.state, State::Advised);
@@ -1014,7 +1059,11 @@ fn d14_does_not_apply_to_amd_or_without_broker_data() {
             }),
         ),
     ] {
-        let item = d14(Inv(Some(&snap(pairs))), l.as_ref());
+        let item = d14(
+            Inv(Some(&snap(pairs))),
+            &crate::advice::inputs::Telemetry::default(),
+            l.as_ref(),
+        );
         assert_eq!(item.state, State::NotApplicable, "{pairs:?} {l:?}");
         assert!(
             item.missing.is_empty(),
@@ -1028,12 +1077,14 @@ fn d14_does_not_apply_to_amd_or_without_broker_data() {
 fn d14_lacks_evidence_without_the_vendor_the_limits_or_intels_figure() {
     let item = d14(
         Inv(Some(&snap(&[("bios.version", "1")]))),
+        &crate::advice::inputs::Telemetry::default(),
         Some(&limits(Some(4095.0), None)),
     );
     assert_eq!(item.state, State::InsufficientEvidence);
     assert_eq!(item.missing, ["inventory cpu.vendor"]);
     let item = d14(
         Inv(Some(&snap(RAPTOR))),
+        &crate::advice::inputs::Telemetry::default(),
         Some(&limits(None, Some(f64::NAN))),
     );
     assert_eq!(item.state, State::InsufficientEvidence, "no usable limit");
@@ -1041,7 +1092,11 @@ fn d14_lacks_evidence_without_the_vendor_the_limits_or_intels_figure() {
         ("cpu.vendor", "GenuineIntel"),
         ("cpu.name", "Intel(R) Core(TM) i9-13900KS"),
     ]);
-    let item = d14(Inv(Some(&unknown)), Some(&limits(Some(320.0), Some(320.0))));
+    let item = d14(
+        Inv(Some(&unknown)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(320.0), Some(320.0))),
+    );
     assert_eq!(
         item.state,
         State::InsufficientEvidence,
@@ -1050,6 +1105,7 @@ fn d14_lacks_evidence_without_the_vendor_the_limits_or_intels_figure() {
     assert!(item.missing.iter().any(|m| m.contains("CPU facts table")));
     let item = d14(
         Inv(Some(&unknown)),
+        &crate::advice::inputs::Telemetry::default(),
         Some(&limits(Some(4095.0), Some(4095.0))),
     );
     assert_eq!(item.state, State::Advised, "no limit needs no figure");
@@ -1156,7 +1212,7 @@ fn absurd_inputs_never_panic_and_never_fire_without_evidence() {
                         on_battery_seconds: u64::MAX,
                     }),
                 ),
-                d14(inv, Some(&l)),
+                d14(inv, &crate::advice::inputs::Telemetry::default(), Some(&l)),
             ]
         }))
         .map_err(|_| "a CPU rule panicked".to_owned())?;
@@ -1318,7 +1374,11 @@ fn d14_names_only_the_positive_limits_a_laptop_read() {
     ]);
     for bad in [0.0, -5.0, f64::INFINITY] {
         for l in [limits(Some(bad), None), limits(None, Some(bad))] {
-            let item = d14(Inv(Some(&s)), Some(&l));
+            let item = d14(
+                Inv(Some(&s)),
+                &crate::advice::inputs::Telemetry::default(),
+                Some(&l),
+            );
             assert!(
                 !item.summary.contains("The PC maker sets"),
                 "{bad}: {}",
@@ -1326,7 +1386,11 @@ fn d14_names_only_the_positive_limits_a_laptop_read() {
             );
         }
     }
-    let item = d14(Inv(Some(&s)), Some(&limits(Some(25.0), None)));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(25.0), None)),
+    );
     assert!(
         item.summary.ends_with(
             "The PC maker sets PL1 (the long-duration power limit) to 25 W on this machine."
@@ -1341,7 +1405,11 @@ fn d14_names_only_the_positive_limits_a_laptop_read() {
 #[test]
 fn d14_reads_whatever_the_broker_recorded_and_no_zero() {
     let s = snap(RAPTOR);
-    let item = d14(Inv(Some(&s)), Some(&limits(None, None)));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(None, None)),
+    );
     assert_eq!(
         item.summary,
         "The processor's power limits were not read: its power-limit register gave no value."
@@ -1350,20 +1418,32 @@ fn d14_reads_whatever_the_broker_recorded_and_no_zero() {
         throttle_seconds: 0,
         ..limits(Some(125.0), None)
     };
-    let item = d14(Inv(Some(&s)), Some(&pl1_only));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&pl1_only),
+    );
     assert!(
         item.summary.starts_with("The board sets PL1"),
         "{}",
         item.summary
     );
-    let zero_pl1 = d14(Inv(Some(&s)), Some(&limits(Some(0.0), Some(253.0))));
+    let zero_pl1 = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(0.0), Some(253.0))),
+    );
     assert!(
         zero_pl1
             .missing
             .iter()
             .any(|m| m == "telemetry cpu.pl1.limit")
     );
-    let zero_pl2 = d14(Inv(Some(&s)), Some(&limits(Some(253.0), Some(0.0))));
+    let zero_pl2 = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(253.0), Some(0.0))),
+    );
     assert!(
         zero_pl2
             .missing
@@ -1374,7 +1454,11 @@ fn d14_reads_whatever_the_broker_recorded_and_no_zero() {
         tau_s: Some(0.0),
         ..limits(Some(125.0), Some(253.0))
     };
-    let item = d14(Inv(Some(&s)), Some(&zero_tau));
+    let item = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&zero_tau),
+    );
     assert!(
         item.notes.iter().all(|n| !n.contains("Tau")),
         "{:?}",
@@ -1388,9 +1472,17 @@ fn d14_reads_whatever_the_broker_recorded_and_no_zero() {
 #[test]
 fn d14_holds_on_its_bounds() {
     let s = snap(RAPTOR);
-    let at_tolerance = d14(Inv(Some(&s)), Some(&limits(Some(253.5), Some(253.5))));
+    let at_tolerance = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(253.5), Some(253.5))),
+    );
     assert_eq!(at_tolerance.state, State::Ok, "{}", at_tolerance.summary);
-    let one_unlimited = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(4095.875))));
+    let one_unlimited = d14(
+        Inv(Some(&s)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(125.0), Some(4095.875))),
+    );
     assert!(
         one_unlimited
             .summary
@@ -1402,7 +1494,11 @@ fn d14_holds_on_its_bounds() {
         ("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400"),
         ("cpu.vendor", "GenuineIntel"),
     ]);
-    let item = d14(Inv(Some(&alder)), Some(&limits(Some(100.0), Some(150.0))));
+    let item = d14(
+        Inv(Some(&alder)),
+        &crate::advice::inputs::Telemetry::default(),
+        Some(&limits(Some(100.0), Some(150.0))),
+    );
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert!(
         item.actions
@@ -1417,5 +1513,255 @@ fn d14_holds_on_its_bounds() {
             .all(|e| !e.value.starts_with("Info until a facts review")),
         "{:?}",
         item.evidence
+    );
+}
+
+/// Item 530 (BC-977): readings of the integrated GPU's use (or of the labels of the seconds in use) that could not be
+/// read may hold the use the others do not show: D12 gives no "almost no work" advice from the others, while use the
+/// readings read show stays information. Before, the same summary was advised.
+#[test]
+fn d12_advises_nothing_from_use_readings_not_read() {
+    let s = snap(APU_AND_CARD);
+    let mut t = ram(31_999_000_000);
+    for (metric, entity) in [("gpu.util.3d", "gpu.0"), ("label.state", "sys")] {
+        t.not_read = vec![crate::advice::inputs::NotRead {
+            metric: metric.to_owned(),
+            entity: entity.to_owned(),
+            seconds: 86_400,
+            cause: format!(
+                "{metric}: the block of 2026-10-03T00:00:00Z does not decode (bad checksum)"
+            ),
+            oldest: false,
+        }];
+        let item = d12(Inv(Some(&s)), &t, &[igpu(6 * 3600, 0.002)]);
+        assert_eq!(
+            item.state,
+            State::InsufficientEvidence,
+            "{metric}: {}",
+            item.summary
+        );
+        assert!(
+            item.actions.is_empty() && item.confidence.is_none(),
+            "{metric}"
+        );
+        assert!(
+            item.summary
+                .contains("some readings of their use could not be read, so Perfy cannot tell whether they are needed"),
+            "{}",
+            item.summary
+        );
+        assert!(
+            item.missing.iter().any(|m| m.starts_with(&format!(
+                "telemetry {metric}: 24 h of readings could not be read"
+            ))),
+            "{:?}",
+            item.missing
+        );
+        assert_eq!(
+            d12(Inv(Some(&s)), &t, &[igpu(6 * 3600, 0.3)]).state,
+            State::Ok,
+            "{metric}: the use read stays"
+        );
+    }
+    // Another GPU's readings change nothing.
+    t.not_read = vec![crate::advice::inputs::NotRead {
+        metric: "gpu.util.3d".to_owned(),
+        entity: "gpu.1".to_owned(),
+        seconds: 86_400,
+        cause: "gpu.util.3d: the block of 2026-10-03T00:00:00Z does not decode (bad checksum)"
+            .to_owned(),
+        oldest: false,
+    }];
+    assert_eq!(
+        d12(Inv(Some(&s)), &t, &[igpu(6 * 3600, 0.002)]).state,
+        State::Advised
+    );
+}
+
+/// Item 530: an entry of `Telemetry::not_read` for `metric` of `entity`, of a day.
+fn unread_day(metric: &str, entity: &str) -> crate::advice::inputs::NotRead {
+    crate::advice::inputs::NotRead {
+        metric: metric.to_owned(),
+        entity: entity.to_owned(),
+        seconds: 86_400,
+        cause: format!(
+            "{metric}: the block of 2026-10-03T00:00:00Z does not decode (bad checksum)"
+        ),
+        oldest: false,
+    }
+}
+
+/// Review 530-tests-6 (BC-3443): with readings of the integrated GPU's use that could not be read, D12 does not say
+/// that their use is not recorded yet, nor that too little active time was recorded, when those readings are what is
+/// missing (every 3D reading of the window in blocks that do not decode leaves no use at all).
+#[test]
+fn d12_names_use_readings_not_read_instead_of_use_not_recorded() {
+    let s = snap(APU_AND_CARD);
+    let mut t = ram(31_999_000_000);
+    let none = d12(Inv(Some(&s)), &t, &[]);
+    assert!(
+        none.summary.contains("not recorded yet"),
+        "{}",
+        none.summary
+    );
+    let short = d12(Inv(Some(&s)), &t, &[igpu(1800, 0.002)]);
+    assert!(short.summary.contains("too little"), "{}", short.summary);
+    t.not_read = vec![unread_day("gpu.util.3d", "gpu.0")];
+    for (what, use_read) in [("no use", Vec::new()), ("30 min", vec![igpu(1800, 0.002)])] {
+        let item = d12(Inv(Some(&s)), &t, &use_read);
+        assert_eq!(item.state, State::InsufficientEvidence, "{what}");
+        assert!(
+            item.summary
+                .contains("some readings of their use could not be read")
+                && !item.summary.contains("not recorded yet")
+                && !item.summary.contains("too little"),
+            "{what}: {}",
+            item.summary
+        );
+        assert!(
+            item.missing
+                .iter()
+                .any(|m| m.starts_with("telemetry gpu.util.3d: 24 h of readings could not be read")),
+            "{what}: {:?}",
+            item.missing
+        );
+    }
+}
+
+/// Review 530-robustness-2 (BC-977, BC-3442): the power source's seconds that could not be read may all have been on
+/// AC power, so D13 says that the laptop ran on battery most of the time only when the battery seconds read outnumber
+/// the AC seconds read plus them; otherwise the power source is not known, as when it is not recorded, and the item
+/// names it. Before, 20 h on AC power in a block that does not decode left 2 h on battery read, and D13 said "Nothing
+/// to change" for the Power saver plan.
+#[test]
+fn d13_takes_no_power_source_for_battery_from_readings_not_read() {
+    use crate::advice::inputs::AcPower;
+    let laptop = with(
+        HYBRID,
+        &[
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", ""),
+            ("system.lid", "yes"),
+        ],
+    );
+    let read = AcPower {
+        on_ac_seconds: 0,
+        on_battery_seconds: 2 * 3600,
+    };
+    let games = with_games(3600);
+    let intact = d13(Inv(Some(&laptop)), &games, Some(&read));
+    assert_eq!(intact.state, State::Ok, "{}", intact.summary);
+    assert!(
+        intact.summary.contains("ran on battery most of the time"),
+        "{}",
+        intact.summary
+    );
+    let mut unread = games.clone();
+    unread.not_read = vec![unread_day("power.ac", "sys")];
+    let item = d13(Inv(Some(&laptop)), &unread, Some(&read));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        !item.summary.contains("ran on battery") && item.summary.contains("Power saver plan"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry power.ac: 24 h of readings could not be read")),
+        "{:?}",
+        item.missing
+    );
+    // Battery seconds read that outnumber the AC seconds read and those not read: on battery most of the time.
+    let long = AcPower {
+        on_ac_seconds: 0,
+        on_battery_seconds: 2 * 86_400,
+    };
+    let item = d13(Inv(Some(&laptop)), &unread, Some(&long));
+    assert!(
+        item.summary.contains("ran on battery most of the time"),
+        "{}",
+        item.summary
+    );
+}
+
+/// Review 530-correctness-2 (BC-977, BC-3443): a limit whose newest reading could not be read is passed as `None`, and
+/// D14 never takes it for a limit that the register did not give: the limits read that fire stay advised, and
+/// otherwise D14 concludes nothing, never "nothing to change", "gave no value" or "recorded none". Before, PL1 not read
+/// and PL2 within Intel's figure gave "nothing to change" while PL1 could be 4095 W.
+#[test]
+fn d14_checks_no_limit_whose_newest_reading_was_not_read() {
+    let s = snap(RAPTOR);
+    let none = Telemetry::default();
+    let pl1 = Telemetry {
+        not_read: vec![unread_day("cpu.pl1.limit", "cpu/pkg0")],
+        ..Telemetry::default()
+    };
+    // PL2 within Intel's figure, PL1 not read.
+    let within = limits(None, Some(253.0));
+    assert_eq!(d14(Inv(Some(&s)), &none, Some(&within)).state, State::Ok);
+    let item = d14(Inv(Some(&s)), &pl1, Some(&within));
+    assert_eq!(
+        (item.state, item.confidence),
+        (State::InsufficientEvidence, None),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.summary.ends_with(
+            "but the newest reading of PL1 (the long-duration power limit) could not be read, so it is not checked."
+        ) && !item.summary.contains("nothing to change"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry cpu.pl1.limit: 24 h of readings could not be read")),
+        "{:?}",
+        item.missing
+    );
+    no_problems(&item);
+    // PL2 read above Intel's figure: still advised, with the reading not read named.
+    let item = d14(Inv(Some(&s)), &pl1, Some(&limits(None, Some(4095.875))));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry cpu.pl1.limit: 24 h")),
+        "{:?}",
+        item.missing
+    );
+    // Neither limit read: not "the register gave no value".
+    let mut both = pl1.clone();
+    both.not_read.push(unread_day("cpu.pl2.limit", "cpu/pkg0"));
+    let item = d14(Inv(Some(&s)), &both, Some(&limits(None, None)));
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.summary,
+        "The newest readings of the processor's power limits could not be read, so they are not checked."
+    );
+    // Nothing read in the window: not "PawnIO recorded none", which stays for a store without any reading.
+    let nothing = PowerLimitSummary {
+        throttle_seconds: 0,
+        ..limits(None, None)
+    };
+    assert_eq!(
+        d14(Inv(Some(&s)), &none, Some(&nothing)).state,
+        State::NotApplicable
+    );
+    let mut mask = both.clone();
+    mask.not_read.push(unread_day("cpu.throttle", "cpu/pkg0"));
+    let item = d14(Inv(Some(&s)), &mask, Some(&nothing));
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(!item.summary.contains("recorded none"), "{}", item.summary);
+    assert_eq!(
+        item.missing
+            .iter()
+            .filter(|m| m.contains("could not be read"))
+            .count(),
+        3,
+        "{:?}",
+        item.missing
     );
 }

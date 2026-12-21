@@ -1,0 +1,1811 @@
+//! Item 530 (POINTS-READERS, BC-977): the readers of a raw series that kept only `RawRead::points` read the seconds of a
+//! stored block that does not decode as seconds without the series. Each reader below gets a seeded store with the
+//! chunk of one series spoiled (its last byte flipped, so that its block does not decode), one at a time, against the
+//! same store intact, and treats those seconds as not read: it leaves out what they would decide, names them, and
+//! never draws from them the absence of what they would show.
+//!
+//! The store: from 2026-10-03 00:00 UTC to the third day's 08:00, one tick every 30 s in the analysed group and in the
+//! label group: memory with commit at 95 % of its limit from 20:00 to 22:00 on the first two days and from 04:00 to
+//! 06:00 on the third (D4 advises a page file size on the store intact), the SoC voltage above 1.30 V at noon of the
+//! first day, a SATA disk whose link error count rose twice on the second day, an NVMe drive reporting a critical
+//! warning in the newest block, the power settings, a Wi-Fi interface and a wired one (the wired one carrying the most
+//! traffic in the newest block, at 1 Gbit/s there and 100 Mbit/s before), the integrated GPU busy on the second morning
+//! (and an idle second series of its 3D engine), Intel's power limits (PL1 raised to 4095.875 W, no effective limit,
+//! in the newest block), the discrete GPU's memory, an NVMe thermal episode on the second afternoon, temperatures and
+//! power, and the collector's self-cost; AI sessions on the second morning and the third morning; an inventory with
+//! both GPUs and both interfaces, of an AM5 desktop ([`Profile`]: an Intel desktop for D14, an Intel hybrid laptop on
+//! the Power saver plan, on battery on the first day and on AC power after, for D13). The daily job ran at the end:
+//! the first two days are one compacted block each, the third day's blocks of 00:00 and 04:00 are sealed.
+
+use crate::advice_cmd::{Evaluation, evaluate};
+use perfy_analyze::advice::workload_rules::{EpisodeSummary, Media, ResourceRef};
+use perfy_analyze::advice::{Check, Item, RuleId, State};
+use perfy_analyze::label::{State as LabelState, Tag, Tags};
+use perfy_analyze::workload::Workload;
+use perfy_collect::groups::LABEL_GROUP;
+use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+use perfy_model::identity::{EntityKey, SeriesId, SeriesKind};
+use perfy_model::inventory::{Item as InvItem, Snapshot};
+use perfy_model::metrics;
+use perfy_model::time::Timestamp;
+use perfy_store::catalogue::SeriesEntry;
+use perfy_store::db::{Access, open};
+use perfy_store::jobs::JobPolicy;
+use perfy_store::labels::SessionRow;
+use perfy_store::view::StoreView;
+use perfy_store::writer::{StagePolicy, Writer};
+use perfy_testkit::TestDir;
+use std::path::PathBuf;
+
+const DAY: i64 = 86_400;
+const H: i64 = 3_600;
+const GIB: f64 = (1u64 << 30) as f64;
+const MIB: f64 = (1u64 << 20) as f64;
+/// 2026-10-03 00:00 UTC.
+const T0: i64 = 1_790_985_600;
+/// The end of the data and the evaluation time: the third day's 08:00.
+const END: i64 = T0 + 2 * DAY + 8 * H;
+/// One tick every 30 s: the integrated GPU has an hour of active seconds read (D12 needs one) with a day left out.
+const STEP: i64 = 30;
+/// The second day, one compacted block.
+const DAY1: i64 = T0 + DAY;
+/// The newest sealed block: the third day's 04:00 to 08:00.
+const LAST: i64 = T0 + 2 * DAY + 4 * H;
+const FAST: GroupId = GroupId(1);
+const HDD: (&str, &str) = ("HDD MODEL 4TB", "SERIAL-ONE");
+const NVME: (&str, &str) = ("NVME MODEL 2TB", "SERIAL-TWO");
+const IGPU: &str = r"PCI\VEN_1002&DEV_13C0&SUBSYS_1&REV_C1\4&2&0&0";
+/// The same integrated GPU under a second instance (a second `gpu.util.3d` series of the device, always idle): D12
+/// takes a second's value from the first series that has it.
+const IGPU_AGAIN: &str = r"PCI\VEN_1002&DEV_13C0&SUBSYS_1&REV_C1\4&2&0&8";
+const DGPU: &str = r"PCI\VEN_1002&DEV_7550&SUBSYS_1&REV_C0\4&1&0&0";
+const WIFI: &str = "{11111111-2222-3333-4444-555555555555}";
+const WIRED: &str = "{66666666-7777-8888-9999-aaaaaaaaaaaa}";
+
+fn ts(s: i64) -> Timestamp {
+    Timestamp::from_secs(s)
+}
+
+/// What a series holds at a tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Total,
+    Limit,
+    Commit,
+    Available,
+    Pagefile,
+    Soc,
+    Crc,
+    Zero,
+    Warning,
+    Spare,
+    Wear,
+    Saver,
+    Mode,
+    Ac,
+    WifiRx,
+    WiredRx,
+    Rssi,
+    Link,
+    Util3d,
+    Idle,
+    Pl1,
+    Pl2,
+    Tau,
+    Mask,
+    Vram,
+    DiskTemp,
+    Throttle,
+    Tctl,
+    GpuTemp,
+    Power,
+    SelfCpu,
+    SelfWs,
+    SelfPrivate,
+    Handles,
+    Threads,
+    State,
+    Workload,
+}
+
+/// The machine a store describes ([`Store::build_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    /// A desktop with an AM5 processor, its integrated GPU and a graphics card.
+    Amd,
+    /// A desktop with an Intel Core i9-13900K (D14 applies).
+    Intel,
+    /// A laptop with an Intel hybrid processor on the Power saver plan with Game Mode on (D13 applies), on battery on
+    /// the first day and on AC power after.
+    Laptop,
+}
+
+/// The value of `kind` at the tick `t` (s) on a store of `profile`.
+fn value(profile: Profile, kind: Kind, t: i64) -> f64 {
+    let day = (t - T0).div_euclid(DAY);
+    let hour = (t - T0).rem_euclid(DAY) / H;
+    let newest = day == 2 && hour >= 4;
+    let ai = (day == 1 && (10..12).contains(&hour)) || (day == 2 && hour == 5);
+    match kind {
+        Kind::Total => 32.0 * GIB,
+        Kind::Limit => 40.0 * GIB,
+        Kind::Commit if day < 2 && (20..22).contains(&hour) => 38.0 * GIB,
+        Kind::Commit if day == 2 && (4..6).contains(&hour) => 38.0 * GIB,
+        Kind::Commit => 16.0 * GIB,
+        Kind::Available if day == 1 && hour == 20 => 2.0 * GIB,
+        Kind::Available => 20.0 * GIB,
+        Kind::Pagefile => 0.1,
+        Kind::Soc if day == 0 && hour == 12 => 1.35,
+        Kind::Soc => 1.10,
+        Kind::Crc => match (day, hour) {
+            (0, _) => 5.0,
+            (1, h) if h < 12 => 5.0,
+            (1, h) if h < 18 => 6.0,
+            _ => 7.0,
+        },
+        Kind::Zero | Kind::Saver | Kind::Mask | Kind::Idle => 0.0,
+        // Bit 2: the drive's reliability is degraded, in the newest block only.
+        Kind::Warning if newest => 4.0,
+        Kind::Warning => 0.0,
+        Kind::Spare => 1.0,
+        Kind::Wear => 0.05,
+        // Best performance on the third day's first block, then a game hides the mode (5, Game Mode).
+        Kind::Mode if day == 2 && hour < 4 => 3.0,
+        Kind::Mode if newest => 5.0,
+        Kind::Mode => 2.0,
+        // The laptop on battery on the first day (0), on AC power after (1).
+        Kind::Ac if profile == Profile::Laptop && day == 0 => 0.0,
+        Kind::Ac => 1.0,
+        Kind::WifiRx => 1e5,
+        Kind::WiredRx if newest => 1e6,
+        Kind::WiredRx => 0.0,
+        Kind::Rssi => -50.0,
+        // 1 Gbit/s in the newest block, 100 Mbit/s before (stored in B/s).
+        Kind::Link if newest => 125e6,
+        Kind::Link => 12.5e6,
+        Kind::Util3d if day == 1 && (8..10).contains(&hour) => 0.5,
+        Kind::Util3d => 0.001,
+        // The field's maximum, no effective limit (D14 advises on an Intel desktop), in the newest block only.
+        Kind::Pl1 if newest => 4095.875,
+        Kind::Pl1 => 125.0,
+        Kind::Pl2 => 253.0,
+        Kind::Tau => 56.0,
+        Kind::Vram if ai && day == 1 => 12.0 * GIB,
+        Kind::Vram if ai => 10.0 * GIB,
+        Kind::Vram => 2.0 * GIB,
+        Kind::DiskTemp if day == 1 && hour == 14 => 70.0,
+        Kind::DiskTemp => 45.0,
+        Kind::Throttle if day == 1 && hour == 14 => 1.0,
+        Kind::Throttle => 0.0,
+        Kind::Tctl => 60.0,
+        Kind::GpuTemp => 55.0,
+        Kind::Power => 80.0,
+        Kind::SelfCpu => 0.004,
+        Kind::SelfWs => 48.0 * MIB,
+        Kind::SelfPrivate if newest => 40.0 * MIB,
+        Kind::SelfPrivate => 31.0 * MIB,
+        Kind::Handles => 310.0,
+        Kind::Threads => 24.0,
+        Kind::State => f64::from(LabelState::Limited.code()),
+        Kind::Workload if ai => f64::from(Workload::Ai.code()),
+        Kind::Workload => f64::from(Workload::Other.code()),
+    }
+}
+
+/// The AI sessions: the second day's 10:00 to 12:00 and the third day's 05:00 to 06:00.
+const AI_SESSIONS: [(i64, i64); 2] = [
+    (T0 + DAY + 10 * H, T0 + DAY + 12 * H),
+    (T0 + 2 * DAY + 5 * H, T0 + 2 * DAY + 6 * H),
+];
+
+/// A seeded store (see the module documentation).
+struct Store {
+    db: PathBuf,
+    _dir: TestDir,
+}
+
+impl Store {
+    /// The store of an AM5 desktop.
+    fn build(name: &str) -> Store {
+        Store::build_as(name, Profile::Amd)
+    }
+
+    /// The store of `profile`.
+    fn build_as(name: &str, profile: Profile) -> Store {
+        let dir = TestDir::new(name);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).expect("data directory");
+        let db = data.join(crate::datadir::DB_FILE);
+        // One stage commit per 4 h of ticks: the store is written in a few commits, not one per default interval.
+        let policy = StagePolicy {
+            interval_us: 4 * H * 1_000_000,
+            max_pending_samples: 1 << 18,
+            ..StagePolicy::default()
+        };
+        let mut w = Writer::new(open(&db, Access::ReadWrite).expect("open"), policy);
+        w.register_group(FAST, "1s", 1_000_000).expect("group");
+        let gl = LABEL_GROUP.id;
+        w.register_group(gl, LABEL_GROUP.name, LABEL_GROUP.period_us)
+            .expect("label group");
+        let since = ts(T0);
+        let mut reg = |metric: &str, entity: EntityKey, source: &str, group: GroupId| -> SeriesId {
+            let mut d = metrics::desc(metric, entity, source).expect("series");
+            if d.kind == SeriesKind::Delta {
+                d.counter_bits = Some(64);
+            }
+            w.register_series(&d, group, since).expect("register")
+        };
+        let (sys, mem, pkg) = (
+            EntityKey::system(),
+            EntityKey::memory(),
+            EntityKey::cpu_package(0),
+        );
+        let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+        let nvme = EntityKey::disk(NVME.0, NVME.1).expect("disk");
+        let (igpu, dgpu) = (
+            EntityKey::gpu(IGPU).expect("gpu"),
+            EntityKey::gpu(DGPU).expect("gpu"),
+        );
+        let (wifi, wired) = (
+            EntityKey::net(WIFI).expect("net"),
+            EntityKey::net(WIRED).expect("net"),
+        );
+        let fast: Vec<(SeriesId, Kind)> = vec![
+            (reg("mem.total", mem.clone(), "pdh-mem", FAST), Kind::Total),
+            (
+                reg("mem.commit.limit", mem.clone(), "pdh-mem", FAST),
+                Kind::Limit,
+            ),
+            (
+                reg("mem.commit", mem.clone(), "pdh-mem", FAST),
+                Kind::Commit,
+            ),
+            (
+                reg("mem.available", mem.clone(), "pdh-mem", FAST),
+                Kind::Available,
+            ),
+            (
+                reg("mem.pagefile.usage", mem, "pdh-mem", FAST),
+                Kind::Pagefile,
+            ),
+            (
+                reg("cpu.voltage.soc", pkg.clone(), "rmsdk", FAST),
+                Kind::Soc,
+            ),
+            (reg("disk.crc_errors", hdd.clone(), "ata", FAST), Kind::Crc),
+            (reg("disk.reallocated", hdd, "ata", FAST), Kind::Zero),
+            (
+                reg("disk.media_errors", nvme.clone(), "nvme", FAST),
+                Kind::Zero,
+            ),
+            (
+                reg("disk.critical_warning", nvme.clone(), "nvme", FAST),
+                Kind::Warning,
+            ),
+            (reg("disk.spare", nvme.clone(), "nvme", FAST), Kind::Spare),
+            (reg("disk.wear", nvme.clone(), "nvme", FAST), Kind::Wear),
+            (reg("disk.temp", nvme.clone(), "nvme", FAST), Kind::DiskTemp),
+            (
+                reg("disk.throttle.time", nvme, "nvme", FAST),
+                Kind::Throttle,
+            ),
+            (reg("power.saver", sys.clone(), "power", FAST), Kind::Saver),
+            (
+                reg("power.effective_mode", sys.clone(), "power", FAST),
+                Kind::Mode,
+            ),
+            (reg("power.ac", sys.clone(), "battery", FAST), Kind::Ac),
+            (reg("net.rx", wifi.clone(), "iphlp", FAST), Kind::WifiRx),
+            (reg("net.tx", wifi.clone(), "iphlp", FAST), Kind::Idle),
+            (reg("net.wifi.rssi", wifi, "wlan", FAST), Kind::Rssi),
+            (reg("net.rx", wired.clone(), "iphlp", FAST), Kind::WiredRx),
+            (reg("net.tx", wired.clone(), "iphlp", FAST), Kind::Idle),
+            (reg("net.link.rx", wired, "iphlp", FAST), Kind::Link),
+            (reg("gpu.util.3d", igpu.clone(), "pdh", FAST), Kind::Util3d),
+            (
+                reg(
+                    "gpu.util.3d",
+                    EntityKey::gpu(IGPU_AGAIN).expect("gpu"),
+                    "pdh",
+                    FAST,
+                ),
+                Kind::Idle,
+            ),
+            (
+                reg("gpu.util.video_codec", igpu.clone(), "pdh", FAST),
+                Kind::Idle,
+            ),
+            (reg("gpu.util.compute", igpu, "pdh", FAST), Kind::Idle),
+            (
+                reg("gpu.vram.dedicated", dgpu.clone(), "pdh", FAST),
+                Kind::Vram,
+            ),
+            (reg("gpu.temp", dgpu, "d3dkmt", FAST), Kind::GpuTemp),
+            (reg("cpu.pl1.limit", pkg.clone(), "pawnio", FAST), Kind::Pl1),
+            (reg("cpu.pl2.limit", pkg.clone(), "pawnio", FAST), Kind::Pl2),
+            (reg("cpu.pl1.time", pkg.clone(), "pawnio", FAST), Kind::Tau),
+            (reg("cpu.throttle", pkg.clone(), "pawnio", FAST), Kind::Mask),
+            (reg("cpu.tctl", pkg.clone(), "rmsdk", FAST), Kind::Tctl),
+            (reg("cpu.power.package", pkg, "emi", FAST), Kind::Power),
+            (
+                reg("self.cpu.time", sys.clone(), "collector", FAST),
+                Kind::SelfCpu,
+            ),
+            (
+                reg("self.mem.working_set", sys.clone(), "collector", FAST),
+                Kind::SelfWs,
+            ),
+            (
+                reg("self.mem.private", sys.clone(), "collector", FAST),
+                Kind::SelfPrivate,
+            ),
+            (
+                reg("self.handles", sys.clone(), "collector", FAST),
+                Kind::Handles,
+            ),
+            (
+                reg("self.threads", sys.clone(), "collector", FAST),
+                Kind::Threads,
+            ),
+            (
+                reg("self.relabel.busy", sys.clone(), "collector", FAST),
+                Kind::Idle,
+            ),
+        ];
+        let labels: Vec<(SeriesId, Kind)> = vec![
+            (
+                reg("label.state", sys.clone(), "analytics", gl),
+                Kind::State,
+            ),
+            (reg("label.workload", sys, "analytics", gl), Kind::Workload),
+        ];
+        let frame = |group: GroupId, t: i64, series: &[(SeriesId, Kind)]| {
+            let mut samples: Vec<(SeriesId, Sample)> = series
+                .iter()
+                .map(|(id, kind)| {
+                    (
+                        *id,
+                        Sample {
+                            value: Some(value(profile, *kind, t)),
+                            flags: SampleFlags::NONE,
+                        },
+                    )
+                })
+                .collect();
+            samples.sort_by_key(|(id, _)| *id);
+            GroupFrame {
+                group,
+                tick: ts(t),
+                samples,
+            }
+        };
+        let mut t = T0;
+        while t < END {
+            w.accept(&frame(FAST, t, &fast)).expect("accept");
+            w.accept(&frame(gl, t, &labels)).expect("accept");
+            t += STEP;
+        }
+        for (start, end) in AI_SESSIONS {
+            let seconds = u32::try_from(end - start).unwrap_or(u32::MAX);
+            assert!(
+                w.record_session(SessionRow {
+                    workload: Workload::Ai.code(),
+                    start: ts(start),
+                    end: ts(end),
+                    seconds,
+                    version: 1,
+                    states: vec![(LabelState::Limited.code(), seconds)],
+                    limiters: Vec::new(),
+                    peaks: Vec::new(),
+                    means: Vec::new(),
+                    top: vec![("ollama.exe".to_owned(), 0.9)],
+                    fps_p50: None,
+                    fps_p1: None,
+                    game: None,
+                    fps_capped: None,
+                }),
+                "session"
+            );
+        }
+        let wifi_key = EntityKey::net(WIFI).expect("net");
+        let wired_key = EntityKey::net(WIRED).expect("net");
+        let processor: &[(&str, &str)] = match profile {
+            Profile::Amd => &[
+                ("cpu.vendor", "AuthenticAMD"),
+                ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+            ],
+            Profile::Intel => &[
+                ("cpu.vendor", "GenuineIntel"),
+                ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+            ],
+            Profile::Laptop => &[
+                ("cpu.vendor", "GenuineIntel"),
+                ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900HX"),
+                ("cpu.hybrid", "yes"),
+                ("system.lid", "yes"),
+                ("power.plan", "Power saver"),
+                ("game_mode", "on"),
+            ],
+        };
+        let items: Vec<InvItem> = processor
+            .iter()
+            .chain(
+                [
+                    ("gpu.0.kind", "discrete"),
+                    ("gpu.0.device", "1002:7550"),
+                    ("gpu.0.vram", "16 GiB"),
+                    ("gpu.1.kind", "integrated"),
+                    ("gpu.1.device", "1002:13C0"),
+                    ("gpu.1.vram", "2 GiB"),
+                    ("net.0.entity", wifi_key.as_str()),
+                    ("net.0.kind", "wifi"),
+                    ("net.1.entity", wired_key.as_str()),
+                    ("net.1.kind", "wired"),
+                    ("net.1.speed_max", "1000 Mbit/s"),
+                ]
+                .iter(),
+            )
+            .map(|(k, v)| InvItem::new(k, v).expect("item"))
+            .collect();
+        w.record_inventory(&Snapshot::new(ts(T0), items).expect("snapshot"))
+            .expect("inventory");
+        w.stage().expect("stage");
+        // The daily job: the first two days compacted, the third day's 00:00 and 04:00 blocks sealed.
+        w.run_daily(ts(END), &JobPolicy::default())
+            .expect("daily job");
+        w.seal_due(ts(END)).expect("seal");
+        w.stage().expect("stage");
+        let starts: Vec<i64> = {
+            let conn = w.connection();
+            let mut st = conn
+                .prepare("SELECT block_start FROM raw_ticks WHERE sample_group = ?1 ORDER BY block_start")
+                .expect("query");
+            st.query_map([i64::from(FAST.0)], |r| r.get::<_, i64>(0))
+                .expect("rows")
+                .map(|r| r.expect("row") / 1_000_000)
+                .collect()
+        };
+        assert_eq!(
+            starts,
+            [T0, DAY1, T0 + 2 * DAY, LAST],
+            "two compacted days and two sealed 4 h blocks"
+        );
+        drop(w);
+        Store { db, _dir: dir }
+    }
+
+    fn view(&self) -> StoreView {
+        StoreView::open(&self.db).expect("view")
+    }
+
+    fn entry(&self, metric: &str, entity: &EntityKey) -> SeriesEntry {
+        self.view()
+            .series()
+            .expect("catalogue")
+            .into_iter()
+            .find(|e| e.metric == metric && e.entity == entity.as_str())
+            .expect("series")
+    }
+
+    /// Spoils the chunk of the series `metric` of `entity` in the block that starts at `block` (s): its last byte (in its
+    /// checksum) flipped, checked to read as a block that does not decode. Returns what [`Store::restore`] puts back.
+    fn spoil(&self, metric: &str, entity: &EntityKey, block: i64) -> (i64, Vec<u8>) {
+        let e = self.entry(metric, entity);
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let (id, data): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT id, data FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+                (i64::from(e.id.0), block * 1_000_000),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("chunk");
+        let mut spoiled = data.clone();
+        if let Some(last) = spoiled.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute(
+            "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+            (spoiled, id),
+        )
+        .expect("spoil");
+        drop(conn);
+        let read = self
+            .view()
+            .read_series(e.id, ts(block), ts(block + DAY))
+            .expect("read");
+        assert!(
+            read.corrupt.iter().any(|c| c.ts == ts(block)),
+            "{metric} does not decode"
+        );
+        (id, data)
+    }
+
+    /// Puts back the chunk [`Store::spoil`] spoiled.
+    fn restore(&self, (id, data): (i64, Vec<u8>)) {
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let changed = conn
+            .execute("UPDATE raw_chunk SET data = ?1 WHERE id = ?2", (data, id))
+            .expect("restore");
+        assert_eq!(changed, 1, "restored");
+    }
+
+    /// `read` of the store with the chunk of `metric` of `entity` in `block` spoiled, then put back.
+    fn spoiled<T>(
+        &self,
+        (metric, entity, block): (&str, &EntityKey, i64),
+        read: impl Fn(&Store) -> T,
+    ) -> T {
+        self.spoiled_all(&[(metric, entity, block)], read)
+    }
+
+    /// `read` of the store with the chunks of `spoils` spoiled together, then put back.
+    fn spoiled_all<T>(&self, spoils: &[(&str, &EntityKey, i64)], read: impl Fn(&Store) -> T) -> T {
+        let saved: Vec<(i64, Vec<u8>)> = spoils
+            .iter()
+            .map(|(metric, entity, block)| self.spoil(metric, entity, *block))
+            .collect();
+        let out = read(self);
+        for s in saved.into_iter().rev() {
+            self.restore(s);
+        }
+        out
+    }
+
+    /// The starts (s) of the stored blocks of the series `metric` of `entity`.
+    fn blocks(&self, metric: &str, entity: &EntityKey) -> Vec<i64> {
+        let e = self.entry(metric, entity);
+        let conn = open(&self.db, Access::ReadOnly).expect("open");
+        let mut st = conn
+            .prepare("SELECT block_start FROM raw_chunk WHERE series = ?1 ORDER BY block_start")
+            .expect("query");
+        st.query_map([i64::from(e.id.0)], |r| r.get::<_, i64>(0))
+            .expect("rows")
+            .map(|r| r.expect("row") / 1_000_000)
+            .collect()
+    }
+
+    fn evaluate(&self) -> Evaluation {
+        evaluate(&self.view(), ts(END)).expect("evaluate")
+    }
+}
+
+/// The day-0 item of `rule`.
+fn day0(e: &Evaluation, rule: RuleId) -> &Item {
+    e.day0.item(rule, Check::DayZero).expect("item")
+}
+
+/// The Inputs line that starts with `start`.
+fn inputs_line<'a>(e: &'a Evaluation, start: &str) -> &'a str {
+    e.inputs
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(start))
+        .unwrap_or_else(|| panic!("no line {start:?} in\n{}", e.inputs))
+}
+
+/// The start of the cause a reader names for the block of `metric` that starts at `block` (s).
+fn cause(metric: &str, block: i64) -> String {
+    format!(
+        "{metric}: the block of {} does not decode",
+        crate::format::utc(ts(block))
+    )
+}
+
+/// D4: with the second day's `mem.commit` chunk spoiled, the commit readings of that day are not read: the peaks at
+/// 95 % of the other two days stay, and D4 concludes nothing, since the day it cannot read may hold the third day of
+/// the recurrence (the store intact has three days at 95 %, and D4 advises a page file size). Before, that day read as
+/// a day without commit data, and D4 said that the pressure did not recur often enough.
+#[test]
+fn d4_concludes_nothing_from_commit_readings_that_do_not_decode() {
+    let store = Store::build("points-d4-commit");
+    let intact = store.evaluate();
+    let d4 = day0(&intact, RuleId::D4);
+    assert_eq!(d4.state, State::Advised, "{}", d4.summary);
+    let mem = EntityKey::memory();
+    let spoiled = store.spoiled(("mem.commit", &mem, DAY1), Store::evaluate);
+    let d4 = day0(&spoiled, RuleId::D4);
+    assert_eq!(d4.state, State::InsufficientEvidence, "{}", d4.summary);
+    assert!(
+        d4.summary.starts_with(
+            "The readings of the commit charge (the memory programs reserved) over 24 h of the last 7 days could \
+             not be read"
+        ),
+        "{}",
+        d4.summary
+    );
+    assert!(
+        d4.missing
+            .iter()
+            .any(|m| m.contains(&cause("mem.commit", DAY1))),
+        "{:?}",
+        d4.missing
+    );
+    let line = inputs_line(&spoiled, "memory over the last 7 days:");
+    assert!(
+        line.contains("86400 s not read, left out") && line.contains(&cause("mem.commit", DAY1)),
+        "{line}"
+    );
+}
+
+/// Review 530-tests-4 and 530-tests-7: the other memory series. A `mem.commit.limit` block that does not decode leaves
+/// its seconds without a limit, so D4 concludes nothing and names the commit limit (not "the commit charge readings");
+/// a `mem.available` block leaves the RAM's shortage not known in the advised item; a `mem.pagefile.usage` block feeds
+/// only the evidence and is named in the Inputs line. Before, the limit's day read as a day without commit data, and
+/// the advised item said that the commit limit ran short, not the RAM.
+#[test]
+fn d4_names_the_limit_available_and_page_file_readings_it_could_not_read() {
+    let store = Store::build("points-d4-series");
+    let mem = EntityKey::memory();
+    let limit = store.spoiled(("mem.commit.limit", &mem, DAY1), Store::evaluate);
+    let d4 = day0(&limit, RuleId::D4);
+    assert_eq!(d4.state, State::InsufficientEvidence, "{}", d4.summary);
+    assert!(
+        d4.summary.starts_with(
+            "The readings of the commit limit over 24 h of the last 7 days could not be read"
+        ),
+        "{}",
+        d4.summary
+    );
+    assert!(
+        inputs_line(&limit, "memory over the last 7 days:")
+            .contains(&cause("mem.commit.limit", DAY1)),
+        "{}",
+        limit.inputs
+    );
+    let intact = store.evaluate();
+    assert!(
+        day0(&intact, RuleId::D4)
+            .summary
+            .contains("the commit limit ran short, not the RAM"),
+        "{}",
+        day0(&intact, RuleId::D4).summary
+    );
+    let available = store.spoiled(("mem.available", &mem, DAY1), Store::evaluate);
+    let d4 = day0(&available, RuleId::D4);
+    assert_eq!(d4.state, State::Advised, "{}", d4.summary);
+    assert!(
+        d4.summary.contains(
+            "Some readings of the available memory could not be read, so whether the RAM was short too is not known."
+        ) && !d4.summary.contains("ran short, not the RAM"),
+        "{}",
+        d4.summary
+    );
+    assert!(
+        d4.missing
+            .iter()
+            .any(|m| m.contains(&cause("mem.available", DAY1))),
+        "{:?}",
+        d4.missing
+    );
+    let pagefile = store.spoiled(("mem.pagefile.usage", &mem, DAY1), Store::evaluate);
+    assert_eq!(day0(&pagefile, RuleId::D4).state, State::Advised);
+    assert!(
+        inputs_line(&pagefile, "memory over the last 7 days:")
+            .contains(&cause("mem.pagefile.usage", DAY1)),
+        "{}",
+        pagefile.inputs
+    );
+}
+
+/// D4: with the newest block of `mem.total` spoiled, the RAM Windows sees now is not known, so D4 does not size the page
+/// file it advises on the store intact (review 530-tests-3: the store intact is advised, so the test shows the sizing
+/// withheld). Before, the RAM of the block before it was taken for the RAM now (LC-07). An older block of the series
+/// changes nothing D4 reads.
+#[test]
+fn d4_sizes_nothing_when_the_newest_ram_reading_does_not_decode() {
+    let store = Store::build("points-d4-ram");
+    let mem = EntityKey::memory();
+    let intact = store.evaluate();
+    let d4 = day0(&intact, RuleId::D4);
+    assert_eq!(d4.state, State::Advised, "{}", d4.summary);
+    assert!(
+        d4.actions.iter().any(|a| a.contains("as the initial size")),
+        "{:?}",
+        d4.actions
+    );
+    let spoiled = store.spoiled(("mem.total", &mem, LAST), Store::evaluate);
+    let d4 = day0(&spoiled, RuleId::D4);
+    assert_eq!(d4.state, State::InsufficientEvidence, "{}", d4.summary);
+    assert!(
+        d4.summary
+            .contains("the newest reading of the RAM Windows sees could not be read")
+            && d4.actions.is_empty(),
+        "{}",
+        d4.summary
+    );
+    assert!(
+        d4.missing
+            .iter()
+            .any(|m| m.contains(&cause("mem.total", LAST))),
+        "{:?}",
+        d4.missing
+    );
+    let older = store.spoiled(("mem.total", &mem, DAY1), Store::evaluate);
+    assert_eq!(day0(&older, RuleId::D4).state, State::Advised);
+    assert!(
+        !inputs_line(&older, "memory over the last 7 days:").contains("not read"),
+        "{}",
+        older.inputs
+    );
+}
+
+/// D4's cause (I3): with the first day's `label.workload` chunk spoiled, the labels of that day's high-commit seconds
+/// are not known: a read error of the labels, named in the Inputs paragraph. Before, those seconds read as seconds
+/// without a label. A spoiled label block without a high-commit second is no such error: the third day's first block
+/// (00:00 to 04:00), which the cause reads since that day holds high-commit seconds from 04:00 (review 530-tests-9: a
+/// block of a day the cause does not read showed nothing).
+#[test]
+fn d4_takes_a_label_block_that_does_not_decode_over_high_seconds_as_a_read_error() {
+    let store = Store::build("points-d4-labels");
+    let sys = EntityKey::system();
+    const LINE: &str = "workload labels of the high-commit seconds";
+    assert!(!store.evaluate().inputs.contains(LINE));
+    let spoiled = store.spoiled(("label.workload", &sys, T0), Store::evaluate);
+    let line = inputs_line(&spoiled, LINE);
+    assert!(
+        line.contains(&format!("read error ({}", cause("label.workload", T0))),
+        "{line}"
+    );
+    let elsewhere = store.spoiled(("label.workload", &sys, T0 + 2 * DAY), Store::evaluate);
+    assert!(!elsewhere.inputs.contains(LINE), "{}", elsewhere.inputs);
+}
+
+/// D2: the SoC voltage leaves out a block that does not decode and names it. In the last 24 h it makes the recent peak
+/// not known, so a peak above the limit is never "back within" it (the store intact has 1.35 V on the first day and
+/// 1.10 V over the last 24 h). Before, the recent peak came from the other readings of the last 24 h. The block of the
+/// peak spoiled leaves the peak out (1.10 V) and is named; what the SoC voltage item and D2's note say of it is in
+/// [`the_soc_voltage_item_concludes_nothing_from_readings_that_do_not_decode`] and the rules' tests.
+#[test]
+fn the_soc_voltage_names_a_block_that_does_not_decode_and_knows_no_recent_peak_over_it() {
+    let store = Store::build("points-soc");
+    let pkg = EntityKey::cpu_package(0);
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::soc_voltage(&view, &entries, ts(END)).expect("read")
+    };
+    let intact = read(&store);
+    let s = intact.summary.expect("summary");
+    assert_eq!((s.peak_volts, s.recent_peak_volts), (1.35, Some(1.10)));
+    assert!(intact.not_read.is_empty());
+    let recent = store.spoiled(("cpu.voltage.soc", &pkg, LAST), read);
+    let s = recent.summary.expect("summary");
+    assert_eq!((s.peak_volts, s.recent_peak_volts), (1.35, None));
+    let entries = recent.not_read.entries();
+    assert!(
+        matches!(entries.as_slice(), [n] if n.metric == "cpu.voltage.soc" && n.seconds == 4 * 3600
+            && n.cause.starts_with(&cause("cpu.voltage.soc", LAST))),
+        "{entries:?}"
+    );
+    let peak = store.spoiled(("cpu.voltage.soc", &pkg, T0), read);
+    let s = peak.summary.expect("summary");
+    assert_eq!((s.peak_volts, s.recent_peak_volts), (1.10, Some(1.10)));
+    assert_eq!(peak.not_read.seconds().seconds, 86_400);
+}
+
+/// D6: with the second day's `disk.crc_errors` chunk spoiled, the two rises of that day are not read, and D6 judges
+/// nothing of the count (the store intact advises a cable check). Before, the count read 5 then 7, one rise, which D6
+/// watched as a single event; a count that did not rise read as no link error.
+#[test]
+fn d6_judges_no_link_error_count_with_readings_that_do_not_decode() {
+    let store = Store::build("points-d6");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    assert_eq!(day0(&store.evaluate(), RuleId::D6).state, State::Advised);
+    let spoiled = store.spoiled(("disk.crc_errors", &hdd, DAY1), Store::evaluate);
+    let d6 = day0(&spoiled, RuleId::D6);
+    assert_eq!(d6.state, State::InsufficientEvidence, "{}", d6.summary);
+    assert!(
+        d6.summary.contains(&format!(
+            "The SATA link error count of {} has readings that could not be read",
+            HDD.0
+        )),
+        "{}",
+        d6.summary
+    );
+    assert!(
+        inputs_line(&spoiled, "disks with health series:")
+            .contains(&cause("disk.crc_errors", DAY1)),
+        "{}",
+        spoiled.inputs
+    );
+}
+
+/// D16: with the newest block of the NVMe drive's `disk.critical_warning` spoiled, its newest warning is not known, and
+/// D16 judges nothing of that drive (the store intact advises a backup: the newest reading reports degraded
+/// reliability). Before, the newest block not decoding read as no warning reading, and D16 said that no drive reports
+/// a warning. The drive's other readings are still read: its wear stays evidence.
+#[test]
+fn d16_judges_no_drive_whose_newest_warning_does_not_decode() {
+    let store = Store::build("points-d16-warning");
+    let nvme = EntityKey::disk(NVME.0, NVME.1).expect("disk");
+    assert_eq!(day0(&store.evaluate(), RuleId::D16).state, State::Advised);
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::drive_health(&view, &entries, ts(END)).expect("read")
+    };
+    let (drives, not_read) = store.spoiled(("disk.critical_warning", &nvme, LAST), read);
+    let d = drives
+        .iter()
+        .find(|d| d.model == NVME.0)
+        .expect("the NVMe drive");
+    assert_eq!(d.critical_warning, None);
+    assert!(d.wear.is_some());
+    assert!(
+        not_read
+            .entries()
+            .iter()
+            .any(|n| n.metric == "disk.critical_warning" && n.entity == NVME.0),
+        "{not_read:?}"
+    );
+    let spoiled = store.spoiled(("disk.critical_warning", &nvme, LAST), Store::evaluate);
+    let d16 = day0(&spoiled, RuleId::D16);
+    assert_eq!(d16.state, State::InsufficientEvidence, "{}", d16.summary);
+    assert!(
+        d16.summary.contains(&format!(
+            "The health readings of the {} drive could not all be read",
+            NVME.0
+        )),
+        "{}",
+        d16.summary
+    );
+    // Review 530-tests-4: the Inputs line of the drive health names the block.
+    assert!(
+        inputs_line(&spoiled, RuleId::D16.title()).contains(&format!(
+            "drives with readings; 14400 s not read, left out ({}",
+            cause("disk.critical_warning", LAST)
+        )),
+        "{}",
+        spoiled.inputs
+    );
+}
+
+/// D16 (BC-3404): with the second day's chunk of the SATA disk's `disk.reallocated` spoiled, that disk is not judged
+/// (a rise may be in it), and the NVMe drive's warning is still advised: the block leaves out what its series feeds,
+/// not the other drive's verdict. Before, the count read as a count that never rose.
+#[test]
+fn d16_leaves_out_only_the_drive_whose_count_does_not_decode() {
+    let store = Store::build("points-d16-count");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let spoiled = store.spoiled(("disk.reallocated", &hdd, DAY1), Store::evaluate);
+    let d16 = day0(&spoiled, RuleId::D16);
+    assert_eq!(d16.state, State::Advised, "{}", d16.summary);
+    assert!(
+        d16.notes.iter().any(|n| n.contains(&format!(
+            "The health readings of the {} drive could not all be read",
+            HDD.0
+        ))),
+        "{:?}",
+        d16.notes
+    );
+    assert!(
+        d16.missing
+            .iter()
+            .any(|m| m.contains(&cause("disk.reallocated", DAY1))),
+        "{:?}",
+        d16.missing
+    );
+}
+
+/// D18: with the third day's first block of `power.effective_mode` spoiled, the newest power mode may be in it (the
+/// newest block holds only Game Mode, which hides the mode), so it is not known, and named. Before, the second day's
+/// mode was taken for the newest.
+#[test]
+fn d18_takes_no_older_power_mode_for_the_newest() {
+    let store = Store::build("points-d18");
+    let sys = EntityKey::system();
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::power_state(&view, &entries, ts(END)).expect("read")
+    };
+    let (intact, _) = read(&store);
+    let mode = intact.and_then(|p| p.mode).expect("mode");
+    assert_eq!((mode.at, mode.value), (ts(LAST - STEP), 3.0));
+    let (spoiled, not_read) = store.spoiled(("power.effective_mode", &sys, T0 + 2 * DAY), read);
+    assert_eq!(spoiled.and_then(|p| p.mode), None);
+    assert!(
+        not_read
+            .entries()
+            .iter()
+            .any(|n| n.metric == "power.effective_mode"),
+        "{not_read:?}"
+    );
+    let e = store.spoiled(
+        ("power.effective_mode", &sys, T0 + 2 * DAY),
+        Store::evaluate,
+    );
+    let d18 = day0(&e, RuleId::D18);
+    // Review 530-tests-6: D18 says that the newest reading could not be read, never that it has none, and names the
+    // block.
+    assert!(
+        d18.summary.contains(
+            "The newest reading of the power mode could not be read, so it is not checked."
+        ) && !d18.summary.contains("no recent reading of the power mode"),
+        "{}",
+        d18.summary
+    );
+    assert!(
+        d18.missing
+            .iter()
+            .any(|m| m.contains(&cause("power.effective_mode", T0 + 2 * DAY))),
+        "{:?}",
+        d18.missing
+    );
+    assert!(
+        inputs_line(&e, RuleId::D16.title()).contains(&cause("power.effective_mode", T0 + 2 * DAY)),
+        "{}",
+        e.inputs
+    );
+}
+
+/// D19: with the newest block of the wired adapter's `net.link.rx` spoiled, its newest link speed is not known, and D19
+/// says that whether its link fell back is not known (the store intact: 1 Gbit/s, no link fell back). Before, the
+/// adapter read as one without a link, and D19 said that no adapter other than Wi-Fi had a link.
+#[test]
+fn d19_says_nothing_of_a_link_whose_newest_speed_does_not_decode() {
+    let store = Store::build("points-d19");
+    let wired = EntityKey::net(WIRED).expect("net");
+    let intact = day0(&store.evaluate(), RuleId::D19).clone();
+    assert_eq!(intact.state, State::Ok, "{}", intact.summary);
+    let spoiled = store.spoiled(("net.link.rx", &wired, LAST), Store::evaluate);
+    let d19 = day0(&spoiled, RuleId::D19);
+    assert_eq!(d19.state, State::InsufficientEvidence, "{}", d19.summary);
+    assert!(
+        d19.summary.contains(
+            "The newest link speed of a network adapter other than Wi-Fi could not be read"
+        ),
+        "{}",
+        d19.summary
+    );
+    // Review 530-tests-4: the Inputs line of the links names the block.
+    assert!(
+        inputs_line(&spoiled, RuleId::D16.title()).contains(&format!(
+            "0 adapters; 14400 s not read, left out ({}",
+            cause("net.link.rx", LAST)
+        )),
+        "{}",
+        spoiled.inputs
+    );
+}
+
+/// Review 530-tests-4 (BC-3443): a read error of D19's optional links read leaves every adapter not known, never "no
+/// adapter other than Wi-Fi had a link" (the empty list the error passes): the evaluation passes D19 an entry for it.
+#[test]
+fn a_read_error_of_the_links_is_no_adapter_without_a_link() {
+    use perfy_analyze::advice::inputs::{LinkKind, NetworkSummary, Telemetry};
+    assert_eq!(crate::advice_cmd::links_read_error(None), None);
+    let entry = crate::advice_cmd::links_read_error(Some(&"read: disk I/O error".to_owned()))
+        .expect("entry");
+    assert_eq!(
+        (entry.metric.as_str(), entry.seconds, entry.cause.as_str()),
+        ("net.link.rx", 0, "read: disk I/O error")
+    );
+    let network = NetworkSummary {
+        from: ts(T0),
+        to: ts(END),
+        primary: LinkKind::Ethernet,
+        wifi_rssi_median_dbm: None,
+        wifi_degraded_episodes: None,
+        wan_bound_episodes: None,
+        wifi_degraded_days: None,
+        episodes_window: None,
+    };
+    let read_error = |not_read| Telemetry {
+        network: Some(network),
+        not_read,
+        ..Telemetry::default()
+    };
+    let without = perfy_analyze::advice::wired_link::d19(&read_error(Vec::new()));
+    assert_eq!(without.state, State::NotApplicable, "{}", without.summary);
+    let with = perfy_analyze::advice::wired_link::d19(&read_error(vec![entry]));
+    assert_eq!(with.state, State::InsufficientEvidence, "{}", with.summary);
+    assert!(
+        with.missing
+            .iter()
+            .any(|m| m == "telemetry net.link.rx: could not be read (read: disk I/O error)"),
+        "{:?}",
+        with.missing
+    );
+}
+
+/// D7: with the newest block of the wired interface's `net.rx` spoiled, the interface with the most traffic over the
+/// last 24 h is not known (the store intact: the wired one), and D7 says so. Before, the Wi-Fi interface read as the
+/// one with the most traffic.
+#[test]
+fn d7_names_no_primary_link_when_traffic_readings_do_not_decode() {
+    let store = Store::build("points-d7");
+    let wired = EntityKey::net(WIRED).expect("net");
+    let intact = store.evaluate();
+    assert_eq!(day0(&intact, RuleId::D7).state, State::NotApplicable);
+    let spoiled = store.spoiled(("net.rx", &wired, LAST), Store::evaluate);
+    let d7 = day0(&spoiled, RuleId::D7);
+    assert_eq!(d7.state, State::InsufficientEvidence, "{}", d7.summary);
+    assert!(
+        d7.summary
+            .contains("the link with the most traffic is not known"),
+        "{}",
+        d7.summary
+    );
+    let line = inputs_line(&spoiled, "primary network interface over the last 24 h:");
+    assert!(
+        line.contains("not known") && line.contains(&cause("net.rx", LAST)),
+        "{line}"
+    );
+    // A block of the interface with the most traffic read only adds to its lead (BC-3404): D7 still names the link,
+    // and the Inputs line the samples left out.
+    let leader = store.spoiled(("net.rx", &wired, T0 + 2 * DAY), Store::evaluate);
+    assert_eq!(day0(&leader, RuleId::D7).state, State::NotApplicable);
+    let line = inputs_line(&leader, "primary network interface over the last 24 h:");
+    assert!(
+        line.contains("not Wi-Fi") && line.contains(&cause("net.rx", T0 + 2 * DAY)),
+        "{line}"
+    );
+    // Review 530-tests-4: the signal of the interface read with the most traffic (the Wi-Fi one once the wired one's
+    // newest block is spoiled) is read too, and its samples left out are counted with the traffic's: 4 h of the wired
+    // traffic and the second day's 16 h of the window of the signal.
+    let wifi = EntityKey::net(WIFI).expect("net");
+    let signal = store.spoiled_all(
+        &[("net.rx", &wired, LAST), ("net.wifi.rssi", &wifi, DAY1)],
+        Store::evaluate,
+    );
+    let line = inputs_line(&signal, "primary network interface over the last 24 h:");
+    assert!(line.contains("72000 s not read, left out"), "{line}");
+    // No traffic of either interface read: the primary link is not known, never "no network telemetry".
+    let all: Vec<(&str, &EntityKey, i64)> = [DAY1, T0 + 2 * DAY, LAST]
+        .into_iter()
+        .flat_map(|b| [("net.rx", &wired, b), ("net.rx", &wifi, b)])
+        .collect();
+    let none_read = store.spoiled_all(&all, Store::evaluate);
+    let d7 = day0(&none_read, RuleId::D7);
+    assert_eq!(d7.state, State::InsufficientEvidence, "{}", d7.summary);
+    assert!(
+        d7.summary
+            .contains("the link with the most traffic is not known"),
+        "{}",
+        d7.summary
+    );
+}
+
+/// D12, D13 and D14 (`advice_cpu`): each reader leaves out what a block that does not decode would decide and names it.
+/// D14's PL1, raised in the newest block, is not known with that block spoiled (before, the PL1 of the block before was
+/// taken for the newest). D12: the second day's `label.state` or first `gpu.util.3d` series spoiled leaves that day's
+/// in-use seconds out of the integrated GPU's active seconds (the 3D engine was busy then), whatever the second series
+/// of the same GPU holds there (BC-3404: before, its idle samples stood in for the seconds the first could not read).
+/// D13: the second day's `power.ac` leaves its seconds on neither power source.
+#[test]
+fn the_cpu_telemetry_leaves_out_and_names_what_it_could_not_read() {
+    let store = Store::build("points-cpu");
+    let (pkg, sys) = (EntityKey::cpu_package(0), EntityKey::system());
+    let igpu = EntityKey::gpu(IGPU).expect("gpu");
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        let inventory = view.latest_inventory().expect("inventory");
+        crate::advice_cpu::cpu_telemetry(&view, &entries, inventory.as_ref(), ts(END))
+            .expect("read")
+    };
+    let intact = read(&store);
+    let limits = intact.telemetry.power_limits.expect("limits");
+    assert_eq!(limits.pl1_w, Some(4095.875));
+    let [igpu_use] = intact.telemetry.igpu_use.as_slice() else {
+        panic!("{:?}", intact.telemetry.igpu_use);
+    };
+    let ac = intact.telemetry.ac.expect("power source");
+    assert!(
+        intact.igpu_not_read.is_empty()
+            && intact.limits_not_read.is_empty()
+            && intact.ac_not_read.is_empty()
+    );
+    let pl1 = store.spoiled(("cpu.pl1.limit", &pkg, LAST), read);
+    assert_eq!(pl1.telemetry.power_limits.map(|l| l.pl1_w), Some(None));
+    assert!(
+        pl1.limits_not_read
+            .seconds()
+            .cause
+            .is_some_and(|c| c.starts_with(&cause("cpu.pl1.limit", LAST)))
+    );
+    // A day of readings every 30 s: 2880 in-use seconds of that day are left out.
+    for series in [("label.state", &sys), ("gpu.util.3d", &igpu)] {
+        let day = store.spoiled((series.0, series.1, DAY1), read);
+        let [u] = day.telemetry.igpu_use.as_slice() else {
+            panic!("{:?}", day.telemetry.igpu_use);
+        };
+        assert_eq!(
+            u.active_seconds,
+            igpu_use.active_seconds - u64::try_from(DAY / STEP).unwrap_or(0),
+            "{}",
+            series.0
+        );
+        assert!(
+            u.mean_3d < igpu_use.mean_3d,
+            "{}: the busy hours are left out",
+            series.0
+        );
+        assert!(
+            day.igpu_not_read
+                .seconds()
+                .cause
+                .is_some_and(|c| c.starts_with(&cause(series.0, DAY1))),
+            "{:?}",
+            day.igpu_not_read
+        );
+    }
+    let power = store.spoiled(("power.ac", &sys, DAY1), read);
+    let on_ac = power.telemetry.ac.expect("power source").on_ac_seconds;
+    assert!(on_ac < ac.on_ac_seconds, "{on_ac}");
+    assert_eq!(power.ac_not_read.seconds().seconds, 86_400);
+    // D12: the integrated GPU in use on the store intact (its busy hours on the second day); with that day's 3D samples
+    // spoiled, the others show almost no work, and D12 says that whether it is needed is not known. Before, it advised
+    // giving back the reservation.
+    let intact = store.evaluate();
+    let d12 = day0(&intact, RuleId::D12);
+    assert_eq!(d12.state, State::Ok, "{} {:?}", d12.summary, d12.missing);
+    let e = store.spoiled(("gpu.util.3d", &igpu, DAY1), Store::evaluate);
+    let d12 = day0(&e, RuleId::D12);
+    assert_eq!(d12.state, State::InsufficientEvidence, "{}", d12.summary);
+    assert!(
+        inputs_line(&e, "integrated GPU over the last 7 days:")
+            .contains(&cause("gpu.util.3d", DAY1)),
+        "{}",
+        e.inputs
+    );
+}
+
+/// H1-03: the AI sessions' dedicated GPU memory leaves out a block that does not decode and names it: with the second
+/// day's `gpu.vram.dedicated` spoiled, the second day's session has no peak (all of it is in that block) and its 2 h
+/// are named in the Inputs paragraph. Before, the session read as one without a reading, and nothing said so.
+#[test]
+fn the_ai_sessions_vram_names_the_seconds_it_could_not_read() {
+    let store = Store::build("points-ai-vram");
+    let dgpu = EntityKey::gpu(DGPU).expect("gpu");
+    let read = |s: &Store| {
+        crate::workload_cmd::telemetry_read(
+            &s.view(),
+            ts(END),
+            &crate::advice_cmd::StressHours::default(),
+        )
+        .expect("telemetry")
+    };
+    let (intact, notes) = read(&store);
+    assert_eq!(
+        intact.ai_vram_sessions.map(|p| p.highest),
+        Some((12.0 * GIB) as u64)
+    );
+    assert!(notes.ai_vram_not_read.cause.is_none());
+    let (spoiled, notes) = store.spoiled(("gpu.vram.dedicated", &dgpu, DAY1), read);
+    assert_eq!(
+        spoiled.ai_vram_sessions.map(|p| p.highest),
+        Some((10.0 * GIB) as u64)
+    );
+    assert_eq!(notes.ai_vram_not_read.seconds, 2 * 3600);
+    let parts = crate::workload_cmd::not_read_parts(&notes);
+    assert!(
+        matches!(parts.as_slice(), [p] if p.starts_with(&format!(
+            "dedicated GPU memory during the AI sessions: 7200 s ({}",
+            cause("gpu.vram.dedicated", DAY1)
+        ))),
+        "{parts:?}"
+    );
+    // The Inputs paragraph names them in its line of samples not read.
+    let e = store.spoiled(("gpu.vram.dedicated", &dgpu, DAY1), Store::evaluate);
+    assert!(
+        inputs_line(&e, "samples not read, left out:")
+            .contains("dedicated GPU memory during the AI sessions: 7200 s"),
+        "{}",
+        e.inputs
+    );
+}
+
+/// X.nvme (items 249, 454): an NVMe thermal episode whose `disk.throttle.time` does not decode is not listed, so the rule
+/// counts it by its length as an episode whose counters were not read (before, it was listed with the seconds of the
+/// counters read: 0 s with the whole hour spoiled, "temperature only"); one whose `disk.temp` does not decode gives no
+/// peak, and both are counted.
+#[test]
+fn an_nvme_episode_whose_counters_do_not_decode_is_not_listed() {
+    let store = Store::build("points-nvme");
+    let nvme = EntityKey::disk(NVME.0, NVME.1).expect("disk");
+    let mut tags = Tags::EMPTY;
+    tags.insert(Tag::NvmeThermal);
+    let episode = EpisodeSummary {
+        resource: ResourceRef::disk(NVME.0, Some(Media::Nvme)),
+        start: ts(DAY1 + 14 * H),
+        end: ts(DAY1 + 15 * H),
+        sustained: true,
+        tags,
+        workload: None,
+        top: Vec::new(),
+    };
+    let episodes = [episode];
+    let throttle = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::workload_cmd::nvme_throttle(&view, &entries, &episodes).expect("read")
+    };
+    let temps = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::workload_cmd::nvme_temp_peaks(&view, &entries, &episodes).expect("read")
+    };
+    let (listed, not_read) = throttle(&store);
+    assert!(
+        matches!(listed.as_slice(), [(_, model, s)] if model == NVME.0 && *s == u64::try_from(H / STEP).unwrap_or(0)),
+        "{listed:?}"
+    );
+    assert!(not_read.cause.is_none());
+    let (listed, not_read) = store.spoiled(("disk.throttle.time", &nvme, DAY1), throttle);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert!(
+        not_read.seconds > 0
+            && not_read
+                .cause
+                .is_some_and(|c| c.starts_with(&cause("disk.throttle.time", DAY1)))
+    );
+    assert_eq!(temps(&store).0, [(NVME.0.to_owned(), 70.0)]);
+    let (peaks, not_read) = store.spoiled(("disk.temp", &nvme, DAY1), temps);
+    assert!(peaks.is_empty(), "{peaks:?}");
+    assert!(
+        not_read.seconds > 0
+            && not_read
+                .cause
+                .is_some_and(|c| c.starts_with(&cause("disk.temp", DAY1)))
+    );
+}
+
+/// Compare: the means of a unit leave out the samples of a block that does not decode, and the side's "not checked" line
+/// names them. Before, the mean was that of the other samples, and nothing said so.
+#[test]
+fn compare_names_the_unit_seconds_left_out_of_the_means() {
+    let store = Store::build("points-compare");
+    let pkg = EntityKey::cpu_package(0);
+    let compare = |s: &Store| {
+        crate::compare_cmd::compare(
+            &s.view(),
+            (ts(T0 + DAY), ts(T0 + 2 * DAY)),
+            (ts(T0 + 2 * DAY), ts(END)),
+            &crate::compare_cmd::Filter {
+                workload: Some(Workload::Ai),
+                label: None,
+            },
+            ("before", "after"),
+            &crate::logging::null(),
+        )
+        .expect("compare")
+    };
+    let intact = compare(&store);
+    assert!(
+        !intact
+            .not_checked
+            .iter()
+            .any(|l| l.contains("left out of their means")),
+        "{:?}",
+        intact.not_checked
+    );
+    let spoiled = store.spoiled(("cpu.tctl", &pkg, DAY1), compare);
+    let line = format!(
+        "the temperature or power samples of 7200 s of the units of before, not read ({}",
+        cause("cpu.tctl", DAY1)
+    );
+    assert!(
+        spoiled
+            .not_checked
+            .iter()
+            .any(|l| l.starts_with(&line) && l.ends_with("left out of their means")),
+        "{:?}",
+        spoiled.not_checked
+    );
+}
+
+/// `perfy-collector doctor`: the self-cost's latest value is not known when a block after the newest value read does
+/// not decode (before, the value of the block before was taken for the latest), and the samples left out are named.
+/// The report is taken at the third day's 04:30, so that its hour spans the blocks of 00:00 and 04:00.
+#[test]
+fn the_doctor_takes_no_older_self_cost_value_for_the_latest() {
+    let store = Store::build("points-doctor");
+    let sys = EntityKey::system();
+    let at = ts(LAST + 1800);
+    let gather = |s: &Store| crate::doctor::gather(&s.db, Vec::new(), at);
+    let intact = gather(&store).self_cost.expect("self-cost");
+    assert_eq!(intact.private_bytes, Some(40.0 * MIB));
+    let report = store.spoiled(("self.mem.private", &sys, LAST), gather);
+    let spoiled = report.self_cost.as_ref().expect("self-cost");
+    assert_eq!(spoiled.private_bytes, None);
+    assert_eq!(spoiled.working_set, intact.working_set);
+    // The block's half hour of the report's hour, up to the report's time included.
+    assert_eq!(spoiled.not_read.seconds, 1801);
+    let text = crate::doctor::render(&report);
+    assert!(
+        text.contains(&format!(
+            "not read: 1801 s of samples, left out ({}",
+            cause("self.mem.private", LAST)
+        )),
+        "{text}"
+    );
+    // Review 530-tests-4: the CPU time and the relabel's busy time leave the samples of such a block out of their
+    // means and name them too (one tick every 30 s: the half hour read before the block counts 60 samples).
+    let cpu = store.spoiled(("self.cpu.time", &sys, LAST), gather);
+    let c = cpu.self_cost.as_ref().expect("self-cost");
+    assert_eq!(
+        (
+            c.cpu.map(|(_, _, n)| n),
+            intact.cpu.map(|(_, _, n)| n),
+            c.not_read.seconds
+        ),
+        (Some(60), Some(121), 1801)
+    );
+    assert!(
+        crate::doctor::render(&cpu).contains(&cause("self.cpu.time", LAST)),
+        "{}",
+        crate::doctor::render(&cpu)
+    );
+    let relabel = store.spoiled(("self.relabel.busy", &sys, LAST), gather);
+    let r = relabel.self_cost.as_ref().expect("self-cost");
+    assert_eq!(r.not_read.seconds, 1801);
+    assert!(
+        crate::doctor::render(&relabel).contains(&cause("self.relabel.busy", LAST)),
+        "{}",
+        crate::doctor::render(&relabel)
+    );
+}
+
+/// Review 530-correctness-1 (BC-977, BC-3443): the SoC voltage item over a store whose `cpu.voltage.soc` blocks do not
+/// all decode. The store intact: 1.35 V at noon of the first day, never 10 s in a row (one tick every 30 s), back within
+/// the limit over the last 24 h: information. The first day's block spoiled leaves only readings within the limit: the
+/// item says that whether it went above is not known (before, no item at all, as for a voltage within the limit). The
+/// newest block spoiled leaves the last day not known: whether 1.35 V stayed above the limit long enough is not known
+/// (before, "a brief reading"). The Inputs line names the block (review 530-tests-4).
+#[test]
+fn the_soc_voltage_item_concludes_nothing_from_readings_that_do_not_decode() {
+    let store = Store::build("points-soc-item");
+    let pkg = EntityKey::cpu_package(0);
+    let soc = |e: &Evaluation| e.day0.item(RuleId::D2, Check::SocVoltage).cloned();
+    let intact = soc(&store.evaluate()).expect("an item");
+    assert_eq!(intact.state, State::Ok, "{}", intact.summary);
+    assert!(
+        intact.summary.contains("Nothing to do"),
+        "{}",
+        intact.summary
+    );
+    let peak = store.spoiled(("cpu.voltage.soc", &pkg, T0), Store::evaluate);
+    let item = soc(&peak).expect("an item");
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.summary.ends_with(
+            "within the 1.30 V limit, but the readings of 24 h could not be read, so whether it went above the limit \
+             is not known."
+        ),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains(&cause("cpu.voltage.soc", T0))),
+        "{:?}",
+        item.missing
+    );
+    assert!(
+        inputs_line(&peak, "SoC voltage over the last 30 days:").contains(&format!(
+            "; 86400 s not read, left out ({}",
+            cause("cpu.voltage.soc", T0)
+        )),
+        "{}",
+        peak.inputs
+    );
+    let recent = store.spoiled(("cpu.voltage.soc", &pkg, LAST), Store::evaluate);
+    let item = soc(&recent).expect("an item");
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.summary.contains(
+            "whether it stayed above the limit that long in 2 separate minutes is not known"
+        ) && !item.summary.contains("a brief reading"),
+        "{}",
+        item.summary
+    );
+}
+
+/// Review 530-correctness-2 (BC-977, BC-3443): D14 on an Intel desktop whose PL1 is 4095.875 W (no effective limit) in
+/// the newest block: advised on the store intact. With that block of `cpu.pl1.limit` spoiled, PL1 is not known, and
+/// D14 does not check it (before item 530 the older PL1 of 125 W was taken; after its first fix, PL1 not read and PL2
+/// within Intel's figure gave "nothing to change"). A block of the throttle mask changes nothing D14 concludes from the
+/// limits and is named. The Inputs line names both (review 530-tests-4).
+#[test]
+fn d14_checks_no_limit_whose_newest_reading_does_not_decode() {
+    let store = Store::build_as("points-d14", Profile::Intel);
+    let pkg = EntityKey::cpu_package(0);
+    let intact = store.evaluate();
+    assert_eq!(day0(&intact, RuleId::D14).state, State::Advised);
+    let pl1 = store.spoiled(("cpu.pl1.limit", &pkg, LAST), Store::evaluate);
+    let d14 = day0(&pl1, RuleId::D14);
+    assert_eq!(d14.state, State::InsufficientEvidence, "{}", d14.summary);
+    assert!(
+        d14.summary.contains(
+            "but the newest reading of PL1 (the long-duration power limit) could not be read, so it is not checked."
+        ) && !d14.summary.contains("nothing to change"),
+        "{}",
+        d14.summary
+    );
+    assert!(
+        d14.missing
+            .iter()
+            .any(|m| m.contains(&cause("cpu.pl1.limit", LAST))),
+        "{:?}",
+        d14.missing
+    );
+    const LIMITS: &str = "Intel power limits over the last 7 days";
+    assert!(
+        inputs_line(&pl1, LIMITS).contains(&cause("cpu.pl1.limit", LAST)),
+        "{}",
+        pl1.inputs
+    );
+    let mask = store.spoiled(("cpu.throttle", &pkg, DAY1), Store::evaluate);
+    let d14 = day0(&mask, RuleId::D14);
+    assert_eq!(d14.state, State::Advised, "{}", d14.summary);
+    assert!(
+        d14.missing
+            .iter()
+            .any(|m| m.contains(&cause("cpu.throttle", DAY1))),
+        "{:?}",
+        d14.missing
+    );
+    assert!(
+        inputs_line(&mask, LIMITS).contains(&format!(
+            "read; 86400 s not read, left out ({}",
+            cause("cpu.throttle", DAY1)
+        )),
+        "{}",
+        mask.inputs
+    );
+}
+
+/// Review 530-robustness-2 (BC-977, BC-3442): D13 on a hybrid laptop on the Power saver plan, on battery on the first
+/// day and on AC power after (on AC power most of the time on the store intact). With the second day's `power.ac`
+/// block spoiled, the seconds read are mostly on battery, but the day not read may all be on AC power: D13 does not
+/// say that the laptop ran on battery most of the time (before, it did, and kept the Power saver plan as designed),
+/// and names the block. The Inputs paragraph names it in its line of samples not read (review 530-tests-4).
+#[test]
+fn d13_takes_no_power_source_for_battery_from_readings_that_do_not_decode() {
+    let store = Store::build_as("points-d13", Profile::Laptop);
+    let sys = EntityKey::system();
+    let intact = day0(&store.evaluate(), RuleId::D13).clone();
+    assert_ne!(intact.state, State::NotApplicable, "{}", intact.summary);
+    assert!(
+        !intact.summary.contains("ran on battery most of the time"),
+        "{}",
+        intact.summary
+    );
+    let e = store.spoiled(("power.ac", &sys, DAY1), Store::evaluate);
+    let d13 = day0(&e, RuleId::D13);
+    assert!(
+        !d13.summary.contains("ran on battery most of the time"),
+        "{}",
+        d13.summary
+    );
+    assert_eq!(d13.state, intact.state, "{}", d13.summary);
+    assert!(
+        d13.missing
+            .iter()
+            .any(|m| m.contains(&cause("power.ac", DAY1))),
+        "{:?}",
+        d13.missing
+    );
+    assert!(
+        inputs_line(&e, "samples not read, left out:").contains(&format!(
+            "power source over the last 7 days (4800 s on AC power and 14400 s on battery read): 86400 s ({}",
+            cause("power.ac", DAY1)
+        )),
+        "{}",
+        e.inputs
+    );
+}
+
+/// Review 530-tests-6 (BC-3443): with every block of the integrated GPU's first 3D series spoiled, no second of its 3D
+/// engine is known (the second series' samples are left out with them, BC-3404), so the reader passes no use: D12 says
+/// that readings of their use could not be read, never that their use is not recorded yet, and the Inputs paragraph
+/// names them (review 530-tests-4, the integrated GPU without data).
+#[test]
+fn d12_names_the_use_it_could_not_read_instead_of_no_use() {
+    let store = Store::build("points-d12-none");
+    let igpu = EntityKey::gpu(IGPU).expect("gpu");
+    let spoils: Vec<(&str, &EntityKey, i64)> = store
+        .blocks("gpu.util.3d", &igpu)
+        .into_iter()
+        .map(|b| ("gpu.util.3d", &igpu, b))
+        .collect();
+    assert_eq!(spoils.len(), 4, "{spoils:?}");
+    let e = store.spoiled_all(&spoils, Store::evaluate);
+    let d12 = day0(&e, RuleId::D12);
+    assert_eq!(d12.state, State::InsufficientEvidence, "{}", d12.summary);
+    assert!(
+        d12.summary
+            .contains("some readings of their use could not be read")
+            && !d12.summary.contains("not recorded yet"),
+        "{}",
+        d12.summary
+    );
+    assert!(
+        !e.inputs.contains("integrated GPU over the last 7 days:"),
+        "{}",
+        e.inputs
+    );
+    assert!(
+        inputs_line(&e, "samples not read, left out:").contains(&format!(
+            "integrated GPU use over the last 7 days: {} s ({}",
+            2 * DAY + 8 * H,
+            cause("gpu.util.3d", T0)
+        )),
+        "{}",
+        e.inputs
+    );
+}
+
+/// Review 530-tests-5: the reply carries at most 16 Inputs lines (`perfy_wire::advice::MAX_INPUTS`), the line of D16 to
+/// D19 last. Item 530's inputs without a line of their own name what they could not read in one line, so that blocks
+/// of the power source, of the AI sessions' GPU memory and of the integrated GPU's use that do not decode, together,
+/// leave the reply's lines whole: before, each had its own line, and the last ones ("platform facts", D16 to D19 with
+/// the blocks they could not read) were cut.
+#[test]
+fn the_inputs_lines_of_samples_not_read_leave_the_replys_last_line_in_place() {
+    let store = Store::build("points-wire");
+    let (sys, dgpu, igpu) = (
+        EntityKey::system(),
+        EntityKey::gpu(DGPU).expect("gpu"),
+        EntityKey::gpu(IGPU).expect("gpu"),
+    );
+    let mut spoils: Vec<(&str, &EntityKey, i64)> = vec![
+        ("power.ac", &sys, DAY1),
+        ("gpu.vram.dedicated", &dgpu, DAY1),
+    ];
+    spoils.extend(
+        store
+            .blocks("gpu.util.3d", &igpu)
+            .into_iter()
+            .map(|b| ("gpu.util.3d", &igpu, b)),
+    );
+    let reply = |s: &Store| {
+        let shared = std::sync::Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+        crate::ipc::advice_wire::advice(&s.db, &shared, ts(END), None, None).expect("reply")
+    };
+    let intact = reply(&store);
+    let spoiled = store.spoiled_all(&spoils, reply);
+    let lines: Vec<&str> = spoiled.inputs.iter().map(|l| l.as_str()).collect();
+    // The integrated GPU's line (its use read) gives way to the line of samples not read; before, the three inputs added
+    // three lines, and the reply cut the last two.
+    assert_eq!(lines.len(), intact.inputs.len(), "{lines:#?}");
+    assert!(
+        intact.inputs.iter().any(|l| l
+            .as_str()
+            .starts_with("integrated GPU over the last 7 days:")),
+        "{:#?}",
+        intact.inputs
+    );
+    assert!(
+        lines.len() <= perfy_wire::advice::MAX_INPUTS
+            && !lines.iter().any(|l| l.starts_with("... and ")),
+        "{lines:#?}"
+    );
+    let not_read = lines
+        .iter()
+        .find(|l| l.starts_with("samples not read, left out:"))
+        .expect("the line of samples not read");
+    for part in [
+        "integrated GPU use over the last 7 days",
+        "power source over the last 7 days",
+        "dedicated GPU memory during the AI sessions",
+    ] {
+        assert!(not_read.contains(part), "{part}: {not_read}");
+    }
+    assert!(
+        lines.contains(&"platform facts: built in, as of 2026-10-03"),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| l.starts_with(RuleId::D16.title())),
+        "{lines:#?}"
+    );
+}
+
+/// Review 530-correctness-5 (BC-3441): `perfy-collector query now` names a series whose newest block does not decode as
+/// not read, never "no data" (the store has no open block: the collector stopped).
+#[test]
+fn query_now_names_a_series_whose_newest_block_does_not_decode() {
+    let store = Store::build("points-query-now");
+    let mem = EntityKey::memory();
+    let now = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::query::render_now(&entries, &view).expect("now")
+    };
+    let row = |text: &str| {
+        text.lines()
+            .find(|l| l.contains(" mem.total "))
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    assert!(!row(&now(&store)).contains("no data"), "{}", now(&store));
+    let text = store.spoiled(("mem.total", &mem, LAST), now);
+    let spoiled = row(&text);
+    assert!(
+        spoiled.contains(&format!(
+            "not read (the block of {} does not decode)",
+            crate::format::utc(ts(LAST))
+        )) && !spoiled.contains("no data"),
+        "{text}"
+    );
+}
+
+/// Review 530-correctness-4: the rules find the entry of a disk by its model as their inputs carry it, so the entry
+/// keeps the model whole: one cut at 64 bytes, or with an escaped character, matched no disk, which was then judged as
+/// fully read.
+#[test]
+fn the_rules_entries_keep_the_disk_model_whole() {
+    let model = "Generic USB3.2 Bridge Enclosure Controller SATA III Disk ST4000VN008-2DR166";
+    assert!(model.len() > 64);
+    let mut series = crate::advice_reads::NotReadSeries::default();
+    let span = crate::advice_reads::UnreadSpan {
+        from: 0,
+        to: 3_600_000_000,
+        cause: "disk.crc_errors: the block of 1970-01-01T00:00:00Z does not decode (bad checksum)"
+            .to_owned(),
+    };
+    series.add("disk.crc_errors", model, std::slice::from_ref(&span));
+    series.add("disk.critical_warning", "SSD\u{ad}MODEL", &[span]);
+    let entries = series.entries();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|n| n.entity.as_str())
+            .collect::<Vec<_>>(),
+        [model, "SSD\u{ad}MODEL"]
+    );
+}
+
+/// A store with one SATA disk's `disk.crc_errors` read every hour over 40 days (from 2026-09-01 00:00 UTC to
+/// [`HISTORY_NOW`]), in 4 h blocks, `value(t)` at each tick (s): readings older than D6's 30 days.
+fn crc_history(name: &str, value: impl Fn(i64) -> f64) -> Store {
+    let dir = TestDir::new(name);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data directory");
+    let db = data.join(crate::datadir::DB_FILE);
+    let mut w = Writer::new(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    );
+    w.register_group(FAST, "1s", 1_000_000).expect("group");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let mut d = metrics::desc("disk.crc_errors", hdd, "ata").expect("series");
+    if d.kind == SeriesKind::Delta {
+        d.counter_bits = Some(64);
+    }
+    let id = w
+        .register_series(&d, FAST, ts(HISTORY_T0))
+        .expect("register");
+    let mut t = HISTORY_T0;
+    while t < HISTORY_NOW {
+        w.accept(&GroupFrame {
+            group: FAST,
+            tick: ts(t),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(value(t)),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+        t += H;
+    }
+    w.stage().expect("stage");
+    w.seal_due(ts(HISTORY_NOW)).expect("seal");
+    w.stage().expect("stage");
+    drop(w);
+    Store { db, _dir: dir }
+}
+
+/// 2026-09-01 00:00 UTC, the first reading of [`crc_history`].
+const HISTORY_T0: i64 = T0 - 32 * DAY;
+/// The evaluation time of [`crc_history`]: 40 days later; D6's 30 days start on its tenth day.
+const HISTORY_NOW: i64 = HISTORY_T0 + 40 * DAY;
+
+/// D6 over the history store, the inputs and the D6 item.
+fn d6_history(s: &Store) -> (String, Item) {
+    let e = evaluate(&s.view(), ts(HISTORY_NOW)).expect("evaluate");
+    let line = inputs_line(&e, "disks with health series:").to_owned();
+    (line, day0(&e, RuleId::D6).clone())
+}
+
+/// Review 530-correctness-3 (BC-3404): a block of the link error count wholly before D6's 30 days, with readings read
+/// after it before them, changes neither the rises of the window nor the latest value of a count that does not fall,
+/// so D6 judges the count as on the store intact (before, it judged nothing as long as the block was kept, for good
+/// with "Keep everything"); the Inputs line still names it. The oldest block spoiled makes the oldest reading read the
+/// oldest D6 names. A block just before the window, with no reading read between it and the window, may hold the rise
+/// that the window's first reading would otherwise make: D6 judges nothing then.
+#[test]
+fn d6_judges_a_count_whose_blocks_before_its_window_do_not_decode() {
+    let store = crc_history("points-d6-history", |_| 5.0);
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let (_, intact) = d6_history(&store);
+    let first = crate::format::utc(ts(HISTORY_T0));
+    let first_day = first.get(..10).unwrap_or_default().to_owned();
+    assert!(
+        intact.summary.contains(&format!(
+            "is 5, unchanged since the oldest reading Perfy keeps, on {first_day}"
+        )),
+        "{}",
+        intact.summary
+    );
+    // A block of the fifth day, readings read after it before the window.
+    let older = HISTORY_T0 + 5 * DAY;
+    let (line, d6) = store.spoiled(("disk.crc_errors", &hdd, older), d6_history);
+    assert_eq!(
+        (d6.state, d6.summary.as_str()),
+        (intact.state, intact.summary.as_str())
+    );
+    assert!(line.contains(&cause("disk.crc_errors", older)), "{line}");
+    // The oldest block.
+    let (_, d6) = store.spoiled(("disk.crc_errors", &hdd, HISTORY_T0), d6_history);
+    assert_eq!(d6.state, intact.state, "{}", d6.summary);
+    assert!(
+        d6.summary.contains(&format!(
+            "is 5, unchanged since the oldest reading Perfy could read, on {first_day}: these errors happened before \
+             it (the older readings Perfy keeps could not be read)."
+        )),
+        "{}",
+        d6.summary
+    );
+    assert!(
+        d6.missing
+            .iter()
+            .any(|m| m.contains(&cause("disk.crc_errors", HISTORY_T0))),
+        "{:?}",
+        d6.missing
+    );
+    // The block that ends where the window starts.
+    let before = HISTORY_NOW - 30 * DAY - 4 * H;
+    let (_, d6) = store.spoiled(("disk.crc_errors", &hdd, before), d6_history);
+    assert_eq!(d6.state, State::InsufficientEvidence, "{}", d6.summary);
+    assert!(
+        d6.summary
+            .contains("has readings that could not be read, so whether it rose is not known"),
+        "{}",
+        d6.summary
+    );
+}
+
+/// Review 530-correctness-3: a block before D6's window that may hold the count's last rise leaves the date of that
+/// rise not known, so D6 gives none: the count rose at 22:00 on the sixth day, in the block of 20:00 to 24:00, and with
+/// that block spoiled the first reading read with the new value is on the seventh day (before, that date was given).
+#[test]
+fn d6_dates_no_rise_that_a_block_which_does_not_decode_may_hold() {
+    let rise = HISTORY_T0 + 5 * DAY + 22 * H;
+    let store = crc_history("points-d6-rise", |t| if t < rise { 5.0 } else { 6.0 });
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let (_, intact) = d6_history(&store);
+    let day = |t: i64| {
+        crate::format::utc(ts(t))
+            .get(..10)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(
+        intact.summary.contains(&format!(
+            "is 6 and has not risen in the last 30 days; it last rose on {}.",
+            day(rise)
+        )),
+        "{}",
+        intact.summary
+    );
+    let block = HISTORY_T0 + 5 * DAY + 20 * H;
+    let (_, d6) = store.spoiled(("disk.crc_errors", &hdd, block), d6_history);
+    assert_eq!(d6.state, intact.state, "{}", d6.summary);
+    assert!(
+        d6.summary
+            .contains("is 6 and has not risen in the last 30 days.")
+            && !d6.summary.contains("it last rose on"),
+        "{}",
+        d6.summary
+    );
+}

@@ -624,8 +624,14 @@ fn x_power_holds_pl1_to_the_figure_d14_compares_it_with() {
         "PL1 is already at or above Intel's base power for the Core i5-12400 (65 W), its figure for PL1: Perfy \
          describes no higher limit."
     );
-    let d14 =
-        |pl1: f64| super::super::super::cpu_rules::d14(Inv(Some(&inv)), Some(&limits(pl1))).state;
+    let d14 = |pl1: f64| {
+        super::super::super::cpu_rules::d14(
+            Inv(Some(&inv)),
+            &crate::advice::inputs::Telemetry::default(),
+            Some(&limits(pl1)),
+        )
+        .state
+    };
     assert_eq!(
         d14(117.0),
         Day0State::Advised,

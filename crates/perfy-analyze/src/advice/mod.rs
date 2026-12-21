@@ -725,7 +725,7 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         ssd::d11(inv, inputs.telemetry),
         cpu_rules::d12(inv, inputs.telemetry, &cpu.igpu_use),
         cpu_rules::d13(inv, inputs.telemetry, cpu.ac.as_ref()),
-        cpu_rules::d14(inv, cpu.power_limits.as_ref()),
+        cpu_rules::d14(inv, inputs.telemetry, cpu.power_limits.as_ref()),
         crashes::d15(inputs.telemetry.system_log.as_ref(), inputs.now),
     ];
     // Item 410: D17 and D18 read the setup checks above whose steps they do not repeat (D11; D5 and D13).
@@ -736,7 +736,12 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         wired_link::d19(inputs.telemetry),
     ];
     items.extend(checks);
-    items.extend(rules::soc_alert(inv, inputs.telemetry.soc_voltage.as_ref()));
+    // Review 530-correctness-1: with the SoC voltage readings that could not be read.
+    items.extend(rules::soc_alert(
+        inv,
+        inputs.telemetry.soc_voltage.as_ref(),
+        inputs.telemetry.not_read_of(&["cpu.voltage.soc"], None),
+    ));
     items.extend(watch::post_bios(
         inputs.inventory,
         inputs.changes,

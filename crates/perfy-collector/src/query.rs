@@ -203,7 +203,8 @@ pub fn render_series(entries: &[SeriesEntry], groups: &[GroupEntry]) -> String {
     )
 }
 
-/// The latest sample of every series that is valid or flagged.
+/// The latest sample of every series that is valid or flagged. Review 530-correctness-5 (BC-3441): a series whose
+/// newest block does not decode (no sample of it in the open block) reads "not read" with that block, never "no data".
 pub fn render_now(entries: &[SeriesEntry], view: &StoreView) -> Result<String, String> {
     let mut t = Table::new(&[
         ("id", true),
@@ -225,7 +226,17 @@ pub fn render_now(entries: &[SeriesEntry], view: &StoreView) -> Result<String, S
                 format::flags(p.flags),
                 format::utc(p.ts),
             ),
-            None => ("no data".to_owned(), String::new(), "-".to_owned()),
+            None => match read.corrupt.first() {
+                Some(c) => (
+                    format!(
+                        "not read (the block of {} does not decode)",
+                        format::utc(c.ts)
+                    ),
+                    String::new(),
+                    "-".to_owned(),
+                ),
+                None => ("no data".to_owned(), String::new(), "-".to_owned()),
+            },
         };
         t.row(vec![
             e.id.0.to_string(),

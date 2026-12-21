@@ -203,7 +203,9 @@ fn the_integrated_gpu_use_counts_only_the_seconds_in_use() {
         .view(&dir);
     let entries = view.series().expect("catalogue");
     let inventory = view.latest_inventory().expect("inventory");
-    let used = igpu_use(&view, &entries, inventory.as_ref(), now()).expect("read");
+    let used = igpu_use(&view, &entries, inventory.as_ref(), now())
+        .expect("read")
+        .0;
     assert_eq!(used.len(), 1, "{used:?}");
     let u = &used[0];
     assert_eq!(u.gpu, "1");
@@ -232,7 +234,9 @@ fn an_integrated_gpu_busy_encoding_is_in_use() {
         .view(&dir);
     let entries = view.series().expect("catalogue");
     let inventory = view.latest_inventory().expect("inventory");
-    let used = igpu_use(&view, &entries, inventory.as_ref(), now()).expect("read");
+    let used = igpu_use(&view, &entries, inventory.as_ref(), now())
+        .expect("read")
+        .0;
     let u = used.first().expect("the integrated GPU");
     assert_eq!(u.active_seconds, 2 * 3600);
     assert!(u.mean_3d.abs() < 1e-9, "{}", u.mean_3d);
@@ -256,7 +260,7 @@ fn the_power_source_counts_seconds_on_ac_and_on_battery() {
         .power_source(DAY0 + 2 * DAY_S, 300, 1.0)
         .view(&dir);
     let entries = view.series().expect("catalogue");
-    let ac = ac_power(&view, &entries, now()).expect("read");
+    let ac = ac_power(&view, &entries, now()).expect("read").0;
     assert_eq!(
         ac,
         Some(AcPower {
@@ -267,7 +271,7 @@ fn the_power_source_counts_seconds_on_ac_and_on_battery() {
     let dir = TestDir::new("advice-cpu-no-ac");
     let view = Fixture::new(&dir, false).view(&dir);
     let entries = view.series().expect("catalogue");
-    assert_eq!(ac_power(&view, &entries, now()).expect("read"), None);
+    assert_eq!(ac_power(&view, &entries, now()).expect("read").0, None);
 }
 
 /// D12: integrated graphics busy while in use are in use (Ok); without the labels their use while in use is not
@@ -291,6 +295,7 @@ fn a_busy_integrated_gpu_is_in_use_and_without_labels_its_use_is_unknown() {
     assert!(
         igpu_use(&view, &entries, inventory.as_ref(), now())
             .expect("read")
+            .0
             .is_empty()
     );
     let d12 = item(&view, RuleId::D12);
@@ -317,6 +322,7 @@ fn the_broker_power_limits_are_the_latest_and_only_masks_count() {
     let entries = view.series().expect("catalogue");
     let p = power_limits(&view, &entries, now())
         .expect("read")
+        .0
         .expect("summary");
     assert_eq!(p.throttle_seconds, 700);
     assert_eq!(
@@ -364,6 +370,8 @@ fn without_the_series_nothing_is_passed() {
     drop(w);
     let view = StoreView::open(&dir.join("perfy.db")).expect("view");
     let entries = view.series().expect("catalogue");
-    let t = cpu_telemetry(&view, &entries, None, now()).expect("read");
+    let t = cpu_telemetry(&view, &entries, None, now())
+        .expect("read")
+        .telemetry;
     assert_eq!(t, CpuTelemetry::default());
 }

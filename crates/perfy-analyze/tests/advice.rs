@@ -15,7 +15,7 @@ use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::health::{DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
     AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites,
-    EpisodeDays, IgpuUse, LatestFill, LinkKind, LogDay, MemorySummary, NetworkSummary,
+    EpisodeDays, IgpuUse, LatestFill, LinkKind, LogDay, MemorySummary, NetworkSummary, NotRead,
     PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog, WorkloadUse,
 };
 use perfy_analyze::advice::power_settings::{PowerReading, PowerState};
@@ -1559,6 +1559,55 @@ fn random_new_checks(rng: &mut Rng) -> (Vec<DriveHealth>, Option<PowerState>, Ve
     (drives, state, links)
 }
 
+/// Item 530 (BC-977): series of the day-0 inputs whose readings could not be read, of any series a rule looks for and
+/// of the drive models of the random drives, an empty entity, an absurd duration and a cause with markup included.
+fn random_not_read(rng: &mut Rng) -> Vec<NotRead> {
+    // Review 530: with the series that D12, D13, D14 and D18 read from it since.
+    const METRICS: [&str; 20] = [
+        "mem.commit",
+        "mem.commit.limit",
+        "mem.available",
+        "mem.total",
+        "cpu.voltage.soc",
+        "disk.crc_errors",
+        "disk.media_errors",
+        "disk.critical_warning",
+        "disk.wear",
+        "net.link.rx",
+        "net.rx",
+        "net.wifi.rssi",
+        "cpu.pl1.limit",
+        "cpu.pl2.limit",
+        "cpu.throttle",
+        "power.ac",
+        "power.saver",
+        "power.effective_mode",
+        "label.state",
+        "gpu.util.3d",
+    ];
+    const SECONDS: [u64; 4] = [0, 1, 14_400, u64::MAX];
+    (0..rng.below(3))
+        .map(|_| {
+            let metric = METRICS[usize::try_from(rng.below(20)).unwrap_or(0)];
+            NotRead {
+                metric: metric.to_owned(),
+                entity: [
+                    nvme().model,
+                    "WDC WD60EZAZ-00SF3B0".to_owned(),
+                    "mem".to_owned(),
+                    String::new(),
+                ][usize::try_from(rng.below(4)).unwrap_or(0)]
+                .clone(),
+                seconds: SECONDS[usize::try_from(rng.below(4)).unwrap_or(0)],
+                cause: format!(
+                    "{metric}: the block of 2026-10-03T08:00:00Z does not decode (<b>bad</b>)"
+                ),
+                oldest: rng.chance(0.25),
+            }
+        })
+        .collect()
+}
+
 /// The keys of the random change events; the identity keys (#85) move devices between indices.
 const CHANGE_KEYS: &[&str] = &[
     "bios.version",
@@ -1881,6 +1930,7 @@ fn random_case(rng: &mut Rng) -> Case {
             power_state,
             wired_links,
             drive_free,
+            not_read: random_not_read(rng),
         },
         cpu: random_cpu(rng),
     }

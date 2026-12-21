@@ -586,10 +586,10 @@ fn headroom_of_the_whole_window(
     ) else {
         return (Vec::new(), Vec::new());
     };
-    let h = values(view, h, from, to).expect("headroom");
+    let h = values(view, h, from, to).expect("headroom").0;
     let (s, w) = (
-        values(view, s, from, to).expect("state"),
-        values(view, w, from, to).expect("workload"),
+        values(view, s, from, to).expect("state").0,
+        values(view, w, from, to).expect("workload").0,
     );
     let capped = f64::from(State::Capped.code());
     let mut by: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
@@ -1944,8 +1944,46 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             skipped_reason: Some("invalid data: inventory snapshot version".to_owned()),
             cut_before: Some(Timestamp::from_secs(1_790_000_000)),
         },
+        ai_vram_not_read: UnreadSeconds {
+            seconds: 600,
+            cause: Some(
+                "gpu.vram.dedicated: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
+                    .to_owned(),
+            ),
+        },
+        nvme_temp_not_read: UnreadSeconds {
+            seconds: 300,
+            cause: Some(
+                "disk.temp: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)".to_owned(),
+            ),
+        },
+        nvme_throttle_not_read: UnreadSeconds {
+            seconds: 900,
+            cause: Some(
+                "disk.throttle.time: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
+                    .to_owned(),
+            ),
+        },
     };
     let text = notes_lines(&notes);
+    // Item 530 (BC-977): the seconds the H1-03 peaks and the NVMe reads left out, as parts of the one Inputs line of
+    // samples not read (review 530-tests-5), not lines of their own.
+    assert_eq!(
+        not_read_parts(&notes),
+        [
+            "dedicated GPU memory during the AI sessions: 600 s (gpu.vram.dedicated: the block of \
+             2026-10-04T00:00:00Z does not decode (bad checksum))",
+            "temperature of the NVMe drives in their thermal episodes: 300 s (disk.temp: the block of \
+             2026-10-04T00:00:00Z does not decode (bad checksum))",
+            "thermal-management time of the NVMe drives: 900 s of their thermal episodes, those episodes counted by \
+             their length (disk.throttle.time: the block of 2026-10-04T00:00:00Z does not decode (bad checksum))",
+        ]
+    );
+    assert!(
+        !text.contains("dedicated GPU memory") && !text.contains("NVMe"),
+        "{text}"
+    );
+    assert!(not_read_parts(&ReadNotes::default()).is_empty());
     // Item 514 (BC-977): the seconds the slice readers left out, a block of a series they read not decoding; and what
     // the clock read errors left out (BC-132: "the item gives no clocks" was true only when every block failed).
     for line in [

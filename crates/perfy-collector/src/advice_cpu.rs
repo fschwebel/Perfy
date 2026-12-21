@@ -15,8 +15,19 @@
 //!   absent (D14 not applicable, CS-D7).
 //!
 //! An IMPLAUSIBLE or invalid sample is not used (`usable`). An interrupted read ends the evaluation (BC-975).
+//!
+//! Item 530 (BC-977): the samples of a stored block that does not decode are not known ([`read`] gives their spans), so
+//! each reader leaves out what they would decide and names them in the Inputs paragraph ([`CpuRead`]); before, their
+//! seconds read as seconds without a sample. D12: a second whose `label.state` is not known is no second in use, so it
+//! counts for no engine; one in which a series of an engine is not known is left out of that engine (of the active
+//! seconds for the 3D engine), whatever another series of the engine holds (BC-3404), and is never a busy second. D13:
+//! those seconds are on neither power source. D14: a limit whose newest reading may be in such a block is not passed
+//! (`None`: not read, which D14 never takes for "no limit"), and the throttle seconds are those of the samples read.
+//! The evaluation passes the three readers' spans to the rules (`Telemetry::not_read`), which state no absence from
+//! them (review 530-correctness-2, 530-robustness-2: D13 and D14 did not read them at first).
 
 use crate::advice_cmd::checkpoint;
+use crate::advice_reads::{NotReadSeries, UnreadSlots, UnreadSpan};
 use perfy_analyze::advice::CpuTelemetry;
 use perfy_analyze::advice::inputs::{
     AcPower, IGPU_BUSY_DAY_SECONDS, IGPU_BUSY_SHARE, IgpuUse, PowerLimitSummary,
@@ -64,17 +75,21 @@ fn second(t: i64, from: i64) -> Option<usize> {
         .filter(|s| *s < SECONDS_PER_DAY)
 }
 
-/// The usable samples of `e` over `[from, to)`, each with its time in µs.
-fn read(view: &StoreView, e: &SeriesEntry, from: i64, to: i64) -> Result<Vec<(i64, f64)>, String> {
+/// The usable samples of a read, each with its time in µs, and the spans of its range whose samples are not known.
+type KnownValues = (Vec<(i64, f64)>, Vec<UnreadSpan>);
+
+/// The usable samples of `e` over `[from, to)`, each with its time in µs, and the spans of the range whose samples are
+/// not known (item 530: a stored block that does not decode).
+fn read(view: &StoreView, e: &SeriesEntry, from: i64, to: i64) -> Result<KnownValues, String> {
     checkpoint()?;
-    let read = view
-        .read_series(
-            e.id,
-            Timestamp::from_micros(from),
-            Timestamp::from_micros(to),
-        )
-        .map_err(ctx("read"))?;
-    Ok(read
+    let read = crate::advice_reads::read_known(
+        view,
+        e,
+        Timestamp::from_micros(from),
+        Timestamp::from_micros(to),
+    )
+    .map_err(ctx("read"))?;
+    let values = read
         .points
         .iter()
         .filter_map(|p| {
@@ -82,7 +97,20 @@ fn read(view: &StoreView, e: &SeriesEntry, from: i64, to: i64) -> Result<Vec<(i6
                 .filter(|v| v.is_finite())
                 .map(|v| (p.ts.micros(), v))
         })
-        .collect())
+        .collect();
+    Ok((values, read.unread))
+}
+
+/// What [`cpu_telemetry`] read, and per reader the samples it could not read (item 530), for the Inputs lines.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CpuRead {
+    pub telemetry: CpuTelemetry,
+    /// D12: `label.state` and the integrated GPUs' engines.
+    pub igpu_not_read: NotReadSeries,
+    /// D14: the broker's limits and throttle mask.
+    pub limits_not_read: NotReadSeries,
+    /// D13: `power.ac`.
+    pub ac_not_read: NotReadSeries,
 }
 
 /// The first and last time of what was read.
@@ -100,13 +128,13 @@ impl Span {
 }
 
 /// D12: the 3D use of each integrated GPU of the inventory while the machine was in use; a GPU without a sample in
-/// such a second is left out.
-pub fn igpu_use(
+/// such a second is left out. Item 530: with the samples it could not read (see the module documentation).
+pub(crate) fn igpu_use(
     view: &StoreView,
     entries: &[SeriesEntry],
     inventory: Option<&Snapshot>,
     now: Timestamp,
-) -> Result<Vec<IgpuUse>, String> {
+) -> Result<(Vec<IgpuUse>, NotReadSeries), String> {
     let inv = Inv(inventory);
     let integrated: Vec<(String, String)> = inv
         .indices("gpu")
@@ -117,11 +145,15 @@ pub fn igpu_use(
             Some((i, device))
         })
         .collect();
+    let mut not_read = NotReadSeries::default();
     let labels = entries.iter().find(|e| e.metric == "label.state");
     let (Some(labels), false) = (labels, integrated.is_empty()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), not_read));
     };
     let mut out = Vec::new();
+    // Item 530: per day, the seconds in which a series of an engine is not known. A second whose label is not known
+    // has no label read, so it is not in use: it counts for no engine without a check of its own.
+    let mut engine_unknown = UnreadSlots::new(SECONDS_PER_DAY);
     for (index, device) in integrated {
         let of = |metric: &str| -> Vec<&SeriesEntry> {
             entries
@@ -152,7 +184,9 @@ pub fn igpu_use(
         let mut busy_days = 0u32;
         for (from, to) in days(now) {
             let mut in_use = vec![false; SECONDS_PER_DAY];
-            for (t, v) in read(view, labels, from, to)? {
+            let (states, unread) = read(view, labels, from, to)?;
+            not_read.add(&labels.metric, &labels.entity, &unread);
+            for (t, v) in states {
                 if IN_USE.iter().any(|s| v == f64::from(s.code()))
                     && let Some(slot) = second(t, from).and_then(|s| in_use.get_mut(s))
                 {
@@ -163,32 +197,41 @@ pub fn igpu_use(
             let mut busy = vec![false; SECONDS_PER_DAY];
             for (n, series) in engines.iter().enumerate() {
                 let mut seen = vec![false; SECONDS_PER_DAY];
+                // Item 530: every series of the engine is read before any of its seconds counts, so that a second whose
+                // sample one of them could not read is left out whatever another series holds (BC-3404).
+                let mut reads = Vec::with_capacity(series.len());
+                engine_unknown.clear();
                 for e in series {
-                    for (t, v) in read(view, e, from, to)? {
-                        let Some(s) = second(t, from) else { continue };
-                        let Some(seen_s) = seen.get_mut(s) else {
-                            continue;
-                        };
-                        if !in_use.get(s).copied().unwrap_or(false)
-                            || std::mem::replace(seen_s, true)
-                        {
-                            continue;
-                        }
-                        let v = v.clamp(0.0, 1.0);
-                        if let (Some(sum), Some(count)) = (sums.get_mut(n), counts.get_mut(n)) {
-                            *sum += v;
-                            *count = count.saturating_add(1);
-                        }
-                        if v >= IGPU_BUSY_SHARE
-                            && let Some(b) = busy.get_mut(s)
-                        {
-                            *b = true;
-                        }
-                        // The 3D engine's seconds are the active seconds and the window.
-                        if n == 0 {
-                            seconds = seconds.saturating_add(1);
-                            span.note(t);
-                        }
+                    let (v, unread) = read(view, e, from, to)?;
+                    engine_unknown.mark(&unread, from);
+                    not_read.add(&e.metric, &format!("gpu.{index}"), &unread);
+                    reads.push(v);
+                }
+                for (t, v) in reads.into_iter().flatten() {
+                    let Some(s) = second(t, from) else { continue };
+                    if engine_unknown.holds(s) {
+                        continue;
+                    }
+                    let Some(seen_s) = seen.get_mut(s) else {
+                        continue;
+                    };
+                    if !in_use.get(s).copied().unwrap_or(false) || std::mem::replace(seen_s, true) {
+                        continue;
+                    }
+                    let v = v.clamp(0.0, 1.0);
+                    if let (Some(sum), Some(count)) = (sums.get_mut(n), counts.get_mut(n)) {
+                        *sum += v;
+                        *count = count.saturating_add(1);
+                    }
+                    if v >= IGPU_BUSY_SHARE
+                        && let Some(b) = busy.get_mut(s)
+                    {
+                        *b = true;
+                    }
+                    // The 3D engine's seconds are the active seconds and the window.
+                    if n == 0 {
+                        seconds = seconds.saturating_add(1);
+                        span.note(t);
                     }
                 }
             }
@@ -217,32 +260,48 @@ pub fn igpu_use(
             busy_days,
         });
     }
-    Ok(out)
+    Ok((out, not_read))
 }
 
-/// The latest usable value of `e` in the window, read from the newest day back.
+/// The latest usable value of `e` in the window, read from the newest day back. Item 530: `None` as well when a stored
+/// block after the latest value read, or of a newer day without a value, does not decode (it may hold the latest one);
+/// its spans are added to `not_read`.
 fn latest(
     view: &StoreView,
     e: Option<&SeriesEntry>,
     slices: &[(i64, i64)],
-    span: &mut Span,
+    (span, not_read): (&mut Span, &mut NotReadSeries),
 ) -> Result<Option<f64>, String> {
     let Some(e) = e else { return Ok(None) };
     for &(from, to) in slices.iter().rev() {
-        if let Some(&(t, v)) = read(view, e, from, to)?.iter().max_by_key(|(t, _)| *t) {
-            span.note(t);
-            return Ok(Some(v));
+        let (values, unread) = read(view, e, from, to)?;
+        match values.iter().max_by_key(|(t, _)| *t) {
+            Some(&(t, v)) => {
+                let after = crate::advice_reads::unread_after(&unread, t);
+                if !after.is_empty() {
+                    not_read.add(&e.metric, &e.entity, &after);
+                    return Ok(None);
+                }
+                span.note(t);
+                return Ok(Some(v));
+            }
+            None if !unread.is_empty() => {
+                not_read.add(&e.metric, &e.entity, &unread);
+                return Ok(None);
+            }
+            None => {}
         }
     }
     Ok(None)
 }
 
-/// D14: the broker's Intel power limits and throttle seconds; `None` without any of their series.
-pub fn power_limits(
+/// D14: the broker's Intel power limits and throttle seconds; `None` without any of their series. Item 530: with the
+/// samples it could not read (see the module documentation).
+pub(crate) fn power_limits(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Option<PowerLimitSummary>, String> {
+) -> Result<(Option<PowerLimitSummary>, NotReadSeries), String> {
     let series = |metric: &str| {
         entries
             .iter()
@@ -254,18 +313,21 @@ pub fn power_limits(
         series("cpu.pl1.time"),
         series("cpu.throttle"),
     );
+    let mut not_read = NotReadSeries::default();
     if pl1.is_none() && pl2.is_none() && tau.is_none() && mask.is_none() {
-        return Ok(None);
+        return Ok((None, not_read));
     }
     let slices = days(now);
     let mut span = Span::default();
-    let pl1_w = latest(view, pl1, &slices, &mut span)?;
-    let pl2_w = latest(view, pl2, &slices, &mut span)?;
-    let tau_s = latest(view, tau, &slices, &mut span)?;
+    let pl1_w = latest(view, pl1, &slices, (&mut span, &mut not_read))?;
+    let pl2_w = latest(view, pl2, &slices, (&mut span, &mut not_read))?;
+    let tau_s = latest(view, tau, &slices, (&mut span, &mut not_read))?;
     let mut throttle_seconds = 0u64;
     if let Some(e) = mask {
         for &(from, to) in &slices {
-            for (t, v) in read(view, e, from, to)? {
+            let (values, unread) = read(view, e, from, to)?;
+            not_read.add(&e.metric, &e.entity, &unread);
+            for (t, v) in values {
                 if throttle::from_value(v).is_some() {
                     throttle_seconds = throttle_seconds.saturating_add(1);
                     span.note(t);
@@ -273,29 +335,31 @@ pub fn power_limits(
             }
         }
     }
-    Ok(Some(PowerLimitSummary {
+    let summary = PowerLimitSummary {
         from: span.first.map_or(now, Timestamp::from_micros),
         to: span.last.map_or(now, Timestamp::from_micros),
         throttle_seconds,
         pl1_w,
         pl2_w,
         tau_s,
-    }))
+    };
+    Ok((Some(summary), not_read))
 }
 
 /// D13 (249, AR-06): the seconds of the window on AC power and on battery, from `power.ac` (source `battery`, the
 /// system entity; 1 on AC, 0 on battery, written only while a system battery is present); `None` without the series
-/// or a sample.
-pub fn ac_power(
+/// or a sample. Item 530: with the samples it could not read, on neither power source.
+pub(crate) fn ac_power(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Option<AcPower>, String> {
+) -> Result<(Option<AcPower>, NotReadSeries), String> {
+    let mut not_read = NotReadSeries::default();
     let Some(e) = entries
         .iter()
         .find(|e| e.metric == "power.ac" && e.source == "battery")
     else {
-        return Ok(None);
+        return Ok((None, not_read));
     };
     // Item 447 (BC-3255): a sample stands for its source's period (5 s for `battery`), not one second; counted
     // as one, every duration was a fifth of the real one and the one-hour minimum was in effect five hours.
@@ -303,7 +367,9 @@ pub fn ac_power(
         .map_or(1, |us| u64::try_from(us / 1_000_000).unwrap_or(1).max(1));
     let mut ac = AcPower::default();
     for (from, to) in days(now) {
-        for (_, v) in read(view, e, from, to)? {
+        let (values, unread) = read(view, e, from, to)?;
+        not_read.add(&e.metric, &e.entity, &unread);
+        for (_, v) in values {
             if v == 1.0 {
                 ac.on_ac_seconds = ac.on_ac_seconds.saturating_add(per);
             } else if v == 0.0 {
@@ -311,20 +377,28 @@ pub fn ac_power(
             }
         }
     }
-    Ok((ac != AcPower::default()).then_some(ac))
+    Ok(((ac != AcPower::default()).then_some(ac), not_read))
 }
 
-/// D12, D13's power source and D14 together.
-pub fn cpu_telemetry(
+/// D12, D13's power source and D14 together, with what each could not read (item 530).
+pub(crate) fn cpu_telemetry(
     view: &StoreView,
     entries: &[SeriesEntry],
     inventory: Option<&Snapshot>,
     now: Timestamp,
-) -> Result<CpuTelemetry, String> {
-    Ok(CpuTelemetry {
-        igpu_use: igpu_use(view, entries, inventory, now)?,
-        power_limits: power_limits(view, entries, now)?,
-        ac: ac_power(view, entries, now)?,
+) -> Result<CpuRead, String> {
+    let (igpu_use, igpu_not_read) = igpu_use(view, entries, inventory, now)?;
+    let (power_limits, limits_not_read) = power_limits(view, entries, now)?;
+    let (ac, ac_not_read) = ac_power(view, entries, now)?;
+    Ok(CpuRead {
+        telemetry: CpuTelemetry {
+            igpu_use,
+            power_limits,
+            ac,
+        },
+        igpu_not_read,
+        limits_not_read,
+        ac_not_read,
     })
 }
 

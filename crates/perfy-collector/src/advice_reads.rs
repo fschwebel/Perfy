@@ -37,6 +37,12 @@
 //! steps meet to quarantine (`Writer::quarantine`), and a moved chunk reads as samples without a value, with no
 //! corrupt row: from then on its seconds read as seconds without the series again. The quarantine table keeps no
 //! series to attribute such a row to (open, advisor.md §12.5a).
+//!
+//! Item 530 (POINTS-READERS, BC-977): the other readers of a raw series (the day-0 memory, SoC voltage, disks, network
+//! and drive health reads, the newest readings of D16, D18 and D19, the CPU telemetry, the AI sessions' and NVMe
+//! episodes' reads, Compare's means and the doctor's self-cost) read through [`read_known`] too, and each leaves out
+//! what an unknown span would decide; [`NotReadSeries`] keeps the spans per series for the day-0 rules
+//! (`perfy_analyze::advice::inputs::NotRead`) and the Inputs lines (advisor.md §12.5a).
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -108,6 +114,136 @@ pub(crate) fn unread_spans(
 pub(crate) struct KnownRead {
     pub points: Vec<RawPoint>,
     pub unread: Vec<UnreadSpan>,
+}
+
+impl KnownRead {
+    /// The usable values by tick (µs), in time order.
+    pub(crate) fn usable(&self) -> Vec<(i64, f64)> {
+        let mut v: Vec<(i64, f64)> = self
+            .points
+            .iter()
+            .filter_map(|p| p.usable().map(|x| (p.ts.micros(), x)))
+            .collect();
+        v.sort_by_key(|p| p.0);
+        v
+    }
+}
+
+/// Item 530 (BC-977): a plain read of `e` over `[from, to)` with the spans of the range whose samples are unknown
+/// ([`SeriesReads::read_known`] without kept blocks), for the readers that read each range once.
+pub(crate) fn read_known(
+    view: &StoreView,
+    e: &SeriesEntry,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<KnownRead, ViewError> {
+    SeriesReads::plain().read_known(view, e, from, to)
+}
+
+/// Item 530 (BC-977): the spans of `unread` that end after the tick `t` (µs): those that may hold a sample newer than
+/// one at `t`.
+pub(crate) fn unread_after(unread: &[UnreadSpan], t: i64) -> Vec<UnreadSpan> {
+    unread
+        .iter()
+        .filter(|u| u.to > t.saturating_add(1))
+        .cloned()
+        .collect()
+}
+
+/// Item 530 (BC-977): the series of a reader whose samples did not all read, each with the spans of its blocks that do
+/// not decode within the windows it read, for the day-0 rules ([`perfy_analyze::advice::inputs::NotRead`]) and for the
+/// reader's Inputs line. BOUND: one span per block read that did not decode, and a span already held is not added again
+/// (a block read for two ranges).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct NotReadSeries {
+    series: Vec<NotReadOf>,
+}
+
+/// One series of [`NotReadSeries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotReadOf {
+    metric: String,
+    /// As the rules name it: a disk's model (never its serial), `mem`, `sys`, `cpu/pkg0`, or empty.
+    entity: String,
+    spans: Vec<UnreadSpan>,
+}
+
+impl NotReadSeries {
+    /// Adds the spans of the series `metric` of `entity` (nothing when there is none).
+    pub(crate) fn add(&mut self, metric: &str, entity: &str, spans: &[UnreadSpan]) {
+        if spans.is_empty() {
+            return;
+        }
+        let i = match self
+            .series
+            .iter()
+            .position(|s| s.metric == metric && s.entity == entity)
+        {
+            Some(i) => i,
+            None => {
+                self.series.push(NotReadOf {
+                    metric: metric.to_owned(),
+                    entity: entity.to_owned(),
+                    spans: Vec::new(),
+                });
+                self.series.len().saturating_sub(1)
+            }
+        };
+        if let Some(s) = self.series.get_mut(i) {
+            for span in spans {
+                if !s.spans.contains(span) {
+                    s.spans.push(span.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether every series read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+
+    /// Every span held, of every series.
+    pub(crate) fn spans(&self) -> impl Iterator<Item = &UnreadSpan> {
+        self.series.iter().flat_map(|s| s.spans.iter())
+    }
+
+    /// The entries of the rules, one per series. The entity is passed as the reader names it, as the rules' other
+    /// inputs carry it (a disk's model in `DiskSummary::model` and `DriveHealth::model`), so that a rule finds the
+    /// entry of its disk: review 530-correctness-4, a model cut at 64 bytes or with an escaped character matched no
+    /// disk, which was then judged as fully read. The rules' texts are sanitised where they are written; the cause is
+    /// cut here, as it holds the reason a store read gave.
+    pub(crate) fn entries(&self) -> Vec<perfy_analyze::advice::inputs::NotRead> {
+        self.series
+            .iter()
+            .map(|s| perfy_analyze::advice::inputs::NotRead {
+                metric: s.metric.clone(),
+                entity: s.entity.clone(),
+                seconds: span_seconds(&s.spans),
+                cause: s
+                    .spans
+                    .first()
+                    .map(|u| perfy_model::sanitize::text(&u.cause, 240))
+                    .unwrap_or_default(),
+                oldest: false,
+            })
+            .collect()
+    }
+
+    /// The seconds of the windows read that some series did not read (the union of every series' spans) and the
+    /// first cause, for an Inputs line ([`UnreadSeconds::suffix`]).
+    pub(crate) fn seconds(&self) -> UnreadSeconds {
+        let all: Vec<UnreadSpan> = self.series.iter().flat_map(|s| s.spans.clone()).collect();
+        let mut out = UnreadSeconds::default();
+        out.add(
+            span_seconds(&all),
+            self.series
+                .first()
+                .and_then(|s| s.spans.first())
+                .map(|u| u.cause.as_str()),
+        );
+        out
+    }
 }
 
 /// Item 514 (BC-977): the seconds of one slice whose samples are unknown in a series read for it, one slot per second of

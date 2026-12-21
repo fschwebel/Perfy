@@ -709,6 +709,7 @@ fn the_self_cost_budget_is_a_problem_when_exceeded() {
             handles: None,
             threads: None,
             relabel: None,
+            not_read: Default::default(),
         }),
         gaps: (Vec::new(), 0),
         last_sample: None,

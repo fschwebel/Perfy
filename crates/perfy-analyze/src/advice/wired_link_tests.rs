@@ -236,3 +236,99 @@ fn the_order_of_the_links_does_not_change_the_text() {
     b.reverse();
     assert_eq!(eval(a), eval(b));
 }
+
+/// Item 530 (BC-977): `links` and an adapter whose newest link speed could not be read, with a primary network link.
+fn eval_not_read(links: Vec<WiredLink>) -> Item {
+    d19(&Telemetry {
+        wired_links: links,
+        network: Some(NetworkSummary {
+            from: Timestamp::from_secs(NOW - 86_400),
+            to: Timestamp::from_secs(NOW),
+            primary: LinkKind::Other,
+            wifi_rssi_median_dbm: None,
+            wifi_degraded_episodes: None,
+            wan_bound_episodes: None,
+            wifi_degraded_days: None,
+            episodes_window: None,
+        }),
+        not_read: vec![crate::advice::inputs::NotRead {
+            metric: "net.link.rx".to_owned(),
+            entity: "#7".to_owned(),
+            seconds: 4 * 3600,
+            cause: "net.link.rx: the block of 2026-10-04T08:00:00Z does not decode (bad checksum)"
+                .to_owned(),
+            oldest: false,
+        }],
+        ..Telemetry::default()
+    })
+}
+
+/// Item 530 (BC-977): with an adapter whose newest link speed could not be read, D19 never says that no link fell back
+/// or that no adapter other than Wi-Fi had a link; a link read that fell back is still advised, and one that runs
+/// below its adapter's speed still said, each with the adapter not read in a note.
+#[test]
+fn an_adapter_whose_newest_speed_was_not_read_leaves_no_link_judged_fine() {
+    const NOT_KNOWN: &str = "The newest link speed of a network adapter other than Wi-Fi could not be read, so whether \
+                             its link fell back is not known.";
+    for links in [Vec::new(), vec![link(1e9, Some(1e9), Some(true))]] {
+        let item = eval_not_read(links.clone());
+        assert_eq!(
+            item.state,
+            State::InsufficientEvidence,
+            "{links:?}: {}",
+            item.summary
+        );
+        assert_eq!(item.summary, NOT_KNOWN);
+        assert!(item.confidence.is_none());
+        assert!(
+            item.missing.iter().any(
+                |m| m.starts_with("telemetry net.link.rx: 4.0 h of readings could not be read")
+            ),
+            "{:?}",
+            item.missing
+        );
+        plain(&item);
+    }
+    for links in [
+        vec![link(100e6, Some(1e9), Some(true))],
+        vec![link(10e6, Some(100e6), Some(true))],
+        vec![link(100e6, None, None)],
+    ] {
+        let item = eval_not_read(links.clone());
+        assert_ne!(item.state, State::InsufficientEvidence, "{links:?}");
+        assert!(
+            item.notes.iter().any(|n| n == NOT_KNOWN),
+            "{:?}",
+            item.notes
+        );
+        plain(&item);
+    }
+    // BC-3443: a read error of the links (the collector's entry of 0 s) is no PC without a wired link.
+    let mut t = Telemetry {
+        network: Some(NetworkSummary {
+            from: Timestamp::from_secs(NOW - 86_400),
+            to: Timestamp::from_secs(NOW),
+            primary: LinkKind::Other,
+            wifi_rssi_median_dbm: None,
+            wifi_degraded_episodes: None,
+            wan_bound_episodes: None,
+            wifi_degraded_days: None,
+            episodes_window: None,
+        }),
+        ..Telemetry::default()
+    };
+    assert_eq!(d19(&t).state, State::NotApplicable);
+    t.not_read = vec![crate::advice::inputs::NotRead {
+        metric: "net.link.rx".to_owned(),
+        entity: String::new(),
+        seconds: 0,
+        cause: "read: SQLite: disk I/O error".to_owned(),
+        oldest: false,
+    }];
+    let item = d19(&t);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert_eq!(
+        item.missing,
+        ["telemetry net.link.rx: could not be read (read: SQLite: disk I/O error)"]
+    );
+}

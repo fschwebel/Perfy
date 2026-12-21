@@ -97,11 +97,40 @@ fn usable(bits: f64) -> bool {
 /// D19 over the link speeds of the network adapters other than Wi-Fi.
 pub fn d19(telemetry: &Telemetry) -> Item {
     let mut item = Item::new(RuleId::D19, Check::DayZero, State::InsufficientEvidence, "");
+    // Item 530 (BC-977): the adapters whose newest link speed could not be read (a stored block after the newest
+    // reading read does not decode) are not among the links: a link read that fell back is still advised, and one that
+    // runs below its adapter's speed still said, but no verdict says that no link fell back or that no adapter other
+    // than Wi-Fi had a link.
+    let unread: Vec<_> = telemetry
+        .not_read
+        .iter()
+        .filter(|n| n.metric == "net.link.rx")
+        .collect();
+    item.missing.extend(unread.iter().map(|n| n.missing()));
+    let not_known = (!unread.is_empty()).then(|| {
+        format!(
+            "The newest link speed of {} other than Wi-Fi could not be read, so whether {} fell back is not known.",
+            if unread.len() == 1 {
+                "a network adapter".to_owned()
+            } else {
+                format!("{} network adapters", unread.len())
+            },
+            if unread.len() == 1 {
+                "its link"
+            } else {
+                "their links"
+            }
+        )
+    });
     let mut links: Vec<&WiredLink> = telemetry
         .wired_links
         .iter()
         .filter(|l| usable(l.bits))
         .collect();
+    if let Some(sentence) = not_known.clone().filter(|_| links.is_empty()) {
+        item.summary = sentence;
+        return item;
+    }
     if links.is_empty() {
         if telemetry.wired_links.is_empty() && telemetry.network.is_some() {
             item.state = State::NotApplicable;
@@ -198,6 +227,7 @@ pub fn d19(telemetry: &Telemetry) -> Item {
             speed_text(GIGABIT.min(*max)),
             speed_text(l.bits)
         ));
+        item.notes.extend(not_known);
         return item;
     }
     item.state = State::Ok;
@@ -216,6 +246,7 @@ pub fn d19(telemetry: &Telemetry) -> Item {
              the adapter's highest speed."
                 .to_owned(),
         );
+        item.notes.extend(not_known);
         return item;
     }
     if let Some(l) = unsure.first() {
@@ -238,6 +269,16 @@ pub fn d19(telemetry: &Telemetry) -> Item {
             )
         };
         item.notes.push(CABLE_NOTE.to_owned());
+        item.notes.extend(not_known);
+        return item;
+    }
+    // Item 530: with an adapter whose newest link speed could not be read, the links read are evidence and nothing is
+    // concluded.
+    if let Some(sentence) = not_known {
+        item.state = State::InsufficientEvidence;
+        item.confidence = None;
+        item.why = None;
+        item.summary = sentence;
         return item;
     }
     // Item 419: adapters the inventory records as wired are named so. What the check verified is said as such: no

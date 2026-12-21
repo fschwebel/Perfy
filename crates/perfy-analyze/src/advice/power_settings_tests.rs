@@ -231,3 +231,93 @@ fn absurd_readings_count_as_not_recorded() {
         assert!(!item.state.fires(), "{v}: {}", item.summary);
     }
 }
+
+/// Item 530: an entry of `Telemetry::not_read` for `metric`: a block after its newest reading read does not decode.
+fn unread(metric: &str) -> crate::advice::inputs::NotRead {
+    crate::advice::inputs::NotRead {
+        metric: metric.to_owned(),
+        entity: "sys".to_owned(),
+        seconds: 4 * 3600,
+        cause: format!(
+            "{metric}: the block of 2026-10-04T08:00:00Z does not decode (bad checksum)"
+        ),
+        oldest: false,
+    }
+}
+
+/// Review 530-tests-6 (BC-977, BC-3443): a newest power reading that could not be read (the collector passes no
+/// reading and names the series) is named so, never "no recent reading" or "not recorded", in each of D18's paths: the
+/// settings read, nothing read, and a laptop whose power source is not known.
+#[test]
+fn a_newest_reading_that_could_not_be_read_is_never_one_not_recorded() {
+    let read = Telemetry {
+        power_state: Some(PowerState {
+            saver: reading(0.0),
+            mode: None,
+            ac: None,
+            battery: false,
+        }),
+        ..Telemetry::default()
+    };
+    let before = eval(&desktop("Balanced"), &read);
+    assert!(
+        before
+            .summary
+            .ends_with("Perfy has no recent reading of the power mode, so it is not checked."),
+        "{}",
+        before.summary
+    );
+    let mut mode = read.clone();
+    mode.not_read = vec![unread("power.effective_mode")];
+    let item = eval(&desktop("Balanced"), &mode);
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary.ends_with(
+            "The newest reading of the power mode could not be read, so it is not checked."
+        ) && !item.summary.contains("no recent reading"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing.iter().any(|m| m
+            .starts_with("telemetry power.effective_mode: 4.0 h of readings could not be read")),
+        "{:?}",
+        item.missing
+    );
+    plain(&item);
+    // Nothing read, the plan not recorded.
+    let mut nothing = Telemetry {
+        power_state: Some(PowerState::default()),
+        ..Telemetry::default()
+    };
+    nothing.not_read = vec![unread("power.effective_mode"), unread("power.saver")];
+    let item = eval(&snap(&[]), &nothing);
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.summary,
+        "The power plan is not recorded, and the newest readings of the power mode and Energy saver could not be read, \
+         so the power settings are not checked."
+    );
+    plain(&item);
+    // A laptop whose newest power source reading could not be read.
+    let laptop = snap(&[("power.plan", "Power saver"), ("system.chassis", "laptop")]);
+    let mut source = power(1.0, 0.0, None);
+    source.not_read = vec![unread("power.ac")];
+    let item = eval(&laptop, &source);
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(
+        item.summary
+            .contains("is not known (the newest reading of the power source could not be read)")
+            && !item.summary.contains("not recorded"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry power.ac: 4.0 h of readings could not be read")),
+        "{:?}",
+        item.missing
+    );
+    plain(&item);
+}

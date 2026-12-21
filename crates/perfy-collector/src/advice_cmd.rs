@@ -31,7 +31,7 @@
 //! ([`crate::workload_cmd`]). The platform facts are the built-in ones. Every string printed goes through
 //! `perfy_model::sanitize`.
 
-use crate::advice_reads::{SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
+use crate::advice_reads::{NotReadSeries, SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
 use crate::advice_timing::mark;
 use perfy_analyze::advice::cause::Runs;
 use perfy_analyze::advice::date::Date;
@@ -143,15 +143,17 @@ pub(crate) fn utc_days(
     })
 }
 
-/// The valid samples of a series over `[from, to)`, in time order.
+/// The valid samples of a series over `[from, to)`, in time order, and the spans of the range whose samples are unknown
+/// (item 530, BC-977: a stored block that does not decode, whose seconds have no value in the list; before, they read as
+/// seconds without a sample).
 fn values(
     view: &StoreView,
     e: &SeriesEntry,
     from: Timestamp,
     to: Timestamp,
-) -> Result<Vec<(i64, f64)>, String> {
-    let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
-    Ok(usable_in_order(&read.points))
+) -> Result<KnownValues, String> {
+    let read = crate::advice_reads::read_known(view, e, from, to).map_err(ctx("read"))?;
+    Ok((usable_in_order(&read.points), read.unread))
 }
 
 /// The usable values of `points` by tick (µs), in time order.
@@ -204,26 +206,49 @@ fn at_ticks(ticks: &[(i64, f64)], series: &[(i64, f64)]) -> Vec<Option<f64>> {
 /// `SocFold`). `None` without such a series or a usable sample. The samples are folded as they are read, one UTC
 /// day at a time (item 254, P-F01): 30 days at 1 Hz are 2.6 million points, 83 MB in one read, and a day is 2.8 MB.
 /// The fold gets the same samples in the same order as from one read of the window.
+///
+/// Item 530 (BC-977): the samples of a stored block that does not decode are left out (before, they read as seconds
+/// without a sample, and nothing said so) and named ([`SocRead::not_read`]: the Inputs line and D2's note); when such a
+/// block meets the last [`SOC_RECENT_HOURS`] hours, the recent peak is not known (`None`, as without a sample there),
+/// since one of its readings may have been above the limit: a peak above the limit is then never "back within" it.
 pub(crate) fn soc_voltage(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Option<SocVoltageSummary>, String> {
+) -> Result<SocRead, String> {
     let from = before(now, SOC_DAYS * DAY_US);
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
-    let mut fold = SocFold::new(before(now, SOC_RECENT_HOURS * HOUR_US));
+    let recent_from = before(now, SOC_RECENT_HOURS * HOUR_US);
+    let mut fold = SocFold::new(recent_from);
+    let mut not_read = NotReadSeries::default();
     for e in entries
         .iter()
         .filter(|e| e.metric == "cpu.voltage.soc" && e.source == "rmsdk")
     {
         for (a, b) in utc_days(from, to) {
-            let read = view.read_series(e.id, a, b).map_err(ctx("read"))?;
+            let read = crate::advice_reads::read_known(view, e, a, b).map_err(ctx("read"))?;
             for p in &read.points {
                 fold.push(p.ts, p.value, p.usable());
             }
+            not_read.add(&e.metric, &e.entity, &read.unread);
         }
     }
-    Ok(fold.finish())
+    let mut summary = fold.finish();
+    if let Some(s) = summary.as_mut()
+        && not_read
+            .spans()
+            .any(|u| u.meets(recent_from.micros(), to.micros()))
+    {
+        s.recent_peak_volts = None;
+    }
+    Ok(SocRead { summary, not_read })
+}
+
+/// What [`soc_voltage`] read: the summary, and the samples it could not read (item 530).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SocRead {
+    pub summary: Option<SocVoltageSummary>,
+    pub not_read: NotReadSeries,
 }
 
 /// Sessions whose VRAM is read for the history lines: the most recent ones (a bound on the reads).
@@ -1143,6 +1168,11 @@ pub(crate) struct MemoryRead {
     read_error: Option<String>,
     /// I3: the read error of `label.workload` (an optional input of D4's cause).
     labels_error: Option<String>,
+    /// Item 530 (BC-977): the memory series whose samples of the window did not all read (a stored block that does not
+    /// decode): `mem.commit`, `mem.commit.limit`, `mem.available` and `mem.pagefile.usage` for any such block, and
+    /// `mem.total` for one after the newest reading of the RAM read. Their samples are left out; the Inputs line names
+    /// them and D4 states no absence from them (`Telemetry::not_read`).
+    not_read: NotReadSeries,
 }
 
 /// The process with the most private bytes of one stored second, among the stress tools only when `stress`.
@@ -1667,28 +1697,40 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     // and the pagefile use are folded as they are read, the RAM comes from the newest day that has it, and the
     // labels are kept for the high seconds only. Before, six series of the window were held at once (16 bytes per
     // point each: 58 MB for 7 days at 1 Hz) besides the store's read of each (32 bytes per point).
-    let day = |metric: &str, a: Timestamp, b: Timestamp| -> Result<Vec<(i64, f64)>, String> {
+    // Item 530 (BC-977): each series' samples with the spans of the day whose samples are unknown, which are left out
+    // of what the series gives and kept in `not_read`.
+    let mut not_read = NotReadSeries::default();
+    let day = |metric: &str, a: Timestamp, b: Timestamp| -> Result<KnownValues, String> {
         match find(entries, metric, "mem") {
             Some(e) => values(view, e, a, b),
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), Vec::new())),
         }
     };
     let days: Vec<(Timestamp, Timestamp)> = utc_days(from, to).collect();
     // LC-07: the RAM Windows sees now, the latest usable reading of the window, as the Now tile and Components show
     // it. The largest of the 30 days would state a size the machine had before a firmware or integrated-graphics
-    // change took memory away.
+    // change took memory away. Item 530: a block after the newest reading read that does not decode may hold a newer
+    // one, so the RAM is not known then (D4 then sizes nothing); the reading found still counts the seconds below 10 %
+    // of the RAM, which D4 then does not judge.
     let mut ram = 0.0;
+    let mut ram_unread: Vec<UnreadSpan> = Vec::new();
     for &(a, b) in days.iter().rev() {
-        let latest = day("mem.total", a, b)?
+        let (v, unread) = day("mem.total", a, b)?;
+        let latest = v
             .iter()
             .rev()
-            .map(|p| p.1)
-            .find(|v| v.is_finite() && *v > 0.0);
-        if let Some(v) = latest {
-            ram = v;
-            break;
+            .find(|p| p.1.is_finite() && p.1 > 0.0)
+            .copied();
+        match latest {
+            Some((t, v)) => {
+                ram_unread.extend(crate::advice_reads::unread_after(&unread, t));
+                ram = v;
+                break;
+            }
+            None => ram_unread.extend(unread),
         }
     }
+    not_read.add("mem.total", "mem", &ram_unread);
     // Seconds with a commit value, a positive limit and finite numbers: (tick in µs, commit, limit).
     let mut seconds_in: Vec<(i64, f64, f64)> = Vec::new();
     // The first and the last tick with a commit value.
@@ -1700,8 +1742,13 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     let mut pressure_seconds = 0u64;
     let mut pagefile_peak: Option<f64> = None;
     for &(a, b) in &days {
-        let commit = day("mem.commit", a, b)?;
-        let limit = at_ticks(&commit, &day("mem.commit.limit", a, b)?);
+        // Item 530: a second whose commit or limit is unknown is left out (it has no value in one of them), and the
+        // spans tell D4 that its peaks and high seconds are lower bounds.
+        let (commit, commit_unread) = day("mem.commit", a, b)?;
+        let (limits, limit_unread) = day("mem.commit.limit", a, b)?;
+        not_read.add("mem.commit", "mem", &commit_unread);
+        not_read.add("mem.commit.limit", "mem", &limit_unread);
+        let limit = at_ticks(&commit, &limits);
         if let (Some(first), Some(last)) = (commit.first(), commit.last()) {
             span = Some((span.map_or(first.0, |s| s.0), last.0));
         }
@@ -1709,7 +1756,9 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
             let l = (*l)?;
             (l > 0.0 && l.is_finite() && c.is_finite()).then_some((t, c, l))
         }));
-        for &(t, v) in &day("mem.available", a, b)? {
+        let (available, available_unread) = day("mem.available", a, b)?;
+        not_read.add("mem.available", "mem", &available_unread);
+        for &(t, v) in &available {
             if v.is_finite() {
                 available_min = Some(available_min.map_or(v, |m| f64::min(m, v)));
             }
@@ -1724,12 +1773,18 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
                 low_runs.second(t.div_euclid(1_000_000));
             }
         }
-        for &(_, v) in &day("mem.pagefile.usage", a, b)? {
+        let (pagefile, pagefile_unread) = day("mem.pagefile.usage", a, b)?;
+        not_read.add("mem.pagefile.usage", "mem", &pagefile_unread);
+        for &(_, v) in &pagefile {
             pagefile_peak = Some(pagefile_peak.map_or(v, |p| f64::max(p, v)));
         }
     }
     if seconds_in.is_empty() {
-        return Ok(MemoryRead::default());
+        // Item 530: a window whose commit samples did not read is no window without memory data.
+        return Ok(MemoryRead {
+            not_read,
+            ..MemoryRead::default()
+        });
     }
     // DEC-206: the high seconds whose holders the reads of process rows keep, told before the first read.
     let mut wanted = SecondSet::new(
@@ -1754,7 +1809,16 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
             if labelled && !high_days.contains(&a.micros().div_euclid(DAY_US)) {
                 continue;
             }
-            match optional(values(view, e, a, b))? {
+            // Item 530 (BC-977): a block of labels that does not decode and holds a high second is a read error of the
+            // labels, as I3 names one; before, its high seconds counted as seconds without a label. One without a high
+            // second leaves out nothing D4 reads.
+            let read = values(view, e, a, b).and_then(|(v, unread)| {
+                match unread.iter().find(|u| holds_second_of(u, &wanted)) {
+                    Some(u) => Err(u.cause.clone()),
+                    None => Ok(v),
+                }
+            });
+            match optional(read)? {
                 Ok(v) => {
                     labelled |= !v.is_empty();
                     labels.extend(
@@ -1913,7 +1977,15 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         unreadable,
         read_error: stress.error().map(str::to_owned),
         labels_error,
+        not_read,
     })
+}
+
+/// Item 530 (BC-977): whether the span `u` holds a second of `set`.
+fn holds_second_of(u: &UnreadSpan, set: &SecondSet) -> bool {
+    let first = u.from.saturating_add(999_999).div_euclid(1_000_000);
+    let last = u.to.saturating_sub(1).div_euclid(1_000_000);
+    (first..=last).any(|s| set.contains(s))
 }
 
 /// The model part of a `disk/<model>/<serial>` entity key (the serial is never returned).
@@ -1925,12 +1997,49 @@ pub fn disk_model(entity: &str) -> Option<String> {
     unescape_part(parts.next()?)
 }
 
-fn disks(
+/// The `disk.crc_errors` samples [`disks`] could not read (item 530, BC-977), sorted by what they can change in D6
+/// (review 530-correctness-3).
+#[derive(Debug, Default)]
+pub(crate) struct DisksNotRead {
+    /// The spans that may change the rises D6 counts over its window: those that meet the window, and those before it
+    /// with no reading read between them and the window (they may hold the rise that the first reading of the window
+    /// would otherwise make). D6 judges no such count.
+    pub counted: NotReadSeries,
+    /// The spans of the oldest kept readings, before the first reading read, with readings read after them before the
+    /// window: only the oldest kept reading is not known (`NotRead::oldest`).
+    pub oldest: NotReadSeries,
+    /// Every span, for the Inputs line.
+    pub all: NotReadSeries,
+}
+
+impl DisksNotRead {
+    /// The rules' entries: the counted spans, and the oldest ones flagged so.
+    fn entries(&self) -> Vec<perfy_analyze::advice::inputs::NotRead> {
+        let mut out = self.counted.entries();
+        out.extend(
+            self.oldest
+                .entries()
+                .into_iter()
+                .map(|n| perfy_analyze::advice::inputs::NotRead { oldest: true, ..n }),
+        );
+        out
+    }
+}
+
+/// D6's disks, and the `disk.crc_errors` samples they could not read (item 530, BC-977: those of a stored block that
+/// does not decode, left out of the count's span; before, they read as readings that never were, so a rise in them was
+/// missed and D6 could say that no link error rose). Review 530-correctness-3: a span wholly before D6's window with a
+/// reading read after it, before the window, changes neither the rises of the window nor the latest value (a lifetime
+/// counter that does not fall stays at or below that reading), so it does not withhold D6's verdict: it can hide only
+/// the date of the last rise (then not passed, `last_rise_at` `None`) or, before the first reading read, the oldest
+/// kept reading ([`DisksNotRead::oldest`]).
+pub(crate) fn disks(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Vec<DiskSummary>, String> {
+) -> Result<(Vec<DiskSummary>, DisksNotRead), String> {
     let mut out: Vec<DiskSummary> = Vec::new();
+    let mut not_read = DisksNotRead::default();
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     // D-06 (item 390): only the rises of the last D6_RISE_DAYS days count, so that D6 ends after a cable change.
     let rises_since = before(now, D6_RISE_DAYS * DAY_US);
@@ -1943,9 +2052,31 @@ fn disks(
             .unwrap_or_else(|| before(now, CHANGE_DAYS * DAY_US));
         // Every kept reading is read: the first value and its date stay the oldest kept, and the highest value
         // before the window is known, so a low reading just before it does not make a rise inside it (review I1).
-        let v = values(view, e, from, to)?;
+        let (v, unread) = values(view, e, from, to)?;
+        not_read.all.add(&e.metric, &model, &unread);
+        let since = rises_since.micros();
+        let (counted, older): (Vec<UnreadSpan>, Vec<UnreadSpan>) = unread
+            .into_iter()
+            .partition(|u| u.to > since || !v.iter().any(|(t, _)| u.to <= *t && *t < since));
+        not_read.counted.add(&e.metric, &model, &counted);
+        let first_read = v.first().map(|p| p.0);
+        let oldest: Vec<UnreadSpan> = older
+            .iter()
+            .filter(|u| first_read.is_some_and(|f| u.to <= f))
+            .cloned()
+            .collect();
+        not_read.oldest.add(&e.metric, &model, &oldest);
         // 248 (DEC-205): the rises between consecutive samples, so that one event is told from a recurrence.
         let (rises, last_rise_at) = counter_rises(&v, rises_since);
+        // Review 530-correctness-3: a span between the last rise and the reading read before it may hold that rise, so
+        // its date is not known.
+        let last_rise_at = last_rise_at.filter(|at| {
+            let at = at.micros();
+            let previous = v.iter().map(|p| p.0).filter(|t| *t < at).max();
+            !older
+                .iter()
+                .any(|u| previous.is_none_or(|p| u.from >= p) && u.to <= at)
+        });
         let crc = match (v.first(), v.last()) {
             (Some(a), Some(b)) => Some(CounterSpan {
                 first: a.1.max(0.0) as u64,
@@ -1979,14 +2110,44 @@ fn disks(
             });
         }
     }
-    Ok(out)
+    Ok((out, not_read))
 }
 
+/// What [`network`] read: the summary, the samples it could not read (item 530) and whether they leave the
+/// interface with the most traffic unknown.
+#[derive(Debug, Default)]
+struct NetworkRead {
+    summary: Option<NetworkSummary>,
+    /// Every series of the read with samples that did not read, for the Inputs line.
+    not_read: NotReadSeries,
+    /// Traffic samples that did not read may give another interface than the one read with the most traffic more
+    /// (D7 then names no primary link).
+    primary_not_known: bool,
+}
+
+impl NetworkRead {
+    /// The entries D7 reads: the traffic series only when they leave the primary link unknown.
+    fn entries(&self) -> Vec<perfy_analyze::advice::inputs::NotRead> {
+        self.not_read
+            .entries()
+            .into_iter()
+            .filter(|n| self.primary_not_known || !matches!(n.metric.as_str(), "net.rx" | "net.tx"))
+            .collect()
+    }
+}
+
+/// The primary network interface (the most traffic over the last [`NETWORK_HOURS`] hours) and its Wi-Fi signal.
+/// Item 530 (BC-977): the traffic samples of a stored block that does not decode are left out of the sums. Such
+/// samples of an interface other than the one read with the most traffic may give it more, so the primary interface is
+/// not known ([`NetworkRead::primary_not_known`], which D7 reads); those of the interface with the most only add to its
+/// lead. An interface whose every traffic sample did not read is no interface without traffic: with no traffic read
+/// elsewhere it is the primary one, alone, and with another one of the kind the primary one is not known. The
+/// signal's median is that of the samples read, and the Inputs line names the samples left out.
 fn network(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Option<NetworkSummary>, String> {
+) -> Result<NetworkRead, String> {
     let from = before(now, NETWORK_HOURS * HOUR_US);
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     let mut interfaces: Vec<&str> = entries
@@ -1996,31 +2157,47 @@ fn network(
         .collect();
     interfaces.sort_unstable();
     interfaces.dedup();
+    let mut out = NetworkRead::default();
     let mut best: Option<(f64, &str)> = None;
+    // The interfaces with traffic samples that did not read.
+    let mut unread_of: Vec<&str> = Vec::new();
     for entity in interfaces {
         let mut bytes = 0.0;
         for metric in ["net.rx", "net.tx"] {
             if let Some(e) = find(entries, metric, entity) {
                 // Byte rates at 1 Hz: the sum over the window is the traffic in bytes.
-                bytes += values(view, e, from, to)?.iter().map(|p| p.1).sum::<f64>();
+                let (v, spans) = values(view, e, from, to)?;
+                bytes += v.iter().map(|p| p.1).sum::<f64>();
+                if !spans.is_empty() && !unread_of.contains(&entity) {
+                    unread_of.push(entity);
+                }
+                // The entity key of an interface is not named (the rules do not read it).
+                out.not_read.add(metric, "", &spans);
             }
         }
         if bytes > 0.0 && best.is_none_or(|b| bytes > b.0) {
             best = Some((bytes, entity));
         }
     }
-    let Some((_, entity)) = best else {
-        return Ok(None);
+    let leader = best.map(|b| b.1);
+    out.primary_not_known = match leader {
+        Some(l) => unread_of.iter().any(|i| *i != l),
+        None => unread_of.len() >= 2,
+    };
+    let Some(entity) = leader.or(unread_of.first().copied()) else {
+        return Ok(out);
     };
     let rssi = match find(entries, "net.wifi.rssi", entity) {
         Some(e) => {
-            let mut v: Vec<f64> = values(view, e, from, to)?.iter().map(|p| p.1).collect();
+            let (v, spans) = values(view, e, from, to)?;
+            out.not_read.add(&e.metric, "", &spans);
+            let mut v: Vec<f64> = v.iter().map(|p| p.1).collect();
             v.sort_by(f64::total_cmp);
             Some(v.get(v.len() / 2).map(|m| m.round() as i32))
         }
         None => None,
     };
-    Ok(Some(NetworkSummary {
+    out.summary = Some(NetworkSummary {
         from,
         to: now,
         primary: if rssi.is_some() {
@@ -2033,7 +2210,8 @@ fn network(
         wan_bound_episodes: None,
         wifi_degraded_days: None,
         episodes_window: None,
-    }))
+    });
+    Ok(out)
 }
 
 /// D16 (item 410): the lifetime error counts of the drive health providers (sensors.md §6.2).
@@ -2049,15 +2227,17 @@ const HEALTH_STATES: [&str; 3] = ["disk.critical_warning", "disk.spare", "disk.w
 /// D16: a lifetime count over every kept reading, as D6 reads its link errors: the raw samples of the last
 /// [`D16_RISE_DAYS`] days, and before them one envelope column for the oldest kept reading and the highest value, so
 /// that a reading of years of "Keep everything" is never held at once (a rise counts only above that highest value,
-/// [`counter_rises`]). `None` without a reading in the window.
+/// [`counter_rises`]). `None` without a reading in the window. Item 530 (BC-977): with the spans of the window whose
+/// samples did not read (a stored block that does not decode), which may hold rises; before, they read as readings
+/// that never were.
 fn health_span(
     view: &StoreView,
     e: &SeriesEntry,
     since: Timestamp,
     to: Timestamp,
-) -> Result<Option<CounterSpan>, String> {
+) -> Result<(Option<CounterSpan>, Vec<UnreadSpan>), String> {
     checkpoint()?;
-    let window = values(view, e, since, to)?;
+    let (window, unread) = values(view, e, since, to)?;
     let mut before_window: Option<(Timestamp, f64, f64)> = None;
     if let Some(first) = e.first_ts.filter(|f| *f < since) {
         checkpoint()?;
@@ -2071,7 +2251,7 @@ fn health_span(
             .map(|c| (first, c.first, c.max));
     }
     let (Some(last), Some(head)) = (window.last(), window.first()) else {
-        return Ok(None);
+        return Ok((None, unread));
     };
     let mut v: Vec<(i64, f64)> = Vec::with_capacity(window.len().saturating_add(1));
     if let Some((_, _, highest)) = before_window {
@@ -2083,33 +2263,76 @@ fn health_span(
         Some((at, value, _)) => (value, at),
         None => (head.1, Timestamp::from_micros(head.0)),
     };
-    Ok(Some(CounterSpan {
-        first: first.max(0.0) as u64,
-        first_at,
-        last: last.1.max(0.0) as u64,
-        last_at: Timestamp::from_micros(last.0),
-        rises,
-        last_rise_at,
-    }))
+    Ok((
+        Some(CounterSpan {
+            first: first.max(0.0) as u64,
+            first_at,
+            last: last.1.max(0.0) as u64,
+            last_at: Timestamp::from_micros(last.0),
+            rises,
+            last_rise_at,
+        }),
+        unread,
+    ))
+}
+
+/// What [`newest_where`] found.
+#[derive(Debug, Clone, PartialEq)]
+enum Newest {
+    /// The newest reading the filter takes: its time and value.
+    Reading(Timestamp, f64),
+    /// No such reading in the window.
+    Absent,
+    /// Item 530 (BC-977): the spans of stored blocks of the window that do not decode, after the newest reading read
+    /// (or with no reading read): one of them may hold the newest reading, so it is not known.
+    NotRead(Vec<UnreadSpan>),
+}
+
+impl Newest {
+    /// The reading, `None` when there is none or it is not known, and the spans of a reading not known.
+    fn split(self) -> (Option<(Timestamp, f64)>, Vec<UnreadSpan>) {
+        match self {
+            Newest::Reading(at, v) => (Some((at, v)), Vec::new()),
+            Newest::Absent => (None, Vec::new()),
+            Newest::NotRead(spans) => (None, spans),
+        }
+    }
 }
 
 /// The newest usable sample of `e` in `[from, to)` whose value `keep` takes: the series' latest sample; when that is
 /// older than `from` there is none; when `keep` refuses it or it is not usable (IMPLAUSIBLE), the window read back one
-/// day at a time (D18's power mode while a game hides it, a state whose newest reading is implausible).
+/// day at a time (D18's power mode while a game hides it, a state whose newest reading is implausible). Item 530
+/// (BC-977): a stored block that does not decode after the newest reading found, or before any is found, may hold the
+/// newest one: [`Newest::NotRead`]. Before, the latest block not decoding read as no reading in the window, and one
+/// further back as an older reading taken for the newest.
 fn newest_where(
     view: &StoreView,
     e: &SeriesEntry,
     from: Timestamp,
     to: Timestamp,
     keep: impl Fn(f64) -> bool,
-) -> Result<Option<(Timestamp, f64)>, String> {
+) -> Result<Newest, String> {
     checkpoint()?;
     let latest = view.latest(e.id).map_err(ctx("latest"))?;
+    if !latest.corrupt.is_empty() {
+        // The block of the series' newest tick (the catalogue's last tick): the newest reading of the window is in it,
+        // unless that tick is older than the window.
+        if e.last_ts.is_some_and(|t| t < from) {
+            return Ok(Newest::Absent);
+        }
+        let spans = crate::advice_reads::unread_spans(view, e, &latest.corrupt, (from, to))
+            .map_err(ctx("latest"))?;
+        return Ok(if spans.is_empty() {
+            Newest::Absent
+        } else {
+            Newest::NotRead(spans)
+        });
+    }
     let Some(newest_at) = latest.points.iter().map(|p| p.ts).max() else {
-        return Ok(None);
+        return Ok(Newest::Absent);
     };
     if newest_at < from {
-        return Ok(None);
+        return Ok(Newest::Absent);
     }
     let newest = |points: &[perfy_store::reader::RawPoint]| {
         points
@@ -2118,39 +2341,53 @@ fn newest_where(
             .filter_map(|p| p.usable().filter(|v| keep(*v)).map(|v| (p.ts, v)))
             .max_by_key(|(t, _)| *t)
     };
-    if let Some(found) = newest(&latest.points) {
-        return Ok(Some(found));
+    if let Some((at, v)) = newest(&latest.points) {
+        return Ok(Newest::Reading(at, v));
     }
     let mut end = to.micros().min(newest_at.micros().saturating_add(1));
     while end > from.micros() {
         checkpoint()?;
         let start = end.saturating_sub(DAY_US).max(from.micros());
-        let read = view
-            .read_series(
-                e.id,
-                Timestamp::from_micros(start),
-                Timestamp::from_micros(end),
-            )
-            .map_err(ctx("read"))?;
-        if let Some(found) = newest(&read.points) {
-            return Ok(Some(found));
+        let read = crate::advice_reads::read_known(
+            view,
+            e,
+            Timestamp::from_micros(start),
+            Timestamp::from_micros(end),
+        )
+        .map_err(ctx("read"))?;
+        match newest(&read.points) {
+            Some((at, v)) => {
+                let after = crate::advice_reads::unread_after(&read.unread, at.micros());
+                return Ok(if after.is_empty() {
+                    Newest::Reading(at, v)
+                } else {
+                    Newest::NotRead(after)
+                });
+            }
+            None if !read.unread.is_empty() => return Ok(Newest::NotRead(read.unread)),
+            None => {}
         }
         end = start;
     }
-    Ok(None)
+    Ok(Newest::Absent)
 }
 
 /// D16 (item 410): the health readings of each disk entity with drive health series (sensors.md §6.2), the counts
 /// with their rises of the last [`D16_RISE_DAYS`] days and the latest states of that window; only the model part of
-/// the entity key is passed (never the serial).
+/// the entity key is passed (never the serial). Item 530 (BC-977): with the series whose samples did not all read (a
+/// stored block that does not decode), by the drive's model: a count's unread samples are left out of its span (they
+/// may hold rises), and a state whose newest reading may be in such a block is not passed (`None`). Before, a count
+/// read them as readings that never were, and a state took an older reading for the newest or had none. D16 judges no
+/// such drive as one that reports nothing.
 pub(crate) fn drive_health(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Vec<DriveHealth>, String> {
+) -> Result<(Vec<DriveHealth>, NotReadSeries), String> {
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     let since = before(now, D16_RISE_DAYS * DAY_US);
     let mut drives: BTreeMap<&str, DriveHealth> = BTreeMap::new();
+    let mut not_read = NotReadSeries::default();
     for e in entries.iter().filter(|e| {
         matches!(e.source.as_str(), "ata" | "nvme")
             && (HEALTH_COUNTS.contains(&e.metric.as_str())
@@ -2167,32 +2404,44 @@ pub(crate) fn drive_health(
         let d = drives
             .entry(e.entity.as_str())
             .or_insert_with(|| DriveHealth::new(&model, protocol));
-        let state = |view: &StoreView| {
-            newest_where(view, e, since, to, |_| true)
-                .map(|r| r.map(|(at, value)| HealthReading { at, value }))
+        let (count, state) = match e.metric.as_str() {
+            "disk.reallocated" => (Some(&mut d.reallocated), None),
+            "disk.pending" => (Some(&mut d.pending), None),
+            "disk.uncorrectable" => (Some(&mut d.uncorrectable), None),
+            "disk.media_errors" => (Some(&mut d.media_errors), None),
+            "disk.critical_warning" => (None, Some(&mut d.critical_warning)),
+            "disk.spare" => (None, Some(&mut d.spare)),
+            "disk.wear" => (None, Some(&mut d.wear)),
+            _ => (None, None),
         };
-        match e.metric.as_str() {
-            "disk.reallocated" => d.reallocated = health_span(view, e, since, to)?,
-            "disk.pending" => d.pending = health_span(view, e, since, to)?,
-            "disk.uncorrectable" => d.uncorrectable = health_span(view, e, since, to)?,
-            "disk.media_errors" => d.media_errors = health_span(view, e, since, to)?,
-            "disk.critical_warning" => d.critical_warning = state(view)?,
-            "disk.spare" => d.spare = state(view)?,
-            "disk.wear" => d.wear = state(view)?,
-            _ => {}
-        }
+        let unread = match (count, state) {
+            (Some(slot), _) => {
+                let (span, unread) = health_span(view, e, since, to)?;
+                *slot = span;
+                unread
+            }
+            (None, Some(slot)) => {
+                let (reading, unread) = newest_where(view, e, since, to, |_| true)?.split();
+                *slot = reading.map(|(at, value)| HealthReading { at, value });
+                unread
+            }
+            (None, None) => Vec::new(),
+        };
+        not_read.add(&e.metric, &model, &unread);
     }
-    Ok(drives.into_values().collect())
+    Ok((drives.into_values().collect(), not_read))
 }
 
 /// D18 (item 410): the newest `power.saver`, `power.effective_mode` with a power mode (codes 0 to 4: a game in Game
 /// Mode or mixed reality hides the mode) and `power.ac` readings of the last [`POWER_HOURS`] hours; `None` when the
-/// store has no `power` series (a store from before LAP-03).
+/// store has no `power` series (a store from before LAP-03). Item 530 (BC-977): a reading whose newest may be in a
+/// stored block that does not decode is not passed (D18 names it as a missing input) and is named in the Inputs line;
+/// before, an older reading was taken for the newest, or none was read.
 pub(crate) fn power_state(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Option<PowerState>, String> {
+) -> Result<(Option<PowerState>, NotReadSeries), String> {
     let from = before(now, POWER_HOURS * HOUR_US);
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     let series = |metric: &str| {
@@ -2205,20 +2454,25 @@ pub(crate) fn power_state(
         series("power.effective_mode"),
         series("power.ac"),
     );
+    let mut not_read = NotReadSeries::default();
     if saver.is_none() && mode.is_none() {
-        return Ok(None);
+        return Ok((None, not_read));
     }
-    let reading = |e: Option<&SeriesEntry>, keep: &dyn Fn(f64) -> bool| match e {
-        Some(e) => newest_where(view, e, from, to, keep)
-            .map(|r| r.map(|(at, value)| PowerReading { at, value })),
+    let mut reading = |e: Option<&SeriesEntry>, keep: &dyn Fn(f64) -> bool| match e {
+        Some(e) => {
+            let (r, unread) = newest_where(view, e, from, to, keep)?.split();
+            not_read.add(&e.metric, "sys", &unread);
+            Ok::<_, String>(r.map(|(at, value)| PowerReading { at, value }))
+        }
         None => Ok(None),
     };
-    Ok(Some(PowerState {
+    let state = PowerState {
         saver: reading(saver, &|_| true)?,
         mode: reading(mode, &|v| (0.0..=4.0).contains(&v))?,
         ac: reading(ac, &|_| true)?,
         battery: ac.is_some(),
-    }))
+    };
+    Ok((Some(state), not_read))
 }
 
 /// D19 (item 419): the inventory's `net.N.kind` and `net.N.speed_max` of the interface `entity` (the index whose
@@ -2248,13 +2502,15 @@ fn interface_facts<'a>(
 /// [`LINK_HOURS`] hours, in bit/s (`net.link.rx` is stored in B/s). Item 419: with the adapter's kind and highest
 /// speed from the inventory (`net.N.kind`, `net.N.speed_max`, joined by `net.N.entity`; not known when the inventory
 /// does not list the interface or records neither), and an interface the inventory names Wi-Fi left out like one
-/// with a signal series.
+/// with a signal series. Item 530 (BC-977): an adapter whose newest link speed may be in a stored block that does not
+/// decode is not passed, and the series is named (D19 then says no link is fine; the entity key is not passed);
+/// before, an older reading was taken for the newest, or the adapter read as one without a link.
 pub(crate) fn wired_links(
     view: &StoreView,
     entries: &[SeriesEntry],
     inventory: Option<&perfy_model::inventory::Snapshot>,
     now: Timestamp,
-) -> Result<Vec<WiredLink>, String> {
+) -> Result<(Vec<WiredLink>, NotReadSeries), String> {
     let from = before(now, LINK_HOURS * HOUR_US);
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     let wifi: std::collections::BTreeSet<&str> = entries
@@ -2263,6 +2519,7 @@ pub(crate) fn wired_links(
         .map(|e| e.entity.as_str())
         .collect();
     let mut out = Vec::new();
+    let mut not_read = NotReadSeries::default();
     for e in entries
         .iter()
         .filter(|e| e.metric == "net.link.rx" && !wifi.contains(e.entity.as_str()))
@@ -2271,7 +2528,10 @@ pub(crate) fn wired_links(
         if kind.map(str::trim) == Some("wifi") {
             continue;
         }
-        if let Some((at, bytes)) = newest_where(view, e, from, to, |v| v > 0.0)? {
+        let (reading, unread) = newest_where(view, e, from, to, |v| v > 0.0)?.split();
+        // One entry per adapter: each is its own series, told apart by its index, never by its entity key.
+        not_read.add(&e.metric, &format!("#{}", e.id.0), &unread);
+        if let Some((at, bytes)) = reading {
             out.push(WiredLink {
                 at,
                 bits: bytes * 8.0,
@@ -2280,7 +2540,28 @@ pub(crate) fn wired_links(
             });
         }
     }
-    Ok(out)
+    Ok((out, not_read))
+}
+
+/// Item 530 (BC-977): a part of the Inputs line of the samples left out, "power source over the last 7 days: 86400 s
+/// (power.ac: the block of ... does not decode (...))"; `None` when nothing was left out.
+fn not_read_part(what: &str, unread: &UnreadSeconds) -> Option<String> {
+    let cause = unread.cause.as_ref().filter(|_| unread.seconds > 0)?;
+    Some(format!("{what}: {} s ({cause})", unread.seconds))
+}
+
+/// Item 530 (BC-3443): the entry of D19's links when their optional read failed (`error`): every adapter's link is not
+/// known, never "no adapter other than Wi-Fi had a link", which the empty list the read error passes would say.
+pub(crate) fn links_read_error(
+    error: Option<&String>,
+) -> Option<perfy_analyze::advice::inputs::NotRead> {
+    error.map(|e| perfy_analyze::advice::inputs::NotRead {
+        metric: "net.link.rx".to_owned(),
+        entity: String::new(),
+        seconds: 0,
+        cause: perfy_model::sanitize::text(e, 240),
+        oldest: false,
+    })
 }
 
 /// D17 (item 419): per disk entity with a `disk.free` series (sensors.md §6.3), its model (never the serial) and its
@@ -2621,7 +2902,8 @@ pub(crate) fn evaluate_bounded(
             .ok()
             .and_then(|l| l.as_ref().map(|l| l.games.clone())),
     };
-    let mut network = network(view, &entries, now)?;
+    let network_read = network(view, &entries, now)?;
+    let mut network = network_read.summary;
     // Episode counts only when the classifier labelled the window: no labels is not "no episodes".
     if let Some(n) = network.as_mut().filter(|_| !labels.days.is_empty()) {
         n.wifi_degraded_episodes = Some(net_episodes(&labels, Tag::WifiDegraded));
@@ -2656,8 +2938,9 @@ pub(crate) fn evaluate_bounded(
     // Item 419: D17's free space, optional in the same way.
     let free_read = optional(drive_free(view, &entries, now))?;
     mark("drive health, power settings, wired links and free space (D16 to D19)");
+    // Item 530 (BC-977): each line names the samples its read could not read (a stored block that does not decode).
     let health_line = match &health_read {
-        Ok(d) => {
+        Ok((d, unread)) => {
             // The drives with a reading in the window (a series whose readings are all older counts as none).
             let read = d
                 .iter()
@@ -2676,25 +2959,31 @@ pub(crate) fn evaluate_bounded(
                 })
                 .count();
             format!(
-                "{read} {} with readings",
-                if read == 1 { "drive" } else { "drives" }
+                "{read} {} with readings{}",
+                if read == 1 { "drive" } else { "drives" },
+                unread.seconds().suffix()
             )
         }
         Err(e) => format!("read error ({e})"),
     };
     let power_line = match &power_read {
-        Ok(Some(p)) => match p.saver.or(p.mode) {
-            Some(r) => format!("newest reading at {}", crate::format::utc(r.at)),
-            None => format!("no reading in the last {POWER_HOURS} h"),
-        },
-        Ok(None) => "no data".to_owned(),
+        Ok((Some(p), unread)) => format!(
+            "{}{}",
+            match p.saver.or(p.mode) {
+                Some(r) => format!("newest reading at {}", crate::format::utc(r.at)),
+                None => format!("no reading in the last {POWER_HOURS} h"),
+            },
+            unread.seconds().suffix()
+        ),
+        Ok((None, _)) => "no data".to_owned(),
         Err(e) => format!("read error ({e})"),
     };
     let links_line = match &links_read {
-        Ok(l) => format!(
-            "{} {}",
+        Ok((l, unread)) => format!(
+            "{} {}{}",
             l.len(),
-            if l.len() == 1 { "adapter" } else { "adapters" }
+            if l.len() == 1 { "adapter" } else { "adapters" },
+            unread.seconds().suffix()
         ),
         Err(e) => format!("read error ({e})"),
     };
@@ -2709,18 +2998,37 @@ pub(crate) fn evaluate_bounded(
     // G-01: the System log as the collector's reader stored it; a read that fails passes none and is named below.
     // Item 504: read in the part that names it (BC-3301).
     let log_read = optional(system_log(view, now))?;
-    let telemetry = Telemetry {
+    let soc_read = soc_voltage(view, &entries, now)?;
+    let (disks, disks_not_read) = disks(view, &entries, now)?;
+    // Item 530 (BC-977): the series of these inputs whose samples did not all read, for the rules.
+    let mut not_read = memory_read.not_read.entries();
+    not_read.extend(soc_read.not_read.entries());
+    not_read.extend(disks_not_read.entries());
+    not_read.extend(network_read.entries());
+    for unread in [
+        health_read.as_ref().ok().map(|r| &r.1),
+        power_read.as_ref().ok().map(|r| &r.1),
+        links_read.as_ref().ok().map(|r| &r.1),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        not_read.extend(unread.entries());
+    }
+    not_read.extend(links_read_error(links_read.as_ref().err()));
+    let mut telemetry = Telemetry {
         memory: memory_read.summary,
-        soc_voltage: soc_voltage(view, &entries, now)?,
-        disks: disks(view, &entries, now)?,
+        soc_voltage: soc_read.summary,
+        disks,
         drive_writes,
         network,
         system_log: log_read.clone().ok().flatten(),
         workload_use: workload_use(&labels.days),
-        drive_health: health_read.unwrap_or_default(),
-        power_state: power_read.ok().flatten(),
-        wired_links: links_read.unwrap_or_default(),
+        drive_health: health_read.map(|r| r.0).unwrap_or_default(),
+        power_state: power_read.ok().and_then(|r| r.0),
+        wired_links: links_read.map(|r| r.0).unwrap_or_default(),
         drive_free: free_read.unwrap_or_default(),
+        not_read,
     };
     mark("SoC voltage, disks and the System log");
     // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
@@ -2730,6 +3038,13 @@ pub(crate) fn evaluate_bounded(
         inventory.as_ref(),
         now,
     ))?;
+    // Item 530: D12, D13 and D14 read the CPU telemetry's samples that could not read from the day-0 telemetry's list
+    // (review 530-correctness-2, 530-robustness-2: D13's power source and D14's limits too).
+    if let Ok(c) = &cpu_read {
+        telemetry.not_read.extend(c.igpu_not_read.entries());
+        telemetry.not_read.extend(c.limits_not_read.entries());
+        telemetry.not_read.extend(c.ac_not_read.entries());
+    }
     mark("CPU telemetry (D12, D14)");
     let facts = PlatformFacts::builtin();
     let advice = advice::evaluate_with(
@@ -2740,7 +3055,9 @@ pub(crate) fn evaluate_bounded(
             telemetry: &telemetry,
             facts: &facts,
         },
-        cpu_read.as_ref().unwrap_or(&CpuTelemetry::default()),
+        cpu_read
+            .as_ref()
+            .map_or(&CpuTelemetry::default(), |c| &c.telemetry),
     );
     mark("day-0 rules");
     let mut out = String::from("Inputs (read-only):\n");
@@ -2772,11 +3089,13 @@ pub(crate) fn evaluate_bounded(
         },
         crate::format::utc(since)
     ));
+    // Item 530 (BC-977): the memory samples that did not read, left out.
     out.push_str(&format!(
-        "  memory over the last {MEMORY_DAYS} days: {}\n",
+        "  memory over the last {MEMORY_DAYS} days: {}{}\n",
         telemetry
             .memory
-            .map_or("no data".to_owned(), |m| format!("{} s", m.seconds))
+            .map_or("no data".to_owned(), |m| format!("{} s", m.seconds)),
+        memory_read.not_read.seconds().suffix()
     ));
     if let Some(e) = &memory_read.read_error {
         out.push_str(&format!(
@@ -2800,17 +3119,19 @@ pub(crate) fn evaluate_bounded(
     // BC-3238: a line for an input the PC does not have (an AMD processor's SoC voltage, a V-Cache CCD's parked flags)
     // is not written; data that was read is written whatever the inventory says.
     let applies = InputsApply::of(inventory.as_ref());
-    if applies.amd || telemetry.soc_voltage.is_some() {
+    if applies.amd || telemetry.soc_voltage.is_some() || !soc_read.not_read.is_empty() {
         out.push_str(&format!(
-            "  SoC voltage over the last {SOC_DAYS} days: {}\n",
+            "  SoC voltage over the last {SOC_DAYS} days: {}{}\n",
             telemetry
                 .soc_voltage
-                .map_or("no data".to_owned(), |s| format!("{} s", s.seconds))
+                .map_or("no data".to_owned(), |s| format!("{} s", s.seconds)),
+            soc_read.not_read.seconds().suffix()
         ));
     }
     out.push_str(&format!(
-        "  disks with health series: {}\n",
-        telemetry.disks.len()
+        "  disks with health series: {}{}\n",
+        telemetry.disks.len(),
+        disks_not_read.all.seconds().suffix()
     ));
     out.push_str(&format!(
         "  drives with a stored write rate: {}; {}\n",
@@ -2864,24 +3185,32 @@ pub(crate) fn evaluate_bounded(
         }
     ));
     out.push_str(&format!(
-        "  primary network interface over the last {NETWORK_HOURS} h: {}; network episodes from the stored labels\n",
+        "  primary network interface over the last {NETWORK_HOURS} h: {}{}; network episodes from the stored labels\n",
         match telemetry.network.map(|n| n.primary) {
+            _ if network_read.primary_not_known => "not known",
             Some(LinkKind::WiFi) => "Wi-Fi",
             Some(_) => "not Wi-Fi",
             None => "no data",
-        }
+        },
+        network_read.not_read.seconds().suffix()
     ));
     // Named only when the store holds them (an integrated GPU with its use, the broker's Intel series) or their
     // read failed: most stores have neither. T5-30: the items by their titles (LC-08), no inventory key.
     let cpu_days = crate::advice_cpu::CPU_DAYS;
+    // Item 530 (BC-977): the samples left out of an input that has no line of its own, in one line (review
+    // 530-tests-5: one line each pushed the last of the reply's 16 Inputs lines out).
+    let mut not_read_parts: Vec<String> = Vec::new();
     match &cpu_read {
         Err(e) => out.push_str(&format!(
             "  integrated GPU use and Intel power limits ({}, {}): read error ({e})\n",
             advice::RuleId::D12.title(),
             advice::RuleId::D14.title()
         )),
-        Ok(c) => {
+        Ok(read) => {
+            // Item 530 (BC-977): each line names the samples its reader could not read, left out.
+            let c = &read.telemetry;
             let several = c.igpu_use.len() > 1;
+            let igpu_unread = read.igpu_not_read.seconds().suffix();
             for (n, u) in c.igpu_use.iter().enumerate() {
                 let which = if several {
                     format!(" {}", n.saturating_add(1))
@@ -2889,19 +3218,43 @@ pub(crate) fn evaluate_bounded(
                     String::new()
                 };
                 out.push_str(&format!(
-                    "  integrated GPU{which} over the last {cpu_days} days: {} s in use\n",
+                    "  integrated GPU{which} over the last {cpu_days} days: {} s in use{igpu_unread}\n",
                     u.active_seconds
+                ));
+            }
+            if c.igpu_use.is_empty() {
+                not_read_parts.extend(not_read_part(
+                    &format!("integrated GPU use over the last {cpu_days} days"),
+                    &read.igpu_not_read.seconds(),
                 ));
             }
             // N3F-F05: the seconds with a mask read, 0 (no reason) included, as D14's evidence counts them.
             if let Some(p) = &c.power_limits {
                 out.push_str(&format!(
                     "  Intel power limits over the last {cpu_days} days (hardware sensors service): {} s with the package registers \
-                     read\n",
-                    p.throttle_seconds
+                     read{}\n",
+                    p.throttle_seconds,
+                    read.limits_not_read.seconds().suffix()
                 ));
             }
+            not_read_parts.extend(not_read_part(
+                &format!(
+                    "power source over the last {cpu_days} days{}",
+                    c.ac.map_or_else(String::new, |a| format!(
+                        " ({} s on AC power and {} s on battery read)",
+                        a.on_ac_seconds, a.on_battery_seconds
+                    ))
+                ),
+                &read.ac_not_read.seconds(),
+            ));
         }
+    }
+    not_read_parts.extend(crate::workload_cmd::not_read_parts(&notes));
+    if !not_read_parts.is_empty() {
+        out.push_str(&format!(
+            "  samples not read, left out: {}\n",
+            not_read_parts.join("; ")
+        ));
     }
     out.push_str(&crate::workload_cmd::inputs_line(&labels));
     // RELABEL (analytics.md §11.3): while seconds of an older classifier version remain in the window.
@@ -3006,7 +3359,10 @@ pub(crate) fn evaluate_bounded(
         facts: &facts,
         history: Some(&history),
         // N3A-F08: X.power compares the measured limits with Intel's figure for the model.
-        power_limits: cpu_read.as_ref().ok().and_then(|c| c.power_limits.as_ref()),
+        power_limits: cpu_read
+            .as_ref()
+            .ok()
+            .and_then(|c| c.telemetry.power_limits.as_ref()),
     });
     mark("workload rules");
     Ok(Evaluation {
@@ -4285,9 +4641,10 @@ mod tests {
     ) -> Result<MemoryRead, String> {
         let from = before(now, MEMORY_DAYS * DAY_US);
         let to = Timestamp::from_micros(now.micros().saturating_add(1));
+        // The reference reads stores whose blocks all decode (item 530's spans are left aside).
         let read = |metric: &str| -> Result<Vec<(i64, f64)>, String> {
             match find(entries, metric, "mem") {
-                Some(e) => values(view, e, from, to),
+                Some(e) => values(view, e, from, to).map(|(v, _)| v),
                 None => Ok(Vec::new()),
             }
         };
@@ -4300,7 +4657,7 @@ mod tests {
         // I3: a read that fails is named in the Inputs paragraph and in D4's missing inputs.
         let (labels, labels_error): (Vec<(i64, f64)>, Option<String>) =
             match find(entries, "label.workload", "sys") {
-                Some(e) => match optional(values(view, e, from, to))? {
+                Some(e) => match optional(values(view, e, from, to).map(|(v, _)| v))? {
                     Ok(v) => (v, None),
                     Err(e) => (Vec::new(), Some(e)),
                 },
@@ -4500,6 +4857,7 @@ mod tests {
             unreadable,
             read_error: stress.error().map(str::to_owned),
             labels_error,
+            not_read: NotReadSeries::default(),
         })
     }
 

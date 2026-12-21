@@ -131,7 +131,7 @@ fn drive_health_counts_the_rises_of_the_window_and_takes_the_latest_states() {
     let view = s.view(&dir);
     let entries = view.series().expect("catalogue");
     let now = Timestamp::from_secs(NOW);
-    let mut drives = drive_health(&view, &entries, now).expect("read");
+    let mut drives = drive_health(&view, &entries, now).expect("read").0;
     drives.sort_by(|a, b| a.model.cmp(&b.model));
     let [hdd, ssd] = drives.as_slice() else {
         panic!("two drives: {drives:?}");
@@ -183,7 +183,9 @@ fn drive_health_leaves_out_readings_older_than_the_window() {
     );
     let view = s.view(&dir);
     let entries = view.series().expect("catalogue");
-    let drives = drive_health(&view, &entries, Timestamp::from_secs(NOW)).expect("read");
+    let drives = drive_health(&view, &entries, Timestamp::from_secs(NOW))
+        .expect("read")
+        .0;
     assert!(
         drives
             .iter()
@@ -196,6 +198,7 @@ fn drive_health_leaves_out_readings_older_than_the_window() {
     assert!(
         drive_health(&view, &entries, Timestamp::from_secs(NOW))
             .expect("read")
+            .0
             .is_empty()
     );
     let e = evaluate(&view, Timestamp::from_secs(NOW)).expect("evaluate");
@@ -221,6 +224,7 @@ fn power_state_takes_the_newest_mode_a_game_does_not_hide() {
     let now = Timestamp::from_secs(NOW);
     let p = power_state(&view, &entries, now)
         .expect("read")
+        .0
         .expect("power series");
     assert_eq!(p.saver.map(|r| r.value), Some(1.0));
     assert_eq!(
@@ -260,7 +264,7 @@ fn wired_links_leave_out_wi_fi_and_old_readings() {
     let view = s.view(&dir);
     let entries = view.series().expect("catalogue");
     let now = Timestamp::from_secs(NOW);
-    let links = wired_links(&view, &entries, None, now).expect("read");
+    let links = wired_links(&view, &entries, None, now).expect("read").0;
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].bits, 100e6);
     assert_eq!((links[0].max_bits, links[0].ethernet), (None, None));
@@ -332,7 +336,9 @@ fn wired_links_take_the_kind_and_the_highest_speed_from_the_inventory() {
     let entries = view.series().expect("catalogue");
     let now = Timestamp::from_secs(NOW);
     let inventory = view.latest_inventory().expect("inventory");
-    let mut links = wired_links(&view, &entries, inventory.as_ref(), now).expect("read");
+    let mut links = wired_links(&view, &entries, inventory.as_ref(), now)
+        .expect("read")
+        .0;
     links.sort_by(|a, b| a.bits.total_cmp(&b.bits));
     let got: Vec<(f64, Option<f64>, Option<bool>)> = links
         .iter()
@@ -391,7 +397,9 @@ fn absurd_inventory_kinds_and_speeds_are_not_known() {
         let d19 = e.day0.item(RuleId::D19, Check::DayZero).expect("D19");
         assert_eq!(d19.state, State::Ok, "{kind:?} {speed:?}: {}", d19.summary);
         let inventory = view.latest_inventory().expect("inventory");
-        let links = wired_links(&view, &entries, inventory.as_ref(), now).expect("read");
+        let links = wired_links(&view, &entries, inventory.as_ref(), now)
+            .expect("read")
+            .0;
         assert_eq!(links.len(), 1);
         assert!(
             links[0].max_bits.is_none() || kind != "wired",

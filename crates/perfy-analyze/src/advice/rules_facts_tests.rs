@@ -283,13 +283,13 @@ const AM5: &[(&str, &str)] = &[("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Process
 #[test]
 fn the_soc_voltage_warns_only_on_a_sustained_excess_on_am5() {
     let am5 = snap(AM5);
-    let brief = soc_alert(Inv(Some(&am5)), Some(&soc(1.35, 1))).expect("an item");
+    let brief = soc_alert(Inv(Some(&am5)), Some(&soc(1.35, 1)), None).expect("an item");
     assert_eq!(
         (brief.state, brief.severity, brief.confidence),
         (State::Ok, Severity::Info, Some(ConfidenceClass::Medium))
     );
     assert!(brief.actions.is_empty());
-    let sustained = soc_alert(Inv(Some(&am5)), Some(&soc(1.35, 2))).expect("an item");
+    let sustained = soc_alert(Inv(Some(&am5)), Some(&soc(1.35, 2)), None).expect("an item");
     assert_eq!(
         (sustained.state, sustained.severity),
         (State::Alert, Severity::Warning)
@@ -309,7 +309,7 @@ fn the_soc_voltage_warns_only_on_a_sustained_excess_on_am5() {
     );
     no_problems(&sustained);
     let am4 = snap(&[("cpu.name", "AMD Ryzen 7 5800X3D 8-Core Processor")]);
-    assert!(soc_alert(Inv(Some(&am4)), Some(&soc(1.35, 5))).is_none());
+    assert!(soc_alert(Inv(Some(&am4)), Some(&soc(1.35, 5)), None).is_none());
 }
 
 // --- D5, D9, D10, D11 -------------------------------------------------------------------------------------------

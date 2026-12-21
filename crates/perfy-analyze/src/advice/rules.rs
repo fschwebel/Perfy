@@ -7,8 +7,8 @@ use super::cpus::{self, CpuMatch, CpuVendor, MicrocodeGroup, VCache};
 use super::date::{Date, utc_text};
 use super::facts::{CURRENT_DAYS, Fact, PlatformFacts};
 use super::inputs::{
-    ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, SOC_SUSTAINED_MINUTES,
-    SOC_SUSTAINED_SECONDS, SocVoltageSummary, Telemetry,
+    ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NotRead,
+    SOC_SUSTAINED_MINUTES, SOC_SUSTAINED_SECONDS, SocVoltageSummary, Telemetry,
 };
 use super::lookback::{ALERT_DAYS, MEMORY_DAYS, STABILITY_DAYS, WORKLOAD_DAYS};
 use super::oem::{self, OemMatch, OemSystem, Vendor};
@@ -1327,11 +1327,17 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         )
     };
     // REL-F14 (BC-3138): once the SoC voltage item fired, the step that raises the memory speed again states the
-    // limit, so that it does not undo that item's "set the memory to JEDEC" step blindly.
-    if is_am5(inv)
-        && let Some(s) = soc_usable(soc).filter(|s| soc_alert_fired(s))
-    {
-        first.push_str(&soc_limit_in_step(s));
+    // limit, so that it does not undo that item's "set the memory to JEDEC" step blindly. Review 530-correctness-1:
+    // with SoC voltage readings that could not be read, whether it fired is not known, so the step states the limit
+    // too, without a reading.
+    if is_am5(inv) {
+        match soc_usable(soc).filter(|s| soc_alert_fired(s)) {
+            Some(s) => first.push_str(&soc_limit_in_step(s)),
+            None if soc_not_read(telemetry).is_some() => {
+                first.push_str(&soc_limit_not_known_in_step())
+            }
+            None => {}
+        }
     }
     item.actions = Vec::new();
     // 249 (AR-07): a laptop's firmware rarely has a memory profile or speed setting.
@@ -1371,9 +1377,10 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         },
     ]);
     // The SoC voltage is read through the Ryzen Master SDK; 382/T1-09 (BC-3080): its 1.30 V limit is AMD's AM5
-    // guidance, and the SoC voltage item is shown on AM5 only.
+    // guidance, and the SoC voltage item is shown on AM5 only. Item 530 (BC-977): the peak is that of the readings read
+    // when some could not be read.
     if is_am5(inv) {
-        notes.push(soc_note(soc));
+        notes.push(soc_note(soc, soc_not_read(telemetry)));
     }
     item.notes = notes;
     g.finish(item)
@@ -1444,6 +1451,21 @@ fn soc_limit_in_step(soc: &SocVoltageSummary) -> String {
         soc.peak_volts,
         Date::of(soc.peak_at)
     )
+}
+
+/// Review 530-correctness-1: the sentence of D2's speed step when SoC voltage readings could not be read and those
+/// read show no sustained excess: whether the SoC voltage item would have fired is not known, so the step states the
+/// limit as [`soc_limit_in_step`] does, without a reading ([`d2_after_watch_alert`] keeps it from [`SOC_IN_STEP`] on).
+fn soc_limit_not_known_in_step() -> String {
+    format!(
+        "{SOC_IN_STEP} {SOC_LIMIT_V:.2} V, the limit of AMD's AM5 guidance: some of its readings could not be read \
+         (see the SoC voltage item), so after this change check it in the BIOS and lower it by hand if it is higher."
+    )
+}
+
+/// Item 530 (BC-977): the entry of the SoC voltage readings that could not be read, if any.
+fn soc_not_read(telemetry: &Telemetry) -> Option<&NotRead> {
+    telemetry.not_read_of(&["cpu.voltage.soc"], None)
 }
 
 /// D2's step on the memory controller clock of an AMD platform (382/T1-07): up to the speed at which the memory
@@ -1552,48 +1574,162 @@ fn soc_recent_text(soc: &SocVoltageSummary) -> String {
     }
 }
 
-/// D2 note: the measured SoC voltage peak (BC-591), or that none is recorded yet.
-fn soc_note(soc: Option<&SocVoltageSummary>) -> String {
+/// D2 note: the measured SoC voltage peak (BC-591), or that none is recorded yet. Item 530 (review
+/// 530-correctness-1): with readings that could not be read (`unread`), the peak is that of the readings read, which
+/// the note says; no "below" or "at the limit" is said then, since a reading not read may be above it.
+fn soc_note(soc: Option<&SocVoltageSummary>, unread: Option<&NotRead>) -> String {
     let Some(soc) = soc_usable(soc) else {
-        return "SoC voltage not recorded yet (Ryzen Master SDK).".to_owned();
+        return match unread {
+            Some(n) => format!(
+                "The SoC voltage readings of {} could not be read (Ryzen Master SDK), so its peak is not known.",
+                duration(n.seconds)
+            ),
+            None => "SoC voltage not recorded yet (Ryzen Master SDK).".to_owned(),
+        };
     };
     let peak = soc_peak_text(soc);
-    match soc_status(soc) {
-        SocStatus::Above => format!(
-            "SoC voltage peak {peak}, above the {SOC_LIMIT_V:.2} V limit (see the SoC voltage item)."
+    // A peak above the limit stays above it; the readings not read may only hold a higher one.
+    let higher = unread.map_or_else(String::new, |n| {
+        format!(
+            " The SoC voltage readings of {} could not be read, so the peak may be higher.",
+            duration(n.seconds)
+        )
+    });
+    match (soc_status(soc), unread) {
+        (SocStatus::Above, _) => format!(
+            "SoC voltage peak {peak}, above the {SOC_LIMIT_V:.2} V limit (see the SoC voltage item).{higher}"
         ),
-        SocStatus::Back => format!(
-            "SoC voltage peak {}, above the {SOC_LIMIT_V:.2} V limit; {}.",
+        (SocStatus::Back, _) => format!(
+            "SoC voltage peak {}, above the {SOC_LIMIT_V:.2} V limit; {}.{higher}",
             soc_peak_when_text(soc),
             soc_recent_text(soc)
         ),
-        SocStatus::AtLimit => format!("SoC voltage peak {peak}, at the {SOC_LIMIT_V:.2} V limit."),
-        SocStatus::Within => {
+        (SocStatus::AtLimit | SocStatus::Within, Some(n)) => format!(
+            "SoC voltage peak {peak} in the readings Perfy read, but the readings of {} could not be read, so whether \
+             it stayed within the {SOC_LIMIT_V:.2} V limit is not known (see the SoC voltage item).",
+            duration(n.seconds)
+        ),
+        (SocStatus::AtLimit, None) => {
+            format!("SoC voltage peak {peak}, at the {SOC_LIMIT_V:.2} V limit.")
+        }
+        (SocStatus::Within, None) => {
             format!("SoC voltage peak {peak}, below the {SOC_LIMIT_V:.2} V limit.")
         }
     }
 }
 
+/// Review 530-correctness-1 (BC-977, BC-3443): the SoC voltage item when readings of the window could not be read
+/// (`n`) and those read (`soc`, `None` without a usable one) show no sustained excess: whether the voltage stayed above
+/// the limit for [`SOC_SUSTAINED_SECONDS`] s in a row in [`SOC_SUSTAINED_MINUTES`] separate minutes is not known, so
+/// the item concludes nothing (never "a brief reading", nor no item as within the limit) and names the readings not
+/// read.
+fn soc_not_known(soc: Option<&SocVoltageSummary>, n: &NotRead) -> Item {
+    let mut item = Item::new(
+        RuleId::D2,
+        Check::SocVoltage,
+        State::InsufficientEvidence,
+        "",
+    );
+    item.severity = Severity::Info;
+    item.missing.push(n.missing());
+    item.evidence.push(Evidence::fact(
+        "AMD's SoC voltage guidance for AM5",
+        "at most 1.30 V; AMD's statement of April 2023 and the AGESA 1.0.0.7b BIOS updates that enforce it \
+         (secondary sources, unverified)",
+    ));
+    let unread = duration(n.seconds);
+    let Some(soc) = soc else {
+        item.summary = format!(
+            "The SoC voltage readings of {unread} could not be read (Ryzen Master SDK), so whether it stayed within \
+             the {SOC_LIMIT_V:.2} V limit of AMD's AM5 guidance is not known."
+        );
+        return item;
+    };
+    item.evidence.push(Evidence::telemetry(
+        "cpu.voltage.soc",
+        format!(
+            "peak {:.2} V on {} (source rmsdk) in the readings read; {} s sampled, {} to {}; {unread} of readings \
+             could not be read",
+            soc.peak_volts,
+            utc_text(soc.peak_at),
+            soc.seconds,
+            utc_text(soc.from),
+            utc_text(soc.to)
+        ),
+    ));
+    item.summary = if volts_above_limit(soc.peak_volts) {
+        let runs = if soc.sustained_minutes == 0 {
+            format!(
+                "never for {SOC_SUSTAINED_SECONDS} s or more in a row in the readings Perfy read"
+            )
+        } else {
+            format!(
+                "for {SOC_SUSTAINED_SECONDS} s or more in a row in only {} of the readings Perfy read",
+                plural(
+                    usize::try_from(soc.sustained_minutes).unwrap_or(usize::MAX),
+                    "minute",
+                    "separate minutes"
+                )
+            )
+        };
+        format!(
+            "The SoC voltage read {}, above the {SOC_LIMIT_V:.2} V limit, {runs}, but the readings of {unread} could \
+             not be read, so whether it stayed above the limit that long in {SOC_SUSTAINED_MINUTES} separate minutes \
+             is not known.",
+            soc_peak_when_text(soc)
+        )
+    } else {
+        format!(
+            "The SoC voltage peaked at {} in the readings Perfy read, within the {SOC_LIMIT_V:.2} V limit, but the \
+             readings of {unread} could not be read, so whether it went above the limit is not known.",
+            soc_peak_when_text(soc)
+        )
+    };
+    item
+}
+
 /// The D2 SoC voltage item: a Warning alert while the stored peak exceeds [`SOC_LIMIT_V`] and the last day does
 /// not show it back within the limit, information when it is back (BC-590). `None` at or below the limit or
-/// without data.
-pub fn soc_alert(inv: Inv<'_>, soc: Option<&SocVoltageSummary>) -> Option<Item> {
-    let soc = soc_usable(soc)?;
+/// without data. Review 530-correctness-1: `unread`, the SoC voltage readings of the window that could not be read
+/// (`Telemetry::not_read`). The readings read decide the alert they show (a sustained excess) and "back within the
+/// limit" (the collector passes no recent peak when a block of the last day did not read); otherwise the item is
+/// insufficient evidence ([`soc_not_known`]), also when the readings read are within the limit or none is usable.
+pub fn soc_alert(
+    inv: Inv<'_>,
+    soc: Option<&SocVoltageSummary>,
+    unread: Option<&NotRead>,
+) -> Option<Item> {
     // 250 (DEC-209): AMD's 1.30 V guidance is for AM5 processors only.
     if !is_am5(inv) {
         return None;
     }
+    let Some(soc) = soc_usable(soc) else {
+        return unread.map(|n| soc_not_known(None, n));
+    };
     let status = soc_status(soc);
     let sustained = soc.sustained_minutes >= SOC_SUSTAINED_MINUTES;
-    let (state, severity) = match status {
-        SocStatus::Above if sustained => (State::Alert, Severity::Warning),
+    let (state, severity) = match (status, unread) {
+        (SocStatus::Above, _) if sustained => (State::Alert, Severity::Warning),
+        (SocStatus::Back, _) => (State::Ok, Severity::Info),
+        // Review 530-correctness-1: readings not read may hold the sustained excess the others do not show.
+        (SocStatus::Above | SocStatus::Within | SocStatus::AtLimit, Some(n)) => {
+            return Some(soc_not_known(Some(soc), n));
+        }
         // DEC-209: a single sample above, or runs shorter than the sustained excess, is information.
-        SocStatus::Above => (State::Ok, Severity::Info),
-        SocStatus::Back => (State::Ok, Severity::Info),
-        SocStatus::Within | SocStatus::AtLimit => return None,
+        (SocStatus::Above, None) => (State::Ok, Severity::Info),
+        (SocStatus::Within | SocStatus::AtLimit, None) => return None,
     };
     let mut item = Item::new(RuleId::D2, Check::SocVoltage, state, "");
     item.severity = severity;
+    // Review 530-correctness-1: what the readings read show stands; those not read are named.
+    if let Some(n) = unread {
+        item.missing.push(n.missing());
+        item.notes.push(format!(
+            "The SoC voltage readings of {} could not be read: the peak and the minutes above the limit are those of \
+             the other readings.",
+            duration(n.seconds)
+        ));
+    }
     item.confidence = Some(if sustained {
         ConfidenceClass::High
     } else {
@@ -2373,6 +2509,59 @@ impl D4LowMemory {
     }
 }
 
+/// Item 530: the commit charge and commit limit series of D4.
+const D4_COMMIT_SERIES: [&str; 2] = ["mem.commit", "mem.commit.limit"];
+
+/// Item 530: D4's entries of the commit charge and commit limit readings that could not be read.
+fn d4_commit_not_read(telemetry: &Telemetry) -> Vec<&NotRead> {
+    D4_COMMIT_SERIES
+        .iter()
+        .filter_map(|s| telemetry.not_read_of(&[s], None))
+        .collect()
+}
+
+/// Review 530-tests-7: the series of `unread` named with their own time not read: "the commit charge (the memory
+/// programs reserved) over 4.0 h", "the commit limit over 4.0 h", or both ("... over 4.0 h and of the commit limit
+/// over 2.0 h"). Each series' time is the union of its own blocks; two series' times are not added, since their blocks
+/// may cover the same seconds.
+fn d4_unread_series(unread: &[&NotRead]) -> String {
+    let parts: Vec<String> = unread
+        .iter()
+        .map(|n| {
+            format!(
+                "{} over {}",
+                if n.metric == "mem.commit" {
+                    D4_CHARGE
+                } else {
+                    "the commit limit"
+                },
+                duration(n.seconds)
+            )
+        })
+        .collect();
+    parts.join(" and of ")
+}
+
+/// Item 530 (BC-977): D4 when commit charge or commit limit readings of the window could not be read and those read do
+/// not show the pressure and its recurrence: what the others would have shown is not known. The series not read are
+/// named, each with its own time, and as missing inputs.
+fn d4_not_read(mut g: Gather<'_>, mut item: Item, telemetry: &Telemetry) -> Item {
+    let unread = d4_commit_not_read(telemetry);
+    g.missing.extend(unread.iter().map(|n| n.missing()));
+    item.state = State::InsufficientEvidence;
+    item.severity = Severity::Info;
+    item.confidence = None;
+    item.why = None;
+    item.actions.clear();
+    item.notes.clear();
+    item.summary = format!(
+        "The readings of {} of the last {MEMORY_DAYS} days could not be read, so whether the charge stayed at 90 % of \
+         the commit limit (the RAM plus the page file) or more, and how often, is not known.",
+        d4_unread_series(&unread)
+    );
+    g.finish(item)
+}
+
 /// D4's low virtual memory warnings, or `None` while the System log is not read (or its window runs backwards).
 fn d4_low_memory(telemetry: &Telemetry) -> Option<D4LowMemory> {
     let log = telemetry.system_log.as_ref().filter(|l| l.usable())?;
@@ -2392,6 +2581,10 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D4, Check::DayZero, State::InsufficientEvidence, "");
     let Some(m) = telemetry.memory.as_ref() else {
+        // Item 530 (BC-977): commit readings that could not be read are no memory telemetry that is not stored.
+        if telemetry.not_read_of(&D4_COMMIT_SERIES, None).is_some() {
+            return d4_not_read(g, item, telemetry);
+        }
         g.missing
             .push("telemetry mem.commit, mem.commit.limit, mem.available, mem.total".to_owned());
         item.summary = "No memory telemetry is stored.".to_owned();
@@ -2432,14 +2625,31 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             ),
         ));
     }
+    // Item 530 (BC-977): the series of D4 whose stored readings did not all read (a block that does not decode).
+    let commit_not_read = telemetry.not_read_of(&D4_COMMIT_SERIES, None);
+    let available_not_read = telemetry.not_read_of(&["mem.available"], None);
+    let ram_not_read = telemetry.not_read_of(&["mem.total"], None);
     g.evidence.push(Evidence::telemetry(
         "mem.available",
         match m.available_min_bytes {
+            // Review 530-tests-3: the RAM is that of an older reading when the newest could not be read.
+            Some(a) if ram_not_read.is_some() => format!(
+                "minimum {}; the newest reading of the RAM could not be read, so its share of the RAM is not known{}",
+                gib_text(a),
+                available_not_read.map_or_else(String::new, |n| format!(
+                    "; {} of readings could not be read",
+                    duration(n.seconds)
+                ))
+            ),
             Some(a) => format!(
-                "minimum {} of {} RAM; {} s below 10 % of RAM",
+                "minimum {} of {} RAM; {} s below 10 % of RAM{}",
                 gib_text(a),
                 gib_text(m.ram_bytes),
-                m.physical_pressure_seconds
+                m.physical_pressure_seconds,
+                available_not_read.map_or_else(String::new, |n| format!(
+                    "; {} of readings could not be read",
+                    duration(n.seconds)
+                ))
             ),
             None => "no usable sample: whether the RAM itself ran short is not known".to_owned(),
         },
@@ -2449,6 +2659,16 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             "mem.pagefile.usage",
             format!("peak {:.1} %", p * 100.0),
         ));
+    }
+    // Item 530 (BC-977): commit or limit readings of the window that could not be read are left out, and they may have
+    // been at 90 % of the limit or more: the typical peak, the high seconds, the days and episodes of the recurrence and
+    // the run at an unchanged limit are lower bounds. They can show the pressure and its recurrence, never their
+    // absence, so D4 concludes only the advised item, and from two daily peaks or more, as with a day not checked
+    // (N4-DSR-F-02).
+    if commit_not_read.is_some()
+        && !(ratio >= 0.9 && m.commit_high_seconds >= COMMIT_HIGH_MIN_SECONDS && m.peak_days >= 2)
+    {
+        return d4_not_read(g, item, telemetry);
     }
     // N4-COL-01 (BC-2686): with the peak of a day not checked for a stress tool, the typical peak of the other days
     // is a lower bound: it can show that the pressure recurs, never that it does not. N4-DSR-F-02: only as the
@@ -2573,11 +2793,16 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         }
         return g.finish(item);
     }
+    // Item 530 (BC-977): the newest reading of the RAM Windows sees could not be read, so the RAM of an older reading may
+    // be one Windows no longer sees (LC-07). Review 530-tests-3: nothing that weighs the peak against the RAM is judged
+    // then (the cap below, the sizes, whether the RAM ran short), while the recurrence and whether Windows manages the
+    // page file, which the RAM does not decide, are; an item that would size the page file concludes nothing.
+    let ram_known = ram_not_read.is_none();
     // DEC-142: the advised pagefile never exceeds the RAM. A peak whose 1.25 × (peak − RAM) exceeds the RAM is
     // unusual (a stress test the seed list does not know, or a leak): say so, name the holder, change nothing.
     // REL-F01: below that, a peak whose size needed exceeds the RAM gets the advised item without a size step.
     let deficit = m.commit_peak_bytes.saturating_sub(m.ram_bytes) as f64 * 1.25;
-    if m.ram_bytes == 0 || deficit > m.ram_bytes as f64 {
+    if ram_known && (m.ram_bytes == 0 || deficit > m.ram_bytes as f64) {
         item.state = State::Ok;
         // 245: "a stress test or a leak" is a diagnosis, at most medium.
         item.confidence = Some(ConfidenceClass::Medium);
@@ -2611,6 +2836,9 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let low_memory = d4_low_memory(telemetry);
     if low_memory.is_none() {
         g.missing.push(EXHAUSTION_NOT_READ.to_owned());
+    }
+    if let Some(n) = ram_not_read {
+        g.missing.push(n.missing());
     }
     // DEC-205: advice needs the pressure on 3 days with 60 s each, or one episode of 30 s.
     let days_high = d
@@ -2654,13 +2882,15 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             / (m.ram_bytes as f64 + cap_mib as f64 * MIB as f64).max(1.0)
     };
     // 245: "the RAM ran short" needs 60 s below 10 % available on 2 days; less is a measured line, not a finding.
-    let ram_short = d
-        .low_available_days
-        .iter()
-        .filter(|(_, n)| *n >= RAM_SHORT_SECONDS)
-        .count()
-        >= RAM_SHORT_DAYS;
-    let low_line = (!ram_short && d.low_available.count() > 0).then(|| {
+    // Review 530-tests-3: the seconds below 10 % of the RAM are counted against the RAM read, so neither is said while
+    // the newest reading of the RAM is not known.
+    let ram_short = ram_known
+        && d.low_available_days
+            .iter()
+            .filter(|(_, n)| *n >= RAM_SHORT_SECONDS)
+            .count()
+            >= RAM_SHORT_DAYS;
+    let low_line = (ram_known && !ram_short && d.low_available.count() > 0).then(|| {
         format!(
             "Available memory fell below 10 % of the RAM for {} in all, {}, longest {}: too little to say that the \
              RAM was short.",
@@ -2671,12 +2901,21 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     });
     // LUI-61: the peak and the RAM in the summary, so the size below can be checked. Item 373: the charge and the
     // limit in plain words, once.
-    let reached_limit = format!(
-        "reached {:.1} % of the commit limit (peak {}; the limit is the {} of RAM plus the page file)",
-        ratio * 100.0,
-        gib_text(m.commit_peak_bytes),
-        gib_text(m.ram_bytes)
-    );
+    let reached_limit = if ram_known {
+        format!(
+            "reached {:.1} % of the commit limit (peak {}; the limit is the {} of RAM plus the page file)",
+            ratio * 100.0,
+            gib_text(m.commit_peak_bytes),
+            gib_text(m.ram_bytes)
+        )
+    } else {
+        // Review 530-tests-3: no RAM figure from an older reading.
+        format!(
+            "reached {:.1} % of the commit limit (peak {}; the limit is the RAM plus the page file)",
+            ratio * 100.0,
+            gib_text(m.commit_peak_bytes)
+        )
+    };
     let reached = format!("{} {reached_limit}", capitalise(D4_CHARGE));
     let recurrence = format!(
         "the charge was at 90 % of the limit or more for {COMMIT_HIGH_MIN_SECONDS} s or more on {}; longest \
@@ -2685,6 +2924,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         duration(longest)
     );
     let size = |mib: u64| format!("{} GiB ({} MiB)", gib_of_mib(mib), grouped(mib));
+    // Item 530: with commit readings that could not be read, "not often enough" and "never stayed at the limit" are not
+    // known.
+    if !(advisable && recurs) && commit_not_read.is_some() {
+        return d4_not_read(g, item, telemetry);
+    }
     if !(advisable && recurs) {
         // Information (DEC-204, DEC-205): nothing to fix.
         item.state = State::Ok;
@@ -2716,8 +2960,10 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             )
         };
         // REL-F01 (BC-3134): a custom size is always advisable, so the optional size is one that clears the trigger
-        // once set; when no size up to the RAM does, none is suggested.
-        if system_managed && !flat && d.limit_growths > 0 && sizing.is_err() {
+        // once set; when no size up to the RAM does, none is suggested. Review 530-tests-3: no size from the RAM of an
+        // older reading.
+        let sizes = ram_known && system_managed && !flat && d.limit_growths > 0;
+        if sizes && sizing.is_err() {
             item.notes.push(format!(
                 "No custom size is suggested: even a page file of {}, the size of the RAM, would leave the typical \
                  peak at {:.1} % of the commit limit, above the {:.0} % a custom size has to reach.",
@@ -2725,7 +2971,7 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                 at_cap_pct(initial_mib),
                 PAGEFILE_TARGET_RATIO * 100.0
             ));
-        } else if system_managed && !flat && d.limit_growths > 0 {
+        } else if sizes {
             // 382/T1-37: the largest page file used, computed; one statement per sentence; the dialog's path.
             item.actions.push(format!(
                 "Optional: a custom page file size may avoid the short waits while Windows enlarges it. Give it an \
@@ -2747,6 +2993,20 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                  {RAM_SHORT_DAYS} days): the Physical memory pressure item decides on more RAM."
             ));
         }
+        return g.finish(item);
+    }
+    // Item 530 (BC-977), review 530-tests-3: the advice sizes the page file against the RAM, which is not known.
+    if !ram_known {
+        item.confidence = None;
+        item.why = None;
+        item.summary = format!(
+            "{} was at 90 % of the commit limit (the RAM plus the page file) or more for {}, often enough for advice, \
+             but the newest reading of the RAM Windows sees could not be read, so Perfy cannot compare the peak with \
+             the RAM to size the page file.",
+            capitalise(D4_CHARGE),
+            duration(m.commit_high_seconds)
+        );
+        item.notes.push(format!("Recurrence: {recurrence}."));
         return g.finish(item);
     }
     item.state = State::Advised;
@@ -2778,6 +3038,11 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             " The RAM was short too: available memory stayed below 10 % of it for {RAM_SHORT_SECONDS} s or more on \
              at least {RAM_SHORT_DAYS} days."
         ),
+        // Item 530 (BC-977): the readings that could not be read may hold a lower minimum.
+        Some(_) if available_not_read.is_some() => {
+            " Some readings of the available memory could not be read, so whether the RAM was short too is not known."
+                .to_owned()
+        }
         Some(a) => format!(
             " At least {} of RAM stayed available: the commit limit ran short, not the RAM.",
             gib_text(a)
@@ -2807,6 +3072,21 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             if sized { "the size" } else { "the typical peak" },
             if sized { "small" } else { "low" }
         ));
+    }
+    // Item 530 (BC-977): the readings that could not be read may hold a higher peak, or less available memory. Review
+    // 530-tests-7: the series not read are named, each with its own time.
+    if commit_not_read.is_some() {
+        let unread = d4_commit_not_read(telemetry);
+        item.notes.push(format!(
+            "The readings of {} could not be read: {} comes from the other readings and may be too {}.",
+            d4_unread_series(&unread),
+            if sized { "the size" } else { "the typical peak" },
+            if sized { "small" } else { "low" }
+        ));
+        g.missing.extend(unread.iter().map(|n| n.missing()));
+    }
+    if let Some(n) = available_not_read {
+        g.missing.push(n.missing());
     }
     if let Some(s) = &m.stress {
         // 382/T1-12: the charge of the second and the tool's own share, told apart.
@@ -2976,6 +3256,9 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         "More RAM: the Physical memory pressure item decides.".to_owned()
     } else if ram_short {
         "More RAM: the Physical memory pressure item decides, once these free fixes are applied."
+            .to_owned()
+    } else if available_not_read.is_some() {
+        "More RAM: no advice, since some readings of the available memory could not be read."
             .to_owned()
     } else if m.available_min_bytes.is_some() {
         "More RAM: not advised for this, since the RAM was not found short.".to_owned()
@@ -3434,7 +3717,20 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
     // the SATA SSDs of the inventory are left out of the SMR lookup and named apart.
     let (mut unlisted, mut expired, mut ssds) = (Vec::new(), Vec::new(), Vec::new());
     let mut sata = 0usize;
+    // Item 530 (BC-977): the disks whose count has readings that could not be read: those readings may hold rises, so
+    // only a count that rose on D6_RISES occasions in the readings read is judged; no "rose once", "has not risen" or
+    // "no SATA link error" is said of the others.
+    let mut not_read: Vec<&NotRead> = Vec::new();
     for d in &disks {
+        let unread = telemetry.not_read_of(&["disk.crc_errors"], Some(&d.model));
+        if let Some(n) = unread
+            && !d
+                .crc_errors
+                .is_some_and(|c| c.last > c.first && c.rises >= D6_RISES)
+            && !not_read.contains(&n)
+        {
+            not_read.push(n);
+        }
         if let Some(c) = d.crc_errors {
             item.evidence.push(Evidence::telemetry(
                 &format!("disk.crc_errors of {}", d.model),
@@ -3460,6 +3756,8 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
                         c.last
                     ),
                 ));
+            } else if unread.is_some() {
+                // Item 530: not judged (named below).
             } else if c.last > c.first && c.rises == 1 {
                 rose_once.push(format!(
                     "The SATA link error count of {} rose once in the last {D6_RISE_DAYS} days, on {}, to {}.",
@@ -3485,14 +3783,31 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
             } else if c.last > 0 {
                 // Item 383 (T2-11): `first_at` is the oldest kept reading, not the date of the last change. Item 390:
                 // the history choice keeps raw readings for 30 days by default, so it is Perfy's first reading only
-                // while Perfy has recorded for less than that, or with "Keep everything".
-                historical.push(format!(
-                    "The SATA link error count of {} is {}, unchanged since the oldest reading Perfy keeps, on {}: \
-                     these errors happened before it.",
-                    d.model,
-                    c.last,
-                    Date::of(c.first_at)
-                ));
+                // while Perfy has recorded for less than that, or with "Keep everything". Review 530-correctness-3:
+                // when the oldest kept readings could not be read, `first_at` is the oldest reading read, and the count
+                // may have risen in those before it.
+                historical.push(
+                    match telemetry.oldest_not_read_of("disk.crc_errors", &d.model) {
+                        Some(n) => {
+                            item.missing.push(n.missing());
+                            format!(
+                                "The SATA link error count of {} is {}, unchanged since the oldest reading Perfy \
+                                 could read, on {}: these errors happened before it (the older readings Perfy keeps \
+                                 could not be read).",
+                                d.model,
+                                c.last,
+                                Date::of(c.first_at)
+                            )
+                        }
+                        None => format!(
+                            "The SATA link error count of {} is {}, unchanged since the oldest reading Perfy keeps, \
+                             on {}: these errors happened before it.",
+                            d.model,
+                            c.last,
+                            Date::of(c.first_at)
+                        ),
+                    },
+                );
             }
         }
         if d.protocol == DiskProtocol::Nvme {
@@ -3640,9 +3955,25 @@ pub fn d6(inv: Inv<'_>, telemetry: &Telemetry, facts: &PlatformFacts, today: Dat
             ));
         }
         item.summary = parts.join(" ");
-    } else {
+    } else if not_read.is_empty() {
         item.state = State::Ok;
         item.summary = "No known SMR hard disk and no SATA link error.".to_owned();
+    }
+    // Item 530 (BC-977): the counts with readings that could not be read are named, never judged.
+    if !not_read.is_empty() {
+        let models: Vec<String> = not_read.iter().map(|n| n.entity.clone()).collect();
+        let sentence = format!(
+            "The SATA link error count of {} has readings that could not be read, so whether it rose is not known.",
+            and_list(&models)
+        );
+        if item.state == State::InsufficientEvidence {
+            item.confidence = None;
+            item.why = None;
+            item.summary = sentence;
+        } else {
+            item.notes.push(sentence);
+        }
+        item.missing.extend(not_read.iter().map(|n| n.missing()));
     }
     item
 }
@@ -3665,6 +3996,16 @@ pub fn d7(telemetry: &Telemetry) -> Item {
         item.summary = "No network telemetry is stored.".to_owned();
         return item;
     };
+    // Item 530 (BC-977): traffic readings that could not be read may change which link carried the most traffic (the
+    // collector passes them only when they are another interface's than the one read with the most): no primary link,
+    // in the evidence either.
+    if let Some(unread) = telemetry.not_read_of(&["net.rx", "net.tx"], None) {
+        item.missing.push(unread.missing());
+        item.summary = "Some traffic readings of the network links over the last 24 h could not be read, so the link \
+                        with the most traffic is not known."
+            .to_owned();
+        return item;
+    }
     let window = format!(
         "{} to {}",
         super::date::utc_text(n.from),

@@ -18,7 +18,7 @@
 //!   against one Compiling session comparable when both windows were mostly general use (LE-05). No coolant
 //!   series exists yet, so the coolant check is reported as not checked.
 
-use crate::advice_reads::UnreadSeconds;
+use crate::advice_reads::{UnreadSeconds, UnreadSpan};
 use crate::workload_cmd::Names;
 use perfy_analyze::compare::{self, Comparison, Metric, Side, Unit};
 use perfy_analyze::inventory::GpuKind;
@@ -452,17 +452,22 @@ fn pieces(from: Timestamp, to: Timestamp) -> impl Iterator<Item = (Timestamp, Ti
     })
 }
 
+/// The mean of the usable samples of `series` over `[from, to)`. Item 530 (BC-977): the samples of a stored block that
+/// does not decode are left out of it and their spans added to `unread` (named in the side's "not checked" line);
+/// before, they read as seconds without a sample, and nothing said that the mean left them out.
 fn mean_of(
     view: &StoreView,
     series: &[&SeriesEntry],
-    from: Timestamp,
-    to: Timestamp,
+    (from, to): (Timestamp, Timestamp),
+    unread: &mut Vec<UnreadSpan>,
 ) -> Result<Option<f64>, String> {
     let (mut sum, mut n) = (0.0, 0u64);
     for e in series {
         for (a, b) in pieces(from, to) {
             crate::advice_cmd::checkpoint()?;
-            for p in view.read_series(e.id, a, b).map_err(ctx("read"))?.points {
+            let read = crate::advice_reads::read_known(view, e, a, b).map_err(ctx("read"))?;
+            unread.extend(read.unread);
+            for p in read.points {
                 if let Some(v) = p.usable().filter(|v| v.is_finite()) {
                     sum += v;
                     n += 1;
@@ -482,8 +487,9 @@ fn compared_field(metric: &str) -> bool {
 }
 
 /// Fills the means, limiters, coverage and versions of `u` from the store (the versions of the rules that labelled
-/// its seconds on the machine `reached`), adds the unit's ACTIVE labelled seconds per workload (code) to `mix`, and
-/// the seconds whose stored label block does not decode to `unread`.
+/// its seconds on the machine `reached`), adds the unit's ACTIVE labelled seconds per workload (code) to `mix`, the
+/// seconds whose stored label block does not decode to `unread`, and those whose temperature or power samples do not
+/// (left out of the means, item 530) to `means_unread`.
 ///
 /// Item 514 (BC-977): those seconds are unknown, neither labelled nor unlabelled: they are left out of the unit's
 /// records (its limiters, its mix and its versions) and of the length its coverage is taken over; a unit with no
@@ -494,17 +500,28 @@ fn complete(
     (names, sources): (&Names, &Sources<'_>),
     reached: Reached,
     u: &mut Unit,
-    (mix, unread): (&mut BTreeMap<u8, u64>, &mut UnreadSeconds),
+    (mix, unread, means_unread): (
+        &mut BTreeMap<u8, u64>,
+        &mut UnreadSeconds,
+        &mut UnreadSeconds,
+    ),
 ) -> Result<(), String> {
+    // Item 530 (BC-977): each mean leaves out the samples of its series that did not read; the unit's seconds that
+    // some mean left out are counted once.
+    let mut spans: Vec<UnreadSpan> = Vec::new();
     for (m, series) in [
         (Metric::CpuTemp, &sources.cpu_temp),
         (Metric::GpuTemp, &sources.gpu_temp),
         (Metric::CpuPower, &sources.cpu_power),
     ] {
-        if let Some(v) = mean_of(view, series, u.start, u.end)? {
+        if let Some(v) = mean_of(view, series, (u.start, u.end), &mut spans)? {
             u.values.push((m, v));
         }
     }
+    means_unread.add(
+        crate::advice_reads::span_seconds(&spans),
+        spans.first().map(|s| s.cause.as_str()),
+    );
     let length = (u.end.micros_since(u.start) / SECOND_US).max(1);
     u.values.push((Metric::Duration, length as f64));
     let mut limiters: BTreeMap<String, u64> = BTreeMap::new();
@@ -577,6 +594,17 @@ fn refused_marks_line(side: &str, (rows, why): &RefusedMarks) -> Option<String> 
     Some(format!(
         "the runs of {side}: {rows} stored event row(s) of the window and the day before it could not be read (the \
          newest: {why}): a run they record may be missing"
+    ))
+}
+
+/// Item 530 (BC-977): the "not checked" line of the seconds of a side's units whose temperature or power samples come
+/// from a stored block that does not decode (`None` without one): "the temperature or power samples of 900 s of the
+/// units of after, not read (cpu.tctl: the block of ... does not decode (...)): left out of their means".
+fn means_unread_line(side: &str, unread: &UnreadSeconds) -> Option<String> {
+    let cause = unread.cause.as_ref().filter(|_| unread.seconds > 0)?;
+    Some(format!(
+        "the temperature or power samples of {} s of the units of {side}, not read ({cause}): left out of their means",
+        unread.seconds
     ))
 }
 
@@ -758,19 +786,26 @@ fn left_out_line(units: &[Unit]) -> Option<String> {
     ))
 }
 
-/// One side of the comparison, with its "not checked" line of the unit seconds whose labels were not read (item 514).
+/// One side of the comparison, with its "not checked" lines of the unit seconds whose labels were not read (item 514)
+/// and of those whose samples were left out of the means (item 530).
 fn side(
     view: &StoreView,
     labels: (&Names, &Sources<'_>),
     reached: Reached,
     (name, (from, to)): (&str, (Timestamp, Timestamp)),
     mut units: Vec<Unit>,
-) -> Result<(Side, Option<String>), String> {
+) -> Result<(Side, Vec<String>), String> {
     // LE-05: the mix of the units compared, not of every labelled second of the window.
     let mut mix: BTreeMap<u8, u64> = BTreeMap::new();
-    let mut unread = UnreadSeconds::default();
+    let (mut unread, mut means_unread) = (UnreadSeconds::default(), UnreadSeconds::default());
     for u in &mut units {
-        complete(view, labels, reached, u, (&mut mix, &mut unread))?;
+        complete(
+            view,
+            labels,
+            reached,
+            u,
+            (&mut mix, &mut unread, &mut means_unread),
+        )?;
     }
     Ok((
         Side {
@@ -784,7 +819,10 @@ fn side(
                 .collect(),
             coolant_c: None,
         },
-        unread_line(name, &unread),
+        unread_line(name, &unread)
+            .into_iter()
+            .chain(means_unread_line(name, &means_unread))
+            .collect(),
     ))
 }
 

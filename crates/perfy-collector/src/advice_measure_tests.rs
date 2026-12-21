@@ -711,7 +711,9 @@ fn slow_the_headroom_and_soc_voltage_reads_hold_one_day_at_a_time() {
     let headroom_time = read.elapsed();
     let read = std::time::Instant::now();
     let (soc, soc_peak) = peak_private_bytes(|| {
-        crate::advice_cmd::soc_voltage(&view, &entries, now).expect("SoC voltage")
+        crate::advice_cmd::soc_voltage(&view, &entries, now)
+            .expect("SoC voltage")
+            .summary
     });
     let soc_time = read.elapsed();
     eprintln!(

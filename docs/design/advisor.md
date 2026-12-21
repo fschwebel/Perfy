@@ -241,6 +241,23 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   1.30 V, the limit of AMD's AM5 guidance: it reached 1.35 V on 2026-09-24 (see the SoC voltage item), so after this
   change check it in the BIOS and lower it by hand if it is higher." The stability-watch replacement of the step
   keeps that sentence. A brief reading, or a peak never above the limit, leaves the step as it is.
+- SoC voltage readings that could not be read (item 530, review 530-correctness-1, 2026-12-21; BC-977, BC-3443): a
+  stored block of `cpu.voltage.soc` that does not decode is left out of the summary and named in
+  `Telemetry::not_read` (one in the last 24 h leaves the recent peak not known). The readings read decide what they
+  show: a sustained excess stays the Warning and "back within the limit" over a last day read in full stays
+  information, each with the note "The SoC voltage readings of 4.0 h could not be read: the peak and the minutes above
+  the limit are those of the other readings." Otherwise the item is insufficient evidence, never "a brief reading" and
+  never no item: "The SoC voltage read 1.35 V on 2026-10-03 (highest over 3 days), above the 1.30 V limit, never for
+  10 s or more in a row in the readings Perfy read, but the readings of 4.0 h could not be read, so whether it stayed
+  above the limit that long in 2 separate minutes is not known.", "The SoC voltage peaked at 1.10 V ... in the
+  readings Perfy read, within the 1.30 V limit, but the readings of 24 h could not be read, so whether it went above
+  the limit is not known." D2's note says "SoC voltage peak 1.03 V over 30 days in the readings Perfy read, but the
+  readings of 4.0 h could not be read, so whether it stayed within the 1.30 V limit is not known (see the SoC voltage
+  item)." instead of "below the limit", and adds "so the peak may be higher" to a peak above it. Whether the alert
+  fired is then not known either, so D2's first step ends with the limit without a reading: "Keep the SoC voltage at
+  or below 1.30 V, the limit of AMD's AM5 guidance: some of its readings could not be read (see the SoC voltage
+  item), so after this change check it in the BIOS and lower it by hand if it is higher." Before, a block holding the
+  sustained excess read as seconds without a sample: the Warning became "a brief reading", or no item at all.
 - Warranty (REL-F27, 2026-11-22, BC-3140): a first step that runs the memory beyond the processor's specification
   ends with the processor maker's statement, as X.power's PBO note does: with a memory profile on AMD "AMD's warranty
   does not cover a processor run beyond its specifications, which a memory profile can do, even through AMD's own
@@ -416,6 +433,26 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   block that does not decode changes nothing (the quarantine keeps no group: a quarantined block at a start where the
   analysed group has a stored block is another group's). One extreme day cannot size the
   advice (BC-950).
+- Memory readings that could not be read (item 530, BC-977; `Telemetry::not_read`, §12.5a): a stored block of
+  `mem.commit` or `mem.commit.limit` that does not decode leaves its seconds out, so the daily peaks, the high seconds
+  and the recurrence are lower bounds. D4 then concludes only what the readings read show: the advised item when they
+  show the pressure (a typical peak at 90 % of two daily peaks or more, 60 s, and the recurrence), with a note that
+  the size may be too small ("The readings of the commit limit over 2.0 h could not be read: the size comes from the
+  other readings and may be too small."); the stress-test checks of the high seconds (insufficient evidence when
+  their process rows were not checked) and the peak above the cap ("most likely a stress test or a memory leak",
+  information), which the readings read already show. Otherwise D4 is insufficient evidence, never "stayed below 90 %"
+  or "not often enough": "The readings of the commit charge (the memory programs reserved) over 24 h of the last 7
+  days could not be read, so whether the charge stayed at 90 % of the commit limit (the RAM plus the page file) or
+  more, and how often, is not known." The texts name each series not read with its own time (review 530-tests-7: the
+  commit limit alone was named "the commit charge readings", and two series' times were merged into the larger one).
+  A block of `mem.total` after the newest reading of the RAM read leaves the RAM not known (review 530-tests-3): D4
+  then judges nothing against the RAM (the cap, the sizes, whether the RAM ran short; the summary names no RAM figure)
+  but keeps what the RAM does not decide, the information that the pressure does not recur often enough or that
+  Windows enlarged the page file; an item that would size the page file is insufficient evidence ("... or more for
+  4.0 h, often enough for advice, but the newest reading of the RAM Windows sees could not be read, so Perfy cannot
+  compare the peak with the RAM to size the page file."). A block of `mem.available` leaves the RAM's shortage not
+  known (no "the commit limit ran short, not the RAM"), and one of `label.workload` over a high-commit second is a
+  read error of the labels (I3); one without a high-commit second is none.
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
   programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: most likely a stress test or a memory leak, so
@@ -514,6 +551,21 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   count of <model> is 751 and has not risen in the last 30 days; it last rose on 2026-08-30." The window is the same
   for every history choice: raw readings are kept 30 days by default, so before item 390 the kept history set the
   window, which "Keep everything" left unbounded. The rule's texts name the window from the same constant.
+- Readings that could not be read (item 530, BC-977): a count with a stored block of `disk.crc_errors` that does not
+  decode (`Telemetry::not_read`, by the disk's model) may hold rises: it is advised only from the two rises its
+  readings read show, and otherwise not judged ("The SATA link error count of <model> has readings that could not be
+  read, so whether it rose is not known.", the summary of an insufficient-evidence item instead of "No known SMR hard
+  disk and no SATA link error", or a note beside another disk's verdict); no "rose once", "has not risen" or
+  "unchanged" is said of it. Review 530-correctness-3 (BC-3404): such an entry is passed only for the blocks that can
+  change the rises of the 30 days, those that meet them and one before them with no reading read between it and
+  them (it may hold the rise that the window's first reading would otherwise make). A block wholly before the 30 days
+  with a reading read after it, before them, changes neither those rises nor the latest value of a count that does
+  not fall, so the count is judged as without it (before, D6 judged nothing for as long as the block was kept, for
+  good with "Keep everything"): the Inputs line names it, a last rise that it may hold is given without a date ("... is
+  6 and has not risen in the last 30 days."), and when it holds the oldest kept readings (`NotRead::oldest`) the
+  oldest reading named is the oldest read ("The SATA link error count of <model> is 5, unchanged since the oldest
+  reading Perfy could read, on 2026-09-01: these errors happened before it (the older readings Perfy keeps could not
+  be read).").
 - Texts (item 383, review T2): the advised summary defines CRC errors once ("transfers damaged between the disk and the
   board, which are then repeated") and says that the count "rose in the last 30 days"; its step names the disk and
   starts with "Shut down and switch off the power supply". The last step says when the item ends instead of "Perfy
@@ -836,6 +888,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   integrated graphics (ok, the in-use text): encoding or decoding on them (a recording, a transcode) is use. The
   advice needs all three idle; its confidence is at most medium (a program or a screen that needs them later is not
   known), and its summary says "video and compute not recorded" after the shares when those series were not read.
+- Readings that could not be read (item 530, BC-977, BC-3404; `Telemetry::not_read`): a second whose `label.state`
+  block does not decode is no second in use, and one in which a series of an engine does not decode is left out of
+  that engine. With such readings D12 gives no "almost no work" advice, and, when they leave no use or less than an
+  hour of it (review 530-tests-6), no "not recorded yet" or "too little" either: "The integrated graphics reserve 2.0
+  GiB of RAM, but some readings of their use could not be read, so Perfy cannot tell whether they are needed." Use the
+  readings read show stays information. The RAM Windows can use is not named while its newest reading could not be
+  read (BC-3441).
 
 ### D13 Hybrid processor setup
 
@@ -867,6 +926,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   on; the Power saver plan is active, and this laptop ran on battery most of the time, where it saves the battery as
   designed (see the note for games)"; item 383, T2-36: before, "the Power saver plan is active on battery: Windows
   can keep games on the P-cores", although the plan does not change with the power source).
+- Power source readings that could not be read (item 530, review 530-robustness-2; BC-977, BC-3442): the seconds of a
+  `power.ac` block that does not decode are on neither power source, and they may all have been on AC power, so the
+  laptop ran on battery most of the time only when its battery seconds read outnumber its AC seconds read plus the
+  seconds not read; otherwise the power source is not known, as when it is not recorded (the settings are advised),
+  and the block is a missing input. Before, 20 h on AC power in such a block and 2 h on battery read gave "this laptop
+  ran on battery most of the time ... Nothing to change".
 
 ### D14 Power limits
 
@@ -921,6 +986,17 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   skipped" (T2-39).
 - Warning instead of Info on the 13th and 14th generation models once a facts review confirms the figures
   (`cpus::INTEL_FACTS_CONFIRMED`). The lock bit of `MSR_PKG_POWER_LIMIT` has no series and is not shown.
+- Readings that could not be read (item 530, review 530-correctness-2; BC-977, BC-3443): a limit whose newest
+  reading may be in a stored block that does not decode is passed as `None` and named in `Telemetry::not_read` (which
+  D14 reads since): the limits read that exceed Intel's figure stay advised, with the reading not read as a missing
+  input; otherwise D14 is insufficient evidence ("The board sets PL2 (the short-duration power limit) to 253 W, within
+  Intel Default Settings for the Core i9-13900K, 253 W for both (Intel's default profile, 2024), but the newest
+  reading of PL1 (the long-duration power limit) could not be read, so it is not checked."), never "nothing to
+  change". With neither limit read it says "The newest readings of the processor's power limits could not be read, so
+  they are not checked." instead of "its power-limit register gave no value", and with no reading read in the window
+  at all "Readings of the processor's power-limit registers could not be read, so the power limits are not checked."
+  instead of "PawnIO ... recorded none" (not applicable). Before, a PL1 of 4095 W in the block not read read as a
+  limit not given, and PL2 within the figure gave "nothing to change".
 - The collector does not pass `power_limits` yet (the broker series are planned, track B).
 
 ### D15 Crashes and restarts
@@ -975,6 +1051,12 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   min of error count readings (at least 24 h)"); a warning or a worn-out drive is advised from the first reading. A
   drive with no error count claims no rise. The evidence lines and the watched counts ("has not risen in the 7 days of
   readings") name the same time.
+- Readings that could not be read (item 530, BC-977, BC-3443): a drive with a series in `Telemetry::not_read` (a stored
+  block of a count in the window, or one that may hold its newest warning, spare or wear, does not decode) is not
+  judged: what its readings read show (a rise, a warning, a worn-out drive) is still advised, but no "has not risen" or
+  "unchanged" is said of a count not fully read, the drive is never among those that report nothing, and the item
+  says "The health readings of <drive> could not all be read, so it is not judged." (insufficient evidence when
+  nothing else is advised or watched, a note otherwise; the series in the missing inputs).
 
 - Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):
   the drive health series of [sensors.md](sensors.md) §6.2, read by no rule before. Module `advice::health`. Inputs
@@ -1119,6 +1201,14 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   Energy saver is off: nothing to change."), and what was not read named ("Perfy has no recent reading of the power
   mode and Energy saver, so they are not checked."). Values no reading has (a flag other than 0 or 1, a mode code that
   is not an integer from 0 to 4, NaN) count as not recorded.
+- A newest reading that could not be read (item 530, review 530-tests-6; BC-977, BC-3443): the collector passes no
+  reading whose newest may be in a stored block that does not decode and names the series in `Telemetry::not_read`.
+  D18 names it so, never as a reading it has not: "The newest reading of the power mode could not be read, so it is
+  not checked." after what was read; "The power plan is not recorded, and the newest readings of the power mode and
+  Energy saver could not be read, so the power settings are not checked." when nothing was read; "... whether the
+  laptop was plugged in at the latest reading is not known (the newest reading of the power source could not be
+  read)" on a laptop; the block is the missing input. Before, such a reading read as no recent reading, or an older
+  one was taken for the newest.
 
 ### D19 Wired network speed
 
@@ -1160,7 +1250,12 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   when the inventory names every link so, else "network adapter other than Wi-Fi"; a 2.5 Gbit/s adapter at 1 Gbit/s
   is not judged, a port of 1 Gbit/s gives 1 Gbit/s). Not applicable when the network data has no link other than
   Wi-Fi; insufficient evidence without network data. Speeds no link has (NaN, 0, negative, above 1 Tbit/s) are left
-  out. Confidence high: the link speed is read from Windows.
+  out. Confidence high: the link speed is read from Windows. Item 530 (BC-977, BC-3443): an adapter whose newest link
+  speed could not be read (`net.link.rx` in `Telemetry::not_read`: a stored block after its newest reading read does
+  not decode, or the links' read failed) is no adapter without a link: the advised and information items of the
+  links read stay, with "The newest link speed of a network adapter other than Wi-Fi could not be read, so whether its
+  link fell back is not known." as a note; that sentence is the summary of an insufficient-evidence item instead of
+  "no wired link fell back" or of not applicable.
 - Measured here (item 419, 2026-11-23: the non-elevated console host for 150 s on this PC, then `perfy-collector query
   advice` on its store): the wired adapter's driver lists 0, 1, 2, 3, 4, 6 and 2500, so its `net.<i>.speed_max` is
   `2500 Mbit/s` and its kind `wired`; its link ran at 1 Gbit/s, so D19 was ok ("The wired network adapter is linked at
@@ -2886,7 +2981,12 @@ A period without recording (#88) therefore shortens the evidence but changes no 
   them: "the labels of 300 s of the units of after, not read (label.state: the block of ... does not decode (...)):
   left out of their coverage, limiters, workload mix and classifier versions". Before, a block of any label series
   made its seconds unlabelled, so that a `label.tags` block on one side read as "Coverage differs" (test
-  `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`).
+  `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`). Item 530: a stored
+  block of `cpu.tctl`, `gpu.temp` or `cpu.power.package` that does not decode is left out of the unit's means, and a
+  "not checked" line per side names it: "the temperature or power samples of 7200 s of the units of before, not read
+  (cpu.tctl: the block of ... does not decode (...)): left out of their means"; before, a mean read those seconds as
+  seconds without a sample, and nothing said so (test
+  `advice_points_tests::compare_names_the_unit_seconds_left_out_of_the_means`).
   A unit whose time falls in both windows (a session or a run across the boundary of a change, or in the
   overlap of two windows) cannot tell one side from the other: it is left out of both sides, before the means
   and the workload mix, and named in a "not checked" line: "the Gaming session of 3.0 h that spans both
@@ -3039,6 +3139,69 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   names it. The quarantine table keeps no series to tell the readers which series such a row held; a follow-up
   decides how to attribute it (item 513 reads a quarantined process block as unknown, the process series being one).
   A block damaged after its day was processed stays stored and is read as unknown.
+- The other readers of a raw series (item 530, 2026-12-21, BC-977, BC-3404): each takes the seconds of a block that
+  does not decode as unknown, leaves out what they would decide and names them, in the Inputs line of its input
+  ("; N s not read, left out (series: the block of ... does not decode (...))") or its own output, and the day-0 rules
+  read the series concerned from `Telemetry::not_read` (one `NotRead` per series: its metric, the disk model or `mem`,
+  `sys`, `cpu/pkg0`, the seconds and the first block). A rule states no absence from such a series, and keeps what
+  the readings read show:
+  - D4 (`advice_cmd::memory_with`): a block of `mem.commit` or `mem.commit.limit` leaves its seconds out, so the
+    typical peak, the high seconds and the recurrence are lower bounds: D4 concludes only what the readings read show
+    (the advised item from two daily peaks or more at 90 % with the recurrence shown, a note saying that the size may
+    be too small), and else nothing ("could not be read", each series named with its own time; before, "stayed below
+    90 %" or "not often enough"). A block of `mem.total` after the newest reading of the RAM read leaves the RAM not
+    known: D4 judges nothing against the RAM and sizes nothing, and keeps what the RAM does not decide (§3 D4). A
+    block of `mem.available` leaves the RAM's shortage not known ("whether the RAM was short too is not known"), and
+    one of `label.workload` over a high-commit second is a read error of the labels (I3). `mem.pagefile.usage` is
+    named only.
+  - D2 (`soc_voltage`): the samples are left out; a block in the last 24 h leaves the recent peak not known, so a
+    peak above the limit is never "back within" it. The SoC voltage item and D2's note and speed step read the entry
+    (review 530-correctness-1, §3 D2): a sustained excess read stays the Warning, and otherwise the item concludes
+    nothing, never "a brief reading" or no item.
+  - D6 (`disks`) and D16 (`drive_health`): a count with such a block is judged only by the rises its readings read
+    show (D6 from two rises); a newest state reading that may be in such a block is not passed. D6 and D16 then name
+    the disk or drive as not judged, never as one without errors or warnings, and the other drives keep their
+    verdicts. D6 reads every kept reading: a block wholly before its 30 days with a reading read after it, before
+    them, withholds no verdict (review 530-correctness-3, §3 D6). The entries keep the disk's model as the rules'
+    inputs carry it (review 530-correctness-4: a model cut at 64 bytes or with an escaped character matched no disk).
+  - D7 (`network`): traffic samples of an interface other than the one read with the most traffic may give it more:
+    the primary link is not known, also when no traffic of any interface read. The signal of the interface taken as
+    the primary one is read too, and its samples left out are named. D18 (`power_state`) and D14
+    (`advice_cpu::power_limits`): a newest reading that may be in such a block is not passed, and both rules read the
+    entry (§3 D14, D18; review 530-correctness-2, 530-tests-6): D14 concludes only the advice the limits read show,
+    D18 says the reading could not be read. D19 (`wired_links`): an adapter whose newest link speed may be in such a
+    block is not passed, and D19 says that whether its link fell back is not known, never that no link fell back or
+    that no adapter had a link; a read error of the links is passed the same way (it read as no adapter with a link,
+    NotApplicable, BC-3443).
+  - D12 and D13 (`advice_cpu`): a second whose `label.state` did not read is no second in use, so it counts for no
+    engine; one in which a series of an engine did not read is left out of that engine, whatever another series of
+    the engine holds; the power source's seconds are on neither source. D12 then gives no "almost no work" advice (use
+    the readings read show stays information), nor "not recorded yet"; D13 says that the laptop ran on battery most of
+    the time only when the seconds not read cannot change it (§3 D12, D13).
+  - H1-03's adapter peaks (`workload_cmd::ai_vram_peak`) and X.nvme's peaks (`nvme_temp_peaks`) leave the seconds out
+    and name them; an NVMe episode whose `disk.throttle.time` did not read is not listed (`nvme_throttle`), so X.nvme
+    counts it by its length as an episode whose counters were not read.
+  - Compare's means (§12.4), `perfy-collector doctor`'s self-cost (`doctor::collector_values`: a latest value that
+    may be in such a block is "-", and a line names the samples left out) and `perfy-collector query now` (a series
+    whose newest block does not decode reads "not read (the block of ... does not decode)", not "no data"; review
+    530-correctness-5).
+
+  The inputs that have a line of their own name the samples left out in it ("; N s not read, left out (...)"); the
+  others (the integrated GPU without use read, the power source, the AI sessions' GPU memory, the NVMe episodes) name
+  them in one line, "samples not read, left out: power source over the last 7 days (4800 s on AC power and 14400 s on
+  battery read): 86400 s (power.ac: the block of ... does not decode (...)); ...", so that they do not push the last of
+  the reply's 16 Inputs lines (`perfy_wire::advice::MAX_INPUTS`: D16 to D19) out (review 530-tests-5).
+
+  Before, each read the seconds of such a block as seconds without the series: D6 counted one rise where two were
+  stored, D16 said that no drive reported a warning while the newest warning did not read, D19 said that no adapter
+  other than Wi-Fi had a link, D12 advised giving back a reservation whose busy day did not read (tests
+  `advice_points_tests`, on a seeded store with the chunk of each series spoiled in turn, of an AM5 desktop, an Intel
+  desktop and an Intel hybrid laptop; the rules' own in `rules_tests`, `cpu_rules_tests`, `power_settings_tests`,
+  `health_tests` and `wired_link_tests`). The quarantine limit above applies to these readers too. Not covered: the
+  readers of rollups and envelopes (`StoreView::query_series`), whose `QueryResult::corrupt` D11, D17, H1-01's daily
+  memory peaks, D16's envelope before its window and the doctor's gap list do not read yet; D16's and D18's read
+  errors still read "not stored" or "not recorded" in their summaries (their state is insufficient evidence, and the
+  Inputs paragraph names the error).
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000
