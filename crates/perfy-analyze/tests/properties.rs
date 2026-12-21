@@ -340,6 +340,20 @@ fn wild(rng: &mut Rng) -> Option<f64> {
     }
 }
 
+/// The images of the busy process of [`wild_second`], one for each workload rule that a program starts: a game (a
+/// presenting foreground), an inference runtime, a compiler, a virtual machine, a browser, a VR compositor and a
+/// renderer. RENDER (2026-11-03) had none until item 526, so these properties never gave its rule their hostile
+/// values; `hostile_and_missing_inputs_never_panic` fails while a workload gets no second (BC-3428).
+const PROGRAMS: [&str; 7] = [
+    "game.exe",
+    "ollama.exe",
+    "cl.exe",
+    "vmmem",
+    "msedge.exe",
+    "OVRServer_x64.exe",
+    "blender.exe",
+];
+
 fn wild_second(rng: &mut Rng, t: i64) -> SecondInput {
     let mut i = base(t);
     i.cpu.busy = wild(rng);
@@ -406,14 +420,7 @@ fn wild_second(rng: &mut Rng, t: i64) -> SecondInput {
         [None, Some(0), Some(1), Some(2), Some(15), Some(u8::MAX)][rng.below(6) as usize];
     let mut a = threaded(
         500,
-        [
-            "game.exe",
-            "ollama.exe",
-            "cl.exe",
-            "vmmem",
-            "msedge.exe",
-            "OVRServer_x64.exe",
-        ][rng.below(6) as usize],
+        PROGRAMS[rng.below(PROGRAMS.len() as u64) as usize],
         wild(rng).unwrap_or(f64::NAN),
         wild(rng).unwrap_or(1.0),
         rng.below(40) as u32,
@@ -487,9 +494,12 @@ fn well_formed(labels: &[TickLabel]) -> Result<(), String> {
     Ok(())
 }
 
+/// Hostile and missing inputs never panic and give well-formed labels, and the campaign labels seconds of every
+/// workload, so that each workload's rules meet the hostile values (item 526: RENDER never came up, BC-3428).
 #[test]
 fn hostile_and_missing_inputs_never_panic() {
     let cfg = ClassifierConfig::default();
+    let mut labelled = std::collections::BTreeSet::new();
     check("hostile-inputs-no-panic", 300, |rng, _| {
         let mut inv = Inventory::reference_machine();
         inv.displays = wild_displays(rng);
@@ -504,11 +514,20 @@ fn hostile_and_missing_inputs_never_panic() {
             .collect();
         let (labels, _) = classify(&inputs, &inv, &cfg);
         well_formed(&labels)?;
+        labelled.extend(labels.iter().filter_map(|l| l.workload));
         if let Some(last) = inputs.last() {
             let _ = explain(&inputs, &inv, &cfg, last.t).map(|e| e.render());
         }
         Ok(())
     });
+    // BC-3412: only the whole campaign gathers every workload.
+    if perfy_testkit::prop::whole_campaigns() {
+        let missing: Vec<&Workload> = Workload::all()
+            .iter()
+            .filter(|w| !labelled.contains(*w))
+            .collect();
+        assert!(missing.is_empty(), "no second labelled {missing:?}");
+    }
 }
 
 /// PG-06: on hostile seconds the render GPU is a discrete adapter of the inventory or none, and the first discrete one
