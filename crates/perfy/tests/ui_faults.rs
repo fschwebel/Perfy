@@ -11,6 +11,7 @@ mod common;
 
 use common::*;
 use eframe::egui;
+use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, Page};
@@ -19,7 +20,7 @@ use perfy::ui::pages;
 use perfy::ui::source::pipe::{Endpoint, PipeSource};
 use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The pages the window builds, in side-bar order: taken from `Page::ALL`, so that a page added later is drawn too
@@ -156,7 +157,7 @@ fn settings_panics_at_its_first_press(ui: &mut egui::Ui, app: &mut App, page: Pa
 #[test]
 fn a_panic_that_one_press_raises_is_reported() {
     let mut h = harness_with_drawer(settings_panics_at_its_first_press);
-    let failed = failed_pages(&mut h, 1280.0, 12);
+    let failed = failed_pages(&mut h, 1280.0, 12, &mut Pressed::new());
     assert!(
         failed
             .iter()
@@ -182,54 +183,92 @@ fn faults_now(h: &Harness<'static, App>) -> BTreeSet<String> {
         .collect()
 }
 
-/// Presses the buttons of the current page once each, in tree order, at most `budget` of them, each scrolled to
-/// first as a user does: the collapsed headers open (hostile values inside them are drawn), the toggles and
-/// choices change. The side bar's page entries and a failure notice's "Try again now" are left alone, and nothing
-/// here reaches outside the window (the local facts are fixed, the feed is in memory, no preferences are stored).
-/// AccessKit does not say which buttons are headers, so all are pressed. Returns the faults the guard holds after
-/// the scroll or the press that raised them, the first ones met: the next draw of a page without a panic forgets its
-/// fault, so a fault that one press raises is read before any other frame (BC-3430: read once after every press, it
-/// was gone, and "Try again now" was pressed as any other button).
-fn press_buttons(h: &mut Harness<'static, App>, budget: usize) -> BTreeSet<String> {
+/// The presses of a campaign, by the role of the widget pressed.
+type Pressed = BTreeMap<Role, u64>;
+
+/// Presses the widgets of the current page that a user presses, once each, at most `budget` of them, each scrolled to
+/// first as a user does: the collapsed sections open (hostile values inside them are drawn), the check boxes toggle,
+/// the radio buttons and the lists change their choice, the buttons act. A widget is pressed whatever its role among
+/// those a user reaches to click, toggle, pick from, drag or type into (`egui::accessibility::is_input`): the campaign
+/// pressed the `Button` role alone (BC-3428), which left out the radio buttons and the check boxes, and since egui
+/// 0.37 the collapsing headers (`DisclosureTriangle`). The next widget is the first in tree order of the role pressed
+/// least often on the page, so that a small budget reaches each kind of widget the page has. The side bar's page
+/// entries and a failure notice's "Try again now" are left alone, and nothing here reaches outside the window (the
+/// local facts are fixed, the feed is in memory, no preferences are stored). Counts the presses in `pressed`. Returns
+/// the faults the guard holds after the scroll or the press that raised them, the first ones met: the next draw of a
+/// page without a panic forgets its fault, so a fault that one press raises is read before any other frame (BC-3430:
+/// read once after every press, it was gone, and "Try again now" was pressed as any other button).
+fn press_widgets(
+    h: &mut Harness<'static, App>,
+    budget: usize,
+    pressed: &mut Pressed,
+) -> BTreeSet<String> {
     let titles: Vec<&str> = Page::ALL.iter().map(|p| p.title()).collect();
     let mut done = BTreeSet::new();
+    let mut here = Pressed::new();
     for _ in 0..budget {
+        // A widget is known by its role and name; a combo box has no name, only its value, and is known by its node.
+        // `min_by_key` keeps the first of the widgets whose role is pressed least often: tree order within a role.
         let next = h
-            .query_all_by_role(egui::accesskit::Role::Button)
-            .filter_map(|n| n.accesskit_node().label())
-            .find(|l| !titles.contains(&l.as_str()) && l != TRY_AGAIN && !done.contains(l));
-        let Some(label) = next else { break };
-        done.insert(label.clone());
-        let Some(node) = h
-            .query_all_by_role_and_label(egui::accesskit::Role::Button, &label)
-            .next()
-        else {
-            continue;
+            .query_all_by(|n| egui::accessibility::is_input(n.role()))
+            .map(|n| {
+                let node = n.accesskit_node();
+                (node.role(), node.label(), node.id())
+            })
+            .filter(|(role, name, id)| match name {
+                Some(l) => {
+                    !titles.contains(&l.as_str())
+                        && l != TRY_AGAIN
+                        && !done.contains(&(*role, l.clone()))
+                }
+                None => !done.contains(&(*role, format!("{id:?}"))),
+            })
+            .min_by_key(|(role, ..)| here.get(role).copied().unwrap_or(0));
+        let Some((role, name, id)) = next else { break };
+        done.insert((role, name.clone().unwrap_or_else(|| format!("{id:?}"))));
+        *here.entry(role).or_default() += 1;
+        // Acts on the widget as found in the current frame; false when it is gone.
+        let act = |h: &Harness<'static, App>, action: fn(&egui_kittest::Node<'_>)| {
+            match &name {
+                Some(l) => h
+                    .query_all_by_role_and_label(role, l)
+                    .next()
+                    .map(|n| action(&n)),
+                None => h
+                    .query_all_by(move |n| n.id() == id)
+                    .next()
+                    .map(|n| action(&n)),
+            }
+            .is_some()
         };
-        node.scroll_to_me();
+        if !act(h, |n| n.scroll_to_me()) {
+            continue;
+        }
         h.run();
         let scrolled = faults_now(h);
         if !scrolled.is_empty() {
             return scrolled;
         }
-        if let Some(node) = h
-            .query_all_by_role_and_label(egui::accesskit::Role::Button, &label)
-            .next()
-        {
-            node.click();
+        if act(h, |n| n.click()) {
+            *pressed.entry(role).or_default() += 1;
         }
         h.run();
-        let pressed = faults_now(h);
-        if !pressed.is_empty() {
-            return pressed;
+        let faults = faults_now(h);
+        if !faults.is_empty() {
+            return faults;
         }
     }
     BTreeSet::new()
 }
 
-/// Every page of `h`, in a window `width` points wide, drawn and then pressed (at most `buttons` presses); the
-/// faults the guard caught, with their messages: those of a page's draw, else those of its presses.
-fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Vec<String> {
+/// Every page of `h`, in a window `width` points wide, drawn and then pressed (at most `presses` presses, counted in
+/// `pressed`); the faults the guard caught, with their messages: those of a page's draw, else those of its presses.
+fn failed_pages(
+    h: &mut Harness<'static, App>,
+    width: f32,
+    presses: usize,
+    pressed: &mut Pressed,
+) -> Vec<String> {
     let mut failed = BTreeSet::new();
     for page in PAGES {
         h.set_size(egui::vec2(width, 900.0));
@@ -240,7 +279,7 @@ fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Ve
         h.run();
         let drawn = faults_now(h);
         failed.extend(if drawn.is_empty() {
-            press_buttons(h, buttons)
+            press_widgets(h, presses, pressed)
         } else {
             drawn
         });
@@ -248,7 +287,12 @@ fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Ve
     failed.into_iter().collect()
 }
 
-fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Result<(), String> {
+fn hostile_case(
+    rng: &mut perfy_testkit::Rng,
+    case: u64,
+    presses: usize,
+    pressed: &mut Pressed,
+) -> Result<(), String> {
     // LAP-06: on a laptop the battery and power-mode series join the others, as hostile as they are.
     let base = if rng.chance(0.4) {
         perfy::ui::fixture::laptop_overlay(fixture_trace()).expect("the laptop overlay")
@@ -302,7 +346,7 @@ fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Resu
     if rng.chance(0.6) {
         h.state_mut().open_power_chart();
     }
-    let failed = failed_pages(&mut h, width, buttons);
+    let failed = failed_pages(&mut h, width, presses, pressed);
     if failed.is_empty() {
         Ok(())
     } else {
@@ -310,17 +354,40 @@ fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Resu
     }
 }
 
+/// The roles of the widgets that open, toggle or change what a page draws, which the campaign must press: a role
+/// that its presses leave out takes those widgets out of it, as egui 0.37's `DisclosureTriangle` did for the
+/// collapsing headers (BC-3428).
+const PRESSED_ROLES: [Role; 4] = [
+    Role::Button,
+    Role::DisclosureTriangle,
+    Role::RadioButton,
+    Role::CheckBox,
+];
+
+/// Every page draws hostile data, pressed by a user; the campaign presses widgets of each role of [`PRESSED_ROLES`].
 #[test]
 fn every_page_draws_hostile_data() {
+    let mut pressed = Pressed::new();
     perfy_testkit::check("window-hostile-data", 8, |rng, case| {
-        hostile_case(rng, case, 6)
+        hostile_case(rng, case, 6, &mut pressed)
     });
+    // BC-3412: one replayed case need not press every kind of widget.
+    if perfy_testkit::prop::whole_campaigns() {
+        let missing: Vec<Role> = PRESSED_ROLES
+            .into_iter()
+            .filter(|role| !pressed.contains_key(role))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "never pressed: {missing:?} ({pressed:?})"
+        );
+    }
 }
 
 #[test]
 fn slow_every_page_draws_hostile_data_campaign() {
     perfy_testkit::check("window-hostile-data-campaign", 100, |rng, case| {
-        hostile_case(rng, case, 40)
+        hostile_case(rng, case, 40, &mut Pressed::new())
     });
 }
 
@@ -383,7 +450,10 @@ fn every_page_draws_with_no_data_at_all() {
     trace.processes.clear();
     for look in [DARK, LIGHT] {
         let mut h = source_harness(TraceSource::new(trace.clone()), look);
-        assert_eq!(failed_pages(&mut h, 1280.0, 12), Vec::<String>::new());
+        assert_eq!(
+            failed_pages(&mut h, 1280.0, 12, &mut Pressed::new()),
+            Vec::<String>::new()
+        );
     }
 }
 
@@ -393,6 +463,9 @@ fn every_page_draws_with_no_connection() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(PipeSource::new(endpoint.clone()), look);
         assert_eq!(value_of(&h, "Connection"), "Service not running");
-        assert_eq!(failed_pages(&mut h, 1280.0, 12), Vec::<String>::new());
+        assert_eq!(
+            failed_pages(&mut h, 1280.0, 12, &mut Pressed::new()),
+            Vec::<String>::new()
+        );
     }
 }
