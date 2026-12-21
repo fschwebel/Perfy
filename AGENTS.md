@@ -87,7 +87,9 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   | `slow` (`slow_*`, `cargo nextest run --profile slow`) | crash matrix, decoder and sanitize campaigns (at least 10^6 cases per parser), overhead | end of each milestone |
 
 - Test groups limited to one test at a time (`max-threads = 1`, `.config/nextest.toml`): `etw` holds the ETW tests;
-  `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared for hardware tests and hold none yet.
+  `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared for hardware tests and hold none yet;
+  `relabel-template` and `compare-templates` hold the tests that copy a template store (`perfy_testkit::template`,
+  item 510), so that the first builds it and the others copy it.
 - Tests inject every global name (pipe names, ETW session names, `Global\Access_*` mutex names) as
   `perfy-test-<uuid>`, so they never block board vendor utilities, HWiNFO or AMD's own capture. Each test uses its own temporary
   data directory.

@@ -98,20 +98,17 @@ fn write(
     }
 }
 
-/// Day 1 compacted into one day block and rolled up; day 2 sealed in 4 h blocks up to 20:00, 20:00 to 21:00 in
-/// the open block. The labels of version 4 until `upgrade` (hours from BASE), the live labels of version 6 after
-/// (CPU_1T's score `marker` while busy).
-fn store_with(
-    dir: &TestDir,
-    upgrade: i64,
-    marker: f64,
-) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
-    // A stage row every hour of ticks: the fixture writes 15 000 frames.
-    let policy = StagePolicy {
+/// A stage row every hour of ticks: the fixture writes 15 000 frames.
+fn policy() -> StagePolicy {
+    StagePolicy {
         interval_us: HOUR,
         ..StagePolicy::default()
-    };
-    let (mut w, _) = fixture(dir.path(), policy);
+    }
+}
+
+/// Builds the store of [`store_with`] in `dir` and returns its writer, with every sample staged.
+fn build(dir: &Path, upgrade: i64, marker: f64) -> Writer {
+    let (mut w, _) = fixture(dir, policy());
     let series = register(&mut w);
     let switch = BASE + upgrade * HOUR;
     let value = |m: &str, t: i64| {
@@ -126,6 +123,44 @@ fn store_with(
         .expect("daily");
     write(&mut w, &series, BASE + DAY, BASE + DAY + 21 * HOUR, value);
     w.seal_due(ts(BASE + DAY + 21 * HOUR)).expect("seal");
+    w.stage().expect("stage");
+    w
+}
+
+/// The label series of the store, in the order of [`METRICS`].
+fn label_metrics(w: &Writer) -> Vec<(String, SeriesId)> {
+    let entries = crate::catalogue::load(w.connection()).expect("catalogue");
+    METRICS
+        .iter()
+        .filter_map(|(m, _)| {
+            let e = entries
+                .iter()
+                .find(|e| e.metric == *m && e.group == LABELS)?;
+            Some(((*m).to_owned(), e.id))
+        })
+        .collect()
+}
+
+/// Day 1 compacted into one day block and rolled up; day 2 sealed in 4 h blocks up to 20:00, 20:00 to 21:00 in
+/// the open block. The labels of version 4 until `upgrade` (hours from BASE), the live labels of version 6 after
+/// (CPU_1T's score `marker` while busy).
+///
+/// Item 510: built once per test binary ([`perfy_testkit::template`]) and copied into `dir`, where the writer
+/// resumes it as after a restart: its stage rows give the open block the samples the building writer held
+/// ([`the_copied_template_holds_what_its_writer_held`]).
+fn store_with(
+    dir: &TestDir,
+    upgrade: i64,
+    marker: f64,
+) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
+    perfy_testkit::template::copy_into(
+        &format!("relabel-{upgrade}-{marker}"),
+        dir.path(),
+        |into| drop(build(into, upgrade, marker)),
+    );
+    let conn = db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let w = Writer::resume(conn, policy()).expect("resume");
+    let series = label_metrics(&w);
     let labels = label_series(w.connection())
         .expect("labels")
         .expect("label series");
@@ -193,6 +228,23 @@ fn pending(w: &Writer, labels: &LabelSeries, version: u32) -> Vec<i64> {
         .iter()
         .map(|b| (b.start.micros() - BASE) / HOUR)
         .collect()
+}
+
+/// Item 510: the copied template, resumed, holds what the writer that built it held: every sealed block, the open
+/// block (20:00 to 21:00 of day 2) and the series' spans.
+#[test]
+fn the_copied_template_holds_what_its_writer_held() {
+    let fresh = TestDir::new("relabel-template-fresh");
+    let built = build(fresh.path(), 36, 0.9);
+    let dir = TestDir::new("relabel-template-copy");
+    let (copy, series, _) = store(&dir);
+    let spans = |w: &Writer| -> Vec<SeriesSpan> {
+        series.iter().map(|(_, id)| w.series_span(*id)).collect()
+    };
+    assert_eq!(
+        (crate::testutil::stored(&copy), spans(&copy)),
+        (crate::testutil::stored(&built), spans(&built))
+    );
 }
 
 #[test]
@@ -723,16 +775,7 @@ fn relabel_child() {
     let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     let labels = label_series(w.connection()).expect("labels").expect("some");
-    let entries = crate::catalogue::load(w.connection()).expect("catalogue");
-    let series: Vec<(String, SeriesId)> = METRICS
-        .iter()
-        .filter_map(|(m, _)| {
-            let e = entries
-                .iter()
-                .find(|e| e.metric == *m && e.group == LABELS)?;
-            Some(((*m).to_owned(), e.id))
-        })
-        .collect();
+    let series = label_metrics(&w);
     let r = rewrite(&w, &labels, &series, BASE + DAY + 4 * HOUR);
     let _ = w.relabel_block(&r);
 }

@@ -63,10 +63,11 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   `rust-toolchain.toml`, `deny.toml`, `supply-chain/`) runs every step and every test; a change to `xtask` runs
   every step. The summary marks the steps left out "skipped (out of scope)".
 - **Full tier** (233): the tests listed in `.config/full-tier.txt` (each took more than 20 s in the gate, 58 on
-  2026-11-12, 28 after the re-measurement of item 500 on 2026-12-20) are left out of the per-commit run. `cargo
-  xtask check --full` runs every step and every test, the full tier included, with the nextest profile `full` (a
-  180 s hang limit), after checking that every listed test exists. It is required at the integration of parallel
-  work (DEC-191), at the end of each series of commits and before `cargo xtask msi` builds a release package.
+  2026-11-12, 28 after the re-measurement of item 500 on 2026-12-20, 26 since item 510 on 2026-12-21, whose
+  template stores made two Compare tests fast) are left out of the per-commit run. `cargo xtask check --full` runs
+  every step and every test, the full tier included, with the nextest profile `full` (a 180 s hang limit), after
+  checking that every listed test exists. It is required at the integration of parallel work (DEC-191), at the end
+  of each series of commits and before `cargo xtask msi` builds a release package.
 - **Optimised test builds** (500): the dev profile, which the test profile inherits, builds the workspace's crates at
   opt-level 1 and every dependency at opt-level 3, with debug assertions and overflow checks on (root `Cargo.toml`,
   where the measurement is). Every test of the `full` profile took 3,730 summed seconds instead of 8,369 (the run
@@ -209,6 +210,12 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
 - Test groups with `max-threads = 1` for exclusive resources. `etw` is assigned (the PresentMon ETW tests and the 3D
   window test, which must not run beside each other). `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared, and no
   override assigns a test to them yet; assign one when a test touches that resource.
+- Test groups with `max-threads = 1` for the tests that copy one template store (section 4, item 510):
+  `relabel-template` (perfy-store's relabel tests) and `compare-templates` (the six Compare tests of perfy-collector
+  that copy the replayed builds or the game-then-build store). The first test of a group builds the template and the
+  others copy it; nextest keeps a test that waits for its group out of the test threads, where tests run side by
+  side would each wait for the one build in a thread of its own. A new test that copies one of these templates joins
+  its group.
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).
 - Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
@@ -242,6 +249,13 @@ Rules per tier:
   - `TestDir::new(label)`: unique directory under the system temporary folder, named from the label, the process
     id, a per-process counter and the current time; removed on drop. Databases created by tests live there, so
     parallel runs never share a file.
+  - `template::copy_into(name, dir, build)` (item 510): a fixture that several tests of one binary share (a sealed
+    store, a replayed week) is built once per build of the test executable and copied into each test's own
+    directory. The first test that asks builds it under the template's file lock, the others wait for the lock and
+    copy its files; the templates live beside the test executable, in a folder named after the executable's size
+    and modification time, so a rebuilt binary builds them again. `name` holds every parameter of the build. A
+    store's copy is opened again like a store after a restart (`Writer::resume`), so a fixture whose open block
+    matters stages it before the build returns (`relabel_tests.rs`: `the_copied_template_holds_what_its_writer_held`).
   - `check(name, cases, |rng, case| ...)`: deterministic property runner (DEC-77). `Rng` is xoshiro256** seeded
     through SplitMix64, with helpers for ranges, edge-biased integers (`edgy_i64`) and random bytes. The base seed
     is derived from the property name, so runs are reproducible; a failure panics with the seed and the case index.

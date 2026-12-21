@@ -35,7 +35,29 @@ fn starts() -> Vec<i64> {
         .collect()
 }
 
+/// Copies the database of the template `name` into `dir` and returns its path. The template is the database that
+/// `build` returns, built in a directory of its own the first time a test of this binary asks for it
+/// ([`perfy_testkit::template`], item 510).
+fn template(
+    dir: &TestDir,
+    name: &str,
+    build: fn(&TestDir) -> std::path::PathBuf,
+) -> std::path::PathBuf {
+    perfy_testkit::template::copy_into(name, dir.path(), |into| {
+        let scratch = TestDir::new(name);
+        let db = build(&scratch);
+        std::fs::copy(&db, into.join(crate::datadir::DB_FILE)).expect("template database");
+    });
+    dir.join(crate::datadir::DB_FILE)
+}
+
+/// The store of [`replayed_builds`], copied into `dir`; returns its database path.
 fn store(dir: &TestDir) -> std::path::PathBuf {
+    template(dir, "compare-builds", replayed_builds)
+}
+
+/// The builds of [`starts`] replayed into `dir`, with their `perfy run` marks; returns the database path.
+fn replayed_builds(dir: &TestDir) -> std::path::PathBuf {
     let f2 = fixture_common::traces::f2();
     let inputs: Vec<SecondInput> = starts().iter().flat_map(|s| at(&f2, *s)).collect();
     let trace = write_trace(dir, &inputs);
@@ -140,9 +162,14 @@ fn runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares() {
     );
 }
 
+/// The store of [`replayed_game_then_build`], copied into `dir`; returns its database path.
+fn game_then_build(dir: &TestDir) -> std::path::PathBuf {
+    template(dir, "compare-game-then-build", replayed_game_then_build)
+}
+
 /// The store of LE-05: day 0 holds 15 min of general use, the F3 game (2 min) and 15 min of general use; day 1 the
 /// same with the F2 build (5 min of compiling) instead of the game.
-fn game_then_build(dir: &TestDir) -> std::path::PathBuf {
+fn replayed_game_then_build(dir: &TestDir) -> std::path::PathBuf {
     use fixture_common::{add, base, process, trace, traces};
     let general = trace(900, |t| {
         let mut i = base(t);

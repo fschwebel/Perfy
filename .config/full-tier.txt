@@ -5,10 +5,10 @@
 # Item 500 (2026-12-20): measured again after the opt-level change of the dev profile (every test of the `full`
 # profile on 32 logical CPUs): the 34 tests below 15 s left the list, the four between 15 and 20 s stay, and three
 # tests that took more than 20 s joined it (21 to 35 s at opt-level 0 and 1 alike).
+# Item 510 (2026-12-21): the two Compare tests of the game-then-build store left the list: with the store built once
+# per test binary, they took 6.3 s (the one that builds it) and 0.2 s on 8 test threads, 17 s and 12 s before.
 perfy-agent::agent os_a_replacing_supervisor_takes_the_place_of_the_running_one
 perfy-collect::frametiming_child a_present_target_keeps_one_child_for_a_minute
-perfy-collector::bin/perfy-collector compare_cmd::tests::the_mix_of_one_workload_units_is_comparable
-perfy-collector::bin/perfy-collector compare_cmd::tests::units_of_different_workloads_are_not_comparable_whatever_the_window_mix
 perfy-collector::bin/perfy-collector host::fault_tests::os_a_degraded_host_exits_again_once_the_oldest_exit_leaves_the_hour
 perfy-collector::bin/perfy-collector host::fault_tests::os_an_agents_missing_or_garbage_refresh_rates_leave_the_other_sources_and_the_store_working
 perfy-collector::bin/perfy-collector host::stop_tests::os_a_slow_subscriber_does_not_delay_the_flush_or_the_stop

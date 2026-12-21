@@ -45,6 +45,18 @@ amd-smu = { max-threads = 1 }
 superio-smbus = { max-threads = 1 }
 aio-hid = { max-threads = 1 }
 etw = { max-threads = 1 }
+# Item 510: the tests that copy a template store (perfy_testkit::template) run one at a time: the first builds the
+# template and the others copy it, where side by side they would each wait for that build in a test thread.
+relabel-template = { max-threads = 1 }
+compare-templates = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "package(perfy-store) & test(/^relabel::tests::/)"
+test-group = "relabel-template"
+
+[[profile.default.overrides]]
+filter = "package(perfy-collector) & (test(=compare_cmd::tests::a_comparison_whose_inventory_reads_succeed_ends_a_run_of_failed_reads) | test(=compare_cmd::tests::a_unit_across_the_boundary_is_left_out_of_both_sides) | test(=compare_cmd::tests::a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts) | test(=compare_cmd::tests::runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares) | test(=compare_cmd::tests::the_mix_of_one_workload_units_is_comparable) | test(=compare_cmd::tests::units_of_different_workloads_are_not_comparable_whatever_the_window_mix))"
+test-group = "compare-templates"
 
 # PresentMon ETW sessions (M8): one capture at a time.
 [[profile.default.overrides]]
