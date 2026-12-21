@@ -238,9 +238,9 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
   same handle, and refuses duplicates, more than 4 readers and any reader SID that `LookupAccountSidW` resolves to
   something other than a user (a group such as `...-513`); a SID that does not resolve is accepted (a domain
   account may be unresolvable offline; the installer checked it).
-- Pending in the entry point: time-change controls (the runtime detects clock steps itself), and the inventory
-  refresh after a resume (the console host's power callback triggers it; the service's `resume` command does not
-  yet).
+- Pending in the entry point: time-change controls (the runtime detects clock steps itself). The inventory refresh
+  after a resume is done: since item 462 the service's resume command (`HostCommand::Resume` in `host.rs`) requests
+  an inventory snapshot, as the console host's power callback does.
 - Decided 2026-10-04 (DEC-82): the ServiceInstall row carries the fixed argument `--service`; the collector
   started without arguments shows its help and never tries the service dispatcher.
 
