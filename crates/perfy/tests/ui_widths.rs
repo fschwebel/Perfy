@@ -6,6 +6,10 @@
 //! The rules are in `common::layout`. The default tier samples the widths around each layout breakpoint;
 //! `slow_` sweeps every 10 points at 100 % and 150 % pixels per point, and over the UI fixture (the committed E2E
 //! trace with the vendor-source fixture).
+//!
+//! Item 510: a test opens one window per data set, scale and look and opens its pages in it in turn, each as the side
+//! bar does and at the first width and height of its sweep, where a window of its own opened before (a window per page,
+//! or per page and width, took most of the tests' time).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -41,27 +45,27 @@ const PAGES: [Page; 9] = [
 /// Window height of the sweep, in points.
 const HEIGHT: f32 = 900.0;
 
-/// An app over `data` (dark theme, agent available as in the default local facts) at `width` x [`HEIGHT`]
-/// points and `ppp` pixels per point, opened on `page` once the live ring is replayed, as a user does.
-fn harness(data: Data, page: Page, width: f32, ppp: f32) -> Harness<'static, App> {
-    let look = common::Look {
+/// Passes run once the window opened (the live data replayed) and once a page is opened (it asks for its data in its
+/// first pass and draws the answers in later ones).
+const SETTLE: usize = 20;
+
+/// The look of the sweeps that name none: the dark theme and the default number style.
+fn default_look() -> common::Look {
+    common::Look {
         theme: egui::ThemePreference::Dark,
         numbers: Prefs::default().number_style,
-    };
-    harness_in(data, page, width, ppp, look)
+    }
 }
 
-/// [`harness`] in the theme and number style of `look`.
-fn harness_in(
-    data: Data,
-    page: Page,
-    width: f32,
-    ppp: f32,
-    look: common::Look,
-) -> Harness<'static, App> {
+/// A window over `data` in `look` (agent available as in the default local facts) at `width` x [`HEIGHT`] points
+/// and `ppp` pixels per point, on Now once the live data is replayed, as a user opens it. Over the machine, the
+/// source replays the 15 minutes the window keeps of each series (`TraceSource::with_live_span`), which leave it the
+/// rings, latest values and periods of the whole hour's replay.
+fn window(data: Data, width: f32, ppp: f32, look: common::Look) -> Harness<'static, App> {
     let (source, end, zone) = match data {
         Data::Machine => (
             TraceSource::new(machine::live_hour())
+                .with_live_span()
                 .with_inventory(machine::inventory())
                 .with_advice(common::docs::advice())
                 .with_comparison(common::docs::comparison()),
@@ -93,10 +97,15 @@ fn harness_in(
         .with_os(egui::os::OperatingSystem::Windows)
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
-    h.run_steps(20);
-    h.state_mut().page = page;
-    h.run_steps(20);
+    h.run_steps(SETTLE);
     h
+}
+
+/// Opens `page` in `h` at `width` x `height` points, as the side bar does, and lets it draw its data.
+fn open_at(h: &mut Harness<'static, App>, page: Page, width: f32, height: f32) {
+    h.set_size(egui::vec2(width, height));
+    h.state_mut().page = page;
+    h.run_steps(SETTLE);
 }
 
 /// The data of a sweep.
@@ -111,8 +120,9 @@ enum Data {
 /// Sweeps `widths` on every page at `ppp` over `data`; returns "(page, width): fault" lines.
 fn sweep(data: Data, widths: &[f32], ppp: f32) -> Vec<String> {
     let mut found = Vec::new();
+    let mut h = window(data, widths[0], ppp, default_look());
     for page in PAGES {
-        let mut h = harness(data, page, widths[0], ppp);
+        open_at(&mut h, page, widths[0], HEIGHT);
         for &w in widths {
             h.set_size(egui::vec2(w, HEIGHT));
             // Grids and columns size from the previous pass: settle before reading.
@@ -181,7 +191,8 @@ const NARROW: [f32; 6] = [700.0, 760.0, 800.0, 860.0, 880.0, 890.0];
 /// Sweeps `widths` on Now only.
 fn sweep_now(data: Data, widths: &[f32], ppp: f32) -> Vec<String> {
     let mut found = Vec::new();
-    let mut h = harness(data, Page::Now, widths[0], ppp);
+    let mut h = window(data, widths[0], ppp, default_look());
+    open_at(&mut h, Page::Now, widths[0], HEIGHT);
     for &w in widths {
         h.set_size(egui::vec2(w, HEIGHT));
         h.run_steps(3);
@@ -245,8 +256,9 @@ fn under_the_scroll_bar(h: &Harness<'static, App>) -> Option<Vec<String>> {
 fn every_page_ends_left_of_the_page_scroll_bar() {
     let mut found = Vec::new();
     let mut scrolled = Vec::new();
+    let mut h = window(Data::Machine, 1000.0, 1.0, default_look());
     for page in PAGES {
-        let mut h = harness(Data::Machine, page, 1000.0, 1.0);
+        open_at(&mut h, page, 1000.0, HEIGHT);
         h.set_size(egui::vec2(1000.0, 500.0));
         h.run_steps(3);
         if let Some(faults) = under_the_scroll_bar(&h) {
@@ -265,8 +277,9 @@ const NARROWEST: [f32; 2] = [640.0, 680.0];
 fn sweep_narrowest(pages: &[Page], widths: &[f32], look: common::Look) -> Vec<String> {
     let mut found = Vec::new();
     for data in [Data::Machine, Data::Fixture] {
+        let mut h = window(data, widths[0], 1.0, look);
         for &page in pages {
-            let mut h = harness_in(data, page, widths[0], 1.0, look);
+            open_at(&mut h, page, widths[0], HEIGHT);
             for &w in widths {
                 h.set_size(egui::vec2(w, HEIGHT));
                 h.run_steps(3);
@@ -307,8 +320,9 @@ fn every_page_fits_the_narrowest_window_in_the_light_theme() {
 /// a full gate's load).
 fn every_page_drawn_whole(look: common::Look, data: Data) {
     let mut found = Vec::new();
+    let mut h = window(data, NARROWEST[0], 1.0, look);
     for page in PAGES {
-        let mut h = harness_in(data, page, NARROWEST[0], 1.0, look);
+        open_at(&mut h, page, NARROWEST[0], HEIGHT);
         h.set_size(egui::vec2(NARROWEST[0], 12_000.0));
         h.run_steps(3);
         for f in common::layout::faults(&h) {
@@ -352,17 +366,22 @@ fn slow_every_page_fits_narrow_windows_at_any_width() {
 }
 
 /// DEC-155: About's licence, opened as a user does (scrolled to its button, then clicked), fits the narrowest window
-/// in both themes: its paragraphs wrap within the page and end left of the page's scroll bar.
+/// in both themes: its paragraphs wrap within the page and end left of the page's scroll bar. It is opened at the
+/// narrowest width and stays open as the window widens; at each width the page is scrolled to its button again, as
+/// when it was opened.
 #[test]
 fn the_opened_licence_fits_the_narrowest_window() {
-    use egui_kittest::kittest::Queryable;
     let mut found = Vec::new();
     for look in [common::DARK, common::LIGHT] {
+        let mut h = window(Data::Machine, NARROWEST[0], 1.0, look);
+        open_at(&mut h, Page::About, NARROWEST[0], HEIGHT);
+        h.get_by_label("Licence").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Licence").click();
+        h.run_steps(3);
         for &w in &NARROWEST {
-            let mut h = harness_in(Data::Machine, Page::About, w, 1.0, look);
-            h.get_by_label("Licence").scroll_to_me();
-            h.run_steps(3);
-            h.get_by_label("Licence").click();
+            h.set_size(egui::vec2(w, HEIGHT));
+            h.get_by_label("Hide licence").scroll_to_me();
             h.run_steps(3);
             assert!(
                 h.query_by_role_and_label(egui::accesskit::Role::Unknown, "Licence paragraph 1")
@@ -395,6 +414,43 @@ fn set_body_size(ctx: &egui::Context, size: f32) {
     });
 }
 
+/// The labels of every node of `h`, sorted: the form the page is drawn in (a table's narrow form has no 15-minute
+/// columns, the CPU card's compact form other rows).
+fn form(h: &Harness<'static, App>) -> Vec<String> {
+    use egui_kittest::kittest::NodeT;
+    let mut labels: Vec<String> = h
+        .root()
+        .query_all(egui_kittest::kittest::by())
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    labels.sort();
+    labels
+}
+
+/// The longest wait for the page's first form once its parts fit again, in seconds of the window's time: the 600
+/// passes (60 a second) the tests ran before. A part measured too wide is measured again
+/// `widgets::REMEASURE_AFTER_S` later (BC-2900).
+const BACK_WITHIN_S: f64 = 10.0;
+
+/// Steps `h` until `done` holds or `limit_s` seconds of the window's time have passed (60 steps a second); returns
+/// whether `done` held.
+fn step_until(
+    h: &mut Harness<'static, App>,
+    limit_s: f64,
+    done: impl Fn(&Harness<'static, App>) -> bool,
+) -> bool {
+    let end = h.ctx.input(|i| i.time) + limit_s;
+    loop {
+        if done(h) {
+            return true;
+        }
+        if h.ctx.input(|i| i.time) >= end {
+            return false;
+        }
+        h.step();
+    }
+}
+
 /// NOW-COLUMNS (BC-2912, replacing BC-2900's test): the cards' columns follow the page width alone. Cards made
 /// wider for a moment with a larger body text, at the same window width, keep their columns (each card takes its
 /// narrow form or is clipped at its column's edge), and the page is whole again once the text has its size back.
@@ -402,17 +458,26 @@ fn set_body_size(ctx: &egui::Context, size: f32) {
 /// reached its width. Perfy's own text size is a zoom, which narrows the page in points instead.
 #[test]
 fn now_keeps_its_columns_while_a_card_is_wider_for_a_moment() {
-    let mut h = harness(Data::Machine, Page::Now, 2560.0, 1.0);
+    let mut h = window(Data::Machine, 2560.0, 1.0, default_look());
+    open_at(&mut h, Page::Now, 2560.0, HEIGHT);
     h.run_steps(5);
     let before = cards_beside_cpu(&h);
     assert!(before >= 2, "{before} cards in the CPU row at first");
+    let first = form(&h);
     let body = h.ctx.style_of(egui::Theme::Dark).text_styles[&egui::TextStyle::Body].size;
     set_body_size(&h.ctx, body * 2.0);
     h.run_steps(5);
     assert_eq!(cards_beside_cpu(&h), before, "with the larger text");
     set_body_size(&h.ctx, body);
-    h.run_steps(600);
-    assert_eq!(cards_beside_cpu(&h), before, "with the text's size back");
+    // Until the parts drawn in their narrow form are measured again and the page has its first form back (at most
+    // the 10 s waited before); grids and columns then size from the previous pass.
+    let back = step_until(&mut h, BACK_WITHIN_S, |h| form(h) == first);
+    h.run_steps(3);
+    assert_eq!(
+        cards_beside_cpu(&h),
+        before,
+        "with the text's size back (first form back: {back})"
+    );
     assert_eq!(common::layout::faults(&h), Vec::<String>::new());
 }
 
@@ -426,10 +491,12 @@ fn range_cells(h: &Harness<'static, App>) -> usize {
 /// back once it fits again. Before the fix the narrow form stayed until the window was made wider.
 #[test]
 fn now_tables_take_their_wide_form_back_when_they_fit_again() {
-    let mut h = harness(Data::Machine, Page::Now, 900.0, 1.0);
+    let mut h = window(Data::Machine, 900.0, 1.0, default_look());
+    open_at(&mut h, Page::Now, 900.0, HEIGHT);
     h.run_steps(5);
     let before = range_cells(&h);
     assert!(before > 0, "no 15-minute cell at first");
+    let first = form(&h);
     let body = h.ctx.style_of(egui::Theme::Dark).text_styles[&egui::TextStyle::Body].size;
     set_body_size(&h.ctx, body * 2.0);
     h.run_steps(5);
@@ -439,26 +506,32 @@ fn now_tables_take_their_wide_form_back_when_they_fit_again() {
         "{narrow} cells with the larger text, {before} at first"
     );
     set_body_size(&h.ctx, body);
-    h.run_steps(600);
+    // Until the tables are measured again and the page has its first form back (at most the 10 s waited before);
+    // grids and columns then size from the previous pass.
+    let back = step_until(&mut h, BACK_WITHIN_S, |h| form(h) == first);
+    h.run_steps(3);
     assert_eq!(
         range_cells(&h),
         before,
-        "{narrow} cells with the larger text"
+        "{narrow} cells with the larger text (first form back: {back})"
     );
     assert_eq!(common::layout::faults(&h), Vec::<String>::new());
 }
 
 /// DEC-212: Components with every row open (Details, Live values, What Perfy reads) fits the narrowest window in
-/// both themes: no sibling overlap, nothing past the window or under the page's scroll bar.
+/// both themes: no sibling overlap, nothing past the window or under the page's scroll bar. The rows are opened at
+/// the narrowest width and stay open as the window widens.
 #[test]
 fn components_with_every_row_open_fits_the_narrowest_window() {
     let mut found = Vec::new();
     for look in [common::DARK, common::LIGHT] {
+        let mut h = window(Data::Machine, NARROWEST[0], 1.0, look);
+        open_at(&mut h, Page::Components, NARROWEST[0], HEIGHT);
+        h.set_size(egui::vec2(NARROWEST[0], 8000.0));
+        h.run_steps(3);
+        common::open_component_rows(&mut h);
         for &w in &NARROWEST {
-            let mut h = harness_in(Data::Machine, Page::Components, w, 1.0, look);
             h.set_size(egui::vec2(w, 8000.0));
-            h.run_steps(3);
-            common::open_component_rows(&mut h);
             h.run_steps(3);
             assert!(!common::component_rows(&h).is_empty(), "rows at {w}");
             let under = under_the_scroll_bar(&h).unwrap_or_default();

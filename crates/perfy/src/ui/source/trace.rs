@@ -1,15 +1,17 @@
 //! The in-memory [`DataSource`] (docs/design/ui.md §2): a `perfy-replay` trace held in memory and answered the way
 //! the collector answers over the pipe. The catalogue is the trace's series list; `Subscribe` pushes every frame up
-//! to the source's "now" (the last tick by default); `QuerySeries` picks the tier with the store's rule (raw samples,
-//! 1-minute or 1-hour rollups, storage.md §11), computes M4 envelopes (first, min, max, last per pixel column, with
-//! the store's column formula; a rollup bucket enters with its min, max and mean as first and last) and gaps where a
-//! series misses more than two of its steps.
+//! to the source's "now" (the last tick by default), or with [`TraceSource::with_live_span`] only the 15 minutes the
+//! window keeps; `QuerySeries` picks the tier with the store's rule (raw samples, 1-minute or 1-hour rollups,
+//! storage.md §11), computes M4 envelopes (first, min, max, last per pixel column, with the store's column formula; a
+//! rollup bucket enters with its min, max and mean as first and last) and gaps where a series misses more than two of
+//! its steps.
 //!
 //! Tests inject what a trace does not hold: source statuses, an inventory, gaps with causes, the advice and a
 //! comparison (computed by the collector from its store; a trace has no store), the history and recording settings
 //! ([`super::trace_settings`]) and an older protocol.
 
 use super::{DataSource, ErrorKind, SourceError, TopProcesses};
+use crate::ui::model::LIVE_SPAN_US;
 use perfy_model::frame::{GroupFrame, GroupId};
 use perfy_model::identity::SeriesId;
 use perfy_model::status::SourceStatus;
@@ -29,6 +31,8 @@ pub struct TraceSource {
     bytes: u64,
     /// Frames with a tick at or before this are "past" and pushed at subscription.
     now: Timestamp,
+    /// Whether a subscription replays only the last 15 minutes of each group ([`TraceSource::with_live_span`]).
+    live_span: bool,
     connected: bool,
     status: Option<StatusReply>,
     inventory: Option<InventorySnapshot>,
@@ -85,6 +89,7 @@ impl TraceSource {
             trace,
             bytes: 0,
             now,
+            live_span: false,
             connected: false,
             status: None,
             inventory: None,
@@ -224,6 +229,36 @@ impl TraceSource {
     pub fn with_now(mut self, now: Timestamp) -> TraceSource {
         self.now = now;
         self
+    }
+
+    /// Replays at subscription only the 15 minutes the window keeps of each series ([`LIVE_SPAN_US`]): the frames of
+    /// each group from 15 minutes before its newest frame served, that boundary included. The window then holds the
+    /// rings, latest values and periods that every frame replayed leaves it when each series has a sample every
+    /// 90 s or more often (the periods are the median of the last 9 intervals), from fewer frames: a quarter of an
+    /// hour's (item 510). The collector's live ring (ipc.md §6.5) counts its 15 minutes from the newest frame of any
+    /// group, so it can hold one frame less of a slower group. Without it, every frame up to "now" is pushed: what a
+    /// test of the window's own 15-minute bound needs, or one whose data must arrive over several passes (a session
+    /// forwards 4096 frames a pass, `session::MAX_PUSHES_PER_PUMP`).
+    pub fn with_live_span(mut self) -> TraceSource {
+        self.live_span = true;
+        self
+    }
+
+    /// The oldest tick a subscription replays of each group with [`TraceSource::with_live_span`]: [`LIVE_SPAN_US`]
+    /// before its newest frame served. Empty without it; a group whose bound would be before the earliest timestamp
+    /// is left out: every frame of a group left out is replayed.
+    fn replay_from(&self) -> BTreeMap<GroupId, Timestamp> {
+        let mut newest: BTreeMap<GroupId, Timestamp> = BTreeMap::new();
+        if self.live_span {
+            for f in self.past() {
+                let t = newest.entry(f.group).or_insert(f.tick);
+                *t = (*t).max(f.tick);
+            }
+        }
+        newest
+            .into_iter()
+            .filter_map(|(group, t)| Some((group, t.checked_add_micros(-LIVE_SPAN_US)?)))
+            .collect()
     }
 
     /// Answers `Status` with `status` instead of "every source Ok".
@@ -691,8 +726,10 @@ impl DataSource for TraceSource {
         self.require()?;
         let sub = self.next_sub;
         self.next_sub += 1;
+        let from = self.replay_from();
         let frames: Vec<GroupFrame> = self
             .past()
+            .filter(|f| from.get(&f.group).is_none_or(|from| f.tick >= *from))
             .map(|f| match &selection {
                 SeriesSelection::All => f.clone(),
                 SeriesSelection::Ids(ids) => GroupFrame {
@@ -908,6 +945,99 @@ mod tests {
         }
         assert_eq!(ticks.len(), s.trace().frames.len());
         assert!(ticks.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// A trace of `minutes` minutes from a whole hour: a package's load in a 1 s group and a drive's reads in a 5 s
+    /// group, both with jitter.
+    fn minutes_long(minutes: u32) -> Trace {
+        use perfy_model::identity::EntityKey;
+        use perfy_model::metrics::desc;
+        use perfy_replay::scenario::{ScenarioBuilder, Signal};
+        let mut b = ScenarioBuilder::new(
+            "live_span",
+            "a trace longer than the live span",
+            Timestamp::from_secs(1_791_111_600),
+            minutes * 60,
+        )
+        .expect("scenario");
+        b.group(GroupId(1), 1_000_000).expect("group");
+        b.group(GroupId(2), 5_000_000).expect("group");
+        let busy = desc("cpu.busy", EntityKey::cpu_package(0), "pdh-cpu").expect("catalogued");
+        b.series(GroupId(1), busy, Signal::constant(0.4).jitter(0.1))
+            .expect("series");
+        let disk = EntityKey::disk("Drive", "S1").expect("key");
+        let reads = desc("disk.read.bytes", disk, "pdh").expect("catalogued");
+        b.series(GroupId(2), reads, Signal::constant(2e6).jitter(1e6))
+            .expect("series");
+        b.build().expect("trace")
+    }
+
+    /// The frames a subscription to `s` pushes, in order.
+    fn replayed(mut s: TraceSource) -> Vec<GroupFrame> {
+        s.connect().expect("connects");
+        s.subscribe(SeriesSelection::All).expect("subscribe");
+        let mut frames = Vec::new();
+        while let Some((_, Push::Frame(f))) = s.next_push(Duration::ZERO).expect("push") {
+            frames.push(f);
+        }
+        frames
+    }
+
+    /// Item 510: with the live span, a subscription replays the frames of each group from 15 minutes before its newest
+    /// frame served, that boundary included (the 5 s group's frame 904 s before the 1 s group's newest one too); "now"
+    /// ends what is served.
+    #[test]
+    fn the_live_span_replays_the_last_15_minutes_of_each_group() {
+        let trace = minutes_long(20);
+        let last = trace.frames.last().expect("frames").tick;
+        for now in [
+            last,
+            last.checked_add_micros(-150_500_000).expect("in range"),
+        ] {
+            let served: Vec<&GroupFrame> = trace.frames.iter().filter(|f| f.tick <= now).collect();
+            let from = |group: GroupId| {
+                let newest = served
+                    .iter()
+                    .filter(|f| f.group == group)
+                    .map(|f| f.tick)
+                    .max();
+                newest.and_then(|t| t.checked_add_micros(-LIVE_SPAN_US))
+            };
+            let expected: Vec<(Timestamp, GroupId)> = served
+                .iter()
+                .filter(|f| from(f.group).is_some_and(|from| f.tick >= from))
+                .map(|f| (f.tick, f.group))
+                .collect();
+            let got: Vec<(Timestamp, GroupId)> = replayed(
+                TraceSource::new(trace.clone())
+                    .with_now(now)
+                    .with_live_span(),
+            )
+            .iter()
+            .map(|f| (f.tick, f.group))
+            .collect();
+            assert_eq!(got, expected, "now {}", now.micros());
+        }
+    }
+
+    /// Item 510: the window fed the live span's replay of a trace longer than 15 minutes holds the rings, latest values
+    /// and periods of the whole replay: it keeps 15 minutes of each series anyway.
+    #[test]
+    fn the_live_span_leaves_the_window_the_series_of_the_whole_replay() {
+        use crate::ui::model::Model;
+        use crate::ui::source::Event;
+        let trace = minutes_long(20);
+        let live = |source: TraceSource| {
+            let mut model = Model::default();
+            for f in replayed(source) {
+                model.apply(Event::Frame(f));
+            }
+            format!("{:?} {:?}", model.latest_tick, *model.live)
+        };
+        assert_eq!(
+            live(TraceSource::new(trace.clone()).with_live_span()),
+            live(TraceSource::new(trace))
+        );
     }
 
     /// UIF-63 (BC-139): the source answered the raw tier for every range; the store's rule picks rollups.

@@ -373,7 +373,8 @@ fn the_v_cache_lesson_follows_the_layout() {
 
 // --- The page -------------------------------------------------------------------------------------------------
 
-/// The gallery machine with the advice fixture and `advice` changes, `look`, `width` points wide.
+/// The gallery machine with the advice fixture and `advice` changes, `look`, `width` points wide. The source replays
+/// the 15 minutes the window keeps of each series (item 510: the same rings and latest values as the whole hour).
 fn gallery_harness(
     look: Look,
     width: f32,
@@ -383,6 +384,7 @@ fn gallery_harness(
     let mut reply = common::docs::advice();
     advice(&mut reply);
     let source = TraceSource::new(machine::live_hour())
+        .with_live_span()
         .with_inventory(inventory.unwrap_or_else(machine::inventory))
         .with_advice(reply);
     let app = App::new(AppConfig {
