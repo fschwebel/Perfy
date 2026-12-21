@@ -2846,7 +2846,15 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
     "Not connected: <page> needs the service" (Now, Measurements, Bottlenecks, Sessions & events, Components,
     Advice), "Connecting to the service" while connecting; Now showed its title only, and the others read "Waiting
     for the connection to the service" or "Loading the advice from the service". The Hardware support summary reads
-    "Not checked now: CPU, GPU, ..." when no component could be checked, not "0 of 8 components supported".
+    "Not checked now: CPU, GPU, ..." when no component could be checked, not "0 of 8 components supported";
+  - a request made while the service is away waits in the session's queue and goes on the next connection, and its
+    answer belongs to that connection: Advice, Compare and Bottlenecks' Explain record the connection an answer came
+    over when they take it (item 527, BC-3431: before, such advice was cleared with "The advice from before the
+    reconnection was cleared; it is loaded again" and asked a second time, and such a comparison read "From before
+    the disconnection"). Tests: `ui_advice`
+    `advice_asked_while_the_service_is_away_is_shown_once_connected_in_both_themes`, `ui_compare`
+    `a_comparison_asked_while_the_service_is_away_has_no_disconnection_note_in_both_themes`, `ui_timeline`
+    `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`.
 - **FormatProfile**: no `perfy-win` API reads the Windows user locale (`GetLocaleInfoEx`). The decimal style is a
   per-user setting (decimal point with U+202F grouping, or decimal comma with space grouping), dates are ISO 8601
   and times 24-hour. The zone (PG-04, `ui::tz::TimeZone::system`) is the zone Windows uses, named by its registry

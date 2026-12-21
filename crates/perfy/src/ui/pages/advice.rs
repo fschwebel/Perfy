@@ -84,10 +84,13 @@ fn safe(text: &str) -> String {
 /// The Advice page's state: the latest answer, the request in flight and the filter.
 #[derive(Debug, Clone, Default)]
 pub struct AdviceState {
-    /// The request in flight and the connection it went over (`Model::connected_at`).
-    pending: Option<(u64, Option<Timestamp>)>,
+    /// The request in flight.
+    pending: Option<u64>,
     pub data: Option<Result<AdviceReply, SourceError>>,
-    /// The connection the answer came over.
+    /// The connection the answer came over (`Model::connected_at` when it was taken). Item 527 (BC-3431): it was the
+    /// connection the request was made on, but the session keeps a request made while the service is away and sends
+    /// it on the next connection: its answer was then taken for one of an earlier connection, cleared with
+    /// [`RECONNECTED`] and asked again.
     answered_on: Option<Option<Timestamp>>,
     /// The section the list shows (its chip); `None`: every section.
     pub section: Option<Section>,
@@ -113,10 +116,16 @@ pub struct AdviceState {
 }
 
 impl AdviceState {
-    /// Takes the answer to the request in flight; other answers are ignored.
-    pub fn accept(&mut self, request: u64, result: Result<AdviceReply, SourceError>) -> bool {
+    /// Takes the answer to the request in flight, which came over `connection` (`Model::connected_at`); other answers
+    /// are ignored.
+    pub fn accept(
+        &mut self,
+        request: u64,
+        result: Result<AdviceReply, SourceError>,
+        connection: Option<Timestamp>,
+    ) -> bool {
         match self.pending {
-            Some((id, on)) if id == request => {
+            Some(id) if id == request => {
                 self.pending = None;
                 let preparing =
                     matches!(&result, Err(e) if e.kind == crate::ui::source::ErrorKind::Preparing);
@@ -125,7 +134,7 @@ impl AdviceState {
                 }
                 self.refresh_at = None;
                 self.data = Some(result);
-                self.answered_on = Some(on);
+                self.answered_on = Some(connection);
                 self.note = None;
                 true
             }
@@ -216,7 +225,7 @@ impl AdviceState {
 /// Asks the collector for the advice (also used by Compare for its anchors).
 pub(crate) fn request(app: &mut App) {
     let id = app.request_id();
-    app.advice.pending = Some((id, app.model.connected_at));
+    app.advice.pending = Some(id);
     app.advice.asked_at = Some((app.clock.now_utc(), std::time::Instant::now()));
     app.send(Command::Advice {
         request: id,
@@ -2540,13 +2549,13 @@ mod tests {
     #[test]
     fn only_the_answer_to_the_request_in_flight_is_taken() {
         let mut s = AdviceState {
-            pending: Some((7, None)),
+            pending: Some(7),
             ..AdviceState::default()
         };
         let err = || Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x"));
-        assert!(!s.accept(6, err()));
+        assert!(!s.accept(6, err(), None));
         assert!(s.data.is_none());
-        assert!(s.accept(7, err()));
+        assert!(s.accept(7, err(), None));
         assert!(!s.is_pending());
     }
 
@@ -2669,9 +2678,9 @@ mod tests {
         let now = Timestamp::from_secs(10_000);
         let mut s = AdviceState::default();
         assert!(s.needs_request(now, false));
-        s.pending = Some((1, None));
+        s.pending = Some(1);
         assert!(!s.needs_request(now, true), "one request at a time");
-        assert!(s.accept(1, Ok(reply(10_000 - 601))));
+        assert!(s.accept(1, Ok(reply(10_000 - 601)), None));
         assert!(s.needs_request(now, true));
         assert!(
             !s.needs_request(now, false),
@@ -2700,24 +2709,25 @@ mod tests {
         let mut s = AdviceState {
             data: Some(Ok(reply(9_000))),
             refresh_at: Some(asked),
-            pending: Some((1, None)),
+            pending: Some(1),
             ..AdviceState::default()
         };
-        assert!(s.accept(1, preparing()));
+        assert!(s.accept(1, preparing(), None));
         assert!(matches!(s.data, Some(Ok(_))), "the old answer stays");
         assert_eq!(s.refresh_at, Some(asked), "the time to ask for again");
         let later = Timestamp::from_secs(10_000 + 4);
         assert!(s.needs_request(later, false), "asked again");
-        s.pending = Some((2, None));
-        assert!(s.accept(2, Ok(reply(10_000))));
+        s.pending = Some(2);
+        assert!(s.accept(2, Ok(reply(10_000)), None));
         assert_eq!(s.refresh_at, None);
         assert_eq!(s.current_reply(None).map(|r| r.at), Some(asked));
         // An error ends the refresh too: the page shows it.
         s.refresh_at = Some(asked);
-        s.pending = Some((3, None));
+        s.pending = Some(3);
         assert!(s.accept(
             3,
-            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x"))
+            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x")),
+            None
         ));
         assert_eq!(s.refresh_at, None);
     }
@@ -2727,17 +2737,37 @@ mod tests {
     fn an_answer_of_an_earlier_connection_is_dropped() {
         let first = Some(Timestamp::from_secs(100));
         let mut s = AdviceState {
-            pending: Some((1, first)),
+            pending: Some(1),
             ..AdviceState::default()
         };
         assert!(s.accept(
             1,
-            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x"))
+            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x")),
+            first
         ));
         assert!(!s.drop_if_reconnected(first));
         assert!(!s.drop_if_reconnected(None), "not connected: kept");
         assert!(s.drop_if_reconnected(Some(Timestamp::from_secs(200))));
         assert!(s.data.is_none());
         assert_eq!(s.note, Some(RECONNECTED));
+    }
+
+    /// Item 527 (BC-3431): an answer belongs to the connection it came over, whatever the connection the request was
+    /// made on: a request made while the service was away, which the session sends on the next connection, gives an
+    /// answer of that connection, neither dropped nor asked again there.
+    #[test]
+    fn an_answer_belongs_to_the_connection_it_came_over() {
+        let now = Timestamp::from_secs(10_000);
+        let on = Some(Timestamp::from_secs(100));
+        let mut s = AdviceState::default();
+        // Made while the service was away.
+        assert!(s.needs_request(now, true));
+        s.pending = Some(1);
+        s.asked_at = Some((now, std::time::Instant::now()));
+        assert!(s.accept(1, Ok(reply(10_000)), on));
+        assert_eq!(s.current_reply(on).map(|r| r.at), Some(now));
+        assert!(!s.background_due(now, on), "not asked again");
+        assert!(!s.drop_if_reconnected(on), "kept");
+        assert_eq!(s.note, None);
     }
 }

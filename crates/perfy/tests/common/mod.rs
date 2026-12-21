@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod away;
 pub mod docs;
 pub mod hostile;
 pub mod layout;

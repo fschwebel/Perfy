@@ -798,10 +798,11 @@ impl App {
                     }
                 }
                 Some(Event::Advice { request, result }) => {
-                    self.advice.accept(request, result);
+                    self.advice.accept(request, result, self.model.connected_at);
                 }
                 Some(Event::Compare { request, result }) => {
-                    self.compare.accept(request, result);
+                    self.compare
+                        .accept(request, result, self.model.connected_at);
                 }
                 Some(Event::Timeline { request, result }) => {
                     // Item 297: one cache for Bottlenecks and Measurements' lanes item.

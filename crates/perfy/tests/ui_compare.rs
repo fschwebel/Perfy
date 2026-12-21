@@ -1045,3 +1045,33 @@ fn an_annotation_anchor_reads_as_a_note_in_both_themes() {
         assert!(texts.iter().all(|t| !t.contains("Annotation")), "{texts:?}");
     }
 }
+
+/// Item 527 (BC-3431): a comparison asked while the service is away waits in the session's queue and goes on the next
+/// connection: its result is shown without "From before the disconnection", and asked once. Before, the request was
+/// recorded on no connection and its result taken for one of an earlier connection. Two periods, as without advice,
+/// so that the choices stay those of the request. In both themes.
+#[test]
+fn a_comparison_asked_while_the_service_is_away_has_no_disconnection_note_in_both_themes() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for look in [DARK, LIGHT] {
+        let away =
+            away::Away::gone_from_the_start(trace_source().with_comparison(docs::comparison()));
+        let (gone, asked) = (
+            std::sync::Arc::clone(&away.gone),
+            std::sync::Arc::clone(&away.compare),
+        );
+        let mut h = source_harness(away, look);
+        open(&mut h, "Compare");
+        compare(&mut h);
+        assert_eq!(asked.load(SeqCst), 0, "kept by the session");
+        gone.store(false, SeqCst);
+        h.get_by_label("Reconnect now").click();
+        h.run_steps(6);
+        assert_eq!(asked.load(SeqCst), 1, "{look:?}: asked once");
+        assert!(
+            !has_value(&h, "Result note"),
+            "{}",
+            value_of(&h, "Result note")
+        );
+    }
+}

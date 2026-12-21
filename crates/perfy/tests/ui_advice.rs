@@ -1835,3 +1835,32 @@ fn the_inputs_count_every_input_and_read_their_times_locally_in_both_themes() {
         );
     }
 }
+
+/// Item 527 (BC-3431): the advice asked while the service is away waits in the session's queue and goes on the next
+/// connection: once answered it is shown, without the note of an answer cleared after a reconnection, and asked once.
+/// Before, the request was recorded on no connection and its answer taken for one of an earlier connection: cleared
+/// with that note, and asked a second time. In both themes.
+#[test]
+fn advice_asked_while_the_service_is_away_is_shown_once_connected_in_both_themes() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for look in [DARK, LIGHT] {
+        let away = away::Away::gone_from_the_start(trace_source().with_advice(docs::advice()));
+        let (gone, asked) = (
+            std::sync::Arc::clone(&away.gone),
+            std::sync::Arc::clone(&away.advice),
+        );
+        let mut h = source_harness(away, look);
+        open(&mut h, "Advice");
+        assert_eq!(asked.load(SeqCst), 0, "kept by the session");
+        gone.store(false, SeqCst);
+        h.get_by_label("Reconnect now").click();
+        h.run_steps(6);
+        assert_eq!(asked.load(SeqCst), 1, "{look:?}: asked once");
+        assert!(
+            !has_value(&h, "Advice note"),
+            "{}",
+            value_of(&h, "Advice note")
+        );
+        assert_eq!(value_of(&h, "Advice count"), "5 to act on");
+    }
+}

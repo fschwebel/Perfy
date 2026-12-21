@@ -339,7 +339,9 @@ pub struct Choices {
 pub struct Sent {
     pub choices: Choices,
     pub query: CompareRequest,
-    /// When the connection the request went over was established (`Model::connected_at`).
+    /// When the connection the request went over was established (`Model::connected_at`), and once answered the one
+    /// its answer came over. Item 527 (BC-3431): the session keeps a request made while the service is away and sends
+    /// it on the next connection; recorded on no connection, its result read "From before the disconnection".
     pub connected_at: Option<Timestamp>,
 }
 
@@ -449,12 +451,21 @@ fn parse_local(text: &str, zone: &TimeZone) -> Result<Timestamp, String> {
 }
 
 impl CompareState {
-    /// Takes the answer to the request in flight; other answers are ignored.
-    pub fn accept(&mut self, request: u64, result: Result<CompareReply, SourceError>) -> bool {
+    /// Takes the answer to the request in flight, which came over `connection` (`Model::connected_at`); other answers
+    /// are ignored.
+    pub fn accept(
+        &mut self,
+        request: u64,
+        result: Result<CompareReply, SourceError>,
+        connection: Option<Timestamp>,
+    ) -> bool {
         match self.pending.take() {
             Some((id, sent)) if id == request => {
                 self.data = Some(result);
-                self.answered = Some(sent);
+                self.answered = Some(Sent {
+                    connected_at: connection,
+                    ..sent
+                });
                 true
             }
             other => {
@@ -1697,16 +1708,18 @@ mod tests {
         let cx = cx(&[], &zone, 10 * DAY);
         let mut s = CompareState::default();
         s.pending = Some((7, sent(&s, &cx, 100)));
+        let connected = Some(Timestamp::from_secs(100));
         // Another request's answer is ignored.
         assert!(!s.accept(
             8,
-            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x"))
+            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x")),
+            connected
         ));
         assert!(s.accept(
             7,
-            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x"))
+            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x")),
+            connected
         ));
-        let connected = Some(Timestamp::from_secs(100));
         assert!(s.result_notes(&cx, connected).is_empty());
         s.side = 3;
         assert_eq!(s.result_notes(&cx, connected), vec![PREVIOUS_CHOICES]);
@@ -1726,6 +1739,32 @@ mod tests {
             vec![BEFORE_DISCONNECTION]
         );
         assert_eq!(s.result_notes(&cx, None), vec![BEFORE_DISCONNECTION]);
+    }
+
+    /// Item 527 (BC-3431): a result belongs to the connection its answer came over, whatever the connection the
+    /// request was made on: a request made while the service was away, which the session sends on the next
+    /// connection, gives a result of that connection, without "From before the disconnection".
+    #[test]
+    fn a_result_belongs_to_the_connection_its_answer_came_over() {
+        let zone = utc();
+        let cx = cx(&[], &zone, 10 * DAY);
+        let mut s = CompareState::default();
+        let made = Sent {
+            connected_at: None,
+            ..sent(&s, &cx, 100)
+        };
+        s.pending = Some((7, made));
+        let connected = Some(Timestamp::from_secs(300));
+        assert!(s.accept(
+            7,
+            Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x")),
+            connected
+        ));
+        assert!(
+            s.result_notes(&cx, connected).is_empty(),
+            "{:?}",
+            s.result_notes(&cx, connected)
+        );
     }
 
     /// UIR-32, UIF-41: U+2212 for negatives, "+" for a positive change, and the change as a share of A.
