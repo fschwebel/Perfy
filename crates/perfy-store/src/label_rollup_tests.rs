@@ -406,7 +406,9 @@ fn arbitrary_bytes_never_panic_the_decoder() {
         let len = rng.below(128) as usize;
         let mut data = rng.bytes(len);
         if let Some(first) = data.first_mut() {
-            *first = if rng.chance(0.5) { VERSION } else { VERSION_1 };
+            // Any version the decoder accepts, from its range, so that a version added later is drawn too (BC-3428).
+            let versions: Vec<u8> = (VERSION_1..=VERSION).collect();
+            *first = versions[rng.below(versions.len() as u64) as usize];
         }
         if let Some(level) = data.get_mut(1) {
             *level = if rng.chance(0.5) { 60 } else { 0x90 };

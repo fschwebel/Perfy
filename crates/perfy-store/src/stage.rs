@@ -651,6 +651,7 @@ mod tests {
         ));
     }
 
+    /// Arbitrary payloads under every accepted format version (item 526: only [`VERSION`] before, BC-3428).
     #[test]
     fn arbitrary_payloads_never_panic() {
         check("stage-arbitrary-payload", 100_000, |rng, _| {
@@ -662,64 +663,106 @@ mod tests {
                     *b %= 8;
                 }
             }
-            let _ = decode_stage(&sealed(&payload));
+            let version = ACCEPTED_VERSIONS[rng.below(ACCEPTED_VERSIONS.len() as u64) as usize];
+            let _ = decode_stage(&envelope::seal(BlobKind::Stage, version, 0, &payload));
             Ok(())
         });
     }
 
-    /// Valid stage payloads to mutate (format version 2), from random groups.
-    fn stage_pool() -> Vec<Vec<u8>> {
+    /// Valid stage payloads to mutate, from random groups, each with the format version [`encode_stage`] wrote for
+    /// it: [`VERSION`], or [`RENDER_VERSION`] for a blob with a process row in a RENDER run.
+    fn stage_pool() -> Vec<(u8, Vec<u8>)> {
         let mut rng = Rng::new(0x5634_f14a);
         (0..64)
             .filter_map(|_| {
                 let blob = encode_stage(&random_groups(&mut rng)).ok()?;
                 let opened = envelope::open(&blob, BlobKind::Stage, &ACCEPTED_VERSIONS).ok()?;
-                Some(opened.payload.to_vec())
+                Some((opened.version, opened.payload.to_vec()))
             })
             .collect()
     }
 
-    /// Mutates valid stage blobs `cases` times ([`crate::procs::tests::mutate`]: extreme varints included);
-    /// returns the decoded and refused counts. A panic fails the case with its replay seed.
-    fn stage_campaign(name: &str, cases: u64) -> (u64, u64) {
+    /// What a mutation campaign did, per accepted format version (in the order of [`ACCEPTED_VERSIONS`]): the blobs
+    /// decoded and those refused.
+    #[derive(Debug, Default)]
+    struct Outcomes {
+        decoded: [u64; ACCEPTED_VERSIONS.len()],
+        refused: [u64; ACCEPTED_VERSIONS.len()],
+    }
+
+    impl Outcomes {
+        fn decoded(&self) -> u64 {
+            self.decoded.iter().sum()
+        }
+
+        fn refused(&self) -> u64 {
+            self.refused.iter().sum()
+        }
+    }
+
+    /// Mutates valid stage blobs `cases` times ([`crate::procs::tests::mutate`]: extreme varints included), each
+    /// read at the version it was written at, or for a tenth at any accepted version (an older one has no process
+    /// sections, or no GPU values and foreground; an earlier one than written refuses the newer presence bits).
+    /// A panic fails the case with its replay seed.
+    fn stage_campaign(name: &str, cases: u64) -> Outcomes {
         let pool = stage_pool();
-        let (mut decoded, mut refused) = (0u64, 0u64);
+        let mut outcomes = Outcomes::default();
         check(name, cases, |rng, _| {
-            let payload = &pool[rng.below(pool.len() as u64) as usize];
-            // A tenth read as an older version (no process sections, or no GPU values and foreground).
-            let version = if rng.chance(0.1) {
-                ACCEPTED_VERSIONS[rng.below(2) as usize]
+            let (written, payload) = &pool[rng.below(pool.len() as u64) as usize];
+            // Drawn from the list by its length, so that a version added later is drawn too (item 526: versions 2
+            // and 4 were never drawn, BC-3428).
+            let at = if rng.chance(0.1) {
+                rng.below(ACCEPTED_VERSIONS.len() as u64) as usize
             } else {
-                VERSION
+                ACCEPTED_VERSIONS
+                    .iter()
+                    .position(|v| v == written)
+                    .ok_or_else(|| format!("the pool wrote version {written}"))?
             };
             let mutated = crate::procs::tests::mutate(rng, payload);
-            let blob = envelope::seal(BlobKind::Stage, version, 0, &mutated);
+            let blob = envelope::seal(BlobKind::Stage, ACCEPTED_VERSIONS[at], 0, &mutated);
             match std::panic::catch_unwind(|| decode_stage(&blob)) {
-                Ok(Ok(_)) => decoded += 1,
-                Ok(Err(_)) => refused += 1,
+                Ok(Ok(_)) => outcomes.decoded[at] += 1,
+                Ok(Err(_)) => outcomes.refused[at] += 1,
                 Err(_) => return Err("the decoder panicked".to_owned()),
             }
             Ok(())
         });
-        (decoded, refused)
+        outcomes
     }
 
     /// SG4-F14: mutated valid stage blobs never make the decoder panic; the guard keeps the campaign from
-    /// holding vacuously.
+    /// holding vacuously, and from leaving out a format version: each accepted one reads blobs, and the versions
+    /// [`encode_stage`] writes, the RENDER one included, decode some of them.
     #[test]
     fn mutated_blobs_never_panic() {
-        let (decoded, refused) = stage_campaign("stage-mutation", 100_000);
+        let outcomes = stage_campaign("stage-mutation", 100_000);
         // BC-3412: one replayed case is decoded or refused once.
         if perfy_testkit::prop::whole_campaigns() {
+            let (decoded, refused) = (outcomes.decoded(), outcomes.refused());
             assert!(decoded > 1_000, "{decoded} decoded");
             assert!(refused > 10_000, "{refused} refused");
+            let read = |at: usize| outcomes.decoded[at] + outcomes.refused[at];
+            let written = |v: u8| {
+                ACCEPTED_VERSIONS
+                    .iter()
+                    .position(|a| *a == v)
+                    .map_or(0, |at| outcomes.decoded[at])
+            };
+            assert!(
+                (0..ACCEPTED_VERSIONS.len()).all(|at| read(at) > 0)
+                    && written(VERSION) > 0
+                    && written(RENDER_VERSION) > 0,
+                "{outcomes:?}"
+            );
         }
     }
 
     #[test]
     fn slow_mutated_blobs_never_panic_in_a_million_cases() {
-        let (decoded, refused) = stage_campaign("stage-mutation-slow", 1_000_000);
+        let outcomes = stage_campaign("stage-mutation-slow", 1_000_000);
         if perfy_testkit::prop::whole_campaigns() {
+            let (decoded, refused) = (outcomes.decoded(), outcomes.refused());
             assert!(decoded > 10_000 && refused > 100_000, "{decoded} {refused}");
         }
     }

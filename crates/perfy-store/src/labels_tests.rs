@@ -257,12 +257,10 @@ fn arbitrary_bytes_never_panic_the_decoders() {
         if rng.chance(0.5)
             && let Some(first) = data.first_mut()
         {
-            *first = match rng.below(4) {
-                0 => VERSION,
-                1 => MEANS_VERSION,
-                2 => GAME_VERSION,
-                _ => SUMMARY_VERSION,
-            };
+            // Any version the summary decoder accepts, from its range, so that a version added later is drawn too
+            // (BC-3428).
+            let versions: Vec<u8> = (VERSION..=SUMMARY_VERSION).collect();
+            *first = versions[rng.below(versions.len() as u64) as usize];
         }
         let _ = decode_top(&data);
         let mut row = session(0, 1);

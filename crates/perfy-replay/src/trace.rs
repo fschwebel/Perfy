@@ -836,7 +836,7 @@ impl<R: Read> TraceReader<R> {
         &self.header
     }
 
-    /// The format version of the input (1 to 5).
+    /// The format version of the input ([`OLDEST_VERSION`] to [`FORMAT_VERSION`]).
     pub fn version(&self) -> u16 {
         self.version
     }
