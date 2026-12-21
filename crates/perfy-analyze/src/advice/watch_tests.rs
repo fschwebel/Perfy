@@ -1746,6 +1746,286 @@ fn slow_d3_and_the_stability_watch_stay_fast_over_10000_change_events() {
     }
 }
 
+/// Item 100: the start of the stability watch as [`watch_start`] found it before item 100: at each candidate time,
+/// newest first, the module lists built anew ([`Family::devices`]) and every pair looked at for every field. The
+/// reference of the differential test below; the family's own reading is compared with the one it replaced in
+/// `devices_tests.rs`.
+fn reference_watch_start(
+    current: Option<&Snapshot>,
+    changes: &[ChangeEvent],
+) -> Option<WatchStart> {
+    const FIELDS: [&str; 3] = ["configured_speed", "configured_voltage", "part_number"];
+    let modules = Family::new("memory", current, changes);
+    let candidates: BTreeSet<Timestamp> = changes
+        .iter()
+        .filter(|c| {
+            starts_watch(c)
+                || modules
+                    .field_of(&c.key)
+                    .is_some_and(|f| f == "locator" || f == "bank")
+        })
+        .map(|c| c.at)
+        .collect();
+    let now = modules.devices(When::Now);
+    let mut times: Vec<Timestamp> = changes
+        .iter()
+        .filter(|c| modules.field_of(&c.key).is_some())
+        .map(|c| c.at)
+        .collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    times.dedup();
+    for t in times {
+        if !candidates.contains(&t) {
+            continue;
+        }
+        let (then, after) = (
+            modules.devices(When::Before(t)),
+            modules.devices(When::After(t)),
+        );
+        let mut found: Option<WatchStart> = None;
+        for p in devices::pairs(&then, &after) {
+            let (Some(b), Some(a)) = (p.before, p.after) else {
+                continue;
+            };
+            for field in FIELDS {
+                let key = modules.key(&a.index, field);
+                let start = if b.index == a.index {
+                    modules
+                        .changes_at(&key, t)
+                        .iter()
+                        .find(|c| starts_watch(c))
+                        .map(|c| (change_evidence(c), c.new.clone()))
+                } else {
+                    let old = modules.value(&b.index, field, When::Before(t));
+                    let new = modules.value(&a.index, field, When::After(t));
+                    let synthetic = ChangeEvent {
+                        at: t,
+                        key: key.clone(),
+                        old: old.map(str::to_owned),
+                        new: new.map(str::to_owned),
+                    };
+                    starts_watch(&synthetic).then(|| {
+                        let evidence = Evidence::derived(
+                            &format!(
+                                "change of the memory module {} at {}",
+                                module_name(&modules, a, When::After(t)),
+                                utc_text(t)
+                            ),
+                            format!(
+                                "{} -> {} ({} before, {key} after)",
+                                old.unwrap_or("(absent)"),
+                                new.unwrap_or("(absent)"),
+                                modules.key(&b.index, field)
+                            ),
+                        );
+                        (evidence, synthetic.new)
+                    })
+                };
+                let Some((evidence, new)) = start else {
+                    continue;
+                };
+                if found.as_ref().is_some_and(|f| f.key <= key) {
+                    continue;
+                }
+                let index_now = devices::pairs(&after, &now)
+                    .iter()
+                    .find(|p| p.before.is_some_and(|x| x.index == a.index))
+                    .and_then(|p| p.after)
+                    .map(|n| n.index.clone());
+                found = Some(WatchStart {
+                    at: t,
+                    evidence,
+                    key,
+                    new,
+                    index_now,
+                    field: field.to_owned(),
+                });
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// What a start of the watch says: its time, evidence, key, value set, index now and field.
+type StartView = (
+    Timestamp,
+    Evidence,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn start_view(start: Option<WatchStart>) -> Option<StartView> {
+    start.map(|s| (s.at, s.evidence, s.key, s.new, s.index_now, s.field))
+}
+
+/// Item 100 (N4-DSR-D-02): on random memory histories (`devices_tests.rs`: slot labels read again or not, modules
+/// that move, placeholders, ties, repeated events, events after now), the watch starts at the change where the reading
+/// it replaced started it, with the same evidence, key, value, index now and field, or at none where it found none;
+/// modules that moved and a change at its own index both start it in these histories (checked on the whole campaign
+/// only: one replayed case starts it once at most, BC-3412).
+#[test]
+fn the_watch_starts_where_the_reference_starts_it_on_random_histories() {
+    let (mut moved, mut own) = (0, 0);
+    perfy_testkit::check("watch-start-differential", 2_000, |rng, _| {
+        let (now, changes) = crate::advice::devices::tests::random_history(rng, "memory");
+        let want = start_view(reference_watch_start(Some(&now), &changes));
+        let got = start_view(watch_start(Some(&now), &changes));
+        match &want {
+            Some((_, e, ..)) if matches!(e.source, Source::Derived(_)) => moved += 1,
+            Some(_) => own += 1,
+            None => {}
+        }
+        if got != want {
+            return Err(format!("{got:?}, expected {want:?}"));
+        }
+        Ok(())
+    });
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(moved > 0 && own > 0, "moved {moved}, own {own}");
+    }
+}
+
+/// Item 100 (N4-DSR-D-02): change events in one evaluation at most, the store's cap of event rows
+/// (`perfy_store::event::MAX_EVENT_ROWS`).
+const EVENT_CAP: i64 = 50_000;
+
+/// Item 100: devices of one model in the bench (a rig of 16 cards, a board with 16 memory slots).
+const BENCH_DEVICES: i64 = 16;
+
+/// Item 100: [`EVENT_CAP`] changes of `<family>.<i>.<field>`, ten minutes apart (the 400 days of changes that the
+/// collector passes hold them), device by device in turn: each device's value is not read in one snapshot of two
+/// (`absent`, then `value` again), and the last change of each device writes `value`, its value now.
+fn flaps(
+    family: &str,
+    field: &str,
+    absent: Option<&str>,
+    value: impl Fn(i64) -> String,
+) -> Vec<ChangeEvent> {
+    (0..EVENT_CAP)
+        .map(|n| {
+            let (device, turn) = (n % BENCH_DEVICES, n / BENCH_DEVICES);
+            let set = Some(value(device));
+            let unset = absent.map(str::to_owned);
+            let (old, new) = if turn % 2 == 0 {
+                (unset, set)
+            } else {
+                (set, unset)
+            };
+            ChangeEvent {
+                at: Timestamp::from_secs(NOW - (EVENT_CAP - n) * 600),
+                key: format!("{family}.{device}.{field}"),
+                old,
+                new,
+            }
+        })
+        .collect()
+}
+
+/// Item 100 (N4-DSR-D-02, delta review D): D3 and the stability watch at the store's cap of change events, with
+/// 16 discrete GPUs of one model whose Resizable BAR state is not known in one snapshot of two, and 16 memory modules
+/// whose slot label is not read in one snapshot of two, so that every change time is one the watch pairs and none
+/// starts it. Prints the time of each of three runs (`cargo nextest run -p perfy-analyze --profile slow -E
+/// 'test(slow_bench_d3)' --no-capture`); asserts the results (D3 cites each GPU's latest change by its key, time and
+/// values; the watch starts at no time) and that the fastest run of each check takes under 2 s. On the commit before
+/// item 100 the fastest of three runs took 17.6 to 29.3 s for D3 and 2.9 to 5.3 s for the watch, by build profile
+/// and the PC's load, and single runs up to 37 s (overhead.md §8.8).
+#[test]
+fn slow_bench_d3_and_the_stability_watch_at_the_event_cap() {
+    use std::time::{Duration, Instant};
+    let mut gpu_items: Vec<(String, String)> = Vec::new();
+    let mut module_items: Vec<(String, String)> = Vec::new();
+    for i in 0..BENCH_DEVICES {
+        for (field, value) in [
+            ("bar_max", "16 GiB"),
+            ("device", "1002:7550"),
+            ("kind", "discrete"),
+            ("name", "AMD Radeon RX 9070"),
+            ("resizable_bar", "on"),
+            ("vram", "16188.5 MiB"),
+        ] {
+            gpu_items.push((format!("gpu.{i}.{field}"), value.to_owned()));
+        }
+        for (field, value) in [
+            ("locator", format!("DIMM{i}")),
+            ("bank", format!("P0 CHANNEL {i}")),
+            ("part_number", "KF560C36-16".to_owned()),
+            ("manufacturer", "Kingston".to_owned()),
+            ("size", "16 GiB".to_owned()),
+            ("type", "DDR5".to_owned()),
+            ("speed", "6000 MT/s".to_owned()),
+            ("configured_speed", "6000 MT/s".to_owned()),
+            ("configured_voltage", "1.35 V".to_owned()),
+        ] {
+            module_items.push((format!("memory.{i}.{field}"), value));
+        }
+    }
+    fn pairs(items: &[(String, String)]) -> Vec<(&str, &str)> {
+        items
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+    let gpus = snap(&pairs(&gpu_items));
+    let modules = snap(&pairs(&module_items));
+    let bar = flaps("gpu", "resizable_bar", Some("unknown"), |_| "on".to_owned());
+    let slots = flaps("memory", "locator", None, |i| format!("DIMM{i}"));
+    // What D3 cites: each GPU's latest change, the last of the history's turns (event 49 984 + d of GPU d).
+    let mut latest: Vec<(String, Timestamp, String)> = (0..BENCH_DEVICES)
+        .map(|d| {
+            (
+                format!("gpu.{d}.resizable_bar"),
+                Timestamp::from_secs(NOW - (BENCH_DEVICES - d) * 600),
+                "unknown -> on".to_owned(),
+            )
+        })
+        .collect();
+    latest.sort();
+    let (mut d3_best, mut watch_best) = (Duration::MAX, Duration::MAX);
+    for run in 1..=3 {
+        let started = Instant::now();
+        let item = crate::advice::rules::d3(crate::advice::rules::Inv(Some(&gpus)), &bar);
+        let d3_time = started.elapsed();
+        let started = Instant::now();
+        let watch = stability_watch(
+            Some(&modules),
+            &slots,
+            Some(&quiet()),
+            Timestamp::from_secs(NOW),
+        );
+        let watch_time = started.elapsed();
+        eprintln!(
+            "run {run}: D3 over {EVENT_CAP} events of {BENCH_DEVICES} GPUs {d3_time:?}; the stability watch over \
+             {EVENT_CAP} events of {BENCH_DEVICES} modules {watch_time:?}"
+        );
+        (d3_best, watch_best) = (d3_best.min(d3_time), watch_best.min(watch_time));
+        let mut cited: Vec<(String, Timestamp, String)> = item
+            .evidence
+            .iter()
+            .filter_map(|e| match &e.source {
+                Source::Change { key, at } => Some((key.clone(), *at, e.value.clone())),
+                _ => None,
+            })
+            .collect();
+        cited.sort();
+        assert_eq!(
+            (item.state, cited, watch.is_none()),
+            (State::Ok, latest.clone(), true),
+            "{:?}",
+            item.evidence
+        );
+    }
+    let bound = Duration::from_secs(2);
+    assert!(
+        d3_best < bound && watch_best < bound,
+        "D3 {d3_best:?}, the watch {watch_best:?}"
+    );
+}
+
 /// #85: a module that moved to index 0 when the module before it was removed is compared by its slot: its speed rose
 /// from 6000 to 6200 MT/s although the speed at index 0 fell, so the time of the slot label change starts the watch.
 #[test]

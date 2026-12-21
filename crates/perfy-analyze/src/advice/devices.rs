@@ -20,11 +20,18 @@
 //! another kit). A module's part number or manufacturer that reads a firmware placeholder ("Unknown",
 //! [`PLACEHOLDERS`]) is not read: it names nothing and keeps no two modules apart (N4-AFX-01, N4-AFX-02). A device
 //! without a partner is gone or new: it is not compared, and never read as "off".
+//!
+//! Cost (N4-DSR-D-02): the checks pair the devices at many change times (the collector passes up to the store's cap
+//! of 50 000 change events). [`Family::newest_first`] builds each time's device lists once, from those of the time
+//! it visited before (only a device with a change in between is built again), and [`Family::changes_by_device`]
+//! pairs each change time once for every device, where D3 paired the lists of every change again for each GPU.
 
 use super::inputs::ChangeEvent;
 use perfy_model::inventory::Snapshot;
 use perfy_model::time::Timestamp;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 /// One device of a family at one time: its index segment as written, its identity, if it has one, and the fields
 /// of [`pairing_fields`] that have a value then (what [`pairs`] compares).
@@ -198,8 +205,14 @@ pub(crate) fn identity<'v>(
 ///    ([`differ_in_hardware`]). Without a part number on both sides, two modules of one index in other slots are not
 ///    paired: they may be two kits (N4-DSR-D-01, BC-04).
 ///
-/// The pairs follow `before`'s order; the devices new in `after` come last, in its order.
-pub(crate) fn pairs<'d>(before: &'d [Device], after: &'d [Device]) -> Vec<Pair<'d>> {
+/// The pairs follow `before`'s order; the devices new in `after` come last, in its order. Either list holds devices
+/// or references to them ([`Family::newest_first`] gives references).
+pub(crate) fn pairs<'d, B: Borrow<Device>, A: Borrow<Device>>(
+    before: &'d [B],
+    after: &'d [A],
+) -> Vec<Pair<'d>> {
+    let before: Vec<&'d Device> = before.iter().map(Borrow::borrow).collect();
+    let after: Vec<&'d Device> = after.iter().map(Borrow::borrow).collect();
     let mut partner: Vec<Option<&'d Device>> = vec![None; before.len()];
     let mut taken = vec![false; after.len()];
     let same_identity = |b: &Device, a: &Device| match (&b.id, &a.id) {
@@ -207,11 +220,17 @@ pub(crate) fn pairs<'d>(before: &'d [Device], after: &'d [Device]) -> Vec<Pair<'
         (None, None) => a.index == b.index,
         _ => false,
     };
-    pass(before, after, &mut partner, &mut taken, same_identity);
-    pass(before, after, &mut partner, &mut taken, same_identity_read);
+    pass(&before, &after, &mut partner, &mut taken, same_identity);
+    pass(
+        &before,
+        &after,
+        &mut partner,
+        &mut taken,
+        same_identity_read,
+    );
     let left = partner.iter().filter(|p| p.is_none()).count();
     if left > 0 && left == taken.iter().filter(|t| !**t).count() {
-        pass(before, after, &mut partner, &mut taken, |b, a| {
+        pass(&before, &after, &mut partner, &mut taken, |b, a| {
             a.index == b.index
                 && (named_alike(b, a) || unnamed(b) || unnamed(a))
                 && !differ_in_hardware(b, a)
@@ -221,7 +240,7 @@ pub(crate) fn pairs<'d>(before: &'d [Device], after: &'d [Device]) -> Vec<Pair<'
         .iter()
         .zip(&partner)
         .map(|(b, a)| Pair {
-            before: Some(b),
+            before: Some(*b),
             after: *a,
         })
         .collect();
@@ -232,7 +251,7 @@ pub(crate) fn pairs<'d>(before: &'d [Device], after: &'d [Device]) -> Vec<Pair<'
             .filter(|(_, t)| !**t)
             .map(|(a, _)| Pair {
                 before: None,
-                after: Some(a),
+                after: Some(*a),
             }),
     );
     out
@@ -241,8 +260,8 @@ pub(crate) fn pairs<'d>(before: &'d [Device], after: &'d [Device]) -> Vec<Pair<'
 /// One pass of [`pairs`]: each device of `before` without a partner takes the first device of `after` not taken yet
 /// that `same` accepts.
 fn pass<'d>(
-    before: &'d [Device],
-    after: &'d [Device],
+    before: &[&'d Device],
+    after: &[&'d Device],
     partner: &mut [Option<&'d Device>],
     taken: &mut [bool],
     same: impl Fn(&Device, &Device) -> bool,
@@ -254,7 +273,7 @@ fn pass<'d>(
         for (a, t) in after.iter().zip(taken.iter_mut()) {
             if !*t && same(b, a) {
                 *t = true;
-                *p = Some(a);
+                *p = Some(*a);
                 break;
             }
         }
@@ -330,17 +349,61 @@ fn index_order(index: &str) -> (usize, &str) {
     (index.len(), index)
 }
 
+/// One key of a family: its change events, by time, then old value, then new value (N4-ANL-05: a value is found by a
+/// binary search among its own key's events, not by a scan of every event of the family), and its value in the
+/// current snapshot.
+#[derive(Default)]
+struct Track<'a> {
+    events: Vec<&'a ChangeEvent>,
+    now: Option<&'a str>,
+}
+
+impl<'a> Track<'a> {
+    /// The events at `t`, by old value, then new value.
+    fn at(&self, t: Timestamp) -> &[&'a ChangeEvent] {
+        let (start, end) = (
+            self.events.partition_point(|c| c.at < t),
+            self.events.partition_point(|c| c.at <= t),
+        );
+        self.events.get(start..end).unwrap_or_default()
+    }
+
+    /// The value at `when` ([`Family::value`]).
+    fn value(&self, when: When) -> Option<&'a str> {
+        // The old value of the earliest event from position `i` on (by time, then old value); none: the value now.
+        let old_from = |i: usize| {
+            self.events
+                .get(i)
+                .copied()
+                .map_or(self.now, |c| c.old.as_deref())
+        };
+        match when {
+            When::Now => self.now,
+            When::Before(t) => old_from(self.events.partition_point(|c| c.at < t)),
+            When::After(t) => match self.at(t).iter().copied().min_by(|a, b| a.new.cmp(&b.new)) {
+                Some(c) => c.new.as_deref(),
+                None => old_from(self.events.partition_point(|c| c.at <= t)),
+            },
+        }
+    }
+}
+
+/// One index of a family, with its keys by field.
+struct Slot<'a> {
+    index: &'a str,
+    tracks: BTreeMap<&'a str, Track<'a>>,
+}
+
 /// The history of one family: the current snapshot and the family's change events, with the values of its keys at
 /// any time.
 pub(crate) struct Family<'a> {
     family: &'static str,
-    current: Option<&'a Snapshot>,
+    /// The family's change events, in the order given.
     changes: Vec<&'a ChangeEvent>,
-    /// The family's change events per key, by time, then old value, then new value (N4-ANL-05): a value is found by
-    /// a binary search among its own key's events, not by a scan of every event of the family.
-    by_key: BTreeMap<&'a str, Vec<&'a ChangeEvent>>,
-    /// The fields of each index, from the snapshot and the change events, in numeric index order.
-    fields: BTreeMap<(usize, String), BTreeSet<String>>,
+    /// Every index with a key of the family in the snapshot or in a change event, in numeric index order.
+    slots: Vec<Slot<'a>>,
+    /// Each change time of the family with each slot that has a change then, newest first, once.
+    touched: Vec<(Timestamp, usize)>,
 }
 
 impl<'a> Family<'a> {
@@ -349,43 +412,57 @@ impl<'a> Family<'a> {
         current: Option<&'a Snapshot>,
         changes: &'a [ChangeEvent],
     ) -> Family<'a> {
-        let changes: Vec<&ChangeEvent> = changes
+        let changes: Vec<&'a ChangeEvent> = changes
             .iter()
             .filter(|c| split(family, &c.key).is_some())
             .collect();
-        let mut by_key: BTreeMap<&'a str, Vec<&'a ChangeEvent>> = BTreeMap::new();
-        for c in &changes {
-            by_key.entry(c.key.as_str()).or_default().push(*c);
-        }
-        for events in by_key.values_mut() {
-            events.sort_by(|a, b| {
-                a.at.cmp(&b.at)
-                    .then_with(|| a.old.cmp(&b.old))
-                    .then_with(|| a.new.cmp(&b.new))
-            });
-        }
-        let mut fields: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
-        let keys = current
-            .map(|s| s.items().iter().map(|i| i.key.as_str()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        for key in keys
-            .into_iter()
-            .chain(changes.iter().map(|c| c.key.as_str()))
-        {
-            if let Some((index, field)) = split(family, key) {
-                let (len, text) = index_order(index);
-                fields
-                    .entry((len, text.to_owned()))
+        let mut keys: BTreeMap<(usize, &'a str), BTreeMap<&'a str, Track<'a>>> = BTreeMap::new();
+        for item in current.map_or(&[][..], Snapshot::items) {
+            if let Some((index, field)) = split(family, &item.key) {
+                keys.entry(index_order(index))
                     .or_default()
-                    .insert(field.to_owned());
+                    .entry(field)
+                    .or_default()
+                    .now = Some(item.value.as_str());
             }
         }
+        for &c in &changes {
+            if let Some((index, field)) = split(family, &c.key) {
+                keys.entry(index_order(index))
+                    .or_default()
+                    .entry(field)
+                    .or_default()
+                    .events
+                    .push(c);
+            }
+        }
+        let slots: Vec<Slot<'a>> = keys
+            .into_iter()
+            .map(|((_, index), mut tracks)| {
+                for track in tracks.values_mut() {
+                    track.events.sort_by(|a, b| {
+                        a.at.cmp(&b.at)
+                            .then_with(|| a.old.cmp(&b.old))
+                            .then_with(|| a.new.cmp(&b.new))
+                    });
+                }
+                Slot { index, tracks }
+            })
+            .collect();
+        let mut touched: Vec<(Timestamp, usize)> = changes
+            .iter()
+            .filter_map(|c| {
+                let (index, _) = split(family, &c.key)?;
+                Some((c.at, slot_of(&slots, index)?))
+            })
+            .collect();
+        touched.sort_unstable_by(|a, b| b.cmp(a));
+        touched.dedup();
         Family {
             family,
-            current,
             changes,
-            by_key,
-            fields,
+            slots,
+            touched,
         }
     }
 
@@ -399,102 +476,199 @@ impl<'a> Family<'a> {
         split(self.family, key).map(|(_, field)| field)
     }
 
-    /// The change events of `key`, by time, then old value, then new value.
-    fn events(&self, key: &str) -> &[&'a ChangeEvent] {
-        self.by_key.get(key).map_or(&[], Vec::as_slice)
+    /// The track of the key `<family>.<index>.<field>`, when the family has that key.
+    fn track(&self, index: &str, field: &str) -> Option<&Track<'a>> {
+        slot_of(&self.slots, index)
+            .and_then(|i| self.slots.get(i))
+            .and_then(|s| s.tracks.get(field))
     }
 
     /// The change events of `key` at `t`, by old value, then new value.
     pub(crate) fn changes_at(&self, key: &str, t: Timestamp) -> &[&'a ChangeEvent] {
-        let events = self.events(key);
-        let (start, end) = (
-            events.partition_point(|c| c.at < t),
-            events.partition_point(|c| c.at <= t),
-        );
-        events.get(start..end).unwrap_or_default()
+        split(self.family, key)
+            .and_then(|(index, field)| self.track(index, field))
+            .map_or(&[], |track| track.at(t))
     }
 
     /// The value of `field` of the device at `index` at `when`: just before an instant, the `old` value of the
     /// earliest change at or after it; just after, the `new` value of a change at it, else the value just before
     /// the next change; otherwise the current value. Ties between changes of one key at one time (not written by
-    /// the collector) are broken by value, so the result never depends on the input order.
+    /// the collector) are broken by value, so the result never depends on the input order. `None` for a key that is
+    /// not of the family (an index that is not a number).
     pub(crate) fn value(&self, index: &str, field: &str, when: When) -> Option<&'a str> {
-        let key = self.key(index, field);
-        let events = self.events(&key);
-        let now = || self.current.and_then(|s| s.get(&key));
-        // The old value of the earliest event from position `i` on (by time, then old value); none: the value now.
-        let old_from = |i: usize| {
-            events
-                .get(i)
-                .copied()
-                .map_or_else(now, |c| c.old.as_deref())
-        };
-        match when {
-            When::Now => now(),
-            When::Before(t) => old_from(events.partition_point(|c| c.at < t)),
-            When::After(t) => match self
-                .changes_at(&key, t)
-                .iter()
-                .copied()
-                .min_by(|a, b| a.new.cmp(&b.new))
-            {
-                Some(c) => c.new.as_deref(),
-                None => old_from(events.partition_point(|c| c.at <= t)),
-            },
-        }
+        self.track(index, field).and_then(|t| t.value(when))
+    }
+
+    /// The device of `slot` at `when`, when one of its keys has a value then.
+    fn device(&self, slot: &Slot<'a>, when: When) -> Option<Device> {
+        slot.tracks
+            .values()
+            .any(|t| t.value(when).is_some())
+            .then(|| {
+                Device::of(self.family, slot.index, |f| {
+                    slot.tracks.get(f).and_then(|t| t.value(when))
+                })
+            })
     }
 
     /// The devices listed at `when`: every index with a key of the family in the snapshot or in a change event,
     /// listed when one of its keys has a value then, in numeric index order.
     pub(crate) fn devices(&self, when: When) -> Vec<Device> {
-        self.fields
+        self.slots
             .iter()
-            .filter(|((_, index), fields)| {
-                fields.iter().any(|f| self.value(index, f, when).is_some())
-            })
-            .map(|((_, index), _)| Device::of(self.family, index, |f| self.value(index, f, when)))
+            .filter_map(|s| self.device(s, when))
             .collect()
     }
 
-    /// The distinct times of the family's change events, newest first.
-    pub(crate) fn times_newest_first(&self) -> Vec<Timestamp> {
-        let mut times: Vec<Timestamp> = self.changes.iter().map(|c| c.at).collect();
+    /// The devices listed just before and just after each of `times` ([`When::Before`], [`When::After`], each list as
+    /// [`Family::devices`] gives it), given to `visit` newest time first, until `visit` breaks; returns what it broke
+    /// with. Each time's lists are built once, from those of the time visited before it: a device is built again only
+    /// when one of its keys has a change at that time or in between (N4-DSR-D-02), so that visiting `n` times of a
+    /// history of `e` change events of `d` devices builds at most `d + 2 e` devices and `2 n` lists of at most `d`
+    /// references (the lists before and after each time), where building each time's lists anew built `2 d` devices
+    /// per time. Holds one device per index and the times asked.
+    pub(crate) fn newest_first<R>(
+        &self,
+        times: &[Timestamp],
+        mut visit: impl FnMut(Timestamp, &[&Device], &[&Device]) -> ControlFlow<R>,
+    ) -> Option<R> {
+        let mut times = times.to_vec();
         times.sort_unstable_by(|a, b| b.cmp(a));
         times.dedup();
-        times
+        // The device of each slot just before the time visited last (first: now), the slots with a change since then
+        // to build again, and the change times not reached yet.
+        let mut state: Vec<Option<Device>> = self
+            .slots
+            .iter()
+            .map(|s| self.device(s, When::Now))
+            .collect();
+        let mut stale = vec![false; self.slots.len()];
+        let mut rebuild: Vec<usize> = Vec::new();
+        let mut touched = self.touched.iter().peekable();
+        for t in times {
+            // A key without a change from `t` up to the time visited last has one value just before and just after
+            // `t`, its value just before that time (or now): only a slot with a change at `t` or after it, before that
+            // time, can differ from `state`.
+            let mut at_t: Vec<usize> = Vec::new();
+            while let Some(&&(at, slot)) = touched.peek() {
+                if at < t {
+                    break;
+                }
+                touched.next();
+                if at == t {
+                    at_t.push(slot);
+                }
+                if let Some(s) = stale.get_mut(slot)
+                    && !*s
+                {
+                    *s = true;
+                    rebuild.push(slot);
+                }
+            }
+            for slot in rebuild.drain(..) {
+                if let (Some(s), Some(d), Some(flag)) = (
+                    self.slots.get(slot),
+                    state.get_mut(slot),
+                    stale.get_mut(slot),
+                ) {
+                    *d = self.device(s, When::After(t));
+                    *flag = false;
+                }
+            }
+            at_t.sort_unstable();
+            let just_before: Vec<Option<Device>> = at_t
+                .iter()
+                .map(|&slot| {
+                    self.slots
+                        .get(slot)
+                        .and_then(|s| self.device(s, When::Before(t)))
+                })
+                .collect();
+            let after: Vec<&Device> = state.iter().flatten().collect();
+            let before: Vec<&Device> = state
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, d)| match at_t.binary_search(&slot) {
+                    Ok(i) => just_before.get(i).and_then(Option::as_ref),
+                    Err(_) => d.as_ref(),
+                })
+                .collect();
+            if let ControlFlow::Break(r) = visit(t, &before, &after) {
+                return Some(r);
+            }
+            // `state` becomes the devices just before `t`.
+            for (slot, d) in at_t.into_iter().zip(just_before) {
+                if let Some(s) = state.get_mut(slot) {
+                    *s = d;
+                }
+            }
+        }
+        None
     }
 
-    /// The changes of `field` made while the device now at `index` sat at the changed key's index: the device at
-    /// that index just before and just after the change is the same ([`pairs`]), and it is the device now at
-    /// `index`. A change made when the devices moved (an index that another device took over) is left out.
-    pub(crate) fn changes_of(&self, index: &str, field: &str) -> Vec<&'a ChangeEvent> {
+    /// The changes of `field` that each device listed now made while it sat at the changed key's index, by its index
+    /// now: the device at that index just before and just after the change is the same ([`pairs`]), and it is that
+    /// device now. A change made when the devices moved (an index that another device took over) is left out. Each
+    /// time of a change of `field` is paired once for every device ([`Family::newest_first`], N4-DSR-D-02); each
+    /// device's changes keep the order given. Holds a few words per change of `field`.
+    pub(crate) fn changes_by_device(&self, field: &str) -> BTreeMap<String, Vec<&'a ChangeEvent>> {
         let now = self.devices(When::Now);
-        let Some(me) = now.iter().find(|d| d.index == index) else {
-            return Vec::new();
-        };
-        self.changes
+        // The changes of `field`, newest first: time, position in the history, index.
+        let mut of_field: Vec<(Timestamp, usize, &'a str)> = self
+            .changes
             .iter()
-            .copied()
-            .filter(|c| {
-                let Some((j, f)) = split(self.family, &c.key) else {
-                    return false;
-                };
-                if f != field {
-                    return false;
-                }
-                let before = self.devices(When::Before(c.at));
-                let after = self.devices(When::After(c.at));
-                let stayed = pairs(&before, &after).iter().any(|p| {
-                    p.before.is_some_and(|b| b.index == j) && p.after.is_some_and(|a| a.index == j)
-                });
-                stayed
-                    && pairs(&after, &now).iter().any(|p| {
-                        p.before.is_some_and(|a| a.index == j)
-                            && p.after.is_some_and(|n| n.index == me.index)
-                    })
+            .enumerate()
+            .filter_map(|(position, c)| {
+                let (index, f) = split(self.family, &c.key)?;
+                (f == field).then_some((c.at, position, index))
             })
-            .collect()
+            .collect();
+        of_field.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let times: Vec<Timestamp> = of_field.iter().map(|(t, ..)| *t).collect();
+        let mut next = of_field.iter().peekable();
+        // Each change kept, by its position, with the device's index now.
+        let mut kept: Vec<(usize, String)> = Vec::new();
+        self.newest_first(&times, |t, before, after| {
+            let stayed: BTreeSet<&str> = pairs(before, after)
+                .iter()
+                .filter_map(|p| match (p.before, p.after) {
+                    (Some(b), Some(a)) if b.index == a.index => Some(a.index.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let to_now: BTreeMap<&str, &str> = pairs(after, &now)
+                .iter()
+                .filter_map(|p| Some((p.before?.index.as_str(), p.after?.index.as_str())))
+                .collect();
+            while let Some(&&(at, position, index)) = next.peek() {
+                if at != t {
+                    break;
+                }
+                next.next();
+                if stayed.contains(index)
+                    && let Some(n) = to_now.get(index)
+                {
+                    kept.push((position, (*n).to_owned()));
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        kept.sort_unstable_by_key(|(position, _)| *position);
+        let mut out: BTreeMap<String, Vec<&'a ChangeEvent>> = BTreeMap::new();
+        for (position, index) in kept {
+            if let Some(&c) = self.changes.get(position) {
+                out.entry(index).or_default().push(c);
+            }
+        }
+        out
     }
+}
+
+/// The position of `index` among `slots` (in numeric index order).
+fn slot_of(slots: &[Slot<'_>], index: &str) -> Option<usize> {
+    slots
+        .binary_search_by(|s| index_order(s.index).cmp(&index_order(index)))
+        .ok()
 }
 
 /// "A", "A and B", "A, B and C".
@@ -506,6 +680,7 @@ pub(crate) fn and_list(items: &[String]) -> String {
     }
 }
 
+// The stability watch's differential test draws its histories from the family's (item 100).
 #[cfg(test)]
 #[path = "devices_tests.rs"]
-mod tests;
+pub(super) mod tests;

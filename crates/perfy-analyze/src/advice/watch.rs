@@ -15,6 +15,7 @@ use crate::label::ConfidenceClass;
 use perfy_model::inventory::Snapshot;
 use perfy_model::time::Timestamp;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 const DAY_US: i64 = 86_400_000_000;
 
@@ -458,34 +459,40 @@ struct WatchStart {
 /// event; one that moved (a module removed from an earlier slot) is compared at its old and its new index, so the
 /// shift of the later modules starts no watch by itself (#85, BC-04). Only a time with a change that starts the watch
 /// at its own index, or with a slot label that changed (modules that moved), can start it, so the other times are
-/// not paired (N4-ANL-05: a field that flaps adds no work per change).
+/// not paired (N4-ANL-05: a field that flaps adds no work per change). The module lists of each of these times are
+/// built once, from those of the newer time visited before ([`Family::newest_first`]), and a module that kept its
+/// index is looked at only at a time with a change that starts the watch (N4-DSR-D-02: a slot label that flaps
+/// costs a few steps per change, not a reading of every module).
 fn watch_start(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<WatchStart> {
     const FIELDS: [&str; 3] = ["configured_speed", "configured_voltage", "part_number"];
     let modules = Family::new("memory", current, changes);
-    let candidates: BTreeSet<Timestamp> = changes
-        .iter()
-        .filter(|c| {
-            starts_watch(c)
-                || modules
-                    .field_of(&c.key)
-                    .is_some_and(|f| f == "locator" || f == "bank")
-        })
-        .map(|c| c.at)
-        .collect();
-    let now = modules.devices(When::Now);
-    for t in modules.times_newest_first() {
-        if !candidates.contains(&t) {
-            continue;
+    // The times with a change that starts the watch at its own index, and those with one or a slot label change.
+    let mut own: BTreeSet<Timestamp> = BTreeSet::new();
+    let mut candidates: Vec<Timestamp> = Vec::new();
+    for c in changes {
+        let starts = starts_watch(c);
+        if starts {
+            own.insert(c.at);
         }
-        let (then, after) = (
-            modules.devices(When::Before(t)),
-            modules.devices(When::After(t)),
-        );
+        if starts
+            || modules
+                .field_of(&c.key)
+                .is_some_and(|f| f == "locator" || f == "bank")
+        {
+            candidates.push(c.at);
+        }
+    }
+    let now = modules.devices(When::Now);
+    modules.newest_first(&candidates, |t, then, after| {
         let mut found: Option<WatchStart> = None;
-        for p in devices::pairs(&then, &after) {
+        for p in devices::pairs(then, after) {
             let (Some(b), Some(a)) = (p.before, p.after) else {
                 continue;
             };
+            // A module that kept its index starts the watch only with a change of its own at `t`.
+            if b.index == a.index && !own.contains(&t) {
+                continue;
+            }
             for field in FIELDS {
                 let key = modules.key(&a.index, field);
                 let start = if b.index == a.index {
@@ -526,7 +533,7 @@ fn watch_start(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<Wa
                 if found.as_ref().is_some_and(|f| f.key <= key) {
                     continue;
                 }
-                let index_now = devices::pairs(&after, &now)
+                let index_now = devices::pairs(after, &now)
                     .iter()
                     .find(|p| p.before.is_some_and(|x| x.index == a.index))
                     .and_then(|p| p.after)
@@ -541,11 +548,11 @@ fn watch_start(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<Wa
                 });
             }
         }
-        if found.is_some() {
-            return found;
+        match found {
+            Some(start) => ControlFlow::Break(start),
+            None => ControlFlow::Continue(()),
         }
-    }
-    None
+    })
 }
 
 /// The D2 stability watch after the latest memory change that starts it ([`watch_start`]); `None` without one.

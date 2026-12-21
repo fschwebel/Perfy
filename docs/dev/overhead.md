@@ -4,10 +4,10 @@ Measured CPU and memory cost of Perfy's processes against the V5 budget of [test
 mean at most 15 ms of CPU per second of wall time (1.5 % of one core, DEC-81), p95 at most 20 ms/s, private bytes
 below 100 MB per process. The section numbers below are cited by code comments and by other documents.
 
-Status: v1, revised 2026-12-20. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
+Status: v1, revised 2026-12-21. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
 service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice evaluation's of §8.5 to §8.7
-(2026-11-15 and 2026-12-20); no later overhead run is recorded.
+section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice evaluation's of §8.5 to §8.8
+(2026-11-15 to 2026-12-21); no later overhead run is recorded.
 
 | Subject | Current figure | Section |
 |---|---|---|
@@ -20,6 +20,7 @@ section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice eva
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
 | Advice evaluation on a 14-day store | 2.1-2.2 s (8.7 s before ADVICE-BG and ADVICE-PARTS); the worker's later evaluations 1.34-1.36 s with its memo of sealed process blocks against 2.14-2.66 s without it, release, on a loaded PC; with item 504's reads 0.61-0.74 s against 0.71-1.19 s, release, by turns on one store | 8, 8.6, 8.7 |
 | X.cooling cool-start read of 100 runs | 0.05 s (0.14-0.15 s before) | 8.4 |
+| D3 and the stability watch over 50 000 change events of 16 devices | 0.10-0.17 s each, release (17.6-21.5 s and 2.9-3.7 s before item 100) | 8.8 |
 
 ## 1. Method
 
@@ -647,3 +648,53 @@ labels (the last bullets).
 - The one pass read the 30 days in 0.17 to 0.27 s (capped 4 h a day) and 0.31 to 0.38 s (all day), the two passes
   in 0.30 to 0.32 s and 0.48 to 0.52 s. What is left in the all-day case is mostly the GAME seconds' own values
   of the CAPPED seconds per game (8 bytes each), as before the item.
+
+### 8.8 D3 and the stability watch at the cap of change events (item 100, 2026-12-21)
+
+- Finding: N4-DSR-D-02 of [the delta review D](../security/audits/N4-review-2026-11-01-delta.md): D3's change
+  evidence and the stability watch cost the change history times the GPU or module count (19 s with 16 discrete GPUs
+  at the store's cap of 50 000 change events, `perfy_store::event::MAX_EVENT_ROWS`). D3 built and paired the device
+  lists at each change of the Resizable BAR state again for each discrete GPU, and each list read every key of every
+  device through its formatted key and a search among all the family's keys.
+- Change (`advice::devices`, [advisor.md](../design/advisor.md) §12.5a): one track per key, held by index; each
+  change time's lists built once, from those of the time read before it, only a device with a change in between read
+  again (`Family::newest_first`); D3 pairs each change time once for every GPU (`Family::changes_by_device`); the
+  watch looks at a module that kept its index only at a time with a change that starts it. The results are those of
+  the former reading (differential tests on random histories against the former code, kept in the tests).
+- Bench: `watch::tests::slow_bench_d3_and_the_stability_watch_at_the_event_cap` (`cargo nextest run -p perfy-analyze
+  --profile slow -E 'test(slow_bench_d3)' --no-capture`, with `--cargo-profile release` for the release build): 50 000
+  change events ten minutes apart; D3 over 16 discrete GPUs of one model whose Resizable BAR state reads `unknown` in
+  one snapshot of two, the watch over 16 memory modules whose slot label is not read in one snapshot of two (every
+  change time is one the watch pairs; none starts it). The base is a copy of f51c9c9c (`git archive`, its own target
+  folder) with the bench appended, since the bench does not exist at that commit; on it the bench's result checks
+  pass and its 2 s bound fails. Each batch is one process running three runs of each check; the base and the change
+  ran by turns, two rounds per build profile, then two more rounds of the test profile, on 2026-12-21 from 02:14 to
+  02:24 UTC, each round started with no gate running. Load: the busy logical processors of 32, summed per second over
+  Perfy's own `cpu.busy` history (`perfy export`) and averaged over the batch, the bench's own thread included; other
+  builds ran during some batches.
+
+| Build, round (start UTC) | Busy logical processors, base / change | D3, base | D3, change | Watch, base | Watch, change |
+|---|---:|---:|---:|---:|---:|
+| test profile (item 500), 1 (02:14) | 13.8 / 15.9 | 29.3 to 31.6 s | 269 to 272 ms | 5.3 to 5.6 s | 184 to 192 ms |
+| test profile, 2 (02:16) | 7.9 / 1.9 | 23.4 to 32.1 s | 190 to 236 ms | 4.2 to 5.1 s | 129 to 131 ms |
+| test profile, 3 (02:21) | 1.8 / 1.3 | 19.4 to 20.5 s | 154 to 169 ms | 3.2 to 3.3 s | 109 to 112 ms |
+| test profile, 4 (02:22) | 14.2 / 23.6 | 19.6 to 37.1 s | 258 to 272 ms | 3.2 to 5.6 s | 191 to 200 ms |
+| release, 1 (02:18) | 2.0 / 0.1 | 17.6 to 20.6 s | 101 to 105 ms | 2.9 to 3.0 s | 96 to 102 ms |
+| release, 2 (02:19) | 2.9 / 3.3 | 21.3 to 21.5 s | 137 to 174 ms | 3.5 to 3.7 s | 122 to 165 ms |
+
+- From the fastest run of each batch, D3 is 76 to 174 times faster and the watch 17 to 32 times. The lowest ratios
+  are those of test profile round 4: its base batch had its fastest run before a load started, and its change batch
+  ran under that load (23.6 busy logical processors). In the change batches with at most 3.3 busy logical processors
+  (test profile rounds 2 and 3, both release rounds), D3 took 154 to 236 ms in the test profile and 101 to 174 ms in
+  release, the watch 109 to 131 ms and 96 to 165 ms.
+- The first run of a base batch took 1.0 to 1.4 times as long as the faster of the two runs after it: 1.2 times in
+  release round 1 on a quiet PC (20.6 s against 17.6 and 17.9 s), 1.4 times in test profile round 2 under load
+  (32.1 s against 25.4 and 23.4 s). A load that started during test profile round 4 made its third base run take
+  37.1 s, against 19.6 s for its first. The bench keeps the fastest run.
+- What is left, about 2 to 3 µs per change time with 16 devices (release): the lists of references and the pairing of
+  each time, which grow with the device count. N4-ANL-05's slow test (10 000 events of 2 GPUs and 4 modules: D3 and
+  two watches) took 42 ms as a whole in the test profile, its process start included. The bench asserts that the
+  fastest of its three runs of each check takes under 2 s.
+- Not done: N4-DSR-D-03, a stored history with one device index per change event ([advisor.md](../design/advisor.md)
+  §12.5a, "Change history"): it would save at most the pairing that is left, 0.10 to 0.17 s for each check here in
+  release.

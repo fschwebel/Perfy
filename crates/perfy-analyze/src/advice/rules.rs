@@ -1826,7 +1826,9 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
     }
     let mut off = Vec::new();
     let mut unknown = Vec::new();
-    let history = super::devices::Family::new("gpu", inv.0, changes);
+    // N4-DSR-D-02: each change time is paired once for every GPU, not once per GPU.
+    let own_changes =
+        super::devices::Family::new("gpu", inv.0, changes).changes_by_device("resizable_bar");
     for i in &candidates {
         g.note(&format!("gpu.{i}.name"));
         g.note(&format!("gpu.{i}.device"));
@@ -1837,9 +1839,11 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
         let bar = g.note(&format!("gpu.{i}.bar_max")).and_then(value::bytes);
         // The latest change of this GPU's own state (#85): at whatever index it sat then, and never the change that
         // another adapter's removal wrote at this index (BC-48: by time, whatever the input order).
-        if let Some(c) = history
-            .changes_of(i, "resizable_bar")
+        if let Some(c) = own_changes
+            .get(i.as_str())
             .into_iter()
+            .flatten()
+            .copied()
             .max_by(|a, b| {
                 a.at.cmp(&b.at)
                     .then_with(|| b.key.cmp(&a.key))

@@ -3035,6 +3035,26 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   names it. The quarantine table keeps no series to tell the readers which series such a row held; a follow-up
   decides how to attribute it (item 513 reads a quarantined process block as unknown, the process series being one).
   A block damaged after its day was processed stays stored and is read as unknown.
+- Change history (item 100, 2026-12-21; N4-DSR-D-02 of
+  [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
+  watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000
+  change events. Each change time's device lists are built once, from those of the time read before it, where only a
+  device with a change in between is read again (`advice::devices::Family::newest_first`); D3 pairs each time of a
+  change of the Resizable BAR state once for every GPU (`Family::changes_by_device`), where it built and paired the
+  lists at each such change again for each discrete GPU; the watch looks at a module that kept its index only at a
+  time with a change that starts it. Memory: one device per index, and a few words per change event. The results are
+  those of the former reading (differential tests against it on random histories, `devices_tests`, `watch_tests`).
+  At the cap with 16 devices of one model, D3 took 17.6 to 21.5 s and the watch 2.9 to 3.7 s before, 0.10 to 0.17 s
+  each after, in a release build ([overhead.md](../dev/overhead.md) §8.8). Not done: N4-DSR-D-03 of the same review, a
+  stored history with one device index per change event, so that a reader follows a device without pairing. The
+  store's writer (`perfy_store::inventory::record_with`) would pair the devices of the previous and the new snapshot
+  when it writes their change events, with the pairing of `advice::devices` moved to `perfy-model` (`perfy-store`
+  does not depend on `perfy-analyze`); the `InventoryChange` payload would gain a field (a flag bit and the index),
+  which a collector of an earlier version reads as an undecodable row and leaves out; the events already stored
+  (kept without limit, 400 days read) would keep the pairing above, or a migration would fill their indices from the
+  stored snapshots; and the change to what the service writes would need a diff review before it runs as a service
+  (AGENTS.md section 6). It would save at most the pairing that is left: 0.10 to 0.17 s for each of the two checks at
+  the cap with 16 devices, release.
 - `Advice` without a time answers at once from the kept result; its `at` is when it was computed, which the window
   shows as the result's age. It is refused with "the advice is being prepared; retry later"
   (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and starts an evaluation before the first result, and for
