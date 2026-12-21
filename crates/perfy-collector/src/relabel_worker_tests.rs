@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analytics::tests::T0;
-use crate::relabel::tests::{age, f10d_live, f10d_open_live, pending_starts};
+use crate::relabel::tests::{age, copy, f10d_live, f10d_open_live, live, pending_starts};
 use perfy_analyze::label::Tags;
 use perfy_model::time::{Clock, ManualClock};
 use perfy_store::writer::Writer;

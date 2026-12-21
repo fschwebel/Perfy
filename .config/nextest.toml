@@ -98,6 +98,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::no_read_view_is_open_while_the_plan_paces)
     | test(=relabel::tests::the_plan_reports_its_progress_through_the_block)
     | test(=relabel::tests::the_seconds_of_the_previous_version_are_relabelled_to_this_one)
+    | test(=relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted)
     | test(=relabel_worker::tests::a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends)
     | test(=relabel_worker::tests::a_block_whose_ticks_row_exceeds_its_cap_is_skipped_at_once_and_the_pass_ends)
     | test(=relabel_worker::tests::a_pass_and_an_advice_evaluation_never_read_at_the_same_time)
@@ -114,8 +115,8 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 25 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 25 times their limit: 60 s each (25 min) instead of the default 120 s (50 min). Their longest took 7.5 s in a gate
+# BC-3451: the 26 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 26 times their limit: 60 s each (26 min) instead of the default 120 s (52 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 
