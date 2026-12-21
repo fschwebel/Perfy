@@ -12,6 +12,7 @@
 //!   rollups' default retention), and each day is a step that checks the job's interrupt (`crate::interrupt`), so the
 //!   work is bounded by the days and the series, never by the size of the store.
 
+use crate::capped::Refusals;
 use crate::event::{Event, EventKind};
 use crate::open_block::OpenBlock;
 use crate::query::{self, QueryError, SnapshotMemo, Tier};
@@ -57,7 +58,8 @@ const CHECK_EVERY: usize = 1024;
 /// `InventoryChange` event of the last [`MAX_SPAN_US`] up to `at` whose key is one of its fields; `None` when those
 /// events hold none. An older change does not matter: [`minute_record`] never reads further back. Reads the events of
 /// that span newest first through the `event_ts` index, at most [`MAX_CHANGE_SCAN`] rows of any kind, and stops once
-/// every set has its time; events that do not decode are skipped.
+/// every set has its time; events that do not decode are skipped. The count of those ([`last_changes_read`]) is left
+/// out here: the Now tiles show no text, and `perfy-collector doctor` reports every refused event row.
 pub fn last_changes(
     conn: &Connection,
     sets: &[&[&str]],
@@ -73,9 +75,53 @@ pub(crate) fn last_changes_within(
     at: Timestamp,
     cap: usize,
 ) -> rusqlite::Result<Vec<Option<Timestamp>>> {
+    Ok(last_changes_read_within(conn, sets, at, cap)?.found)
+}
+
+/// What [`last_changes_read`] read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LastChanges {
+    /// For each set of fields, the time of its last change ([`last_changes`]).
+    pub found: Vec<Option<Timestamp>>,
+    /// Item 519 (BC-3329): the inventory changes read that were refused (a payload that does not decode, longer than
+    /// `event::MAX_PAYLOAD` or no blob): a change they recorded is not found, so a record may span it.
+    pub refused: u32,
+    /// Why the newest of them was refused; `None` when none was.
+    pub reason: Option<crate::bytes::DecodeError>,
+}
+
+impl LastChanges {
+    fn new<K: Ord>(found: Vec<Option<Timestamp>>, refused: Refusals<K>) -> LastChanges {
+        let (refused, reason) = refused.into_parts();
+        LastChanges {
+            found,
+            refused,
+            reason,
+        }
+    }
+}
+
+/// [`last_changes`] with the inventory changes it refused, counted with the newest one's reason.
+pub fn last_changes_read(
+    conn: &Connection,
+    sets: &[&[&str]],
+    at: Timestamp,
+) -> rusqlite::Result<LastChanges> {
+    last_changes_read_within(conn, sets, at, MAX_CHANGE_SCAN)
+}
+
+/// [`last_changes_read`] reading at most `cap` rows.
+fn last_changes_read_within(
+    conn: &Connection,
+    sets: &[&[&str]],
+    at: Timestamp,
+    cap: usize,
+) -> rusqlite::Result<LastChanges> {
     let mut found: Vec<Option<Timestamp>> = vec![None; sets.len()];
+    // The rows come newest first: the first one read is the newest, so the order key counts down.
+    let mut refused = Refusals::new();
     if sets.is_empty() {
-        return Ok(found);
+        return Ok(LastChanges::new(found, refused));
     }
     let change = EventKind::InventoryChange as i64;
     let mut st = conn.prepare(CHANGES_SQL)?;
@@ -88,16 +134,21 @@ pub(crate) fn last_changes_within(
         if read.is_multiple_of(CHECK_EVERY) {
             crate::interrupt::check()?;
         }
+        let order = std::cmp::Reverse(read);
         read = read.saturating_add(1);
         let ts: i64 = row.get(0)?;
         oldest = Some(Timestamp::from_micros(ts));
         if row.get::<_, i64>(1)? != change {
             continue;
         }
-        let Ok(Event::InventoryChange { key, .. }) =
-            crate::event::stored(ts, change, row.get_ref(2)?)
-        else {
-            continue;
+        let key = match crate::event::stored(ts, change, row.get_ref(2)?) {
+            Ok(Event::InventoryChange { key, .. }) => key,
+            // `stored` decodes the kind it is given: no other event.
+            Ok(_) => continue,
+            Err(why) => {
+                refused.note(order, why);
+                continue;
+            }
         };
         for (slot, fields) in found.iter_mut().zip(sets) {
             if slot.is_none() && inventory::in_fields(&key, fields) {
@@ -105,7 +156,7 @@ pub(crate) fn last_changes_within(
             }
         }
         if found.iter().all(Option::is_some) {
-            return Ok(found);
+            return Ok(LastChanges::new(found, refused));
         }
     }
     if read >= cap {
@@ -113,7 +164,7 @@ pub(crate) fn last_changes_within(
             *slot = oldest;
         }
     }
-    Ok(found)
+    Ok(LastChanges::new(found, refused))
 }
 
 /// The highest summed minute of [`minute_record`].

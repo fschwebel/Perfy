@@ -951,6 +951,7 @@ fn run_units_of_one_stop(
         Timestamp::from_secs(T0 + to),
     )
     .expect("runs")
+    .0
     .iter()
     .map(|u| {
         (
@@ -959,6 +960,89 @@ fn run_units_of_one_stop(
         )
     })
     .collect()
+}
+
+/// Item 519 (BC-3329, 519-correctness-2): the event rows that the read of a side's run marks refused are named among
+/// the "not checked" lines, with the newest one's reason: a mark of the first window whose bits do not decode, then a
+/// newer one over the payload cap. The second side's read refused none and has no line; the runs that decode are
+/// compared.
+#[test]
+fn the_event_rows_a_sides_read_of_its_marks_refused_are_named() {
+    let dir = TestDir::new("compare-refused-marks");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    for stop in [DAY + 3600, 3 * DAY + 3600] {
+        w.record(Event::Mark {
+            ts: Timestamp::from_secs(T0 + stop),
+            stop: true,
+            label: "long".to_owned(),
+            sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            run: Some(RunRecord {
+                wall_us: 60_000_000,
+                exit_code: 0,
+                cpu_us: None,
+            }),
+            root: None,
+        });
+    }
+    w.stage().expect("stage");
+    let conn = w.connection();
+    // Bit 2 (a CPU time) without bit 1 (a run result).
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 8, x'04')",
+        [Timestamp::from_secs(T0 + DAY + 7200).micros()],
+    )
+    .expect("mark");
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 8, zeroblob(?2))",
+        (
+            Timestamp::from_secs(T0 + DAY + 600).micros(),
+            i64::try_from(perfy_store::event::MAX_PAYLOAD + 1).expect("cap"),
+        ),
+    )
+    .expect("mark over the cap");
+    drop(w);
+    let view = StoreView::open(&db).expect("view");
+    let window = |day: i64| {
+        (
+            Timestamp::from_secs(T0 + day * DAY),
+            Timestamp::from_secs(T0 + (day + 1) * DAY),
+        )
+    };
+    let c = compare(
+        &view,
+        window(1),
+        window(3),
+        &Filter {
+            workload: None,
+            label: Some("long".to_owned()),
+        },
+        ("before", "after"),
+        &crate::logging::null(),
+    )
+    .expect("compare");
+    let refused: Vec<&str> = c
+        .not_checked
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("the runs of"))
+        .collect();
+    assert_eq!(
+        (refused, c.a.units, c.b.units),
+        (
+            vec![
+                "the runs of before: 2 stored event row(s) of the window and the day before it could not be read \
+                 (the newest: event payload size in bytes exceeds the limit of 2150): a run they record may be \
+                 missing"
+            ],
+            1,
+            1
+        )
+    );
 }
 
 /// R476-B1 (BC-66): a stop mark's wall time is the client's value; a run without its start mark starts at most 31 days

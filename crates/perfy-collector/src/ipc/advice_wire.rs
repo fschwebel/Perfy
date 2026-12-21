@@ -209,7 +209,8 @@ fn workloads(w: &WorkloadAdvice) -> Vec<WorkloadBlock> {
 /// A window with more than `perfy_store::event::MAX_EVENT_ROWS` event rows is read from its newest rows; the
 /// second value then holds the note saying so. H3-07 (BC-1055): when the cap leaves events out, it holds a note
 /// with their number too (an input line of the Advice reply, a note of the Timeline reply), so a list is never
-/// read as complete.
+/// read as complete. Item 519 (BC-3329): so do the rows the read refused
+/// ([`super::sessions_wire::refused_events_notes`]).
 pub(crate) fn events(
     view: &StoreView,
     from: Timestamp,
@@ -220,6 +221,7 @@ pub(crate) fn events(
     if read.left_out > 0 {
         notes.push(super::sessions_wire::events_note(read.left_out));
     }
+    notes.extend(super::sessions_wire::refused_events_notes(&read));
     let (lines, left_out) = select_events(&read.events);
     if left_out > 0 {
         notes.push(capped_events_note(left_out));
@@ -703,6 +705,58 @@ mod tests {
         assert!(lines.windows(2).all(|p| p[0].at <= p[1].at), "oldest first");
         let newest = Timestamp::from_secs(t0 + 100 + (minor as i64 - 1) * 1200);
         assert_eq!(lines.last().map(|l| l.at), Some(newest));
+    }
+
+    /// Item 519 (BC-3329, 519-correctness-2): the event list of the Advice and Timeline replies comes with a note of
+    /// the rows its read refused, with the reason of the newest (by id): an annotation that ends before it starts and
+    /// a newer mark whose bits do not decode, both of the range, and apart a disk-full row before the range that does
+    /// not decode. The change that decodes is still listed.
+    #[test]
+    fn the_rows_the_event_read_refused_are_named_beside_the_list() {
+        use perfy_store::db::{Access, open};
+        let dir = perfy_testkit::TestDir::new("advice-wire-events-refused");
+        let db = dir.join("perfy.db");
+        let conn = open(&db, Access::ReadWrite).expect("open");
+        perfy_store::event::insert(&conn, &change(10, "bios.version", "1", "2")).expect("change");
+        let raw = |secs: i64, kind: i64, data: &[u8]| {
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, ?3)",
+                (
+                    Timestamp::from_secs(1_790_000_000 + secs).micros(),
+                    kind,
+                    data,
+                ),
+            )
+            .expect("row");
+        };
+        // Its end, -1 µs, comes before its start.
+        raw(20, 7, &[0x01]);
+        // Bit 2 (a CPU time) without bit 1 (a run result).
+        raw(30, 8, &[0x04]);
+        // The payload stops inside the varint of the episode's end.
+        raw(-3 * 86_400, 2, &[0x80]);
+        drop(conn);
+        let view = StoreView::open(&db).expect("view");
+        let (lines, notes) = events(
+            &view,
+            Timestamp::from_secs(1_790_000_000),
+            Timestamp::from_secs(1_790_000_000 + 30 * 86_400),
+        )
+        .expect("events");
+        assert_eq!(
+            (texts(&lines), notes),
+            (
+                vec!["bios.version: 1 -> 2"],
+                vec![
+                    "2 event row(s) of the range could not be read (the newest: invalid data: mark bits): they are \
+                     not listed"
+                        .to_owned(),
+                    "1 disk-full event row(s) from before the range could not be read (the newest: truncated data): \
+                     a disk-full episode that reaches into the range may be missing"
+                        .to_owned(),
+                ]
+            )
+        );
     }
 
     #[test]

@@ -12,9 +12,13 @@
 //! bytes (fewer than `n`) and a list of at most `n / 3` items, at most `inventory::MAX_ITEMS`. A history read keeps
 //! what its caller maps each snapshot to ([`history_with`]); [`history`] keeps the snapshots themselves, at most
 //! [`MAX_HISTORY`] + 1 of them.
+//!
+//! Refused rows (item 519, BC-3329): each read counts the rows it refuses and keeps the newest one's reason
+//! ([`LatestRead`], [`HistoryRead`], `last_names::LastNames`); [`refused_rows`] reads every row, as the check of keys
+//! new to the inventory does, for `perfy-collector doctor`.
 
 use crate::bytes::{DecodeError, Reader, Writer, varint_len};
-use crate::capped::capped;
+use crate::capped::{Refusals, RowsRefused, capped};
 use crate::event::{self, Event};
 use perfy_model::inventory::{self, Item, Snapshot};
 use perfy_model::time::Timestamp;
@@ -201,24 +205,52 @@ pub struct HistoryRead<T> {
     /// Rows that did not decode (a blob longer than [`MAX_BLOB`] or a value that is no blob among them, refused
     /// unread): within the range, and before it up to the first one that decodes.
     pub skipped: u32,
+    /// Item 519 (BC-3329): why the newest of the rows counted in `skipped` (by time, then id) was refused; `None` when
+    /// none was.
+    pub reason: Option<DecodeError>,
+}
+
+/// The rows a history read left out: those it refused, by time and id ([`Refusals`]), and those gone between the choice
+/// of the rows and the read of their blob, counted without a reason (nothing deletes an inventory snapshot, storage.md
+/// §10).
+struct LeftOut {
+    refused: Refusals<(i64, i64)>,
+    gone: u32,
+}
+
+impl LeftOut {
+    fn new() -> LeftOut {
+        LeftOut {
+            refused: Refusals::new(),
+            gone: 0,
+        }
+    }
+
+    /// [`HistoryRead::skipped`] and [`HistoryRead::reason`].
+    fn into_parts(self) -> (u32, Option<DecodeError>) {
+        let (refused, reason) = self.refused.into_parts();
+        (refused.saturating_add(self.gone), reason)
+    }
 }
 
 /// [`history`] with each snapshot mapped by `f` as soon as it is decoded, so that one decoded snapshot is held at a
-/// time, and with what the read left out ([`HistoryRead::truncated`], [`HistoryRead::skipped`]).
+/// time, and with what the read left out ([`HistoryRead::truncated`], [`HistoryRead::skipped`] and its reason).
 pub fn history_with<T>(
     conn: &Connection,
     from: Timestamp,
     to: Timestamp,
     mut f: impl FnMut(Snapshot) -> T,
 ) -> rusqlite::Result<HistoryRead<T>> {
-    let mut skipped = 0u32;
-    let before = before_with(conn, from, &mut f, &mut skipped)?;
-    let (within, truncated) = within_with(conn, from, to, false, &mut f, &mut skipped)?;
+    let mut left = LeftOut::new();
+    let before = before_with(conn, from, &mut f, &mut left)?;
+    let (within, truncated) = within_with(conn, from, to, false, &mut f, &mut left)?;
+    let (skipped, reason) = left.into_parts();
     Ok(HistoryRead {
         before,
         within,
         truncated,
         skipped,
+        reason,
     })
 }
 
@@ -231,19 +263,21 @@ pub fn history_newest_with<T>(
     to: Timestamp,
     mut f: impl FnMut(Snapshot) -> T,
 ) -> rusqlite::Result<HistoryRead<T>> {
-    let mut skipped = 0u32;
-    let (mut within, truncated) = within_with(conn, from, to, true, &mut f, &mut skipped)?;
+    let mut left = LeftOut::new();
+    let (mut within, truncated) = within_with(conn, from, to, true, &mut f, &mut left)?;
     within.reverse();
     let before = if truncated {
         None
     } else {
-        before_with(conn, from, &mut f, &mut skipped)?
+        before_with(conn, from, &mut f, &mut left)?
     };
+    let (skipped, reason) = left.into_parts();
     Ok(HistoryRead {
         before,
         within,
         truncated,
         skipped,
+        reason,
     })
 }
 
@@ -276,40 +310,60 @@ fn chosen(
         .collect()
 }
 
-/// The snapshot of the chosen row `id` taken at `ts`; `None` when the row is gone or does not decode.
+/// The snapshot of the chosen row `id` taken at `ts`, or why it was refused; `None` when the row is gone.
 fn chosen_snapshot(
     blob: &mut rusqlite::Statement<'_>,
     (id, ts): (i64, i64),
-) -> rusqlite::Result<Option<Snapshot>> {
+) -> rusqlite::Result<Option<Result<Snapshot, DecodeError>>> {
     crate::interrupt::check()?;
     let mut rows = blob.query(named_params! { ":id": id, ":max_blob": max_blob() })?;
     match rows.next()? {
-        Some(row) => Ok(stored(ts, row.get_ref(0)?).ok()),
+        Some(row) => Ok(Some(stored(ts, row.get_ref(0)?))),
         None => Ok(None),
     }
 }
 
+/// The snapshot of the chosen row `(id, ts)` mapped by `f`, or `None` when the row is left out: refused (counted in
+/// `left` with its reason, keyed by time and id) or gone.
+fn chosen_mapped<T>(
+    blob: &mut rusqlite::Statement<'_>,
+    (id, ts): (i64, i64),
+    f: &mut impl FnMut(Snapshot) -> T,
+    left: &mut LeftOut,
+) -> rusqlite::Result<Option<T>> {
+    Ok(match chosen_snapshot(blob, (id, ts))? {
+        Some(Ok(s)) => Some(f(s)),
+        Some(Err(why)) => {
+            left.refused.note((ts, id), why);
+            None
+        }
+        None => {
+            left.gone = left.gone.saturating_add(1);
+            None
+        }
+    })
+}
+
 /// The last snapshot taken before `from` that decodes, among the 16 newest rows before it, mapped by `f`; the newer
-/// rows that do not decode are counted in `skipped`.
+/// rows that do not decode are counted in `left`.
 fn before_with<T>(
     conn: &Connection,
     from: Timestamp,
     f: &mut impl FnMut(Snapshot) -> T,
-    skipped: &mut u32,
+    left: &mut LeftOut,
 ) -> rusqlite::Result<Option<T>> {
     let rows = chosen(conn, BEFORE_SQL, [from.micros()])?;
     let mut blob = conn.prepare(BLOB_SQL)?;
     for row in rows {
-        match chosen_snapshot(&mut blob, row)? {
-            Some(s) => return Ok(Some(f(s))),
-            None => *skipped = skipped.saturating_add(1),
+        if let Some(mapped) = chosen_mapped(&mut blob, row, f, left)? {
+            return Ok(Some(mapped));
         }
     }
     Ok(None)
 }
 
 /// The snapshots taken within `[from, to)`, at most [`MAX_HISTORY`] rows, the oldest first, or the newest first with
-/// `newest`, each mapped by `f` as it is decoded; rows that do not decode are counted in `skipped`. With whether more
+/// `newest`, each mapped by `f` as it is decoded; rows that do not decode are counted in `left`. With whether more
 /// rows were stored than read.
 fn within_with<T>(
     conn: &Connection,
@@ -317,7 +371,7 @@ fn within_with<T>(
     to: Timestamp,
     newest: bool,
     f: &mut impl FnMut(Snapshot) -> T,
-    skipped: &mut u32,
+    left: &mut LeftOut,
 ) -> rusqlite::Result<(Vec<T>, bool)> {
     // One row more than the limit tells a full read from a read of exactly the limit.
     let limit = i64::try_from(MAX_HISTORY.saturating_add(1)).unwrap_or(i64::MAX);
@@ -331,12 +385,47 @@ fn within_with<T>(
     let mut blob = conn.prepare(BLOB_SQL)?;
     let mut within = Vec::new();
     for row in rows.into_iter().take(MAX_HISTORY) {
-        match chosen_snapshot(&mut blob, row)? {
-            Some(s) => within.push(f(s)),
-            None => *skipped = skipped.saturating_add(1),
-        }
+        within.extend(chosen_mapped(&mut blob, row, f, left)?);
     }
     Ok((within, truncated))
+}
+
+/// Every row of the table, in id order, for [`each_row`].
+const EVERY_ROW_SQL: &str = concat!(
+    "SELECT id, ts, ",
+    stored_data!(),
+    " FROM inventory_snapshot ORDER BY id"
+);
+
+/// Reads every stored row, one at a time in id order: each snapshot that decodes is given to `f`, and the rows refused
+/// (a blob that does not decode, longer than [`MAX_BLOB`] or no blob, refused unread) are counted with the newest one's
+/// reason (item 519, BC-3329). The keys new to the inventory ([`KeysSeen`]) and the store's health report
+/// ([`refused_rows`]) read the table this way.
+fn each_row(conn: &Connection, mut f: impl FnMut(Snapshot)) -> rusqlite::Result<RowsRefused> {
+    let mut st = conn.prepare(EVERY_ROW_SQL)?;
+    let mut rows = st.query(named_params! { ":max_blob": max_blob() })?;
+    let mut read = 0u64;
+    let mut refused = Refusals::new();
+    while let Some(row) = rows.next()? {
+        read = read.saturating_add(1);
+        match stored(row.get(1)?, row.get_ref(2)?) {
+            Ok(s) => f(s),
+            Err(why) => refused.note(row.get::<_, i64>(0)?, why),
+        }
+    }
+    let (refused, reason) = refused.into_parts();
+    Ok(RowsRefused {
+        read,
+        refused,
+        reason,
+    })
+}
+
+/// The rows of the table that every read of it refuses (item 519, BC-3329): the read of the keys new to the inventory
+/// ([`KeysSeen`]), which reads every row; the latest snapshot, a history read and the last names leave out those among
+/// the rows they read. For `perfy-collector doctor`. Holds one snapshot at a time.
+pub fn refused_rows(conn: &Connection) -> rusqlite::Result<RowsRefused> {
+    each_row(conn, |_| ())
 }
 
 /// The identity of the stored snapshots (R476-B2): the id and time of the newest row, `None` without one. Rows are
@@ -469,22 +558,15 @@ impl KeysSeen {
         KeysSeen(None)
     }
 
-    /// The keys, read from every stored snapshot on the first call, one row at a time (rows that do not decode are
-    /// skipped).
+    /// The keys, read from every stored snapshot on the first call, one row at a time ([`each_row`]). A key that only
+    /// a refused row holds is taken as new. The read counts the rows it refuses (item 519, BC-3329); the writer has no
+    /// reader to tell, and `perfy-collector doctor` runs the same read ([`refused_rows`]) and reports them.
     fn get(&mut self, conn: &Connection) -> rusqlite::Result<&std::collections::BTreeSet<String>> {
         if self.0.is_none() {
             let mut keys = std::collections::BTreeSet::new();
-            let mut st = conn.prepare(concat!(
-                "SELECT ts, ",
-                stored_data!(),
-                " FROM inventory_snapshot"
-            ))?;
-            let mut rows = st.query(named_params! { ":max_blob": max_blob() })?;
-            while let Some(row) = rows.next()? {
-                if let Ok(s) = stored(row.get(0)?, row.get_ref(1)?) {
-                    keys.extend(s.items().iter().map(|i| i.key.clone()));
-                }
-            }
+            each_row(conn, |s| {
+                keys.extend(s.items().iter().map(|i| i.key.clone()))
+            })?;
             self.0 = Some(keys);
         }
         Ok(self.0.get_or_insert_default())
@@ -998,6 +1080,11 @@ pub(crate) mod tests {
                 snapshot(row);
             }
         });
+        // Item 519: the read of every row that `perfy-collector doctor` makes (and the check of new keys, once per
+        // writer).
+        let every_row_ms = time(&|| {
+            assert_eq!(refused_rows(&conn).expect("every row").refused, 0);
+        });
         let size: i64 = conn
             .query_row(
                 "SELECT length(data) FROM inventory_snapshot LIMIT 1",
@@ -1009,7 +1096,7 @@ pub(crate) mod tests {
             "R476-B2 bench, {n} snapshots of {size} B: history (100 rows and the one before) {after_ms:.2} ms \
              (before item 330 {former_history_ms:.2} ms), former statements {before_ms:.2} ms; latest \
              {latest_ms:.3} ms (before item 330 {former_latest_ms:.3} ms); identity {identity_ms:.3} ms, row count \
-             {summary_ms:.2} ms"
+             {summary_ms:.2} ms; every row (item 519) {every_row_ms:.1} ms"
         );
     }
 
@@ -1323,6 +1410,7 @@ pub(crate) mod tests {
                 within: vec![30],
                 truncated: false,
                 skipped: 1,
+                reason: Some(DecodeError::Invalid("inventory snapshot version")),
             }
         );
     }
@@ -1855,6 +1943,108 @@ pub(crate) mod tests {
                     snapshot: Some(valid),
                     refused: 2,
                     reason: Some(COUNT_BEYOND_BLOB)
+                }
+            )
+        );
+    }
+
+    /// A row of [`refused_store`].
+    enum Stored {
+        /// A snapshot of `wsl.config` = the value.
+        Valid(&'static str),
+        /// A blob one byte longer than `MAX_BLOB`, refused unread by its length.
+        OverCap,
+        /// A blob of version 0, which does not decode.
+        Undecodable,
+    }
+
+    /// Item 519: a store whose rows are, by time and in id order, a snapshot at 10 s, a blob over the cap at 15 s, a
+    /// snapshot at 20 s, a blob that does not decode at 25 s and a snapshot at 30 s.
+    fn refused_store(dir: &TestDir) -> Connection {
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        for (secs, row) in [
+            (10, Stored::Valid("a")),
+            (15, Stored::OverCap),
+            (20, Stored::Valid("b")),
+            (25, Stored::Undecodable),
+            (30, Stored::Valid("c")),
+        ] {
+            let ts = Timestamp::from_secs(secs).micros();
+            match row {
+                Stored::Valid(v) => conn.execute(
+                    "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+                    (ts, encode(&snap(secs, &[("wsl.config", v)]))),
+                ),
+                Stored::OverCap => conn.execute(
+                    "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, zeroblob(?2))",
+                    (ts, max_blob() + 1),
+                ),
+                Stored::Undecodable => conn.execute(
+                    "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, x'00')",
+                    [ts],
+                ),
+            }
+            .expect("row");
+        }
+        conn
+    }
+
+    /// Item 519 (BC-3329): a history read counts the rows it refused, a blob over the cap and one that does not decode,
+    /// before its range and within it, and keeps the reason of the newest of them by time, whichever order it reads
+    /// them in: the oldest-first read meets the row over the cap (15 s, before the range) first, the newest-first read
+    /// meets it last; both give the reason of the row at 25 s. A range whose only refused row is the one over the cap
+    /// gives the cap as the reason.
+    #[test]
+    fn a_history_read_counts_the_rows_it_refused_with_the_newest_reason() {
+        let dir = TestDir::new("store-inventory-history-refused");
+        let conn = refused_store(&dir);
+        let secs = |s: Snapshot| s.taken_at.micros() / 1_000_000;
+        let read = |from: i64, to: i64, newest: bool| {
+            let (from, to) = (Timestamp::from_secs(from), Timestamp::from_secs(to));
+            let r = if newest {
+                history_newest_with(&conn, from, to, secs)
+            } else {
+                history_with(&conn, from, to, secs)
+            }
+            .expect("history");
+            (r.before, r.within, r.skipped, r.reason)
+        };
+        let version = DecodeError::Invalid("inventory snapshot version");
+        assert_eq!(
+            [read(17, 40, false), read(17, 40, true), read(12, 22, false)],
+            [
+                (Some(10), vec![20, 30], 2, Some(version.clone())),
+                (Some(10), vec![20, 30], 2, Some(version)),
+                (Some(10), vec![20], 1, Some(TOO_LONG)),
+            ]
+        );
+    }
+
+    /// Item 519 (BC-3329): the read of every row, which the check of keys new to the inventory makes, counts every row
+    /// that it refuses (the one over the cap and the one that does not decode) among the rows it read, with the reason
+    /// of the newest (by id); a store without a refused row gives none.
+    #[test]
+    fn the_read_of_every_row_counts_the_rows_it_refused_with_the_newest_reason() {
+        let dir = TestDir::new("store-inventory-every-row-refused");
+        let conn = refused_store(&dir);
+        let clean = TestDir::new("store-inventory-every-row-clean");
+        let mut clean = open(&clean.join("perfy.db"), Access::ReadWrite).expect("open");
+        record(&mut clean, &snap(10, &[("wsl.config", "absent")])).expect("record");
+        assert_eq!(
+            (
+                refused_rows(&conn).expect("read"),
+                refused_rows(&clean).expect("read")
+            ),
+            (
+                RowsRefused {
+                    read: 5,
+                    refused: 2,
+                    reason: Some(DecodeError::Invalid("inventory snapshot version")),
+                },
+                RowsRefused {
+                    read: 1,
+                    refused: 0,
+                    reason: None,
                 }
             )
         );

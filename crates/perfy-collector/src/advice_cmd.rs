@@ -2526,6 +2526,19 @@ pub fn evaluate_kept(
     )
 }
 
+/// Item 519 (BC-3329, 519-correctness-2): what the Inputs line of the inventory changes adds for the event rows their
+/// read refused (empty without one): "; 2 stored event row(s) since then could not be read (the newest: invalid data:
+/// inventory change bits): a change they record may be missing".
+fn refused_changes_text(rows: u32, why: Option<&perfy_store::bytes::DecodeError>) -> String {
+    match why {
+        Some(why) if rows > 0 => format!(
+            "; {rows} stored event row(s) since then could not be read (the newest: {why}): a change they record \
+             may be missing"
+        ),
+        _ => String::new(),
+    }
+}
+
 /// [`evaluate_fresh`] with the evaluation's shared stress-tool hours and their bound of block reads (the tests pass
 /// a smaller budget, [`StressHours::with_budget`]).
 pub(crate) fn evaluate_bounded(
@@ -2549,9 +2562,12 @@ pub(crate) fn evaluate_bounded(
         (_, stored) => (stored, None),
     };
     let since = before(now, CHANGE_DAYS * DAY_US);
-    let changes: Vec<ChangeEvent> = view
-        .events(since, now)
-        .map_err(ctx("events"))?
+    // Item 519 (BC-3329, 519-correctness-2): with the rows the read refused, named on the Inputs line of the changes.
+    // The read of the cool-start clock (`workload_cmd::cool_start_clock`) reads the newest of these rows again.
+    let changes_read = view.events_read(since, now).map_err(ctx("events"))?;
+    let changes_refused = refused_changes_text(changes_read.refused, changes_read.reason.as_ref());
+    let changes: Vec<ChangeEvent> = changes_read
+        .events
         .into_iter()
         .filter_map(|e| match e {
             Event::InventoryChange { ts, key, old, new } => Some(ChangeEvent {
@@ -2747,7 +2763,7 @@ pub(crate) fn evaluate_bounded(
         _ => "  no inventory snapshot\n".to_owned(),
     });
     out.push_str(&format!(
-        "  {} inventory change {} since {}\n",
+        "  {} inventory change {} since {}{changes_refused}\n",
         changes.len(),
         if changes.len() == 1 {
             "event"

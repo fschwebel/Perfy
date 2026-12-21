@@ -1023,6 +1023,7 @@ fn an_inventory_reply_whose_last_names_are_not_final_is_not_kept() {
         Ok(perfy_store::last_names::LastNames {
             names: Vec::new(),
             cut: true,
+            ..perfy_store::last_names::LastNames::default()
         })
     });
     let kept = handlers::KeptInventory::default();

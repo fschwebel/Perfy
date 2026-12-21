@@ -1187,6 +1187,8 @@ pub(crate) fn cool_start_clock(
     now: Timestamp,
 ) -> Result<(Option<LearnedClock>, CoolRead), String> {
     let mut read = CoolRead::default();
+    // Item 519 (BC-3329): the rows this read refuses are counted by the Advice's read of the inventory changes, which
+    // reads the same newest rows over a longer window and names them on its Inputs line (`advice_cmd`).
     let change = view
         .events(from, now)
         .map_err(ctx("events"))?
@@ -2014,8 +2016,12 @@ pub(crate) struct DisplaysRead {
     /// The inventory's history did not read (an interrupted read ends the scan instead): every display index is
     /// unidentified, so the GAME items read no display's EDID facts.
     pub error: Option<String>,
-    /// Snapshots of the window that did not decode, left out: their seconds are resolved in the snapshot before them.
+    /// Snapshots that did not decode, left out: those of the window, and those before it newer than the snapshot in
+    /// effect at its start (`perfy_store::inventory::HistoryRead::skipped`, BC-3436); their seconds are resolved in
+    /// the snapshot before them.
     pub skipped: u32,
+    /// Item 519 (BC-3329): why the newest of them was refused (`perfy_store::inventory::HistoryRead::reason`).
+    pub skipped_reason: Option<String>,
     /// More snapshots in the window than one read returns: the newest were read, and the GAME seconds before this
     /// time (the oldest snapshot read; the end of the window when none decoded) are not identified.
     pub cut_before: Option<Timestamp>,
@@ -2050,6 +2056,7 @@ impl ListedMonitors {
         let mut out = ListedMonitors {
             read: DisplaysRead {
                 skipped: read.skipped,
+                skipped_reason: read.reason.map(|why| why.to_string()),
                 cut_before: read.truncated.then(|| {
                     read.within
                         .first()
@@ -3403,8 +3410,13 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         ));
     }
     if d.skipped > 0 {
+        // Item 519 (BC-3329): with why the newest of them was refused.
+        let why = d
+            .skipped_reason
+            .as_ref()
+            .map_or_else(String::new, |why| format!(" (the newest: {why})"));
         out.push_str(&format!(
-            "  monitors of the games' displays: {} that did not decode left out\n",
+            "  monitors of the games' displays: {} that did not decode left out{why}\n",
             perfy_analyze::advice::words::count(
                 usize::try_from(d.skipped).unwrap_or(usize::MAX),
                 "inventory snapshot",

@@ -1333,7 +1333,10 @@ pub(crate) fn kept_after_rejection(
     let since =
         perfy_model::time::Timestamp::from_micros(now.micros().saturating_sub(GRACE_LOOKBACK_US));
     let kept = match perfy_store::event::retention_codes_to_keep(writer.connection(), since) {
-        Ok(codes) => crate::settings_file::kept_after_rejection(defaults, &codes),
+        Ok(read) => {
+            log_refused_history_changes(log, read.refused, read.reason.as_ref());
+            crate::settings_file::kept_after_rejection(defaults, &read.codes)
+        }
         Err(e) => {
             log.warn(
                 "settings",
@@ -1356,6 +1359,53 @@ pub(crate) fn kept_after_rejection(
         );
     }
     kept
+}
+
+/// Why the newest of the rows a read refused was refused, for a log line (item 519).
+fn newest_reason(reason: Option<&perfy_store::bytes::DecodeError>) -> String {
+    reason.map_or_else(|| "no reason kept".to_owned(), ToString::to_string)
+}
+
+/// Item 519 (BC-3329): logs the stored history size changes that the start's read of them refused (a payload that
+/// does not decode, longer than any event's, or no blob), and what is read without them; nothing when it refused none.
+/// The read takes every stored change, so its count covers those the read of the newest change met.
+fn log_refused_history_changes(
+    log: &Logger,
+    refused: u32,
+    reason: Option<&perfy_store::bytes::DecodeError>,
+) {
+    if refused > 0 {
+        log.warn(
+            "settings",
+            &format!(
+                "{refused} stored history size change(s) refused (the newest: {}): the history size the store \
+                 records and the choices kept after a rejected settings file are read without them",
+                newest_reason(reason)
+            ),
+        );
+    }
+}
+
+/// Item 519 (BC-3329): logs the stored recording changes that the start's read of the recording state refused before
+/// the one it took (every one it read when none decodes), and which state that read gives; nothing when it refused
+/// none.
+fn log_refused_recording_changes(log: &Logger, read: &perfy_store::event::LastEvent) {
+    if read.refused == 0 {
+        return;
+    }
+    let state = if read.event.is_some() {
+        "the recording state is read from the change stored before them"
+    } else {
+        "no stored change is readable, so the store is taken to record recording as on"
+    };
+    log.warn(
+        "settings",
+        &format!(
+            "{} stored recording change(s) refused (the newest: {}): {state}",
+            read.refused,
+            newest_reason(read.reason.as_ref())
+        ),
+    );
 }
 
 /// The store event that brings the store's record of the history choice in line with an accepted settings file at
@@ -1399,7 +1449,11 @@ fn retention_record(
         perfy_store::event::retention_codes_to_keep(conn, since).map(|codes| (last, codes))
     });
     let (last, codes) = match read {
-        Ok(read) => read,
+        Ok((last, read)) => {
+            // Item 519: the codes' read takes every stored change, the newer ones `last` passed over included.
+            log_refused_history_changes(log, read.refused, read.reason.as_ref());
+            (last.event, read.codes)
+        }
         Err(e) => {
             log.warn(
                 "settings",
@@ -1461,8 +1515,11 @@ fn recording_record(
     now: perfy_model::time::Timestamp,
     log: &Logger,
 ) -> Option<perfy_store::event::Event> {
-    let last = match perfy_store::event::last_recording_change(writer.connection(), now) {
-        Ok(last) => last,
+    let last = match perfy_store::event::last_recording_change_read(writer.connection(), now) {
+        Ok(read) => {
+            log_refused_recording_changes(log, &read);
+            read.event
+        }
         Err(e) => {
             log.warn(
                 "settings",
@@ -2114,6 +2171,67 @@ mod retention_record_tests {
         );
     }
 
+    /// A logger whose warnings are kept in memory.
+    pub(super) fn captured() -> (
+        std::sync::Arc<perfy_model::log::Logger>,
+        perfy_model::log::Memory,
+    ) {
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(perfy_model::log::Level::Warn);
+        log.add_target(
+            Box::new(memory.clone()),
+            perfy_model::log::Level::Warn,
+            false,
+        );
+        (log, memory)
+    }
+
+    /// The lines of `memory` that hold `text`.
+    pub(super) fn holding(memory: &perfy_model::log::Memory, text: &str) -> usize {
+        memory.lines().iter().filter(|l| l.contains(text)).count()
+    }
+
+    /// Item 519 (BC-3329): the start's reads of the stored history changes log the changes they refused, one that does
+    /// not decode and a newer one over the payload cap, with the newest one's reason, once per read of them (the
+    /// record of an accepted file, then the choices kept after a rejected one), and go on with the change that decodes
+    /// before them: Keep everything is recorded, so nothing is recorded again, and it is kept. A store without a
+    /// refused change logs nothing.
+    #[test]
+    fn refused_history_changes_are_logged_with_the_newest_reason() {
+        let stored = [change(0, Choice::KeepSummaries, Choice::KeepEverything)];
+        let (_dir, writer) = writer_with("host-retention-refused", &stored);
+        let conn = writer.connection();
+        conn.execute(
+            "INSERT INTO event (ts, kind, data) VALUES (?1, 10, x'00')",
+            [at(10).micros()],
+        )
+        .expect("undecodable change");
+        conn.execute(
+            "INSERT INTO event (ts, kind, data) VALUES (?1, 10, zeroblob(?2))",
+            (at(20).micros(), perfy_store::event::MAX_PAYLOAD as i64 + 1),
+        )
+        .expect("change over the cap");
+        let (_clean_dir, clean) = writer_with("host-retention-refused-clean", &stored);
+        let line = "2 stored history size change(s) refused (the newest: event payload size in bytes exceeds the \
+                    limit of 2150): the history size the store records and the choices kept after a rejected \
+                    settings file are read without them";
+        let start = |writer: &Writer| {
+            let (log, memory) = captured();
+            let recorded =
+                retention_record(writer, &file(Choice::KeepEverything, None), at(200), &log);
+            let kept = super::kept_after_rejection(writer, Choice::default(), at(200), &log);
+            (recorded, kept, holding(&memory, line))
+        };
+        assert_eq!(
+            (start(&writer), start(&clean)),
+            (
+                (None, Some(Choice::KeepEverything), 2),
+                (None, Some(Choice::KeepEverything), 0)
+            )
+        );
+    }
+
     /// 208: a choice the defaults keep at least as long needs no record (a rejection gives the defaults), nor a
     /// stored Keep everything, nor a grace whose daily run has passed.
     #[test]
@@ -2216,6 +2334,78 @@ mod recording_record_tests {
                 }),
                 None
             )
+        );
+    }
+
+    /// Item 519 (BC-3329): the start's read of the recording state logs the newer recording changes it refused, one
+    /// over the payload cap and a newer one that does not decode, with the newest one's reason, and reads the state
+    /// from the stop stored before them: the file's stop is recorded already, so nothing is recorded. With no change
+    /// that decodes, it says that recording is taken as on, which the file (recording on) agrees with.
+    #[test]
+    fn refused_recording_changes_are_logged_with_the_state_read() {
+        let refused = |writer: &Writer| {
+            let conn = writer.connection();
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, 9, zeroblob(?2))",
+                (at(100).micros(), perfy_store::event::MAX_PAYLOAD as i64 + 1),
+            )
+            .expect("change over the cap");
+            // State 7 is neither a start nor a stop.
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, 9, x'07')",
+                [at(200).micros()],
+            )
+            .expect("undecodable change");
+        };
+        let start = |label: &str, stop: bool, settings: &Settings| {
+            let dir = perfy_testkit::TestDir::new(label);
+            let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+            let writer = Writer::new(conn, StagePolicy::default());
+            if stop {
+                event::insert(writer.connection(), &change(0, false, READER)).expect("stop");
+            }
+            refused(&writer);
+            let (log, memory) = super::retention_record_tests::captured();
+            let recorded = recording_record(&writer, settings, at(300), &log);
+            let lines: Vec<String> = memory
+                .lines()
+                .into_iter()
+                .filter(|l| l.contains("stored recording change(s) refused"))
+                .collect();
+            (recorded, lines)
+        };
+        let stopped = Settings {
+            recording: Recording::Stopped { since: at(0) },
+            last_change: Some(LastChange {
+                at: at(0),
+                sid: READER.to_owned(),
+            }),
+            ..Settings::default()
+        };
+        let (older, none) = (
+            start("host-recording-refused", true, &stopped),
+            start("host-recording-refused-all", false, &Settings::default()),
+        );
+        let says = |lines: &[String], text: &str| lines.len() == 1 && lines[0].contains(text);
+        let why = "2 stored recording change(s) refused (the newest: invalid data: recording change state): ";
+        let shown = format!("{older:?} {none:?}");
+        assert_eq!(
+            (
+                older.0,
+                says(
+                    &older.1,
+                    &format!("{why}the recording state is read from the change stored before them")
+                ),
+                none.0,
+                says(
+                    &none.1,
+                    &format!(
+                        "{why}no stored change is readable, so the store is taken to record recording as on"
+                    )
+                )
+            ),
+            (None, true, None, true),
+            "{shown}"
         );
     }
 }

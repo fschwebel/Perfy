@@ -14,7 +14,8 @@
 //! The report is gathered into a [`Report`] and rendered separately, so the golden test renders a fixture
 //! with its volatile values (file sizes, efficiency) redacted. [`problems`] lists what is wrong: a source
 //! unavailable for a reason other than absent or unsupported hardware, a store that fails to open or its
-//! quick check, inventory sources that failed, PATH directories writable by non-administrators (D8), a
+//! quick check, stored inventory or event rows that the reads refuse (items 330, 519: one line per table, counted by a
+//! read of every row), inventory sources that failed, PATH directories writable by non-administrators (D8), a
 //! self-cost above the V5 budget, disk-full or quarantine events, a PawnIO device that opens for this account or
 //! whose check failed, a schema migration that failed at a host's start while the store still does not open
 //! (R2-F05, code `store-migrate-failed`). The command exits with 1 when there is any.
@@ -235,6 +236,31 @@ pub fn pawnio_check(account: &AccountClass, open: &dyn Fn() -> Exposure) -> Pawn
     }
 }
 
+/// The rows of a table that a read of every row refused (item 519, BC-3329): those that every read of the table leaves
+/// out, among the rows it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRefusals {
+    /// The rows refused.
+    pub refused: u32,
+    /// The rows read: every row of the table.
+    pub read: u64,
+    /// Why the newest of them (by row id) was refused.
+    pub why: String,
+}
+
+/// What a read of every row refused (`perfy_store::view::RowsRefused`); `None` when it refused none or did not read.
+fn table_refusals(
+    read: Result<perfy_store::view::RowsRefused, perfy_store::view::ViewError>,
+) -> Option<TableRefusals> {
+    let read = read.ok()?;
+    let why = read.reason?.to_string();
+    (read.refused > 0).then_some(TableRefusals {
+        refused: read.refused,
+        read: read.read,
+        why,
+    })
+}
+
 /// The stored inventory as the report reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InventoryFacts {
@@ -245,6 +271,9 @@ pub struct InventoryFacts {
     /// Item 330: the rows that read refused (those newer than `latest`, or every row it read when none decodes), and
     /// why the newest of them was; `None` when it refused none.
     pub refused: Option<(u32, String)>,
+    /// Item 519: the rows of the table that every read of it refuses (`perfy_store::inventory::refused_rows`, the
+    /// read of the keys new to the inventory); `None` when none is.
+    pub refused_in_all: Option<TableRefusals>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +305,16 @@ pub struct Report {
     /// The last committed tick of the 1 s timeline.
     pub last_sample: Option<Timestamp>,
     pub events: Vec<Event>,
+    /// Item 519 (BC-3329): the event rows of the window that the read of `events` refused, and why the newest of them
+    /// (by row id) was; `None` when it refused none.
+    pub events_refused: Option<(u32, String)>,
+    /// The disk-full rows before the window that the read of `events` looked up for an episode reaching into it and
+    /// refused, and why the newest of them was; `None` when it refused none. Apart from `events_refused`, whose rows
+    /// lie in the window (519-correctness-1, BC-3436).
+    pub events_refused_before: Option<(u32, String)>,
+    /// Item 519: the event rows that every read of the events refuses (`perfy_store::event::refused_rows`); `None`
+    /// when none is.
+    pub events_refused_in_all: Option<TableRefusals>,
     /// The host's recorded exits of the last 24 hours (`host-exits.txt` next to the database, R28b-F02), and
     /// the causes it stays up degraded for now.
     pub host_exits: Vec<(Timestamp, String)>,
@@ -374,6 +413,9 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         gaps: (Vec::new(), 0),
         last_sample: None,
         events: Vec::new(),
+        events_refused: None,
+        events_refused_before: None,
+        events_refused_in_all: None,
         host_exits: Vec::new(),
         host_degraded: Vec::new(),
     };
@@ -441,6 +483,8 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
             stored: n,
             latest: read.snapshot,
             refused: read.reason.map(|why| (read.refused, why.to_string())),
+            // Item 519: every row, one at a time (the view's one snapshot: the rows `stored` counts).
+            refused_in_all: table_refusals(view.inventory_refused_rows()),
         }),
         _ => None,
     };
@@ -468,7 +512,16 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         let listed = parts.into_iter().rev().take(MAX_LISTED).rev().collect();
         report.gaps = (listed, total);
     }
-    report.events = view.events(from, now).unwrap_or_default();
+    // Item 519: with the rows of the window the read refused, the disk-full rows before it apart, and those of every
+    // row of the table.
+    if let Ok(read) = view.events_read(from, now) {
+        report.events_refused = read.reason.map(|why| (read.refused, why.to_string()));
+        report.events_refused_before = read
+            .reason_before
+            .map(|why| (read.refused_before, why.to_string()));
+        report.events = read.events;
+    }
+    report.events_refused_in_all = table_refusals(view.event_refused_rows());
     report
 }
 
@@ -505,15 +558,36 @@ pub fn problems(r: &Report) -> Vec<String> {
             Err(e) => out.push(format!("store: {e}")),
         },
     }
-    // Item 330: a stored row that does not read is damage to the store, as a quick_check finding is.
-    if let Some(InventoryFacts {
-        refused: Some((n, why)),
-        ..
-    }) = &r.inventory
-    {
+    // Item 330: a stored row that does not read is damage to the store, as a quick_check finding is. Item 519: one line
+    // per table, counted by the read of every row when it read (it counts each refused row once), else by the read that
+    // refused them.
+    let inventory = r.inventory.as_ref().and_then(|i| {
+        i.refused_in_all
+            .as_ref()
+            .map(|t| (t.refused, t.why.as_str()))
+            .or_else(|| i.refused.as_ref().map(|(n, why)| (*n, why.as_str())))
+    });
+    if let Some((n, why)) = inventory {
         out.push(format!(
             "store: {n} inventory snapshot row(s) refused: {why}"
         ));
+    }
+    // Without the read of every row: the rows of the window and the disk-full rows before it, each refused row once
+    // (the two parts of the read read different rows); the reason of the window's newest, else of those before it.
+    let events = r
+        .events_refused_in_all
+        .as_ref()
+        .map(|t| (t.refused, t.why.as_str()))
+        .or_else(|| {
+            let (within, before) = (&r.events_refused, &r.events_refused_before);
+            let n = |p: &Option<(u32, String)>| p.as_ref().map_or(0, |(n, _)| *n);
+            within
+                .as_ref()
+                .or(before.as_ref())
+                .map(|(_, why)| (n(within).saturating_add(n(before)), why.as_str()))
+        });
+    if let Some((n, why)) = events {
+        out.push(format!("store: {n} event row(s) refused: {why}"));
     }
     if let Some(s) = r.inventory.as_ref().and_then(|i| i.latest.as_ref()) {
         for i in s.items().iter().filter(|i| i.key.ends_with(".error")) {
@@ -865,6 +939,14 @@ pub fn render(r: &Report) -> String {
                 };
                 out.push_str(&format!("  {n} {which} (the newest: {why})\n"));
             }
+            // Item 519: the rows that every read of the table refuses, wherever they are.
+            if let Some(t) = &i.refused_in_all {
+                out.push_str(&format!(
+                    "  {} of the {} row(s) refused (the newest: {}): the inventory history (Compare, Explain, the \
+                     names of removed devices) is read without them\n",
+                    t.refused, t.read, t.why
+                ));
+            }
             for line in i.latest.iter().flat_map(inventory_lines) {
                 out.push_str(&format!("  {line}\n"));
             }
@@ -955,6 +1037,27 @@ pub fn render(r: &Report) -> String {
                 shown(new.as_deref().unwrap_or("(none)"))
             ));
         }
+    }
+    // Item 519: the event rows refused, of the window, the disk-full rows before it, and of the whole table (listed
+    // only when there are some).
+    if let Some((n, why)) = &r.events_refused {
+        out.push_str(&format!(
+            "  {n} event row(s) of the last 24 h refused (the newest: {why}): left out of the events and the causes \
+             of gaps above\n"
+        ));
+    }
+    if let Some((n, why)) = &r.events_refused_before {
+        out.push_str(&format!(
+            "  {n} disk-full event row(s) from before the last 24 h refused (the newest: {why}): a disk-full episode \
+             that reaches into the last 24 h may be missing from the events and the causes of gaps above\n"
+        ));
+    }
+    if let Some(t) = &r.events_refused_in_all {
+        out.push_str(&format!(
+            "  {} of the {} stored event row(s) refused (the newest: {}): the timeline, Sessions, Advice, Compare \
+             and the causes of gaps are read without them\n",
+            t.refused, t.read, t.why
+        ));
     }
     // Listed only when there are exits, so a healthy report is unchanged.
     if !r.host_exits.is_empty() {

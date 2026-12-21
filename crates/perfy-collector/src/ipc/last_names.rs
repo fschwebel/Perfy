@@ -116,6 +116,8 @@ impl LastNames {
             state.retry_at = retry_at;
             return (state.items_of(of), false);
         };
+        // Item 519: the rows the read refused (`read.refused`) leave their devices with PCI ids or entity keys; the
+        // reply has no place for the count, and `perfy-collector doctor` reports every refused inventory row.
         let items = gone_items(&read.names);
         let mut state = self.lock();
         let earlier = state.items_of(of);
@@ -274,7 +276,11 @@ mod tests {
     type Read = Result<perfy_store::last_names::LastNames, ViewError>;
 
     fn read_of(names: Vec<LastName>, cut: bool) -> Read {
-        Ok(perfy_store::last_names::LastNames { names, cut })
+        Ok(perfy_store::last_names::LastNames {
+            names,
+            cut,
+            ..perfy_store::last_names::LastNames::default()
+        })
     }
 
     fn igpu() -> LastName {

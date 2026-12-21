@@ -598,3 +598,61 @@ fn minutes_stored_before_the_free_space_series_read_as_not_measured() {
     assert_eq!(d17.severity, perfy_analyze::advice::Severity::Warning);
     assert!(d17.missing.is_empty(), "{:?}", d17.missing);
 }
+
+/// Item 519 (BC-3329, 519-correctness-2): the Inputs line of the inventory changes names the event rows their read
+/// refused, with the reason of the newest (by id): a change whose bits name neither value, then an older one over the
+/// payload cap stored after it. The change that decodes is counted; before the damage the line had no such words.
+#[test]
+fn the_inputs_line_of_the_changes_names_the_rows_their_read_refused() {
+    let dir = TestDir::new("advice-519-refused-changes");
+    // A store with the groups staged; each evaluation reads through a view opened after the rows it should see.
+    drop(Store::new(&dir).view(&dir));
+    let now = Timestamp::from_secs(NOW);
+    let line = |view: &StoreView| {
+        let e = evaluate(view, now).expect("evaluate");
+        e.inputs
+            .lines()
+            .find(|l| l.contains("inventory change event"))
+            .map(str::to_owned)
+    };
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    perfy_store::event::insert(
+        &conn,
+        &perfy_store::event::Event::InventoryChange {
+            ts: Timestamp::from_secs(NOW - 2 * DAY_S),
+            key: "bios.version".to_owned(),
+            old: Some("1".to_owned()),
+            new: Some("2".to_owned()),
+        },
+    )
+    .expect("change");
+    let clean = line(&StoreView::open(&dir.join("perfy.db")).expect("view"));
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 6, x'00')",
+        [Timestamp::from_secs(NOW - DAY_S).micros()],
+    )
+    .expect("undecodable change");
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 6, zeroblob(?2))",
+        (
+            Timestamp::from_secs(NOW - 3 * DAY_S).micros(),
+            i64::try_from(perfy_store::event::MAX_PAYLOAD + 1).expect("cap"),
+        ),
+    )
+    .expect("change over the cap");
+    drop(conn);
+    let since = crate::format::utc(before(now, CHANGE_DAYS * DAY_US));
+    assert_eq!(
+        (
+            clean,
+            line(&StoreView::open(&dir.join("perfy.db")).expect("view"))
+        ),
+        (
+            Some(format!("  1 inventory change event since {since}")),
+            Some(format!(
+                "  1 inventory change event since {since}; 2 stored event row(s) since then could not be read (the \
+                 newest: event payload size in bytes exceeds the limit of 2150): a change they record may be missing"
+            ))
+        )
+    );
+}

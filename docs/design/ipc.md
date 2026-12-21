@@ -282,7 +282,11 @@ left out; the lists of structured entries (items, workload sections, states, lim
 entries, and the events their most important (every setting and device change, then the newest 32 runs, then the
 annotations, the other runs and the newest minor changes; D11, DEC-134, H3-07, `perfy_model::change`), oldest
 first; the wire has no count field for them (SG3A-F18), so the count left out is an input line of `AdviceReply`
-and a note of `TimelineReply` (H3-07; a count field waits for the next wire version). A reply filled to
+and a note of `TimelineReply` (H3-07; a count field waits for the next wire version). The event rows the read
+refused (a payload that does not decode or longer than its cap) are named the same way, with the newest one's
+reason, those of the range apart from the disk-full rows before it; `CompareReply` names those of a side's read of
+its run marks among its not-checked lines, and the Inputs line of the inventory changes those of its 400 days (item
+519, BC-3329). A reply filled to
 every cap fits the 16 MiB frame (test
 `replies_filled_to_every_cap_fit_in_a_response_frame`). The texts are the analysis' words plus external strings
 (inventory values, image names, labels, annotation texts): clients escape them before display. The SID stored with
@@ -331,7 +335,9 @@ set aside; the Advice and Timeline replies never carry them): their texts are th
 without local times, and external strings (labels, annotation texts, inventory values) that clients escape. The
 episodes of one session come from a `Timeline` per minute over its span, so `Episodes` and `Events` are not
 separate requests. The collector has no record of its own starts and stops (the `session` table is never written),
-so service restarts are not among the events. A reply filled to every cap fits the 16 MiB frame (about 5 MB;
+so service restarts are not among the events. The notes name the session rows that could not be read, and the event
+rows the read refused with the newest one's reason (item 519, as for `AdviceReply`). A reply filled to every cap fits
+the 16 MiB frame (about 5 MB;
 `v3_replies_filled_to_every_cap_fit_in_a_response_frame`).
 
 v5 (`proto_version` 5, ADVICE-BG): one read-only request, answered from memory (no store read, no pool). Layout in

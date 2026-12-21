@@ -24,6 +24,10 @@
 //! limits or, where the encoder leaves its counts to its callers, from the decoder's (storage.md §7, "Blob size
 //! caps"). The stage rows and the process blocks have no cap: their encoders' limits bound no blob usefully below
 //! SQLite's own limit of 10^9 bytes (a stage blob may exceed it, a process block reach about 0.41 GB).
+//!
+//! Refused rows (item 519, BC-3329): the inventory and event reads count the rows they refuse and keep the newest
+//! one's reason ([`Refusals`]); a read of every row of either table ([`RowsRefused`]) gives the store's health report
+//! the count of each table.
 
 use crate::bytes::DecodeError;
 use rusqlite::types::ValueRef;
@@ -67,10 +71,83 @@ pub(crate) fn capped<'a>(
 /// or a value that is no blob; item 518).
 pub(crate) type CappedBlob = Result<Vec<u8>, DecodeError>;
 
+/// The rows a read refused (item 519, BC-3329): how many, and why the newest of them was refused, the newest by the
+/// order key the read gives each row (its id, or its time and id), whatever order the read takes the rows in. A read
+/// counts each row it skips once, where it refuses it, so that the caller can say that rows were left out and why.
+#[derive(Debug, Clone)]
+pub(crate) struct Refusals<K> {
+    rows: u32,
+    newest: Option<(K, DecodeError)>,
+}
+
+impl<K: Ord> Refusals<K> {
+    pub(crate) fn new() -> Refusals<K> {
+        Refusals {
+            rows: 0,
+            newest: None,
+        }
+    }
+
+    /// Counts the row of order key `key`, refused for `why`.
+    pub(crate) fn note(&mut self, key: K, why: DecodeError) {
+        self.rows = self.rows.saturating_add(1);
+        if self.newest.as_ref().is_none_or(|(newest, _)| key > *newest) {
+            self.newest = Some((key, why));
+        }
+    }
+
+    /// The rows counted, and why the newest of them was refused (`None` when none was).
+    pub(crate) fn into_parts(self) -> (u32, Option<DecodeError>) {
+        (self.rows, self.newest.map(|(_, why)| why))
+    }
+}
+
+/// What a read of every row of a table refused (item 519, BC-3329), for the store's health report (`perfy-collector
+/// doctor`): the rows it read, those it refused (a value that does not decode, one longer than its kind's cap, or a
+/// value that is no blob), and why the newest of them (by row id) was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowsRefused {
+    pub read: u64,
+    pub refused: u32,
+    pub reason: Option<DecodeError>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    /// Item 519: every row noted is counted, and the reason kept is the one of the greatest order key, whichever order
+    /// the rows come in (a history read takes the rows before its range newest first, then those within it oldest
+    /// first); none noted gives no reason.
+    #[test]
+    fn refusals_count_every_row_and_keep_the_newest_reason_in_any_order() {
+        let why = |n: u64| DecodeError::TooLarge {
+            what: "test",
+            max: n,
+        };
+        let counted = |keys: &[u64]| {
+            let mut r = Refusals::new();
+            for &k in keys {
+                r.note(k, why(k));
+            }
+            r.into_parts()
+        };
+        assert_eq!(
+            [
+                counted(&[1, 2, 3]),
+                counted(&[3, 2, 1]),
+                counted(&[2, 3, 1]),
+                counted(&[])
+            ],
+            [
+                (3, Some(why(3))),
+                (3, Some(why(3))),
+                (3, Some(why(3))),
+                (0, None)
+            ]
+        );
+    }
 
     /// Item 518: each kind's capped read states its cap as a number, so that its statements stay constants; that
     /// number is the kind's cap. The constants' assertions fail the build when the limits change the caps; this fails

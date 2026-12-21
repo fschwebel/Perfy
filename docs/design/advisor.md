@@ -2893,6 +2893,10 @@ A period without recording (#88) therefore shortens the evidence but changes no 
   windows, left out of both sides", or "2 sessions that span both windows (Gaming 3.0 h, Compiling 5 min), left
   out of both sides", at most three named (item 453, 2026-12-06: it was a unit of both sides with the same
   numbers, so a long game around a change compared with itself). The comparability verdict is not changed.
+  The event rows that a side's read of its run marks refused (a payload that does not decode or longer than its cap)
+  are named in a "not checked" line: "the runs of after: 2 stored event row(s) of the window and the day before it
+  could not be read (the newest: invalid data: mark bits): a run they record may be missing" (item 519, BC-3329;
+  test `compare_cmd_tests::the_event_rows_a_sides_read_of_its_marks_refused_are_named`).
 - Tests: unit tests (a clear speed-up gives an interval below zero, identical sides an interval around zero, one
   unit no interval, determinism, each not-comparable reason, limiter shares, escaping); a replayed store of eight
   F2 builds with run marks whose wall time drops after day 2 (`compare_cmd_tests.rs`, golden

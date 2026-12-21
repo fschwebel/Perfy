@@ -2389,12 +2389,18 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   inventory snapshot (displays, GPUs with Resizable BAR, pagefile, `.wslconfig`, PATH with the directories that are
   not admin-only); the collector's self-cost over the last hour (mean and p95 CPU ms/s against the V5 budget,
   latest working set, private bytes, handles, threads); the gaps of the 1 s timeline with their cause and the store
-  events of the last 24 h. Problems (exit code 1): a source unavailable for a reason other than `NotPresent`,
-  `NotSupported`, `DisabledByConfig`, `BuiltWithoutFeature` or `NeedsUserSession`; a store that does not open or
-  fails `quick_check`; inventory `*.error` items; PATH directories writable by non-administrators (D8); mean CPU
-  above 15 ms/s or private bytes of 100 MB or more; disk-full or quarantine events. Golden:
-  `crates/perfy-collector/tests/golden/doctor-report.txt` (fixture database, sizes and efficiency redacted). The UI
-  exe has no `doctor` command: its About page shows the live status over the pipe.
+  events of the last 24 h. Rows that the store's reads refuse (a blob over its kind's cap, one that does not decode;
+  items 330 and 519, [storage.md](storage.md) §4): under the inventory, the newer rows the latest read refused and
+  the rows of the whole table refused; under the events, those of the last 24 h (left out of the counts), apart from
+  them the disk-full rows before the 24 h that the read looks up for an episode reaching into them, and those of the
+  whole table; each with the newest one's reason and what is read without them. Problems (exit code 1): a source
+  unavailable for a reason other than `NotPresent`, `NotSupported`, `DisabledByConfig`, `BuiltWithoutFeature` or
+  `NeedsUserSession`; a store that does not open or fails `quick_check`; refused inventory or event rows (one line
+  per table, counted by the read of every row); inventory `*.error` items; PATH directories writable by
+  non-administrators (D8); mean CPU above 15 ms/s or private bytes of 100 MB or more; disk-full or quarantine events.
+  Goldens: `crates/perfy-collector/tests/golden/doctor-report.txt` (fixture database, sizes and efficiency
+  redacted) and `doctor-report-refused.txt` (the same with refused rows in both tables). The UI exe has no `doctor`
+  command: its About page shows the live status over the pipe.
 - Reason codes (numeric values assigned in `perfy-model` at M1a; append-only):
 
   | Code | Meaning |

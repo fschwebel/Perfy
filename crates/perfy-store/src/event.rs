@@ -9,9 +9,13 @@
 //! Gap labels (storage.md §5): [`gap_parts`] cuts a gap of the timeline into parts, each named by what happened in
 //! it from the events around it: recording stopped, a suspend, a disk-full episode, a clock step, or nothing known
 //! (the collector was not running, or a source had no data).
+//!
+//! Refused rows (item 519, BC-3329): each read counts the rows whose payload it refuses (one that does not decode,
+//! longer than [`MAX_PAYLOAD`] or no blob) and keeps the newest one's reason ([`EventRead`], [`LastEvent`],
+//! [`RetentionCodes`], `record::LastChanges`); [`refused_rows`] reads every row for `perfy-collector doctor`.
 
 use crate::bytes::{DecodeError, Reader, Writer, varint_len};
-use crate::capped::capped;
+use crate::capped::{Refusals, RowsRefused, capped};
 use perfy_model::frame::GroupId;
 use perfy_model::inventory;
 use perfy_model::time::Timestamp;
@@ -518,11 +522,23 @@ pub struct EventRead {
     pub events: Vec<Event>,
     /// Older rows of the range beyond the cap, not read.
     pub left_out: u64,
+    /// Item 519 (BC-3329): the rows of the range read that were refused and left out of `events` (a payload that does
+    /// not decode, longer than [`MAX_PAYLOAD`] or no blob).
+    pub refused: u32,
+    /// Why the newest of them (by row id) was refused; `None` when none was.
+    pub reason: Option<DecodeError>,
+    /// The disk-full rows before the range that the read looked up (among the [`LOOKBACK_ROWS`] newest rows before
+    /// it) and refused: an episode one of them recorded may reach into the range. Counted apart from `refused`, so
+    /// that a count of the range's rows holds only them (519-correctness-1, BC-3436: `doctor` reported a disk-full row
+    /// refused three days before its 24 h window as a row of the window).
+    pub refused_before: u32,
+    /// Why the newest of them (by row id) was refused; `None` when none was.
+    pub reason_before: Option<DecodeError>,
 }
 
 /// The events whose `ts` lies in `[from, to]`, plus disk-full episodes that started earlier and reach into
 /// it, in id order; rows that fail to decode are left out. At most [`MAX_EVENT_ROWS`] rows of the range, the
-/// newest ([`load_range_capped`]).
+/// newest ([`load_range_capped`], which also counts the rows refused).
 pub fn load_range(
     conn: &Connection,
     from: Timestamp,
@@ -573,7 +589,8 @@ type CappedRow = (
 /// [`load_range`] with at most `cap` rows of the range: the newest are read and the older ones counted (one
 /// statement, so the rows and the count come from one snapshot, BC-99). Disk-full episodes from before `from`
 /// that reach into the range are read beside them, among the [`LOOKBACK_ROWS`] newest rows before it, and are not
-/// counted against the cap.
+/// counted against the cap. The rows refused are counted with the newest one's reason, those of the range
+/// ([`EventRead::refused`]) apart from the disk-full rows before it ([`EventRead::refused_before`]).
 pub fn load_range_capped(
     conn: &Connection,
     from: Timestamp,
@@ -616,14 +633,20 @@ pub(crate) fn load_range_looking_back(
     let mut total = 0u64;
     let mut read_in_range = 0u64;
     let mut events: Vec<(i64, Event)> = Vec::with_capacity(rows.len());
+    // The rows of the range, and the disk-full rows before it (the statement's second part reads only those before
+    // `from`, its first part only those from it).
+    let (mut refused, mut refused_before) = (Refusals::new(), Refusals::new());
     for (id, ts, event, count) in rows {
         match (id, ts, event, count) {
             (Some(id), Some(ts), Some(event), _) => {
-                if ts >= from.micros() {
+                let in_range = ts >= from.micros();
+                if in_range {
                     read_in_range = read_in_range.saturating_add(1);
                 }
-                if let Ok(event) = event {
-                    events.push((id, event));
+                match event {
+                    Ok(event) => events.push((id, event)),
+                    Err(why) if in_range => refused.note(id, why),
+                    Err(why) => refused_before.note(id, why),
                 }
             }
             (None, _, _, Some(n)) => total = u64::try_from(n).unwrap_or(0),
@@ -631,6 +654,8 @@ pub(crate) fn load_range_looking_back(
         }
     }
     events.sort_unstable_by_key(|e| e.0);
+    let (refused, reason) = refused.into_parts();
+    let (refused_before, reason_before) = refused_before.into_parts();
     Ok(EventRead {
         events: events
             .into_iter()
@@ -641,6 +666,10 @@ pub(crate) fn load_range_looking_back(
             })
             .collect(),
         left_out: total.saturating_sub(read_in_range),
+        refused,
+        reason,
+        refused_before,
+        reason_before,
     })
 }
 
@@ -992,75 +1021,126 @@ const RECORDING_NEAR_SQL: &str = concat!(
      (SELECT id FROM event WHERE ts <= ?1 ORDER BY ts DESC, id DESC LIMIT ?3) AND kind = ?2"
 );
 
+/// What a read of the newest event of a kind found (item 519, BC-3329), as `inventory::LatestRead` does: the newest
+/// one that decodes, if any, and the rows of that kind refused before it (those newer than `event`, or every row read
+/// when none decodes) with the newest one's reason.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LastEvent {
+    pub event: Option<Event>,
+    pub refused: u32,
+    pub reason: Option<DecodeError>,
+}
+
+impl LastEvent {
+    fn new<K: Ord>(event: Option<Event>, refused: Refusals<K>) -> LastEvent {
+        let (refused, reason) = refused.into_parts();
+        LastEvent {
+            event,
+            refused,
+            reason,
+        }
+    }
+}
+
 /// [`last_recording_change`] among the `rows` newest event rows at or before `at` (R476-B3, [`LOOKBACK_ROWS`]): the
-/// request paths' read ([`crate::view::StoreView::gap_parts`]); `None` when none of them is a recording change
+/// request paths' read ([`crate::view::StoreView::gap_parts`]); no event when none of them is a recording change
 /// that decodes. The host's read at its start, which decides whether recording is stopped, keeps the whole walk.
 /// Each payload is decoded as it is read (item 330: the payloads of every recording change were kept until the end).
 pub fn last_recording_change_within(
     conn: &Connection,
     at: Timestamp,
     rows: usize,
-) -> rusqlite::Result<Option<Event>> {
+) -> rusqlite::Result<LastEvent> {
     let mut st = conn.prepare(RECORDING_NEAR_SQL)?;
     let limit = i64::try_from(rows).unwrap_or(i64::MAX);
     let kind = EventKind::RecordingChange as i64;
     let mut found = st
         .query_map((at.micros(), kind, limit), |r| {
             let ts: i64 = r.get(1)?;
-            Ok((
-                r.get::<_, i64>(0)?,
-                ts,
-                stored(ts, kind, r.get_ref(2)?).ok(),
-            ))
+            Ok((r.get::<_, i64>(0)?, ts, stored(ts, kind, r.get_ref(2)?)))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     // The later row on equal times, as `last_recording_change` reads them.
     found.sort_unstable_by_key(|(id, ts, _)| (*ts, *id));
-    Ok(found.into_iter().rev().find_map(|(_, _, event)| event))
+    let mut refused = Refusals::new();
+    for (id, ts, event) in found.into_iter().rev() {
+        match event {
+            Ok(event) => return Ok(LastEvent::new(Some(event), refused)),
+            Err(why) => refused.note((ts, id), why),
+        }
+    }
+    Ok(LastEvent::new(None, refused))
 }
 
 /// The latest recording change at or before `at` (the later row on equal times), if any: whether recording was
-/// stopped at `at` ([`gap_parts`]). Rows that fail to decode are skipped. Reads the `ts` index backwards from `at`
-/// to the first recording change, every older row when there is none: the host's read at its start; the request
-/// paths read [`last_recording_change_within`].
+/// stopped at `at` ([`gap_parts`]). Rows that fail to decode are skipped ([`last_recording_change_read`] counts them).
+/// Reads the `ts` index backwards from `at` to the first recording change that decodes, every older row when there is
+/// none; the request paths read [`last_recording_change_within`].
 pub fn last_recording_change(conn: &Connection, at: Timestamp) -> rusqlite::Result<Option<Event>> {
+    Ok(last_recording_change_read(conn, at)?.event)
+}
+
+/// [`last_recording_change`] with the newer recording changes it refused and the newest one's reason ([`LastEvent`]):
+/// the host's read at its start, which logs them.
+pub fn last_recording_change_read(conn: &Connection, at: Timestamp) -> rusqlite::Result<LastEvent> {
     let mut st = conn.prepare(concat!(
-        "SELECT ts, ",
+        "SELECT id, ts, ",
         event_data!(),
         " FROM event WHERE ts <= ?1 AND kind = ?2 ORDER BY ts DESC, id DESC"
     ))?;
     let kind = EventKind::RecordingChange as i64;
     let mut rows = st.query((at.micros(), kind))?;
+    let mut refused = Refusals::new();
     while let Some(r) = rows.next()? {
-        if let Ok(e) = stored(r.get(0)?, kind, r.get_ref(1)?) {
-            return Ok(Some(e));
+        let (id, ts): (i64, i64) = (r.get(0)?, r.get(1)?);
+        match stored(ts, kind, r.get_ref(2)?) {
+            Ok(event) => return Ok(LastEvent::new(Some(event), refused)),
+            Err(why) => refused.note((ts, id), why),
         }
     }
-    Ok(None)
+    Ok(LastEvent::new(None, refused))
 }
 
 /// The history changes newest first (by row id), for [`retention_codes_to_keep`] and [`last_retention_change`].
 const RETENTION_CHANGES_SQL: &str = concat!(
-    "SELECT ts, ",
+    "SELECT id, ts, ",
     event_data!(),
     " FROM event WHERE kind = ?1 ORDER BY id DESC"
 );
 
+/// What [`retention_codes_to_keep`] read: the codes, and the history changes it refused (item 519, BC-3329), whose
+/// choices the codes leave out, with the newest one's reason (by row id).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RetentionCodes {
+    pub codes: Vec<u8>,
+    pub refused: u32,
+    pub reason: Option<DecodeError>,
+}
+
 /// The history choice codes a rejected or unreadable settings file may have kept (206b, DEC-193): the new choice of
 /// the newest history change (by row id, the order the collector applied them), and the old and new choices of
 /// every history change at or after `since` (a change that may still be in its grace, RS-1). Rows that fail to
-/// decode are skipped. Reads every history change once (at most 100 per reader and day, kept with the history tier).
-pub fn retention_codes_to_keep(conn: &Connection, since: Timestamp) -> rusqlite::Result<Vec<u8>> {
+/// decode are skipped and counted. Reads every history change once (at most 100 per reader and day, kept with the
+/// history tier).
+pub fn retention_codes_to_keep(
+    conn: &Connection,
+    since: Timestamp,
+) -> rusqlite::Result<RetentionCodes> {
     let mut st = conn.prepare(RETENTION_CHANGES_SQL)?;
     let kind = EventKind::RetentionChange as i64;
     let mut rows = st.query([kind])?;
     let mut codes = Vec::new();
+    let mut refused = Refusals::new();
     let mut newest = true;
     while let Some(r) = rows.next()? {
-        let Ok(Event::RetentionChange { ts, old, new, .. }) =
-            stored(r.get(0)?, kind, r.get_ref(1)?)
-        else {
-            continue;
+        let (ts, old, new) = match stored(r.get(1)?, kind, r.get_ref(2)?) {
+            Ok(Event::RetentionChange { ts, old, new, .. }) => (ts, old, new),
+            // `stored` decodes the kind it is given: no other event.
+            Ok(_) => continue,
+            Err(why) => {
+                refused.note(r.get::<_, i64>(0)?, why);
+                continue;
+            }
         };
         if newest {
             codes.push(new);
@@ -1070,21 +1150,57 @@ pub fn retention_codes_to_keep(conn: &Connection, since: Timestamp) -> rusqlite:
             codes.extend([old, new]);
         }
     }
-    Ok(codes)
+    let (refused, reason) = refused.into_parts();
+    Ok(RetentionCodes {
+        codes,
+        refused,
+        reason,
+    })
 }
 
-/// The newest history change (by row id, as [`retention_codes_to_keep`] reads them) that decodes, if any: the
-/// collector compares it with the settings file at start (208).
-pub fn last_retention_change(conn: &Connection) -> rusqlite::Result<Option<Event>> {
+/// The newest history change (by row id, as [`retention_codes_to_keep`] reads them) that decodes, if any, and the newer
+/// ones refused ([`LastEvent`]): the collector compares it with the settings file at start (208).
+pub fn last_retention_change(conn: &Connection) -> rusqlite::Result<LastEvent> {
     let mut st = conn.prepare(RETENTION_CHANGES_SQL)?;
     let kind = EventKind::RetentionChange as i64;
     let mut rows = st.query([kind])?;
+    let mut refused = Refusals::new();
     while let Some(r) = rows.next()? {
-        if let Ok(e) = stored(r.get(0)?, kind, r.get_ref(1)?) {
-            return Ok(Some(e));
+        match stored(r.get(1)?, kind, r.get_ref(2)?) {
+            Ok(event) => return Ok(LastEvent::new(Some(event), refused)),
+            Err(why) => refused.note(r.get::<_, i64>(0)?, why),
         }
     }
-    Ok(None)
+    Ok(LastEvent::new(None, refused))
+}
+
+/// Every row of the table, in id order, for [`refused_rows`].
+const EVERY_ROW_SQL: &str = concat!(
+    "SELECT id, ts, kind, ",
+    event_data!(),
+    " FROM event ORDER BY id"
+);
+
+/// The rows of the table that the reads of the events refuse (item 519, BC-3329), each read leaving out those among the
+/// rows it reads: a payload that does not decode, longer than [`MAX_PAYLOAD`] (refused unread) or no blob. For
+/// `perfy-collector doctor`: reads every row, one payload at a time, each decoded and dropped.
+pub fn refused_rows(conn: &Connection) -> rusqlite::Result<RowsRefused> {
+    let mut st = conn.prepare(EVERY_ROW_SQL)?;
+    let mut rows = st.query([])?;
+    let mut read = 0u64;
+    let mut refused = Refusals::new();
+    while let Some(r) = rows.next()? {
+        read = read.saturating_add(1);
+        if let Err(why) = stored(r.get(1)?, r.get(2)?, r.get_ref(3)?) {
+            refused.note(r.get::<_, i64>(0)?, why);
+        }
+    }
+    let (refused, reason) = refused.into_parts();
+    Ok(RowsRefused {
+        read,
+        refused,
+        reason,
+    })
 }
 
 /// Every event in id order (rows that fail to decode are returned as errors in place).
@@ -1576,7 +1692,11 @@ mod tests {
         for t in 10..15 {
             insert(&conn, &Event::Suspend { ts: s(t) }).expect("insert");
         }
-        let within = |rows| last_recording_change_within(&conn, s(20), rows).expect("read");
+        let within = |rows| {
+            last_recording_change_within(&conn, s(20), rows)
+                .expect("read")
+                .event
+        };
         assert_eq!(
             (
                 within(7),
@@ -2130,7 +2250,12 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("event-retention-codes");
         let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
         let s = Timestamp::from_secs;
-        assert_eq!(retention_codes_to_keep(&conn, s(0)).expect("read"), []);
+        let codes = |since| {
+            retention_codes_to_keep(&conn, s(since))
+                .expect("read")
+                .codes
+        };
+        assert_eq!(codes(0), []);
         let change = |ts: i64, old: u8, new: u8| Event::RetentionChange {
             ts: s(ts),
             old,
@@ -2146,13 +2271,10 @@ mod tests {
         )
         .expect("undecodable row");
         // The newest decodable row (time 50, inserted last) names 2; since 60 adds the change at 100.
+        assert_eq!(codes(60), [2, 7, 4]);
+        assert_eq!(codes(1000), [2]);
         assert_eq!(
-            retention_codes_to_keep(&conn, s(60)).expect("read"),
-            [2, 7, 4]
-        );
-        assert_eq!(retention_codes_to_keep(&conn, s(1000)).expect("read"), [2]);
-        assert_eq!(
-            last_retention_change(&conn).expect("read"),
+            last_retention_change(&conn).expect("read").event,
             Some(change(50, 4, 2))
         );
     }
@@ -2162,7 +2284,7 @@ mod tests {
     fn without_a_decodable_history_change_there_is_no_last_one() {
         let dir = perfy_testkit::TestDir::new("event-retention-last");
         let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
-        let empty = last_retention_change(&conn).expect("read");
+        let empty = last_retention_change(&conn).expect("read").event;
         conn.execute(
             "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, x'00')",
             (
@@ -2172,7 +2294,7 @@ mod tests {
         )
         .expect("undecodable row");
         assert_eq!(
-            (empty, last_retention_change(&conn).expect("read")),
+            (empty, last_retention_change(&conn).expect("read").event),
             (None, None)
         );
     }
@@ -2354,10 +2476,13 @@ mod tests {
         (
             load_range(conn, s(7), s(30)).map_err(text),
             last_recording_change(conn, s(30))
-                .and_then(|a| Ok((a, last_recording_change_within(conn, s(30), LOOKBACK_ROWS)?)))
+                .and_then(|a| {
+                    let within = last_recording_change_within(conn, s(30), LOOKBACK_ROWS)?;
+                    Ok((a, within.event))
+                })
                 .map_err(text),
             retention_codes_to_keep(conn, s(0))
-                .and_then(|a| Ok((a, last_retention_change(conn)?)))
+                .and_then(|a| Ok((a.codes, last_retention_change(conn)?.event)))
                 .map_err(text),
             crate::record::last_changes(conn, &[&[field.as_str()]], s(30)).map_err(text),
             load(conn).map_err(text),
@@ -2395,6 +2520,206 @@ mod tests {
         let events = capped_fixture(&path, i64::try_from(MAX_PAYLOAD + 1).expect("cap"));
         let conn = crate::db::open(&path, crate::db::Access::ReadOnly).expect("open");
         assert_eq!(capped_reads(&conn), capped_expected(&events));
+    }
+
+    /// The store of the refused-row tests (item 519), rows in id order: a disk-full row over the payload cap at 5 s;
+    /// a recording change (10 s), a history change (11 s), an inventory change of `gpu.0.name` (12 s) and a suspend
+    /// (13 s) that decode; then two refused rows of each of the three kinds, one over the cap and one that does not
+    /// decode, in an order where the newer one differs: recording changes over the cap (14 s) then undecodable
+    /// (15 s), history changes undecodable (16 s) then over the cap (17 s), inventory changes over the cap (18 s) then
+    /// undecodable (19 s). The events that decode.
+    fn refused_fixture(conn: &Connection) -> [Event; 4] {
+        let s = Timestamp::from_secs;
+        let sid = "S-1-5-21-1-2-3-1001".to_owned();
+        let events = [
+            Event::RecordingChange {
+                ts: s(10),
+                on: false,
+                sid: sid.clone(),
+            },
+            Event::RetentionChange {
+                ts: s(11),
+                old: 1,
+                new: 2,
+                sid,
+            },
+            Event::InventoryChange {
+                ts: s(12),
+                key: "gpu.0.name".to_owned(),
+                old: Some("a".to_owned()),
+                new: Some("b".to_owned()),
+            },
+            Event::Suspend { ts: s(13) },
+        ];
+        let over = |secs: i64, kind: EventKind| {
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, zeroblob(?3))",
+                (s(secs).micros(), kind as i64, MAX_PAYLOAD as i64 + 1),
+            )
+            .expect("row over the cap");
+        };
+        let undecodable = |secs: i64, kind: EventKind, data: &[u8]| {
+            conn.execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, ?3)",
+                (s(secs).micros(), kind as i64, data),
+            )
+            .expect("undecodable row");
+        };
+        over(5, EventKind::DiskFull);
+        for e in &events {
+            insert(conn, e).expect("event");
+        }
+        over(14, EventKind::RecordingChange);
+        // State 7 is neither a start nor a stop.
+        undecodable(15, EventKind::RecordingChange, &[7]);
+        // Choice 0 is no history size.
+        undecodable(16, EventKind::RetentionChange, &[0]);
+        over(17, EventKind::RetentionChange);
+        over(18, EventKind::InventoryChange);
+        // Bits 0: neither an old nor a new value.
+        undecodable(19, EventKind::InventoryChange, &[0]);
+        events
+    }
+
+    /// A connection to a new store holding [`refused_fixture`], and its events that decode.
+    fn refused_store(dir: &perfy_testkit::TestDir) -> (Connection, [Event; 4]) {
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let events = refused_fixture(&conn);
+        (conn, events)
+    }
+
+    /// Item 519 (BC-3329): the reads of the newest recording change (the host's at its start and the request paths'
+    /// among the newest rows) and of the newest history change count the newer rows of their kind that they refused,
+    /// one over the cap and one that does not decode, with the reason of the newest of them, and return the change
+    /// that decodes before them.
+    #[test]
+    fn the_newest_change_reads_count_the_newer_rows_they_refused() {
+        let dir = perfy_testkit::TestDir::new("event-refused-newest");
+        let (conn, events) = refused_store(&dir);
+        let at = Timestamp::from_secs(30);
+        let found = |event: &Event, reason: DecodeError| LastEvent {
+            event: Some(event.clone()),
+            refused: 2,
+            reason: Some(reason),
+        };
+        let state = DecodeError::Invalid("recording change state");
+        assert_eq!(
+            [
+                last_recording_change_read(&conn, at).expect("read"),
+                last_recording_change_within(&conn, at, LOOKBACK_ROWS).expect("read"),
+                last_retention_change(&conn).expect("read"),
+            ],
+            [
+                found(&events[0], state.clone()),
+                found(&events[0], state),
+                found(&events[1], TOO_LONG),
+            ]
+        );
+    }
+
+    /// Item 519 (BC-3329): the read of the history choices counts every history change it refused, with the reason of
+    /// the newest (by id), and keeps the choices of the change that decodes.
+    #[test]
+    fn the_history_choices_read_counts_the_changes_it_refused() {
+        let dir = perfy_testkit::TestDir::new("event-refused-codes");
+        let (conn, _) = refused_store(&dir);
+        assert_eq!(
+            retention_codes_to_keep(&conn, Timestamp::from_secs(0)).expect("read"),
+            RetentionCodes {
+                codes: vec![2, 1, 2],
+                refused: 2,
+                reason: Some(TOO_LONG),
+            }
+        );
+    }
+
+    /// Item 519 (BC-3329): a range read counts the rows of the range it refused, with the reason of the newest (by
+    /// id): from 7 s to 30 s the six refused rows, the newest the undecodable inventory change; up to 16 s three, the
+    /// newest the undecodable history change. The disk-full row over the cap at 5 s, which the read looks up before
+    /// the range, is counted apart (519-correctness-1: it was counted as a row of the range). The events that decode
+    /// are read.
+    #[test]
+    fn a_range_read_counts_the_rows_it_refused_with_the_newest_reason() {
+        let dir = perfy_testkit::TestDir::new("event-refused-range");
+        let (conn, events) = refused_store(&dir);
+        let s = Timestamp::from_secs;
+        let read = |to: i64| {
+            let r = load_range_capped(&conn, s(7), s(to), MAX_EVENT_ROWS).expect("read");
+            (
+                r.events,
+                r.left_out,
+                (r.refused, r.reason),
+                (r.refused_before, r.reason_before),
+            )
+        };
+        assert_eq!(
+            [read(30), read(16)],
+            [
+                (
+                    events.to_vec(),
+                    0,
+                    (6, Some(DecodeError::Invalid("inventory change bits"))),
+                    (1, Some(TOO_LONG))
+                ),
+                (
+                    events.to_vec(),
+                    0,
+                    (3, Some(DecodeError::Invalid("history choice"))),
+                    (1, Some(TOO_LONG))
+                ),
+            ]
+        );
+    }
+
+    /// Item 519 (BC-3329): the read of the last changes of Now's records counts the inventory changes it refused (the
+    /// rows of other kinds are not decoded), with the reason of the newest, and finds the change that decodes.
+    #[test]
+    fn the_last_changes_read_counts_the_inventory_changes_it_refused() {
+        let dir = perfy_testkit::TestDir::new("event-refused-last-changes");
+        let (conn, _) = refused_store(&dir);
+        let read =
+            crate::record::last_changes_read(&conn, &[&["gpu.#.name"]], Timestamp::from_secs(30))
+                .expect("read");
+        assert_eq!(
+            read,
+            crate::record::LastChanges {
+                found: vec![Some(Timestamp::from_secs(12))],
+                refused: 2,
+                reason: Some(DecodeError::Invalid("inventory change bits")),
+            }
+        );
+    }
+
+    /// Item 519 (BC-3329): the read of every row counts every row the reads of the events refuse, of each kind, with
+    /// the reason of the newest (by id); a store without a refused row gives none.
+    #[test]
+    fn the_read_of_every_row_counts_every_refused_row() {
+        let dir = perfy_testkit::TestDir::new("event-refused-every-row");
+        let (conn, events) = refused_store(&dir);
+        let clean = perfy_testkit::TestDir::new("event-refused-every-row-clean");
+        let clean =
+            crate::db::open(&clean.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        for e in &events {
+            insert(&clean, e).expect("event");
+        }
+        assert_eq!(
+            (
+                refused_rows(&conn).expect("read"),
+                refused_rows(&clean).expect("read")
+            ),
+            (
+                RowsRefused {
+                    read: 11,
+                    refused: 7,
+                    reason: Some(DecodeError::Invalid("inventory change bits")),
+                },
+                RowsRefused {
+                    read: 4,
+                    refused: 0,
+                    reason: None,
+                }
+            )
+        );
     }
 
     /// Item 330 bench: a range read at its cap ([`MAX_EVENT_ROWS`] marks of a reader with its SID, after
@@ -2485,9 +2810,23 @@ mod tests {
         a.sort_unstable_by(f64::total_cmp);
         b.sort_unstable_by(f64::total_cmp);
         let (after_ms, former_ms) = (a[4], b[4]);
+        // Item 519: the read of every row that `perfy-collector doctor` makes, over the same rows.
+        let mut every: Vec<f64> = (0..9)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let read = refused_rows(&conn).expect("every row");
+                assert_eq!(
+                    (read.read, read.refused),
+                    (u64::try_from(n).expect("rows"), 0)
+                );
+                started.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        every.sort_unstable_by(f64::total_cmp);
         eprintln!(
             "item 330 bench, a range read of {MAX_EVENT_ROWS} marks after {LOOKBACK_ROWS} rows: {after_ms:.2} ms, \
-             former read {former_ms:.2} ms"
+             former read {former_ms:.2} ms; every row of the {n} (item 519) {:.2} ms",
+            every[4]
         );
     }
 

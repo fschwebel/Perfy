@@ -565,23 +565,40 @@ fn unread_line(side: &str, unread: &UnreadSeconds) -> Option<String> {
     ))
 }
 
-/// The `perfy run` units of `label` stopped within `[from, to)`.
+/// The event rows that a side's read of its run marks refused (item 519, BC-3329): how many, and why the newest of them
+/// (by row id) was refused.
+type RefusedMarks = (u32, Option<String>);
+
+/// Item 519 (BC-3329, 519-correctness-2): the "not checked" line of the event rows that the read of a side's run marks
+/// refused (`None` without one): "the runs of after: 2 stored event row(s) of the window and the day before it could
+/// not be read (the newest: invalid data: mark bits): a run they record may be missing".
+fn refused_marks_line(side: &str, (rows, why): &RefusedMarks) -> Option<String> {
+    let why = why.as_ref().filter(|_| *rows > 0)?;
+    Some(format!(
+        "the runs of {side}: {rows} stored event row(s) of the window and the day before it could not be read (the \
+         newest: {why}): a run they record may be missing"
+    ))
+}
+
+/// The `perfy run` units of `label` stopped within `[from, to)`, and the event rows the read of their marks refused.
 fn runs(
     view: &StoreView,
     label: &str,
     from: Timestamp,
     to: Timestamp,
-) -> Result<Vec<Unit>, String> {
+) -> Result<(Vec<Unit>, RefusedMarks), String> {
     // Start marks may precede the window; read a day before it.
-    let events = view
-        .events(
+    let read = view
+        .events_read(
             Timestamp::from_micros(from.micros().saturating_sub(DAY_US)),
             to,
         )
         .map_err(ctx("events"))?;
+    // The disk-full rows before the read's range (`refused_before`) hold no mark.
+    let refused = (read.refused, read.reason.map(|why| why.to_string()));
     let mut last_start: Option<Timestamp> = None;
     let mut out = Vec::new();
-    for e in events {
+    for e in read.events {
         let Event::Mark {
             ts,
             stop,
@@ -631,7 +648,7 @@ fn runs(
             versions: Vec::new(),
         });
     }
-    Ok(out)
+    Ok((out, refused))
 }
 
 fn sessions(
@@ -674,20 +691,20 @@ fn sessions(
 }
 
 /// The units of the window `(from, to)`: the runs of the filter's label, else its workload's sessions; the most
-/// recent [`MAX_UNITS`].
+/// recent [`MAX_UNITS`]. With the event rows the read of the runs' marks refused (none for sessions).
 fn units(
     view: &StoreView,
     (from, to): (Timestamp, Timestamp),
     filter: &Filter,
-) -> Result<Vec<Unit>, String> {
-    let mut units = match &filter.label {
+) -> Result<(Vec<Unit>, RefusedMarks), String> {
+    let (mut units, refused) = match &filter.label {
         Some(l) => runs(view, l, from, to)?,
-        None => sessions(view, filter.workload, from, to)?,
+        None => (sessions(view, filter.workload, from, to)?, (0, None)),
     };
     if units.len() > MAX_UNITS {
         units.drain(..units.len() - MAX_UNITS);
     }
-    Ok(units)
+    Ok((units, refused))
 }
 
 /// Item 453 (review 447, C2-02): whether `u`'s time falls in both windows.
@@ -795,7 +812,8 @@ pub fn compare(
         .unwrap_or_default();
     let label_names = Names::from_facts(facts.clone(), &entries);
     let sources = Sources::new(&entries, &facts);
-    let (mut ua, mut ub) = (units(view, a, filter)?, units(view, b, filter)?);
+    let ((mut ua, refused_a), (mut ub, refused_b)) =
+        (units(view, a, filter)?, units(view, b, filter)?);
     // Item 453: a unit in both windows is left out of both, before the means and the workload mix.
     let mut spanning: Vec<Unit> = Vec::new();
     for u in ua.iter().chain(&ub).filter(|u| in_both(u, a, b)) {
@@ -822,6 +840,12 @@ pub fn compare(
     comparison.not_checked.extend(left_out_line(&spanning));
     comparison.not_checked.extend(unread_a);
     comparison.not_checked.extend(unread_b);
+    comparison
+        .not_checked
+        .extend(refused_marks_line(names.0, &refused_a));
+    comparison
+        .not_checked
+        .extend(refused_marks_line(names.1, &refused_b));
     Ok(comparison)
 }
 

@@ -133,7 +133,9 @@ const _: () = assert!(EventKind::InventoryChange as u8 == 6);
 const _: () = assert!(Level::L1.seconds() == 60 && Level::L2.seconds() == 3600);
 
 /// The id of the recording change in force at `cutoff` (#88): the latest one before it (the later row on equal
-/// times) that decodes, as [`crate::event::last_recording_change`] reads them.
+/// times) that decodes, as [`crate::event::last_recording_change`] reads them. The newer rows it refuses are not
+/// counted (item 519): they lie before the cutoff, in the days this pass deletes, and `perfy-collector doctor` reports
+/// every refused event row while it is stored (`event::refused_rows`).
 fn recording_in_force(conn: &Connection, cutoff: i64) -> rusqlite::Result<Option<i64>> {
     let kind = EventKind::RecordingChange as i64;
     let mut st = conn.prepare(concat!(

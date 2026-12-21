@@ -1933,6 +1933,7 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
         game_displays: DisplaysRead {
             error: Some("inventory: disk I/O error".to_owned()),
             skipped: 2,
+            skipped_reason: Some("invalid data: inventory snapshot version".to_owned()),
             cut_before: Some(Timestamp::from_secs(1_790_000_000)),
         },
     };
@@ -1958,7 +1959,9 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
          EDID facts are read for the games",
         "monitors of the games' displays: more than 1000 inventory snapshots in the window, the newest read; the \
          displays of the GAME seconds before 2026-09-21T14:13:20Z are not identified",
-        "monitors of the games' displays: 2 inventory snapshots that did not decode left out",
+        // Item 519 (BC-3329): with why the newest of them was refused.
+        "monitors of the games' displays: 2 inventory snapshots that did not decode left out (the newest: invalid \
+         data: inventory snapshot version)",
     ] {
         assert!(text.contains(line), "{line}\n{text}");
     }
@@ -3619,6 +3622,7 @@ fn a_seconds_index_names_the_monitor_of_the_snapshot_in_effect() {
         within: vec![(200, monitors(&[Some(MONITOR_B), None]))],
         truncated,
         skipped,
+        reason: (skipped > 0).then_some(perfy_store::bytes::DecodeError::Truncated),
     };
     let end = Timestamp::from_micros(1_000);
     let l = ListedMonitors::new(read(false, 0), end);
@@ -3646,7 +3650,10 @@ fn a_seconds_index_names_the_monitor_of_the_snapshot_in_effect() {
     assert_eq!(t.at(&mut c, 150, 0), None, "before the rows read");
     assert!(t.at(&mut c, 250, 0).is_some(), "the newest rows are read");
     let s = ListedMonitors::new(read(false, 1), end);
-    assert_eq!(s.read.skipped, 1);
+    assert_eq!(
+        (s.read.skipped, s.read.skipped_reason.as_deref()),
+        (1, Some("truncated data"))
+    );
     let mut c = 0;
     assert!(
         s.at(&mut c, 150, 0).is_some(),
@@ -3658,6 +3665,7 @@ fn a_seconds_index_names_the_monitor_of_the_snapshot_in_effect() {
             within: Vec::new(),
             truncated: true,
             skipped: 1000,
+            reason: Some(perfy_store::bytes::DecodeError::Truncated),
         },
         end,
     );
@@ -3687,6 +3695,7 @@ fn many_distinct_monitors_are_each_named_once() {
             within,
             truncated: false,
             skipped: 0,
+            reason: None,
         },
         Timestamp::from_micros(100_000),
     );
@@ -3761,9 +3770,9 @@ fn a_display_no_snapshot_names_is_unidentified() {
     );
 }
 
-/// R483-F3: an inventory row of the window that does not decode is left out and counted for the Inputs paragraph; the
-/// snapshots that decode still identify the sessions' monitors (a.exe on B, b.exe on A under the list `[A, B]`).
-/// Before, one such row made every session's display unidentified.
+/// R483-F3: an inventory row of the window that does not decode is left out and counted for the Inputs paragraph, with
+/// its reason (item 519); the snapshots that decode still identify the sessions' monitors (a.exe on B, b.exe on A under
+/// the list `[A, B]`). Before, one such row made every session's display unidentified.
 #[test]
 fn a_snapshot_that_does_not_decode_leaves_the_others_in_use() {
     let dir = TestDir::new("workload-game-seconds-bad-row");
@@ -3807,6 +3816,8 @@ fn a_snapshot_that_does_not_decode_leaves_the_others_in_use() {
         read,
         DisplaysRead {
             skipped: 1,
+            // Item 519 (BC-3329): with why it was refused.
+            skipped_reason: Some("invalid data: inventory snapshot version".to_owned()),
             ..DisplaysRead::default()
         }
     );

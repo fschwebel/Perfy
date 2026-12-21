@@ -15,6 +15,9 @@
 //! ticks twice (out of time order). Open a new view to see later commits, and drop a view promptly: an open
 //! read transaction keeps the WAL from being checkpointed past it.
 
+/// What a read of every row of a table refused (item 519): the inventory's and the events' for the store's health
+/// report ([`StoreView::inventory_refused_rows`], [`StoreView::event_refused_rows`]).
+pub use crate::capped::RowsRefused;
 use crate::catalogue::{self, CatalogueError, GroupEntry, SeriesEntry};
 use crate::db::{self, Access, DbError};
 use crate::event::{self, Event, GapCauses, GapPart, GapSlack};
@@ -406,6 +409,18 @@ impl StoreView {
         Ok(crate::inventory::summary(&self.conn)?)
     }
 
+    /// The inventory rows that the reads of the table refuse (item 519, [`crate::inventory::refused_rows`]; reads and
+    /// decodes every row; reports).
+    pub fn inventory_refused_rows(&self) -> Result<RowsRefused, ViewError> {
+        Ok(crate::inventory::refused_rows(&self.conn)?)
+    }
+
+    /// The event rows that the reads of the table refuse (item 519, [`event::refused_rows`]; reads and decodes every
+    /// row; reports).
+    pub fn event_refused_rows(&self) -> Result<RowsRefused, ViewError> {
+        Ok(event::refused_rows(&self.conn)?)
+    }
+
     /// The identity of the stored inventory snapshots: the id and time of the newest row
     /// ([`crate::inventory::identity`], R476-B2).
     pub fn inventory_identity(&self) -> Result<Option<(i64, Timestamp)>, ViewError> {
@@ -471,9 +486,12 @@ impl StoreView {
                 #[cfg(test)]
                 self.gap_reads.set(self.gap_reads.get() + 1);
                 let (from, to) = previous.map_or((from, to), |r| (r.from.min(from), r.to.max(to)));
-                // R476-B3: among the newest rows before the first window, not every older row.
+                // R476-B3: among the newest rows before the first window, not every older row. The rows it and the
+                // event read refuse are not counted here (item 519): the replies that name the gaps show no count, and
+                // `perfy-collector doctor` reports every refused event row (`event::refused_rows`).
                 let mut events: Vec<Event> =
                     event::last_recording_change_within(&self.conn, from, event::LOOKBACK_ROWS)?
+                        .event
                         .into_iter()
                         .collect();
                 events.extend(self.events(from, to)?);

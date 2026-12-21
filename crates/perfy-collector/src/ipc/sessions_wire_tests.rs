@@ -187,6 +187,63 @@ fn an_event_read_over_its_row_cap_keeps_the_newest_and_says_so() {
     round_trips(&reply);
 }
 
+/// Item 519 (BC-3329, 519-correctness-2): the event rows the read refused are named in the notes with the newest one's
+/// reason, as the session rows that could not be read are: a mark of the range whose bits do not decode, and apart a
+/// disk-full row before the range that does not decode, which the read looks up for an episode reaching into it. The
+/// run that decodes is still sent; before the damage, the reply had no note.
+#[test]
+fn refused_event_rows_are_named_in_the_notes() {
+    let run = Event::Mark {
+        ts: at(100),
+        stop: true,
+        label: "build".to_owned(),
+        sid: "S-1-5-21-1-2-3-1001".to_owned(),
+        run: Some(RunRecord {
+            wall_us: 60_000_000,
+            exit_code: 0,
+            cpu_us: None,
+        }),
+        root: None,
+    };
+    let dir = store("sessions-wire-refused-events", &[], &[run]);
+    let db = dir.join("perfy.db");
+    let notes = |reply: &SessionsReply| -> Vec<String> {
+        reply.notes.iter().map(|n| n.as_str().to_owned()).collect()
+    };
+    let clean = ask(&db, &request(0, 86_400, None)).expect("sessions");
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    // Bit 2 (a CPU time) without bit 1 (a run result).
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 8, x'04')",
+        [at(200).micros()],
+    )
+    .expect("mark");
+    // The payload stops inside the varint of the episode's end.
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 2, x'80')",
+        [at(-3 * 86_400).micros()],
+    )
+    .expect("disk-full row");
+    drop(conn);
+    let reply = ask(&db, &request(0, 86_400, None)).expect("sessions");
+    assert_eq!(
+        (notes(&clean), notes(&reply), reply.events.len()),
+        (
+            Vec::<String>::new(),
+            vec![
+                "1 event row(s) of the range could not be read (the newest: invalid data: mark bits): they are not \
+                 listed"
+                    .to_owned(),
+                "1 disk-full event row(s) from before the range could not be read (the newest: truncated data): a \
+                 disk-full episode that reaches into the range may be missing"
+                    .to_owned(),
+            ],
+            1
+        )
+    );
+    round_trips(&reply);
+}
+
 /// Every stored event kind is worded and kept in time order, and under the cap a BIOS change and an annotation
 /// older than hundreds of sleeps and wakes are still sent, with the count left out.
 #[test]

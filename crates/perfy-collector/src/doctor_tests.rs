@@ -493,6 +493,136 @@ fn a_refused_inventory_row_is_a_store_problem_and_counted_in_the_inventory_secti
     );
 }
 
+/// Item 519: damages the store of [`fixture`] with rows of each kind that the reads refuse (a blob over its kind's cap,
+/// read by its length only, and one that does not decode) in both tables. Inventory: a row over the cap stored before
+/// every other (id 0, which the latest read, newest first, never reaches) and an undecodable one after them. Events: an
+/// undecodable suspend in the last 24 hours; an undecodable disk-full row three days earlier, which the read of the
+/// last 24 hours looks up for an episode reaching into them (519-correctness-1); then a recording change over the cap
+/// dated two days earlier, outside the window (the newest row by id). Each of the three event rows has its own reason.
+fn damage(db: &std::path::Path) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let over = |cap: usize| i64::try_from(cap + 1).expect("cap");
+    conn.execute(
+        "INSERT INTO inventory_snapshot (id, ts, data) VALUES (0, ?1, zeroblob(?2))",
+        (
+            Timestamp::from_secs(NOW - 3600).micros(),
+            over(perfy_store::inventory::MAX_BLOB),
+        ),
+    )
+    .expect("inventory row over the cap");
+    conn.execute(
+        "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, x'00')",
+        [Timestamp::from_secs(NOW - 60).micros()],
+    )
+    .expect("undecodable inventory row");
+    // A suspend has no payload: one byte is left over.
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 4, x'01')",
+        [Timestamp::from_secs(NOW - 120).micros()],
+    )
+    .expect("undecodable suspend");
+    old_damaged_disk_full(db);
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, 9, zeroblob(?2))",
+        (
+            Timestamp::from_secs(NOW - 2 * 86_400).micros(),
+            over(perfy_store::event::MAX_PAYLOAD),
+        ),
+    )
+    .expect("recording change over the cap");
+}
+
+/// Item 519 (519-correctness-1): adds a disk-full row three days before [`NOW`] that does not decode (its payload stops
+/// inside the varint of the episode's end).
+fn old_damaged_disk_full(db: &std::path::Path) {
+    open(db, Access::ReadWrite)
+        .expect("open")
+        .execute(
+            "INSERT INTO event (ts, kind, data) VALUES (?1, 2, x'80')",
+            [Timestamp::from_secs(NOW - 3 * 86_400).micros()],
+        )
+        .expect("undecodable disk-full row");
+}
+
+/// Item 519 (BC-3329): the report of a store with refused rows of each kind in both tables: under the Inventory
+/// section, the newer rows the latest read refused and the rows of the whole table refused; under the events, those of
+/// the last 24 hours, left out of the counts, the disk-full rows before them that the read looked up, and those of the
+/// whole table, each with its own reason; one problem line per table, with the count of the whole table (golden
+/// `tests/golden/doctor-report-refused.txt`).
+#[test]
+fn the_report_of_a_store_with_refused_rows_matches_its_golden() {
+    let dir = TestDir::new("doctor-golden-refused");
+    let db = fixture(&dir, false);
+    damage(&db);
+    let mut r = gather(&db, sources(false), Timestamp::from_secs(NOW));
+    redact(&mut r);
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/doctor-report-refused.txt");
+    perfy_testkit::golden::assert_text(&golden, &render(&r));
+}
+
+/// Item 519: each table with refused rows is one problem, counted by the read of every row when it read (each refused
+/// row once: the latest inventory read meets one of the two refused rows of its table, the read of the last 24 hours
+/// two of the three, the suspend of the window and the disk-full row before it), else by the reads that refused them,
+/// with the reason of the window's newest row.
+#[test]
+fn each_table_with_refused_rows_is_one_problem_counted_by_the_read_of_every_row() {
+    let dir = TestDir::new("doctor-refused-problems");
+    let db = fixture(&dir, false);
+    damage(&db);
+    let mut r = gather(&db, sources(false), Timestamp::from_secs(NOW));
+    let every_row = problems(&r);
+    if let Some(i) = &mut r.inventory {
+        i.refused_in_all = None;
+    }
+    r.events_refused_in_all = None;
+    let version = "invalid data: inventory snapshot version";
+    assert_eq!(
+        (every_row, problems(&r)),
+        (
+            vec![
+                format!("store: 2 inventory snapshot row(s) refused: {version}"),
+                "store: 3 event row(s) refused: event payload size in bytes exceeds the limit of 2150"
+                    .to_owned(),
+            ],
+            vec![
+                format!("store: 1 inventory snapshot row(s) refused: {version}"),
+                "store: 2 event row(s) refused: unexpected trailing bytes".to_owned(),
+            ]
+        )
+    );
+}
+
+/// 519-correctness-1: a store whose only refused event row is a disk-full row three days old, which the read of the
+/// last 24 hours looks up for an episode reaching into them, reports no refused row of the last 24 hours: the row is
+/// named as a disk-full row from before them, and the table's line and problem count it. The line of the last 24 hours
+/// counted it before.
+#[test]
+fn a_refused_disk_full_row_before_the_window_is_not_counted_as_a_row_of_it() {
+    let dir = TestDir::new("doctor-refused-before");
+    let db = fixture(&dir, false);
+    old_damaged_disk_full(&db);
+    let r = gather(&db, sources(false), Timestamp::from_secs(NOW));
+    let text = render(&r);
+    let refused: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(" refused (the newest: "))
+        .collect();
+    assert_eq!(
+        (refused, problems(&r)),
+        (
+            vec![
+                "  1 disk-full event row(s) from before the last 24 h refused (the newest: truncated data): a \
+                 disk-full episode that reaches into the last 24 h may be missing from the events and the causes of \
+                 gaps above",
+                "  1 of the 5 stored event row(s) refused (the newest: truncated data): the timeline, Sessions, \
+                 Advice, Compare and the causes of gaps are read without them",
+            ],
+            vec!["store: 1 event row(s) refused: truncated data".to_owned()]
+        )
+    );
+}
+
 /// R28b-F02: the doctor lists the host's recorded exits with their parts, and a cause the host stays up
 /// degraded for is a problem.
 #[test]
@@ -583,6 +713,9 @@ fn the_self_cost_budget_is_a_problem_when_exceeded() {
         gaps: (Vec::new(), 0),
         last_sample: None,
         events: Vec::new(),
+        events_refused: None,
+        events_refused_before: None,
+        events_refused_in_all: None,
         host_exits: Vec::new(),
         host_degraded: Vec::new(),
     };

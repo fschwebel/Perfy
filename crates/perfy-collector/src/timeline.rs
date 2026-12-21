@@ -203,8 +203,8 @@ pub fn entity_label(e: &EntityKey) -> String {
 }
 
 /// The GPU names of the latest inventory snapshot by PCI ids (`gpu.N.device` -> `gpu.N.name`, upper case ids), and
-/// of the GPUs it no longer lists by their last-known names (LE-11, BC-375; a failed read of those adds none); empty
-/// without a snapshot.
+/// of the GPUs it no longer lists by their last-known names (LE-11, BC-375; a failed read of those adds none, and a
+/// row it refuses names none, reported by `perfy-collector doctor`, item 519); empty without a snapshot.
 fn gpu_names(view: &StoreView) -> BTreeMap<String, String> {
     let Ok(Some(snapshot)) = view.latest_inventory() else {
         return BTreeMap::new();

@@ -97,6 +97,8 @@ fn reply(view: &StoreView, req: &SessionsRequest) -> Result<SessionsReply, Refus
     if stored.left_out > 0 {
         notes.push(events_note(stored.left_out));
     }
+    // Item 519 (BC-3329): the rows the read refused are named, as the session rows that could not be read are.
+    notes.extend(refused_events_notes(&stored));
     let (events, events_left_out) = select_ranked(
         &stored.events,
         MAX_SESSION_EVENTS,
@@ -121,6 +123,34 @@ pub(crate) fn events_note(left_out: u64) -> String {
         "the range holds more than {} events: the newest were read, {left_out} older one(s) were not",
         perfy_store::event::MAX_EVENT_ROWS
     )
+}
+
+/// Item 519 (BC-3329): the notes of the event rows that an event read refused (a payload that does not decode, too
+/// long or no blob; shared with Advice and Timeline), so that the list of events is not read as complete (H3-07): the
+/// rows of the range, and apart the disk-full rows before it that the read looked up for an episode reaching into it,
+/// each with the newest one's reason. None when the read refused none.
+pub(crate) fn refused_events_notes(read: &perfy_store::event::EventRead) -> Vec<String> {
+    let newest = |why: &Option<perfy_store::bytes::DecodeError>| {
+        why.as_ref()
+            .map_or_else(String::new, |why| format!(" (the newest: {why})"))
+    };
+    let mut notes = Vec::new();
+    if read.refused > 0 {
+        notes.push(format!(
+            "{} event row(s) of the range could not be read{}: they are not listed",
+            read.refused,
+            newest(&read.reason)
+        ));
+    }
+    if read.refused_before > 0 {
+        notes.push(format!(
+            "{} disk-full event row(s) from before the range could not be read{}: a disk-full episode that reaches \
+             into the range may be missing",
+            read.refused_before,
+            newest(&read.reason_before)
+        ));
+    }
+    notes
 }
 
 /// The wire summary of a stored session; values outside their ranges are dropped or clamped, never refused.

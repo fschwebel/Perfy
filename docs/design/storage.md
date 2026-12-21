@@ -188,6 +188,30 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   statement's 15.2 ms of steps over those rows), and `last_changes` over 100 000 rows 15.2 to 15.5 ms (15.7 to
   16.1 ms before). Item 518 caps the store's other blob reads the same way (§7, "Blob size caps"), except those of
   the stage rows and the process blocks: a residual of [threat-model.md](../security/threat-model.md) TM-91.
+  Refused rows (item 519, BC-3329): every read of the inventory and event tables counts the rows it refuses (a blob
+  over the cap, one that does not decode, a value that is no blob) and keeps the reason of the newest of them
+  (`capped::Refusals`: by the row's time and id, or its id, whatever order the read takes the rows in, so that a
+  history read, which takes the rows before its range newest first and those within it oldest first, gives the
+  newest one's): the history reads (`HistoryRead::skipped` and `reason`; the Inputs of the Advice game displays name
+  both), the last names (`LastNames::refused`), the range reads of the events (`EventRead::refused` for the rows of
+  the range, `refused_before` apart for the disk-full rows before it that the read looks up for an episode reaching
+  into it), the newest recording change and history change (`event::LastEvent`) and the history choices
+  (`event::RetentionCodes`), which the host logs at its start with what is read without them, and the last changes of
+  Now's records (`record::last_changes_read`). The replies name the event rows their reads refused: a note of the
+  Sessions and Timeline replies and an input line of the Advice reply beside the events listed, a not-checked line
+  of Compare for a side's read of its run marks, and the Inputs line of the Advice's inventory changes for their 400
+  days (the cool-start clock reads the newest of those rows again). The writer's read of the stored keys, the
+  window's last names and gap causes and the Now tiles have no place to show a count: `doctor` reads every row of
+  both tables (`inventory::refused_rows`, the read the writer's key check makes, and `event::refused_rows`; one blob
+  at a time) and reports the rows refused, one problem line per table counted by that read, beside the newer
+  inventory rows the latest read refused, the event rows of its last 24 hours and, apart, the disk-full rows before
+  them that its read looked up. The retention's read of the recording change in force counts none: the rows it
+  passes over lie in the days its pass deletes. The inventory history that Explain and the relabel replay read
+  (`inventory::history`, through `recompute::InputStream::open`) still drops the count (BC-3329, open). Measured with
+  the benches above (release build, 2026-12-21, three
+  runs while other builds ran): the read of every event row 10.5 to 10.7 ms over 60 000 marks, of every inventory
+  row 105.4 to 106.6 ms over 2 000 snapshots of 22.7 KB; the range read of 50 000 marks 41.9 to 42.4 ms and the
+  history read 12.8 to 13.1 ms, as before.
 - Annotations and marks (M7b.3, `event.rs`, from the pipe requests of [ipc.md](ipc.md) §6.3 v2): kind 7
   `Annotation` (`ts` = its start; payload: end as a zigzag varint, kind code, text ≤ 480 B and the caller's SID
   ≤ 184 B, both length-prefixed) and kind 8 `Mark` (`ts` = arrival; payload: a varint with bit 0 "stop", bit 1 "run

@@ -8,9 +8,11 @@
 //!
 //! BOUND: the snapshots stored before the latest one are read newest first, at most [`MAX_SNAPSHOTS`] of them and
 //! only until the caller's deadline, one row decoded at a time; at most [`MAX_DEVICES`] devices are named. A row
-//! that does not decode is skipped, a blob longer than `inventory::MAX_BLOB` without being read (item 330). The
-//! newest name of each device wins.
+//! that does not decode is skipped, a blob longer than `inventory::MAX_BLOB` without being read (item 330), and
+//! counted with the newest one's reason (item 519, [`LastNames::refused`]). The newest name of each device wins.
 
+use crate::bytes::DecodeError;
+use crate::capped::Refusals;
 use crate::inventory::{max_blob, stored};
 use perfy_model::identity::EntityKey;
 use perfy_model::inventory::Snapshot;
@@ -33,6 +35,11 @@ pub struct LastNames {
     /// The deadline stopped the read before its row bound: older rows may name more devices, so a caller that keeps
     /// the names reads again later.
     pub cut: bool,
+    /// Item 519 (BC-3329): the rows read that were refused (a blob that does not decode, longer than
+    /// `inventory::MAX_BLOB` or no blob): a device that only they name keeps its PCI ids or entity key.
+    pub refused: u32,
+    /// Why the newest of them (by row id) was refused; `None` when none was.
+    pub reason: Option<DecodeError>,
 }
 
 /// The family of a device named by [`last_names`].
@@ -153,52 +160,70 @@ fn listed(latest: &Snapshot) -> Vec<(Family, String)> {
 /// The last names of the GPUs and network adapters that older snapshots name and `latest` does not list, newest
 /// name first per device, at most [`MAX_DEVICES`]; see the module documentation for the bounds. The read stops at
 /// `deadline` with what it found so far, marked [`LastNames::cut`]. An error of the query is returned; a row that
-/// does not decode is skipped.
+/// does not decode is skipped and counted ([`LastNames::refused`]).
 pub fn last_names(
     conn: &Connection,
     latest: &Snapshot,
     deadline: Instant,
 ) -> rusqlite::Result<LastNames> {
     let mut seen = listed(latest);
-    let mut out: Vec<LastName> = Vec::new();
+    let mut names: Vec<LastName> = Vec::new();
+    let mut refused = Refusals::new();
     // The latest row comes first and adds nothing (its devices are listed): one row more than the bound. Item 330: a
     // blob longer than the largest snapshot is refused by its length, unread (`inventory::stored_data!`).
     let mut st = conn.prepare(concat!(
-        "SELECT ts, ",
+        "SELECT id, ts, ",
         crate::inventory::stored_data!(),
         " FROM inventory_snapshot ORDER BY id DESC LIMIT :limit"
     ))?;
     let limit = i64::try_from(MAX_SNAPSHOTS.saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows = st.query(named_params! { ":limit": limit, ":max_blob": max_blob() })?;
-    while let Some(row) = rows.next()? {
-        if Instant::now() >= deadline {
-            return Ok(LastNames {
-                names: out,
-                cut: true,
-            });
-        }
-        let Ok(snapshot) = stored(row.get(0)?, row.get_ref(1)?) else {
-            continue;
+    let cut = loop {
+        let Some(row) = rows.next()? else {
+            break false;
         };
-        for device in devices(&snapshot) {
-            let key = compared(device.family, &device.id);
-            if seen.contains(&key) {
+        if Instant::now() >= deadline {
+            break true;
+        }
+        let snapshot = match stored(row.get(1)?, row.get_ref(2)?) {
+            Ok(snapshot) => snapshot,
+            Err(why) => {
+                refused.note(row.get::<_, i64>(0)?, why);
                 continue;
             }
-            seen.push(key);
-            out.push(device);
-            if out.len() >= MAX_DEVICES {
-                return Ok(LastNames {
-                    names: out,
-                    cut: false,
-                });
-            }
+        };
+        if name_new_devices(&snapshot, &mut seen, &mut names) {
+            break false;
+        }
+    };
+    let (refused, reason) = refused.into_parts();
+    Ok(LastNames {
+        names,
+        cut,
+        refused,
+        reason,
+    })
+}
+
+/// Adds to `names` the devices of `snapshot` whose ids are not in `seen`, and their ids to `seen`; true once `names`
+/// holds [`MAX_DEVICES`].
+fn name_new_devices(
+    snapshot: &Snapshot,
+    seen: &mut Vec<(Family, String)>,
+    names: &mut Vec<LastName>,
+) -> bool {
+    for device in devices(snapshot) {
+        let key = compared(device.family, &device.id);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        names.push(device);
+        if names.len() >= MAX_DEVICES {
+            return true;
         }
     }
-    Ok(LastNames {
-        names: out,
-        cut: false,
-    })
+    false
 }
 
 #[cfg(test)]
@@ -321,7 +346,8 @@ mod tests {
             past,
             LastNames {
                 names: Vec::new(),
-                cut: true
+                cut: true,
+                ..LastNames::default()
             },
             "a deadline already past reads no row and says so"
         );
@@ -400,6 +426,51 @@ mod tests {
         );
         let bare = Connection::open_in_memory().expect("memory");
         assert!(last_names(&bare, &latest, later()).is_err());
+    }
+
+    /// Item 519 (BC-3329): the read counts the rows it refused, a blob that does not decode and a newer one over the
+    /// cap, with the reason of the newest (the first it reads), and still names the GPU of the older snapshot.
+    #[test]
+    fn the_rows_refused_are_counted_with_the_newest_reason() {
+        let dir = TestDir::new("store-last-names-refused");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut both = DGPU.to_vec();
+        both.extend([
+            ("gpu.1.device", "1002:13C0"),
+            ("gpu.1.name", "AMD Radeon 780M Graphics"),
+        ]);
+        crate::inventory::record(&mut conn, &snap(10, &both)).expect("older");
+        conn.execute(
+            "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, x'00')",
+            [12_000_000_i64],
+        )
+        .expect("undecodable row");
+        conn.execute(
+            "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, zeroblob(?2))",
+            (14_000_000_i64, crate::inventory::max_blob() + 1),
+        )
+        .expect("row over the cap");
+        let latest = snap(20, &DGPU);
+        crate::inventory::record(&mut conn, &latest).expect("latest");
+        let read = last_names(&conn, &latest, later()).expect("names");
+        assert_eq!(
+            (
+                read.names
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .collect::<Vec<_>>(),
+                read.refused,
+                read.reason
+            ),
+            (
+                vec!["AMD Radeon 780M Graphics"],
+                2,
+                Some(DecodeError::TooLarge {
+                    what: "inventory snapshot size in bytes",
+                    max: crate::inventory::MAX_BLOB as u64,
+                })
+            )
+        );
     }
 
     /// An adapter is named only by an entity key of its canonical form, `net/` and an interface GUID (in lower
