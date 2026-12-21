@@ -333,6 +333,9 @@ fn the_campaign_produces_accepted_and_dropped_rows() {
         dropped += s.counters.dropped();
         Ok(())
     });
-    assert!(accepted > 1_000, "{accepted}");
-    assert!(dropped > 1_000, "{dropped}");
+    // BC-3412: one replayed case holds a few rows.
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(accepted > 1_000, "{accepted}");
+        assert!(dropped > 1_000, "{dropped}");
+    }
 }

@@ -295,7 +295,9 @@ Rules per tier:
   which refuses them);
   `PERFY_TEST_CASES_SCALE=<n>` multiplies every case count (the `slow` campaigns use it to reach ≥ 10^6 cases per
   parser). There is no shrinking: generators bias towards small and edge values instead, and the failure message
-  prints the input.
+  prints the input. A test that asserts what its whole campaign gathered (each kind of input came up, a total
+  reached) asserts it only when `perfy_testkit::prop::whole_campaigns()` holds: one replayed case cannot gather it,
+  so the replay of a failing case would fail there, also once the property holds again (BC-3412).
 - **Benchmarks**: in-house (DEC-77), no criterion. `slow_` tests time a closure over repeated runs with
   `std::time::Instant` and report the median and p95 (for example `crates/perfy-store/src/bench_tests.rs`); the
   harness is per test, not a `perfy-testkit` module. Results that gate a decision are recorded with the method,

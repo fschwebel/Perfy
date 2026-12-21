@@ -635,11 +635,14 @@ fn pinned_spin_runs_with_wild_single_fields_never_panic() {
         }
         Ok(())
     });
-    assert!(
-        spin_seconds.get() > 500,
-        "the property must reach the rule: {} CAPPED_SPIN seconds",
-        spin_seconds.get()
-    );
+    // BC-3412: one replayed run holds at most 30 seconds.
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(
+            spin_seconds.get() > 500,
+            "the property must reach the rule: {} CAPPED_SPIN seconds",
+            spin_seconds.get()
+        );
+    }
 }
 
 /// GPU-bound game second (F3) with every signal present.

@@ -3,7 +3,9 @@
 //! `check("name", cases, |rng, case| ...)` runs the property for `cases` generated inputs. The base seed
 //! is derived from the property name (stable across runs) unless `PERFY_TEST_SEED` overrides it;
 //! `PERFY_TEST_CASES_SCALE` multiplies the case count (slow campaigns). A failure panics with the seed and the
-//! case index, and `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays that single case.
+//! case index, and `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays that single case. A test that asserts what
+//! its whole campaign gathered (each kind of input came up, a total reached) asserts it only when [`whole_campaigns`]
+//! holds: one replayed case cannot gather it (BC-3412).
 
 use crate::rng::Rng;
 
@@ -26,16 +28,60 @@ pub fn case_seed(base: u64, case: u64) -> u64 {
     base ^ case.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
+/// How [`check`] runs its campaigns: the base seed (`PERFY_TEST_SEED`; none: derived from the property's name), the
+/// multiplier of the case count (`PERFY_TEST_CASES_SCALE`, at least 1) and the one case replayed alone
+/// (`PERFY_TEST_CASE`; none: every case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Campaign {
+    seed: Option<u64>,
+    scale: u64,
+    case: Option<u64>,
+}
+
+impl Campaign {
+    /// Every case, from the seed of the property's name, as the gate runs them (it refuses the `PERFY_TEST_*`
+    /// variables): the campaign of the runner's own tests.
+    #[cfg(test)]
+    const WHOLE: Campaign = Campaign {
+        seed: None,
+        scale: 1,
+        case: None,
+    };
+
+    /// The campaign that the environment asks for.
+    fn from_env() -> Campaign {
+        Campaign {
+            seed: env_u64("PERFY_TEST_SEED"),
+            scale: env_u64("PERFY_TEST_CASES_SCALE").unwrap_or(1).max(1),
+            case: env_u64("PERFY_TEST_CASE"),
+        }
+    }
+}
+
 /// Runs `property` for `cases` deterministic inputs; panics with replay information on the first failure.
-pub fn check<F>(name: &str, cases: u64, mut property: F)
+pub fn check<F>(name: &str, cases: u64, property: F)
 where
     F: FnMut(&mut Rng, u64) -> Result<(), String>,
 {
-    let base = env_u64("PERFY_TEST_SEED").unwrap_or_else(|| fnv1a(name));
-    let scale = env_u64("PERFY_TEST_CASES_SCALE").unwrap_or(1).max(1);
-    let only = env_u64("PERFY_TEST_CASE");
-    let total = cases.saturating_mul(scale);
-    let range: Box<dyn Iterator<Item = u64>> = match only {
+    run(name, cases, Campaign::from_env(), property);
+}
+
+/// Whether [`check`] runs every case of its campaigns: false while `PERFY_TEST_CASE` replays one case. What a test
+/// asserts about its whole campaign (each kind of input came up, a total reached) holds only then: one replayed case
+/// cannot gather it, so the replay of a failing case would fail at that assertion, also once the property holds again
+/// (BC-3412).
+pub fn whole_campaigns() -> bool {
+    Campaign::from_env().case.is_none()
+}
+
+/// [`check`] for the campaign given.
+fn run<F>(name: &str, cases: u64, campaign: Campaign, mut property: F)
+where
+    F: FnMut(&mut Rng, u64) -> Result<(), String>,
+{
+    let base = campaign.seed.unwrap_or_else(|| fnv1a(name));
+    let total = cases.saturating_mul(campaign.scale.max(1));
+    let range: Box<dyn Iterator<Item = u64>> = match campaign.case {
         Some(c) => Box::new(std::iter::once(c)),
         None => Box::new(0..total),
     };
@@ -95,12 +141,15 @@ pub fn values_in_ranges<const N: usize>(
 mod tests {
     use super::*;
 
+    // The tests of the runner run whole campaigns whatever the environment asks (BC-3412: `PERFY_TEST_CASE`, set to
+    // replay a case of another property, made them fail).
+
     /// Every kind of value comes up, and a value drawn inside its range stays in it.
     #[test]
     fn values_in_ranges_draw_every_kind_of_value() {
         let ranges = [(1.0, 10_000.0), (-40.0, 200.0), (0.5, 2.0)];
         let mut seen = [false; 5];
-        check("values-in-ranges", 2_000, |rng, _| {
+        run("values-in-ranges", 2_000, Campaign::WHOLE, |rng, _| {
             for (value, (min, max)) in values_in_ranges(rng, &ranges).iter().zip(ranges) {
                 let kind = match value {
                     None => 0,
@@ -119,7 +168,7 @@ mod tests {
     #[test]
     fn runs_every_case_with_independent_seeds() {
         let mut seen = Vec::new();
-        check("collect-first-draws", 5, |rng, _| {
+        run("collect-first-draws", 5, Campaign::WHOLE, |rng, _| {
             seen.push(rng.next_u64());
             Ok(())
         });
@@ -129,10 +178,29 @@ mod tests {
         assert_eq!(seen.len(), 5, "cases must not share seeds");
     }
 
+    /// BC-3412: a replay runs the one case asked, alone, with the inputs that case drew in the whole campaign.
+    #[test]
+    fn a_replayed_case_runs_alone_with_the_inputs_of_its_campaign() {
+        let draws = |campaign: Campaign| {
+            let mut drawn = Vec::new();
+            run("replayed", 5, campaign, |rng, case| {
+                drawn.push((case, rng.next_u64()));
+                Ok(())
+            });
+            drawn
+        };
+        let whole = draws(Campaign::WHOLE);
+        let replayed = draws(Campaign {
+            case: Some(3),
+            ..Campaign::WHOLE
+        });
+        assert_eq!(replayed, whole.get(3..4).unwrap_or_default());
+    }
+
     #[test]
     fn failure_reports_replay_information() {
         let caught = std::panic::catch_unwind(|| {
-            check("always-fails", 3, |_, case| {
+            run("always-fails", 3, Campaign::WHOLE, |_, case| {
                 if case == 2 {
                     Err("boom".into())
                 } else {

@@ -52,7 +52,10 @@ fn shaped_and_spiky_sequences_round_trip() {
         used[usize::from(codec)] += 1;
         Ok(())
     });
-    assert!(used.iter().all(|&n| n > 0), "every codec is used: {used:?}");
+    // BC-3412: one replayed case uses one codec.
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(used.iter().all(|&n| n > 0), "every codec is used: {used:?}");
+    }
 }
 
 /// Every PFOR and SPARSE form decodes, not only the smallest one.
