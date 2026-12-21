@@ -19471,3 +19471,25 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (fixed in 916246ff with the same guard).
   - Checked and left: perfy-store `rollup_tests.rs` `histograms_merge_like_the_union_of_samples` asserts after its
     campaign on a fixed histogram, not on what the cases gathered.
+
+### BC-3434 A path argument joined part by part to a root, so an absolute path with a drive becomes drive-relative
+
+- **Class**: a tool takes a folder argument documented as relative to a root and builds it by joining each
+  `/`-separated part to the root. On Windows, `PathBuf::join` with a part that has a drive and no root (`C:`) replaces
+  the path with that drive-relative part, so an absolute argument (`C:/temp/shots`) becomes `C:temp\shots`, a folder
+  under the drive's current folder: the files go into the checkout, without an error.
+- **Seen in**: item 311's track, 2026-12-20: `cargo xtask screenshots --out <absolute folder>` wrote the images under
+  the worktree as `Users/...`.
+- **Search**: `rg -n "split\('/'\)\.fold|fn under" xtask/src` and every argument that names a path (`"--out"`,
+  `"--dir"`, `"--file"`): is it joined to a root part by part, joined whole (`root.join(arg)` keeps an absolute
+  path) or taken as given?
+- **Prevention**: take an absolute path as given, join a relative one to the root, and refuse a path with a drive and
+  no root or a root and no drive (`screenshots::out_folder`).
+- **Regression test**: `xtask`
+  `screenshots::tests::an_absolute_folder_is_used_as_given_and_a_drive_or_root_relative_one_is_refused` (fails with
+  `C:temp\shots` before the fix).
+- **Instances**:
+  - 2026-12-21 (item 535): `screenshots::parse`'s `--out` (fixed). Checked and left: `bench-format --out` joins the
+    argument whole (`root.join`), which keeps an absolute path; the other part-by-part joins (`bench-format`'s
+    `under`, `boards.rs`) build paths from constants or the repository's data; `calibrate`, `facts` and `hwinfo`
+    take `--out` as given.

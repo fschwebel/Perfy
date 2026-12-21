@@ -119,7 +119,8 @@ commands:
              render the README screenshots of the UI (one per main page, 1280 px wide, synthetic data):
              screenshots [--theme dark|light] [--out <dir>] (default dark, docs/screenshots)
              screenshots --gallery [--only <text>] [--out <dir>]: the UI review gallery (every page
-             and state, dark and light, four sizes, synthetic data) into target/ui-review (not committed)
+             and state, dark and light, four sizes, synthetic data) into target/ui-review (not committed);
+             <dir>: relative to the repository root, or absolute with its drive
   scrub      replace this machine's and its user's identifiers in the given files (fixtures):
              scrub [--report] [--check] <file>...; --report: each file is a hardware report (perfy report
              --hardware, format 1 or 2), refused when it is not one, was written with --no-redact or holds a

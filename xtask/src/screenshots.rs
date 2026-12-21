@@ -38,8 +38,28 @@ fn under(root: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c))
 }
 
-/// `[--theme dark|light] [--out <dir>]` or `--gallery [--only <text>] [--out <dir>]`, relative paths from the
-/// repository root.
+/// The folder `--out` names: an absolute path as given, a relative one under the repository root. A path with a
+/// drive and no root (`C:shots`) or a root and no drive (`\shots`) is refused: joined to the root it names a folder
+/// relative to a drive's current folder, the checkout's when cargo runs there (BC-3434).
+fn out_folder(root: &Path, dir: &str) -> Result<PathBuf, String> {
+    let path = Path::new(dir);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let drive = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    if drive || path.has_root() {
+        return Err(format!(
+            "--out takes a folder relative to the repository root or an absolute path with its drive, not {dir:?}"
+        ));
+    }
+    Ok(under(root, dir))
+}
+
+/// `[--theme dark|light] [--out <dir>]` or `--gallery [--only <text>] [--out <dir>]`; a relative folder is taken from
+/// the repository root.
 pub fn parse(root: &Path, args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         theme: "dark",
@@ -67,7 +87,7 @@ pub fn parse(root: &Path, args: &[String]) -> Result<Options, String> {
             }
             "--out" => {
                 let dir = it.next().ok_or("--out needs a folder")?;
-                out = Some(under(root, dir));
+                out = Some(out_folder(root, dir)?);
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -231,6 +251,24 @@ mod tests {
                 "history",
             ])
         );
+    }
+
+    /// BC-3434: an absolute folder joined part by part to the root became drive-relative (`C:` replaced the root,
+    /// then `Users`, ... joined to it: `C:Users\...`), so the images went under the current folder of that drive,
+    /// the checkout, instead of the folder named.
+    #[test]
+    fn an_absolute_folder_is_used_as_given_and_a_drive_or_root_relative_one_is_refused() {
+        let root = Path::new("R:/repo");
+        let o = parse(root, &s(&["--out", "C:/temp/shots"])).expect("absolute");
+        assert_eq!(o.out, Path::new("C:/temp/shots"));
+        let o = parse(root, &s(&["--gallery", "--out", r"D:\review\gallery"])).expect("absolute");
+        assert_eq!(o.out, Path::new(r"D:\review\gallery"));
+        let o = parse(root, &s(&["--out", r"target\screens"])).expect("relative");
+        assert_eq!(o.out, root.join("target").join("screens"));
+        for dir in ["C:shots", "/shots", r"\shots"] {
+            let refused = parse(root, &s(&["--out", dir])).expect_err(dir);
+            assert!(refused.contains("absolute path"), "{dir}: {refused}");
+        }
     }
 
     #[test]
