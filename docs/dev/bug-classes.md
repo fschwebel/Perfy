@@ -1242,6 +1242,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - M6b.4 2026-10-04: `crates/perfy-store/src/writer_thread.rs` `State::accept`; the assembler and the frame sink
     (`analytics::Online::frame`) already match by group and tick.
+  - item 332 (abbd5afd), 2026-12-21 (design): the console host names the end of the online classifier's input while the
+    replay's last frames can still be in the runtime's sink. The end is matched to its second by tick
+    (`analytics::Worker::end_due`), not by arrival order. Test
+    `analytics::tests::the_end_of_the_input_stores_what_the_stop_alone_stores`: its case "before" fails when the end is
+    applied on arrival.
 
 ### BC-64 API that fails only under the binaries' restricted DLL search, tested in a process without it
 
@@ -11995,7 +12000,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-06: the two above (fixed); the other `kill` sites of `perfy-win` already wait.
   - Not reproduced: `perfy-collect` `a_suspend_flushes_the_pending_frames_and_the_sink_and_no_tick_runs_until_resume`
-    ("a frame: Timeout" once on 2026-11-05; 300 runs alone and 80 under load passed).
+    ("a frame: Timeout" once on 2026-11-05; 300 runs alone and 80 under load passed). Failed again on 2026-12-21, its
+    second recorded failure: item 332's run of the perfy-collect and perfy-collector tests together while other
+    workloads ran on the development PC, after 20 s (the test's `WAIT` bound; the message was not kept); it passed
+    alone in 0.04 s and in item 332's gate (7621 of 7621 tests, no retry). Open (next step 545): a
+    stress run under load.
 
 ### BC-2908 A staged step that moves aside a folder an installed component owns
 
@@ -14697,11 +14706,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a stage that holds the last inputs until later ones arrive drops them when the input ends (a stop, a
   restart of the stage, a gap), so the last seconds get no output or one computed from another run.
 - **Seen in**: 2026-11-18, item 322 (design): the classifier settles a second when the input 2 s later arrives.
-- **Search**: every end of a classifier (`rg -n "finish\(|set_config|rebind|Msg::Stop|apply_facts"
-  crates/perfy-analyze/src crates/perfy-collector/src`): the collector's stop, a new layout, a new configuration, a
-  change of facts, a gap, an unjudged second that ends the run, the relabel's stop at a restart by another build,
-  the end of `classify` and of Explain's recompute. Each settles the waiting seconds with the samples that exist
-  (`Classifier::flush`, `LabelEngine::finish`).
+- **Search**: every end of a classifier
+  (`rg -n "finish\(|set_config|rebind|Msg::Stop|apply_facts|EndAfter|end_input|commit_end" crates/perfy-analyze/src
+  crates/perfy-collector/src`): the collector's stop, the end a replay host names at the trace's last second of the
+  1 s group (item 332, `Worker::end_input`), a new layout, a new configuration, a change of facts, a gap, an unjudged
+  second that ends the run, the relabel's stop at a restart by another build, the end of `classify` and of Explain's
+  recompute. Each settles the waiting seconds with the samples that exist (`Classifier::flush`, `LabelEngine::finish`).
 - **Prevention**: `Classifier::finish` settles before it closes the runs; `LabelEngine::finish`, `set_config` and a
   change of facts hand the settled labels to the caller.
 - **Regression test**: `perfy-analyze`
@@ -18650,31 +18660,66 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   10^9 bytes, so a value of any size in a damaged or tampered row is allocated before the refusal (`inventory::latest`
   allocated the 16 newest at once). A form of BC-17 in which the allocation is SQLite's, before any Rust check.
 - **Seen in**: integration review of item 308, 2026-11-18 (Info): the inventory snapshot reads. Fixed by item 330, whose
-  review (330-robustness-2) found the same reads of the event payloads on request paths.
+  review (330-robustness-2) found the same reads of the event payloads on request paths; item 518 (2026-12-21) capped
+  the other kinds.
 - **Search**: `rg -n "Vec<u8>>\(|as_blob|: Vec<u8> = (r|row)\.get|get::<_, Vec<u8>>" crates/perfy-store/src` outside
-  tests (no other crate reads a blob), compared with the largest encoding of the blob kind each read takes.
-- **Prevention**: the read selects the column through `capped::capped_blob!`
-  (`CASE WHEN octet_length(data) > cap THEN -1 ELSE data END`): SQLite takes the byte length from the row's header
-  without reading the value (`OP_Column` with `OPFLAG_BYTELENARG`), and `capped::capped` gives the refusal its reason.
-  The cap is the kind's largest encoding, computed from the model's limits (`inventory::MAX_BLOB`,
-  `event::MAX_PAYLOAD`); the decoder refuses a longer slice first, and the rows are decoded one at a time.
+  tests (no other crate reads a blob), and every statement that selects a blob column (`data`, `top`, `summary`,
+  `histogram_edges`) other than through `length`, `octet_length` or `typeof`, compared with the largest encoding of the
+  blob kind each read takes; a statement that copies one in SQL (BC-3425).
+- **Prevention**: the read selects the column through its kind's macro (`ticks::ticks_data!`, `chunk::chunk_data!`,
+  `rollup::rollup_data!`, `rollup::edges_data!`, `labels::top_data!`, `labels::summary_data!`, `event::event_data!`,
+  `inventory::stored_data!`; the label rollups bind `label_rollup::max_blob(level)`):
+  `CASE WHEN octet_length(data) > cap THEN -1 ELSE data END`. SQLite takes the byte length from the row's header without
+  reading the value (`OP_Column` with `OPFLAG_BYTELENARG`), and `capped::capped` gives the refusal its reason. Each cap
+  is an upper bound of the longest blob of its kind, computed by const fns from the encoder's limits (`for64::max_len`,
+  `validity::max_validity_len` and `max_flags_len`, `envelope::OVERHEAD`) or, where the encoder leaves its counts to its
+  callers (label rollups, top images, summaries), from the decoder's; a const assertion pins each number, and
+  `capped::tests::every_cap_written_as_a_number_is_its_kinds_cap` ties the number in each macro to its constant. The
+  decoder refuses a longer slice first, and the rows are decoded one at a time. A refused row goes the read's own way
+  for a row that does not decode, in the read's own form (BC-3427). A kind whose encoder's limits bound no blob usefully
+  below SQLite's limit (stage rows, process blocks) has no cap.
 - **Regression test**: perfy-store `inventory::tests::an_oversized_blob_is_refused_without_being_read`,
-  `inventory::tests::the_latest_snapshot_is_read_without_the_rows_before_it` and
-  `event::tests::oversized_event_payloads_are_refused_without_being_read` (each in its own process under a SQLite heap
+  `inventory::tests::the_latest_snapshot_is_read_without_the_rows_before_it`,
+  `event::tests::oversized_event_payloads_are_refused_without_being_read`,
+  `capped::read_tests::oversized_raw_rows_are_refused_without_being_read`,
+  `capped::read_tests::oversized_label_rows_are_refused_without_being_read`,
+  `capped::read_tests::oversized_small_rows_are_refused_without_being_read` and
+  `rmsdk_repair::tests::oversized_rows_are_refused_without_being_read` (each in its own process under a SQLite heap
   limit smaller than the value; with the values read whole, every read fails for lack of memory);
   `event::tests::the_event_reads_skip_a_payload_beyond_the_cap_and_read_null_as_empty`,
   `event::tests::the_largest_payload_is_an_inventory_change_at_the_cap`,
   `inventory::tests::the_cap_is_the_largest_snapshot_and_a_longer_blob_is_refused_by_its_size`,
-  `capped::tests::a_capped_read_selects_blobs_up_to_the_cap_and_refuses_the_rest_with_their_reason`.
+  `capped::tests::a_capped_read_selects_blobs_up_to_the_cap_and_refuses_the_rest_with_their_reason`,
+  `capped::tests::every_cap_written_as_a_number_is_its_kinds_cap`, and the bound tests
+  `for64::tests::max_len_bounds_every_encoding`, `validity::tests::the_validity_and_the_flags_fit_their_bounds`,
+  `ticks::tests::a_ticks_blob_of_the_most_ticks_fits_under_the_cap`,
+  `chunk::tests::the_largest_chunk_fits_under_the_cap`, `rollup::tests::the_largest_rollups_fit_under_the_cap`,
+  `label_rollup::tests::the_longest_l2_rollup_takes_its_cap_and_decodes`,
+  `labels::tests::the_longest_label_blobs_take_the_caps`.
 - **Instances**:
   - item 330 (89b44d12), 2026-12-20: `inventory::latest`, the history reads (`chosen_snapshot`), `KeysSeen::get` and
     `last_names::last_names` (fixed, cap 4 599 811 bytes); the event reads `event::load_range_capped`,
     `last_recording_change_within`, `last_recording_change`, `retention_codes_to_keep`, `last_retention_change`, `load`,
     `record::last_changes` and `retention::recording_in_force` (fixed, cap 2 150 bytes).
-  - Open (TM-91 residual): the other blob reads, whose legitimate sizes reach MiB: raw ticks and chunks (`reader.rs`,
-    `relabel.rs`, `rmsdk_repair.rs`, `stats.rs`), stage rows (`shared_open.rs`, `reader.rs`, `seal.rs`), process blocks
-    (`proc_query.rs`, `proc_jobs.rs`), label episodes and sessions (`labels.rs`), rollups and label rollups, the format
-    statistics (`format_stats.rs`) and the blob rewrite (`migrate.rs`).
+  - item 518 (eff7d229), 2026-12-21, fixed:
+    - raw ticks and chunks (caps 8 478 744 and 10 706 972 bytes): `reader::read_sealed`, `relabel::ticks_row`,
+      `label_chunk`, `chunk_read` and `read_label_block`, `rmsdk_repair::read_block`, `compact::compact_group_day`,
+      `label_rollup::sealed_rows`, `format_stats::format_stats`;
+    - rollups (81 674) and histogram edges (512): `rollup::load`, which now decodes one blob at a time, and
+      `rollup::series_params`;
+    - stored label rollups (2 121 542 at L2, 65 185 958 at L1): `label_rollup::load_in`;
+    - episode top images (66 306) and session summaries (266 860): `labels::episodes`, `sessions`, `longest_sessions`;
+    - the migration's `count_blobs` and `rewrite_pass` for chunks, ticks, rollups and summaries;
+    - the copy into quarantine, `quarantine::move_row` (BC-3425).
+    - Not affected: `stats.rs` reads lengths only (its blob read is in a test); the stage reads of `seal.rs` are in
+      tests.
+  - Open (TM-91 residual, item 518): the stage rows (`Writer::resume`, which holds every stage blob at once,
+    `reader::open_block_from_stage`, `shared_open::extend`, the migration) and the process blocks
+    (`proc_query::for_each_sealed` with `proc_jobs::aggregate_day`, `format_stats`, the migration) are read whole. The
+    stage encoder's limits allow more than 10^9 bytes, and a process block reaches about 0.41 GB at version 3. Also a
+    TM-91 residual, though not this class: the caps bound each blob, not a read; `read_sealed` and
+    `label_rollup::sealed_rows` hold every capped blob of their range at once (about 115 MB for a day of 4 h blocks of
+    one series, about 0.95 GB for a day's label rows).
 
 ### BC-3328 Two ranges of a request checked one by one while a read spans the gap between them
 
@@ -19742,6 +19787,100 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - `advice_memo::keep` (item 503) evicts older blocks instead of refusing, and refuses only an entry larger than the
       whole bound.
 
+### BC-3416 An end of input that only the process stop signals
+
+- **Class**: a stage holds its last results until later input or an end arrives (a look-ahead, open episode runs, an
+  open session, a writer's uncommitted rows). It learns of the end of its input only when its process stops, so a
+  host that lives on after its input ended keeps those results back for as long as it lives.
+- **Seen in**:
+  - item 332 (abbd5afd), 2026-12-21 (found at item 322, 2026-11-18): the console host that serves its pipe after a
+    replay (`--source replay:<trace> --pipe <name>`) left the trace's last 2 s without labels, and its open episodes
+    and session unstored, until it stopped. Golden `replay-e2e-labelled-seconds`: offsets 1 to 87 of a trace whose
+    last second is 89.
+  - review of item 332, 2026-12-21 (332-tests-1), before the commit: with the classifier's end in place, the writer
+    still held the end's labels, episodes and session uncommitted until the stop at maximum speed. It commits a stage
+    row once 5 s of ticks are pending, and none follow; the pipe's Timeline, read from the store, ended at offset 88.
+- **Search**: the stages that hold results for later input
+  (`rg -n "LOOKAHEAD|pending_since|open_starts|SessionTracker|REORDER_US|interval_us|pending_labels" crates
+  --type rust`). For each, the ends of its input other than the process stop
+  (`rg -n "replay_served|ReplayHost::done|HoldRecord|RuntimeEvent::(Hold|Suspend)|EndTap" crates/perfy-collector/src
+  crates/perfy-collect/src`): what tells the stage that no input follows.
+- **Prevention**:
+  - The host names the end to the stage: `analytics::EndTap::name` with the tick of the trace's last frame in the
+    collector's 1 s group (`ReplayHost::last_tick`), given only once every frame of the trace was played or dropped.
+  - The host hands the end over at every turn of its loop without waiting: `EndTap::poll` keeps it while the stage's
+    queue is full.
+  - The stage applies the end once that second is taken, not when the message arrives (BC-42: the last frames can
+    still be in the runtime's sink).
+  - The end runs the stop's own code (`Worker::end_input`), after which a later end writes nothing. It then queues a
+    writer flush behind the end's records (`Worker::commit_end`).
+- **Regression test**, default tier:
+  - perfy-collector `analytics::tests::the_end_of_the_input_labels_the_last_seconds_while_the_classifier_runs`:
+    without the end, labels of 0 to 117 s of 120 and no session or episode ended.
+  - `analytics::tests::the_end_of_the_input_stores_what_the_stop_alone_stores`: an end applied on arrival fails its
+    case "before".
+  - `analytics::tests::the_end_of_the_input_is_committed_while_the_classifier_runs`: without the flush, 117 of 120
+    labels and no episode or session stored before the stop.
+  - `analytics::tests::a_named_end_waits_for_room_in_the_classifiers_queue`: an end dropped on a full queue fails.
+  - `replay::tests::the_last_second_played_is_named_once_the_trace_is_played`: fails without the `finished` check.
+  - `replay_e2e::os_the_pipe_serves_the_replayed_frames`: without the host's end, the last label is 2 s before the
+    trace's last second.
+  - `replay_e2e::os_the_store_has_the_last_labels_while_the_host_serves_the_replay`: without the flush, the stored
+    labels end at offset 88 of 89.
+  - perfy-collect `providers::replay::tests::the_last_frame_played_of_a_group_is_the_last_one_handed_to_its_provider`.
+- **Instances**:
+  - item 332 (abbd5afd), 2026-12-21: the console host serving its pipe after a replay (fixed: `host::run_with` names
+    the trace's last second of the 1 s group to the online classifier).
+  - review of item 332 (332-tests-1), 2026-12-21: the writer's uncommitted rows after that end (fixed in abbd5afd:
+    `Worker::commit_end`).
+  - Open (next step 544): a hold of recording (#88). No frame reaches the sink until the release, so the
+    labels of the last 2 s before the hold wait for the first second after the release (a gap settles them) or the
+    stop.
+  - Checked and left:
+    - a suspend: the first second after the resume is a gap that settles them, and nothing reads them during the
+      sleep;
+    - the 5 s reordering window of `--record` (`replay::record::REORDER_US`): the trace file is complete only at the
+      stop by design (its end record);
+    - the relabel and Explain's recompute settle at the end of what is stored, by design (`label_feed`; Explain's
+      newest 2 s are provisional).
+
+### BC-3417 An input's own ids taken for the collector's ids
+
+- **Class**: an input numbers its own groups (a trace's group ids are local to it, as its series ids are), and the
+  collector maps them to its own groups by another key, the period. A lookup that passes the collector's id to a map
+  keyed by the input's ids, or the reverse, is right only for inputs that happen to number like the collector.
+  Otherwise it finds nothing, or another group's state.
+- **Seen in**: review of item 332, 2026-12-21 (332-correctness-1, 332-robustness-1, 332-tests-2), before the commit
+  (abbd5afd). The console host named the end of the online classifier's input with
+  `ReplayFeed::last_taken(ANALYSED_GROUP)`, a map keyed by the trace's group ids.
+  - Reproduced: with the committed end-to-end trace's group ids 1 and 6 swapped (its 1 s group becomes 6), no end was
+    named, and the last label served while the host served the pipe was offset 87 of 89.
+  - With ids 1 and 2 swapped, the 30 s group's last frame was named as the 1 s group's. That ends the input early when
+    later seconds are still in the sink; this follows from the code and was not reproduced end to end.
+- **Search**: where the two numberings meet: `rg -n "GroupId\(|ANALYSED_GROUP|group_for_period|last_taken|last_played"
+  crates/perfy-collect/src/providers/replay.rs crates/perfy-collector/src/replay crates/perfy-collector/src/host.rs
+  crates/perfy/src/ui/fixture.rs`. For each id, which numbering it belongs to (the trace's: its header, its frames,
+  the feed's queues; the collector's: `groups::GROUPS`, the runtime's frames, the store), and whether a crossing maps
+  by period.
+- **Prevention**: a lookup from the collector's side takes a collector group and maps the trace's groups by period
+  (`Replay::last_played`: the latest last frame over the trace groups of that period). A function that takes the
+  trace's id says so (`ReplayFeed::last_taken`).
+- **Regression test**, default tier:
+  - perfy-collector `replay_e2e::os_the_last_second_is_labelled_whatever_ids_the_trace_gives_its_groups`: fails with
+    the lookup by trace id (the last label is 2 s early).
+  - perfy-collect `providers::replay::tests::a_replay_played_to_its_end_names_the_last_frame_of_each_collector_group`:
+    ids 1 and 2 swapped; fails with the lookup by trace id.
+  - `the_last_frame_played_in_a_collector_group_is_the_latest_of_its_trace_groups`: two 1 s trace groups; fails with
+    the first group instead of the latest.
+- **Instances**:
+  - review of item 332, 2026-12-21: `ReplayHost::last_tick` (fixed in abbd5afd: `Replay::last_played`).
+  - Checked and left:
+    - `Replay::open` and `register::register` map trace groups by period;
+    - the recorder writes the collector's ids into the trace header (`replay/record.rs`), so Perfy's own recordings
+      number like the collector;
+    - `ui::fixture::merged` stays within trace ids (it refuses two traces that share a group id);
+    - `doctor` reads the store's group ids, which are the collector's.
+
 ### BC-3422 A test of a refusal rule whose inputs never break that rule alone
 
 - **Class**: a test checks that a decoder refuses what breaks a rule (a text limit, a combination of flag bits), but
@@ -19783,6 +19922,92 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     counts or the canonical form, not named rules; the other named refusal assertions of `event.rs` and the 17 of
     perfy-store `labels_tests.rs`, `label_rollup_tests.rs` and `inventory.rs` are each refused for the reason they name.
   - Not searched: the other named `is_err()` refusal assertions of the workspace.
+
+### BC-3425 A blob copied in SQL is read whole inside SQLite
+
+- **Class**: a statement that copies a blob column into another table (`INSERT ... SELECT data`) or computes on it
+  (`substr`, `hex`, a comparison) has SQLite load the whole value into its own memory, up to 10^9 bytes, even where
+  every read of the column refuses it by its length. Only `length`, `octet_length` and `typeof` of a column are answered
+  from the row's header.
+- **Seen in**: item 518, 2026-12-21: `quarantine::move_row` copied into the quarantine table the blob of a row that the
+  capped reads had refused (a raw row or a rollup longer than its cap); under a heap limit below the blob, the move
+  failed for lack of memory (checked by running the test with the copy uncapped).
+- **Search**: `rg -n "INSERT (OR [A-Z]+ )?INTO[^;]*SELECT|substr\(|hex\(" crates/perfy-store/src` outside tests, and
+  every statement whose result or condition holds a blob column.
+- **Prevention**: the copy selects the column through the same length test, and only when the value is a blob (BC-3426):
+  `CASE WHEN typeof(data) = 'blob' AND octet_length(data) <= cap THEN data ELSE x'' END`, cap
+  `quarantine::Origin::max_blob`; the quarantine row keeps an empty blob, and its reason, which the read's refusal gave,
+  names the cap.
+- **Regression test**: perfy-store `capped::read_tests::oversized_raw_rows_are_refused_without_being_read` and
+  `capped::read_tests::oversized_small_rows_are_refused_without_being_read` (the migration moves the oversized rows to
+  quarantine under the heap limit, and the quarantine rows hold an empty blob).
+- **Instances**:
+  - item 518 (eff7d229), 2026-12-21: `quarantine::move_row` for raw ticks, raw chunks and rollups (fixed). The stage
+    rows and the process blocks have no cap and are copied whole, as they are read (BC-3327, open). Checked, not
+    affected: the other `INSERT ... SELECT` (`proc_jobs` `proc_day`) copies no blob; `hex(data)` is used in tests only
+    (`testutil::dump`); `substr(name, ...)` in `relabel::apply` works on the text column of `job_state`.
+
+### BC-3426 A copy into a STRICT table that takes the copied value's type for granted
+
+- **Class**: a statement copies a column into a STRICT table (`INSERT ... SELECT`) and relies on the source column's
+  declared type and NOT NULL. A damaged file can hold a value of another type or NULL in any column (one flipped bit of
+  a value's serial type: STRICT and NOT NULL are checked on writes only), so the insert fails ("cannot store TEXT value
+  in BLOB column", "NOT NULL constraint failed"), and a loop that stops at its first error leaves every row after it.
+  The reads that refuse such a value (`capped::capped`) report its row; the copy that moves the row aside then fails.
+- **Seen in**: review of item 518 (518-robustness-2), 2026-12-21, before the item's commit: `quarantine::move_row`
+  copied the `data` of a raw row or a rollup that the capped reads had refused as no blob (NULL, a text, an integer, a
+  real). `Writer::quarantine` stopped at it, so `run_daily` returned the error and the corrupt rows reported after it
+  stayed in their tables while the steps' marks had moved past them; the migration's rewrite failed at that row at every
+  pass (checked by the review with SQLite 3.50.4, and by the regression test before the fix with the bundled SQLite
+  3.54.1).
+- **Search**: `rg -n "INSERT (OR [A-Z]+ )?INTO[^;]*SELECT" crates/perfy-store/src` outside tests; for each copy into a
+  STRICT table, whether a source column that a damaged file can hold with another type is tested (`typeof`), or is an
+  `INTEGER PRIMARY KEY`, which is always an integer.
+- **Prevention**: the copy takes only what the target column accepts, tested from the record header without reading the
+  value (`CASE WHEN typeof(data) = 'blob' AND octet_length(data) <= cap THEN data ELSE x'' END`; without the length test
+  for the stage rows and process blocks), and keeps the reason the read gave.
+- **Regression test**: perfy-store
+  `quarantine::tests::values_that_are_no_blob_are_moved_to_quarantine_with_an_empty_blob` (a text, NULL, an integer and
+  a real, written with the table's definition loosened and restored by `testutil::loosened`; with the earlier copy, the
+  first move failed with "cannot store TEXT value in BLOB column quarantine.data" and none moved).
+- **Instances**:
+  - item 518 (eff7d229), 2026-12-21: `quarantine::move_row`, every origin (fixed). Checked, not affected: `proc_jobs`
+    (`proc_day`) and `proc_catalogue` copy `INTEGER PRIMARY KEY` ids only.
+
+### BC-3427 A refused stored row returned as a read error, which the caller retries as transient
+
+- **Class**: a read that refuses a stored row it cannot use (a blob over its size cap, a value that is no blob) returns
+  the refusal through the error type of a failed read (here `rusqlite::Error::FromSqlConversionFailure`). A caller that
+  tells lasting causes from transient ones by the error's type then takes a damaged row for a transient read error: it
+  retries, gives up for a while, and never takes the path of a row that does not decode. A lasting cause classed as
+  transient (N3R-F19), brought by a new refusal on an existing read.
+- **Seen in**: review of item 518 (518-correctness-1, 518-robustness-1, 518-tests-1), 2026-12-21, before the item's
+  commit: `relabel::ticks_row` and `relabel::label_chunk` returned their cap refusal as a SQLite conversion error. The
+  relabel worker planned a block whose `label.version`, `label.confidence` or other label chunk was over the cap three
+  times per service start (a full paced replay each time for a chunk read after the replay), then skipped it until the
+  next start, and never recorded it as kept (TM-93); an undecodable chunk under the cap was recorded as kept at once.
+- **Search**: the reads of perfy-store that refuse a value (`capped::capped` and the `stored` helpers of `ticks`,
+  `chunk`, `rollup`, `labels`, `inventory`, `event`) and the error type that each public read built on them gives a
+  refusal; then the callers that class errors (`PlanError::Block`/`Transient`, `RelabelRefusal`, `is_disk_full`,
+  `transient(`): `rg -n "FromSqlConversionFailure|PlanError::Transient|is_disk_full" crates/perfy-store/src
+  crates/perfy-collector/src`.
+- **Prevention**: a refused row is reported in the read's own form for a row that does not decode
+  (`RelabelError::Corrupt`, a `CorruptRow`, a count, a skipped day). Where a later check needs the row's identity, the
+  read gives one that needs no value: `relabel::chunk_read` returns `ChunkRead::Refused` with the row id and
+  `octet_length`, which the kept record's check compares (N3R-F04).
+- **Regression test**: perfy-collector
+  `relabel_worker::tests::blocks_whose_label_chunks_exceed_their_cap_are_kept_and_the_pass_ends` and
+  `relabel_worker::tests::a_block_whose_ticks_row_exceeds_its_cap_is_skipped_at_once_and_the_pass_ends` (with the
+  refusals as transient errors: 6 and 3 transient errors, no block kept); perfy-store
+  `capped::read_tests::oversized_label_rows_are_refused_without_being_read` (the reads' errors, the refused chunk's
+  identity and the kept record that applies with it, under a heap limit below the values).
+- **Instances**:
+  - item 518 (eff7d229, fixed before the commit), 2026-12-21: `relabel::ticks_row` and `relabel::label_chunk` (now
+    `RelabelError::Corrupt`). `relabel_worker::planned_block` takes a refused ticks row as a block error and skips the
+    block until the process restarts at once, since its kept record needs that row; `relabel::apply` takes a refused
+    ticks row as a changed block (`Stale`). Checked, not instances: the other capped reads report refused rows as
+    corrupt rows, counts or skipped days; `proc_query::read_procs` turns an open-block decode error into a conversion
+    error on purpose (CR-R5-F01: an in-memory block, the read fails).
 
 ### BC-3434 A path argument joined part by part to a root, so an absolute path with a drive becomes drive-relative
 
