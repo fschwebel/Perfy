@@ -47,6 +47,7 @@ pub use legend::{
 };
 pub use navigator::{
     HEIGHT as OVERVIEW_HEIGHT, INSET as OVERVIEW_INSET, NAME as OVERVIEW_NAME, NAV_PX,
+    REFRESH_S as OVERVIEW_REFRESH_S,
 };
 pub use power::{
     CHOOSE_LINK as POWER_CHOOSE_LINK, DAYS as POWER_DAYS, MAX_COLUMNS as POWER_COLUMNS,

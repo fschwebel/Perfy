@@ -590,14 +590,15 @@ fn apply(
 }
 
 /// "Refresh" or F5 on either page (item 297): the charts are queried again (BC-221), the Timeline range is taken
-/// again at the next frame (a preset that does not follow ends at the clock again), and the window's Timeline
-/// answers are asked again as the pages need them.
+/// again at the next frame (a preset that does not follow ends at the clock again), the window's Timeline answers
+/// are asked again as the pages need them, and so is the overview of the whole history (item 310).
 fn refresh_range(app: &mut App) {
     let h = &mut app.history;
     h.narrow = None;
     h.refresh += 1;
     h.dirty = true;
     h.pinned = None;
+    h.nav.refresh();
     app.timelines.refresh();
 }
 

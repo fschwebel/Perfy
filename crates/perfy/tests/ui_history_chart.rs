@@ -12,13 +12,14 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::App;
 use perfy::ui::pages::history::{
-    GAPS_NAME, OVERVIEW_HEIGHT, OVERVIEW_INSET, OVERVIEW_NAME, plot_id,
+    FIT_PX, GAPS_NAME, OVERVIEW_HEIGHT, OVERVIEW_INSET, OVERVIEW_NAME, OVERVIEW_REFRESH_S, plot_id,
 };
 use perfy::ui::source::Command;
 use perfy::ui::source::session::{Feed, InlineFeed};
 use perfy::ui::source::trace::TraceSource;
 use perfy_model::time::Timestamp;
 use perfy_wire::ui::SeriesQuery;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// UIR-03 (UIF-04, BC-165): the plot draws no legend of its own. Its entries were checkboxes named after the
@@ -1149,6 +1150,162 @@ fn the_overview_fits_the_narrowest_window_and_any_answer_in_both_themes() {
             "{look:?}: {drawn:?} past {overview:?}"
         );
         assert!(text.ends_with('\u{2026}'), "{text}");
+    }
+}
+
+/// A feed over the trace that refuses the overview's fitting passes (the `QuerySeriesMeans` at [`FIT_PX`] columns: the
+/// first look back and the passes after it) while `refuse` is set, and counts them; everything else is answered.
+struct RefusingLookBack {
+    inner: InlineFeed<TraceSource>,
+    refuse: Arc<AtomicBool>,
+    looks: Arc<AtomicUsize>,
+    refused: Vec<perfy::ui::source::Event>,
+}
+
+impl Feed for RefusingLookBack {
+    fn send(&mut self, command: Command) {
+        use perfy::ui::source::{ErrorKind, Event, SourceError};
+        match command {
+            Command::QueryMeans { request, query } if query.px == FIT_PX => {
+                self.looks.fetch_add(1, Ordering::SeqCst);
+                if self.refuse.load(Ordering::SeqCst) {
+                    self.refused.push(Event::SeriesMeans {
+                        request,
+                        result: Err(SourceError::new(
+                            ErrorKind::Server,
+                            "BadRequest: the range was refused",
+                        )),
+                    });
+                } else {
+                    self.inner.send(Command::QueryMeans { request, query });
+                }
+            }
+            other => self.inner.send(other),
+        }
+    }
+
+    fn poll(&mut self) -> Vec<perfy::ui::source::Event> {
+        let mut out = self.inner.poll();
+        out.append(&mut self.refused);
+        out
+    }
+}
+
+/// Measurements with the overview open over a [`RefusingLookBack`] feed whose first look back was refused, the clock
+/// the test moves, the switch of the refusals and the count of the fitting passes asked.
+fn refused_overview(
+    look: Look,
+) -> (
+    Harness<'static, App>,
+    Arc<perfy_model::time::ManualClock>,
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+) {
+    let refuse = Arc::new(AtomicBool::new(true));
+    let looks = Arc::new(AtomicUsize::new(0));
+    let feed = RefusingLookBack {
+        inner: InlineFeed::new(trace_source()),
+        refuse: Arc::clone(&refuse),
+        looks: Arc::clone(&looks),
+        refused: Vec::new(),
+    };
+    let clock = Arc::new(perfy_model::time::ManualClock::new(last_tick(&trace())));
+    let app = App::new(perfy::ui::app::AppConfig {
+        feed: Box::new(feed),
+        clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
+        zone: zone(),
+        prefs_store: None,
+        prefs: perfy::ui::prefs::Prefs {
+            theme: look.theme,
+            number_style: look.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    let mut h = harness(app);
+    h.run();
+    open(&mut h, "Measurements");
+    h.run();
+    open_overview(&mut h);
+    let value = value_of(&h, OVERVIEW_NAME);
+    assert!(value.starts_with("Not available: "), "{value}");
+    assert_eq!(looks.load(Ordering::SeqCst), 1, "the first look back");
+    (h, clock, refuse, looks)
+}
+
+/// Whether the overview draws the history: its value names its span and the page range on it.
+fn overview_drawn(h: &Harness<'static, App>) -> bool {
+    let value = value_of(h, OVERVIEW_NAME);
+    !value.starts_with("Not available") && value.contains(", range ")
+}
+
+/// Item 310: a refused first look back of the overview is not asked again at every frame; it is asked again once the
+/// overview's refresh is due, 5 minutes after it was sent, and the overview then draws the history. Before, only a
+/// query that was not a fitting pass set the refresh time, and the refusal stayed until the window was closed. In
+/// both themes.
+#[test]
+fn a_refused_overview_is_asked_again_once_its_refresh_is_due_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, clock, refuse, looks) = refused_overview(look);
+        h.run_steps(10);
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "not at every frame");
+        refuse.store(false, Ordering::SeqCst);
+        clock.advance_micros((OVERVIEW_REFRESH_S - 10) * 1_000_000);
+        h.run_steps(4);
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "not before its time");
+        clock.advance_micros(20_000_000);
+        h.run_steps(6);
+        assert!(looks.load(Ordering::SeqCst) > 1, "asked again");
+        assert!(overview_drawn(&h), "{}", value_of(&h, OVERVIEW_NAME));
+    }
+}
+
+/// Item 310: "Refresh" and F5 ask a refused overview again at once; before, they asked the charts and the Timeline
+/// again but not the overview. In both themes.
+#[test]
+fn refresh_and_f5_ask_a_refused_overview_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _clock, refuse, looks) = refused_overview(look);
+        refuse.store(false, Ordering::SeqCst);
+        h.get_by_label("Refresh").click();
+        h.run_steps(6);
+        assert!(looks.load(Ordering::SeqCst) > 1, "asked again");
+        assert!(overview_drawn(&h), "{}", value_of(&h, OVERVIEW_NAME));
+        let (mut h, _clock, refuse, looks) = refused_overview(look);
+        refuse.store(false, Ordering::SeqCst);
+        h.key_press(egui::Key::F5);
+        h.run_steps(6);
+        assert!(looks.load(Ordering::SeqCst) > 1, "asked again by F5");
+        assert!(overview_drawn(&h), "{}", value_of(&h, OVERVIEW_NAME));
+    }
+}
+
+/// Item 310: a new connection asks a refused overview again at once (the refusal belonged to the connection before),
+/// in both themes.
+#[test]
+fn a_new_connection_asks_a_refused_overview_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, clock, refuse, looks) = refused_overview(look);
+        refuse.store(false, Ordering::SeqCst);
+        // Another connection, a second later on the window's clock.
+        clock.advance_micros(1_000_000);
+        open(&mut h, "About");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
+            .scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
+            .click();
+        h.run_steps(4);
+        assert_eq!(
+            looks.load(Ordering::SeqCst),
+            1,
+            "asked on Measurements only"
+        );
+        open(&mut h, "Measurements");
+        h.run_steps(6);
+        assert!(looks.load(Ordering::SeqCst) > 1, "asked again");
+        assert!(overview_drawn(&h), "{}", value_of(&h, OVERVIEW_NAME));
     }
 }
 

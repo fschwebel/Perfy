@@ -686,7 +686,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   an answer the overview keeps its height and reads "Loading the whole history", "Waiting for the Perfy service" or
   "Not available: <cause>" (a service without column means, protocol 2). The query runs while Measurements is shown,
   open or not, so that the overview opens at once: one year back first to find where the data starts, then from
-  there every 5 minutes on a fixed grid (item 238). Tests: `ui_history_chart`
+  there every 5 minutes on a fixed grid (item 238). A refused query, the first look back included, is asked again 5
+  minutes after it was sent, from the year back ("Loading the whole history" meanwhile); "Refresh" or F5 on either
+  page and a new connection ask the overview again at once, and a clock gone back before the latest query makes the
+  refresh due (item 310: before, only a query that was not a fitting pass set the time of the next one, so a refused
+  first look back stayed until the window was closed, and "Refresh" did not ask the overview). Tests:
+  `ui_history_chart` `a_refused_overview_is_asked_again_once_its_refresh_is_due_in_both_themes`,
+  `refresh_and_f5_ask_a_refused_overview_again_in_both_themes`,
+  `a_new_connection_asks_a_refused_overview_again_in_both_themes`,
   `whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_themes`,
   `the_overviews_brush_pans_resizes_and_centres_the_range_in_both_themes`,
   `the_overviews_state_is_kept_for_the_next_session`,

@@ -19,7 +19,8 @@
 //! The retained span is not known in advance: like "All", the navigator first looks one year back at [`FIT_PX`]
 //! columns and narrows to the first column with data, then queries from there to the clock on a fixed grid
 //! ([`on_grid`]). It queries again every [`REFRESH_S`] seconds while Measurements is shown, whether the overview is
-//! open or not, so that it opens at once.
+//! open or not, so that it opens at once; a refused query, the first look back included, is asked again then, from
+//! the year back, and "Refresh" or F5 on either page and a new connection ask again at once (item 310).
 //!
 //! The same series, with the memory in use and the collector's own working set as further witnesses
 //! ([`page_series`]), give the status line the page's gaps (item 296, [`page_gaps`]): with each round of the charts'
@@ -56,6 +57,9 @@ pub const NAME: &str = "Measurements whole history";
 
 /// Seconds between two queries of the navigator.
 pub const REFRESH_S: i64 = 300;
+
+/// [`REFRESH_S`] in microseconds.
+const REFRESH_US: i64 = REFRESH_S * 1_000_000;
 
 /// How far back the navigator first looks, in seconds.
 const LOOK_BACK_S: i64 = 366 * 86_400;
@@ -147,8 +151,13 @@ pub(super) struct Navigator {
     fits: u8,
     /// The latest answer shown.
     answer: Option<Result<Answer, SourceError>>,
-    /// When the next refresh is due.
+    /// When the next refresh is due: [`REFRESH_S`] after the latest query sent, whatever it was, so that an error
+    /// answer of any query, the first look back included, is asked again (item 310).
     due: Option<Timestamp>,
+    /// "Refresh" or F5 was asked since the latest query was sent (item 310).
+    refreshed: bool,
+    /// The connection (`Model::connected_at`) the latest query was sent on: a new connection asks again (item 310).
+    connection: Option<Timestamp>,
     /// The logical processors of each processor's Load series, the weight of its Load in the machine's (#186).
     weights: Vec<(SeriesId, usize)>,
     /// Whether the overview is open under the range row (item 295).
@@ -166,6 +175,55 @@ impl Navigator {
     /// Opens or closes the overview.
     pub(super) fn set_open(&mut self, open: bool) {
         self.open = open;
+    }
+
+    /// "Refresh" or F5 on either page: the overview is asked again the next time Measurements is drawn (item 310).
+    pub(super) fn refresh(&mut self) {
+        self.refreshed = true;
+    }
+
+    /// The query to send at `now` on `connection`, if one is due (none while one is in flight): a further fitting
+    /// pass; the first look back while nothing is answered; and once the refresh is due, after "Refresh" or F5, or on
+    /// a new connection, the answered span again up to `now`, or after an error the first look back again, the
+    /// overview saying "Loading" meanwhile. A clock gone back before the latest query makes the refresh due, so that
+    /// it never waits longer than [`REFRESH_S`].
+    ///
+    /// Item 310: only a query that was not a fitting pass set the refresh time, so an error answer of the first look
+    /// back (or of a later fitting pass) was shown for good: nothing asked the overview again in the session.
+    fn due_round(&mut self, now: Timestamp, connection: Option<Timestamp>) -> Option<NavRound> {
+        if self.pending.is_some() {
+            return None;
+        }
+        if let Some(round) = self.next.take() {
+            return Some(round);
+        }
+        let timed = self
+            .due
+            .is_some_and(|due| now >= due || due.micros_since(now) > REFRESH_US);
+        let again = timed || self.refreshed || self.connection != connection;
+        match &self.answer {
+            None => Some(first_look_back(now)),
+            Some(Ok(answer)) if again => Some(on_grid(answer.data.from, now)),
+            Some(Err(_)) if again => {
+                self.answer = None;
+                Some(first_look_back(now))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Records `round`, sent as `request` at `now` on `connection`: the next refresh is due [`REFRESH_S`] later.
+    fn sent(
+        &mut self,
+        request: u64,
+        round: NavRound,
+        now: Timestamp,
+        connection: Option<Timestamp>,
+    ) {
+        self.pending = Some((request, round));
+        self.due = now.checked_add_micros(REFRESH_US);
+        self.refreshed = false;
+        self.connection = connection;
     }
 
     /// Takes the answer of a navigator query; `false` if the request is not the navigator's.
@@ -364,7 +422,21 @@ fn column_loads(
         .collect()
 }
 
-/// Sends the navigator's next query when one is due: the first look back, a further fitting pass, or a refresh.
+/// The first look back from `now`: [`LOOK_BACK_S`] at [`FIT_PX`] columns, to find where the data starts.
+fn first_look_back(now: Timestamp) -> NavRound {
+    NavRound {
+        from: now
+            .checked_add_micros(-LOOK_BACK_S * 1_000_000)
+            .unwrap_or(super::range::OLDEST)
+            .max(super::range::OLDEST),
+        to: now,
+        px: FIT_PX,
+        fitting: true,
+    }
+}
+
+/// Sends the navigator's next query when one is due (`Navigator::due_round`): the first look back, a further fitting
+/// pass, or a refresh.
 pub(super) fn request(app: &mut App) {
     if !app.model.is_connected() || app.history.nav.pending.is_some() {
         return;
@@ -375,33 +447,12 @@ pub(super) fn request(app: &mut App) {
     }
     let ids: Vec<SeriesId> = series.iter().map(|(id, _)| *id).collect();
     let now = app.range_end();
-    let nav = &mut app.history.nav;
-    let round = match nav.next.take() {
-        Some(round) => round,
-        None if nav.answer.is_none() => NavRound {
-            from: now
-                .checked_add_micros(-LOOK_BACK_S * 1_000_000)
-                .unwrap_or(super::range::OLDEST)
-                .max(super::range::OLDEST),
-            to: now,
-            px: FIT_PX,
-            fitting: true,
-        },
-        None if nav.due.is_some_and(|due| now >= due) => match &nav.answer {
-            Some(Ok(answer)) => on_grid(answer.data.from, now),
-            // After an error, start again.
-            _ => {
-                nav.answer = None;
-                return;
-            }
-        },
-        None => return,
+    let connection = app.model.connected_at;
+    let Some(round) = app.history.nav.due_round(now, connection) else {
+        return;
     };
-    if !round.fitting {
-        nav.due = now.checked_add_micros(REFRESH_S * 1_000_000);
-    }
     let request = app.request_id();
-    app.history.nav.pending = Some((request, round));
+    app.history.nav.sent(request, round, now, connection);
     app.history.nav.weights = series;
     app.send(Command::QueryMeans {
         request,
@@ -1199,6 +1250,136 @@ mod tests {
             column_loads(&data, &means, &[])
                 .iter()
                 .all(|l| l.mean.is_none())
+        );
+    }
+
+    /// The connection of the retry tests, and another one.
+    const ON: Option<Timestamp> = Some(Timestamp::from_micros(1_789_000_000 * 1_000_000));
+    const AGAIN: Option<Timestamp> = Some(Timestamp::from_micros(1_789_500_000 * 1_000_000));
+
+    /// A refusal of the service.
+    fn refused() -> Result<(SeriesData, ColumnMeans), SourceError> {
+        Err(SourceError::new(
+            crate::ui::source::ErrorKind::Server,
+            "BadRequest: refused",
+        ))
+    }
+
+    /// An answer with data in the first column, which ends the fitting at once.
+    fn answered() -> Result<(SeriesData, ColumnMeans), SourceError> {
+        Ok(answer_of(vec![series_of(1, &[(0, 0.5, 1.0)])]))
+    }
+
+    /// `nav` asks at `at` on `connection` and is answered `result`: the query it sent, if it sent one.
+    fn ask(
+        nav: &mut Navigator,
+        at: Timestamp,
+        connection: Option<Timestamp>,
+        result: &Result<(SeriesData, ColumnMeans), SourceError>,
+    ) -> Option<NavRound> {
+        let round = nav.due_round(at, connection)?;
+        nav.sent(7, round, at, connection);
+        assert!(nav.accept(7, result));
+        Some(round)
+    }
+
+    /// `nav` with its first look back at `t(0)` refused.
+    fn refused_first_look_back() -> Navigator {
+        let mut nav = Navigator::default();
+        let first = ask(&mut nav, t(0), ON, &refused());
+        assert_eq!(first, Some(first_look_back(t(0))));
+        assert!(matches!(nav.answer, Some(Err(_))), "the overview says why");
+        nav
+    }
+
+    /// Item 310: a refused first look back is not asked again at every frame, and is asked again once the refresh is
+    /// due ([`REFRESH_S`] after it was sent), from the start, the overview loading meanwhile. Before, only a query that
+    /// was not a fitting pass set the refresh time, and the refusal was shown for the rest of the session.
+    #[test]
+    fn a_refused_first_look_back_is_asked_again_once_the_refresh_is_due() {
+        let mut nav = refused_first_look_back();
+        for s in [0, 1, 60, REFRESH_S - 1] {
+            assert_eq!(nav.due_round(t(s), ON), None, "{s} s after the refusal");
+        }
+        assert_eq!(
+            nav.due_round(t(REFRESH_S), ON),
+            Some(first_look_back(t(REFRESH_S)))
+        );
+        assert!(nav.answer.is_none(), "loading the whole history");
+    }
+
+    /// Item 310: a refusal of a fitting pass after the first look back is asked again at the refresh time too.
+    #[test]
+    fn a_refused_fitting_pass_is_asked_again_once_the_refresh_is_due() {
+        let mut nav = Navigator::default();
+        // Data in the last column of the year: the next pass fits again.
+        let late = Ok(answer_of(vec![series_of(1, &[(FIT_PX - 1, 0.5, 1.0)])]));
+        ask(&mut nav, t(0), ON, &late);
+        let fitting = ask(&mut nav, t(1), ON, &refused()).expect("a fitting pass");
+        assert!(fitting.fitting, "{fitting:?}");
+        assert_eq!(nav.due_round(t(REFRESH_S), ON), None);
+        assert_eq!(
+            nav.due_round(t(1 + REFRESH_S), ON),
+            Some(first_look_back(t(1 + REFRESH_S)))
+        );
+    }
+
+    /// `nav` with its first look back at `t(0)` answered with data from its first column, and the span it found
+    /// answered: the overview is drawn; returns that span's query.
+    fn answered_overview(nav: &mut Navigator) -> NavRound {
+        let first = ask(nav, t(0), ON, &answered()).expect("the first look back");
+        assert!(first.fitting && nav.answer.is_none(), "{first:?}");
+        let span = ask(nav, t(0), ON, &answered()).expect("the span found");
+        assert!(matches!(nav.answer, Some(Ok(_))), "drawn");
+        span
+    }
+
+    /// Item 310: "Refresh" or F5 asks the overview again at once: after a refusal from the start, after an answer its
+    /// span again up to the clock; a query in flight is not doubled, and the one after its answer is the refresh.
+    #[test]
+    fn refresh_asks_the_overview_again_at_once() {
+        let mut nav = refused_first_look_back();
+        nav.refresh();
+        assert_eq!(nav.due_round(t(1), ON), Some(first_look_back(t(1))));
+        let mut nav = Navigator::default();
+        let span = answered_overview(&mut nav);
+        assert_eq!(nav.due_round(t(10), ON), None, "answered");
+        nav.refresh();
+        let again = nav.due_round(t(10), ON).expect("refreshed");
+        assert_eq!(again, on_grid(span.from, t(10)));
+        nav.sent(8, again, t(10), ON);
+        nav.refresh();
+        assert_eq!(nav.due_round(t(11), ON), None, "in flight");
+        assert!(nav.accept(8, &answered()));
+        assert_eq!(nav.due_round(t(11), ON), Some(on_grid(again.from, t(11))));
+        nav.sent(9, on_grid(again.from, t(11)), t(11), ON);
+        assert!(nav.accept(9, &answered()));
+        assert_eq!(nav.due_round(t(12), ON), None, "refreshed once");
+    }
+
+    /// Item 310: a new connection asks the overview again at once, an error of the previous connection from the start.
+    #[test]
+    fn a_new_connection_asks_the_overview_again() {
+        let mut nav = refused_first_look_back();
+        assert_eq!(nav.due_round(t(1), AGAIN), Some(first_look_back(t(1))));
+        let mut nav = Navigator::default();
+        let span = answered_overview(&mut nav);
+        assert_eq!(nav.due_round(t(1), ON), None);
+        assert_eq!(nav.due_round(t(1), AGAIN), Some(on_grid(span.from, t(1))));
+    }
+
+    /// Item 310: a clock gone back before the latest query makes the refresh due, so that the refresh never waits
+    /// longer than [`REFRESH_S`]; the clock standing still does not.
+    #[test]
+    fn a_clock_gone_back_makes_the_refresh_due() {
+        let mut nav = refused_first_look_back();
+        assert_eq!(nav.due_round(t(0), ON), None);
+        assert_eq!(nav.due_round(t(-1), ON), Some(first_look_back(t(-1))));
+        let mut nav = Navigator::default();
+        let span = answered_overview(&mut nav);
+        assert_eq!(
+            nav.due_round(t(-86_400), ON),
+            Some(on_grid(span.from, t(-86_400)))
         );
     }
 
