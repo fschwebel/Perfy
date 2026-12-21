@@ -254,13 +254,9 @@ fn a_missing_agent_tag_is_put_down_to_the_missing_readings() {
 /// the seconds of its warm-up that were not read and is recomputed from the others.
 #[test]
 fn explain_names_the_seconds_of_an_undecodable_process_block_as_not_read() {
-    use crate::relabel::tests::{corrupt_proc_block, f10d, live};
-    let h = live(
-        "timeline-explain-undecodable",
-        &f10d(4 * 3600 - 1500),
-        false,
-    );
-    let db = h.dir.join("perfy.db");
+    use crate::relabel::tests::{corrupt_proc_block, f10d_live};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-undecodable");
+    let db = f10d_live(&dir, false);
     corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
     let view = StoreView::open(&db).expect("view");
     let cfg = perfy_analyze::ClassifierConfig::default();
@@ -298,13 +294,9 @@ fn explain_names_the_seconds_of_an_undecodable_process_block_as_not_read() {
 /// quarantine, instead of explaining a second without process rows (before the fix).
 #[test]
 fn explain_names_the_seconds_of_a_quarantined_process_block_as_not_read() {
-    use crate::relabel::tests::{corrupt_proc_block, f10d, live, writer};
-    let h = live(
-        "timeline-explain-quarantined",
-        &f10d(4 * 3600 - 1500),
-        false,
-    );
-    let db = h.dir.join("perfy.db");
+    use crate::relabel::tests::{corrupt_proc_block, f10d_live, writer};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-quarantined");
+    let db = f10d_live(&dir, false);
     corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
     let report = writer(&db)
         .run_daily(at(86_400 + 3600), &perfy_store::jobs::JobPolicy::default())
@@ -330,10 +322,10 @@ fn explain_names_the_seconds_of_a_quarantined_process_block_as_not_read() {
 /// service restart), has no stored data, as in a readable block; a stored second of the block was not read.
 #[test]
 fn a_gap_inside_a_block_that_was_not_read_has_no_stored_data() {
-    use crate::relabel::tests::{corrupt_proc_block, f10d_with_gap, live};
-    let (inputs, resumed) = f10d_with_gap();
-    let h = live("timeline-explain-gap-unread", &inputs, false);
-    let db = h.dir.join("perfy.db");
+    use crate::relabel::tests::{corrupt_proc_block, f10d_gap_live, f10d_with_gap};
+    let (_, resumed) = f10d_with_gap();
+    let dir = perfy_testkit::TestDir::new("timeline-explain-gap-unread");
+    let db = f10d_gap_live(&dir);
     corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
     let view = StoreView::open(&db).expect("view");
     let cfg = perfy_analyze::ClassifierConfig::default();

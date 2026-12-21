@@ -230,12 +230,26 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
     builds).
   - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
     `compare-builds`.
+  - `live-f10d` (item 522): the 25 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests` and two of
+    `timeline::tests`) that copy `live-f10d`, the live store of F10d across the 04:00 block boundary
+    (`relabel_tests.rs`: `f10d_live`); one of them also copies `live-f10d-daily`, the same store after the next
+    day's daily job.
+  - `live-f10d-gap` and `live-f10d-open` (item 522): the two tests that copy each of these templates, the live store
+    of F10d with a 20 s gap (`f10d_gap_live`) and that of F10d across the 08:00 block boundary with the 08:00 block
+    left open (`f10d_open_live`).
 
-  A new test that copies one of these templates joins its group; a new template gets a group of its own. Measured
-  on 2026-12-21 with the relabel and Compare tests alone (8 test threads, three interleaved runs, each without
-  templates): the run took 8.6 to 8.9 s with a group per Compare template, 11.1 to 12.3 s with one group for both,
-  and 8.9 to 9.3 s without groups; the summed test time was 28 s, 22 s and 52 s. Two replays at once share the
-  disk's flushes (BC-3334), so the overlap shortens the run and lengthens each build.
+  A new test that copies one of these templates joins its group; a new template gets a group of its own. The tests
+  of the `live-f10d` groups check that they run in their group (perfy-collector `relabel_tests.rs`: `in_group`,
+  which reads `NEXTEST_TEST_GROUP` under nextest and fails a test outside it), since an override that lists its
+  tests by name misses a new or renamed test without an error. Measured on 2026-12-21 with the relabel and Compare
+  tests alone (8 test threads, three interleaved runs, each without templates): the run took 8.6 to 8.9 s with a
+  group per Compare template, 11.1 to 12.3 s with one group for both, and 8.9 to 9.3 s without groups; the summed
+  test time was 28 s, 22 s and 52 s. Two replays at once share the disk's flushes (BC-3334), so the overlap
+  shortens the run and lengthens each build. Measured on 2026-12-21 for item 522 (the same method, from nextest
+  archives of the commit before and of the change): the 29 tests of the three `live-f10d` groups summed 131 to
+  139 s before and 28 to 30 s after; alone they took 17.0 to 18.4 s before and 20.5 to 20.9 s after, the 25 tests
+  of `live-f10d` running one after another; in runs of the whole perfy-collector unit-test binary (1034 tests:
+  152.5 to 158.3 s before, 145.4 to 164.5 s after) that group ended 44 to 64 s before the run's last test.
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).
 - Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
@@ -281,9 +295,10 @@ Rules per tier:
     not tried again in the same run: the run's other tests that ask for the template fail at once and name the
     earlier attempt, and the next run builds it (BC-91). A store's copy is opened again like a store after a
     restart (`Writer::resume`), so a fixture whose open block matters stages it before the build returns
-    (`relabel_tests.rs`: `the_copied_template_holds_what_its_writer_held`); a store copied as one file has its log
-    folded first (`compare_cmd_tests.rs`: `copy_folded`), since a writer that closes while another connection is
-    open leaves its last commits in the log.
+    (perfy-store `relabel_tests.rs`: `the_copied_template_holds_what_its_writer_held`); a store copied as one file
+    has its log folded first (perfy-collector `relabel_tests.rs`: `copy_folded`, used by the Compare templates and
+    by `live_template`, item 522), since a writer that closes while another connection is open leaves its last
+    commits in the log.
   - `check(name, cases, |rng, case| ...)`: deterministic property runner (DEC-77). `Rng` is xoshiro256** seeded
     through SplitMix64, with helpers for ranges, edge-biased integers (`edgy_i64`) and random bytes. The base seed
     is derived from the property name, so runs are reproducible; a failure panics with the seed and the case index.

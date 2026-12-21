@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analytics::tests::T0;
-use crate::relabel::tests::{age, copy, live, pending_starts};
+use crate::relabel::tests::{age, f10d_live, f10d_open_live, pending_starts};
 use perfy_analyze::label::Tags;
 use perfy_model::time::{Clock, ManualClock};
 use perfy_store::writer::Writer;
@@ -297,10 +297,8 @@ fn a_pause_holds_the_work_and_a_stop_ends_it() {
 /// goes on with the next; a stop ends the thread.
 #[test]
 fn the_worker_relabels_through_the_writer_thread_and_survives_a_panic() {
-    let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
-    let h = live("relabel-worker-live", &inputs, false);
     let dir = TestDir::new("relabel-worker");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     assert_eq!(pending_starts(&db).len(), 2);
     let w = Writer::resume(
@@ -434,10 +432,8 @@ fn a_stop_ends_an_idle_worker_promptly() {
 /// N3R-F01: `keep` records only the block the plan read. A block compacted since is `Stale` and stays pending.
 #[test]
 fn keep_records_only_the_block_that_was_planned() {
-    let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
-    let h = live("relabel-keep-live", &inputs, false);
     let dir = TestDir::new("relabel-keep");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     let planned = planned_block(&db, Timestamp::from_secs(T0))
         .expect("read")
@@ -536,10 +532,8 @@ impl Rig {
 
     /// [`Rig::new`], with `damage` done to the store before the writer thread opens it.
     fn damaged(name: &str, damage: impl FnOnce(&Path)) -> Rig {
-        let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
-        let h = live(&format!("{name}-live"), &inputs, false);
         let dir = TestDir::new(name);
-        let db = copy(&h.dir.join("perfy.db"), &dir);
+        let db = f10d_live(&dir, false);
         age(&db);
         assert_eq!(pending_starts(&db).len(), 2);
         damage(&db);
@@ -694,10 +688,8 @@ fn no_block_is_planned_while_the_disk_is_full() {
 /// block stayed in the worker's list of blocks not ready, and the pass never ended.
 #[test]
 fn a_block_not_ready_then_compacted_does_not_hold_the_pass() {
-    let inputs = crate::relabel::tests::f10d(8 * 3600 - 1500);
-    let h = crate::relabel::tests::live_unsealed("relabel-merged-live", &inputs);
     let dir = TestDir::new("relabel-merged");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_open_live(&dir);
     age(&db);
     assert_eq!(
         pending_starts(&db),

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::analytics::tests::{T0, replay, write_trace};
+use crate::relabel::tests::copy_folded;
 use perfy_analyze::SecondInput;
 use perfy_model::inventory::Item;
 use perfy_store::db::{Access, open};
@@ -49,21 +50,6 @@ fn template(
         copy_folded(&db, &into.join(crate::datadir::DB_FILE));
     });
     dir.join(crate::datadir::DB_FILE)
-}
-
-/// Copies the store `db`, whose writers are closed, to `to` as one file: its write-ahead log is folded into it first.
-/// The last writer's close folds the log only when no other connection is open, and the replay host can leave its
-/// relabel thread reading past its stop (`relabel_worker::STOP_WAIT`), so the log may still hold the last commits
-/// (review 510-correctness-1). A reader that keeps the log busy fails the build instead of leaving a template
-/// without them.
-fn copy_folded(db: &std::path::Path, to: &std::path::Path) {
-    perfy_store::db::checkpoint_truncate(db).unwrap_or_else(|e| {
-        panic!(
-            "fold the log of {} before its copy: {e}; a connection still reads it",
-            db.display()
-        )
-    });
-    std::fs::copy(db, to).expect("template database");
 }
 
 /// Records `count` `perfy run` marks in the store at `db`, one a minute from `first` minutes after T0, each committed

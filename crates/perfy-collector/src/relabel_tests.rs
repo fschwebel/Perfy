@@ -126,6 +126,94 @@ pub(crate) fn copy(from: &Path, dir: &TestDir) -> PathBuf {
     to
 }
 
+/// Copies the store `db`, whose writers are closed, to `to` as one file: its write-ahead log is folded into it first.
+/// The last writer's close folds the log only when no other connection is open, and the replay host can leave its
+/// relabel thread reading past its stop (`relabel_worker::STOP_WAIT`), so the log may still hold the last commits
+/// (review 510-correctness-1). A reader that keeps the log busy fails the build instead of leaving a template
+/// without them.
+pub(crate) fn copy_folded(db: &Path, to: &Path) {
+    perfy_store::db::checkpoint_truncate(db).unwrap_or_else(|e| {
+        panic!(
+            "fold the log of {} before its copy: {e}; a connection still reads it",
+            db.display()
+        )
+    });
+    std::fs::copy(db, to).expect("template database");
+}
+
+/// The start of [`f10d`] in the stores of [`f10d_live`], in seconds after T0: 1500 s before the 04:00 block boundary,
+/// so that its 2897 seconds end the 00:00 block (1500 s) and start the 04:00 block (1397 s).
+pub(crate) const ACROSS_04: i64 = 4 * 3600 - 1500;
+
+/// The start of [`f10d`] in the store of [`f10d_open_live`], in seconds after T0: 1500 s before the 08:00 block
+/// boundary, so that its last 1397 seconds are in the 08:00 block, left open.
+pub(crate) const ACROSS_08: i64 = 8 * 3600 - 1500;
+
+/// Under nextest, fails at once a test that copies a template of the nextest test group `group`
+/// (`.config/nextest.toml`) while it runs outside that group. The group lists its tests by name, so a new or renamed
+/// test would otherwise wait for the template's build in a test thread.
+fn in_group(group: &str) {
+    if let Ok(running) = std::env::var("NEXTEST_TEST_GROUP") {
+        assert_eq!(
+            running, group,
+            "a test that copies a template of the nextest test group {group} runs in that group: add it to the \
+             group's override in .config/nextest.toml"
+        );
+    }
+}
+
+/// Copies into `dir` the store of the harness that `build` returns, kept as the template `name`, and returns its
+/// database path.
+///
+/// Item 522: the store is built once per build of the test binary ([`perfy_testkit::template`]) and kept as one file,
+/// its log folded first ([`copy_folded`]), so a template serves only tests that read the database alone, not the
+/// harness's other state (its live ring, the inputs it gave the classifier). Its tests run one at a time in the
+/// nextest test group `group`, so that they wait for its build outside the test threads ([`in_group`]).
+fn live_template(
+    dir: &TestDir,
+    group: &str,
+    name: &str,
+    build: impl FnOnce() -> Harness,
+) -> PathBuf {
+    in_group(group);
+    perfy_testkit::template::copy_into(name, dir.path(), |into| {
+        let h = build();
+        copy_folded(&h.dir.join("perfy.db"), &into.join("perfy.db"));
+    });
+    dir.join("perfy.db")
+}
+
+/// The live store of F10d across the 04:00 block boundary ([`live`] of [`f10d`] from [`ACROSS_04`]; with `daily`, also
+/// the next day's daily job), copied into `dir` from its template ([`live_template`], group `live-f10d`); returns its
+/// database path.
+pub(crate) fn f10d_live(dir: &TestDir, daily: bool) -> PathBuf {
+    let name = if daily {
+        "live-f10d-daily"
+    } else {
+        "live-f10d"
+    };
+    live_template(dir, "live-f10d", name, || {
+        live(name, &f10d(ACROSS_04), daily)
+    })
+}
+
+/// The live store of [`f10d_with_gap`], copied into `dir` from its template ([`live_template`], group
+/// `live-f10d-gap`); returns its database path.
+pub(crate) fn f10d_gap_live(dir: &TestDir) -> PathBuf {
+    live_template(dir, "live-f10d-gap", "live-f10d-gap", || {
+        live("live-f10d-gap", &f10d_with_gap().0, false)
+    })
+}
+
+/// The live store of F10d across the 08:00 block boundary with the 08:00 block left open ([`live_unsealed`] of
+/// [`f10d`] from [`ACROSS_08`]), copied into `dir` from its template ([`live_template`], group `live-f10d-open`);
+/// returns its database path.
+pub(crate) fn f10d_open_live(dir: &TestDir) -> PathBuf {
+    live_template(dir, "live-f10d-open", "live-f10d-open", || {
+        live_unsealed("live-f10d-open", &f10d(ACROSS_08))
+    })
+}
+
 /// Rewrites every label block as classifier version 4 labelled it: version 4, and a CAPPED second LIMITED by
 /// CPU_1T for the reason "highest score"; episodes and sessions of version 4, the GAME sessions LIMITED by CPU_1T.
 pub(crate) fn age(path: &Path) {
@@ -303,10 +391,8 @@ impl Host for TestHost<'_> {
 /// the end of the plan.
 #[test]
 fn the_plan_reports_its_progress_through_the_block() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-progress-live", &inputs, false);
     let dir = TestDir::new("relabel-progress");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     let view = sealed(&db).expect("view");
     let labels = view.label_series().expect("labels").expect("some");
@@ -420,9 +506,9 @@ fn span(inputs: &[SecondInput]) -> (Timestamp, Timestamp) {
 /// relabel gives back the live labels, episodes and sessions exactly, newest block first.
 #[test]
 fn an_aged_f10d_store_is_relabelled_to_the_live_labels() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-f10d-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-f10d-live");
+    let live_db = f10d_live(&live_dir, false);
     let (from, to) = span(&inputs);
     let reference = labels(&live_db, from, to);
     assert_eq!(reference.len(), inputs.len(), "one live label per second");
@@ -464,9 +550,9 @@ fn an_aged_f10d_store_is_relabelled_to_the_live_labels() {
 /// [`the_relabel_scores_a_flash_drive_whose_model_holds_a_double_space_as_flash`].
 #[test]
 fn the_seconds_of_the_previous_version_are_relabelled_to_this_one() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-previous-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-previous-live");
+    let live_db = f10d_live(&live_dir, false);
     let (from, to) = span(&inputs);
     let reference = labels(&live_db, from, to);
     let dir = TestDir::new("relabel-previous");
@@ -671,9 +757,9 @@ fn label_series_id(db: &Path, metric: &str) -> SeriesId {
 /// committed; a new run relabels the rest and ends where an uninterrupted run ends.
 #[test]
 fn an_interrupted_relabel_resumes_to_the_same_end() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-resume-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-resume-live");
+    let live_db = f10d_live(&live_dir, false);
     let dir = TestDir::new("relabel-resume");
     let db = copy(&live_db, &dir);
     age(&db);
@@ -812,8 +898,8 @@ pub(crate) fn f10d_with_gap() -> (Vec<SecondInput>, Timestamp) {
 #[test]
 fn a_version_change_across_a_gap_is_a_restart_of_the_collector() {
     let (inputs, resumed) = f10d_with_gap();
-    let h = live("relabel-restart-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let live_dir = TestDir::new("relabel-restart-live");
+    let live_db = f10d_gap_live(&live_dir);
     let (_, live_sessions) = rows(&live_db);
     assert_eq!(
         live_sessions.len(),
@@ -924,10 +1010,8 @@ fn slow_relabel_measure_store() {
 #[test]
 fn a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read() {
     for daily in [false, true] {
-        let inputs = f10d(4 * 3600 - 1500);
-        let h = live("relabel-kept-live", &inputs, daily);
         let dir = TestDir::new("relabel-kept");
-        let db = copy(&h.dir.join("perfy.db"), &dir);
+        let db = f10d_live(&dir, daily);
         age(&db);
         let mut w = writer(&db);
         let starts = pending_starts(&db);
@@ -964,9 +1048,9 @@ fn a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read() {
 /// relabels it to the live labels.
 #[test]
 fn a_block_compacted_during_its_plan_stays_pending() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-compact-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-compact-live");
+    let live_db = f10d_live(&live_dir, false);
     let dir = TestDir::new("relabel-compact");
     let db = copy(&live_db, &dir);
     age(&db);
@@ -1014,10 +1098,8 @@ fn a_store_that_cannot_be_read_is_a_transient_error() {
 /// full; no call finds the checkpoint blocked by a read view of the plan.
 #[test]
 fn no_read_view_is_open_while_the_plan_paces() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-wal-live", &inputs, false);
     let dir = TestDir::new("relabel-wal");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     let blocked = std::cell::RefCell::new(Vec::new());
     let calls = std::cell::Cell::new(0usize);
@@ -1059,10 +1141,8 @@ fn no_read_view_is_open_while_the_plan_paces() {
 /// relabelled seconds: those of 05:00 stay.
 #[test]
 fn a_missing_label_block_does_not_widen_the_row_delete() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-gone-live", &inputs, false);
     let dir = TestDir::new("relabel-gone");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     let later = |db: &Path| {
         let (e, s) = rows(db);
@@ -1129,11 +1209,8 @@ fn a_missing_label_block_does_not_widen_the_row_delete() {
 /// its episodes and sessions once; the second application is `Stale`.
 #[test]
 fn a_rewrite_applied_twice_is_stale_the_second_time() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-twice-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
     let dir = TestDir::new("relabel-twice");
-    let db = copy(&live_db, &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     let mut w = writer(&db);
     let planned = {
@@ -1234,12 +1311,9 @@ pub(crate) fn live_unsealed(name: &str, inputs: &[SecondInput]) -> Harness {
 /// open at the end of the sealed data. Before the fix the block waited for the end of that session (NotReady).
 #[test]
 fn a_session_that_began_after_the_upgrade_does_not_hold_the_block() {
-    let start = 8 * 3600 - 1500;
-    let inputs = f10d(start);
-    let h = live_unsealed("relabel-upgrade-live", &inputs);
     let dir = TestDir::new("relabel-upgrade");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
-    age_until(&db, at(start + 60));
+    let db = f10d_open_live(&dir);
+    age_until(&db, at(ACROSS_08 + 60));
     let block = at(4 * 3600);
     assert_eq!(pending_starts(&db), [block]);
     let mut w = writer(&db);
@@ -1542,9 +1616,9 @@ fn row_spans(path: &Path) -> RowSpans {
 /// Inputs line counts them as kept, for measurements that are gone or unreadable (513-correctness-3).
 #[test]
 fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-undecodable-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-undecodable-live");
+    let live_db = f10d_live(&live_dir, false);
     let dir = TestDir::new("relabel-undecodable");
     let db = copy(&live_db, &dir);
     age(&db);
@@ -1593,10 +1667,9 @@ fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
 /// inputs without process rows (LIMITED/OTHER where the live labels were CAPPED and UNCONSTRAINED GAME).
 #[test]
 fn a_quarantined_process_block_keeps_its_labels_after_the_daily_job() {
-    let inputs = f10d(4 * 3600 - 1500);
-    let h = live("relabel-quarantined-live", &inputs, false);
+    let inputs = f10d(ACROSS_04);
     let dir = TestDir::new("relabel-quarantined");
-    let db = copy(&h.dir.join("perfy.db"), &dir);
+    let db = f10d_live(&dir, false);
     age(&db);
     let block = at(4 * 3600);
     corrupt_proc_block(&db, ANALYSED_GROUP, block);
