@@ -2469,6 +2469,35 @@ mod tests {
         }
     }
 
+    /// Item 546 (546-tests-2): Explain's line for a CPU limit source without any series of the broker's sources
+    /// (`perfy_analyze::explain::missing_text`, which the collector writes) names the service as the window does and
+    /// sends the reader to Components, whose line for the Ryzen Master SDK says, while the service is not installed
+    /// (the status lists neither of its sources), that it is not and what installing it adds. Explain said "the Perfy
+    /// broker service is not running", a name the window does not use, for a service that was not installed.
+    #[test]
+    fn explain_sends_the_reader_to_the_components_line_of_a_service_not_installed() {
+        use perfy_analyze::explain::{BROKER_SERVICE, SERVICE_STATE_PAGE};
+        let mut input = this_machine();
+        let st = input.statuses.as_mut().expect("statuses");
+        st.remove("rmsdk");
+        st.remove("pawnio");
+        input
+            .series
+            .retain(|(_, source)| source != "rmsdk" && source != "pawnio");
+        assert_eq!(
+            (
+                text_of(&assess(&input), "cpu.rmsdk"),
+                SERVICE_STATE_PAGE.starts_with(crate::ui::app::Page::Components.title()),
+                BROKER_MISSING_FOR_RMSDK.starts_with(BROKER_SERVICE),
+            ),
+            (
+                format!("{RMSDK_READS}: not read. {BROKER_MISSING_FOR_RMSDK}"),
+                true,
+                true
+            )
+        );
+    }
+
     /// Item 496: `VendorRuntimeMissing` is a Visual C++ runtime file missing from System32
     /// (`perfy_win::vendor::Refusal::RuntimeMissing`), not the vendor's software: the line says which file to
     /// install, never that the SDK or the graphics driver is not installed.

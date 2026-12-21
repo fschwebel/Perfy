@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use perfy_analyze::explain::explain;
+use perfy_analyze::explain::{explain, missing_text};
 use perfy_analyze::inventory::{ClassifierConfig, Inventory};
 use perfy_analyze::label::{Mark, State};
 use perfy_analyze::pipeline::classify;
@@ -264,13 +264,93 @@ fn a_source_without_a_usable_reading_is_named_with_its_state() {
         [
             "missing source: Ryzen Master SDK (no usable reading in the last 300 s: it was not available or reported \
              errors; About, Sources says its current state)",
-            "missing source: agent (no usable reading in the last 300 s: it sent no new reading; About, Sources says \
-             its current state)",
-            "missing source: PDH GPU counters (no usable reading in the last 300 s: it gave implausible readings)",
-            "missing source: NVML (no usable reading in the last 300 s: it was not available or reported errors, sent \
-             no new reading and gave implausible readings; About, Sources says its current state)",
-            "missing source: AMD SMN reads (PawnIO) (no reading of it is stored for this range; About, Sources says \
-             its current state)",
+            "missing source: Perfy agent (no usable reading in the last 300 s: it sent no new reading; About, Sources \
+             says its current state)",
+            "missing source: GPU and disk counters, GPU counters (no usable reading in the last 300 s: it gave \
+             implausible readings)",
+            "missing source: NVIDIA GPU (NVML) (no usable reading in the last 300 s: it was not available or reported \
+             errors, sent no new reading and gave implausible readings; About, Sources says its current state)",
+            "missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no reading of it is stored for this \
+             range; About, Sources says its current state)",
+        ]
+    );
+}
+
+/// Item 546 (BC-3459): a missing-source line names the source as the window's About, Sources table names its row,
+/// which the line sends the reader to, with the part for a row that holds two of Explain's sources (PDH's GPU and disk
+/// counters, PawnIO's IntelMSR and SMN reads), the part named by what it reads in the window's words (546-tests-4).
+/// Explain had names of its own ("PDH GPU counters", "IP Helper", "WLAN API"), and 18 of the 19 named no row.
+#[test]
+fn every_missing_source_is_named_by_its_about_sources_row() {
+    let mut i = gpu_bound(70);
+    i.unavailable = Source::ALL
+        .into_iter()
+        .map(|s| (s, Missing::NoReading(SampleFlags::SOURCE_ERROR)))
+        .collect();
+    let mut inputs = inputs();
+    inputs[70] = i;
+    let text = explain(
+        &inputs,
+        &Inventory::reference_machine(),
+        &ClassifierConfig::default(),
+        Timestamp::from_secs(70),
+    )
+    .expect("second in range")
+    .render();
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("missing source: "))
+        .filter_map(|l| l.split_once(" (no usable reading").map(|(name, _)| name))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "GPU and disk counters, GPU counters",
+            "GPU and disk counters, disk counters",
+            "Process and scheduler counters",
+            "Ryzen Master SDK",
+            "CPU energy meter",
+            "Perfy agent",
+            "GPU kernel interface",
+            "AMD GPU (ADLX)",
+            "Frame timing (PresentMon)",
+            "NVMe health",
+            "Network adapters",
+            "Board sensors (PawnIO), Intel CPU temperatures, throttle reasons and power limits",
+            "CPU counters",
+            "Memory counters",
+            "Board sensors (PawnIO), CPU temperature (Tctl)",
+            "AMD GPU (ADL)",
+            "NVIDIA GPU (NVML)",
+            "SATA health (SMART)",
+            "Wi-Fi",
+        ]
+    );
+}
+
+/// Item 546 (BC-3460): a source that was not available at the second explained is worded for that second, a stored
+/// one: in the past tense, and, where the cause is a state that can change, with where the window shows that state
+/// now. Each says only what the stored data shows: the collector counts the agent of the session on the computer's
+/// own screen alone, so one in a Remote Desktop session counts as not running (546-tests-3); without any series of the
+/// broker's sources the service was not installed or the collector could not use it, never stopped, as a stopped
+/// service's sources write errors (546-robustness-1, 546-tests-2). The lines took the logs' present-tense text ("the
+/// Perfy agent is not running in this session" for a second hours before, the agent running now; "the Perfy broker
+/// service is not running", a name the window does not use and a cause the line is never given for).
+#[test]
+fn a_source_not_available_at_the_second_is_worded_for_that_second() {
+    let words = |reason| missing_text(Missing::Unavailable(reason));
+    assert_eq!(
+        [
+            words(ReasonCode::NoAgentInSession),
+            words(ReasonCode::BrokerNotRunning),
+            words(ReasonCode::BuiltWithoutFeature),
+        ],
+        [
+            "no Perfy agent was running in the session shown on the computer's own screen; About, Sources says its \
+             current state",
+            "Perfy's hardware sensors service was not installed, or Perfy could not reach it; Components says its \
+             current state",
+            "this build of Perfy does not include it",
         ]
     );
 }

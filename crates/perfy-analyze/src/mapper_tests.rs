@@ -1755,7 +1755,9 @@ fn adlx_missing(gpu: &str, session: (Option<f64>, SampleFlags)) -> Option<(Sourc
 
 /// Item 467 (review 447, B2-05): AMD's GPU library is missing only where an AMD GPU is: on an Intel-only PC with the
 /// agent running, Explain named it missing "(the Perfy agent is not running in this session)"; with an AMD GPU and
-/// the agent running, the library is what is missing, not the agent.
+/// the agent running, the library is what is missing, not the agent. Item 546 (116adlx-1, BC-3419): with the agent
+/// running the stored data does not tell why the library has no series (the agent declares none for ADLX refused,
+/// turned off or failing to open alike), so no reason is guessed; it read "not present".
 #[test]
 fn adlx_is_missing_only_on_a_pc_with_an_amd_gpu() {
     let running = (Some(60.0), SampleFlags::NONE);
@@ -1764,10 +1766,87 @@ fn adlx_is_missing_only_on_a_pc_with_an_amd_gpu() {
             adlx_missing(r"PCI\VEN_8086&DEV_A780\3&1&0&0", running),
             adlx_missing(r"PCI\VEN_1002&DEV_7550\4&1&0&0", running)
         ),
+        (None, Some((Source::Adlx, Missing::NotStored)))
+    );
+}
+
+/// Item 546 (116adlx-4, BC-3461): whether the agent runs, for AMD's GPU library's reason, is read from its session
+/// values over the [`SOURCE_WINDOW_US`] up to the second. The agent's last usable value is at second 1, then its
+/// series carry SOURCE_ERROR (no agent in the session): at second 301 that value is 300 s old and still counts, so the
+/// library gets no reason the stored data cannot tell; at 302 the agent was not running. The ADLX tests mapped one
+/// second each, and passed with a rule that took the agent's last value at any age.
+#[test]
+fn adlx_is_named_for_the_agent_once_its_last_value_leaves_the_window() {
+    let keys = vec![
+        key("session.display.refresh", EntityKey::system()),
+        key(
+            "gpu.util",
+            EntityKey::gpu(r"PCI\VEN_1002&DEV_7550\4&1&0&0").expect("a GPU"),
+        ),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        1,
+        1,
+        &[(SeriesId(0), Some(60.0), SampleFlags::NONE)],
+    );
+    let error = [(SeriesId(0), None, SampleFlags::SOURCE_ERROR)];
+    let adlx = |i: SecondInput| i.unavailable.into_iter().find(|(s, _)| *s == Source::Adlx);
+    let at_301 = adlx(seconds(&mut m, 2, 301, &error));
+    let at_302 = adlx(seconds(&mut m, 302, 302, &error));
+    assert_eq!(
+        (at_301, at_302),
         (
-            None,
-            Some((Source::Adlx, Missing::Unavailable(ReasonCode::NotPresent)))
+            Some((Source::Adlx, Missing::NotStored)),
+            Some((
+                Source::Adlx,
+                Missing::Unavailable(ReasonCode::NoAgentInSession)
+            ))
         )
+    );
+}
+
+/// Item 546 (BC-3419): PresentMon without any series in the store is a capture that never started, and the stored
+/// data does not tell why (the FrameTiming feature not installed, the launcher's refusal, a start that failed), so no
+/// reason is guessed; it read "not present".
+#[test]
+fn presentmon_without_series_gets_no_reason_the_stored_data_cannot_tell() {
+    let keys = vec![key("cpu.queue.ready", EntityKey::system())];
+    let i = Mapper::new(layout(&keys)).second(Timestamp::from_secs(1), &[], None);
+    assert_eq!(
+        i.unavailable
+            .into_iter()
+            .find(|(s, _)| *s == Source::PresentMon),
+        Some((Source::PresentMon, Missing::NotStored))
+    );
+}
+
+/// PresentMon's entry of a second whose layout binds `cpu.queue.ready`, with `outside` noted as the series stored
+/// outside the range ([`Layout::note_stored_outside`]).
+fn presentmon_missing(outside: &[SeriesKey]) -> Option<(Source, Missing)> {
+    let mut l = layout(&[key("cpu.queue.ready", EntityKey::system())]);
+    l.note_stored_outside(outside);
+    Mapper::new(l)
+        .second(Timestamp::from_secs(1), &[], None)
+        .unavailable
+        .into_iter()
+        .find(|(s, _)| *s == Source::PresentMon)
+}
+
+/// Item 546 (546-correctness-1, BC-3419): PresentMon's provider writes its frame series only while it has a frame
+/// target, so a replay that binds the series with a sample in its range leaves them out from 300 s after the last
+/// game; noted as stored outside the range, they keep PresentMon from being named, and a series of another source
+/// does not. Explain named PresentMon "no reading of it is stored for this range" on every such second while the
+/// capture ran without a target.
+#[test]
+fn presentmon_is_not_named_while_its_series_are_stored_outside_the_range() {
+    assert_eq!(
+        (
+            presentmon_missing(&[key("frame.fps", EntityKey::system())]),
+            presentmon_missing(&[key("cpu.thread.max_busy", EntityKey::system())])
+        ),
+        (None, Some((Source::PresentMon, Missing::NotStored)))
     );
 }
 
@@ -2020,6 +2099,34 @@ fn a_source_is_missing_once_its_last_reading_is_older_than_the_window() {
     );
 }
 
+/// Item 546 (BC-3461): a fault names a source only while the flagged sample is within the [`SOURCE_WINDOW_US`] up to
+/// the second, as a value counts only there: PresentMon's error at second 1, then no sample (its series left out of
+/// the frames, as without a target), names it up to second 301 and no longer at 302. No test crossed this edge: with
+/// the faults taken at any age, a source that failed once was named for as long as it then sent nothing.
+#[test]
+fn a_fault_older_than_the_window_names_no_source() {
+    let keys = vec![key("frame.fps", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        1,
+        1,
+        &[(SeriesId(0), None, SampleFlags::SOURCE_ERROR)],
+    );
+    let at_301 = seconds(&mut m, 2, 301, &[]);
+    let at_302 = seconds(&mut m, 302, 302, &[]);
+    assert_eq!(
+        (named(&at_301), named(&at_302)),
+        (
+            vec![(
+                Source::PresentMon,
+                Missing::NoReading(SampleFlags::SOURCE_ERROR)
+            )],
+            vec![]
+        )
+    );
+}
+
 /// Item 116: the state is every fault the source's samples carried over the window (here an error, then stale samples:
 /// the helper failed, then stopped sending).
 #[test]
@@ -2161,6 +2268,76 @@ fn each_named_source_has_one_provider() {
         .map(|(source, p)| format!("{} from {p:?}", source.name()))
         .collect();
     assert_eq!(shared, Vec::<String>::new());
+}
+
+/// Item 546 (BC-3459): each source Explain names from a series is named by the About, Sources row of the series'
+/// catalogue source: that source is its id ([`Source::id`]), the one table of source names
+/// (`perfy_model::source_names`, which the window reads too) has a row for it, and Explain's name starts with the row's
+/// name. Explain had names of its own, and 18 of its 19 named no row ("PDH GPU counters" for the row "GPU and disk
+/// counters"). A catalogue source added or renamed fails here until its row and its source agree.
+#[test]
+fn each_named_source_is_named_by_the_row_of_its_catalogue_source() {
+    let wrong: Vec<String> = READS
+        .iter()
+        .flat_map(|(metric, form)| {
+            let f = field(metric, *form).expect("a field");
+            metrics::rows(metric)
+                .filter(move |r| r.entities.contains(form))
+                .filter_map(move |r| {
+                    let source = source_of(r.source, f)?;
+                    let row = perfy_model::source_names::lookup(r.source).name;
+                    let name = source.name();
+                    (source.id() != r.source || row.is_empty() || !name.starts_with(row)).then(
+                        || {
+                            format!(
+                                "{metric} from {}: {source:?} of {}, named {name:?}",
+                                r.source,
+                                source.id()
+                            )
+                        },
+                    )
+                })
+        })
+        .collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Item 546: [`Source::ALL`], from which the window's test of the names takes Explain's sources, holds exactly the
+/// sources the mapper names (those of the series it reads, and those it lists without series), in declaration order.
+#[test]
+fn every_source_the_mapper_names_is_listed() {
+    let mut named: BTreeSet<Source> = BTreeSet::new();
+    for (metric, form) in READS {
+        let f = field(metric, *form).expect("a field");
+        named.extend(
+            metrics::rows(metric)
+                .filter(|r| r.entities.contains(form))
+                .filter_map(|r| source_of(r.source, f)),
+        );
+    }
+    let empty = Mapper::new(layout(&[])).second(Timestamp::from_secs(1), &[], None);
+    named.extend(empty.unavailable.iter().map(|(s, _)| *s));
+    let in_order = (0..).zip(Source::ALL).all(|(i, s)| s as usize == i);
+    assert_eq!(
+        (named, in_order),
+        (Source::ALL.into_iter().collect::<BTreeSet<Source>>(), true)
+    );
+}
+
+/// Item 546: a row of About, Sources that holds two of Explain's sources (one catalogue source that two providers
+/// write) names each by its part ("Board sensors (PawnIO), CPU temperature (Tctl)"), and only such a row has parts, so
+/// no two sources of the trace are named alike.
+#[test]
+fn a_part_names_each_source_of_a_shared_row() {
+    let wrong: Vec<Source> = Source::ALL
+        .into_iter()
+        .filter(|s| {
+            let shared = Source::ALL.iter().any(|o| o != s && o.id() == s.id());
+            s.part().is_some() != shared
+        })
+        .collect();
+    let names: BTreeSet<String> = Source::ALL.into_iter().map(Source::name).collect();
+    assert_eq!((wrong, names.len()), (Vec::new(), Source::ALL.len()));
 }
 
 /// Item 116 (116-robustness-3): PDH's GPU provider failing every second while its disk counters read is named, and so

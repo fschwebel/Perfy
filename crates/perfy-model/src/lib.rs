@@ -1,5 +1,6 @@
 //! Core data model shared by every Perfy component: identifiers, SI units, the time base, sample flags,
-//! the metric catalogue, the configuration schema and parser, reason codes, the logger and output sanitizing.
+//! the metric catalogue and its sources' display names, the configuration schema and parser, reason codes, the
+//! logger and output sanitizing.
 //!
 //! Allowed dependencies: none (std only). This crate runs in every process, including privileged ones.
 
@@ -31,6 +32,7 @@ pub mod relabel;
 pub mod retention;
 pub mod rmsdk;
 pub mod sanitize;
+pub mod source_names;
 pub mod status;
 pub mod syslog;
 pub mod time;

@@ -540,6 +540,21 @@ impl Harness {
         Harness::with_late(name, facts, machine, |_| false)
     }
 
+    /// [`Harness::new`] without any series of `sources`: their providers declared none, as the agent declares no
+    /// series of AMD's GPU library while ADLX is refused, turned off or fails to open. The frames leave out their
+    /// values.
+    pub fn without(name: &str, sources: &[&str]) -> Harness {
+        let machine = synth::Machine::reference();
+        Harness::build_from(
+            name,
+            Some(machine.facts()),
+            machine,
+            |d| sources.contains(&d.key.source.as_str()),
+            |_| false,
+            None,
+        )
+    }
+
     /// [`Harness::new`] whose series of `late` sources reach the online classifier only through
     /// [`Harness::register_late`], as the agent's series do when an agent connects after the service started
     /// (LE-02): the store holds them from the start, the frames carry none of their values until then.
@@ -582,6 +597,18 @@ impl Harness {
         is_late: impl Fn(&SeriesDesc) -> bool,
         ended: Option<EndedListener>,
     ) -> Harness {
+        Harness::build_from(name, facts, machine, |_| false, is_late, ended)
+    }
+
+    /// [`Harness::build`] without the machine's series that `left_out` selects ([`Harness::without`]).
+    fn build_from(
+        name: &str,
+        facts: Option<Vec<perfy_model::inventory::Item>>,
+        machine: synth::Machine,
+        left_out: impl Fn(&SeriesDesc) -> bool,
+        is_late: impl Fn(&SeriesDesc) -> bool,
+        ended: Option<EndedListener>,
+    ) -> Harness {
         let dir = TestDir::new(name);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut writer = Writer::resume(conn, StagePolicy::default()).expect("writer");
@@ -594,7 +621,7 @@ impl Harness {
         let mut ids = HashMap::new();
         let mut series = Vec::new();
         let mut late = Vec::new();
-        for desc in machine.series() {
+        for desc in machine.series().into_iter().filter(|d| !left_out(d)) {
             let id = writer.register_series(&desc, G1, now).expect("series");
             if is_late(&desc) {
                 late.push((id, desc));

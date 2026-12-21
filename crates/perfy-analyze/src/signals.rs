@@ -63,7 +63,9 @@ pub enum Missing {
     Unavailable(ReasonCode),
     /// Item 116 (116-correctness-1): the source has no series, and the stored data does not tell why (the Ryzen Master
     /// SDK's series are stored with SOURCE_ERROR samples alike whether the broker service is stopped or runs without
-    /// the source).
+    /// the source). Item 546: so too AMD's GPU library while the agent reads (ADLX refused, turned off or failing to
+    /// open declares no series alike) and PresentMon without any series in the store (its capture never started:
+    /// the FrameTiming feature not installed, the launcher's refusal or a start that failed leave no series alike).
     NotStored,
     /// Item 116 (BC-3419): the source has series, and none of their samples that the classifier used over the
     /// [`crate::mapper::SOURCE_WINDOW_US`] up to the second had a usable value. The flags those samples carried:
@@ -512,7 +514,7 @@ pub struct ProcessGpuMemory {
 }
 
 /// Data sources named in Explain's missing-source list: each source of a series the classifier reads
-/// (`crate::mapper`, item 116).
+/// (`crate::mapper`, item 116), named as the window's About, Sources table names its row ([`Source::name`], item 546).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
     /// PDH's GPU engine and memory counters (source `pdh`, provider `gpu`).
@@ -548,27 +550,80 @@ pub enum Source {
 }
 
 impl Source {
-    pub const fn name(self) -> &'static str {
+    /// Every source, in declaration order (`every_source_the_mapper_names_is_listed`).
+    pub const ALL: [Source; 19] = [
+        Source::PdhGpu,
+        Source::PdhDisk,
+        Source::ProcessSnapshot,
+        Source::RyzenMasterSdk,
+        Source::EnergyMeter,
+        Source::Agent,
+        Source::D3dkmt,
+        Source::Adlx,
+        Source::PresentMon,
+        Source::NvmeSmart,
+        Source::Network,
+        Source::IntelMsr,
+        Source::PdhCpu,
+        Source::PdhMemory,
+        Source::AmdSmn,
+        Source::Adl,
+        Source::Nvml,
+        Source::AtaSmart,
+        Source::Wlan,
+    ];
+
+    /// The catalogue source its series are stored under, which is the id of its row in the window's About, Sources
+    /// table (`perfy_model::source_names`): `pdh` for PDH's GPU and disk counters, `pawnio` for the IntelMSR and SMN
+    /// reads, the source's own name otherwise (`crate::mapper::source_of`, item 546).
+    pub const fn id(self) -> &'static str {
         match self {
-            Source::IntelMsr => "Intel MSR reads (PawnIO)",
-            Source::PdhGpu => "PDH GPU counters",
-            Source::PdhDisk => "PDH disk counters",
-            Source::ProcessSnapshot => "process snapshot",
-            Source::RyzenMasterSdk => "Ryzen Master SDK",
-            Source::EnergyMeter => "energy meter",
+            Source::PdhGpu | Source::PdhDisk => "pdh",
+            Source::ProcessSnapshot => "nt-proc",
+            Source::RyzenMasterSdk => "rmsdk",
+            Source::EnergyMeter => "emi",
             Source::Agent => "agent",
-            Source::D3dkmt => "D3DKMT",
-            Source::Adlx => "ADLX",
-            Source::PresentMon => "PresentMon",
-            Source::NvmeSmart => "NVMe SMART",
-            Source::Network => "IP Helper",
-            Source::PdhCpu => "PDH processor counters",
-            Source::PdhMemory => "PDH memory counters",
-            Source::AmdSmn => "AMD SMN reads (PawnIO)",
-            Source::Adl => "ADL",
-            Source::Nvml => "NVML",
-            Source::AtaSmart => "SATA SMART",
-            Source::Wlan => "WLAN API",
+            Source::D3dkmt => "d3dkmt",
+            Source::Adlx => "adlx",
+            Source::PresentMon => "presentmon",
+            Source::NvmeSmart => "nvme",
+            Source::Network => "iphlp",
+            Source::IntelMsr | Source::AmdSmn => "pawnio",
+            Source::PdhCpu => "pdh-cpu",
+            Source::PdhMemory => "pdh-mem",
+            Source::Adl => "adl",
+            Source::Nvml => "nvml",
+            Source::AtaSmart => "ata",
+            Source::Wlan => "wlan",
+        }
+    }
+
+    /// The part of its About, Sources row that the source is, for a row that holds two of Explain's sources (one source
+    /// id that two providers write, which fail apart: 116-robustness-3): PDH's GPU or disk counters, PawnIO's IntelMSR
+    /// or SMN reads; `None` for a source that has its row alone. A part is named by what it reads, in the window's
+    /// words, never by the registers it reads them from (546-tests-4: "AMD SMN reads" and "Intel MSR reads" named
+    /// nothing the window shows): the AMD part is the Tctl, which the window calls "CPU temperature (Tctl)"; the Intel
+    /// part is what Components says the IntelMSR readings are ("Temperatures, throttle reasons and power limits").
+    pub const fn part(self) -> Option<&'static str> {
+        match self {
+            Source::PdhGpu => Some("GPU counters"),
+            Source::PdhDisk => Some("disk counters"),
+            Source::IntelMsr => Some("Intel CPU temperatures, throttle reasons and power limits"),
+            Source::AmdSmn => Some("CPU temperature (Tctl)"),
+            _ => None,
+        }
+    }
+
+    /// The name Explain gives the source: the name of its row in About, Sources, where a missing-source line sends
+    /// the reader ("Network adapters"), from the one table of source names that the window reads too
+    /// (`perfy_model::source_names`), followed by its part for a row that holds two sources ("Board sensors
+    /// (PawnIO), CPU temperature (Tctl)"). Item 546 (BC-3459): Explain kept names of its own ("IP Helper", "PDH GPU
+    /// counters"), and 18 of its 19 named no row of About, Sources.
+    pub fn name(self) -> String {
+        let row = perfy_model::source_names::display_name(self.id());
+        match self.part() {
+            Some(part) => format!("{row}, {part}"),
+            None => row,
         }
     }
 }

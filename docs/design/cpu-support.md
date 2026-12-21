@@ -562,8 +562,10 @@ power limit without naming it, with package power within 3 % of PL1, in 5 of the
 N3C-F07). Without the SDK and the broker, an Intel CPU's missing source is the broker's IntelMSR reads, not the
 Ryzen Master SDK (N3C-F10). Item 116: an Intel CPU never misses the SDK, whose series exist wherever the broker
 service is installed, running or not, and give only errors there; it misses the IntelMSR reads when they have no
-series, as "this build does not include the feature" whatever the broker's state while the module has no pin
-(§4.4), or when their samples gave no usable value over the 300 s up to the second.
+series, as "this build of Perfy does not include it" whatever the broker's state while the module has no pin
+(§4.4), or when their samples gave no usable value over the 300 s up to the second. Item 546: the line names them
+"Board sensors (PawnIO), Intel CPU temperatures, throttle reasons and power limits": the row of About, Sources that
+holds them with PawnIO's other reads, and what they read as Components says it.
 
 ## 7. Advice
 

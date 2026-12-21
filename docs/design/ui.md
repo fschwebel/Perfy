@@ -576,7 +576,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   its hover text (LA-20).
 - Sources are named by their display names in user text (LA-16): a row's state ("stale: no sample for 10 s ·
   Memory counters") and hover ("fresh; source AIO cooler Ok"), and a series label that two sources share
-  ("Tctl, Ryzen Master SDK" and "Tctl, Board sensors (PawnIO)", also in Measurements).
+  ("Tctl, Ryzen Master SDK" and "Tctl, Board sensors (PawnIO)", also in Measurements). The names are one table,
+  `perfy_model::source_names`, which Explain's missing-source lines, written by the service, read too (item 546).
 - The entity blocks of the GPU and Storage cards share their name and value column widths (LA-21): each block's
   heading row reserves the card's widest name and value of the previous frame, so the values line up. The "Min" and
   "Max" headings stay short, their period in the hover text (LUI-52).
@@ -1292,9 +1293,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Time-share summary for the visible period; a click on a segment explains it in the Explain panel, with an "Open
   in Sessions & events" link (DEC-139).
 - Explain side panel for the hovered second or the selected episode: per-resource S̃ bars; each contributing signal
-  with value, threshold and provenance tag; the rule path; the confidence breakdown; missing sources with their
-  `Unavailable` reason, or with what their samples carried when none had a usable value over the 300 s up to the
-  second, and where About, Sources shows the source's state (item 116). Beyond the raw retention: the label, episode
+  with value, threshold and provenance tag; the rule path; the confidence breakdown; missing sources, each named as
+  About, Sources names its row (item 546), with their `Unavailable` reason, or with what their samples carried when
+  none had a usable value over the 300 s up to the second, and where About, Sources shows the source's state (item
+  116), or Components for the hardware sensors service while it is not installed (item 546). Beyond the raw
+  retention: the label, episode
   and session only ([analytics.md](analytics.md)
   §12). The raw retention is the service's history size (1, 7 or 30 days, or forever; [storage.md](storage.md)
   "History size", item 87), read from its settings (`timeline::raw_days`, `raw_cutoff`: the start of the UTC day

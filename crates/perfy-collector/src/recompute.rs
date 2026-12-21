@@ -418,7 +418,8 @@ pub struct InputStream {
 }
 
 impl InputStream {
-    /// Prepares the stream from `from`: the layout of the series stored over `[from, layout_to)`, the facts in
+    /// Prepares the stream from `from`: the layout of the series stored over `[from, layout_to)`, with the series
+    /// stored outside that span noted for the missing-source list ([`Layout::note_stored_outside`]), the facts in
     /// effect at `from` and the snapshots taken within `[from, facts_to)`, with the rows their read left out
     /// ([`facts_of`]).
     pub fn open(
@@ -436,10 +437,9 @@ impl InputStream {
             .map(|g| (g.id, g.period_us))
             .collect();
         let mut keys: Vec<(SeriesId, SeriesKey)> = Vec::new();
+        // At most one per entry of the catalogue, which `entries` already holds.
+        let mut outside: Vec<SeriesKey> = Vec::new();
         for e in entries.iter().filter(|e| e.group != LABEL_GROUP.id) {
-            if e.last_ts.is_some_and(|l| l < from) || e.first_ts.is_some_and(|f| f >= layout_to) {
-                continue;
-            }
             let (Ok(metric), Ok(entity), Ok(source)) = (
                 MetricName::new(&e.metric),
                 EntityKey::parse(&e.entity),
@@ -447,16 +447,21 @@ impl InputStream {
             ) else {
                 continue;
             };
-            keys.push((
-                e.id,
-                SeriesKey {
-                    metric,
-                    entity,
-                    source,
-                },
-            ));
+            let key = SeriesKey {
+                metric,
+                entity,
+                source,
+            };
+            if e.last_ts.is_some_and(|l| l < from) || e.first_ts.is_some_and(|f| f >= layout_to) {
+                outside.push(key);
+            } else {
+                keys.push((e.id, key));
+            }
         }
-        let layout = Layout::new(keys.iter().map(|(id, k)| (*id, k)));
+        let mut layout = Layout::new(keys.iter().map(|(id, k)| (*id, k)));
+        // Item 546 (546-correctness-1, BC-3419): PresentMon's series, which its provider writes only while it has a
+        // frame target, left the span 300 s after the last game, and Explain named PresentMon on every such second.
+        layout.note_stored_outside(&outside);
         let reads = entries
             .iter()
             .filter(|e| layout.reads(e.id))

@@ -49,4 +49,4 @@ confidence: coverage 1.00, margin 1.00, f 1.0, cap - -> 1.00
 tags: power
   power: board power 300 W >= 0.97 x 304 W, or throttle status [P]
 top processes on GPU 0: game.exe 98 %, dwm.exe 2 %; other 0 %
-missing source: Ryzen Master SDK (the Perfy broker service is not running)
+missing source: Ryzen Master SDK (Perfy's hardware sensors service was not installed, or Perfy could not reach it; Components says its current state)

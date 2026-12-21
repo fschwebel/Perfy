@@ -589,8 +589,9 @@ fn explain_names_a_source_that_sends_only_errors_as_missing() {
     );
     assert!(
         text.contains(
-            "missing source: Intel MSR reads (PawnIO) (no usable reading in the last 300 s: it was not available or \
-             reported errors; About, Sources says its current state)"
+            "missing source: Board sensors (PawnIO), Intel CPU temperatures, throttle reasons and power limits (no \
+             usable reading in the last 300 s: it was not available or reported errors; About, Sources says its \
+             current state)"
         ),
         "{text}"
     );
@@ -605,8 +606,8 @@ fn explain_names_a_stale_source_as_missing() {
     );
     assert!(
         text.contains(
-            "missing source: Intel MSR reads (PawnIO) (no usable reading in the last 300 s: it sent no new reading; \
-             About, Sources says its current state)"
+            "missing source: Board sensors (PawnIO), Intel CPU temperatures, throttle reasons and power limits (no \
+             usable reading in the last 300 s: it sent no new reading; About, Sources says its current state)"
         ),
         "{text}"
     );
@@ -690,5 +691,161 @@ fn explain_names_no_source_that_gave_a_reading() {
     assert!(
         healthy.contains("missing sources: none") && recent.contains("missing sources: none"),
         "{healthy}\n{recent}"
+    );
+}
+
+/// The missing-source lines of the Explain trace of second `s` of the store `view`.
+fn missing_lines(view: &StoreView, s: i64) -> Vec<String> {
+    render_explain(view, at(s), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain")
+        .lines()
+        .filter(|l| l.starts_with("missing source"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The missing-source lines of second 150 of the compile scenario on the reference machine (two AMD GPUs) whose agent
+/// declared no series of AMD's GPU library (ADLX refused, turned off or failing to open), with the agent's session
+/// values usable, or, without `agent`, its series written SOURCE_ERROR (no agent in the session).
+fn explain_without_adlx_series(name: &str, agent: bool) -> Vec<String> {
+    let mut h = Harness::without(name, &["adlx", "adl"]);
+    if !agent {
+        h.mute(&["agent"]);
+    }
+    for t in 0..SECONDS {
+        let mut s = second(t, 60);
+        s.session.interactive = Some(true);
+        h.feed(&s);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    missing_lines(&view, 150)
+}
+
+/// Item 546 (116adlx-1, BC-3419, BC-3459): through the store and the recompute, AMD's GPU library without series while
+/// the agent runs is named by its About, Sources row, with no reason the stored data cannot tell: the agent declares no
+/// series for ADLX refused, turned off or failing to open alike. It read "ADLX (the device or data source is not
+/// present)".
+#[test]
+fn explain_guesses_no_reason_for_amd_gpu_library_without_series_while_the_agent_runs() {
+    assert_eq!(
+        explain_without_adlx_series("timeline-explain-adlx-agent", true),
+        [
+            "missing source: AMD GPU (ADLX) (no reading of it is stored for this range; About, Sources says its \
+             current state)"
+        ]
+    );
+}
+
+/// Item 546 (BC-3459, BC-3460, 546-tests-3): without an agent in the session shown on the computer's own screen, AMD's
+/// GPU library is named for the agent, which was not running there at that second, and the agent by what its samples
+/// carried, both by their About, Sources rows. They read "ADLX (the Perfy agent is not running in this session)" and
+/// "agent (...)".
+#[test]
+fn explain_names_amd_gpu_library_for_the_agent_that_was_not_running() {
+    assert_eq!(
+        explain_without_adlx_series("timeline-explain-adlx-no-agent", false),
+        [
+            "missing source: AMD GPU (ADLX) (no Perfy agent was running in the session shown on the computer's own \
+             screen; About, Sources says its current state)",
+            "missing source: Perfy agent (no usable reading in the last 300 s: it was not available or reported \
+             errors; About, Sources says its current state)",
+        ]
+    );
+}
+
+/// What PresentMon's provider writes for a second of a captured game: every frame series the classifier reads.
+fn captured_frames() -> perfy_analyze::signals::FrameSignals {
+    perfy_analyze::signals::FrameSignals {
+        process: perfy_analyze::signals::ProcessKey {
+            pid: 4242,
+            create_time: 133_000_000_000_000_000 + 4242,
+        },
+        fps: Some(60.0),
+        frame_ms: Some(16.7),
+        frame_p99_ms: Some(18.0),
+        cpu_busy_ms: Some(6.0),
+        gpu_busy_ms: Some(10.0),
+        cpu_wait_ms: Some(0.5),
+        sync_interval: Some(0),
+        present_mode: Some(1),
+        dropped: Some(0.0),
+    }
+}
+
+/// The missing-source lines of the seconds `ats` of an idle run on the reference machine whose PresentMon series carry
+/// a captured game's values at the seconds of `game` and SOURCE_ERROR at those of `errors` (a target the capture could
+/// not start for), and no sample at the others, as the provider writes nothing without a frame target.
+fn frame_timing_lines(
+    name: &str,
+    game: std::ops::Range<i64>,
+    errors: std::ops::Range<i64>,
+    ats: &[i64],
+) -> Vec<Vec<String>> {
+    let mut h = Harness::new(name, true);
+    let last = ats.iter().copied().max().unwrap_or(0);
+    for t in 0..=last {
+        h.mute(if errors.contains(&t) {
+            &["presentmon"]
+        } else {
+            &[]
+        });
+        let mut s = second(t, i64::MAX);
+        if game.contains(&t) {
+            s.frames = Some(captured_frames());
+        }
+        h.feed(&s);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    ats.iter().map(|s| missing_lines(&view, *s)).collect()
+}
+
+/// Item 546 (546-correctness-1, 546-tests-1, BC-3419): a game captured at seconds 0 to 59, then no frame target. At
+/// second 400 the frame series were last written 341 s before, outside the 300 s the recompute reads, which bound
+/// only the series with a sample in its range: Explain named PresentMon "no reading of it is stored for this range"
+/// on every second from 360 on while the capture ran without a target, against the rule that PresentMon without a
+/// target is not named.
+#[test]
+fn explain_names_no_frame_timing_once_the_last_game_left_the_recomputed_range() {
+    assert_eq!(
+        frame_timing_lines("timeline-explain-pm-game", 0..60, 0..0, &[400]),
+        [["missing sources: none"]]
+    );
+}
+
+/// Item 546 (BC-3461, 546-tests-1): through the store and the recompute, PresentMon's errors at seconds 0 and 1 (a
+/// target whose capture could not start), then no sample, name it up to second 301 and no longer at 302, when the last
+/// error leaves the 300 s; it was then named "no reading of it is stored for this range" instead.
+#[test]
+fn explain_names_frame_timing_errors_only_within_the_window() {
+    assert_eq!(
+        frame_timing_lines("timeline-explain-pm-errors", 0..0, 0..2, &[301, 302]),
+        [
+            vec![
+                "missing source: Frame timing (PresentMon) (no usable reading in the last 300 s: it was not \
+                 available or reported errors; About, Sources says its current state)"
+            ],
+            vec!["missing sources: none"],
+        ]
+    );
+}
+
+/// Item 546 (BC-3419, BC-3459): a store without any series of PresentMon (the FrameTiming feature not installed, so its
+/// provider never started) names it by its About, Sources row, with no reason the stored data cannot tell.
+#[test]
+fn explain_names_frame_timing_without_any_series_in_the_store() {
+    let mut h = Harness::without("timeline-explain-pm-never", &["presentmon"]);
+    for t in 0..SECONDS {
+        h.feed(&second(t, 60));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    assert_eq!(
+        missing_lines(&view, 150),
+        [
+            "missing source: Frame timing (PresentMon) (no reading of it is stored for this range; About, Sources \
+             says its current state)"
+        ]
     );
 }

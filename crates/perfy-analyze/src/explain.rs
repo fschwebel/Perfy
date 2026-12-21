@@ -1,10 +1,10 @@
 //! Explain (docs/design/analytics.md §12): re-runs the classifier with tracing over the raw data around one
 //! second and reports why it got its label: per-resource raw S, S̃ and ON/OFF; every
 //! contributing signal with its value, thresholds and provenance; the rule path (idle gate, workload rule,
-//! causality marks, suppressions, tie-break, CAPPED tests); the confidence breakdown; missing sources with
-//! their `Unavailable` reason (or that no reading of them is stored), or with what their samples carried when none
-//! had a usable value over the 300 s up to the second (item 116, [`crate::signals::Missing`]); and the error signals
-//! that create no score.
+//! causality marks, suppressions, tie-break, CAPPED tests); the confidence breakdown; missing sources, named as the
+//! window's About, Sources table names their rows (item 546, [`Source::name`]), with their `Unavailable` reason (or
+//! that no reading of them is stored), or with what their samples carried when none had a usable value over the 300 s
+//! up to the second (item 116, [`crate::signals::Missing`]); and the error signals that create no score.
 //!
 //! The rendered trace is read by users (Timeline's Explain panel, `perfy explain`): resources, states, reasons and
 //! workloads are written with the display names of the UI glossary (`perfy/src/ui/glossary.rs`: "CPU (single
@@ -19,6 +19,7 @@ use crate::score::{ResourceId, ResourceKind, Term};
 use crate::signals::{Missing, SecondInput, Source, finite, ratio};
 use crate::workload::Workload;
 use perfy_model::frame::SampleFlags;
+use perfy_model::status::ReasonCode;
 use perfy_model::time::Timestamp;
 use std::fmt::Write as _;
 
@@ -283,19 +284,57 @@ pub fn workload_text(w: Workload) -> &'static str {
 }
 
 /// Where the window shows a source's state now, with its reason ("About, Sources"), as Explain's missing-source lines
-/// name it.
+/// name it; each line names the source as that page names its row ([`Source::name`], item 546).
 pub const SOURCE_STATE_PAGE: &str = "About, Sources says its current state";
 
-/// Why a source is missing, in words: the reason of a source that is not available ("the Perfy broker service is not
-/// running"), that no reading of it is stored, or what the samples of a source carried when none had a usable value
-/// (item 116): "no usable reading in the last 300 s: it was not available or reported errors". SOURCE_ERROR is worded
-/// as broadly as the runtime writes it, for a failed read and for a source that is absent, turned off or not installed
-/// alike (116-tests-3, BC-2750: "source errors" called a calm absence a fault); a sample STALE "sent no new reading",
-/// one IMPLAUSIBLE "gave implausible readings". A line whose cause is the source's state names where the window shows
-/// it ([`SOURCE_STATE_PAGE`]).
+/// The broker service, which reads the Ryzen Master SDK and PawnIO, as the window names it (`perfy`
+/// `ui::support::BROKER_MISSING`, the setup's name; 546-tests-2: Explain said "the Perfy broker service").
+pub const BROKER_SERVICE: &str = "Perfy's hardware sensors service";
+
+/// Where the window shows the broker service's state while it is not installed, with what installing it adds
+/// (the Components page; About, Sources lists the broker's sources only while the service is installed), as
+/// Explain's lines name it (item 546).
+pub const SERVICE_STATE_PAGE: &str = "Components says its current state";
+
+/// The words of a source that was not available at the second explained ([`Missing::Unavailable`]), for the reasons
+/// the mapper gives (item 546, BC-3460). The second is a stored one, so the cause is in the past tense, and a cause
+/// that is a state that can change names where the window shows that state now ([`SOURCE_STATE_PAGE`],
+/// [`SERVICE_STATE_PAGE`]). The lines took the logs' text, [`ReasonCode::describe`], in the present tense and without
+/// that pointer ("the Perfy agent is not running in this session" for a second three hours before, the agent running
+/// now); a reason the mapper does not give keeps that text. Each text states what the stored data shows, nothing
+/// more:
+/// - NoAgentInSession: the collector counts only the agent of the session shown on the computer's own screen (the
+///   active console session), so an agent that runs in a Remote Desktop session counts as not running
+///   (546-tests-3: "the Perfy agent was not running" was false there).
+/// - BrokerNotRunning: given without any series of the broker's sources over the range, which the collector writes
+///   whenever the service is installed, running or not; so the service was not installed, or the collector could not
+///   use it (its connection thread did not start, or the service could not be queried). "Was not running" sent the
+///   reader to Services, where a service that is not installed is not listed (546-robustness-1, 546-tests-2).
+fn unavailable_text(reason: ReasonCode) -> String {
+    match reason {
+        ReasonCode::NoAgentInSession => format!(
+            "no Perfy agent was running in the session shown on the computer's own screen; {SOURCE_STATE_PAGE}"
+        ),
+        ReasonCode::BrokerNotRunning => format!(
+            "{BROKER_SERVICE} was not installed, or Perfy could not reach it; {SERVICE_STATE_PAGE}"
+        ),
+        // This build's own feature, so the present tense.
+        ReasonCode::BuiltWithoutFeature => "this build of Perfy does not include it".to_owned(),
+        other => other.describe().to_owned(),
+    }
+}
+
+/// Why a source is missing, in words: the reason of a source that was not available at the second, in the past
+/// tense ("Perfy's hardware sensors service was not installed, or Perfy could not reach it"), that no reading of it is
+/// stored, or what the samples of a source carried when none had a usable value (item 116): "no usable reading in the
+/// last 300 s: it was not available or reported errors". SOURCE_ERROR is worded as broadly as the runtime writes it,
+/// for a failed read and for a source that is absent, turned off or not installed alike (116-tests-3, BC-2750:
+/// "source errors" called a calm absence a fault); a sample STALE "sent no new reading", one IMPLAUSIBLE "gave
+/// implausible readings". A line whose cause is the source's state names where the window shows it
+/// ([`SOURCE_STATE_PAGE`]).
 pub fn missing_text(m: Missing) -> String {
     match m {
-        Missing::Unavailable(reason) => reason.describe().to_owned(),
+        Missing::Unavailable(reason) => unavailable_text(reason),
         Missing::NotStored => {
             format!("no reading of it is stored for this range; {SOURCE_STATE_PAGE}")
         }

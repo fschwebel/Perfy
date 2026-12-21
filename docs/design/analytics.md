@@ -1033,17 +1033,37 @@ before it runs as a service (AGENTS.md §6).
   - every contributing signal with its value, threshold, provenance tag ([PAL]/[MS]/[G]/[P]) and source status;
   - the rule path: idle gate, workload rule, causality marks, suppressions, tie-break, CAPPED tests (F, T, n, G, C, H);
   - the confidence breakdown: coverage, margin, independent signals, caps;
-  - missing sources with their `Unavailable` reason, worded (for example "the Perfy broker service is not running"),
-    or "no reading of it is stored for this range" when the stored series cannot tell why; and, from the stored
-    samples' flags (item 116, BC-3419), each source of a series the classifier reads whose samples used over the
-    300 s up to the second had no usable value and at least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those
-    flags ("missing source: Intel MSR reads (PawnIO) (no usable reading in the last 300 s: it was not available or
-    reported errors; About, Sources says its current state)"; `mapper::SOURCE_WINDOW_US`,
+  - missing sources with their `Unavailable` reason, worded for the second explained (for example "Perfy's hardware
+    sensors service was not installed, or Perfy could not reach it; Components says its current state"), or "no
+    reading of it is stored for this range" when the stored series cannot tell why; and, from the stored samples'
+    flags (item 116, BC-3419), each source of a series the classifier reads whose samples used over the 300 s up to
+    the second had no usable value and at least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those flags
+    ("missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no usable reading in the last 300 s: it was not
+    available or reported errors; About, Sources says its current state)"; `mapper::SOURCE_WINDOW_US`,
     `SecondInput::unavailable`). Before, a source was counted present once it had series, so PawnIO switched off,
     which wrote SOURCE_ERROR every second, left "missing sources: none".
+    - Each source is named as the window's About, Sources table names its row, where the line sends the reader: the
+      display name of its catalogue source, from the one table of source names that the window reads too
+      (`perfy_model::source_names`), followed by its part where one row holds two of Explain's sources ("GPU and disk
+      counters, GPU counters"; `Source::name`, item 546, BC-3459). Explain had names of its own ("PDH GPU counters",
+      "IP Helper", "WLAN API"), and 18 of its 19 named no row. A part is named by what it reads, in the window's
+      words, not by the registers it reads them from: PawnIO's AMD part is "CPU temperature (Tctl)", its Intel part
+      "Intel CPU temperatures, throttle reasons and power limits", as Components calls the IntelMSR readings.
     - SOURCE_ERROR is worded for both of its causes: the runtime writes it for a failed read and for a source that
       is absent, turned off or not installed (BC-2750); STALE reads "it sent no new reading", IMPLAUSIBLE "it gave
       implausible readings". A cause that is the source's state names About, Sources, which shows that state now.
+    - The reason of a source that was not available is worded for the second explained, a stored one (item 546,
+      BC-3460): in the past tense, with the page that shows the state now where the cause is a state that can change,
+      and saying only what the stored data shows. The lines took the logs' text (`ReasonCode::describe`: "the Perfy
+      agent is not running in this session" for a second hours before, the agent running now).
+      - No agent: "no Perfy agent was running in the session shown on the computer's own screen; About, Sources
+        says its current state". The collector counts the agent of the active console session alone, so an agent
+        running in a Remote Desktop session counts as not running.
+      - No series of any of the broker's sources: "Perfy's hardware sensors service was not installed, or Perfy could
+        not reach it; Components says its current state". The collector writes their series whenever the service is
+        installed, running or not, so the cause is a service not installed (or, rarely, a connection thread that did
+        not start or a service query that failed), never a stopped one. About, Sources lists the broker's sources
+        only while the service is installed; Components says that it is not and what installing it adds.
     - A 1 s sample counts at its second; a slower group's sample counts at each second the classifier uses it
       (`[tick + period, tick + 3·period)`, §3.1), so SATA SMART, read every 600 s, is named exactly while the
       readings in use over the 300 s gave none. The seconds of a process block that does not decode count with
@@ -1053,14 +1073,24 @@ before it runs as a service (AGENTS.md §6).
       so the values of one never hide the other's failure.
     - The CPU's limit source is the vendor's (N3C-F10): an Intel CPU misses the IntelMSR reads, never the Ryzen
       Master SDK, whose series exist wherever the broker service is installed, running or not; an AMD CPU misses the
-      SDK, never the IntelMSR reads for having no series. Without series the IntelMSR reads are "this build does not
-      include the feature" (their module has no pin, `intel_msr::MODULE_PINNED`), whatever the broker's state; once
-      pinned, "not running" without any series of the broker and "no reading of it is stored" with them, as a
-      stopped broker and one that runs without the reads store the same samples.
-    - AMD's GPU library without series (on a PC with an AMD GPU, item 467) is "not present" only when the agent's
-      session series gave a usable value over the window; otherwise "the Perfy agent is not running in this session".
-      The collector describes those series from its start, an agent in the session or not, so their existence does
-      not tell that the agent runs;
+      SDK, never the IntelMSR reads for having no series. Without series the IntelMSR reads are "this build of Perfy
+      does not include it" (their module has no pin, `intel_msr::MODULE_PINNED`), whatever the broker's state; once
+      pinned, the broker service's words above without any series of the broker, and "no reading of it is stored"
+      with them, as a stopped broker and one that runs without the reads store the same samples.
+    - AMD's GPU library, on a PC with an AMD GPU (item 467), is listed when no series of its fields is bound (the
+      hotspot temperature, board power, VRAM use and memory controller load, whatever their provider, so an NVIDIA
+      GPU's NVML series of these fields count too, item 547): "no reading of it is stored for this range" when the
+      agent's session series gave a usable value over the window, as the agent declares no series for ADLX refused,
+      turned off or failing to open alike (item 546; it read "not present", also for the 300 s after the agent
+      stopped); otherwise the no-agent words above. The collector describes those series from its start, an agent in
+      the session or not, so their existence does not tell that the agent runs.
+    - PresentMon is listed only when the store holds none of its series: its capture never started (the FrameTiming
+      feature not installed, the launcher's refusal, a start that failed, a console host without a frame target),
+      which the stored data does not tell apart, so "no reading of it is stored for this range" (item 546; it read
+      "not present"). Its provider writes its series only while it has a frame target, and the recompute binds only
+      the series with a sample in its range, so from 300 s after the last game they were left out, and PresentMon was
+      named on every such second while the capture ran without a target; the recompute notes the series stored
+      outside its range (`Layout::note_stored_outside`, 546-correctness-1);
   - for a second of the AI workload (AI.2, [ai-inference.md](ai-inference.md) §4): lines "AI inference: model in
     ollama.exe on GPU 0: in VRAM 15.6 GB, in system memory 5.5 GB ...", the phase with compute and memory activity,
     and the limiter with the rule of §4.3 that decided; the AI tag lines name their values and thresholds, and
