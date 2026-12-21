@@ -3,9 +3,11 @@
 //!
 //! The Start menu starts `perfy.exe` without a console (DEC-98), so the line it writes on standard error is read by
 //! nobody. When eframe returns an error or a panic unwinds out of it, the process writes that line and then shows a
-//! Windows message box ([`show`], `perfy_win::dialog::error_box`) that says that the window could not start or
-//! stopped, what the user can do, and the error as a technical detail. [`outcome`] decides both from how far the
-//! window got ([`Stage`]) and how eframe's run ended ([`End`]); the tests check them without a box.
+//! Windows message box ([`report`], [`show`]) that says that the window could not start or stopped, what the user
+//! can do, whether Perfy's service keeps recording, and the error as a technical detail. [`run_window`] runs eframe
+//! and records how far the window got ([`Stage`]); [`outcome`] makes the line and the box from the stage, the part
+//! that failed ([`Part`]) and the service's state ([`Service`]). The tests run them with stand-ins for eframe's run,
+//! for the service query and for the box.
 //!
 //! The window has one renderer, eframe's glow (OpenGL) backend: the `wgpu` feature is off (ui.md section 8), so no
 //! second renderer is tried.
@@ -13,6 +15,7 @@
 use crate::ui::source_names::TECHNICAL_DETAIL;
 use perfy_model::sanitize::{self, Redaction};
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// The name of the Start-menu shortcut (`installer/perfy.wxs`), which the texts tell the user to open.
@@ -23,6 +26,11 @@ pub const CAPTION: &str = "Perfy";
 
 /// The most bytes of the technical detail in the box.
 pub const MAX_DETAIL: usize = 300;
+
+/// The words of eframe 0.37's panic when the pixel-format search finds no format ("failed to find a matching
+/// configuration for creating glutin config", `config_iterator.next().expect(..)` in its glow integration): the
+/// one panic of the renderer's start that names the graphics.
+pub const PIXEL_FORMAT_PANIC: &str = "failed to find a matching configuration";
 
 /// How far the window got before its run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,15 +43,81 @@ pub enum Stage {
     Running,
 }
 
+/// The part of the window that failed, from eframe's error ([`reason`]) or a panic ([`panic_part`]). With the stage,
+/// it decides whether the box puts the failure down to the graphics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// OpenGL: glutin's display, pixel-format search, context or surface, or egui_glow's painter.
+    Graphics,
+    /// The window or its event loop (winit), the window that glutin-winit creates before OpenGL included.
+    Window,
+    /// Perfy's application creator (it starts the data thread).
+    Application,
+    /// A panic that names no part.
+    Unknown,
+}
+
+/// The variants of eframe's error in `perfy.exe`'s eframe (glow, no wgpu); `NoGlutinConfigs` is split by its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    AppCreation,
+    Winit,
+    WinitEventLoop,
+    Glutin,
+    /// `NoGlutinConfigs` whose source is winit's error: glutin-winit's `DisplayBuilder::build` creates the window
+    /// first on WGL (glutin-winit 0.5.0), and eframe reports every error of that call as `NoGlutinConfigs`.
+    NoGlutinConfigsWindow,
+    /// `NoGlutinConfigs` with any other source: the OpenGL display or the pixel-format search.
+    NoGlutinConfigs,
+    OpenGl,
+}
+
+/// What failed, in short words: the part and the error's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub part: Part,
+    pub text: String,
+}
+
 /// How eframe's run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
     /// The window was closed.
     Closed,
-    /// eframe returned an error, in the words of [`reason`].
-    Error(String),
+    /// eframe returned an error ([`reason`]).
+    Error(Failure),
     /// A panic unwound out of eframe: its message.
     Panic(String),
+}
+
+/// Perfy's service (the collector) when the box is made: whether the box may say that it keeps recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    /// The service has a process.
+    Running,
+    /// No process: the service is stopped, or not installed.
+    NotRunning,
+    /// The query failed: the box says nothing about the service.
+    Unknown,
+}
+
+impl Service {
+    /// The service `Perfy` as the Service Control Manager reports it (`perfy_win::scm::service_process_id`, which asks
+    /// only for `SERVICE_QUERY_STATUS`, as the window's pipe check does).
+    pub fn query() -> Service {
+        Service::from_answer(perfy_win::scm::service_process_id(
+            perfy_ipc::client::SERVICE_PERFY,
+        ))
+    }
+
+    /// The state for the SCM's `answer`: a process id, none, or an error.
+    pub fn from_answer<E>(answer: Result<Option<u32>, E>) -> Service {
+        match answer {
+            Ok(Some(_)) => Service::Running,
+            Ok(None) => Service::NotRunning,
+            Err(_) => Service::Unknown,
+        }
+    }
 }
 
 /// The message box of a window that could not start or stopped.
@@ -78,30 +152,63 @@ impl std::fmt::Display for RunError {
     }
 }
 
-/// eframe's error in short words: the part that failed and the error it carries. The other variants' texts add
-/// nothing (`NoGlutinConfigs` writes out the whole configuration template it searched for).
-pub fn reason(error: &eframe::Error) -> String {
-    let text = match error {
-        eframe::Error::AppCreation(e) => e.to_string(),
-        eframe::Error::Winit(e) => format!("window: {e}"),
-        eframe::Error::WinitEventLoop(e) => format!("window events: {e}"),
-        eframe::Error::Glutin(e) => format!("OpenGL: {e}"),
-        // glutin-winit's DisplayBuilder creates the window, the OpenGL display and the pixel format search; eframe
-        // reports any of their errors this way.
-        eframe::Error::NoGlutinConfigs(_, e) => format!("OpenGL setup: {e}"),
-        // egui_glow writes "OpenGL: " itself.
-        eframe::Error::OpenGL(e) => e.to_string(),
+/// eframe's error in short words ([`label`]). The variants' own texts add nothing (`NoGlutinConfigs` writes out the
+/// whole configuration template it searched for).
+pub fn reason(error: &eframe::Error) -> Failure {
+    let (kind, inner) = match error {
+        eframe::Error::AppCreation(e) => (Kind::AppCreation, e.to_string()),
+        eframe::Error::Winit(e) => (Kind::Winit, e.to_string()),
+        eframe::Error::WinitEventLoop(e) => (Kind::WinitEventLoop, e.to_string()),
+        eframe::Error::Glutin(e) => (Kind::Glutin, e.to_string()),
+        eframe::Error::NoGlutinConfigs(_, e) if is_source(eframe::Error::Winit, e.as_ref()) => {
+            (Kind::NoGlutinConfigsWindow, e.to_string())
+        }
+        eframe::Error::NoGlutinConfigs(_, e) => (Kind::NoGlutinConfigs, e.to_string()),
+        eframe::Error::OpenGL(e) => (Kind::OpenGl, e.to_string()),
     };
-    text.trim().to_owned()
+    label(kind, &inner)
+}
+
+/// Whether `source` has the type that eframe's error `variant` carries. The variant's constructor stands for a type
+/// of a crate that `perfy` does not depend on directly (winit's `OsError` for `eframe::Error::Winit`).
+pub fn is_source<T: std::error::Error + 'static>(
+    _variant: fn(T) -> eframe::Error,
+    source: &(dyn std::error::Error + 'static),
+) -> bool {
+    source.is::<T>()
+}
+
+/// An error of kind `kind` carrying `inner`: the part that failed, and the text that names it in front of `inner`.
+pub fn label(kind: Kind, inner: &str) -> Failure {
+    let (part, text) = match kind {
+        Kind::AppCreation => (Part::Application, inner.to_owned()),
+        Kind::Winit | Kind::NoGlutinConfigsWindow => (Part::Window, format!("window: {inner}")),
+        Kind::WinitEventLoop => (Part::Window, format!("window events: {inner}")),
+        Kind::Glutin => (Part::Graphics, format!("OpenGL: {inner}")),
+        Kind::NoGlutinConfigs => (Part::Graphics, format!("OpenGL setup: {inner}")),
+        // egui_glow writes "OpenGL: " itself.
+        Kind::OpenGl => (Part::Graphics, inner.to_owned()),
+    };
+    Failure {
+        part,
+        text: text.trim().to_owned(),
+    }
+}
+
+/// The part a panic's `message` names: the graphics for eframe's failed pixel-format search
+/// ([`PIXEL_FORMAT_PANIC`]), no part otherwise.
+pub fn panic_part(message: &str) -> Part {
+    if message.contains(PIXEL_FORMAT_PANIC) {
+        Part::Graphics
+    } else {
+        Part::Unknown
+    }
 }
 
 /// Runs eframe's application creator `create` and records how far the window got in `stage`: eframe calls the creator
 /// once the renderer has started, so [`Stage::Application`] while `create` runs and [`Stage::Running`] once it has
 /// returned the application. An error or a panic of `create` leaves [`Stage::Application`].
-pub fn creating<T, E>(
-    stage: &std::cell::Cell<Stage>,
-    create: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
+pub fn creating<T, E>(stage: &Cell<Stage>, create: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     stage.set(Stage::Application);
     let app = create()?;
     stage.set(Stage::Running);
@@ -126,47 +233,107 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "no message".to_owned())
 }
 
+/// Runs the window and says how it ended. `run` stands for eframe's run (`eframe::run_native` in `ui::run`): it is
+/// given the application creator made of `create`, which records how far the window got ([`creating`]: eframe
+/// calls the creator once the window, its OpenGL context and its painter have started). A closed window is
+/// `Ok(())`; any other end is the line for standard error and the box ([`outcome`]), and only then is `service`
+/// asked for the service's state.
+pub fn run_window(
+    run: impl for<'a> FnOnce(eframe::AppCreator<'a>) -> eframe::Result,
+    create: impl FnOnce(&eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, String>,
+    service: impl FnOnce() -> Service,
+    redaction: &Redaction,
+) -> Result<(), RunError> {
+    let stage = Cell::new(Stage::Renderer);
+    let reached = &stage;
+    let end = run_guarded(move || {
+        run(Box::new(move |cc| {
+            creating(reached, || create(cc)).map_err(Into::into)
+        }))
+    });
+    outcome(stage.get(), end, service, redaction)
+}
+
 /// What `ui::run` returns once eframe's run ended at `stage` the way `end` says: success for a closed window, else
-/// the line for standard error and the box ([`notice`]).
-pub fn outcome(stage: Stage, end: End, redaction: &Redaction) -> Result<(), RunError> {
-    let message = match end {
+/// the line for standard error and the box ([`notice`]); `service` is asked only then.
+pub fn outcome(
+    stage: Stage,
+    end: End,
+    service: impl FnOnce() -> Service,
+    redaction: &Redaction,
+) -> Result<(), RunError> {
+    let failure = match end {
         End::Closed => return Ok(()),
-        End::Error(reason) => reason,
-        End::Panic(message) => format!("panic: {message}"),
+        End::Error(failure) => failure,
+        End::Panic(message) => Failure {
+            part: panic_part(&message),
+            text: format!("panic: {message}"),
+        },
     };
     Err(RunError {
-        notice: Some(notice(stage, &message, redaction)),
-        message,
+        notice: Some(notice(
+            stage,
+            failure.part,
+            service(),
+            &failure.text,
+            redaction,
+        )),
+        message: failure.text,
     })
 }
 
-/// The box for a run that ended at `stage` on the failure `raw`: what happened, what the user can do, that the
-/// service does not need the window, and `raw` as a technical detail ([`detail`]).
-pub fn notice(stage: Stage, raw: &str, redaction: &Redaction) -> Notice {
+/// The box for a run that ended at `stage` on the failure `raw` of `part`: what happened, what the user can do,
+/// what Perfy's service does meanwhile, and `raw` as a technical detail ([`detail`]). Only a failure of the graphics
+/// while the renderer starts is put down to the graphics; the service is said to keep recording only while it has a
+/// process.
+pub fn notice(
+    stage: Stage,
+    part: Part,
+    service: Service,
+    raw: &str,
+    redaction: &Redaction,
+) -> Notice {
     let driver = "the latest driver for your graphics card, from Windows Update or from the website of your PC's \
                   or graphics card's maker";
-    let (what, todo) = match stage {
-        Stage::Renderer => (
+    let (what, todo) = match (stage, part) {
+        (Stage::Renderer, Part::Graphics) => (
             "The Perfy window could not start, because its graphics (OpenGL) did not start.",
             format!("Install {driver}. Then open {SHORTCUT} again from the Start menu."),
         ),
-        Stage::Application => (
+        (Stage::Renderer | Stage::Application, _) => (
             "The Perfy window could not start.",
             format!("Open {SHORTCUT} again from the Start menu."),
         ),
-        Stage::Running => (
+        (Stage::Running, _) => (
             "The Perfy window stopped.",
             format!(
                 "Open {SHORTCUT} again from the Start menu. If the window stops again, install {driver}."
             ),
         ),
     };
-    let service =
-        "Perfy's service does not need the window: it will keep recording in the background.";
-    let detail = detail(raw, redaction);
+    let service = match service {
+        Service::Running => Some(
+            "Perfy's service does not need the window: it will keep recording in the background.",
+        ),
+        Service::NotRunning => Some(
+            "The Perfy service is not running, so nothing is being recorded. Start it in Services (service \
+             \"Perfy\") or restart the computer.",
+        ),
+        Service::Unknown => None,
+    };
+    let detail = format!("{TECHNICAL_DETAIL}: {}", detail(raw, redaction));
+    let paragraphs: Vec<&str> = [
+        Some(what),
+        Some(todo.as_str()),
+        service,
+        Some(detail.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     Notice {
         caption: CAPTION,
-        text: format!("{what}\n\n{todo}\n\n{service}\n\n{TECHNICAL_DETAIL}: {detail}"),
+        text: paragraphs.join("\n\n"),
     }
 }
 
@@ -191,10 +358,34 @@ pub fn detail(raw: &str, redaction: &Redaction) -> String {
     sanitize::redacted(&cut.join(" "), redaction, MAX_DETAIL)
 }
 
+/// What `perfy.exe` does when `ui::run` fails: the line on standard error (`err`), then, when the error carries a box,
+/// the box through `show` ([`show`] in `main`), and a second line when the box itself failed.
+pub fn report(
+    error: &RunError,
+    err: &mut dyn std::io::Write,
+    show: impl FnOnce(&Notice) -> Result<bool, String>,
+) {
+    // Standard error is a sink without a console (a Start-menu start); nothing more can be done if it fails.
+    let _ = writeln!(err, "perfy: the window failed: {}", error.message);
+    if let Some(notice) = &error.notice
+        && let Err(failed) = show(notice)
+    {
+        let _ = writeln!(err, "perfy: the message box failed: {failed}");
+    }
+}
+
 /// Shows `notice` as an error message box and waits until the user closes it: `Ok(true)`. `Ok(false)` without a box
-/// where nobody could see it (a window station without visible display surfaces, such as those of session 0, where
-/// services and the programs they start run), so that the process never waits for ever on a box.
+/// where nobody could see it or close it (`perfy_win::dialog::interactive`: session 0, a window station without
+/// visible display surfaces, a desktop other than `Default`), so that the process never waits for ever on a box.
+/// First it removes the raw-input registration that winit's event loop keeps on this thread after eframe's run
+/// (`perfy_win::dialog::stop_raw_input`, BC-3397): the box's modal loop would deliver every mouse report and key
+/// press to winit, which buffers them without a bound while no handler runs.
 pub fn show(notice: &Notice) -> Result<bool, String> {
+    if let Err(e) = perfy_win::dialog::stop_raw_input() {
+        // The box matters more: without the removal, memory grows only while the box is in the foreground and the
+        // mouse or the keyboard is used.
+        eprintln!("perfy: cannot stop the raw input before the message box: {e}");
+    }
     perfy_win::dialog::error_box(notice.caption, &notice.text).map_err(|e| e.to_string())
 }
 
@@ -208,28 +399,47 @@ mod tests {
     }
 
     fn text(stage: Stage, end: End) -> String {
-        outcome(stage, end, &redaction())
+        outcome(stage, end, || Service::Running, &redaction())
             .unwrap_err()
             .notice
             .expect("a box")
             .text
     }
 
-    #[test]
-    fn a_closed_window_ends_without_a_line_or_a_box() {
-        for stage in [Stage::Renderer, Stage::Application, Stage::Running] {
-            assert_eq!(outcome(stage, End::Closed, &redaction()), Ok(()));
+    fn failed(part: Part, text: &str) -> Failure {
+        Failure {
+            part,
+            text: text.to_owned(),
         }
     }
 
-    /// The renderer did not start (the case of S-F13: Remote Desktop, a virtual machine, a driver without OpenGL 2):
-    /// the box says so, names the graphics driver and the Start-menu shortcut, and that the service records on.
+    fn failure(part: Part, text: &str) -> End {
+        End::Error(failed(part, text))
+    }
+
+    /// The first paragraph of a box: what happened.
+    fn first_line(text: &str) -> &str {
+        text.split("\n\n").next().unwrap_or_default()
+    }
+
     #[test]
-    fn a_renderer_that_did_not_start_names_the_graphics_driver() {
+    fn a_closed_window_ends_without_a_line_or_a_box() {
+        for stage in [Stage::Renderer, Stage::Application, Stage::Running] {
+            assert_eq!(
+                outcome(stage, End::Closed, || Service::Running, &redaction()),
+                Ok(())
+            );
+        }
+    }
+
+    /// The graphics did not start (S-F13: a driver without OpenGL 2, Remote Desktop, a virtual machine): the box says
+    /// so, names the graphics driver and the Start-menu shortcut, and that the service records on.
+    #[test]
+    fn a_renderer_whose_graphics_did_not_start_names_the_graphics_driver() {
         assert_eq!(
             text(
                 Stage::Renderer,
-                End::Error("OpenGL: egui_glow requires opengl 2.0+.".to_owned())
+                failure(Part::Graphics, "OpenGL: egui_glow requires opengl 2.0+.")
             ),
             "The Perfy window could not start, because its graphics (OpenGL) did not start.\n\n\
              Install the latest driver for your graphics card, from Windows Update or from the website of your PC's \
@@ -239,30 +449,58 @@ mod tests {
         );
     }
 
-    /// eframe 0.37 panics when the pixel-format search returns no format (`config_iterator.next().expect(..)` in its
-    /// glow integration): a start failure of the renderer like an error.
+    /// A window that Windows did not create (glutin-winit creates it before OpenGL, `Kind::NoGlutinConfigsWindow`)
+    /// or an event loop that did not start says nothing about the graphics or their driver.
     #[test]
-    fn a_panic_while_the_renderer_starts_is_a_start_failure() {
-        let failure = outcome(
+    fn a_renderer_whose_window_did_not_start_blames_no_graphics() {
+        assert_eq!(
+            text(
+                Stage::Renderer,
+                failure(
+                    Part::Window,
+                    "window: os error at window.rs:1389: Access is denied. (os error 5)"
+                )
+            ),
+            "The Perfy window could not start.\n\n\
+             Open Perfy again from the Start menu.\n\n\
+             Perfy's service does not need the window: it will keep recording in the background.\n\n\
+             Technical detail: window: os error at window.rs:1389: Access is denied. (os error 5)"
+        );
+    }
+
+    /// eframe 0.37 panics when the pixel-format search returns no format: a start failure of the graphics like an
+    /// error. Another panic while the renderer starts names no part and blames no driver.
+    #[test]
+    fn a_panic_while_the_renderer_starts_blames_the_graphics_only_for_the_pixel_format() {
+        let pixel_format = outcome(
             Stage::Renderer,
             End::Panic(
                 "failed to find a matching configuration for creating glutin config".to_owned(),
             ),
+            || Service::Running,
             &redaction(),
         )
         .unwrap_err();
-        assert_eq!(
-            failure.message,
-            "panic: failed to find a matching configuration for creating glutin config"
+        let other = text(
+            Stage::Renderer,
+            End::Panic("Failed to get window handle".to_owned()),
         );
-        let text = failure.notice.expect("a box").text;
-        assert!(
-            text.starts_with(
-                "The Perfy window could not start, because its graphics (OpenGL) did not start."
-            ) && text.ends_with(
-                "Technical detail: panic: failed to find a matching configuration for creating glutin config"
+        let shown = pixel_format.notice.expect("a box").text;
+        assert_eq!(
+            (
+                pixel_format.message.as_str(),
+                first_line(&shown),
+                shown.ends_with(
+                    "Technical detail: panic: failed to find a matching configuration for creating glutin config"
+                ),
+                first_line(&other),
             ),
-            "{text}"
+            (
+                "panic: failed to find a matching configuration for creating glutin config",
+                "The Perfy window could not start, because its graphics (OpenGL) did not start.",
+                true,
+                "The Perfy window could not start.",
+            )
         );
     }
 
@@ -272,7 +510,10 @@ mod tests {
         assert_eq!(
             text(
                 Stage::Application,
-                End::Error("cannot start the data thread: out of memory".to_owned())
+                failure(
+                    Part::Application,
+                    "cannot start the data thread: out of memory"
+                )
             ),
             "The Perfy window could not start.\n\n\
              Open Perfy again from the Start menu.\n\n\
@@ -288,13 +529,73 @@ mod tests {
         assert_eq!(
             text(
                 Stage::Running,
-                End::Error("OpenGL: [7d0] The pixel format is invalid.".to_owned())
+                failure(Part::Graphics, "OpenGL: [7d0] The pixel format is invalid.")
             ),
             "The Perfy window stopped.\n\n\
              Open Perfy again from the Start menu. If the window stops again, install the latest driver for your \
              graphics card, from Windows Update or from the website of your PC's or graphics card's maker.\n\n\
              Perfy's service does not need the window: it will keep recording in the background.\n\n\
              Technical detail: OpenGL: [7d0] The pixel format is invalid."
+        );
+    }
+
+    /// The box says that the service keeps recording only while it has a process; stopped (or not installed), the box
+    /// says that nothing is recorded and how to start it, in the words of the window's connection notice; without an
+    /// answer it says nothing about the service (global rule: every promise of a text true in the code).
+    #[test]
+    fn the_service_sentence_follows_the_services_state() {
+        let paragraphs = |service: Service| {
+            let text = notice(
+                Stage::Application,
+                Part::Application,
+                service,
+                "x",
+                &redaction(),
+            )
+            .text;
+            text.split("\n\n").map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            [
+                paragraphs(Service::Running),
+                paragraphs(Service::NotRunning),
+                paragraphs(Service::Unknown),
+            ],
+            [
+                vec![
+                    "The Perfy window could not start.".to_owned(),
+                    "Open Perfy again from the Start menu.".to_owned(),
+                    "Perfy's service does not need the window: it will keep recording in the background."
+                        .to_owned(),
+                    "Technical detail: x".to_owned(),
+                ],
+                vec![
+                    "The Perfy window could not start.".to_owned(),
+                    "Open Perfy again from the Start menu.".to_owned(),
+                    "The Perfy service is not running, so nothing is being recorded. Start it in Services (service \
+                     \"Perfy\") or restart the computer."
+                        .to_owned(),
+                    "Technical detail: x".to_owned(),
+                ],
+                vec![
+                    "The Perfy window could not start.".to_owned(),
+                    "Open Perfy again from the Start menu.".to_owned(),
+                    "Technical detail: x".to_owned(),
+                ],
+            ]
+        );
+    }
+
+    /// The SCM's answer: a process is a running service; none is a stopped or missing one; an error is no answer.
+    #[test]
+    fn the_scm_answer_gives_the_services_state() {
+        assert_eq!(
+            [
+                Service::from_answer::<String>(Ok(Some(4242))),
+                Service::from_answer::<String>(Ok(None)),
+                Service::from_answer(Err("OpenSCManagerW: access denied".to_owned())),
+            ],
+            [Service::Running, Service::NotRunning, Service::Unknown]
         );
     }
 
@@ -305,7 +606,7 @@ mod tests {
     fn the_detail_keeps_a_source_files_name_and_no_folder() {
         let registry = r"\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.13\src\platform_impl\windows";
         let debug = format!(
-            r"OpenGL setup: os error at C:\Users\Ann{registry}\window.rs:1234: Access is denied. (os error 5)"
+            r"window: os error at C:\Users\Ann{registry}\window.rs:1234: Access is denied. (os error 5)"
         );
         let release = format!(
             r"window: os error at %CARGO_HOME%{}/window.rs:77: Access is denied. (os error 5)",
@@ -314,7 +615,7 @@ mod tests {
         assert_eq!(
             [detail(&debug, &redaction()), detail(&release, &redaction())],
             [
-                "OpenGL setup: os error at window.rs:1234: Access is denied. (os error 5)",
+                "window: os error at window.rs:1234: Access is denied. (os error 5)",
                 "window: os error at window.rs:77: Access is denied. (os error 5)"
             ]
         );
@@ -358,18 +659,74 @@ mod tests {
         );
     }
 
+    /// Every kind of eframe's error gets the part that failed and the words that name it; only OpenGL's kinds are
+    /// the graphics.
+    #[test]
+    fn each_kind_of_error_names_the_part_that_failed() {
+        let kinds = [
+            Kind::AppCreation,
+            Kind::Winit,
+            Kind::WinitEventLoop,
+            Kind::Glutin,
+            Kind::NoGlutinConfigsWindow,
+            Kind::NoGlutinConfigs,
+            Kind::OpenGl,
+        ];
+        let labels: Vec<(Part, String)> = kinds
+            .into_iter()
+            .map(|kind| {
+                let f = label(kind, "inner ");
+                (f.part, f.text)
+            })
+            .collect();
+        let expected = [
+            (Part::Application, "inner"),
+            (Part::Window, "window: inner"),
+            (Part::Window, "window events: inner"),
+            (Part::Graphics, "OpenGL: inner"),
+            (Part::Window, "window: inner"),
+            (Part::Graphics, "OpenGL setup: inner"),
+            (Part::Graphics, "inner"),
+        ]
+        .map(|(part, text)| (part, text.to_owned()));
+        assert_eq!(labels, expected);
+    }
+
+    /// The errors that a test can build get their part and words: egui_glow's painter (whose text starts with
+    /// "OpenGL: "), the application creator, and a `NoGlutinConfigs` whose source is not winit's (the display or the
+    /// pixel-format search).
     #[test]
     fn the_reasons_name_the_part_that_failed() {
         let painter = eframe::Error::OpenGL(eframe::egui_glow::PainterError::from(
             "egui_glow requires opengl 2.0+. ".to_owned(),
         ));
         let app = eframe::Error::AppCreation("cannot start the data thread: denied".into());
+        let setup = eframe::Error::NoGlutinConfigs(
+            Default::default(),
+            Box::new(std::io::Error::other("no pixel format")),
+        );
         assert_eq!(
-            [reason(&painter), reason(&app)],
+            [reason(&painter), reason(&app), reason(&setup)],
             [
-                "OpenGL: egui_glow requires opengl 2.0+.",
-                "cannot start the data thread: denied"
+                failed(Part::Graphics, "OpenGL: egui_glow requires opengl 2.0+."),
+                failed(Part::Application, "cannot start the data thread: denied"),
+                failed(Part::Graphics, "OpenGL setup: no pixel format"),
             ]
+        );
+    }
+
+    /// An error's source is matched by the type its variant carries, which a test can check with a variant whose
+    /// type it can build (winit's `OsError` it cannot).
+    #[test]
+    fn a_source_is_matched_by_the_type_of_its_variant() {
+        let painter = eframe::egui_glow::PainterError::from("x".to_owned());
+        let other = std::io::Error::other("x");
+        assert_eq!(
+            [
+                is_source(eframe::Error::OpenGL, &painter),
+                is_source(eframe::Error::OpenGL, &other),
+            ],
+            [true, false]
         );
     }
 
@@ -378,7 +735,6 @@ mod tests {
     /// stopped).
     #[test]
     fn the_stage_follows_the_application_creator() {
-        use std::cell::Cell;
         let (failed, panicked, created) = (
             Cell::new(Stage::Renderer),
             Cell::new(Stage::Renderer),
@@ -416,20 +772,166 @@ mod tests {
             ends,
             [
                 End::Closed,
-                End::Error("cannot start the data thread: denied".to_owned()),
+                failure(Part::Application, "cannot start the data thread: denied"),
                 End::Panic("swap failed".to_owned()),
                 End::Panic("no message".to_owned()),
             ]
         );
     }
 
+    struct Blank;
+
+    impl eframe::App for Blank {
+        fn ui(&mut self, _: &mut egui::Ui, _: &mut eframe::Frame) {}
+    }
+
+    fn blank(_: &eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, String> {
+        Ok(Box::new(Blank))
+    }
+
+    /// eframe's call of the application creator, as `run_native` makes it once the renderer has started.
+    fn call(creator: eframe::AppCreator<'_>) -> eframe::Result<Box<dyn eframe::App + '_>> {
+        creator(&eframe::CreationContext::_new_kittest(
+            egui::Context::default(),
+        ))
+        .map_err(eframe::Error::AppCreation)
+    }
+
+    fn graphics_error() -> eframe::Error {
+        eframe::Error::OpenGL(eframe::egui_glow::PainterError::from(
+            "egui_glow requires opengl 2.0+.".to_owned(),
+        ))
+    }
+
+    /// The window's run with stand-ins for eframe's run: the box's first line follows how far the run got before
+    /// it failed, through the creator that `run_window` gives it.
+    #[test]
+    fn the_run_says_where_the_window_failed() {
+        let first = |result: Result<(), RunError>| {
+            let text = result.unwrap_err().notice.expect("a box").text;
+            first_line(&text).to_owned()
+        };
+        let lines = [
+            first(run_window(
+                |_| Err(graphics_error()),
+                blank,
+                || Service::Running,
+                &redaction(),
+            )),
+            first(run_window(
+                |creator| call(creator).map(drop),
+                |_| Err("cannot start the data thread: denied".to_owned()),
+                || Service::Running,
+                &redaction(),
+            )),
+            first(run_window(
+                |creator| {
+                    let _app = call(creator)?;
+                    Err(graphics_error())
+                },
+                blank,
+                || Service::Running,
+                &redaction(),
+            )),
+            first(run_window(
+                |creator| {
+                    let _app = call(creator)?;
+                    panic!("in App::ui")
+                },
+                blank,
+                || Service::Running,
+                &redaction(),
+            )),
+        ];
+        assert_eq!(
+            lines,
+            [
+                "The Perfy window could not start, because its graphics (OpenGL) did not start.",
+                "The Perfy window could not start.",
+                "The Perfy window stopped.",
+                "The Perfy window stopped.",
+            ]
+        );
+    }
+
+    /// A window that ran and was closed ends without a box, and the service is not asked.
+    #[test]
+    fn a_window_closed_after_its_run_asks_nothing() {
+        let asked = Cell::new(false);
+        let result = run_window(
+            |creator| call(creator).map(drop),
+            blank,
+            || {
+                asked.set(true);
+                Service::Running
+            },
+            &redaction(),
+        );
+        assert_eq!((result, asked.get()), (Ok(()), false));
+    }
+
+    fn with_box() -> RunError {
+        RunError {
+            message: "OpenGL: egui_glow requires opengl 2.0+.".to_owned(),
+            notice: Some(Notice {
+                caption: CAPTION,
+                text: "The Perfy window could not start.".to_owned(),
+            }),
+        }
+    }
+
+    /// `perfy.exe`'s answer to a failure that carries a box: its line on standard error, then the box, once.
+    #[test]
+    fn a_failure_with_a_box_writes_its_line_and_shows_the_box() {
+        let mut err = Vec::new();
+        let mut shown = Vec::new();
+        report(&with_box(), &mut err, |notice| {
+            shown.push(notice.clone());
+            Ok(true)
+        });
+        assert_eq!(
+            (String::from_utf8(err).unwrap(), shown),
+            (
+                "perfy: the window failed: OpenGL: egui_glow requires opengl 2.0+.\n".to_owned(),
+                vec![with_box().notice.unwrap()]
+            )
+        );
+    }
+
     /// A refusal before eframe starts is a line on standard error without a box: `tests/cli.rs` runs the binary into
     /// the OpenGL library override's refusal, which a box would keep waiting.
     #[test]
-    fn a_refusal_before_eframe_has_no_box() {
+    fn a_refusal_before_eframe_writes_its_line_and_shows_no_box() {
         let refusal =
             RunError::from("GLUTIN_WGL_OPENGL_DLL is set; remove it to open the window".to_owned());
-        assert_eq!(refusal.notice, None);
+        let mut err = Vec::new();
+        let mut asked = false;
+        report(&refusal, &mut err, |_| {
+            asked = true;
+            Ok(true)
+        });
+        assert_eq!(
+            (String::from_utf8(err).unwrap(), asked),
+            (
+                "perfy: the window failed: GLUTIN_WGL_OPENGL_DLL is set; remove it to open the window\n"
+                    .to_owned(),
+                false
+            )
+        );
+    }
+
+    /// A box that fails adds its own line after the failure's.
+    #[test]
+    fn a_box_that_fails_adds_its_own_line() {
+        let mut err = Vec::new();
+        report(&with_box(), &mut err, |_| {
+            Err("MessageBoxW: Access is denied. (Windows error 5)".to_owned())
+        });
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "perfy: the window failed: OpenGL: egui_glow requires opengl 2.0+.\n\
+             perfy: the message box failed: MessageBoxW: Access is denied. (Windows error 5)\n"
+        );
     }
 
     /// The texts send the user to the Start menu's Perfy: the installer's shortcut has that name.
@@ -443,14 +945,21 @@ mod tests {
             "the Start-menu shortcut of installer/perfy.wxs"
         );
         for stage in [Stage::Renderer, Stage::Application, Stage::Running] {
-            let text = notice(stage, "x", &redaction()).text;
-            assert!(
-                text.to_lowercase().contains(&format!(
-                    "open {} again from the start menu",
-                    SHORTCUT.to_lowercase()
-                )),
-                "{text}"
-            );
+            for part in [
+                Part::Graphics,
+                Part::Window,
+                Part::Application,
+                Part::Unknown,
+            ] {
+                let text = notice(stage, part, Service::Running, "x", &redaction()).text;
+                assert!(
+                    text.to_lowercase().contains(&format!(
+                        "open {} again from the start menu",
+                        SHORTCUT.to_lowercase()
+                    )),
+                    "{text}"
+                );
+            }
         }
     }
 }

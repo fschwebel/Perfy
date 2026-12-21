@@ -180,29 +180,43 @@ The Start menu starts `perfy.exe` without a console (§1, DEC-98). Until item 26
 its error on standard error, which nobody read, and ended (S-F13 of the
 [0.2.4 audit](review-notes/performance-stability-audit-0.2.4-2026-11-15.md)).
 
-- `ui::run` runs eframe inside `ui::start::run_guarded`: an error that eframe returns and a panic that unwinds out
-  of it (eframe 0.37 panics when the pixel-format search finds no format) end the run the same way. How far the
-  window got chooses the box (`ui::start::notice`):
+- `ui::run` runs eframe through `ui::start::run_window`, which catches a panic that unwinds out of eframe (eframe
+  0.37 panics when the pixel-format search finds no format) and records how far the window got through the
+  application creator (eframe calls it once the window, its OpenGL context and its painter have started). An error
+  and a panic end the run the same way. The stage and the part that failed choose the box (`ui::start::notice`):
 
-  | Stage | First line | Advice |
+  | Stage and part | First line | Advice |
   |---|---|---|
-  | The renderer: the window, its OpenGL context and the painter, before eframe calls the application creator | The Perfy window could not start, because its graphics (OpenGL) did not start. | Install the latest driver for the graphics card (Windows Update or the maker's website), then open Perfy again from the Start menu |
+  | The renderer, and the graphics failed: glutin's display, pixel-format search, context or surface, egui_glow's painter, or eframe's panic of a failed pixel-format search | The Perfy window could not start, because its graphics (OpenGL) did not start. | Install the latest driver for the graphics card (Windows Update or the maker's website), then open Perfy again from the Start menu |
+  | The renderer, and another part failed: the window or its event loop (winit; on WGL, glutin-winit creates the window before OpenGL, and eframe reports its failure as `NoGlutinConfigs`, told apart by its winit source), or a panic that names no part | The Perfy window could not start. | Open Perfy again from the Start menu |
   | The application creator (it starts the data thread) | The Perfy window could not start. | Open Perfy again from the Start menu |
   | After it: the window ran | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, install the latest driver |
 
-  Each box then says that Perfy's service does not need the window and will keep recording in the background, and
-  ends with the error as a technical detail: eframe's error in short words (`ui::start::reason`; its own text of a
-  failed pixel-format search writes out the whole configuration template), each Rust source location cut to its
-  file name (winit writes the full path of its source file, under the build account's profile in a debug build),
-  profile folders redacted, controls escaped, at most 300 bytes (`ui::start::MAX_DETAIL`). The Start-menu
-  shortcut's name in the installer is tested against the texts.
+  The box then says what Perfy's service does meanwhile, from the Service Control Manager's answer for the service
+  `Perfy` (`ui::start::Service::query`, `SERVICE_QUERY_STATUS` only): with a process, "Perfy's service does not need
+  the window: it will keep recording in the background."; without one (stopped, or not installed), that nothing is
+  being recorded and how to start it, in the words of the window's connection notice; without an answer, nothing.
+  It ends with the error as a technical detail: eframe's error in short words (`ui::start::reason`, labelled by
+  `ui::start::label`; the text of a failed pixel-format search writes out the whole configuration template), each
+  Rust source location cut to its file name (winit writes the full path of its source file, under the build
+  account's profile in a debug build), profile folders redacted, controls escaped, at most 300 bytes
+  (`ui::start::MAX_DETAIL`). The Start-menu shortcut's name in the installer is tested against the texts.
 - `perfy.exe` writes the error line on standard error first ("perfy: the window failed: ..."), then shows the box
-  (`perfy_win::dialog::error_box`: OK button, error icon, `MB_SETFOREGROUND`, no owner window, not topmost, so a box
-  that comes while the user works in another program does not cover it) and exits with code 1 once it is closed.
-- No box where nobody can see it: `perfy_win::dialog::interactive` reads `WSF_VISIBLE` of the process's window
-  station. The window stations of session 0 (services and the programs they start, such as a scheduled task set to
-  run whether the user is signed in or not) and a window station a program creates have no visible display surfaces;
-  a box there would keep the process waiting for ever. The line on standard error stays.
+  (`ui::start::report` and `ui::start::show`; `perfy_win::dialog::error_box`: OK button, error icon,
+  `MB_SETFOREGROUND`, no owner window, not topmost, so a box that comes while the user works in another program does
+  not cover it) and exits with code 1 once it is closed.
+- Before the box, `ui::start::show` removes the process's raw-input registration of mice and keyboards
+  (`perfy_win::dialog::stop_raw_input`, BC-3397). winit's event loop registers them when it is created, and eframe
+  keeps that event loop on the thread after its run; the box's modal loop runs on that thread and would deliver
+  each mouse report and key press to winit, which buffers every event, without a bound, while no handler runs
+  (winit 0.30.13 `EventLoopRunner::send_event`, `reset_runner`).
+- No box where nobody can see or close it: `perfy_win::dialog::interactive` asks for a session other than 0, a
+  window station with visible display surfaces (`WSF_VISIBLE`) and the thread's desktop `Default`. Session 0 runs
+  the services and what they start; its `WinSta0` (an interactive service, `psexec -s -i 0`) can carry the flag, but
+  nobody views session 0. A window station that a program creates has no visible surfaces, and a desktop that a
+  program creates on `WinSta0` is seen only if that program switches to it. A box in any of these places would
+  keep the process waiting for ever. A locked session keeps `Default` as the thread's desktop, so its box is seen
+  at sign-in. The line on standard error stays.
 - A refusal before eframe starts (the OpenGL library override `GLUTIN_WGL_OPENGL_DLL`, a release build's `--pipe`)
   shows no box: standard error alone, as before. `tests/cli.rs` runs the binary into the override's refusal, which a
   box would keep waiting.
@@ -217,10 +231,15 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   fails ends its run with an error, a make-current that fails (`change_gl_context`, called when the context changes
   surfaces) panics; either ends the run, and the box says that the window stopped. What the window shows after a
   reset without such a failure depends on the driver (not measured). eframe cannot create a new context within a
-  run, so the window is not started again by itself.
-- Tests: `ui::start::tests` (the three texts, the source locations, profile folders and bound of the detail, the
-  guarded run, the shortcut's name) and `perfy-win` `dialog::tests::os_a_window_station_of_its_own_is_not_interactive`.
-  No test shows the box ([testing.md](../dev/testing.md) section 1).
+  run, so the window is not started again by itself. Open: detecting such a reset needs a robust context, which
+  eframe's `NativeOptions` cannot ask for
+  ([pending note](review-notes/performance-stability-pending-2026-11-17.md), item 266).
+- Tests: `ui::start::tests`: the texts by stage, part and service state, the run with stand-ins for eframe's run
+  (where it failed, and a closed window that asks nothing), every kind of eframe's error, the detail's source
+  locations, profile folders and bound, the line and the box of `report`, the shortcut's name. `perfy-win`
+  `dialog::tests`: the decision of `can_show`, a window station of the process's own, `error_box` on a hidden
+  desktop (it returns without a box), the removal of the raw input. No test shows a box that someone could see
+  ([testing.md](../dev/testing.md) section 1).
 
 ## 2. DataSource
 

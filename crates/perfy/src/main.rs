@@ -36,14 +36,9 @@ fn main() -> ExitCode {
         return match ui::run(options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("perfy: the window failed: {e}");
-                // S-F13 (item 266): the Start menu starts this process without a console, so the line above is
-                // read by nobody; the box says it where someone can see it (`ui::start`).
-                if let Some(notice) = &e.notice
-                    && let Err(failed) = ui::start::show(notice)
-                {
-                    eprintln!("perfy: the message box failed: {failed}");
-                }
+                // S-F13 (item 266): the Start menu starts this process without a console, so the line on standard
+                // error is read by nobody; the box says it where someone can see it (`ui::start::report`).
+                ui::start::report(&e, &mut std::io::stderr(), ui::start::show);
                 ExitCode::FAILURE
             }
         };

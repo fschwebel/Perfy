@@ -312,52 +312,39 @@ pub fn run(options: UiOptions) -> Result<(), start::RunError> {
     let placement = startup_placement(
         prefs::PrefsStore::user_default().and_then(|store| store.load().1.window),
     );
-    // How far the window got (S-F13): eframe calls the application creator once the window, its OpenGL context and
-    // its painter have started.
-    let stage = std::cell::Cell::new(start::Stage::Renderer);
-    let reached = &stage;
-    let end = start::run_guarded(move || {
-        eframe::run_native(
-            TITLE,
-            native_options_at(placement.as_ref()),
-            Box::new(move |cc| {
-                start::creating(reached, || -> Result<Box<dyn eframe::App>, String> {
-                    // The fonts and the look (DEC-174, PG-09) are installed by the application's first frame
-                    // (`App::ui`).
-                    let ctx = cc.egui_ctx.clone();
-                    let feed = pipe_feed(endpoint.clone(), ctx.clone())?;
-                    let reconnector: Option<app::Reconnector> = if cfg!(debug_assertions) {
-                        Some(Box::new(move |e: source::pipe::Endpoint| {
-                            pipe_feed(e.clone(), ctx.clone()).unwrap_or_else(|_| {
-                                Box::new(source::session::InlineFeed::new(
-                                    source::pipe::PipeSource::new(e),
-                                ))
-                            })
-                        }))
-                    } else {
-                        None
-                    };
-                    Ok(Box::new(
-                        app::App::new(app::AppConfig {
-                            feed,
-                            clock: std::sync::Arc::new(SystemClock),
-                            zone: tz::TimeZone::system(),
-                            prefs_store: prefs::PrefsStore::user_default(),
-                            prefs: prefs::Prefs::default(),
-                            local: Box::new(local::SystemLocal::default()),
-                            endpoint: Some(endpoint),
-                            reconnector,
-                        })
-                        .with_window_placement(placement),
-                    ))
+    // How far the window got, and the box when it fails (S-F13): `start::run_window`.
+    start::run_window(
+        move |creator| eframe::run_native(TITLE, native_options_at(placement.as_ref()), creator),
+        move |cc| {
+            // The fonts and the look (DEC-174, PG-09) are installed by the application's first frame (`App::ui`).
+            let ctx = cc.egui_ctx.clone();
+            let feed = pipe_feed(endpoint.clone(), ctx.clone())?;
+            let reconnector: Option<app::Reconnector> = if cfg!(debug_assertions) {
+                Some(Box::new(move |e: source::pipe::Endpoint| {
+                    pipe_feed(e.clone(), ctx.clone()).unwrap_or_else(|_| {
+                        Box::new(source::session::InlineFeed::new(
+                            source::pipe::PipeSource::new(e),
+                        ))
+                    })
+                }))
+            } else {
+                None
+            };
+            Ok(Box::new(
+                app::App::new(app::AppConfig {
+                    feed,
+                    clock: std::sync::Arc::new(SystemClock),
+                    zone: tz::TimeZone::system(),
+                    prefs_store: prefs::PrefsStore::user_default(),
+                    prefs: prefs::Prefs::default(),
+                    local: Box::new(local::SystemLocal::default()),
+                    endpoint: Some(endpoint),
+                    reconnector,
                 })
-                .map_err(Into::into)
-            }),
-        )
-    });
-    start::outcome(
-        stage.get(),
-        end,
+                .with_window_placement(placement),
+            ))
+        },
+        start::Service::query,
         &perfy_model::sanitize::Redaction::from_env(None),
     )
 }

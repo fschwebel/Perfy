@@ -29,11 +29,14 @@ Status: v1, revised 2026-11-07
   of how a Perfy binary handles such a failure itself starts the binary with `CREATE_DEFAULT_ERROR_MODE`, which gives
   it Windows' default whatever started the gate, and kills it after a short limit (`perfy-broker`
   `tests/wksta_diag.rs`); a crate without `perfy-win` (the elevated tests) kills its child after a limit.
-- No test shows the window's message box (item 266, [ui.md](../design/ui.md) §1.3). `perfy.exe` shows one when
-  eframe cannot start the window or stops it, and waits until someone closes it. Its texts and the choice of a box are
-  tested as functions (`perfy` `ui::start::tests`), the window-station check in a process of its own (`perfy-win`
-  `dialog::tests`); `perfy_win::dialog::error_box` itself is called by no test. A test that starts the real window
-  (`perfy ui` without `--test-instance`) does so only into a refusal that comes before eframe (`tests/cli.rs`).
+- No test shows the window's message box where someone could see it (item 266, [ui.md](../design/ui.md) §1.3).
+  `perfy.exe` shows one when eframe cannot start the window or stops it, and waits until someone closes it. Its texts,
+  the run and the choice of a box are tested as functions with stand-ins for eframe's run and for the box (`perfy`
+  `ui::start::tests`), the window-station check in a process of its own (`perfy-win` `dialog::tests`).
+  `perfy_win::dialog::error_box` is called by one test only, on a thread moved to a desktop that the test creates and
+  nobody sees, where it must return without a box within 10 s; were its check broken, the box would wait on that
+  desktop and the test would fail at the limit. A test that starts the real window (`perfy ui` without
+  `--test-instance`) does so only into a refusal that comes before eframe (`tests/cli.rs`).
 - No test credentials exist in the design; any credential a test needs is generated randomly per run and never
   committed.
 
