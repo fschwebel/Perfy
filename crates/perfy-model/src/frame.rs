@@ -30,6 +30,10 @@ impl SampleFlags {
 
     const ALL_BITS: u8 = 0b0111_1111;
 
+    /// Every flag this build knows: [`SampleFlags::from_bits`] accepts exactly the combinations of these bits. A test
+    /// generator draws its flags under this mask, so that a flag added later is drawn too (BC-3428).
+    pub const ALL: SampleFlags = SampleFlags(Self::ALL_BITS);
+
     pub const fn bits(self) -> u8 {
         self.0
     }
@@ -200,6 +204,29 @@ mod tests {
             assert!(f.contains(SampleFlags::IMPLAUSIBLE));
         }
         assert_eq!(SampleFlags::from_bits(0x80), None);
+    }
+
+    /// BC-3428: `ALL` holds every named flag, and `from_bits` accepts a byte exactly when its bits are in `ALL`.
+    #[test]
+    fn all_holds_every_flag_and_bounds_what_from_bits_accepts() {
+        for flag in [
+            SampleFlags::RESET,
+            SampleFlags::CLAMPED,
+            SampleFlags::STALE,
+            SampleFlags::LATE,
+            SampleFlags::ESTIMATED,
+            SampleFlags::SOURCE_ERROR,
+            SampleFlags::IMPLAUSIBLE,
+        ] {
+            assert!(SampleFlags::ALL.contains(flag), "{flag:?}");
+        }
+        for bits in 0..=u8::MAX {
+            assert_eq!(
+                SampleFlags::from_bits(bits).is_some(),
+                bits & !SampleFlags::ALL.bits() == 0,
+                "{bits:#010b}"
+            );
+        }
     }
 
     #[test]

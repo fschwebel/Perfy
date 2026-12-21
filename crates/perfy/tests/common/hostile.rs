@@ -69,8 +69,10 @@ pub fn value(rng: &mut Rng) -> f64 {
     }
 }
 
+/// Any combination of the flags this build knows, a flag added later included (BC-3428).
 fn flags(rng: &mut Rng) -> SampleFlags {
-    SampleFlags::from_bits(rng.below(128) as u8).unwrap_or(SampleFlags::NONE)
+    SampleFlags::from_bits(rng.next_u64() as u8 & SampleFlags::ALL.bits())
+        .unwrap_or(SampleFlags::NONE)
 }
 
 /// `base` made hostile by `rng`: the share of series kept, renamed, re-united and corrupted differs from case to
@@ -110,10 +112,8 @@ pub fn trace(rng: &mut Rng, mut trace: Trace) -> Trace {
                 series.desc.key.entity = entity;
             }
         }
-        if rng.chance(0.1)
-            && let Some(unit) = Unit::from_code(1 + rng.below(14) as u8)
-        {
-            series.desc.unit = unit;
+        if rng.chance(0.1) {
+            series.desc.unit = Unit::all()[rng.below(Unit::all().len() as u64) as usize];
         }
     }
     for frame in &mut trace.frames {
@@ -252,8 +252,7 @@ pub fn inventory(rng: &mut Rng, at: Timestamp) -> perfy_wire::ui::InventorySnaps
 pub fn status(rng: &mut Rng) -> StatusReply {
     let sources = (0..rng.below(12))
         .filter_map(|i| {
-            let reason =
-                ReasonCode::from_code(1 + rng.below(ReasonCode::all().len() as u64) as u16)?;
+            let reason = ReasonCode::all()[rng.below(ReasonCode::all().len() as u64) as usize];
             let detail = text(rng);
             let status = match rng.below(4) {
                 0 => SourceStatus::Ok,
@@ -274,11 +273,7 @@ pub fn status(rng: &mut Rng) -> StatusReply {
         })
         .collect();
     StatusReply {
-        state: [
-            ServiceState::Starting,
-            ServiceState::Running,
-            ServiceState::Stopping,
-        ][rng.below(3) as usize],
+        state: ServiceState::ALL[rng.below(ServiceState::ALL.len() as u64) as usize],
         config_error: rng.chance(0.3),
         no_agent_in_session: rng.chance(0.5),
         sources,
@@ -314,16 +309,7 @@ fn hostile_item(rng: &mut perfy_testkit::Rng, item: &mut AdviceItem) {
     item.ceiling = rng.chance(0.3).then(|| line(rng));
     // Any state, so that every group of the Advice page gets items; a cause and episodes of any text (DEC-206).
     if rng.chance(0.5) {
-        const STATES: [ItemState; 7] = [
-            ItemState::Alert,
-            ItemState::Advised,
-            ItemState::EarlySignal,
-            ItemState::Watching,
-            ItemState::InsufficientEvidence,
-            ItemState::Ok,
-            ItemState::NotApplicable,
-        ];
-        item.state = STATES[rng.below(STATES.len() as u64) as usize];
+        item.state = ItemState::ALL[rng.below(ItemState::ALL.len() as u64) as usize];
     }
     for source in [EVIDENCE_CAUSE, EVIDENCE_WHEN] {
         if rng.chance(0.3) {
@@ -425,12 +411,7 @@ fn shares(rng: &mut perfy_testkit::Rng) -> Vec<perfy_wire::advice::Share> {
 }
 
 fn state(rng: &mut perfy_testkit::Rng) -> LabelState {
-    [
-        LabelState::Idle,
-        LabelState::Limited,
-        LabelState::Unconstrained,
-        LabelState::Capped,
-    ][rng.below(4) as usize]
+    LabelState::ALL[rng.below(LabelState::ALL.len() as u64) as usize]
 }
 
 /// A timeline reply with runs, episodes and sessions of any length, at any time, with absurd numbers and names.
@@ -481,11 +462,7 @@ pub fn timeline(rng: &mut perfy_testkit::Rng) -> TimelineReply {
     TimelineReply {
         from: moment(rng),
         to: moment(rng),
-        per: if rng.chance(0.5) {
-            TimelinePer::Second
-        } else {
-            TimelinePer::Minute
-        },
+        per: TimelinePer::ALL[rng.below(TimelinePer::ALL.len() as u64) as usize],
         workload: rng.chance(0.5).then(|| rng.below(256) as u8),
         runs,
         runs_left_out: count(rng) as u32,
@@ -493,10 +470,13 @@ pub fn timeline(rng: &mut perfy_testkit::Rng) -> TimelineReply {
         episodes_left_out: count(rng) as u32,
         sessions,
         sessions_left_out: count(rng) as u32,
+        // Any kind the wire carries: the changes, annotations and runs of a Timeline reply and the kinds only Sessions
+        // shows (BC-3428).
         events: (0..rng.below(8))
             .map(|_| perfy_wire::advice::EventLine {
                 at: moment(rng),
-                kind: perfy_wire::advice::EventKind::Change,
+                kind: perfy_wire::advice::EventKind::ALL
+                    [rng.below(perfy_wire::advice::EventKind::ALL.len() as u64) as usize],
                 text: line(rng),
             })
             .collect(),

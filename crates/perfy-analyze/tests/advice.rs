@@ -1772,8 +1772,9 @@ fn random_case(rng: &mut Rng) -> Case {
         let day_us = DAY * 1_000_000;
         let days = (0..rng.below(6))
             .map(|_| {
+                // Every kind of the list, whatever its length (BC-3428).
                 let kind = SystemEvent::ALL
-                    .get(usize::try_from(rng.below(7)).unwrap_or(0))
+                    .get(usize::try_from(rng.below(SystemEvent::ALL.len() as u64)).unwrap_or(0))
                     .copied()
                     .unwrap_or(SystemEvent::StopError);
                 let day =

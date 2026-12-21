@@ -3884,7 +3884,7 @@ fn the_helper_arguments_always_pass_the_helpers_check() {
         let mut at = Duration::ZERO;
         for _ in 0..rng.below(300) {
             at += Duration::from_secs(rng.below(4_000));
-            let field = FIELDS[usize::try_from(rng.below(16)).unwrap()];
+            let field = FIELDS[usize::try_from(rng.below(FIELDS.len() as u64)).unwrap()];
             match rng.below(8) {
                 0 => run.learner.forget(field),
                 1 => {

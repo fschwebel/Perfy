@@ -761,7 +761,10 @@ fn random_time(rng: &mut perfy_testkit::Rng, now: Timestamp, ahead: i64) -> Time
 /// Random valid settings read at `now`: any choice, a grace only with a kept choice longer than it, any valid
 /// times and SID.
 fn random_settings(rng: &mut perfy_testkit::Rng, now: Timestamp) -> Settings {
-    let pick = |rng: &mut perfy_testkit::Rng| Choice::all()[rng.below(6) as usize];
+    // Every choice, Keep everything too (BC-3428: a count of 6 left out the seventh choice).
+    let pick = |rng: &mut perfy_testkit::Rng| {
+        Choice::all()[rng.below(Choice::all().len() as u64) as usize]
+    };
     let retention = pick(rng);
     let kept = pick(rng);
     let longer = !policy_for(retention).keeps_at_least(&policy_for(kept));

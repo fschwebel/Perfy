@@ -178,8 +178,11 @@ mod tests {
             .into_iter()
             .map(|v| ChunkSample {
                 value: (!rng.chance(invalid_share)).then_some(v),
+                // Any combination of the flags this build knows, not none (BC-3428).
                 flags: if rng.chance(flag_share) {
-                    SampleFlags::from_bits(1 + rng.below(127) as u8).unwrap_or(SampleFlags::STALE)
+                    SampleFlags::from_bits(rng.next_u64() as u8 & SampleFlags::ALL.bits())
+                        .filter(|f| !f.is_empty())
+                        .unwrap_or(SampleFlags::STALE)
                 } else {
                     SampleFlags::NONE
                 },

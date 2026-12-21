@@ -502,15 +502,8 @@ fn the_page_filter_and_the_badge_count_the_same_items_on_the_fixtures() {
 
 #[test]
 fn the_page_filter_and_the_badge_count_the_same_items_on_random_results() {
-    const STATES: [ItemState; 7] = [
-        ItemState::Alert,
-        ItemState::Advised,
-        ItemState::Watching,
-        ItemState::Ok,
-        ItemState::NotApplicable,
-        ItemState::InsufficientEvidence,
-        ItemState::EarlySignal,
-    ];
+    // Every state of the wire, a state added later included (BC-3428).
+    const STATES: &[ItemState] = ItemState::ALL;
     perfy_testkit::check("advice filter and badge agree", 30, |rng, case| {
         let mut reply = docs::advice();
         for item in reply

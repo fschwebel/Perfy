@@ -273,8 +273,10 @@ mod tests {
             let n = rng.below(300) as usize;
             let flags: Vec<SampleFlags> = (0..n)
                 .map(|_| {
+                    // Any combination of the flags this build knows, not none (BC-3428).
                     if rng.chance(0.1) {
-                        SampleFlags::from_bits(1 + rng.below(127) as u8)
+                        SampleFlags::from_bits(rng.next_u64() as u8 & SampleFlags::ALL.bits())
+                            .filter(|f| !f.is_empty())
                             .unwrap_or(SampleFlags::RESET)
                     } else {
                         SampleFlags::NONE

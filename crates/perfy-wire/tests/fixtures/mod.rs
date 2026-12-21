@@ -222,7 +222,9 @@ pub fn group_frame(rng: &mut Rng) -> GroupFrame {
     let samples = sorted_ids(rng, perfy_wire::model::MAX_FRAME_SAMPLES)
         .into_iter()
         .map(|id| {
-            let flags = SampleFlags::from_bits(rng.below(64) as u8).expect("known bits");
+            // Any combination of the flags this build knows (BC-3428: a count of 64 drew no IMPLAUSIBLE).
+            let flags = SampleFlags::from_bits(rng.next_u64() as u8 & SampleFlags::ALL.bits())
+                .expect("known bits");
             let value = rng.chance(0.8).then(|| f64v(rng));
             (id, Sample { value, flags })
         })

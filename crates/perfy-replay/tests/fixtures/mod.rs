@@ -603,7 +603,11 @@ pub fn trace(rng: &mut Rng) -> Trace {
             let mut samples = Vec::new();
             for s in header.series.iter().filter(|s| s.group == g.id) {
                 if rng.chance(0.7) {
-                    let flags = SampleFlags::from_bits(rng.below(64) as u8).expect("known bits");
+                    // Any combination of the flags this build knows (BC-3428: a count of 64 drew no
+                    // IMPLAUSIBLE).
+                    let flags =
+                        SampleFlags::from_bits(rng.next_u64() as u8 & SampleFlags::ALL.bits())
+                            .expect("known bits");
                     samples.push((
                         s.id,
                         Sample {

@@ -833,7 +833,7 @@ mod tests {
                 pawnio: gen_mode(rng),
             },
             log: LogSettings {
-                level: LogLevel::ALL[rng.below(4) as usize],
+                level: LogLevel::ALL[rng.below(LogLevel::ALL.len() as u64) as usize],
             },
             analytics: gen_analytics(rng),
         }

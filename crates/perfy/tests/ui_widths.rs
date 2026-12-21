@@ -29,18 +29,9 @@ use perfy::ui::source::trace::TraceSource;
 use perfy_model::time::{ManualClock, Timestamp};
 use std::sync::Arc;
 
-/// Pages of the sweep.
-const PAGES: [Page; 9] = [
-    Page::Now,
-    Page::History,
-    Page::Timeline,
-    Page::Compare,
-    Page::Components,
-    Page::Advice,
-    Page::About,
-    Page::Learn,
-    Page::Settings,
-];
+/// Pages of the sweep: every page of the side bar, taken from `Page::ALL` so that a page added later is swept too
+/// (BC-3428: the list written here by hand had no Sessions page).
+const PAGES: [Page; Page::ALL.len()] = Page::ALL;
 
 /// Window height of the sweep, in points.
 const HEIGHT: f32 = 900.0;

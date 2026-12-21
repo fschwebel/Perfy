@@ -495,7 +495,8 @@ mod tests {
                 overhead: f(),
                 recording_share: f(),
             };
-            let choice = Choice::all()[usize::try_from(rng.below(7)).unwrap()];
+            let choice =
+                Choice::all()[usize::try_from(rng.below(Choice::all().len() as u64)).unwrap()];
             let _ = estimate(&p, choice);
             let _ = size_after(&p, choice, i64::from_ne_bytes(rng.next_u64().to_ne_bytes()));
             Ok(())

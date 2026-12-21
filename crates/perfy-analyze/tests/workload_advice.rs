@@ -13,9 +13,9 @@
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
     AiPlacement, CappedFps, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameHeadroom,
-    GameSeconds, GameVram, Media, Overlaps, Peaks, Phase, PowerSplit, ResourceRef, SessionReadings,
-    SessionSummary, ShownOn, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs,
-    WorkloadTelemetry, evaluate,
+    GameSeconds, GameVram, Media, Minimum, Overlaps, Peaks, Phase, PowerSplit, ResourceRef,
+    SessionReadings, SessionSummary, ShownOn, TelemetryItem, Unchecked, WorkloadAdvice,
+    WorkloadInputs, WorkloadTelemetry, evaluate,
 };
 use perfy_analyze::advice::{Advice, Inputs, NO_STEP_NOTE, PlatformFacts, Source, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
@@ -826,9 +826,16 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
     // Item 402 (TC-A2): half the cases spend 3 to 7 days in a row on one workload with rules, the memory, the VRAM or
     // the GPU limiting half of each day, so that the evidence minimum and the recurrence are met and the RAM, VRAM
     // and GPU purchases are sized.
+    // The workloads with rules are those with an evidence minimum, and the others are drawn from the whole list
+    // (BC-3428: a count of 7 left out the last workload once RENDER made eight).
+    let ruled: Vec<Workload> = Workload::all()
+        .iter()
+        .copied()
+        .filter(|w| Minimum::of(*w).is_some())
+        .collect();
     let focus = rng.chance(0.5).then(|| {
         let k = [ResourceKind::Mem, ResourceKind::Vram, ResourceKind::Gpu][rng.below(3) as usize];
-        (Workload::all()[rng.below(5) as usize], r(k, "x"))
+        (ruled[rng.below(ruled.len() as u64) as usize], r(k, "x"))
     });
     let count = if focus.is_some() {
         3 + rng.below(5)
@@ -836,9 +843,10 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         rng.below(12)
     };
     for n in 0..count {
-        let w = focus
-            .as_ref()
-            .map_or_else(|| Workload::all()[rng.below(7) as usize], |f| f.0);
+        let w = focus.as_ref().map_or_else(
+            || Workload::all()[rng.below(Workload::all().len() as u64) as usize],
+            |f| f.0,
+        );
         let seconds = rng.below(4 * 3600) + 1;
         let at = if focus.is_some() {
             n as i64

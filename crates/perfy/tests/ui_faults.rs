@@ -21,19 +21,9 @@ use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The pages the window builds, in side-bar order.
-const PAGES: [Page; 10] = [
-    Page::Now,
-    Page::History,
-    Page::Timeline,
-    Page::Sessions,
-    Page::Compare,
-    Page::Components,
-    Page::Advice,
-    Page::About,
-    Page::Learn,
-    Page::Settings,
-];
+/// The pages the window builds, in side-bar order: taken from `Page::ALL`, so that a page added later is drawn too
+/// (BC-3428).
+const PAGES: [Page; Page::ALL.len()] = Page::ALL;
 
 /// Draws every page but Advice, which panics.
 fn advice_panics(ui: &mut egui::Ui, app: &mut App, page: Page) {
@@ -241,9 +231,11 @@ fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Resu
     // DEC-144: the estimated power reads the hostile CPU and graphics card series on Now, History and Sessions.
     if rng.chance(0.7) {
         use perfy::ui::prefs::{PowerSetting, PsuChoice};
+        use perfy_model::power::Certification;
         h.state_mut().set_power_setting(PowerSetting {
             psu: PsuChoice::Certified {
-                certification: perfy_model::power::Certification::ALL[rng.below(11) as usize],
+                certification: Certification::ALL
+                    [rng.below(Certification::ALL.len() as u64) as usize],
                 rated_w: 1000,
             },
             price_per_kwh: Some(hostile::value(rng)).filter(|v| v.is_finite() && *v >= 0.0),
