@@ -311,13 +311,25 @@ Rules per tier:
   `std::time::Instant` and report the median and p95 (for example `crates/perfy-store/src/bench_tests.rs`); the
   harness is per test, not a `perfy-testkit` module. Results that gate a decision are recorded with the method,
   conditions and sample count ([report-style.md](report-style.md#4-evidence-dates-and-numbers)).
-- **Stores written by tests**: a test that writes a store to check what it holds, not its durability, commits
-  without a flush (BC-3334): `no_flush` sets `synchronous=OFF` on its writer's connection (perfy-store
-  `retention_tests.rs` and `stats.rs`, perfy-collector `analytics::tests`). With the store's flush at each commit
-  (`synchronous=FULL`), such a test mostly waits for the disk, longer while other builds and tests write to it
-  (BC-87); the rows and what a reader sees are the same. The daily job's crash matrix and the kill harness (section
-  6) keep `FULL`, as shipped, and so does the console host's own connection in the replays of
-  `analytics::tests::replay`.
+- **Stores written by tests**: a test that writes a store to check what it holds, not its durability, should commit
+  without a flush (BC-3334): `no_flush` sets `synchronous=OFF` on its writer's connection. With the flush of each
+  commit that `db::open` sets (`synchronous=FULL`), such a test mostly waits for the disk, longer while other builds
+  and tests write to it (BC-87); the rows and what a reader sees are the same. On 2026-12-21, writers without a flush
+  are made in perfy-store `retention_tests.rs`, `stats.rs` and two benchmarks of `bench_tests.rs`, and in
+  perfy-collector `advice_cmd::tests`, `advice_cmd::checks_tests` and `workload_cmd::tests` (item 523, with
+  `analytics::tests::no_flush`); `rg -n "no_flush|\"synchronous\", \"OFF\"" crates` finds each of them. The other
+  test writers still flush (BC-3334, open; its entry lists them), among them:
+  - the perfy-store tests built on `testutil::fixture` without a `no_flush` call, the two oracle tests included
+    (`query::tests::raw_queries_equal_the_m4_oracle`,
+    `jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing`): they check
+    content, not durability, and are not moved yet, hence their 300 s hang limit (section 3);
+  - the console host's own connection, as in the replays of `analytics::tests::replay`: opening it without flushes
+    needs a collector setting (item 523, open).
+
+  The daily job's crash matrix and the kill harness (section 6) keep `FULL`, as shipped. `testutil::fixture` also
+  makes the store of the crash matrix's template (`sealed_fixture`) and the writer of the kill harness's child
+  (`recovery_child`), so a writer without flushes is opt-in per test (`no_flush` after the writer is made), not a
+  default of `fixture`.
 - **Clock and locale**: a manual clock (`perfy_model::time::ManualClock`) and explicit `FormatProfile` values; tests
   never sleep to wait for time to pass.
 - **Runtime test providers**: scheduler and watchdog tests may use purpose-built providers that hang, panic or run
