@@ -549,8 +549,13 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   runtime. The writer refuses ticks at or before its last one, so the host refuses a data directory holding data at
   or after the trace start (use a fresh one per replay). The host stops when the trace is played ("replay
   finished") and prints the frames replayed and skipped; with `--pipe` it keeps serving the pipe (the replayed store
-  and the live ring's backlog) until stopped, for UI and pipe tests (M2a.46). A corrupt trace is an exit code 1
-  after the frames before the bad record.
+  and the live ring's backlog) until stopped, for UI and pipe tests (M2a.46), and the online classifier's input ends
+  with the trace's last second of the 1 s group, whatever id the trace gives that group (item 332): the last labels
+  reach the live ring, and the analytics thread then has the writer commit them with the episodes and session they
+  end, so that the pipe's store requests (Timeline, Sessions) show them while the pipe is served: the writer commits
+  a stage row once 5 s of ticks are pending and no tick follows, so at maximum speed (no maintenance after the
+  start) they would otherwise wait for the stop. A corrupt trace is an exit code 1 after the frames before the bad
+  record.
 - Recording (M2a.44): `--record <trace> [--record-max-mb <n>]` also writes the assembled frames (f64 values, before
   the store's quantisation) and their process rows to a new trace file (origin recorded, note `recorded by
   perfy-collector <version>, source <source>`), so that a real run can be replayed. The header holds the groups and

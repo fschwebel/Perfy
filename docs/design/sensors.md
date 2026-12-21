@@ -2146,8 +2146,11 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   group's trace series that pass the metric catalogue check (`metrics::check`), the others are left out with a
   note; `sample()` takes the frame of its group at the context's tick from a shared `ReplayFeed` and writes its
   values, flags and process rows. Trace series ids are local to the trace: registration maps each series key to
-  the store's id. The feed reads only as far as the latest tick asked for and keeps at most 256 frames per group;
-  a tick without a frame emits no frame; frames the lane skipped are dropped and counted. `drive_at_max_speed`
+  the store's id. Trace group ids are local too: a trace group plays in the collector group of its period, and
+  `Replay::last_played` names the last frame played in a collector group across its trace groups (item 332: the
+  console host ends the online classifier's input there). The feed reads only as far as the latest tick asked for
+  and keeps at most 256 frames per group; a tick without a frame emits no frame; frames the lane skipped are
+  dropped and counted. `drive_at_max_speed`
   moves a `ManualTicker` from one trace tick to the next once the lanes are idle, so a replay is deterministic:
   the same frames and process rows as the trace, no LATE flag, no skipped tick (test
   `replay_through_the_runtime_gives_back_the_trace`). During such a replay the writer thread runs its maintenance

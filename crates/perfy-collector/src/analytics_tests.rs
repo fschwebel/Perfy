@@ -1101,6 +1101,200 @@ fn the_ended_listener_hears_each_stored_session_and_episode() {
     assert_eq!(h.counters().errors.load(Ordering::Relaxed), 0);
 }
 
+/// Names `last` as the second that ends the classifier's input, as the console host does, and hands it over until
+/// the classifier's queue takes it (the harness feeds seconds faster than the classifier takes them).
+fn end_input_after(h: &mut Harness, last: i64) {
+    let mut tap = h.online().end_tap();
+    tap.name(Timestamp::from_secs(T0 + last));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while tap.poll() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the classifier's queue stayed full"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The seconds of the label frames in the live ring, as offsets from `T0`.
+fn ring_label_seconds(ring: &crate::ipc::ring::LiveRing) -> Vec<i64> {
+    ring.read_from(0, usize::MAX)
+        .frames
+        .iter()
+        .map(|(_, f)| f.as_ref())
+        .filter(|f| f.group == LABEL_GROUP.id)
+        .map(|f| f.tick.micros() / 1_000_000 - T0)
+        .collect()
+}
+
+/// Item 332 (BC-3416): a replay host that serves its pipe after the trace is played names the trace's last second
+/// as the end of the classifier's input; once the classifier has taken it, the two seconds waiting for their
+/// look-ahead get their labels, and the BUILD session and its CPU_ALL episode end, while the classifier runs on
+/// (without the end, all of them wait for the stop).
+#[test]
+fn the_end_of_the_input_labels_the_last_seconds_while_the_classifier_runs() {
+    let heard: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+    let seen = Arc::clone(&heard);
+    let listener: EndedListener = Arc::new(move |what| {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    });
+    let mut h = Harness::hearing("analytics-end", listener);
+    let n = 120;
+    for t in 0..n {
+        h.feed(&second(t, 60));
+    }
+    end_input_after(&mut h, n - 1);
+    let ended = |ring: &crate::ipc::ring::LiveRing| {
+        let heard = heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (ring_label_seconds(ring), heard)
+    };
+    let expected = (
+        (0..n).collect::<Vec<i64>>(),
+        vec!["session ended", "episode ended"],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut seen = ended(&h.ring);
+    while seen != expected && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        seen = ended(&h.ring);
+    }
+    assert_eq!(
+        seen, expected,
+        "a label per second, the session and episode ended"
+    );
+    h.stop();
+}
+
+/// The labels, episodes and sessions the store has committed for the first `n` seconds.
+fn stored_run(
+    h: &Harness,
+    n: i64,
+) -> (
+    Vec<StoredLabel>,
+    Vec<perfy_store::labels::EpisodeRow>,
+    Vec<perfy_store::labels::SessionRow>,
+) {
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + n));
+    (
+        stored_labels(&view, from, to),
+        view.episodes(from, to).expect("episodes").rows,
+        view.sessions(from, to).expect("sessions").rows,
+    )
+}
+
+/// Item 332 (BC-3416): the end of the input stores what the stop alone stores, whenever the host names it: before the
+/// classifier has taken the last second (the replay's last frames still on their way through the sink), after it,
+/// or at a second that never comes (the input then ends at the stop). An end applied when it arrives would label
+/// seconds 116 and 117 without their look-ahead and end the BUILD session and its CPU_ALL episode at second 118.
+#[test]
+fn the_end_of_the_input_stores_what_the_stop_alone_stores() {
+    let n = 120;
+    // `end`: the seconds fed before the end is named, and the second it names.
+    let run = |name: &str, end: Option<(i64, i64)>| {
+        let mut h = Harness::new(name, true);
+        for t in 0..n {
+            if let Some((fed, last)) = end
+                && fed == t
+            {
+                end_input_after(&mut h, last);
+            }
+            h.feed(&second(t, 60));
+        }
+        if let Some((fed, last)) = end
+            && fed == n
+        {
+            end_input_after(&mut h, last);
+        }
+        h.stop();
+        stored_run(&h, n)
+    };
+    let alone = run("analytics-end-alone", None);
+    assert_eq!(
+        (alone.0.len(), alone.1.len(), alone.2.len()),
+        (120, 1, 1),
+        "the fixture: a label per second, one episode, one session"
+    );
+    for (name, fed, last) in [
+        ("analytics-end-before", n - 2, n - 1),
+        ("analytics-end-after", n, n - 1),
+        ("analytics-end-never", n, n + 5),
+    ] {
+        assert_eq!(run(name, Some((fed, last))), alone, "{name}");
+    }
+}
+
+/// Item 332 (BC-3416): after the end of the input, the writer commits what the end wrote while the classifier runs
+/// on: the store has a label for every second, the BUILD session and its CPU_ALL episode before the stop (the pipe's
+/// Timeline and Sessions requests read the store). Without the commit, the last seconds' labels, the session and the
+/// episode wait for the stop: the writer commits a stage row once 5 s of ticks are pending, and none follow.
+#[test]
+fn the_end_of_the_input_is_committed_while_the_classifier_runs() {
+    let mut h = Harness::new("analytics-end-commit", true);
+    let n = 120;
+    for t in 0..n {
+        h.feed(&second(t, 60));
+    }
+    end_input_after(&mut h, n - 1);
+    let counts = |h: &Harness| {
+        let (labels, episodes, sessions) = stored_run(h, n);
+        (labels.len(), episodes.len(), sessions.len())
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut stored = counts(&h);
+    while stored != (120, 1, 1) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        stored = counts(&h);
+    }
+    assert_eq!(
+        stored,
+        (120, 1, 1),
+        "a label per second, one episode, one session"
+    );
+    h.stop();
+}
+
+/// Item 332 (BC-3416): the host never waits for the classifier: a named end that finds the classifier's queue full is
+/// kept, and a later poll hands it over, once, when the queue has room (the host polls at every turn of its loop); a
+/// classifier that has ended takes it as done.
+#[test]
+fn a_named_end_waits_for_room_in_the_classifiers_queue() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut tap = EndTap {
+        tx: tx.clone(),
+        named: None,
+    };
+    tx.send(Msg::Stop).expect("room for one message");
+    let at = Timestamp::from_secs(T0);
+    tap.name(at);
+    // The queue is full; then the classifier takes the message ahead of the end.
+    let mut waiting = vec![tap.poll()];
+    let _ = rx.recv();
+    waiting.push(tap.poll());
+    waiting.push(tap.poll());
+    let handed: Vec<Timestamp> = rx
+        .try_iter()
+        .filter_map(|m| match m {
+            Msg::EndAfter(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    // A classifier that has ended.
+    tap.name(at);
+    drop(rx);
+    waiting.push(tap.poll());
+    assert_eq!(
+        (waiting, handed),
+        (vec![true, false, false, false], vec![at]),
+        "kept while the queue is full, handed over once, taken as done by a classifier that has ended"
+    );
+}
+
 /// The fact keys the inventory writes are the keys the mapper reads.
 #[test]
 fn the_inventory_writes_the_facts_the_mapper_reads() {

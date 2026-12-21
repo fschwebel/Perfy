@@ -604,11 +604,11 @@ c) **Smoothing and hysteresis** (DEC-224, item 322). S̃(t) = median of the raw 
    attribution and episode runs are computed once its look-ahead is there, in input order
    (`Classifier::push`). The end of a run settles the seconds still waiting with the samples that exist (the
    median of t − 2 … the last second): a gap, an unjudged second that is not a short stall, a restart of the
-   classifier (new facts, a new configuration or layout) and the collector's stop (`Classifier::flush`,
-   `LabelEngine::finish`). The online classifier therefore writes each label about 2 s after its second, which
-   shows the same moment as the trailing median did; the window's live label is stale only after 5 s
-   (`LABEL_STALE_US`), and a replay served after its end keeps its last two seconds unlabelled until the host
-   stops.
+   classifier (new facts, a new configuration or layout), the collector's stop and, when the console host serves its
+   pipe after a replay, the trace's last second of the 1 s group (`Classifier::flush`, `LabelEngine::finish`;
+   item 332, `analytics::EndTap`). The online classifier therefore writes each label about 2 s after its second,
+   which shows the same moment as the trailing median did; the window's live label is stale only after 5 s
+   (`LABEL_STALE_US`).
 
 d) **Episodes.** Bounds = the surrounding run of raw S ≥ .4. Shorter than 10 s → counted as a transient, not an
    episode. Same resource with a gap ≤ 15 s → merged. ≥ 60 s → sustained [MS]. Only runs during which the resource
@@ -728,7 +728,8 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
   session holds the ACTIVE seconds of its workload; a gap (IDLE seconds, unlabelled seconds) of at most 60 s
   continues it, a longer gap ends it at its last second, and a second of another workload ends it at once
   (sessions never overlap); sessions with fewer than 60 seconds of their workload are not stored; an open
-  session, like an open episode, ends when the collector stops. Summary: seconds of the workload, seconds per
+  session, like an open episode, ends when the collector stops, or at a replay's last second when the console host
+  serves its pipe on (item 332). Summary: seconds of the workload, seconds per
   state, seconds per dominant resource (the limiter shares), the highest S̃ per resource, the mean S̃ per resource
   over its ON seconds with their count (DEC-99 item 5, summary version 2), the images with at
   least 5 % of the session's CPU time (top 8, the "other" bucket in the total), and for GAME the median and 1st
@@ -746,8 +747,10 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
   tags, confidence, workload, classifier version, top images) and `workload_session` (workload, start, end,
   seconds, version, summary blob), written by the analytics thread through the writer thread and committed with
   the next stage row (a crash loses at most the rows of the last stage interval, which the restarted classifier
-  could not finish anyway), or before a seal that stores their ticks (BC-2500); kept forever. The kill harness
-  checks that the stored rows are exactly those queued before the committed frames.
+  could not finish anyway), or before a seal that stores their ticks (BC-2500), or, at the end of the input that a
+  replay host names, by a flush that the analytics thread queues after the end's records (item 332: no tick follows,
+  so no stage row would); kept forever. The kill harness checks that the stored rows are exactly those queued before
+  the committed frames.
 - Label rollups (L1 = 60 s, L2 = 3600 s): seconds per state × dominant × workload; ON-seconds per resource; seconds per
   tag; mean confidence; classifier version; since D-17 (item 391, blob version 2) the seconds of two overlaps that
   the other counts cannot give, each a tag and a resource role in the same second: `air_link` with a network

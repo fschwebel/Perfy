@@ -28,7 +28,9 @@
 //! maximum speed the writer thread runs its maintenance at start only (BC-2890, [`store_thread::Cadence::AtStart`]),
 //! so that the replay stores the same data however long it takes. With
 //! `--pipe` as well, the host keeps serving the pipe after the replay (the store and the live ring's backlog of
-//! the replayed frames) until it is stopped or `--duration-s` ends.
+//! the replayed frames) until it is stopped or `--duration-s` ends; the online classifier's input then ends with
+//! the trace's last second of the 1 s group, as at a stop (item 332: the last seconds are labelled, and the writer
+//! commits them with the episodes and session they end, while the pipe is served).
 //!
 //! The online classifier ([`crate::analytics`], analytics.md §8) runs with the native source (console host and
 //! service) and with replays, so a replayed trace exercises the online path; not with the synthetic source.
@@ -643,6 +645,7 @@ pub fn run_with(
     let runtime::Started {
         runtime: rt,
         inventory: inventory_trigger,
+        mut classifier_end,
     } = match runtime::start(
         registration,
         store.sender(),
@@ -805,6 +808,22 @@ pub fn run_with(
                 "replay finished: the pipe is served until the host is stopped",
             );
             replay_served = true;
+            // Item 332: no second follows the trace's last one, so the classifier's input ends there, as at a stop:
+            // the last seconds are labelled, the open episodes and session end, and the writer commits them, while
+            // the pipe is served.
+            if let (Some(end), Some(last)) = (
+                classifier_end.as_mut(),
+                replay
+                    .as_ref()
+                    .and_then(|r| r.last_tick(crate::analytics::ANALYSED_GROUP)),
+            ) {
+                end.name(last);
+            }
+        }
+        // Item 332: the classifier's queue takes the named end after the seconds queued before it; a full queue takes
+        // it at a later turn (`EndTap::poll` keeps it), so that the host never waits for the classifier.
+        if let Some(end) = classifier_end.as_mut() {
+            end.poll();
         }
         // AGENTS.md §15: a host that can no longer sample or store exits with an error, so that the service
         // manager restarts it (its failure actions; sensors.md §14); after repeated exits for the same cause

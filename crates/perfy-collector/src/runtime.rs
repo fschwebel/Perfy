@@ -429,6 +429,9 @@ pub struct Started {
     /// Requests an inventory snapshot; `None` without the inventory thread. The host requests one at its `Resume`
     /// command, the way the service learns of a resume (item 462: the service took no snapshot at a resume).
     pub inventory: Option<InventoryTrigger>,
+    /// Ends the online classifier's input; `None` without the classifier. A replay host that serves its pipe after
+    /// the trace is played names the trace's last second (item 332).
+    pub classifier_end: Option<crate::analytics::EndTap>,
 }
 
 /// Starts the runtime with the default limits. With [`Timebase::Live`], on the QPC clock, fed with the
@@ -470,6 +473,7 @@ pub fn start(
         .map(|p| Online::start(p, sink.clone(), ring.clone(), Arc::clone(log), lossless))
         .transpose()?;
     let facts_tap = online.as_ref().map(Online::facts_tap);
+    let classifier_end = online.as_ref().map(Online::end_tap);
     let (clock, ticker, live): (Arc<dyn Clock>, Arc<dyn Ticker>, bool) = match timebase {
         Timebase::Live => {
             let clock: Arc<dyn Clock> = Arc::new(QpcClock::new());
@@ -551,6 +555,7 @@ pub fn start(
         return Ok(Started {
             runtime: handle,
             inventory: trigger,
+            classifier_end,
         });
     }
     let events = handle.events();
@@ -603,6 +608,7 @@ pub fn start(
     Ok(Started {
         runtime: handle,
         inventory: trigger,
+        classifier_end,
     })
 }
 

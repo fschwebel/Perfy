@@ -62,6 +62,8 @@ struct FeedState {
     error: Option<String>,
     /// One queue per replayed group.
     queues: BTreeMap<GroupId, VecDeque<TraceEntry>>,
+    /// The tick of the last frame handed to each replayed group's provider (one entry per group at most).
+    last_taken: BTreeMap<GroupId, Timestamp>,
     stats: FeedStats,
 }
 
@@ -144,6 +146,7 @@ impl ReplayFeed {
         s.pull_through(tick);
         let FeedState {
             queues,
+            last_taken,
             stats,
             error,
             ..
@@ -158,6 +161,7 @@ impl ReplayFeed {
                 if entry.processes.is_some() {
                     stats.sections_replayed = stats.sections_replayed.saturating_add(1);
                 }
+                last_taken.insert(group, entry.frame.tick);
                 return Ok(Some(entry));
             }
             if queue.is_empty()
@@ -184,6 +188,13 @@ impl ReplayFeed {
                 stats.frames_skipped = stats.frames_skipped.saturating_add(1);
             }
         }
+    }
+
+    /// The tick of the last frame of the trace group `group` handed to its provider: once the feed is
+    /// [`ReplayFeed::finished`], the last frame of the group that the replay plays (`None` when it played none).
+    /// `group` is the trace's own id; [`Replay::last_played`] answers for a collector group.
+    pub fn last_taken(&self, group: GroupId) -> Option<Timestamp> {
+        self.lock().last_taken.get(&group).copied()
     }
 
     /// Whether every frame was read and taken or dropped (or the trace failed).
@@ -329,6 +340,7 @@ impl Replay {
                 end: false,
                 error: None,
                 queues,
+                last_taken: BTreeMap::new(),
                 stats: FeedStats::default(),
             }),
         });
@@ -357,6 +369,20 @@ impl Replay {
             notes,
             first_tick,
         })
+    }
+
+    /// The tick of the last frame handed to the providers that play in the collector group `group`
+    /// ([`crate::groups`]); `None` when none was handed. A trace numbers its groups as it likes (its ids are local
+    /// to it, as its series ids are), and each trace group plays in the collector group of its period
+    /// ([`Replay::open`]): this is the latest [`ReplayFeed::last_taken`] over the trace groups of that period (item
+    /// 332: the trace's last second of the 1 s group, whatever its trace id, and with two 1 s groups the later end).
+    pub fn last_played(&self, group: GroupId) -> Option<Timestamp> {
+        self.header
+            .groups
+            .iter()
+            .filter(|g| group_for_period(g.grid.period_micros()).is_some_and(|s| s.id == group))
+            .filter_map(|g| self.feed.last_taken(g.id))
+            .max()
     }
 }
 

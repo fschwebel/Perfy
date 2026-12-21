@@ -26,6 +26,7 @@ use crate::runtime::Timebase;
 use perfy_collect::provider::Provider;
 use perfy_collect::providers::replay::{Drive, FeedStats, Replay, drive_at_max_speed};
 use perfy_collect::schedule::{ManualTicker, QpcClock, SystemTicker, Ticker};
+use perfy_model::frame::GroupId;
 use perfy_model::time::{Clock, ManualClock, QpcInstant, Timestamp, qpc_micros_between};
 use std::io::BufReader;
 use std::path::Path;
@@ -242,6 +243,18 @@ impl ReplayHost {
         Ok(())
     }
 
+    /// The tick of the last frame that the replay played in the collector group `group`, whatever ids the trace
+    /// gives its groups ([`Replay::last_played`]), once every frame of the trace was played or dropped (item 332: the
+    /// online classifier's input ends with the 1 s group's); `None` before then (a drive that gave up on lanes that
+    /// did not finish a tick leaves frames unplayed), and when it played none in the group.
+    pub fn last_tick(&self, group: GroupId) -> Option<Timestamp> {
+        if self.replay.feed.finished() {
+            self.replay.last_played(group)
+        } else {
+            None
+        }
+    }
+
     /// Whether the trace is played (at maximum speed: the driver returned).
     pub fn done(&self) -> bool {
         match (&self.driver, self.speed) {
@@ -297,5 +310,43 @@ mod tests {
         assert!(moved > t0, "{moved:?}");
         clock.start();
         assert!(clock.now_utc() >= moved, "a second start changes nothing");
+    }
+
+    /// Item 332: the last second of the 1 s group that the replay played is named only once every frame of the
+    /// trace was played or dropped, so that a drive that gave up early leaves the classifier's input to the stop.
+    #[test]
+    fn the_last_second_played_is_named_once_the_trace_is_played() {
+        let dir = perfy_testkit::TestDir::new("replay-last-tick");
+        let inputs: Vec<_> = (0..5)
+            .map(|t| crate::analytics::tests::second(t, 0))
+            .collect();
+        let trace = crate::analytics::tests::write_trace(&dir, &inputs);
+        let host = open(&ReplayArgs {
+            trace,
+            speed: ReplaySpeed::Max,
+        })
+        .expect("the trace opens");
+        // `last_tick` takes the collector's group; the feed takes the trace's own id of its single (1 s) group.
+        let group = crate::analytics::ANALYSED_GROUP;
+        let trace_group = host.replay.header.groups.first().expect("a group").id;
+        let play = |t: Timestamp| {
+            host.replay
+                .feed
+                .take(trace_group, t)
+                .expect("the trace reads")
+                .expect("a frame at the tick")
+        };
+        let mut named = vec![host.last_tick(group)];
+        for input in &inputs[..4] {
+            let _ = play(input.t);
+        }
+        named.push(host.last_tick(group));
+        let _ = play(inputs[4].t);
+        named.push(host.last_tick(group));
+        assert_eq!(
+            named,
+            [None, None, Some(inputs[4].t)],
+            "nothing played, the last frame not played yet, the trace played"
+        );
     }
 }

@@ -1,13 +1,14 @@
 //! testing.md §5 and §7: the committed, scrubbed native trace `tests/fixtures/traces/` [`TRACE`] replayed through
 //! the console host at maximum speed: the `query` outputs match their golden files, and the pipe server serves
 //! exactly the trace's frames (in-process client) and the golden `client subscribe` listing, with the online
-//! classifier's label frames between them (BC-310).
+//! classifier's label frames between them (BC-310). Item 332: while the host serves the pipe after the replay, the
+//! last label is the trace's last second, whatever ids the trace gives its groups, and the store already holds it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use perfy_ipc::client::{Client, ExpectedOwner, ServerCheck, ServerPid};
 use perfy_ipc::name::test_name;
-use perfy_model::frame::GroupFrame;
+use perfy_model::frame::{GroupFrame, GroupId};
 use perfy_model::identity::{SeriesId, SeriesKey};
 use perfy_replay::trace::Trace;
 use perfy_testkit::TestDir;
@@ -137,14 +138,19 @@ struct Host {
 
 impl Host {
     fn start() -> Host {
-        let dir = TestDir::new("collector-replay-pipe");
+        Host::replaying(&trace_path(), TestDir::new("collector-replay-pipe"))
+    }
+
+    /// A console host replaying `trace` at maximum speed into a data directory in `dir`, with a pipe; returns once
+    /// the replay finished (the host then serves the pipe until it is stopped).
+    fn replaying(trace: &Path, dir: TestDir) -> Host {
         let name = test_name();
         let mut child = exe()
             .arg("--console")
             .arg("--data-dir")
             .arg(dir.join("data"))
             .args(["--pipe", &name, "--source"])
-            .arg(format!("replay:{}", trace_path().display()))
+            .arg(format!("replay:{}", trace.display()))
             .args(["--replay-speed", "max", "--interval-s", "3600"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -166,6 +172,15 @@ impl Host {
         };
         host.expect_line("replay finished: the pipe is served until the host is stopped");
         host
+    }
+
+    /// A client of the host's pipe.
+    fn connect(&self, kind: ClientKind) -> Client {
+        let check = ServerCheck {
+            owner: ExpectedOwner::CurrentUser,
+            pid: ServerPid::Is(self.child.id()),
+        };
+        Client::connect(&self.name, &check, kind, WAIT).expect("client")
     }
 
     fn expect_line(&self, text: &str) {
@@ -221,38 +236,21 @@ fn keyed(f: &GroupFrame, key: impl Fn(SeriesId) -> SeriesKey) -> String {
 /// The stored group of the online classifier's label frames (`perfy_collect::groups::LABEL_GROUP`).
 const LABEL_GROUP: u16 = 10;
 
-/// The pipe's subscription serves the replayed frames from the live ring: exactly the trace's frames, in order,
-/// and between them one label frame per second of the 1 s group (BC-310: the live label of UIR-08).
-#[test]
-fn os_the_pipe_serves_the_replayed_frames() {
-    let t = trace();
-    let host = Host::start();
-    let check = ServerCheck {
-        owner: ExpectedOwner::CurrentUser,
-        pid: ServerPid::Is(host.child.id()),
-    };
-    let mut c = Client::connect(&host.name, &check, ClientKind::Cli, WAIT).expect("client");
-    let Reply::Catalog(CatalogReply::Full { series, .. }) = c
-        .request(Request::Catalog { epoch: 0 }, WAIT)
-        .expect("catalog")
-    else {
-        panic!("no full catalogue");
-    };
-    let keys: BTreeMap<SeriesId, SeriesKey> =
-        series.into_iter().map(|e| (e.id, e.desc.key)).collect();
+/// Subscribes to every series and returns what the pipe serves: the replayed frames and the label frames. The
+/// classifier may still be labelling the last seconds when the replay ends: reads until the `count` frames of the
+/// trace are in and the pipe has been quiet for 2 s.
+fn subscribed(c: &mut Client, count: usize) -> (Vec<GroupFrame>, Vec<GroupFrame>) {
     let Reply::Subscribed { .. } = c
         .request(Request::Subscribe(SeriesSelection::All), WAIT)
         .expect("subscribe")
     else {
         panic!("not subscribed");
     };
-    // The classifier may still be labelling the last seconds when the replay ends: read until the pipe has
-    // been quiet for 2 s after the trace's frames.
     let (mut frames, mut labels) = (Vec::new(), Vec::new());
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut quiet_since = Instant::now();
     while Instant::now() < deadline
-        && (frames.len() < t.frames.len() || quiet_since.elapsed() < Duration::from_secs(2))
+        && (frames.len() < count || quiet_since.elapsed() < Duration::from_secs(2))
     {
         match c.next_push(Duration::from_millis(200)).expect("push") {
             Some((_, Push::Frame(f))) if f.group.0 == LABEL_GROUP => {
@@ -267,6 +265,38 @@ fn os_the_pipe_serves_the_replayed_frames() {
             None => {}
         }
     }
+    (frames, labels)
+}
+
+/// The tick of the trace's last frame in its 1 s group(s), the one the online classifier analyses.
+fn last_second(t: &Trace) -> Option<perfy_model::time::Timestamp> {
+    t.frames
+        .iter()
+        .filter(|f| {
+            t.header
+                .group(f.group)
+                .is_some_and(|g| g.grid.period_micros() == 1_000_000)
+        })
+        .map(|f| f.tick)
+        .max()
+}
+
+/// The pipe's subscription serves the replayed frames from the live ring: exactly the trace's frames, in order,
+/// and between them one label frame per second of the 1 s group (BC-310: the live label of UIR-08).
+#[test]
+fn os_the_pipe_serves_the_replayed_frames() {
+    let t = trace();
+    let host = Host::start();
+    let mut c = host.connect(ClientKind::Cli);
+    let Reply::Catalog(CatalogReply::Full { series, .. }) = c
+        .request(Request::Catalog { epoch: 0 }, WAIT)
+        .expect("catalog")
+    else {
+        panic!("no full catalogue");
+    };
+    let keys: BTreeMap<SeriesId, SeriesKey> =
+        series.into_iter().map(|e| (e.id, e.desc.key)).collect();
+    let (frames, labels) = subscribed(&mut c, t.frames.len());
     let served: Vec<String> = frames
         .iter()
         .map(|f| keyed(f, |id| keys[&id].clone()))
@@ -292,11 +322,16 @@ fn os_the_pipe_serves_the_replayed_frames() {
     // busy time for the package only, which the classifier does not read), so the label frames are the trace's
     // judged seconds, in order. LV-SR-04: the list is exact (a golden of the labelled seconds, as offsets from the
     // trace's first second; `PERFY_BLESS=1` rewrites it), so a label frame lost for any other reason fails. DEC-224:
-    // a label is settled with the two seconds after it, so the trace's last two seconds wait for the host's stop,
-    // after this read, while the host serves the pipe on.
+    // a label is settled with the two seconds after it; item 332: the trace's last second ends the classifier's
+    // input, so the last two seconds are labelled with the samples that exist while the host serves the pipe on.
     assert!(
         labelled.iter().all(|t| seconds.contains(t)),
         "a label frame for a second of the trace only: {labelled:?}"
+    );
+    assert_eq!(
+        labelled.last(),
+        seconds.last(),
+        "item 332: the trace's last second is labelled while the host serves the pipe"
     );
     let first = seconds.first().copied().unwrap_or_default();
     let offsets: String = labelled
@@ -351,11 +386,7 @@ fn os_the_pipe_serves_process_rows_timeline_and_explain_of_the_replay() {
     use perfy_wire::ui::SeriesQuery;
     let t = trace();
     let host = Host::start();
-    let check = ServerCheck {
-        owner: ExpectedOwner::CurrentUser,
-        pid: ServerPid::Is(host.child.id()),
-    };
-    let mut c = Client::connect(&host.name, &check, ClientKind::Ui, WAIT).expect("client");
+    let mut c = host.connect(ClientKind::Ui);
     let Reply::Processes(Some(p)) = c.request(Request::Processes, WAIT).expect("processes") else {
         panic!("no process rows");
     };
@@ -460,6 +491,112 @@ fn os_the_pipe_serves_process_rows_timeline_and_explain_of_the_replay() {
         );
         std::thread::sleep(Duration::from_millis(500));
     }
+    drop(c);
+    host.stop();
+}
+
+/// Item 332 (BC-3416): while the host serves the pipe after the replay, the store has the labels of the trace's
+/// last seconds: the per-second Timeline, which the pipe reads from the store, runs to the end of the trace's last
+/// second. Without the writer's commit at the end of the classifier's input, they waited for the stop (the writer
+/// commits a stage row once 5 s of ticks are pending, and a replay at maximum speed runs no maintenance after its
+/// start, BC-2890).
+#[test]
+fn os_the_store_has_the_last_labels_while_the_host_serves_the_replay() {
+    use perfy_wire::timeline::{TimelinePer, TimelineRequest};
+    let t = trace();
+    let first = t.frames.iter().map(|f| f.tick).min().expect("frames");
+    let end = last_second(&t)
+        .and_then(|s| s.checked_add_micros(1_000_000))
+        .expect("a 1 s group");
+    let host = Host::start();
+    let mut c = host.connect(ClientKind::Ui);
+    let mut stored_to = || {
+        let request = TimelineRequest {
+            from: first,
+            to: end,
+            per: TimelinePer::Second,
+            workload: None,
+        };
+        let reply = c
+            .request(Request::Timeline(request), WAIT)
+            .expect("timeline");
+        let Reply::Timeline(tl) = reply else {
+            panic!("not a timeline: {reply:?}");
+        };
+        tl.runs.iter().map(|r| r.to).max()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = stored_to();
+    while seen != Some(end) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        seen = stored_to();
+    }
+    assert_eq!(
+        seen,
+        Some(end),
+        "the stored labels run to the end of the trace's last second"
+    );
+    drop(c);
+    host.stop();
+}
+
+/// `t` with its group ids changed by `to`; its groups, frames and process rows put back in the order the format
+/// requires (group ids, then (tick, group id)).
+fn renumbered(t: &Trace, to: impl Fn(GroupId) -> GroupId) -> Trace {
+    let mut t = t.clone();
+    for g in &mut t.header.groups {
+        g.id = to(g.id);
+    }
+    t.header.groups.sort_by_key(|g| g.id);
+    for s in &mut t.header.series {
+        s.group = to(s.group);
+    }
+    for f in &mut t.frames {
+        f.group = to(f.group);
+    }
+    t.frames.sort_by_key(|f| (f.tick, f.group));
+    for p in &mut t.processes {
+        p.group = to(p.group);
+    }
+    t.processes.sort_by_key(|p| (p.tick, p.group));
+    t
+}
+
+/// Item 332 (BC-3417): a trace numbers its groups as it likes (its ids are local to it, sensors.md §14). With the
+/// committed trace's 1 s group numbered 6 and its 10 min group, which has no frame, numbered 1, the trace's last
+/// second still ends the classifier's input: the last label the pipe serves while the host serves it on is the
+/// trace's last second (a lookup by the trace's own id 1 named no second, and the last two seconds waited for the
+/// stop).
+#[test]
+fn os_the_last_second_is_labelled_whatever_ids_the_trace_gives_its_groups() {
+    let original = trace();
+    let groups: Vec<(u16, i64)> = original
+        .header
+        .groups
+        .iter()
+        .map(|g| (g.id.0, g.grid.period_micros()))
+        .collect();
+    assert_eq!(
+        groups,
+        [(1, 1_000_000), (2, 30_000_000), (6, 600_000_000)],
+        "the committed trace's groups"
+    );
+    let t = renumbered(&original, |g| match g.0 {
+        1 => GroupId(6),
+        6 => GroupId(1),
+        _ => g,
+    });
+    let dir = TestDir::new("collector-replay-renumbered");
+    let path = dir.join("renumbered.ptrace");
+    std::fs::write(&path, t.to_bytes().expect("encodes")).expect("the trace is written");
+    let host = Host::replaying(&path, dir);
+    let mut c = host.connect(ClientKind::Cli);
+    let (_, labels) = subscribed(&mut c, t.frames.len());
+    assert_eq!(
+        labels.last().map(|f| f.tick),
+        last_second(&t),
+        "the last label is the trace's last second"
+    );
     drop(c);
     host.stop();
 }

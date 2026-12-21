@@ -20,10 +20,11 @@
 //!   of slower groups go to the mapper's slow window.
 //! - The analytics thread ([`Worker`]) classifies each second ([`LabelEngine::push`]) and sends each settled record
 //!   as a frame of the `labels` group to the writer thread; it may wait on the writer's queue, never the reverse.
-//!   A second's label is settled when the second 2 s later arrives (the centred median, DEC-224), and at a stop
-//!   with the samples that exist. With a pipe server, the same frame then enters the live ring (after the
-//!   writer's queue, as the runtime's frames: ipc.md §6.3), so a subscriber sees each label (UIR-08) within the
-//!   second it is settled in (BC-310).
+//!   A second's label is settled when the second 2 s later arrives (the centred median, DEC-224), and with the
+//!   samples that exist at the end of the input: the stop, or the last second of a replay whose host serves its
+//!   pipe on ([`EndTap`], item 332; the writer then commits the end's records at once). With a pipe server, the
+//!   same frame then enters the live ring (after the writer's queue, as the runtime's frames: ipc.md §6.3), so a
+//!   subscriber sees each label (UIR-08) within the second it is settled in (BC-310).
 //!   Inventory snapshots reach it through [`FactsTap`] and apply by the rule of [`LabelEngine`].
 //!
 //! - Foreground (M8.14, M8.18): the active session's agent reports the foreground process's PID, CreateTime and
@@ -371,6 +372,8 @@ enum Msg {
     /// The layout extended by series registered after the start (LE-02), sent before the first second mapped
     /// with it.
     Layout(Box<Layout>),
+    /// The input ends with the second at this tick ([`EndTap`], item 332).
+    EndAfter(Timestamp),
     Stop,
     /// The fault battery: the worker panics while handling it.
     #[cfg(test)]
@@ -390,6 +393,42 @@ impl FactsTap {
             snapshot.taken_at,
             MachineFacts::from_items(snapshot.items()),
         ));
+    }
+}
+
+/// Tells the analytics thread, from the host, which second ends its input (item 332): a replay host that serves its
+/// pipe after the trace is played gets no later second, and without it the trace's last seconds would wait for
+/// their look-ahead, and its open episodes and session for an end, until the host stops. The host names the end
+/// once ([`EndTap::name`]) and hands it over at every turn of its loop ([`EndTap::poll`]) until the thread's queue
+/// takes it, so that the host never waits for the thread.
+pub struct EndTap {
+    tx: SyncSender<Msg>,
+    /// The second named, until the analytics thread's queue takes it.
+    named: Option<Timestamp>,
+}
+
+impl EndTap {
+    /// The input ends with the second at `last`. Once the analytics thread has taken that second (at once when it
+    /// has), it ends its input as at a stop: the seconds waiting for their look-ahead are labelled with the samples
+    /// that exist, the open episodes and the open session end, and the classifier starts again (as after a gap);
+    /// then the writer commits what it holds, so that the store has these records while the host serves its pipe.
+    /// The thread runs on; a second that never reaches it leaves the end to the stop.
+    pub fn name(&mut self, last: Timestamp) {
+        self.named = Some(last);
+    }
+
+    /// Hands the named end to the analytics thread's queue without waiting for room: a full queue keeps it for the
+    /// next call, and a thread that has ended takes it as done. Returns whether a named end still waits.
+    pub fn poll(&mut self) -> bool {
+        if let Some(last) = self.named
+            && !matches!(
+                self.tx.try_send(Msg::EndAfter(last)),
+                Err(TrySendError::Full(_))
+            )
+        {
+            self.named = None;
+        }
+        self.named.is_some()
     }
 }
 
@@ -683,6 +722,14 @@ impl Online {
 
     pub fn facts_tap(&self) -> FactsTap {
         FactsTap(self.tx.clone())
+    }
+
+    /// Ends the classifier's input from the host ([`EndTap`], item 332).
+    pub fn end_tap(&self) -> EndTap {
+        EndTap {
+            tx: self.tx.clone(),
+            named: None,
+        }
     }
 
     /// A series registered after the start (LE-02): the runtime calls the sink's `register_series` for each
@@ -1291,6 +1338,10 @@ struct Worker {
     /// The seconds the engine settled in the current message (322: a label is settled 2 s after its second),
     /// reused from one second to the next.
     settled: Vec<Settled>,
+    /// The tick of the latest second taken (item 332).
+    last_second: Option<Timestamp>,
+    /// The second that ends the input, as the host told it ([`EndTap`]), until the input has ended there.
+    end_after: Option<Timestamp>,
 }
 
 /// Snapshots kept for an engine restart, at most (they wait for the next second; a few in practice).
@@ -1318,6 +1369,8 @@ impl Worker {
             pending_facts: VecDeque::new(),
             ended: p.ended.clone(),
             settled: Vec::with_capacity(perfy_analyze::pipeline::LOOKAHEAD.saturating_add(1)),
+            last_second: None,
+            end_after: None,
         }
     }
 
@@ -1390,6 +1443,7 @@ impl Worker {
                     self.emit(&mut settled);
                 }
                 Msg::Layout(layout) => self.rebind(*layout),
+                Msg::EndAfter(last) => self.end_after = Some(last),
                 Msg::Stop => {}
                 #[cfg(test)]
                 Msg::Panic => std::panic::panic_any("injected fault: analytics"),
@@ -1408,23 +1462,59 @@ impl Worker {
                     self.panicked("a restart", &*payload, &mut panics);
                 }
             }
+            // Item 332: once the second the host named as the last one is taken (also by a call that panicked),
+            // the input ends there, before any later message, and the writer commits what the end wrote.
+            if self.end_due() {
+                let ended = catch_unwind(AssertUnwindSafe(|| self.end_input()));
+                if let Err(payload) = ended {
+                    self.panicked("the end of the input", &*payload, &mut panics);
+                }
+                self.commit_end();
+            }
         }
-        // The collector stops: the seconds waiting for their look-ahead are labelled with the samples that exist,
-        // and open episodes and the open session end here.
-        let finished = catch_unwind(AssertUnwindSafe(|| {
-            let episodes = self.engine.finish(&mut self.settled);
-            let mut settled = std::mem::take(&mut self.settled);
-            self.emit(&mut settled);
-            if let Some(s) = self.sessions.finish() {
-                self.send_session(&s);
-            }
-            let layout = self.engine.layout().clone();
-            for e in episodes {
-                self.send_episode(&e, &layout);
-            }
-        }));
+        // The collector stops: the end of the input.
+        let finished = catch_unwind(AssertUnwindSafe(|| self.end_input()));
         if let Err(payload) = finished {
             self.panicked("the stop", &*payload, &mut panics);
+        }
+    }
+
+    /// Whether the second that ends the input ([`EndTap`]) has been taken; the end is then no longer awaited.
+    fn end_due(&mut self) -> bool {
+        let due = self
+            .end_after
+            .is_some_and(|end| self.last_second.is_some_and(|last| last >= end));
+        if due {
+            self.end_after = None;
+        }
+        due
+    }
+
+    /// After the end that the host named (item 332): the writer commits what it holds, so that the store has the
+    /// end's labels, episodes and session while the host serves its pipe. The writer commits a stage row once 5 s
+    /// of ticks are pending (`StagePolicy::interval_us`) and no tick follows the end of a replay, so at maximum
+    /// speed, which runs no maintenance after its start (BC-2890), they would otherwise wait for the stop. Waits for
+    /// room in the writer's queue, as a label frame does, not for the commit. (At the stop, the host's shutdown of
+    /// the writer commits everything.)
+    fn commit_end(&self) {
+        // `Duration::ZERO`: the flush is queued after the end's records and its answer is not awaited; a writer that
+        // has stopped also refused those records, which counted the error.
+        let _ = self.store.flush(Duration::ZERO);
+    }
+
+    /// The end of the input (the collector's stop, or the last second of a replay served on, item 332): the seconds
+    /// waiting for their look-ahead are labelled with the samples that exist, open episodes and the open session end
+    /// here, and the engine starts again (as after a gap), so that a later end writes nothing twice.
+    fn end_input(&mut self) {
+        let episodes = self.engine.finish(&mut self.settled);
+        let mut settled = std::mem::take(&mut self.settled);
+        self.emit(&mut settled);
+        if let Some(s) = self.sessions.finish() {
+            self.send_session(&s);
+        }
+        let layout = self.engine.layout().clone();
+        for e in episodes {
+            self.send_episode(&e, &layout);
         }
     }
 
@@ -1470,6 +1560,7 @@ impl Worker {
     /// Takes one second into the engine; the labels it settles wait in `self.settled` until they are written,
     /// so that a panic before (in a flush, then the second's arrival) leaves them to [`Worker::restart`].
     fn push_second(&mut self, input: SecondInput) {
+        self.last_second = self.last_second.max(Some(input.t));
         self.engine.push(input, &mut self.settled);
     }
 

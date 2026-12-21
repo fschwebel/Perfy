@@ -116,14 +116,17 @@ struct Run {
     drive: Drive,
     stats: FeedStats,
     notes: Vec<String>,
+    /// The replay, its providers handed to the runtime.
+    replay: Replay,
 }
 
 /// Replays `trace` through the runtime at maximum speed.
 fn replay(bytes: Vec<u8>) -> Run {
-    let replay = Replay::open(Cursor::new(bytes)).expect("trace header");
+    let mut replay = Replay::open(Cursor::new(bytes)).expect("trace header");
     let first = replay.first_tick.expect("frames");
     let mut registrar = Registrar::default();
-    let registration = register(replay.providers, &mut registrar).expect("register");
+    let registration =
+        register(std::mem::take(&mut replay.providers), &mut registrar).expect("register");
     let clock = Arc::new(ManualClock::new(
         first.checked_add_micros(-S / 2).expect("in range"),
     ));
@@ -148,7 +151,8 @@ fn replay(bytes: Vec<u8>) -> Run {
         keys,
         drive,
         stats: replay.feed.stats(),
-        notes: replay.notes,
+        notes: replay.notes.clone(),
+        replay,
     }
 }
 
@@ -374,6 +378,141 @@ fn the_feed_drops_skipped_frames_and_bounds_the_queue_of_a_group_nobody_takes() 
     feed.discard_through(at(399));
     assert!(feed.finished());
     assert_eq!(feed.next_tick(), None);
+}
+
+/// Item 332: the feed names the last frame it handed to each group's provider, the end of what the replay plays of
+/// that group; a frame skipped by the lane (0 to 3 s, before the tick it asked for) or dropped unplayed does not
+/// count, and a group that is not replayed (the 500 ms group) keeps no entry: one entry per replayed group at most.
+#[test]
+fn the_last_frame_played_of_a_group_is_the_last_one_handed_to_its_provider() {
+    let replay =
+        Replay::open(Cursor::new(mixed_trace(10).to_bytes().expect("encodes"))).expect("open");
+    let at = |s: i64| scenarios::START.checked_add_micros(s * S).expect("tick");
+    let feed = &replay.feed;
+    let mut seen = vec![feed.last_taken(GroupId(1))];
+    feed.take(GroupId(1), at(4)).expect("take").expect("frame");
+    seen.push(feed.last_taken(GroupId(1)));
+    assert!(feed.take(GroupId(1), at(4)).expect("take").is_none());
+    seen.push(feed.last_taken(GroupId(1)));
+    feed.discard_through(at(9));
+    seen.push(feed.last_taken(GroupId(1)));
+    assert!(feed.take(GroupId(3), at(9)).expect("take").is_none());
+    seen.push(feed.last_taken(GroupId(3)));
+    assert_eq!(
+        seen,
+        [None, Some(at(4)), Some(at(4)), Some(at(4)), None],
+        "nothing yet, the frame taken at 4 s, a tick without a frame, the frames of 5 to 9 s dropped unplayed, the \
+         group that is not replayed"
+    );
+}
+
+/// `t` with its group ids changed by `to`; its groups, frames and process rows put back in the order the format
+/// requires (group ids, then (tick, group id)).
+fn renumbered(t: &Trace, to: impl Fn(GroupId) -> GroupId) -> Trace {
+    let mut t = t.clone();
+    for g in &mut t.header.groups {
+        g.id = to(g.id);
+    }
+    t.header.groups.sort_by_key(|g| g.id);
+    for s in &mut t.header.series {
+        s.group = to(s.group);
+    }
+    for f in &mut t.frames {
+        f.group = to(f.group);
+    }
+    t.frames.sort_by_key(|f| (f.tick, f.group));
+    for p in &mut t.processes {
+        p.group = to(p.group);
+    }
+    t.processes.sort_by_key(|p| (p.tick, p.group));
+    t
+}
+
+/// The tick of the last frame of `t` in its groups of period `period_us`.
+fn last_of_period(t: &Trace, period_us: i64) -> Option<Timestamp> {
+    t.frames
+        .iter()
+        .filter(|f| {
+            t.header
+                .group(f.group)
+                .is_some_and(|g| g.grid.period_micros() == period_us)
+        })
+        .map(|f| f.tick)
+        .max()
+}
+
+/// Item 332 (BC-3417): after a replay through the runtime at maximum speed, the replay names the trace's last frame
+/// played in each collector group (the online classifier's input ends with the last one of the 1 s group), whatever
+/// ids the trace gives its groups: also with the 1 s and 30 s groups numbered 2 and 1, where a lookup by the trace's
+/// own id 1 names the 30 s group's last frame as the 1 s group's.
+#[test]
+fn a_replay_played_to_its_end_names_the_last_frame_of_each_collector_group() {
+    let scenario = scenario_with_processes();
+    let swapped = renumbered(&scenario, |g| match g {
+        scenarios::FAST => scenarios::SLOW,
+        scenarios::SLOW => scenarios::FAST,
+        other => other,
+    });
+    let traces = [scenario, swapped];
+    let expected: Vec<[Option<Timestamp>; 2]> = traces
+        .iter()
+        .map(|t| [last_of_period(t, S), last_of_period(t, 30 * S)])
+        .collect();
+    assert!(
+        expected
+            .iter()
+            .all(|[fast, slow]| fast.is_some() && slow.is_some() && fast != slow),
+        "the fixture ends its groups at different ticks: {expected:?}"
+    );
+    let named: Vec<[Option<Timestamp>; 2]> = traces
+        .iter()
+        .map(|t| {
+            let run = replay(t.to_bytes().expect("encodes"));
+            assert_eq!(run.drive, Drive::Finished);
+            [
+                run.replay.last_played(GroupId(1)),
+                run.replay.last_played(GroupId(2)),
+            ]
+        })
+        .collect();
+    assert_eq!(named, expected, "collector groups 1 s and 30 s");
+}
+
+/// Item 332: two trace groups with the 1 s period play in the same collector group, which the replay names the
+/// later of their last frames played for; a collector group that no trace group plays in names none.
+#[test]
+fn the_last_frame_played_in_a_collector_group_is_the_latest_of_its_trace_groups() {
+    let at = |s: i64| scenarios::START.checked_add_micros(s * S).expect("tick");
+    // Group 1 (1 s) has frames from 0 to 4 s; a second 1 s group, id 2, from 0 to 6 s.
+    let mut t = mixed_trace(5);
+    t.header
+        .groups
+        .insert(1, TraceGroup::new(GroupId(2), S).expect("group"));
+    t.header.series.push(TraceSeries {
+        id: SeriesId(4),
+        group: GroupId(2),
+        desc: metrics::desc("mem.commit", EntityKey::memory(), "pdh-mem").expect("catalogue"),
+    });
+    t.frames
+        .extend((0..7).map(|s| frame(2, at(s), &[(4, 2e9)])));
+    t.frames.sort_by_key(|f| (f.tick, f.group));
+    let replay = Replay::open(Cursor::new(t.to_bytes().expect("encodes"))).expect("open");
+    for s in 0..7 {
+        for g in [GroupId(1), GroupId(2)] {
+            let _ = replay.feed.take(g, at(s)).expect("take");
+        }
+    }
+    replay.feed.discard_through(at(6));
+    assert!(replay.feed.finished());
+    let named: Vec<Option<Timestamp>> = [GroupId(1), GroupId(2)]
+        .iter()
+        .map(|g| replay.last_played(*g))
+        .collect();
+    assert_eq!(
+        named,
+        [Some(at(6)), None],
+        "the later of the two 1 s groups; no 30 s group in the trace"
+    );
 }
 
 #[test]
