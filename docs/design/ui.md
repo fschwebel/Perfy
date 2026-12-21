@@ -174,6 +174,54 @@ PerMonitorV2).
   the commands), `prefs` (round trip, former keys), `perfy-win` `workarea` (this machine) and `ui_shell`
   `the_page_and_the_window_place_persist_per_user`, `the_window_size_is_sent_at_the_stored_text_size`.
 
+### 1.3 Start failure and a lost graphics context (item 266, 2026-12-21; bug class BC-3395)
+
+The Start menu starts `perfy.exe` without a console (§1, DEC-98). Until item 266 a window that could not start wrote
+its error on standard error, which nobody read, and ended (S-F13 of the
+[0.2.4 audit](review-notes/performance-stability-audit-0.2.4-2026-11-15.md)).
+
+- `ui::run` runs eframe inside `ui::start::run_guarded`: an error that eframe returns and a panic that unwinds out
+  of it (eframe 0.37 panics when the pixel-format search finds no format) end the run the same way. How far the
+  window got chooses the box (`ui::start::notice`):
+
+  | Stage | First line | Advice |
+  |---|---|---|
+  | The renderer: the window, its OpenGL context and the painter, before eframe calls the application creator | The Perfy window could not start, because its graphics (OpenGL) did not start. | Install the latest driver for the graphics card (Windows Update or the maker's website), then open Perfy again from the Start menu |
+  | The application creator (it starts the data thread) | The Perfy window could not start. | Open Perfy again from the Start menu |
+  | After it: the window ran | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, install the latest driver |
+
+  Each box then says that Perfy's service does not need the window and will keep recording in the background, and
+  ends with the error as a technical detail: eframe's error in short words (`ui::start::reason`; its own text of a
+  failed pixel-format search writes out the whole configuration template), each Rust source location cut to its
+  file name (winit writes the full path of its source file, under the build account's profile in a debug build),
+  profile folders redacted, controls escaped, at most 300 bytes (`ui::start::MAX_DETAIL`). The Start-menu
+  shortcut's name in the installer is tested against the texts.
+- `perfy.exe` writes the error line on standard error first ("perfy: the window failed: ..."), then shows the box
+  (`perfy_win::dialog::error_box`: OK button, error icon, `MB_SETFOREGROUND`, no owner window, not topmost, so a box
+  that comes while the user works in another program does not cover it) and exits with code 1 once it is closed.
+- No box where nobody can see it: `perfy_win::dialog::interactive` reads `WSF_VISIBLE` of the process's window
+  station. The window stations of session 0 (services and the programs they start, such as a scheduled task set to
+  run whether the user is signed in or not) and a window station a program creates have no visible display surfaces;
+  a box there would keep the process waiting for ever. The line on standard error stays.
+- A refusal before eframe starts (the OpenGL library override `GLUTIN_WGL_OPENGL_DLL`, a release build's `--pipe`)
+  shows no box: standard error alone, as before. `tests/cli.rs` runs the binary into the override's refusal, which a
+  box would keep waiting.
+- One renderer: eframe's glow backend. The `wgpu` feature is off (§8), so no second renderer is tried.
+- Lost context: eframe reports none. eframe 0.37 creates its OpenGL context without robustness attributes (glutin's
+  default `Robustness::NotRobust`; `context_attributes_to_try` in its glow integration sets none). "The default value
+  for WGL_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB is WGL_NO_RESET_NOTIFICATION_ARB" (`WGL_ARB_create_context_robustness`
+  version 3, 2010-07-22), and with that strategy "the implementation will never deliver notification of reset
+  events" and "GetGraphicsResetStatusARB will always return NO_ERROR" (`ARB_robustness` version 18, 2014-06-25; both
+  read on the Khronos registry 2026-12-21). egui_glow only logs the GL errors it checks, through the
+  `log` crate, which `perfy.exe` routes nowhere. eframe reports only a failure of its own calls: a buffer swap that
+  fails ends its run with an error, a make-current that fails (`change_gl_context`, called when the context changes
+  surfaces) panics; either ends the run, and the box says that the window stopped. What the window shows after a
+  reset without such a failure depends on the driver (not measured). eframe cannot create a new context within a
+  run, so the window is not started again by itself.
+- Tests: `ui::start::tests` (the three texts, the source locations, profile folders and bound of the detail, the
+  guarded run, the shortcut's name) and `perfy-win` `dialog::tests::os_a_window_station_of_its_own_is_not_interactive`.
+  No test shows the box ([testing.md](../dev/testing.md) section 1).
+
 ## 2. DataSource
 
 All pages read through one trait, so the same UI code runs against production and test data.

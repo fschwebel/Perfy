@@ -204,6 +204,13 @@ event log service as the signed-in user, with a 2 s budget; nothing is written. 
 names it (`xtask/src/hardening.rs`); it resolves its static imports from System32 only. The next gate report lists it
 as a change of the UI's list (§1 rule 1).
 
+Added on 2026-12-21 for item 266 (S-F13; no new crate or version; `user32.dll`, already imported by `perfy.exe`):
+`Win32_System_StationsAndDesktops` (`GetProcessWindowStation`, `GetUserObjectInformationW` and `UOI_FLAGS`; in the
+tests also `CreateWindowStationW`, `SetProcessWindowStation` and `CloseWindowStation`) for
+`perfy_win::dialog::interactive`, and `MessageBoxW` from the feature `Win32_UI_WindowsAndMessaging`, compiled before,
+for `perfy_win::dialog::error_box`: the box `perfy.exe` shows when its window cannot start or stops
+([../design/ui.md](../design/ui.md) §1.3). Only `perfy.exe` calls them; no import list changes.
+
 Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
 `Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,
 `Win32_Security_Authorization`, `Win32_Security_WinTrust`, `Win32_Security_Cryptography`,

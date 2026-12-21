@@ -37,6 +37,7 @@ pub mod single;
 pub mod source;
 pub mod source_names;
 pub mod sources;
+pub mod start;
 pub mod support;
 pub mod tone;
 pub mod tz;
@@ -275,8 +276,10 @@ fn pipe_feed(
 }
 
 /// Opens the window and blocks until it is closed; or, when a Perfy window of this user is already open in this
-/// session, brings that window forward and returns at once ([`single`]).
-pub fn run(options: UiOptions) -> Result<(), String> {
+/// session, brings that window forward and returns at once ([`single`]). When eframe cannot start the window or
+/// stops it (an error, or a panic that unwinds out of it), the error carries the message box that `perfy.exe` shows
+/// ([`start`], S-F13); a refusal before eframe starts carries none.
+pub fn run(options: UiOptions) -> Result<(), start::RunError> {
     check_environment()?;
     let endpoint = endpoint(&options)?;
     let instance = match &options.test_instance {
@@ -303,46 +306,60 @@ pub fn run(options: UiOptions) -> Result<(), String> {
     if let Ok(instance) = &instance
         && instance.stand_in
     {
-        return single::run_stand_in(&instance.class);
+        return Ok(single::run_stand_in(&instance.class)?);
     }
     // The stored place is read here for the window's creation, and again by the application for its other choices.
     let placement = startup_placement(
         prefs::PrefsStore::user_default().and_then(|store| store.load().1.window),
     );
-    eframe::run_native(
-        TITLE,
-        native_options_at(placement.as_ref()),
-        Box::new(move |cc| {
-            // The fonts and the look (DEC-174, PG-09) are installed by the application's first frame (`App::ui`).
-            let ctx = cc.egui_ctx.clone();
-            let feed = pipe_feed(endpoint.clone(), ctx.clone())?;
-            let reconnector: Option<app::Reconnector> = if cfg!(debug_assertions) {
-                Some(Box::new(move |e: source::pipe::Endpoint| {
-                    pipe_feed(e.clone(), ctx.clone()).unwrap_or_else(|_| {
-                        Box::new(source::session::InlineFeed::new(
-                            source::pipe::PipeSource::new(e),
-                        ))
-                    })
-                }))
-            } else {
-                None
-            };
-            Ok(Box::new(
-                app::App::new(app::AppConfig {
-                    feed,
-                    clock: std::sync::Arc::new(SystemClock),
-                    zone: tz::TimeZone::system(),
-                    prefs_store: prefs::PrefsStore::user_default(),
-                    prefs: prefs::Prefs::default(),
-                    local: Box::new(local::SystemLocal::default()),
-                    endpoint: Some(endpoint),
-                    reconnector,
+    // How far the window got (S-F13): eframe calls the application creator once the window, its OpenGL context and
+    // its painter have started.
+    let stage = std::cell::Cell::new(start::Stage::Renderer);
+    let reached = &stage;
+    let end = start::run_guarded(move || {
+        eframe::run_native(
+            TITLE,
+            native_options_at(placement.as_ref()),
+            Box::new(move |cc| {
+                start::creating(reached, || -> Result<Box<dyn eframe::App>, String> {
+                    // The fonts and the look (DEC-174, PG-09) are installed by the application's first frame
+                    // (`App::ui`).
+                    let ctx = cc.egui_ctx.clone();
+                    let feed = pipe_feed(endpoint.clone(), ctx.clone())?;
+                    let reconnector: Option<app::Reconnector> = if cfg!(debug_assertions) {
+                        Some(Box::new(move |e: source::pipe::Endpoint| {
+                            pipe_feed(e.clone(), ctx.clone()).unwrap_or_else(|_| {
+                                Box::new(source::session::InlineFeed::new(
+                                    source::pipe::PipeSource::new(e),
+                                ))
+                            })
+                        }))
+                    } else {
+                        None
+                    };
+                    Ok(Box::new(
+                        app::App::new(app::AppConfig {
+                            feed,
+                            clock: std::sync::Arc::new(SystemClock),
+                            zone: tz::TimeZone::system(),
+                            prefs_store: prefs::PrefsStore::user_default(),
+                            prefs: prefs::Prefs::default(),
+                            local: Box::new(local::SystemLocal::default()),
+                            endpoint: Some(endpoint),
+                            reconnector,
+                        })
+                        .with_window_placement(placement),
+                    ))
                 })
-                .with_window_placement(placement),
-            ))
-        }),
+                .map_err(Into::into)
+            }),
+        )
+    });
+    start::outcome(
+        stage.get(),
+        end,
+        &perfy_model::sanitize::Redaction::from_env(None),
     )
-    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

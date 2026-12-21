@@ -8,7 +8,8 @@ confirmed as the one a user reported; section 5 ranks 14 candidate sources, four
 or records of this PC, and section 5.4 lists what to ask the reporter.
 
 Status: findings recorded; fixed since: P-F02 and S-F02, P-F05 in part, P-F11 (section 4.1), and the changes of items 254 to 265
-([fixes report](performance-stability-fixes-2026-11-17.md)). Decided: Q1, Q4, Q5 and Q6 (section 7); open: Q2 and Q3.
+([fixes report](performance-stability-fixes-2026-11-17.md)); S-F13 by action 38 (item 266, [ui.md](../ui.md) §1.3).
+Decided: Q1, Q4, Q5 and Q6 (section 7); open: Q2 and Q3.
 
 As of: 2026-11-15 (measurements 2026-11-14 22:49 UTC to 2026-11-15 00:20 UTC on the development PC; code at
 604015bc; installed package 0.2.4).
