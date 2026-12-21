@@ -19,6 +19,7 @@ use perfy::ui::pages;
 use perfy::ui::source::pipe::{Endpoint, PipeSource};
 use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The pages the window builds, in side-bar order: taken from `Page::ALL`, so that a page added later is drawn too
@@ -135,20 +136,69 @@ fn a_page_that_draws_again_replaces_its_notice() {
     assert!(h.state().page_fault(Page::Advice).is_none());
 }
 
+static PRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Draws every page; Settings panics in the frame of the first click made on it, and only then (as a button's handler
+/// that meets a hostile value).
+fn settings_panics_at_its_first_press(ui: &mut egui::Ui, app: &mut App, page: Page) {
+    if page == Page::Settings
+        && ui.input(|i| i.pointer.any_click())
+        && !PRESSED.swap(true, Ordering::SeqCst)
+    {
+        panic!("a press on Settings broke");
+    }
+    pages::show_page(ui, app, page);
+}
+
+/// BC-3430: the presses of the campaign report a panic that one press raises, although the page draws again without
+/// a panic afterwards, which forgets its fault. Before, the faults were read once after all the presses, and
+/// "Try again now", pressed as any other button, drew the page again: the fault was gone and the case passed.
+#[test]
+fn a_panic_that_one_press_raises_is_reported() {
+    let mut h = harness_with_drawer(settings_panics_at_its_first_press);
+    let failed = failed_pages(&mut h, 1280.0, 12);
+    assert!(
+        failed
+            .iter()
+            .any(|f| f.starts_with("Settings") && f.contains("a press on Settings broke")),
+        "{failed:?}"
+    );
+}
+
+/// The button of a failure notice that draws the page again at once.
+const TRY_AGAIN: &str = "Try again now";
+
+/// The faults the guard holds, on every page and its parts (item 298: Measurements' lanes item has a boundary of its
+/// own), as "<page> (<part>): <message>" lines. Every page, since a press can open another page.
+fn faults_now(h: &Harness<'static, App>) -> BTreeSet<String> {
+    Page::ALL
+        .into_iter()
+        .flat_map(|page| {
+            h.state()
+                .faults_on(page)
+                .into_iter()
+                .map(move |(part, fault)| format!("{} ({part:?}): {}", page.title(), fault.message))
+        })
+        .collect()
+}
+
 /// Presses the buttons of the current page once each, in tree order, at most `budget` of them, each scrolled to
 /// first as a user does: the collapsed headers open (hostile values inside them are drawn), the toggles and
-/// choices change. The side bar's page entries are left alone, and nothing here reaches outside the window (the
-/// local facts are fixed, the feed is in memory, no preferences are stored). AccessKit does not say which buttons
-/// are headers, so all are pressed.
-fn press_buttons(h: &mut Harness<'static, App>, budget: usize) {
+/// choices change. The side bar's page entries and a failure notice's "Try again now" are left alone, and nothing
+/// here reaches outside the window (the local facts are fixed, the feed is in memory, no preferences are stored).
+/// AccessKit does not say which buttons are headers, so all are pressed. Returns the faults the guard holds after
+/// the scroll or the press that raised them, the first ones met: the next draw of a page without a panic forgets its
+/// fault, so a fault that one press raises is read before any other frame (BC-3430: read once after every press, it
+/// was gone, and "Try again now" was pressed as any other button).
+fn press_buttons(h: &mut Harness<'static, App>, budget: usize) -> BTreeSet<String> {
     let titles: Vec<&str> = Page::ALL.iter().map(|p| p.title()).collect();
-    let mut done = std::collections::BTreeSet::new();
+    let mut done = BTreeSet::new();
     for _ in 0..budget {
         let next = h
             .query_all_by_role(egui::accesskit::Role::Button)
             .filter_map(|n| n.accesskit_node().label())
-            .find(|l| !titles.contains(&l.as_str()) && !done.contains(l));
-        let Some(label) = next else { return };
+            .find(|l| !titles.contains(&l.as_str()) && l != TRY_AGAIN && !done.contains(l));
+        let Some(label) = next else { break };
         done.insert(label.clone());
         let Some(node) = h
             .query_all_by_role_and_label(egui::accesskit::Role::Button, &label)
@@ -158,6 +208,10 @@ fn press_buttons(h: &mut Harness<'static, App>, budget: usize) {
         };
         node.scroll_to_me();
         h.run();
+        let scrolled = faults_now(h);
+        if !scrolled.is_empty() {
+            return scrolled;
+        }
         if let Some(node) = h
             .query_all_by_role_and_label(egui::accesskit::Role::Button, &label)
             .next()
@@ -165,13 +219,18 @@ fn press_buttons(h: &mut Harness<'static, App>, budget: usize) {
             node.click();
         }
         h.run();
+        let pressed = faults_now(h);
+        if !pressed.is_empty() {
+            return pressed;
+        }
     }
+    BTreeSet::new()
 }
 
-/// Every page of `h`, in a window `width` points wide, after `buttons` presses of its buttons; the pages whose draw
-/// panicked, with the message.
+/// Every page of `h`, in a window `width` points wide, drawn and then pressed (at most `buttons` presses); the
+/// faults the guard caught, with their messages: those of a page's draw, else those of its presses.
 fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Vec<String> {
-    let mut failed = Vec::new();
+    let mut failed = BTreeSet::new();
     for page in PAGES {
         h.set_size(egui::vec2(width, 900.0));
         h.state_mut().page = page;
@@ -179,13 +238,14 @@ fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Ve
         h.run();
         pass(h, 0.2);
         h.run();
-        press_buttons(h, buttons);
-        // Item 298: the faults of its parts too (Measurements' lanes item has a boundary of its own).
-        for (part, fault) in h.state().faults_on(page) {
-            failed.push(format!("{} ({part:?}): {}", page.title(), fault.message));
-        }
+        let drawn = faults_now(h);
+        failed.extend(if drawn.is_empty() {
+            press_buttons(h, buttons)
+        } else {
+            drawn
+        });
     }
-    failed
+    failed.into_iter().collect()
 }
 
 fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Result<(), String> {
