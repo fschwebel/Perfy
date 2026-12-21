@@ -331,6 +331,32 @@ fn the_lanes_are_tessellated_once_per_answer() {
     );
 }
 
+/// BC-3390: once the service is lost, the page keeps its answer and is drawn dimmed (DEC-119), and its lanes are
+/// still drawn from a kept tessellation, made once for that opacity. Before, a dimmed page drew the shapes one by one
+/// at each pass and left the tessellation as it was.
+#[test]
+fn the_dimmed_lanes_are_drawn_from_a_kept_tessellation() {
+    let mut h = page(answer());
+    let connected = h.state().timeline.drawn.kept().expect("tessellated");
+    h.state_mut()
+        .model
+        .apply(crate::ui::source::Event::Disconnected {
+            error: SourceError::new(ErrorKind::Closed, "The pipe closed"),
+            retry_in: std::time::Duration::from_secs(60),
+        });
+    h.run_steps(4);
+    assert_eq!(h.state().page_opacity(), crate::ui::app::DIMMED_OPACITY);
+    let dimmed = h.state().timeline.drawn.kept().expect("tessellated");
+    h.run_steps(4);
+    let kept = h.state().timeline.drawn.kept().expect("tessellated");
+    assert!(
+        !Arc::ptr_eq(&connected, &dimmed) && Arc::ptr_eq(&dimmed, &kept),
+        "tessellated for the dimmed page: {}, then kept: {}",
+        !Arc::ptr_eq(&connected, &dimmed),
+        Arc::ptr_eq(&dimmed, &kept)
+    );
+}
+
 /// BC-3132 (item 397): the marks of the Events lane, read from the hover, word an annotation and a run as the list
 /// below the lanes and the Advice page do ("Note: ...", "took ..., CPU time ..."), not as the service sent them.
 #[test]

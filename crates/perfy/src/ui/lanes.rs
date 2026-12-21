@@ -17,12 +17,15 @@
 //!
 //! Item 312 (BC-175): a caller can keep the tessellation of its lanes between passes ([`KeptDrawing`]): the
 //! segments, hatches, outlines and marks of each lane are tessellated once per key and drawn as meshes at each pass
-//! with the same vertices, in the same order and with the same clip rects as the shapes they replace; the lane
-//! backgrounds, the axis, the cursor and the texts of the segments are drawn at each pass.
+//! with the same vertices, in the same order and with the same clip rects as the shapes they replace, on a dimmed
+//! page too (BC-3390); the lane backgrounds, the axis, the cursor and the texts of the segments are drawn at each
+//! pass. A plot that moves (a scroll, a resize) draws its shapes one by one until it stands still (BC-3389).
 
 use crate::ui::kept::Kept;
+use eframe::egui::epaint::shape_transform::adjust_colors;
 use eframe::egui::epaint::{Mesh, TessellationOptions, Tessellator};
 use eframe::egui::{self, Color32, Pos2, Rangef, Rect, Sense, Shape, Stroke, Ui};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Height of one lane, in points.
@@ -249,8 +252,9 @@ trait Parts {
     fn shape(&mut self, shape: Shape);
     /// The lines of a hatch, painted with a clip rect of their own, `clip`: the segment's within the plot's.
     fn hatch(&mut self, clip: Rect, lines: impl Iterator<Item = Shape>);
-    /// The segment `segment` of the lane, wide enough for its text in `rect`, which is laid out at each pass (a
-    /// text's tessellation points into the font atlas, which can change between passes).
+    /// The segment `segment` of the lane, in `rect`, wider than [`TEXT_ROOM_MIN`] and with a text, which is laid out
+    /// at each pass and drawn only when it fits (a text's tessellation points into the font atlas, which can change
+    /// between passes).
     fn text(&mut self, segment: usize, rect: Rect);
 }
 
@@ -363,7 +367,8 @@ fn segment_text(
     }
 }
 
-/// Paints the parts of `lane` as they come, shape by shape: the plot without a kept tessellation.
+/// Paints the parts of `lane` as they come, shape by shape: the plot without a kept tessellation (Measurements'
+/// lanes item), a plot that moves (BC-3389), and a painter of opacity 0.
 struct Painted<'a> {
     painter: &'a egui::Painter,
     lane: &'a Lane,
@@ -403,12 +408,14 @@ enum Part {
     Text { segment: usize, rect: Rect },
 }
 
-/// Tessellates the parts of a lane as they come ([`Parts`]), each with the clip rect it is painted with, as the
-/// window tessellates the shapes they replace.
+/// Tessellates the parts of a lane as they come ([`Parts`]), each with the clip rect it is painted with and faded to
+/// the painter's opacity, as the window tessellates the shapes they replace.
 struct Tessellating<'a> {
     tessellator: &'a mut Tessellator,
     /// The plot's clip rect.
     clip: Rect,
+    /// The opacity of the plot's painter ([`faded`]).
+    opacity: f32,
     /// The mesh of the shapes since the last hatch or text, and how many shapes went into it.
     mesh: Mesh,
     shapes: usize,
@@ -420,6 +427,21 @@ fn kept_mesh(mut mesh: Mesh) -> Arc<Mesh> {
     mesh.vertices.shrink_to_fit();
     mesh.indices.shrink_to_fit();
     Arc::new(mesh)
+}
+
+/// `shape` with the colours a painter of opacity `opacity` gives it as it adds it (egui 0.37 `Painter::add`): below
+/// 1, each colour but the placeholder multiplied by the opacity in gamma space. The window tessellates a shape after
+/// that change; the kept tessellation is made after it too, and its meshes are added through a painter of opacity 1
+/// (BC-3390: Bottlenecks is drawn at `DIMMED_OPACITY` while the window is disconnected, DEC-119).
+fn faded(mut shape: Shape, opacity: f32) -> Shape {
+    if opacity < 1.0 {
+        adjust_colors(&mut shape, move |colour| {
+            if *colour != Color32::PLACEHOLDER {
+                *colour = colour.gamma_multiply(opacity);
+            }
+        });
+    }
+    shape
 }
 
 impl Tessellating<'_> {
@@ -443,7 +465,8 @@ impl Tessellating<'_> {
 impl Parts for Tessellating<'_> {
     fn shape(&mut self, shape: Shape) {
         self.tessellator.set_clip_rect(self.clip);
-        self.tessellator.tessellate_shape(shape, &mut self.mesh);
+        self.tessellator
+            .tessellate_shape(faded(shape, self.opacity), &mut self.mesh);
         self.shapes += 1;
     }
 
@@ -453,7 +476,8 @@ impl Parts for Tessellating<'_> {
         let mut mesh = Mesh::default();
         let mut any = false;
         for line in lines {
-            self.tessellator.tessellate_shape(line, &mut mesh);
+            self.tessellator
+                .tessellate_shape(faded(line, self.opacity), &mut mesh);
             any = true;
         }
         if any {
@@ -469,21 +493,22 @@ impl Parts for Tessellating<'_> {
 
 /// What the tessellation of the lanes depends on beside the lanes themselves (BC-2976): the plot's rect (the rows
 /// and the x of each time), its clip rect (each hatch's clip rect, and what the tessellator leaves out), the range
-/// drawn, the pixels per point and the tessellation options (rounding to pixels, feathering), and the theme's text
-/// and weak text colours (the outlines and the marks).
-#[derive(Debug, Clone, PartialEq)]
+/// drawn, the pixels per point and the tessellation options (rounding to pixels, feathering), the painter's opacity
+/// (the colours, [`faded`]), and the theme's text and weak text colours (the outlines and the marks).
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Geometry {
     rect: Rect,
     clip: Rect,
     range: (i64, i64),
     pixels_per_point: f32,
     options: TessellationOptions,
+    opacity: f32,
     ink: (Color32, Color32),
 }
 
 /// The parts of each lane ([`Part`]): a lane is one mesh, cut after each hatch, whose lines are a mesh of their own
-/// (they keep their clip rect), and after each segment wide enough for a text, which is painted between the two
-/// meshes at each pass.
+/// (they keep their clip rect), and after each segment wider than [`TEXT_ROOM_MIN`] with a text, which is laid out
+/// at each pass and painted between the two meshes when it fits.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Drawing {
     lanes: Vec<Vec<Part>>,
@@ -491,8 +516,8 @@ pub(crate) struct Drawing {
 
 impl Drawing {
     /// The parts of `lanes` drawn with `g`, tessellated as the window tessellates the shapes they replace: with the
-    /// same pixels per point and options, each part with the clip rect it is painted with. Rects, lines and polygons
-    /// read neither the font atlas's size nor its prepared discs.
+    /// same pixels per point and options, each part with the clip rect it is painted with and faded to the painter's
+    /// opacity. Rects, lines and polygons read neither the font atlas's size nor its prepared discs.
     fn of(lanes: &[Lane], g: &Geometry) -> Drawing {
         let mut tessellator = Tessellator::new(g.pixels_per_point, g.options, [1, 1], Vec::new());
         let mut drawn = Vec::with_capacity(lanes.len());
@@ -500,6 +525,7 @@ impl Drawing {
             let mut out = Tessellating {
                 tessellator: &mut tessellator,
                 clip: g.clip,
+                opacity: g.opacity,
                 mesh: Mesh::default(),
                 shapes: 0,
                 parts: Vec::new(),
@@ -537,18 +563,25 @@ impl Drawing {
 /// revision of its answer and its options), and [`Geometry`], then drawn at each pass as meshes. Before, each pass
 /// added and tessellated a shape per segment (with Details on, about 19 000 over an answer of 4 096 runs).
 ///
-/// Bound: one drawing, replaced at each new key or geometry; its size follows the shapes of the lanes drawn: over
-/// Bottlenecks' largest answer (4 096 runs at 6 h, Details on, 1 280 x 900 points) about 150 000 vertices and
-/// 5.4 MB.
+/// The geometry holds the plot's screen position, which a scroll or a resize changes at every pass: a drawing is made
+/// only for a plot that stands where the pass before drew it, and a pass whose plot moved draws the shapes one by one
+/// (BC-3389: a drawing made at each such pass, left at the next, cost more than the shapes it replaced).
+///
+/// Bound: one drawing, replaced at each new key or geometry, and the geometry of the last pass; the drawing's size
+/// follows the shapes of the lanes drawn: over Bottlenecks' largest answer (4 096 runs at 6 h, Details on, 1 280 x
+/// 900 points) about 150 000 vertices and 562 000 indices, 5.0 MiB.
 #[derive(Debug)]
 pub struct KeptDrawing<K> {
     kept: Kept<(K, Geometry), Arc<Drawing>>,
+    /// The geometry of the last pass drawn with this slot.
+    last: Cell<Option<Geometry>>,
 }
 
 impl<K> Default for KeptDrawing<K> {
     fn default() -> Self {
         KeptDrawing {
             kept: Kept::default(),
+            last: Cell::new(None),
         }
     }
 }
@@ -557,16 +590,21 @@ impl<K: Clone> Clone for KeptDrawing<K> {
     fn clone(&self) -> Self {
         KeptDrawing {
             kept: self.kept.clone(),
+            last: self.last.clone(),
         }
     }
 }
 
 impl<K: Clone + PartialEq> KeptDrawing<K> {
-    /// The drawing of `lanes` with `geometry`: the kept one while `key` and `geometry` are those it was made for.
-    fn get(&self, key: &K, geometry: Geometry, lanes: &[Lane]) -> Arc<Drawing> {
-        let made = geometry.clone();
-        self.kept.get((key.clone(), geometry), || {
-            Arc::new(Drawing::of(lanes, &made))
+    /// The drawing of `lanes` with `geometry` for this pass: the kept one while `key` and `geometry` are those it was
+    /// made for, a new one when the plot stands where the pass before drew it, and `None` when it moved since
+    /// (BC-3389): that pass draws the shapes one by one.
+    fn get(&self, key: &K, geometry: Geometry, lanes: &[Lane]) -> Option<Arc<Drawing>> {
+        let still = self.last.replace(Some(geometry)) == Some(geometry);
+        still.then(|| {
+            self.kept.get((key.clone(), geometry), || {
+                Arc::new(Drawing::of(lanes, &geometry))
+            })
         })
     }
 
@@ -660,7 +698,7 @@ pub fn names_width(ui: &Ui, names: &[&str]) -> f32 {
 /// Draws `lanes` over `view` with the full available width: a column of lane names, each a label node (elided to
 /// the column, whole on hover, LUI-30), and the plot, one AccessKit node named `name` with the value `value`. With
 /// `kept`, the lanes are drawn from the tessellation kept in `kept.0` under the key `kept.1`, which changes whenever
-/// `lanes` do (item 312, [`KeptDrawing`]).
+/// `lanes` do, while the plot stands still (item 312, [`KeptDrawing`]).
 pub fn show<K: Clone + PartialEq>(
     ui: &mut Ui,
     (name, value): (&str, &str),
@@ -749,8 +787,8 @@ fn lane_name(ui: &mut Ui, lane: &Lane, width: f32, font: &egui::FontId) {
 }
 
 /// The plot of the lanes, `width` points wide: the axis (its labels centred on their marks when `centred`, after them
-/// otherwise), the segments, outlines and marks (from the tessellation kept in `kept` under its key, when given), and
-/// the cursor.
+/// otherwise), the segments, outlines and marks (from the tessellation kept in `kept` under its key, when given and
+/// the plot stands still), and the cursor.
 fn plot<K: Clone + PartialEq>(
     ui: &mut Ui,
     (name, value): (&str, &str),
@@ -844,22 +882,27 @@ fn plot<K: Clone + PartialEq>(
     }
     let clip = painter.clip_rect();
     let ink = (text_colour, weak);
-    // Item 312: the tessellation kept by the caller. A painter that fades what it paints (a disabled or fading ui,
-    // never these pages) draws the shapes one by one: egui would fade a copy of each kept mesh at each pass, after
-    // the tessellation instead of before it.
+    // Item 312: the tessellation kept by the caller, faded to the painter's opacity (BC-3390: the page is dimmed while
+    // the window is disconnected, DEC-119), while the plot stands still (BC-3389). At opacity 0 the shapes are drawn
+    // one by one: the painter adds an empty shape in place of each.
     let drawing = kept
-        .filter(|_| painter.opacity() >= 1.0)
-        .map(|(slot, key)| {
+        .filter(|_| painter.opacity() > 0.0)
+        .and_then(|(slot, key)| {
             let geometry = Geometry {
                 rect,
                 clip,
                 range,
                 pixels_per_point: painter.pixels_per_point(),
                 options: ui.ctx().tessellation_options(|o| *o),
+                opacity: painter.opacity(),
                 ink,
             };
             slot.get(key, geometry, lanes)
         });
+    // The kept meshes are faded already: a painter of opacity 1 adds them as they are (one that fades would fade a copy
+    // of each mesh at every pass, after the tessellation instead of before it).
+    let mut opaque = painter.clone();
+    opaque.set_opacity(1.0);
     for (i, lane) in lanes.iter().enumerate() {
         let row = row_of(rect, i);
         painter.rect_filled(row, 0.0, visuals.extreme_bg_color);
@@ -868,10 +911,10 @@ fn plot<K: Clone + PartialEq>(
                 for part in drawing.lanes.get(i).into_iter().flatten() {
                     match part {
                         Part::Plot(mesh) => {
-                            painter.add(Shape::Mesh(Arc::clone(mesh)));
+                            opaque.add(Shape::Mesh(Arc::clone(mesh)));
                         }
                         Part::Hatch(clip, mesh) => {
-                            painter
+                            opaque
                                 .with_clip_rect(*clip)
                                 .add(Shape::Mesh(Arc::clone(mesh)));
                         }

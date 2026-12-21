@@ -65,17 +65,27 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest was drawing the lanes' shapes, one per segment, hatch line,
   outline and mark at each pass. Since item 312 (BC-175) the lanes are drawn from their tessellation, kept under the
   same key and the plot's geometry (`lanes::KeptDrawing`: the plot's rect and clip rect, the range, the pixels per
-  point, the tessellation options and the theme's text and weak text colours): a lane is one mesh, cut after each
-  hatch, whose lines keep a clip rect of their own, and after each segment wide enough for its text, which is laid
-  out at each pass. The window gets the same primitives as from the shapes, vertex for vertex. Over the same answer
-  a pass takes 0.90 ms instead of 2.23 ms with 1 936 shapes instead of 10 326 (Details on: 1.58 instead of 4.08 ms,
-  1 960 shapes instead of 19 011; 5 min strips with Details: 1.15 instead of 2.01 ms, 400 shapes instead of 9 481;
-  release build, the median of 10 interleaved runs under other builds' load, 2026-12-20); the 882 hatches of its
-  capped runs and gaps, two meshes each, are most of the shapes left. With Details on the kept tessellation holds
-  about 150 000 vertices (5.4 MB). Tests: `timeline::built_tests`,
+  point, the tessellation options, the painter's opacity and the theme's text and weak text colours): a lane is one
+  mesh, cut after each hatch, whose lines keep a clip rect of their own, and after each segment wider than 9 points
+  that has a text, which is laid out at each pass and drawn only when it fits. The window gets the same primitives as
+  from the shapes, vertex for vertex, on the page dimmed while the window is disconnected too (DEC-119, BC-3390: each
+  shape is faded before it is tessellated, as egui fades a shape it is given, and the meshes are added unfaded). The
+  plot's rect is a screen position, which a scroll or a resize changes at every pass: a tessellation is made only for
+  a plot that stands where the pass before drew it, and a pass whose plot moved draws the shapes one by one, as
+  before item 312 (BC-3389: a tessellation made at each such pass, and left at the next, cost more than the shapes).
+  Over the same answer a pass takes 0.90 ms instead of 2.23 ms with 1 936 shapes instead of 10 326 (Details on: 1.58
+  instead of 4.08 ms, 1 960 shapes instead of 19 011; 5 min strips with Details: 1.15 instead of 2.01 ms, 400 shapes
+  instead of 9 481; release build, the median of 10 interleaved runs under other builds' load, 2026-12-20).
+  Disconnected, it takes 1.33 ms with 1 930 shapes instead of 2.60 ms with 10 320 shapes drawn one by one (Details on:
+  2.42 instead of 5.42 ms, 1 951 shapes instead of 19 002; 10 runs interleaved with the same build forced to draw the
+  shapes one by one, 2026-12-21). While the plot moves (the window a point lower or higher at each pass), a pass as
+  the window draws it takes 1.51 ms, the cost of the shapes drawn one by one (1.52 ms), where a tessellation made at
+  each such pass took 1.85 ms (16 interleaved runs, 2026-12-21). The 852 hatches drawn (the answer's capped runs and
+  gaps), each a mesh of its own and a cut in its lane's mesh, are 1 704 of the 1 936 shapes left. With Details on the
+  kept tessellation holds 149 880 vertices and 561 864 indices (5.0 MiB). Tests: `timeline::built_tests`,
   `timeline::cache::tests::each_answer_taken_has_a_revision_of_its_own`, `lanes::drawn_tests`. Measurements' lanes
-  item, which draws at most one rectangle per point column (item 298) and keeps no tessellation, reads the same cache
-  the same way (item 317): it reads the answer again only when the cache holds another,
+  item, which draws at most one rectangle per column and lane (item 298) and keeps no tessellation, reads the same
+  cache the same way (item 317): it reads the answer again only when the cache holds another,
   and keeps its lanes (`history::context::Built`) under the revision of the answer read, `Model::device_names_key`
   and the theme's visuals, where each pass computed a fingerprint of the runs (55 µs over 4 096 runs). With the page
   at 6 h, so that the lanes draw the whole answer of 4 096 runs, the first pass of a second of Measurements takes

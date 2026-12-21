@@ -7,7 +7,7 @@
 //! window draws it with no accessibility client, at the top of the page (`BENCH pass window <page>`: no harness,
 //! AccessKit off; item 509). The gallery's service answers every Timeline request with an Unsupported error, so
 //! Bottlenecks and Measurements' lanes item draw no runs there: two more tests time them over an answer of 4 096 runs
-//! (P-F21, item 317).
+//! (P-F21, item 317), Bottlenecks also while the page moves and while the window is disconnected (item 312).
 //!
 //! It prints and asserts nothing about time. Slow tier, to be read from a release build:
 //! `cargo nextest run --release -p perfy --test ui_pass_cost --profile slow --no-capture`.
@@ -23,13 +23,13 @@ use common::*;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use perfy::ui::app::{App, AppConfig, Page};
+use perfy::ui::app::{App, AppConfig, DIMMED_OPACITY, Page};
 use perfy::ui::format::{NumberStyle, with_unit};
 use perfy::ui::pages::history::RangePreset;
 use perfy::ui::prefs::Prefs;
-use perfy::ui::source::Event;
 use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
+use perfy::ui::source::{ErrorKind, Event, SourceError};
 use perfy_model::frame::GroupFrame;
 use perfy_model::time::{ManualClock, Timestamp};
 use perfy_wire::advice::{EventKind, EventLine, Line};
@@ -37,7 +37,7 @@ use perfy_wire::timeline::{
     EpisodeLine, LabelState, Name, TimelinePer, TimelineReply, TimelineRun,
 };
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The rounds timed per page.
 const ROUNDS: usize = 60;
@@ -138,6 +138,11 @@ enum Driver {
 struct Bench {
     driver: Driver,
     replay: Replay,
+    /// Whether each pass draws the window a point lower or higher than the pass before, as a page that scrolls moves
+    /// its content (item 312, BC-3389).
+    moving: bool,
+    /// The passes run.
+    passes: u64,
 }
 
 fn bench(size: egui::Vec2) -> Bench {
@@ -160,6 +165,8 @@ fn bench_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
     Bench {
         driver: Driver::Harness(Box::new(h)),
         replay,
+        moving: false,
+        passes: 0,
     }
 }
 
@@ -187,6 +194,8 @@ fn window_with(size: egui::Vec2, timeline: Option<TimelineReply>) -> Bench {
             input: Box::new(input),
         },
         replay,
+        moving: false,
+        passes: 0,
     };
     for _ in 0..8 {
         b.pass();
@@ -242,7 +251,7 @@ impl Bench {
 
     /// Applies the frames of the next second to the model and moves the clock, as one second of live data does.
     fn one_more_second(&mut self) {
-        let Bench { driver, replay } = self;
+        let Bench { driver, replay, .. } = self;
         let app = match driver {
             Driver::Harness(h) => h.state_mut(),
             Driver::Window { app, .. } => &mut **app,
@@ -264,8 +273,32 @@ impl Bench {
         }
     }
 
-    /// One pass and its tessellation: the time in ms and the number of shapes.
+    /// Draws the window from `y` points down the screen, its size kept (the harness takes the screen rect out of its
+    /// input at each step: it is given again).
+    fn place_at(&mut self, y: f32) {
+        let at = |size: egui::Vec2| Some(egui::Rect::from_min_size(egui::pos2(0.0, y), size));
+        match &mut self.driver {
+            Driver::Harness(h) => {
+                let size = h.ctx.viewport_rect().size();
+                h.input_mut().screen_rect = at(size);
+            }
+            Driver::Window { ctx, input, .. } => input.screen_rect = at(ctx.viewport_rect().size()),
+        }
+    }
+
+    /// Starts or stops moving the window at each pass ([`Bench::moving`]); stopped, it stands at the top again.
+    fn set_moving(&mut self, moving: bool) {
+        self.moving = moving;
+        self.place_at(0.0);
+    }
+
+    /// One pass and its tessellation: the time in ms and the number of shapes. A moving bench first moves the window
+    /// a point from where the pass before drew it.
     fn pass(&mut self) -> (f64, usize) {
+        self.passes += 1;
+        if self.moving {
+            self.place_at((self.passes % 2) as f32);
+        }
         let start = Instant::now();
         match &mut self.driver {
             Driver::Harness(h) => {
@@ -440,18 +473,51 @@ fn large_timeline() -> TimelineReply {
 }
 
 /// P-F21: the cost of a pass of Bottlenecks over an answer of 4 096 runs, as drawn per second, with "Details" on,
-/// and in strips of 5 minutes with "Details" on.
+/// and in strips of 5 minutes with "Details" on. Per second, with and without "Details", also while the page moves
+/// and while the window is disconnected ([`time_moving_and_dimmed`], item 312); per second also as the window draws
+/// it with no accessibility client (the harness's driver clones every shape of a pass, a cost that follows their
+/// number).
 #[test]
 fn slow_bench_pass_cost_bottlenecks_4096_runs() {
-    let mut b = bench_with(egui::vec2(SIZE[0], SIZE[1]), Some(large_timeline()));
+    let size = egui::vec2(SIZE[0], SIZE[1]);
+    let mut b = bench_with(size, Some(large_timeline()));
     b.app_mut().page = Page::Timeline;
     time_page(&mut b, "Bottlenecks, 4096 runs, per second");
+    time_moving_and_dimmed(&mut b, "Bottlenecks, 4096 runs, per second");
     b.harness().get_by_label("Details: off").click();
     time_page(&mut b, "Bottlenecks, 4096 runs, per second, Details");
+    time_moving_and_dimmed(&mut b, "Bottlenecks, 4096 runs, per second, Details");
     b.harness().get_by_label("5 min").click();
     time_page(&mut b, "Bottlenecks, 4096 runs, 5 min strips, Details");
     let period = value_of(b.harness(), "Visible period");
     assert!(period.starts_with("Visible period (6"), "{period}");
+    let mut w = window_with(size, Some(large_timeline()));
+    w.app_mut().page = Page::Timeline;
+    time_page(&mut w, "window Bottlenecks, 4096 runs, per second");
+    time_moving_and_dimmed(&mut w, "window Bottlenecks, 4096 runs, per second");
+    let period = w.value("Visible period");
+    assert!(period.starts_with("Visible period (6"), "window: {period}");
+}
+
+/// Times the page shown under `label` followed by ", moving", each pass drawing the window a point lower or higher
+/// than the pass before, as a page that scrolls moves its content (BC-3389), then by ", disconnected", the page
+/// dimmed with its answer kept (DEC-119, BC-3390); and leaves the window as it was, settled (a click finds its
+/// widgets where the last pass drew them).
+fn time_moving_and_dimmed(b: &mut Bench, label: &str) {
+    b.set_moving(true);
+    time_page(b, &format!("{label}, moving"));
+    b.set_moving(false);
+    let (connection, since) = (b.app().model.connection.clone(), b.app().model.connected_at);
+    b.app_mut().model.apply(Event::Disconnected {
+        error: SourceError::new(ErrorKind::Closed, "The pipe closed"),
+        retry_in: Duration::from_secs(3_600),
+    });
+    time_page(b, &format!("{label}, disconnected"));
+    assert_eq!(b.app().page_opacity(), DIMMED_OPACITY, "{label}: dimmed");
+    let model = &mut b.app_mut().model;
+    model.connection = connection;
+    model.connected_at = since;
+    b.settle();
 }
 
 /// Item 317: the cost of a pass of Measurements whose lanes item (the Overview's first item) draws an answer of
