@@ -1405,29 +1405,32 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `the_legend_names_the_colours_of_the_lanes_in_both_themes`; `palette`
   `the_family_colours_stay_apart_contrast_and_avoid_the_status_hues`
   (colour-vision simulation, contrast against the plot, status hues), `timeline` `lane_colours_follow_the_resource_family`.
-- Score lanes (item 283, SCORE-LANES, `timeline/score_lanes.rs`): with "Details" on, one heat lane per resource of
-  the stored saturation score (`label.score.*`), "GPU score", "VRAM score", ..., in the catalogue order of the
-  Saturation rows, after the resource lanes and before the tag lanes. They are read with `QuerySeries` over the
-  range shown (requests of at most 64 series, one column per point of the plot and at most one per second up to
-  6 h, per minute beyond: the Timeline's own resolution), asked again when the range changes; with Details off
-  nothing is asked. Each column takes the resource's family colour (DEC-130), more opaque the higher its highest
-  score (in tenths; touching columns of one level are one segment); a column without a finite value or under 0.05
-  is not drawn, a score out of 0-1 is clamped. A lane is named as the resource's Saturation row (item 302,
+- Score lanes (item 283, SCORE-LANES, `timeline/score_lanes.rs`): with "Details" on, one heat lane per resource of the
+  stored saturation score (`label.score.*`), "GPU score", "VRAM score", ..., in the catalogue order of the Saturation
+  rows, after the resource lanes and before the tag lanes. They are read with `QuerySeries` over the range shown
+  (requests of at most 64 series, one column per point of the plot and at most one per second up to 6 h, per minute
+  beyond: the Timeline's own resolution), asked again when the range changes and with each answer of the Timeline they
+  are drawn with, so that "Refresh" or F5 and a new connection ask them again over an unchanged range (item 310,
+  BC-221: before, a range asked or answered last was not asked again, and the lanes kept the scores of before); with
+  Details off nothing is asked. Each column takes the resource's family colour (DEC-130), more opaque the higher its
+  highest score (in tenths; touching columns of one level are one segment); a column without a finite value or under
+  0.05 is not drawn, a score out of 0-1 is clamped. A lane is named as the resource's Saturation row (item 302,
   BC-2999: "Disk D: (HDD) score", never the entity key), its full name in the hover text; a device the inventory no
-  longer lists has no lane (BC-2952). The lane's name has the meaning on hover ("saturation score, 0 to 1,
-  not a utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the
-  pointer first ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The
-  legend adds "Score lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and
-  the Explain panel's Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks
-  scores status") and the other lanes stay; the refused range is asked again 2 s later, then after a wait that
-  doubles at each refusal that follows, at most a minute, until an answer; another range is asked at once (BC-91,
-  item 297: before, a range refused while no earlier answer was kept was asked again at each answer, as fast as the
-  service refused it). The gallery's scene `timeline-full-details` shows them. Tests:
-  `timeline::score_lanes::tests` (`a_refused_key_waits_before_it_is_asked_again`); `ui_timeline`
-  `score_lanes_appear_with_details_on_only_in_both_themes`, `a_score_lane_names_its_value_on_hover`,
+  longer lists has no lane (BC-2952). The lane's name has the meaning on hover ("saturation score, 0 to 1, not a
+  utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the pointer first
+  ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The legend adds "Score
+  lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and the Explain panel's
+  Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks scores status") and the
+  other lanes stay; the refused range is asked again 2 s later, then after a wait that doubles at each refusal that
+  follows, at most a minute, until an answer; another range is asked at once (BC-91, item 297: before, a range refused
+  while no earlier answer was kept was asked again at each answer, as fast as the service refused it). The gallery's
+  scene `timeline-full-details` shows them. Tests: `timeline::score_lanes::tests`
+  (`a_refused_key_waits_before_it_is_asked_again`, `another_timeline_answer_of_the_same_range_asks_the_scores_again`);
+  `ui_timeline` `score_lanes_appear_with_details_on_only_in_both_themes`, `a_score_lane_names_its_value_on_hover`,
   `absurd_or_absent_scores_keep_the_page_rendering`,
   `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`,
-  `a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes`.
+  `a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes`,
+  `refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes`.
 - Strip selector (TL-AGG): "Per second", "1 min", "5 min", "30 min" under the range bar. "Per second" asks the service
   per second and is offered for ranges up to 6 h (disabled, with the reason as hover text, beyond); the default is per
   second up to 6 h, else 1 min, and the choice is kept for the session only. The other sizes ask per minute; 5 and

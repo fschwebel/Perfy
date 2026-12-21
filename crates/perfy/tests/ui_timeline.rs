@@ -4913,6 +4913,51 @@ fn a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes() {
     }
 }
 
+/// Item 310 (BC-221): "Refresh" asks the score lanes again on an unchanged range, once, with the Timeline it asks again;
+/// the lanes stay drawn. Before, a range asked or answered last was not asked again, and the lanes kept the scores of
+/// before. In both themes.
+#[test]
+fn refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, asked) = gpu_source_asked(look);
+        show_details(&mut h);
+        h.run_steps(3);
+        let scored = |asked: &Arc<Mutex<Asked>>| {
+            asked
+                .lock()
+                .expect("lock")
+                .label_queries
+                .iter()
+                .filter(|q| q.px > 1)
+                .count()
+        };
+        let timelines = |asked: &Arc<Mutex<Asked>>| asked.lock().expect("lock").timelines.len();
+        let (before, asked_timelines) = (scored(&asked), timelines(&asked));
+        assert!(before > 0, "the scores of the range are asked");
+        let range = value_of(&h, "Bottlenecks range");
+        h.get_by_label("Refresh").click();
+        h.run_steps(4);
+        assert_eq!(
+            value_of(&h, "Bottlenecks range"),
+            range,
+            "an unchanged range"
+        );
+        assert_eq!(
+            timelines(&asked),
+            asked_timelines + 1,
+            "the Timeline asked again"
+        );
+        assert_eq!(scored(&asked), 2 * before, "the scores asked again");
+        h.run_steps(6);
+        assert_eq!(scored(&asked), 2 * before, "once");
+        assert!(
+            all_lane_names(&h).iter().any(|n| n == "GPU score"),
+            "{:?}",
+            all_lane_names(&h)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // D1 (item 289, BC-2963): a request that a newer one of its kind replaced in the session's queue.
 

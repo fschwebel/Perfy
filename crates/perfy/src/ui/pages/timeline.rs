@@ -2560,7 +2560,8 @@ fn lanes_part(
         .selected_second()
         .map(whole_second)
         .filter(|t| reply.from <= *t && *t < reply.to);
-    // Item 283: with Details on, the score lanes are asked at one column per point of the plot.
+    // Item 283: with Details on, the score lanes are asked at one column per point of the plot, and again with each
+    // answer of the Timeline (item 310).
     if app.timeline.details {
         let width = ui.available_width() * (1.0 - lanes::LABEL_SHARE);
         let seconds = reply.to.micros_since(reply.from) / SECOND_US;
@@ -2568,6 +2569,7 @@ fn lanes_part(
             from: reply.from,
             to: reply.to,
             px: score_lanes::columns_for(seconds, reply.per, width),
+            answer: app.timeline.data.revision(),
         };
         score_lanes::ask(app, key);
     }
