@@ -9,7 +9,8 @@
 //! hold yet, so their rules are tested on constructed summaries in `perfy-analyze`.
 
 use super::*;
-use crate::analytics::tests::{T0, replay, write_trace};
+// The direct writers commit without a flush: the tests check what the store holds, not its durability (BC-3334).
+use crate::analytics::tests::{T0, no_flush, replay, write_trace};
 use perfy_analyze::SecondInput;
 use perfy_analyze::advice::workload_rules::Phase;
 use perfy_analyze::synth;
@@ -107,6 +108,7 @@ fn replayed_week(dir: &TestDir) -> std::path::PathBuf {
     {
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        no_flush(&w);
         let snapshot = Snapshot::new(Timestamp::from_secs(T0 - 1), synth::reference_facts())
             .expect("snapshot");
         w.record_inventory(&snapshot).expect("inventory");
@@ -116,6 +118,7 @@ fn replayed_week(dir: &TestDir) -> std::path::PathBuf {
     assert_eq!(replayed, db);
     let conn = open(&db, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    no_flush(&w);
     let report = w
         .run_daily(now(), &JobPolicy::default())
         .expect("daily job");
@@ -233,6 +236,7 @@ fn the_ai_placement_comes_from_the_stored_per_process_series() {
     {
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        no_flush(&w);
         let snapshot = Snapshot::new(Timestamp::from_secs(T0 - 1), synth::reference_facts())
             .expect("snapshot");
         w.record_inventory(&snapshot).expect("inventory");
@@ -275,6 +279,7 @@ fn replayed_with(dir: &TestDir, inputs: &[SecondInput], extra: &[(&str, &str)]) 
     {
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        no_flush(&w);
         let mut facts = synth::reference_facts();
         facts.extend(
             extra
@@ -644,6 +649,7 @@ fn the_headroom_read_day_by_day_equals_the_read_of_the_window() {
             ..StagePolicy::default()
         };
         let mut w = Writer::new(open(&db, Access::ReadWrite).expect("open"), policy);
+        no_flush(&w);
         let since = Timestamp::from_secs(T0);
         w.register_group(LABEL_GROUP.id, LABEL_GROUP.name, LABEL_GROUP.period_us)
             .expect("group");
@@ -979,6 +985,7 @@ fn replayed_with_bios_change(dir: &TestDir, inputs: &[SecondInput], change_at: i
     {
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        no_flush(&w);
         for (at, bios) in [(T0 - 1, "1.10"), (T0 + change_at, "1.20")] {
             let mut facts = synth::reference_facts();
             facts.push(perfy_model::inventory::Item::new("bios.version", bios).expect("item"));
@@ -1517,6 +1524,7 @@ fn heavy_store_holding(
         ..StagePolicy::default()
     };
     let mut w = Writer::new(conn, policy);
+    no_flush(&w);
     let snapshot = Snapshot::new(
         Timestamp::from_secs(now - 31 * DAY),
         synth::reference_facts(),
@@ -2537,6 +2545,7 @@ fn a_temperature_without_its_limit_names_power_or_temperature() {
     {
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        no_flush(&w);
         let facts: Vec<perfy_model::inventory::Item> = synth::reference_facts()
             .into_iter()
             .map(|i| match i.key.as_str() {
@@ -2718,6 +2727,7 @@ fn p1d_store(dir: &TestDir, (peak, occt, block): (i64, i64, i64)) -> (StoreView,
     {
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        no_flush(&w);
         let snapshot = Snapshot::new(Timestamp::from_secs(T0 - 1), synth::reference_facts())
             .expect("snapshot");
         w.record_inventory(&snapshot).expect("inventory");
@@ -3389,6 +3399,7 @@ fn game_seconds_store(
         ..StagePolicy::default()
     };
     let mut w = Writer::new(open(&db, Access::ReadWrite).expect("open"), policy);
+    no_flush(&w);
     let since = Timestamp::from_secs(T0);
     let (g1, g2) = (GroupId(1), GroupId(2));
     w.register_group(g1, "fast", 1_000_000).expect("group");

@@ -311,6 +311,13 @@ Rules per tier:
   `std::time::Instant` and report the median and p95 (for example `crates/perfy-store/src/bench_tests.rs`); the
   harness is per test, not a `perfy-testkit` module. Results that gate a decision are recorded with the method,
   conditions and sample count ([report-style.md](report-style.md#4-evidence-dates-and-numbers)).
+- **Stores written by tests**: a test that writes a store to check what it holds, not its durability, commits
+  without a flush (BC-3334): `no_flush` sets `synchronous=OFF` on its writer's connection (perfy-store
+  `retention_tests.rs` and `stats.rs`, perfy-collector `analytics::tests`). With the store's flush at each commit
+  (`synchronous=FULL`), such a test mostly waits for the disk, longer while other builds and tests write to it
+  (BC-87); the rows and what a reader sees are the same. The daily job's crash matrix and the kill harness (section
+  6) keep `FULL`, as shipped, and so does the console host's own connection in the replays of
+  `analytics::tests::replay`.
 - **Clock and locale**: a manual clock (`perfy_model::time::ManualClock`) and explicit `FormatProfile` values; tests
   never sleep to wait for time to pass.
 - **Runtime test providers**: scheduler and watchdog tests may use purpose-built providers that hang, panic or run

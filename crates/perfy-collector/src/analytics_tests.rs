@@ -1593,6 +1593,18 @@ pub(crate) fn replay(dir: &TestDir, trace: &std::path::Path) -> std::path::PathB
     dir.join("data").join(crate::datadir::DB_FILE)
 }
 
+/// Commits on `w`'s connection no longer wait for the disk: `synchronous=OFF` in place of the store's `FULL`
+/// (BC-3334). For the tests that write a store directly to check what it holds, whose time is otherwise mostly the
+/// wait for the flush of each commit. The commits, the rows and what a reader sees stay the same; a crashed test
+/// process loses nothing it committed either way (the operating system keeps the written pages), only a power loss
+/// or a crash of the operating system would. perfy-store's tests of durability (the daily job's crash matrix, the
+/// kill harness) keep `FULL`, and so does the console host's own connection in [`replay`].
+pub(crate) fn no_flush(w: &perfy_store::writer::Writer) {
+    w.connection()
+        .pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+}
+
 /// A replayed trace goes through the online classifier: every second of the trace gets its record (a replay
 /// at maximum speed waits for the classifier instead of dropping seconds).
 #[test]

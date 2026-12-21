@@ -3019,6 +3019,8 @@ pub(crate) fn evaluate_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The tests' writers commit without a flush: they check what the store holds, not its durability (BC-3334).
+    use crate::analytics::tests::no_flush;
 
     /// Follow-up of review R447 (F2-a): D8 matches the inventory's placeholder of an account Perfy does not name by
     /// its text, so the collector's and the analyzer's constants are the same words.
@@ -3130,6 +3132,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-vram-peaks");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "slow", 1_000_000).expect("group");
         let gpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_1&REV_C0\4&1&0&0").expect("gpu");
@@ -3246,6 +3249,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-x3d-parked");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "slow", 1_000_000).expect("group");
         let lps: Vec<_> = (16..18u16)
@@ -3405,6 +3409,7 @@ mod tests {
             ..StagePolicy::default()
         };
         let mut w = Writer::new(conn, policy);
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "slow", 1_000_000).expect("group");
         let ids: Vec<_> = (0..lps)
@@ -3568,6 +3573,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-game-listed");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = crate::analytics::ANALYSED_GROUP;
         w.register_group(g, "fast", 1_000_000).expect("group");
         let d = metrics::desc("session.game_listed", EntityKey::system(), "agent").expect("series");
@@ -3684,6 +3690,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-game-listed-undecodable");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = crate::analytics::ANALYSED_GROUP;
         w.register_group(g, "fast", 1_000_000).expect("group");
         let d = metrics::desc("session.game_listed", EntityKey::system(), "agent").expect("series");
@@ -3808,6 +3815,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-stress-unreadable");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str| {
@@ -3896,6 +3904,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-peak-not-checked");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str| {
@@ -3964,6 +3973,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-one-checked-day");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str| {
@@ -4068,6 +4078,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-high-not-checked");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str| {
@@ -4171,6 +4182,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-ram-latest");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = GroupId(1);
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str| {
@@ -4542,6 +4554,7 @@ mod tests {
                 open(&dir.join("perfy.db"), Access::ReadWrite).expect("open"),
                 policy,
             );
+            no_flush(&w);
             let g = crate::analytics::ANALYSED_GROUP;
             w.register_group(g, "fast", 1_000_000).expect("group");
             let mut reg = |metric: &str, entity: EntityKey, source: &str| {
@@ -4658,6 +4671,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-commit-midnight");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = crate::analytics::ANALYSED_GROUP;
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str, entity: EntityKey, source: &str| {
@@ -4797,6 +4811,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-stress-hours-match");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let (g, other) = (crate::analytics::ANALYSED_GROUP, GroupId(2));
         w.register_group(g, "fast", 1_000_000).expect("group");
         w.register_group(other, "2s", 2_000_000).expect("group");
@@ -4898,6 +4913,7 @@ mod tests {
             let dir = perfy_testkit::TestDir::new(name);
             let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
             let mut w = Writer::new(conn, StagePolicy::default());
+            no_flush(&w);
             let (g, o) = (crate::analytics::ANALYSED_GROUP, GroupId(2));
             w.register_group(g, "fast", 1_000_000).expect("group");
             w.register_group(o, "2s", 2_000_000).expect("group");
@@ -4961,6 +4977,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new(name);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = crate::analytics::ANALYSED_GROUP;
         w.register_group(g, "fast", 1_000_000).expect("group");
         for h in hours {
@@ -5097,6 +5114,7 @@ mod tests {
         let mut w =
             perfy_store::writer::Writer::resume(conn, perfy_store::writer::StagePolicy::default())
                 .expect("writer");
+        no_flush(&w);
         let span = (
             Timestamp::from_micros(first * HOUR_US),
             Timestamp::from_micros((first + 4) * HOUR_US),
@@ -5157,6 +5175,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-other-group-undecodable");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let (g, o) = (crate::analytics::ANALYSED_GROUP, GroupId(2));
         w.register_group(g, "fast", 1_000_000).expect("group");
         w.register_group(o, "other", 1_000_000).expect("group");
@@ -5239,6 +5258,7 @@ mod tests {
         let dir = perfy_testkit::TestDir::new("advice-cmd-commit-detail");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         let g = crate::analytics::ANALYSED_GROUP;
         w.register_group(g, "fast", 1_000_000).expect("group");
         let mut reg = |metric: &str, entity: EntityKey, source: &str| {

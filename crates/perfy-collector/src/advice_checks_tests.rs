@@ -5,6 +5,8 @@
 #![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use super::*;
+// The writer commits without a flush: the tests check what the store holds, not its durability (BC-3334).
+use crate::analytics::tests::no_flush;
 use perfy_analyze::advice::{Check, RuleId, State};
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::identity::{EntityKey, SeriesId};
@@ -31,6 +33,7 @@ impl Store {
     fn new(dir: &TestDir) -> Store {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        no_flush(&w);
         w.register_group(FAST, "1s", 1_000_000).expect("group");
         w.register_group(SLOW, "10min", 600_000_000).expect("group");
         Store { w }
