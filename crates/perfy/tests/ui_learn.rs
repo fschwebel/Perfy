@@ -374,7 +374,8 @@ fn the_v_cache_lesson_follows_the_layout() {
 // --- The page -------------------------------------------------------------------------------------------------
 
 /// The gallery machine with the advice fixture and `advice` changes, `look`, `width` points wide. The source replays
-/// the 15 minutes the window keeps of each series (item 510: the same rings and latest values as the whole hour).
+/// the 15 minutes the window keeps of each series (item 510: the same rings, latest values and periods as the whole
+/// hour, `ui_widths` `the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay`).
 fn gallery_harness(
     look: Look,
     width: f32,

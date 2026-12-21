@@ -2790,8 +2790,8 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
 - **DataSource** (`source`): the trait mirrors wire v1 plus `top_processes`. `PipeSource` wraps
   `perfy_ipc::client::Client` (endpoint `Perfy.Ui.v1` with `ServerCheck::collector_service()`, or in debug builds
   only a console host with the current-user check, from `perfy ui --pipe <name>` or the Settings developer field).
-  `TraceSource` answers from a trace in memory: catalogue, pushes up to "now" (with `with_live_span` only the
-  15 minutes of each group that the window keeps, item 510), M4 envelopes with the store's
+  `TraceSource` answers from a trace in memory: catalogue, pushes up to "now" (with `with_live_span` only the frames
+  that hold each series' last 15 minutes, which the window keeps, item 510), M4 envelopes with the store's
   column formula, gaps beyond two periods, injected statuses, inventory and gap causes. A `Session` connects,
   sends Catalog, Status, Diagnostics, Inventory and the process request, subscribes to all series, refreshes every
   5 s and reconnects with backoff 1 s to 30 s; `ThreadFeed` runs it on a worker thread (the window), `InlineFeed`

@@ -60,7 +60,8 @@ fn default_look() -> common::Look {
 /// A window over `data` in `look` (agent available as in the default local facts) at `width` x [`HEIGHT`] points
 /// and `ppp` pixels per point, on Now once the live data is replayed, as a user opens it. Over the machine, the
 /// source replays the 15 minutes the window keeps of each series (`TraceSource::with_live_span`), which leave it the
-/// rings, latest values and periods of the whole hour's replay.
+/// rings, latest values and periods of the whole hour's replay
+/// ([`the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay`]).
 fn window(data: Data, width: f32, ppp: f32, look: common::Look) -> Harness<'static, App> {
     let (source, end, zone) = match data {
         Data::Machine => (
@@ -106,6 +107,64 @@ fn open_at(h: &mut Harness<'static, App>, page: Page, width: f32, height: f32) {
     h.set_size(egui::vec2(width, height));
     h.state_mut().page = page;
     h.run_steps(SETTLE);
+}
+
+/// The window's model after every frame a subscription to `source` pushes.
+fn fed(mut source: TraceSource) -> perfy::ui::model::Model {
+    use perfy::ui::source::{DataSource, Event};
+    use perfy_wire::ui::{Push, SeriesSelection};
+    source.connect().expect("connects");
+    source.subscribe(SeriesSelection::All).expect("subscribes");
+    let mut model = perfy::ui::model::Model::default();
+    while let Some((_, Push::Frame(f))) =
+        source.next_push(std::time::Duration::ZERO).expect("a push")
+    {
+        model.apply(Event::Frame(f));
+    }
+    model
+}
+
+/// Item 510: the windows over the gallery's hour, here and in `ui_learn`, take the live span's replay; it leaves the
+/// window the latest tick and, of every series, the ring, latest value and period of the whole hour's replay, which
+/// the gallery's scenes (the README images) take. A series added to the hour with fewer than 10 samples in its last
+/// 15 minutes fails it: the window would hold fewer of its intervals, whose median is its period.
+#[test]
+fn the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay() {
+    let span = fed(TraceSource::new(machine::live_hour()).with_live_span());
+    let whole = fed(TraceSource::new(machine::live_hour()));
+    let brief = |l: Option<&perfy::ui::model::Live>| {
+        l.map_or("none".to_owned(), |l| {
+            format!(
+                "{} ring samples from {:?}, last {:?}, period {:?}",
+                l.ring.len(),
+                l.ring.front().map(|(t, _)| *t),
+                l.last.map(|(t, _, _)| t.micros()),
+                l.period_us
+            )
+        })
+    };
+    let mut differ: Vec<String> = whole
+        .live
+        .keys()
+        .chain(span.live.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|id| format!("{:?}", span.live.get(id)) != format!("{:?}", whole.live.get(id)))
+        .map(|id| {
+            format!(
+                "{id:?}: {} (whole replay: {})",
+                brief(span.live.get(id)),
+                brief(whole.live.get(id))
+            )
+        })
+        .collect();
+    if span.latest_tick != whole.latest_tick {
+        differ.push(format!(
+            "latest tick {:?} (whole replay: {:?})",
+            span.latest_tick, whole.latest_tick
+        ));
+    }
+    assert_eq!(differ, Vec::<String>::new());
 }
 
 /// The data of a sweep.
