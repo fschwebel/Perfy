@@ -22,7 +22,7 @@ use perfy_wire::ui::{ClientKind, ErrorCode, Push, Reply, Request, SeriesSelectio
 
 const WAIT: Duration = Duration::from_secs(5);
 
-fn start(limits: Limits, ring: LiveRing, db: PathBuf) -> (IpcServer, String) {
+pub(super) fn start(limits: Limits, ring: LiveRing, db: PathBuf) -> (IpcServer, String) {
     let name = test_name();
     let server = IpcServer::start(&name, db, ring, limits, crate::logging::null()).expect("server");
     (server, name)
@@ -32,7 +32,7 @@ fn connect(name: &str) -> Result<Client, ClientError> {
     Client::connect(name, &ServerCheck::console_host(), ClientKind::Cli, WAIT)
 }
 
-fn client(name: &str) -> Client {
+pub(super) fn client(name: &str) -> Client {
     connect(name).expect("client")
 }
 

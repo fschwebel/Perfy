@@ -15,8 +15,10 @@
 //! BOUND: the bytes kept (the blobs, the decoded ticks at 8 bytes each and the samples packed as in the open
 //! block, [`crate::open_column::PackedColumn`]: one or two bytes per sample for a sensor's usual steps) never
 //! exceed the budget given to [`DecodedBlocks::new`]; a block that does not fit is decoded for its read and not
-//! kept. Each series keeps only the blocks of its last read (one, two across a block boundary), and a group's
-//! ticks only while a kept block or the last read uses them. Everything is freed when the value is dropped.
+//! kept, and its samples are not packed when its chunk bytes and one byte per sample already pass the budget (item
+//! 506). Each series keeps only the blocks of its last read that reached the sealed blocks (one, two across a block
+//! boundary; a read that starts in the open block leaves them as they were), and a group's ticks only while a kept
+//! block or the last read uses them. Everything is freed when the value is dropped.
 
 use crate::chunk::ChunkSample;
 use crate::open_column::PackedColumn;
@@ -66,6 +68,11 @@ pub struct DecodedBlocks {
     fresh: usize,
     peak: usize,
     decodes: u64,
+    /// The sealed blocks the reads fetched (decoded or kept).
+    blocks_read: u64,
+    /// The columns packed to be kept (a test seam).
+    #[cfg(test)]
+    packed: u64,
     ticks: HashMap<(GroupId, i64), Arc<KeptTicks>>,
     columns: HashMap<SeriesId, Vec<KeptColumn>>,
 }
@@ -80,6 +87,9 @@ impl DecodedBlocks {
             fresh: 0,
             peak: 0,
             decodes: 0,
+            blocks_read: 0,
+            #[cfg(test)]
+            packed: 0,
             ticks: HashMap::new(),
             columns: HashMap::new(),
         }
@@ -102,6 +112,49 @@ impl DecodedBlocks {
 
     pub(crate) fn count_decode(&mut self) {
         self.decodes = self.decodes.saturating_add(1);
+    }
+
+    /// The sealed blocks fetched by the reads that used this value, decoded or taken from what it kept (item 506: a
+    /// pipe connection keeps its blocks while its requests read sealed blocks through them).
+    pub fn blocks_read(&self) -> u64 {
+        self.blocks_read
+    }
+
+    /// The columns packed to be kept so far (a test seam).
+    #[cfg(test)]
+    pub(crate) fn packed(&self) -> u64 {
+        self.packed
+    }
+
+    /// The bytes of what is kept now, counted again from the kept ticks and columns (a test seam: it equals
+    /// [`DecodedBlocks::bytes`] between reads).
+    #[cfg(test)]
+    pub(crate) fn recount(&self) -> usize {
+        self.ticks.values().map(|t| t.bytes()).sum::<usize>()
+            + self
+                .columns
+                .values()
+                .flatten()
+                .map(KeptColumn::bytes)
+                .sum::<usize>()
+    }
+
+    /// The kept columns: series, block start, and the first and last tick of the block (µs), sorted (a test seam).
+    #[cfg(test)]
+    pub(crate) fn kept_columns(&self) -> Vec<(SeriesId, i64, i64, i64)> {
+        let mut kept: Vec<(SeriesId, i64, i64, i64)> = self
+            .columns
+            .iter()
+            .flat_map(|(s, columns)| {
+                columns.iter().map(|c| {
+                    let first = c.ticks.ticks.first().map_or(c.start, |t| t.micros());
+                    let last = c.ticks.ticks.last().map_or(c.start, |t| t.micros());
+                    (*s, c.start, first, last)
+                })
+            })
+            .collect();
+        kept.sort_unstable();
+        kept
     }
 
     fn grow(&mut self, n: usize) {
@@ -181,6 +234,17 @@ impl DecodedBlocks {
         chunk: Vec<u8>,
         samples: &[ChunkSample],
     ) -> Option<KeptColumn> {
+        // Item 506 (BC-3415): a packed column holds its chunk bytes and at least one byte per sample, so a column
+        // that cannot fit even so is not packed. Packing a compacted day costs about as much as decoding it, and
+        // once the budget was full every later read packed its columns to throw them away: `perfy export`'s windows
+        // through 16 MiB took as long as reads that keep nothing.
+        if !self.fits(chunk.len().saturating_add(samples.len())) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.packed = self.packed.saturating_add(1);
+        }
         let column = KeptColumn {
             start,
             ticks,
@@ -205,6 +269,9 @@ impl DecodedBlocks {
         touched: &[(GroupId, i64)],
     ) {
         let now: usize = columns.iter().map(KeptColumn::bytes).sum();
+        self.blocks_read = self
+            .blocks_read
+            .saturating_add(u64::try_from(touched.len()).unwrap_or(u64::MAX));
         // Saturating: the accounting holds `bytes >= taken + fresh`, and a slip must never panic (AGENTS.md §15).
         self.bytes = self
             .bytes

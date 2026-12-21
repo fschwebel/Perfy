@@ -1,5 +1,6 @@
 //! Tiered query tests: tier rule, raw envelopes and gaps against the oracle, tier containment, on-the-fly
-//! rollups of the current day, retention horizons.
+//! rollups of the current day, retention horizons, and the raw tier read through blocks kept across views (item
+//! 506).
 
 use super::*;
 use crate::m4::tests::naive;
@@ -933,4 +934,391 @@ fn views_with_the_cache_of_sealed_days_answer_like_views_without_it() {
         }
         Ok(())
     });
+}
+
+/// Item 506: `perfy export`'s 2 h windows of a compacted day, each asked of a view of its own, decode the day's ticks
+/// and chunk once through kept blocks, and once per window (twelve times) with no room to keep them; every window
+/// answers from the raw tier as a query without kept blocks does.
+#[test]
+fn the_windows_of_a_compacted_day_decode_it_once() {
+    let dir = TestDir::new("query-kept-windows");
+    let (_w, s) = two_days(&dir);
+    let path = dir.join("perfy.db");
+    let shared = Arc::new(SharedOpenBlock::new());
+    let windows = |budget: usize| {
+        let mut kept = DecodedBlocks::new(budget);
+        let mut same = true;
+        for k in 0..12 {
+            let (from, to) = (ts(BASE + k * 2 * HOUR), ts(BASE + (k + 1) * 2 * HOUR));
+            let view = StoreView::open_shared(&path, &shared).expect("view");
+            let answer = view
+                .query_series_kept(s, (from, to), 7_200, &mut kept)
+                .expect("query");
+            let plain = StoreView::open(&path)
+                .expect("view")
+                .query_series(s, from, to, 7_200)
+                .expect("query");
+            same &= answer.tier == Tier::Raw && answer == plain;
+        }
+        (same, kept.decodes())
+    };
+    assert_eq!((windows(1 << 30), windows(0)), ((true, 2), (true, 24)));
+}
+
+/// Asks each of `requests` (series, `[from, to)` in µs, columns) of views of their own on the readers' shared state,
+/// as a pipe request opens one: through `kept`, and without kept blocks. Returns the first answer that differs, else
+/// whether every answer of the last request came without a corrupt row. Both views use the shared state, so that
+/// only the kept blocks tell them apart: the cache of sealed days keys its entries by the rows' ids and counts
+/// (`sealed_days`), and a chunk of another group than the labels rewritten in place, which only this test does, is
+/// answered from it as it was first read.
+fn compare_kept(
+    path: &std::path::Path,
+    shared: &Arc<SharedOpenBlock>,
+    kept: &mut DecodedBlocks,
+    requests: &[(Vec<SeriesId>, i64, i64, u32)],
+) -> Result<bool, String> {
+    let mut clean = true;
+    for (ids, from, to, px) in requests {
+        let view = StoreView::open_shared(path, shared).map_err(|e| e.to_string())?;
+        let plain = StoreView::open_shared(path, shared).map_err(|e| e.to_string())?;
+        clean = true;
+        for s in ids {
+            let expected = plain
+                .query_series(*s, ts(*from), ts(*to), *px)
+                .map_err(|e| e.to_string())?;
+            let actual = view
+                .query_series_kept(*s, (ts(*from), ts(*to)), *px, kept)
+                .map_err(|e| e.to_string())?;
+            if actual != expected {
+                return Err(format!(
+                    "series {} over [{from}, {to}) in {px} columns ({:?}): the answer through kept blocks differs",
+                    s.0, expected.tier
+                ));
+            }
+            clean &= actual.corrupt.is_empty();
+        }
+    }
+    Ok(clean)
+}
+
+/// Item 506 (BC-99, BC-3300): queries whose raw tier reads through one `DecodedBlocks` across the views of many
+/// snapshots, as a pipe connection's `QuerySeries` requests do, answer like queries without it. Random frames of three
+/// groups with jumps across blocks and days, seals and daily jobs (compaction). Each round asks the export's 2 h
+/// windows of the last day, every series in each, then random ranges and widths (rollup tiers among them), each request
+/// on a view of its own; then a window again, twice, the second time with fewer decodes than reads that keep nothing
+/// when the blocks fit in the budget and read without a corrupt row: most often the window that holds a tick of a
+/// block kept then (a random kept column), else the last window. Then one stored row changes, the targeted block's when
+/// there is one (BC-3413: the change hits what the blocks hold, and the window that reads it is asked right after),
+/// else any row: a chunk rewritten in place with other values (as the relabel rewrites a label chunk), a chunk or a
+/// ticks row spoiled (and, at times, moved aside by the writer), a ticks row given another tick count, or a chunk
+/// deleted; and the window is asked once more. The bytes kept never pass the budget.
+#[test]
+fn kept_queries_equal_queries_as_the_rows_change() {
+    use rusqlite::OptionalExtension;
+    check("query-kept", 12, |rng, case| {
+        let dir = TestDir::new("query-kept-random");
+        let (mut w, series) = fixture(dir.path(), policy());
+        let path = dir.join("perfy.db");
+        let shared = Arc::new(SharedOpenBlock::new());
+        let groups: Vec<GroupId> = series.keys().copied().collect();
+        let all: Vec<SeriesId> = series.values().flatten().copied().collect();
+        let roomy = rng.chance(0.5);
+        let budget = if roomy {
+            1 << 30
+        } else {
+            rng.range_i64(0, 400_000) as usize
+        };
+        let mut kept = DecodedBlocks::new(budget);
+        let start = BASE + rng.range_i64(0, 20) * HOUR;
+        let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
+        for round in 0..5 {
+            for _ in 0..rng.range_i64(100, 400) {
+                let group = groups[rng.below(groups.len() as u64) as usize];
+                let last = clock.entry(group).or_insert(start);
+                *last += if rng.chance(0.01) {
+                    rng.range_i64(1, 9) * HOUR
+                } else {
+                    rng.range_i64(1, 120) * SECOND
+                };
+                let f = random_frame(rng, group, *last, &series[&group]);
+                w.accept(&f).map_err(|e| e.to_string())?;
+            }
+            w.stage().map_err(|e| e.to_string())?;
+            let now = clock.values().copied().max().unwrap_or(start);
+            if rng.chance(0.3) {
+                w.run_daily(ts(now), &crate::jobs::JobPolicy::default())
+                    .map_err(|e| e.to_string())?;
+            }
+            let window = 2 * HOUR;
+            let last_window = now.div_euclid(window) * window;
+            let mut requests: Vec<(Vec<SeriesId>, i64, i64, u32)> = (0..12)
+                .rev()
+                .map(|k| {
+                    let from = last_window - k * window;
+                    (all.clone(), from, from + window, 720)
+                })
+                .collect();
+            for _ in 0..6 {
+                let s = all[rng.below(all.len() as u64) as usize];
+                let from = rng.range_i64(start - HOUR, now + HOUR);
+                let to = from + rng.range_i64(1, 30) * HOUR;
+                requests.push((vec![s], from, to, rng.range_i64(1, 800) as u32));
+            }
+            compare_kept(&path, &shared, &mut kept, &requests)
+                .map_err(|e| format!("case {case}, round {round}: {e}"))?;
+            // The window asked again, and the block the change below targets (BC-3413): most often a block kept now
+            // (a random kept column) and the 2 h window that holds one of its ticks, so that the window reads that
+            // block through the kept one and the change hits what the blocks hold; else the last window and any row.
+            let kept_now = kept.kept_columns();
+            let mut again = requests[11].clone();
+            let target = (!kept_now.is_empty() && rng.chance(0.8)).then(|| {
+                let (s, block, first, last) = kept_now[rng.below(kept_now.len() as u64) as usize];
+                let from = rng.range_i64(first, last + 1).div_euclid(window) * window;
+                again = (all.clone(), from, from + window, 720);
+                (s, block)
+            });
+            // The window asked again, on new views, with nothing changed in between: once to make it each
+            // series' last read, then to count its decodes against those of reads that keep nothing.
+            compare_kept(&path, &shared, &mut kept, std::slice::from_ref(&again))
+                .map_err(|e| format!("case {case}, round {round}, the window again: {e}"))?;
+            let before = kept.decodes();
+            let clean = compare_kept(&path, &shared, &mut kept, std::slice::from_ref(&again))
+                .map_err(|e| format!("case {case}, round {round}, the window again: {e}"))?;
+            let mut nothing_kept = DecodedBlocks::new(0);
+            compare_kept(
+                &path,
+                &shared,
+                &mut nothing_kept,
+                std::slice::from_ref(&again),
+            )
+            .map_err(|e| format!("case {case}, round {round}, the window again: {e}"))?;
+            let (made, fresh) = (kept.decodes() - before, nothing_kept.decodes());
+            if roomy && clean && fresh > 0 && made >= fresh {
+                return Err(format!(
+                    "case {case}, round {round}: the window asked again decoded {made} blobs, {fresh} without \
+                     kept blocks"
+                ));
+            }
+            // One stored row changes, then the window is asked again: the chunk or the ticks row of the targeted
+            // block (the window read it, and the blocks keep it unless reads of other series needed the room), else
+            // any row.
+            let change = rng.below(6);
+            let conn = w.connection();
+            let mut pick = |table: &str| -> Result<Option<i64>, String> {
+                if let Some((s, block)) = target {
+                    let (column, key) = match table {
+                        "raw_ticks" => (
+                            "sample_group",
+                            series
+                                .iter()
+                                .find(|(_, ids)| ids.contains(&s))
+                                .map_or(0, |(g, _)| i64::from(g.0)),
+                        ),
+                        _ => ("series", i64::from(s.0)),
+                    };
+                    return conn
+                        .query_row(
+                            &format!(
+                                "SELECT id FROM {table} WHERE {column} = ?1 AND block_start = ?2"
+                            ),
+                            [key, block],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string());
+                }
+                let ids: Vec<i64> = conn
+                    .prepare(&format!("SELECT id FROM {table} ORDER BY id"))
+                    .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+                    .map_err(|e| e.to_string())?;
+                Ok((!ids.is_empty()).then(|| ids[rng.below(ids.len() as u64) as usize]))
+            };
+            let spoil = |table: &str, id: i64| {
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB) \
+                         WHERE id = ?1"
+                    ),
+                    [id],
+                )
+                .map_err(|e| e.to_string())
+            };
+            match change {
+                0 => {
+                    if let Some(id) = pick("raw_chunk")? {
+                        let blob: Vec<u8> = conn
+                            .query_row("SELECT data FROM raw_chunk WHERE id = ?1", [id], |r| {
+                                r.get(0)
+                            })
+                            .map_err(|e| e.to_string())?;
+                        if crate::chunk::decode_chunk(&blob).is_ok() {
+                            conn.execute(
+                                "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+                                (raised(&blob), id),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(id) = pick("raw_chunk")? {
+                        spoil("raw_chunk", id)?;
+                    }
+                }
+                2 => {
+                    if let Some(id) = pick("raw_ticks")? {
+                        spoil("raw_ticks", id)?;
+                    }
+                }
+                3 => {
+                    if let Some(id) = pick("raw_chunk")? {
+                        conn.execute("DELETE FROM raw_chunk WHERE id = ?1", [id])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                4 => {
+                    // The same ticks blob with another count: the block no longer decodes.
+                    if let Some(id) = pick("raw_ticks")? {
+                        conn.execute(
+                            "UPDATE raw_ticks SET tick_count = tick_count + 1 WHERE id = ?1",
+                            [id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                _ => {}
+            }
+            compare_kept(&path, &shared, &mut kept, std::slice::from_ref(&again))
+                .map_err(|e| format!("case {case}, round {round}, after change {change}: {e}"))?;
+            if rng.chance(0.3) {
+                let mut found = Vec::new();
+                for s in &all {
+                    found.extend(
+                        crate::reader::read_series(
+                            w.connection(),
+                            None,
+                            *s,
+                            ts(start - DAY),
+                            ts(now + DAY),
+                        )
+                        .map_err(|e| e.to_string())?
+                        .corrupt,
+                    );
+                }
+                w.quarantine(&found).map_err(|e| e.to_string())?;
+            }
+        }
+        if kept.peak_bytes() > budget {
+            return Err(format!(
+                "case {case}: {} bytes kept for a budget of {budget}",
+                kept.peak_bytes()
+            ));
+        }
+        Ok(())
+    });
+}
+
+/// One request of every series in `ids` over `[from, to)` (µs, 720 columns) on a view of its own on the readers'
+/// shared state, through `kept` when given.
+fn ask_every_series(
+    path: &std::path::Path,
+    shared: &Arc<SharedOpenBlock>,
+    ids: &[SeriesId],
+    (from, to): (i64, i64),
+    mut kept: Option<&mut DecodedBlocks>,
+) -> Result<Vec<QueryResult>, String> {
+    let view = StoreView::open_shared(path, shared).map_err(|e| e.to_string())?;
+    let mut answers = Vec::with_capacity(ids.len());
+    for s in ids {
+        let answer = match kept.as_deref_mut() {
+            Some(kept) => view.query_series_kept(*s, (ts(from), ts(to)), 720, kept),
+            None => view.query_series(*s, ts(from), ts(to), 720),
+        };
+        answers.push(answer.map_err(|e| e.to_string())?);
+    }
+    Ok(answers)
+}
+
+/// Item 506 (BC-3300: failed and interrupted reads): a query through kept blocks that is interrupted at any of its
+/// checks, as the query pool interrupts a request that timed out, leaves blocks that later queries read as well as
+/// fresh reads. Two series of a 1 Hz group and two of a 2 s group; requests across the compacted first day and the
+/// second day's 4 h blocks, across two 4 h blocks, and inside the compacted day, each asked once to fill the blocks,
+/// then interrupted at its first check, at its second, and so on until it runs whole; after each interruption every
+/// request answers as without kept blocks, and the bytes counted equal a count of what is kept. With room for every
+/// block and with room for a few.
+#[test]
+fn kept_queries_interrupted_at_each_check_leave_blocks_that_answer_right() {
+    let dir = TestDir::new("query-kept-interrupted");
+    let (mut w, series) = fixture(dir.path(), policy());
+    let (g1, g2) = (&series[&GroupId(1)][..2], &series[&GroupId(2)][..2]);
+    let end = BASE + DAY + 9 * HOUR;
+    let mut t = BASE;
+    while t < end {
+        let samples = |ids: &[SeriesId], k0: i64| -> Vec<(SeriesId, Option<f64>, SampleFlags)> {
+            ids.iter()
+                .zip(k0..)
+                .map(|(s, k)| (*s, Some((t / SECOND * k % 97) as f64), SampleFlags::NONE))
+                .collect()
+        };
+        w.accept(&frame(GroupId(1), t, &samples(g1, 1)))
+            .expect("accept");
+        if t % (2 * SECOND) == 0 {
+            w.accept(&frame(GroupId(2), t, &samples(g2, 3)))
+                .expect("accept");
+        }
+        t += SECOND;
+    }
+    w.run_daily(ts(end), &crate::jobs::JobPolicy::default())
+        .expect("daily job");
+    let path = dir.join("perfy.db");
+    let shared = Arc::new(SharedOpenBlock::new());
+    let ids: Vec<SeriesId> = g1.iter().chain(g2).copied().collect();
+    let requests = [
+        (BASE + 22 * HOUR, BASE + DAY + 2 * HOUR),
+        (BASE + DAY + 3 * HOUR, BASE + DAY + 5 * HOUR),
+        (BASE + 10 * HOUR, BASE + 12 * HOUR),
+    ];
+    let expected: Vec<Vec<QueryResult>> = requests
+        .iter()
+        .map(|r| ask_every_series(&path, &shared, &ids, *r, None).expect("fresh"))
+        .collect();
+    let (mut failures, mut interrupted) = (Vec::new(), 0);
+    for budget in [1usize << 30, 1 << 20] {
+        let mut kept = DecodedBlocks::new(budget);
+        for r in requests {
+            ask_every_series(&path, &shared, &ids, r, Some(&mut kept)).expect("fill");
+        }
+        for (i, r) in requests.into_iter().enumerate() {
+            for n in 0u64.. {
+                crate::interrupt::fail_checks_after(Some(n));
+                let attempt = ask_every_series(&path, &shared, &ids, r, Some(&mut kept));
+                crate::interrupt::fail_checks_after(None);
+                if kept.bytes() != kept.recount() || kept.peak_bytes() > budget {
+                    failures.push(format!(
+                        "budget {budget}, request {i} interrupted at check {n}: {} bytes counted, {} kept",
+                        kept.bytes(),
+                        kept.recount()
+                    ));
+                }
+                for (j, (r, want)) in requests.into_iter().zip(&expected).enumerate() {
+                    if ask_every_series(&path, &shared, &ids, r, Some(&mut kept)).as_ref()
+                        != Ok(want)
+                    {
+                        failures.push(format!(
+                            "budget {budget}, request {i} interrupted at check {n}: request {j} differs"
+                        ));
+                    }
+                }
+                if attempt.is_ok() {
+                    break;
+                }
+                interrupted += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (failures, interrupted > 0),
+        (Vec::<String>::new(), true),
+        "{interrupted} interrupted requests"
+    );
 }

@@ -166,7 +166,7 @@ pub fn minute_record(
         let mut sums: Vec<Option<f64>> = vec![None; rows];
         for (id, meta) in &metas {
             // One column per minute bucket of the day: the column index is the minute.
-            let r = query::tier_in(conn, open, memo, meta, *id, (day, next), px, Tier::L1)?;
+            let r = query::tier_in(conn, open, memo, meta, *id, (day, next), px, Tier::L1, None)?;
             for c in &r.columns {
                 let covered = i64::try_from(c.count)
                     .unwrap_or(i64::MAX)

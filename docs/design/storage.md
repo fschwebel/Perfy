@@ -1085,9 +1085,17 @@ Resolution = max(sensor LSB, analysis step):
   blocks and the decoded samples of each series' last read, packed as in the open block, with the bytes they came
   from. A later read fetches the rows as before and uses a kept block only when the rows hold the same bytes (the
   ticks blob and its tick count, the chunk blob), so the result equals a read that decodes (property test
-  `kept_reads_equal_reads_as_the_rows_change`, with rows spoiled, deleted and compacted between reads); a block
-  that fails to decode is not kept. BOUND: the bytes kept never exceed the budget the caller gives; a block past it
-  is decoded for its read only.
+  `kept_reads_equal_reads_as_the_rows_change`, with rows spoiled, deleted, given another tick count and compacted
+  between reads); a block that fails to decode is not kept. BOUND: the bytes kept never exceed the budget the caller
+  gives; a block past it is decoded for its read only, and its samples are not packed when its chunk bytes and one
+  byte per sample already pass the budget (item 506, BC-3415: packing a compacted day costs about as much as
+  decoding it). The raw tier of a query reads the same way through `StoreView::query_series_kept` (item 506): a pipe
+  connection's `QuerySeries` requests keep each series' blocks for the next request, across views and snapshots, so
+  `perfy export`'s 2 h windows decode a compacted day once per series instead of once per window while the day's
+  blocks fit the connection's budget; past it, the blocks kept first stay and the others are decoded at each window
+  (`query::tests::kept_queries_equal_queries_as_the_rows_change`,
+  `kept_queries_interrupted_at_each_check_leave_blocks_that_answer_right`; the collector's bounds are in
+  `perfy-collector` `ipc::kept_reads`, [overhead.md](../dev/overhead.md) §4.5).
   A reader on another connection rebuilds the writer's open block from the committed stage rows with
   `reader::open_block_from_stage` (M1b.11; the replay code of `Writer::resume`, `OpenBlock::replay_stage_row`,
   without writing; rows that cannot be replayed are counted, and the writer quarantines them at its next start),

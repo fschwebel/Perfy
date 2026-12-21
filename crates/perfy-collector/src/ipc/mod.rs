@@ -10,7 +10,10 @@
 //!   after 10 minutes without a request (a live subscription counts as activity), requests answered in order,
 //!   above normal priority within the connection's request budget and at normal beyond it ([`budget`], T3-F02).
 //! - Store reads run on the [`pool::QueryPool`] with a timeout; `Subscribe` reads the [`ring::LiveRing`]
-//!   that the runtime's sink feeds.
+//!   that the runtime's sink feeds. A connection's `QuerySeries` requests keep the decoded sealed blocks of each
+//!   series' last read of sealed blocks for the next one ([`kept_reads`], item 506: at most 16 MiB, one connection
+//!   at a time, dropped 60 s after the last `QuerySeries` that read sealed blocks, when a request leaves them empty
+//!   and when the connection ends).
 //! - Protocol 3: `Processes` reads the latest process rows the runtime's sink left in the ring; `Timeline`,
 //!   `Explain` ([`timeline_wire`], at most one `Explain` per caller SID at a time), `Health` and
 //!   `QuerySeriesMeans` read the store on the query pool.
@@ -44,6 +47,7 @@ pub mod advice_wire;
 mod agent_session;
 pub mod budget;
 pub mod handlers;
+pub mod kept_reads;
 pub mod last_names;
 pub mod pool;
 pub mod records_wire;
@@ -201,6 +205,13 @@ pub struct Limits {
     pub buffer: u32,
     /// When the background worker evaluates the advice (ADVICE-BG).
     pub advice: advice_bg::Schedule,
+    /// Bytes of decoded sealed blocks one connection keeps for its next `QuerySeries` ([`kept_reads`], item 506).
+    pub kept_bytes: usize,
+    /// A connection drops its decoded blocks this long after its last `QuerySeries` that read sealed blocks through
+    /// them.
+    pub kept_idle: Duration,
+    /// Connections that keep decoded blocks at a time; the requests of the others read as before.
+    pub kept_connections: usize,
 }
 
 impl Default for Limits {
@@ -219,6 +230,9 @@ impl Default for Limits {
             connections: perfy_ipc::server::DEFAULT_MAX_CONNECTIONS,
             buffer: perfy_ipc::server::BUFFER_BYTES,
             advice: advice_bg::Schedule::default(),
+            kept_bytes: kept_reads::KEPT_BYTES,
+            kept_idle: kept_reads::KEPT_IDLE,
+            kept_connections: kept_reads::KEPT_CONNECTIONS,
         }
     }
 }
@@ -288,6 +302,8 @@ pub struct Context {
     /// The store readers' shared copy of the open block (V5.11): one copy for every pipe request, brought up
     /// to date with the stage rows committed since the previous request.
     pub open_block: Arc<SharedOpenBlock>,
+    /// The connections that keep decoded sealed blocks for their next `QuerySeries` (item 506, [`kept_reads`]).
+    pub kept: Arc<kept_reads::Holders>,
     started: Instant,
     host: Mutex<HostView>,
     pool: pool::QueryPool,
@@ -740,6 +756,7 @@ impl IpcServer {
             agents,
             agent_limits,
             open_block: Arc::new(SharedOpenBlock::new()),
+            kept: Arc::default(),
             started: Instant::now(),
             host: Mutex::new(HostView {
                 state: ServiceState::Starting,

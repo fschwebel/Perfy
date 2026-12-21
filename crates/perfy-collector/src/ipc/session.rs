@@ -26,12 +26,15 @@
 //!    wake-up event, and for nothing else: the live ring raises the wake-up after each frame it takes in while
 //!    the connection has a subscription ([`super::ring::LiveRing::watch`]), and the thread reads the ring after
 //!    every wake-up and before every wait. Its only deadlines are the idle time-out while it has no subscription,
-//!    and [`POLL`] between two rounds while the ring holds more than one round for a subscription (the pace of
-//!    the catch-up after a `Subscribe`, as before). Without a wake-up event (its creation failed) the thread
-//!    reads with the [`POLL`] deadline as before item 255.
+//!    [`POLL`] between two rounds while the ring holds more than one round for a subscription (the pace of
+//!    the catch-up after a `Subscribe`, as before), and the end of the decoded blocks kept for its `QuerySeries`
+//!    while it keeps some (item 506, [`super::kept_reads`]: `Limits::kept_idle` after the last one that read sealed
+//!    blocks through them). Without a wake-up event (its creation failed) the thread reads with the [`POLL`]
+//!    deadline as before item 255.
 
 use super::budget::Priority;
 use super::handlers::{self, Refusal};
+use super::kept_reads::ConnectionKept;
 use super::pool::PoolError;
 use super::{Context, PipeRole};
 use perfy_ipc::conn::{Awaited, ConnError, Incoming};
@@ -40,6 +43,7 @@ use perfy_model::frame::GroupFrame;
 use perfy_model::identity::SeriesId;
 use perfy_model::log::{Level, Logger};
 use perfy_model::sanitize::{self, Redaction};
+use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_win::pipe::WakeEvent;
 use perfy_wire::codec::DecodeError;
 use perfy_wire::frame::MAX_RESPONSE_PAYLOAD;
@@ -325,6 +329,9 @@ fn run(
     let mut behind = false;
     // Ring frames read for the pushes and not charged to the budget yet (R476-B4).
     let mut uncharged = 0usize;
+    // Item 506: the decoded sealed blocks of the connection's `QuerySeries` requests, dropped `kept_idle` after the
+    // last one that read sealed blocks through them, when a request leaves them empty, and when the connection ends.
+    let mut kept = ConnectionKept::default();
     loop {
         ctx.session_turns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -339,6 +346,7 @@ fn run(
         } else {
             None
         };
+        let deadline = earliest(deadline, kept.expiry(limits.kept_idle));
         match out
             .c
             .conn
@@ -347,7 +355,7 @@ fn run(
             Ok(Awaited::Frame(payload)) => {
                 last_request = Instant::now();
                 serve_at(slot.take(last_request), &mut level, &ctx.log);
-                handle(out, ctx, sid, &payload, &mut subs, &mut next_sub)?;
+                handle(out, ctx, sid, &payload, &mut subs, &mut next_sub, &mut kept)?;
             }
             Ok(Awaited::TimedOut | Awaited::Woken) => {}
             // The flag is set before the event: the next turn ends the session.
@@ -359,6 +367,7 @@ fn run(
                 return Ok(());
             }
         }
+        kept.expire(Instant::now(), limits.kept_idle);
         if subs.is_empty() && last_request.elapsed() >= limits.idle_timeout {
             let _ = out.error(None, ErrorCode::Timeout, "idle for too long");
             return Ok(());
@@ -381,6 +390,14 @@ fn run(
             uncharged -= FRAMES_PER_TOKEN;
             serve_at(slot.take_for_pushes(Instant::now()), &mut level, &ctx.log);
         }
+    }
+}
+
+/// The earlier of two deadlines (`None`: none).
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -408,6 +425,7 @@ fn handle(
     payload: &[u8],
     subs: &mut Vec<Subscription>,
     next_sub: &mut u64,
+    kept: &mut ConnectionKept,
 ) -> Result<(), ()> {
     let ClientMessage { req_id, request } = match ClientMessage::from_payload(payload) {
         Ok(m) => m,
@@ -530,9 +548,21 @@ fn handle(
             Err(r) => Err(r),
             Ok(()) => {
                 let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
-                on_pool_capped(ctx, sid, move || {
-                    handlers::query_series(&db, &shared, &q).map(Reply::SeriesData)
-                })
+                // Item 506: through the connection's decoded blocks, kept for its next `QuerySeries`.
+                let limits = (ctx.limits.kept_connections, ctx.limits.kept_bytes);
+                let held = kept.for_request(&ctx.kept, limits, Instant::now());
+                let answer = on_pool_capped(ctx, sid, move || {
+                    let read = |blocks: Option<&mut DecodedBlocks>| {
+                        handlers::query_series(&db, &shared, &q, blocks)
+                    };
+                    match held.as_deref() {
+                        Some(held) => held.read(read),
+                        None => read(None),
+                    }
+                    .map(Reply::SeriesData)
+                });
+                kept.after_request(Instant::now());
+                answer
             }
         },
         Request::Subscribe(selection) => {

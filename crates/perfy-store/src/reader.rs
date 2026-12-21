@@ -1023,9 +1023,9 @@ mod tests {
 
     /// Item 260 (P-F20): reads that keep their decoded blocks give what reads that decode give: random stores
     /// over three groups, reads that move forward in slices and jump at random, with a small or a large budget;
-    /// between reads the stored rows change (a chunk spoiled or deleted, a ticks row spoiled, the day compacted),
-    /// and every result (points and corrupt rows) equals a read without kept blocks. The bytes kept never pass the
-    /// budget.
+    /// between reads the stored rows change (a chunk spoiled or deleted, a ticks row spoiled or given another tick
+    /// count, the day compacted), and every result (points and corrupt rows) equals a read without kept blocks. The
+    /// bytes kept never pass the budget.
     #[test]
     fn kept_reads_equal_reads_as_the_rows_change() {
         check("reader-kept", 24, |rng, case| {
@@ -1070,7 +1070,12 @@ mod tests {
                             "UPDATE raw_ticks SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB) \
                              WHERE id = ?1",
                         ),
-                    ][rng.below(3) as usize];
+                        // The same ticks blob with another count (BC-3413: the count is part of the identity).
+                        (
+                            "raw_ticks",
+                            "UPDATE raw_ticks SET tick_count = tick_count + 1 WHERE id = ?1",
+                        ),
+                    ][rng.below(4) as usize];
                     if rng.chance(0.3) {
                         // A compaction that meets a spoiled row may refuse the day: the rows stay as they are.
                         let _ =
@@ -1160,6 +1165,45 @@ mod tests {
         assert_eq!(
             (decodes(1 << 30), decodes(0)),
             ((14_400, 2, true), (14_400, 16, false))
+        );
+    }
+
+    /// Item 506 (BC-3415): once the budget is full, a read packs no column it cannot keep. A 4 h block of three
+    /// series read through a budget that holds its ticks and the first series' column: the first read packs and
+    /// keeps that column, the next two decode their chunks for their reads only, without packing them, and every
+    /// read gives the points of a read without kept blocks.
+    #[test]
+    fn a_column_that_cannot_fit_is_not_packed() {
+        let dir = TestDir::new("reader-kept-full");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let ids = &series[&G1];
+        for i in 0..(4 * 3600 + 1) {
+            let samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = ids
+                .iter()
+                .zip(1i64..)
+                .map(|(s, k)| (*s, Some(((i * k) % 7) as f64), SampleFlags::NONE))
+                .collect();
+            w.accept(&frame(G1, BASE + i * SECOND, &samples))
+                .expect("accept");
+        }
+        w.seal_due(ts(BASE + DAY)).expect("seal");
+        let read = |kept: &mut DecodedBlocks, s: SeriesId| {
+            read_series_kept(w.connection(), None, s, ts(BASE), ts(BASE + HOUR), kept)
+                .expect("read")
+        };
+        // The bytes of the block's ticks and of the first series' column.
+        let mut sized = DecodedBlocks::new(1 << 30);
+        read(&mut sized, ids[0]);
+        let mut full = DecodedBlocks::new(sized.bytes());
+        let mut same = true;
+        for s in ids {
+            let plain =
+                read_series(w.connection(), None, *s, ts(BASE), ts(BASE + HOUR)).expect("read");
+            same &= read(&mut full, *s) == plain;
+        }
+        assert_eq!(
+            (same, full.packed(), full.decodes(), full.bytes()),
+            (true, 1, 4, sized.bytes())
         );
     }
 }

@@ -607,6 +607,29 @@ impl StoreView {
         )?)
     }
 
+    /// [`StoreView::query_series`], the raw tier reading the sealed blocks through `kept`, kept there for the next
+    /// queries, also those of other views (item 506, [`crate::kept_blocks::DecodedBlocks`]; a pipe connection's
+    /// `QuerySeries` requests): the same result. A block is used again only when this view's snapshot holds the
+    /// bytes it was decoded from.
+    pub fn query_series_kept(
+        &self,
+        series: SeriesId,
+        (from, to): (Timestamp, Timestamp),
+        px: u32,
+        kept: &mut crate::kept_blocks::DecodedBlocks,
+    ) -> Result<QueryResult, ViewError> {
+        let block = self.block()?;
+        Ok(query::query_series_kept_in(
+            &self.conn,
+            Some(block),
+            &self.memo,
+            series,
+            (from, to),
+            px,
+            Some(kept),
+        )?)
+    }
+
     /// For each set of inventory fields, the time of its newest change event at or before `at`
     /// ([`crate::record::last_changes`], DEC-251).
     pub fn last_changes(

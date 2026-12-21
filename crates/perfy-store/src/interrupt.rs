@@ -87,13 +87,44 @@ pub fn interrupted() -> bool {
 /// `Err(SQLITE_INTERRUPT)` when the current thread runs a job whose caller gave up ([`interrupted`]): the same
 /// error an interrupted statement returns, so every reader's `?` path already ends the job on it.
 pub fn check() -> rusqlite::Result<()> {
-    if interrupted() {
+    if interrupted() || armed_check_fails() {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
             Some("interrupted between statements".to_owned()),
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam ([`fail_checks_after`]): how many more calls of [`check`] on this thread pass.
+    static PASSING_CHECKS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test seam: [`check`] on this thread passes `n` more times, then fails as in an interrupted job, until it is
+/// given `None`; a test interrupts a read at each of its checks in turn this way (item 506).
+#[cfg(test)]
+pub(crate) fn fail_checks_after(n: Option<u64>) {
+    PASSING_CHECKS.with(|c| c.set(n));
+}
+
+#[cfg(test)]
+fn armed_check_fails() -> bool {
+    PASSING_CHECKS.with(|c| match c.get() {
+        None => false,
+        Some(0) => true,
+        Some(n) => {
+            c.set(Some(n - 1));
+            false
+        }
+    })
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn armed_check_fails() -> bool {
+    false
 }
 
 /// Whether `e` is the error of an interrupted statement or of [`check`].

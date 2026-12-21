@@ -6,8 +6,9 @@ below 100 MB per process. The section numbers below are cited by code comments a
 
 Status: v1, revised 2026-12-21. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
 service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice evaluation's of §8.5 to §8.8
-(2026-11-15 to 2026-12-21); no later overhead run is recorded.
+section 4.5, benched again on 2026-12-20 and 2026-12-21 (items 505, 507 and 506), the Advice evaluation's of
+§8.5 to §8.8 (2026-11-15 to 2026-12-21) and one reading of the installed service's private bytes (section 4.7,
+2026-12-21); no later overhead run is recorded.
 
 | Subject | Current figure | Section |
 |---|---|---|
@@ -15,6 +16,7 @@ section 4.5, benched again on 2026-12-20 (items 505 and 507), and the Advice eva
 | Private bytes over a 4 h block | under 35 MB outside the daily job; daily job peak 51 MB (partial day) | 4.3, 4.4 |
 | Pipe store requests | bringing the shared copy of the open block up to date: a median of 0.05-1.0 ms for one request at a time, 1.0-1.8 ms each for four at once after a stage commit, measured up to 19:55 UTC; the first request after a start is a rebuild, 0.2-0.3 s and 0.9-2.5 s at 14,340 stage rows (before item 505, 11-57 ms per request at 19:55 UTC; before V5.11, 233 ms and 9 MB each) | 4.5 |
 | Label rollups of a per-minute Timeline at 23:30 UTC | today 2.2-2.8 ms, 31 days 9.1-12.5 ms per request with today's sealed part kept (before item 507, 117-138 and 124-148 ms) | 4.5 |
+| `perfy export` of a compacted day of 488 series from a console host | 6.5-7.9 s and 3.7-4.7 s of the host's CPU with at most 16 MiB of decoded blocks kept for its connection (7.5-9.7 s and 4.8-6.5 s before item 506's collector part), release; the host's peak private bytes 76.9-78.7 MiB (60.3-60.6 MiB before): under V5's 100 MB | 4.5 |
 | Frame capture at 60-500 fps | 0.9-1.7 ms/s (7.1-11.5 ms/s before) | 5 |
 | GPU process memory counters | +0.35 ms/s | 6 |
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
@@ -277,6 +279,73 @@ keep nothing between requests: they measure the series read and the dense column
   31-day row: 124-148 ms of store reads per request before item 507, 9-12 ms after, on this store at 23:30 UTC. The
   reply's other reads (runs, episodes, sessions, events) are not timed here.
 
+Item 506, the collector part (2026-12-21, F6 of the [performance
+hunt](../design/review-notes/performance-hunt-2026-12-20.md)): `perfy export` asks a day in windows of 2 h and 64
+series (the client part of item 506), and each request decoded again the sealed blocks of its series: a compacted day
+once per window, 12 times per series. A connection's `QuerySeries` requests now read the raw tier through the decoded
+blocks of each series' last read of sealed blocks (`perfy-collector` `ipc::kept_reads`, [ipc.md](../design/ipc.md)
+§6.5): at most 16 MiB, one connection at a time, dropped 60 s after the connection's last `QuerySeries` that read
+sealed blocks through them, as soon as a request leaves them empty, and when the connection ends. V5 sets the bound
+(section 4.7): the version first reviewed kept up to 64 MiB on each of two connections, and a full-day export took a
+console host to a peak of 134-138 MiB of private bytes (69-71 MiB before).
+
+- Store reads alone: `perfy-store`'s `slow_bench_export_requests_of_a_day` (release build, `--profile slow
+  --cargo-profile release`). Its store is written through the writer: 488 series, as many as the development PC's
+  catalogue (240 every second, 122 every 2 s, 100 every 5 s, and the classifier's 26 label series every second with
+  real-looking workloads), three days compacted by the daily job and a fourth in progress, 87.0 MB on disk. The
+  export's 96 requests of a compacted day, each on a view of its own on the readers' shared state: 3.90-3.98 s read
+  plainly, 2.97-3.03 s through kept blocks of 16 MiB (three rounds, alternately, 2026-12-21 at 05:07 UTC, the PC
+  otherwise quiet). Plain reads decode 11,712 blobs (a ticks blob and a chunk blob per series and window). One pass
+  per budget:
+
+| Budget | Time | Decodes | Kept at most |
+|---|---:|---:|---:|
+| 8 MiB | 3.23 s | 8,404 | 8.0 MiB |
+| 16 MiB | 3.07 s | 7,953 | 16.0 MiB |
+| 32 MiB | 2.91 s | 7,029 | 32.0 MiB |
+| 64 MiB | 1.65 s | 767 | 64.0 MiB |
+| 128 MiB | 1.50 s | 492 | 67.5 MiB |
+
+- A day of this store keeps 67.5 MiB: each group's ticks of the day at 8 bytes each (0.7 MB for a group sampled every
+  second) and each series' samples packed at one or two bytes each, with its chunk blob. Below that, the blocks kept
+  first stay and the others are decoded at each window: within 16 MiB the ticks of the groups read first and the
+  samples of about a quarter of the series. The time halves only once the whole day fits (64 MiB keeps all but 25
+  series: 767 decodes against 492).
+- Packing (BC-3415): up to the review, a decoded column was packed before the budget refused it, and packing a
+  compacted day costs about as much as decoding it, so a pass through 16 MiB took about as long as plain reads (5.3
+  and 5.7 s against 5.6 s plain on a busier PC, 4.2 s with the fix in the same run). A column whose chunk bytes and
+  one byte per sample pass the budget is no longer packed.
+- Keeping each group's ticks before the samples (dropping kept samples to make room for them) was measured and left
+  out: 5,047 decodes against 7,953 at 16 MiB, but 2.78-2.85 s against 2.88-3.11 s (five rounds, alternately): a
+  ticks blob of a regular group decodes in about 0.05 ms.
+- End to end: release console hosts of the base (fc762c54) and of the change, each on its own copy of a store
+  written by this bench up to 03:15 UTC (81.6 MB, `--source none`), a full-day `perfy export` of every series in turns
+  on 2026-12-21 at 05:09 UTC: one export per host to start, then four rounds of base and change. One client for both:
+  a release build with debug assertions in the `perfy` crate
+  (`--config profile.release.package.perfy.debug-assertions=true`), which `--pipe` needs; its output read and hashed
+  in memory, never written to disk. Every export wrote 29,732,822
+  rows, 1,666,092,666 bytes, with the same SHA-256 for both builds. The host's CPU time is its `TotalProcessorTime`
+  read before and after each export; its peak private bytes are its `PeakPagedMemorySize64` (`PeakPagefileUsage`: the
+  most it committed since it started) read after each export, so a later export can only raise them.
+
+| Host | Wall time | Host CPU time | Host private bytes, peak |
+|---|---:|---:|---:|
+| base | 7.51-9.67 s | 4.81-6.53 s | 60.3-60.6 MiB |
+| change | 6.46-7.92 s | 3.69-4.73 s | 76.9-78.7 MiB |
+
+- Means of the four rounds: 7.95 s against 6.91 s of wall time (1.15 times), 5.07 s against 4.00 s of the host's CPU
+  time (1.27 times); the first exports took 9.67 s (base) and 7.22 s. The wall time less the host's CPU time is 2.7 to
+  3.2 s in every export of both builds (inferred: the client's work and the transfers, which the change does not
+  touch; not timed apart).
+- V5 (private bytes under 100 MB per process): the change's peak, 78.7 MiB (82.5 MB), passes on this console host:
+  the base's peak and the 16 MiB kept. The kept blocks are freed when the export's connection ends (17-20 MiB after
+  each export, 16-26 MiB for the base). The installed service holds more than a console host without sources (section
+  4.7).
+- The version first reviewed, measured the same way on 2026-12-21 at 03:20 UTC on a busier PC (three rounds): 7.6-8.5 s
+  of wall time and 5.0-5.9 s of host CPU before, 5.1-6.6 s and 2.4-3.3 s after; the host's peak 69-71 MiB before and
+  134-138 MiB after. What the host still does per request (from the code, not timed apart): the raw tier's envelopes
+  of 7,200 columns per series, the rows fetched and compared with the kept bytes, and the reply of about 8 MB.
+
 ### 4.6 CPU (V5, DEC-81)
 
 `slow_v5_overhead_of_the_console_host` (no pipe, 600 s after 60 s), 2026-10-06, one after the other on an idle
@@ -299,14 +368,26 @@ each. A query costs its rebuild time (section 4.5) on a query thread.
   after a start is a rebuild (0.2-0.3 s, and 0.9-2.5 s at 14,340 stage rows).
 - P2, daily process aggregates (SG4 decoder track, `procs.rs`): open. `aggregate_day` still decodes one 4 h process
   block into ticks (up to 36 MB at 24 rows/s). Aggregating from the decoder's per-instance columns would remove it.
-- Budget: the 100 MB target holds for the measured loads without a change of budget. Estimate for the installed
-  service at the end of a block (more series than the console host, the agent hub and broker client): about
-  30-35 MB held, plus the seal (2-9 MB), the daily job (up to about 40 MB at 24 rows/s) and the shared open-block
-  copy of the store requests (about 15 MB once a client has queried), which do not normally coincide: at most about
-  90 MB. Four store clients querying without pause add about 1 MB per running request to the shared copy (before
-  V5.11: about 95-110 MB). The kept sealed part of the label rollups (item 507, section 4.5) adds about 0.6 MiB per
-  day it holds (today, and yesterday until the daily job), at most 8 MiB. The 2 h soak run of 2026-10-13 on 0.1.302
-  (DEC-141, [runs/M10-soak.md](runs/M10-soak.md)) kept private bytes flat under 100 MB.
+- Budget: the 100 MB target held for the loads measured up to 2026-10-15 without a change of budget. Estimate for
+  the installed service at the end of a block (more series than the console host, the agent hub and broker client):
+  about 30-35 MB held, plus the seal (2-9 MB), the daily job (up to about 40 MB at 24 rows/s) and the shared
+  open-block copy of the store requests (about 15 MB once a client has queried), which do not normally coincide: at
+  most about 90 MB. Four store clients querying without pause add about 1 MB per running request to the shared copy
+  (before V5.11: about 95-110 MB). The kept sealed part of the label rollups (item 507, section 4.5) adds about
+  0.6 MiB per day it holds (today, and yesterday until the daily job), at most 8 MiB. The 2 h soak run of 2026-10-13
+  on 0.1.302 (DEC-141, [runs/M10-soak.md](runs/M10-soak.md)) kept private bytes flat under 100 MB.
+- A full-day `perfy export` of every series (section 4.5, 2026-12-21) took a console host without sources, at
+  16-26 MiB between exports, to a peak of 60.6 MiB with the replies of its requests alone (64 series of 7,200
+  columns each, since item 506's client part), and the decoded blocks its connection keeps add at most 16 MiB (item
+  506's collector part, `ipc::kept_reads::KEPT_BYTES`: 78.7 MiB at the peak, 82.5 MB, under the target). Not
+  measured on the installed service: on the estimate above, an export at the end of a block (about 45-50 MB held
+  with the shared copy) would reach about 82-96 MB with its replies and about 99-113 MB with the kept blocks. The
+  decoded blocks of the Advice readers count toward the evaluation's memory, at most 16 MiB (item 504, §8.7), and
+  the first evaluation of a process gained about 81 MiB in a test process (§8.6, §8.7); neither is in the estimate
+  above.
+- On 2026-12-21 a 0.3.135 service held 82.6 MiB of private bytes and had reached 239.4 MiB
+  since it started (its process counters `PrivateMemorySize64` and `PeakPagedMemorySize64`, read without elevation,
+  which does not give its start time): the target does not hold for it, and what raised it is not measured.
 
 ## 5. Frame capture (PresentMon frames)
 

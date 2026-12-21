@@ -12,6 +12,7 @@ use perfy_model::time::{Clock, Timestamp};
 use perfy_model::units::{Resolution, Unit};
 use perfy_store::catalogue::SeriesEntry;
 use perfy_store::event::{GapCause, GapPart};
+use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_store::query::Tier as StoreTier;
 use perfy_store::shared_open::SharedOpenBlock;
 use perfy_store::view::StoreView;
@@ -1048,13 +1049,15 @@ pub fn check_query(q: &SeriesQuery) -> Result<(), Refusal> {
 }
 
 /// The `QuerySeries` reply: one envelope per id, in request order. The wire has one tier per reply: the
-/// coarsest tier among the series.
+/// coarsest tier among the series. With `kept`, the raw tier reads the sealed blocks through it and keeps them there
+/// for the connection's next request (item 506, [`super::kept_reads`]): the same reply.
 pub fn query_series(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
+    kept: Option<&mut DecodedBlocks>,
 ) -> Result<SeriesData, Refusal> {
-    query_means(db, shared, q).map(|m| m.split().0)
+    query_coverage_kept(db, shared, q, kept).map(|c| c.into_means().split().0)
 }
 
 /// The `QuerySeriesMeans` reply (v3, UIR-D16): the `QuerySeries` envelopes with each column's mean (an f32 within
@@ -1074,6 +1077,16 @@ pub fn query_coverage(
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
 ) -> Result<SeriesCoverage, Refusal> {
+    query_coverage_kept(db, shared, q, None)
+}
+
+/// [`query_coverage`]; with `kept`, the raw tier reads the sealed blocks through it ([`query_series`]).
+fn query_coverage_kept(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    q: &SeriesQuery,
+    mut kept: Option<&mut DecodedBlocks>,
+) -> Result<SeriesCoverage, Refusal> {
     check_query(q)?;
     let view = open_shared(db, shared)?;
     let known: Vec<SeriesId> = view
@@ -1091,9 +1104,12 @@ pub fn query_coverage(
     let mut tier = Tier::Raw;
     let mut series = Vec::with_capacity(q.ids.len());
     for &id in &q.ids {
-        let r = view
-            .query_series(id, q.from, q.to, u32::from(q.px))
-            .map_err(internal)?;
+        let px = u32::from(q.px);
+        let r = match kept.as_deref_mut() {
+            Some(kept) => view.query_series_kept(id, (q.from, q.to), px, kept),
+            None => view.query_series(id, q.from, q.to, px),
+        }
+        .map_err(internal)?;
         let t = wire_tier(r.tier);
         if (t as u8) > (tier as u8) {
             tier = t;

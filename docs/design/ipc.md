@@ -550,6 +550,17 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   written from a copy in the pipe's write slot (an overlapped write needs a buffer that outlives a cancelled call);
   after each write the slot keeps at most 64 KiB (`perfy_win::pipe::WRITE_KEPT`, R476-B7: it kept the largest reply,
   up to 16 MiB per connection).
+- Kept blocks (item 506, `perfy-collector` `ipc::kept_reads`): a connection's `QuerySeries` requests read the raw tier
+  through the decoded sealed blocks of each series' last read of sealed blocks (`StoreView::query_series_kept`), so
+  `perfy export`'s 2 h windows decode a compacted day once per series instead of once per window while the day's
+  blocks fit the connection's budget; past it, the blocks read first stay and the others are decoded at each window
+  (16 MiB holds about a quarter of the 67.5 MiB that a compacted day of 488 series takes,
+  [overhead.md](../dev/overhead.md) §4.5). A kept block is used only when the request's snapshot holds the bytes it
+  was decoded from, so the reply is that of a request without it (BC-99, BC-3300). Bounds (`Limits::kept_*`, set by
+  V5): at most 16 MiB per connection and one connection of the pipe server at a time (the others read as before);
+  dropped 60 s after the connection's last `QuerySeries` that read sealed blocks through them, as soon as a request
+  leaves them empty (a chart that follows the live end reads only the open block), and when the connection ends;
+  used by one request at a time. `QuerySeriesMeans` and `QuerySeriesCoverage` read as before.
 - Requests are answered one at a time per connection, so `Cancel` always finds its request answered and returns
   `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
   and none before the first snapshot or while the store cannot be read: the UI refreshes it every 5 s and an error

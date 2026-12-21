@@ -23,14 +23,23 @@
 //!
 //! IMPLAUSIBLE samples (DEC-125) enter no tier: the raw envelope and the rollups skip them like invalid samples
 //! (they are not gaps on the raw tier, whose gaps follow the ticks).
+//!
+//! Kept blocks (item 506): a caller that asks the same series again over ranges of the same sealed blocks (a pipe
+//! connection's `QuerySeries` requests, `perfy export`'s 2 h windows of a compacted day) passes a
+//! [`DecodedBlocks`] ([`crate::view::StoreView::query_series_kept`]); the raw tier then reads through it, and a block
+//! whose rows hold the bytes it was decoded from is not decoded again ([`crate::kept_blocks`]). The result is that
+//! of the query without it.
 
 use crate::chunk::ChunkSample;
 use crate::event::GapSlack;
 use crate::jobs::{self, RETENTION_L1_KEY, RETENTION_RAW_KEY, ROLLUP_KEY};
+use crate::kept_blocks::DecodedBlocks;
 use crate::m4::{Column, Item, M4Builder, M4Error};
 use crate::open_block::OpenBlock;
 use crate::quarantine::CorruptRow;
-use crate::reader::{ReadError, SeriesMeta, read_open_samples, read_samples_of, series_meta};
+use crate::reader::{
+    ReadError, SeriesMeta, read_open_samples, read_samples_of, read_samples_with, series_meta,
+};
 use crate::retention::RETENTION_L2_KEY;
 use crate::rollup::{self, BucketEnvelope, DAY_US, Level, day_start};
 use crate::seal;
@@ -317,13 +326,28 @@ pub fn query_series_in(
     to: Timestamp,
     px: u32,
 ) -> Result<QueryResult, QueryError> {
+    query_series_kept_in(conn, open, memo, series, (from, to), px, None)
+}
+
+/// [`query_series_in`]; with `kept`, the raw tier reads the sealed blocks through it (item 506,
+/// [`DecodedBlocks`]): a block whose rows hold the bytes of a block kept by an earlier read, of this snapshot or of
+/// another one, is not decoded again, and the result is the same. Rollup tiers read as without it.
+pub(crate) fn query_series_kept_in(
+    conn: &Connection,
+    open: Option<&OpenBlock>,
+    memo: &SnapshotMemo,
+    series: SeriesId,
+    (from, to): (Timestamp, Timestamp),
+    px: u32,
+    kept: Option<&mut DecodedBlocks>,
+) -> Result<QueryResult, QueryError> {
     if !range_is_valid(from, to) {
         return Err(QueryError::Range { from, to });
     }
     M4Builder::new(from, to, px)?;
     let meta = series_meta(conn, series)?;
     let tier = choose_tier_in(conn, memo, &meta, from, to, px)?;
-    tier_in(conn, open, memo, &meta, series, (from, to), px, tier)
+    tier_in(conn, open, memo, &meta, series, (from, to), px, tier, kept)
 }
 
 /// Adds `[a, b)` clipped to `[from, to)` to `gaps`, merging it with the last gap when they touch.
@@ -365,6 +389,7 @@ pub fn query_tier(
         (from, to),
         px,
         tier,
+        None,
     )
 }
 
@@ -494,7 +519,8 @@ fn live_day(
     Ok(buckets)
 }
 
-/// [`query_tier`] with the series' meta and the snapshot's memo.
+/// [`query_tier`] with the series' meta and the snapshot's memo; the raw tier reads through `kept` when given
+/// ([`query_series_kept_in`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tier_in(
     conn: &Connection,
@@ -505,13 +531,14 @@ pub(crate) fn tier_in(
     (from, to): (Timestamp, Timestamp),
     px: u32,
     tier: Tier,
+    kept: Option<&mut DecodedBlocks>,
 ) -> Result<QueryResult, QueryError> {
     let mut m4 = M4Builder::new(from, to, px)?;
     let mut gaps = Vec::new();
     let mut corrupt = Vec::new();
     match tier.level() {
         None => {
-            let read = read_samples_of(conn, open, series, meta, from, to)?;
+            let read = read_samples_with(conn, open, series, meta, from, to, kept)?;
             corrupt = read.corrupt;
             let limit = meta.period_us.saturating_mul(3) / 2;
             let mut previous = from.micros();

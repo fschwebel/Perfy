@@ -1134,3 +1134,217 @@ fn slow_bench_label_rollups_of_a_timeline_per_minute() {
         stats.bytes as f64 / f64::from(1 << 20)
     );
 }
+
+/// The groups of the store of [`slow_bench_export_requests_of_a_day`] besides the labels: id, sampling period (µs) and
+/// series. With the classifier's 26 label series every second, 488 series: as many as the development PC's catalogue
+/// held for item 506 (240 every second, 122 every 2 s and 100 every 5 s, the last two sealed daily).
+const EXPORT_GROUPS: [(GroupId, i64, usize); 3] = [
+    (GroupId(1), SECOND, 240),
+    (GroupId(2), 2 * SECOND, 122),
+    (GroupId(3), 5 * SECOND, 100),
+];
+
+/// The next sample of the `k`-th series of a group after `v`: nearly constant (a new level about every 10 minutes), a
+/// walk of up to 3 LSB, a walk of up to 100 LSB, random in 0-1,000 LSB (a processor's busy share) or a counter, by
+/// `k`; one sample in a hundred invalid for every seventh series.
+fn export_sample(rng: &mut Rng, k: usize, v: &mut i64) -> Option<f64> {
+    *v = match k % 5 {
+        0 if rng.chance(1.0 / 600.0) => rng.range_i64(0, 1_000),
+        0 => *v,
+        1 => (*v + rng.range_i64(-3, 3)).clamp(0, 1_000),
+        2 => (*v + rng.range_i64(-100, 100)).clamp(0, 1_000),
+        3 => rng.range_i64(0, 1_000),
+        _ => *v + rng.range_i64(0, 50),
+    };
+    (!k.is_multiple_of(7) || !rng.chance(0.01)).then_some(*v as f64 / 10.0)
+}
+
+/// Writes the store of [`slow_bench_export_requests_of_a_day`] into `db` through the writer, from `start` (a UTC
+/// midnight) to `end` (µs; [`EXPORT_GROUPS`] and the classifier's label series with real-looking workloads,
+/// `testutil::LabelGen`), then runs the daily job at `end`: the days before the day of `end` are compacted (the groups
+/// sampled every second) and rolled up; the last hours are in the open block, staged.
+fn export_store(db: &std::path::Path, start: i64, end: i64) -> Writer {
+    use crate::testutil::{LABEL_GROUP, LabelGen, classifier_labels, label_gen_frame};
+    let conn = crate::db::open(db, crate::db::Access::ReadWrite).expect("open");
+    let policy = StagePolicy {
+        interval_us: 600 * SECOND,
+        max_pending_samples: 1 << 22,
+        ..StagePolicy::default()
+    };
+    let mut w = Writer::new(conn, policy);
+    let mut groups: Vec<(GroupId, i64, Vec<SeriesId>)> = Vec::new();
+    let mut n = 0usize;
+    for (g, period, count) in EXPORT_GROUPS {
+        w.register_group(g, &format!("every {} s", period / SECOND), period)
+            .expect("group");
+        let ids = (0..count)
+            .map(|_| {
+                n += 1;
+                w.register_series(&desc(&format!("export.m{n}"), 0.1), g, ts(start))
+                    .expect("series")
+            })
+            .collect();
+        groups.push((g, period, ids));
+    }
+    w.register_group(LABEL_GROUP, "labels", SECOND)
+        .expect("label group");
+    let labels: Vec<SeriesId> = classifier_labels()
+        .iter()
+        .map(|d| {
+            w.register_series(&d.desc(), LABEL_GROUP, ts(start))
+                .expect("label series")
+        })
+        .collect();
+    let mut workloads = LabelGen::new(506);
+    let mut rng = Rng::new(506);
+    let mut values: Vec<Vec<i64>> = groups
+        .iter()
+        .map(|(_, _, ids)| vec![500; ids.len()])
+        .collect();
+    let mut t = start;
+    while t < end {
+        for ((g, period, ids), v) in groups.iter().zip(values.iter_mut()) {
+            if t % period == 0 {
+                let samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = ids
+                    .iter()
+                    .zip(v.iter_mut())
+                    .enumerate()
+                    .map(|(k, (id, v))| (*id, export_sample(&mut rng, k, v), SampleFlags::NONE))
+                    .collect();
+                w.accept(&frame(*g, t, &samples)).expect("accept");
+            }
+        }
+        w.accept(&label_gen_frame(LABEL_GROUP, t, &labels, &mut workloads))
+            .expect("accept");
+        t += SECOND;
+    }
+    w.stage().expect("stage");
+    w.run_daily(ts(end), &JobPolicy::default())
+        .expect("daily job");
+    w
+}
+
+/// Item 506 (F6 of the performance hunt of 2026-12-20): the store reads of `perfy export`'s requests for a compacted
+/// day of every series of [`export_store`] (488 series; three days compacted, a fourth in progress): 12 windows of
+/// 2 h, each asked in requests of 64 series with one column per second, every request on a view of its own on the
+/// readers' shared state, as the collector serves them. A plain pass decodes each series' day block again for every
+/// window; a kept pass reads through one `DecodedBlocks` across its requests, as a pipe connection keeps them. Prints
+/// the time of the plain and kept passes, run alternately (16 MiB, the collector's bound), and for budgets of 8 MiB to
+/// 128 MiB the time, the decodes (a plain pass counted through blocks with no room) and the most bytes kept. Every
+/// pass gives the same answers. With `PERFY_EXPORT_MEASURE_DIR` set, the store is written there, dated up to now
+/// (`<dir>\perfy.db`), for a console host to serve `perfy export` from ([overhead.md](../../../docs/dev/overhead.md)
+/// §4.5).
+#[test]
+fn slow_bench_export_requests_of_a_day() {
+    use crate::kept_blocks::DecodedBlocks;
+    use crate::shared_open::SharedOpenBlock;
+    use crate::view::StoreView;
+    use std::sync::Arc;
+    let keep = std::env::var_os("PERFY_EXPORT_MEASURE_DIR").map(std::path::PathBuf::from);
+    let temp = TestDir::new("bench-export");
+    let (db, today, end) = match &keep {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).expect("measure directory");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_secs()).expect("now") * SECOND)
+                .expect("now");
+            (dir.join("perfy.db"), now - now.rem_euclid(DAY), now)
+        }
+        None => (
+            temp.join("perfy.db"),
+            BASE + 3 * DAY,
+            BASE + 3 * DAY + 5 * HOUR,
+        ),
+    };
+    let fill = Instant::now();
+    drop(export_store(&db, today - 3 * DAY, end));
+    println!(
+        "BENCH export store: written in {:.1} s, {:.1} MB",
+        fill.elapsed().as_secs_f64(),
+        std::fs::metadata(&db).map_or(0, |m| m.len()) as f64 / 1e6
+    );
+    let ids: Vec<SeriesId> = StoreView::open(&db)
+        .expect("view")
+        .series()
+        .expect("series")
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(ids.len(), 488);
+    let day = today - DAY;
+    let shared = Arc::new(SharedOpenBlock::new());
+    // One pass over the day's requests: its time and a digest of every answer.
+    let pass = |mut kept: Option<&mut DecodedBlocks>| {
+        let mut digest = 0u64;
+        let mut fold = |v: u64| {
+            digest = digest
+                .rotate_left(5)
+                .wrapping_add(v)
+                .wrapping_mul(0x100_0000_01b3);
+        };
+        let started = Instant::now();
+        for k in 0..12 {
+            let (from, to) = (ts(day + k * 2 * HOUR), ts(day + (k + 1) * 2 * HOUR));
+            for request in ids.chunks(64) {
+                let view = StoreView::open_shared(&db, &shared).expect("view");
+                for s in request {
+                    let r = match kept.as_deref_mut() {
+                        Some(kept) => view.query_series_kept(*s, (from, to), 7_200, kept),
+                        None => view.query_series(*s, from, to, 7_200),
+                    }
+                    .expect("query");
+                    assert_eq!(r.tier, Tier::Raw);
+                    for c in &r.columns {
+                        fold(u64::from(c.index));
+                        for v in [c.first, c.min, c.max, c.last, c.mean] {
+                            fold(v.to_bits());
+                        }
+                        fold(c.count);
+                    }
+                    for g in &r.gaps {
+                        fold(g.from.micros() as u64 ^ (g.to.micros() as u64).rotate_left(32));
+                    }
+                }
+            }
+        }
+        (started.elapsed(), digest)
+    };
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let mut counted = DecodedBlocks::new(0);
+    let (_, reference) = pass(Some(&mut counted));
+    println!(
+        "BENCH export requests of a day, 488 series: {} decodes without kept blocks",
+        counted.decodes()
+    );
+    // The collector's bound per connection (`perfy-collector` `ipc::kept_reads::KEPT_BYTES`).
+    const KEPT: usize = 16 << 20;
+    for round in 1..=3 {
+        let (plain, digest) = pass(None);
+        assert_eq!(digest, reference, "plain pass {round}");
+        let mut kept = DecodedBlocks::new(KEPT);
+        let (time, digest) = pass(Some(&mut kept));
+        assert_eq!(digest, reference, "kept pass {round}");
+        println!(
+            "BENCH export requests of a day, round {round}: plain {:.2} s, kept (16 MiB) {:.2} s ({build} build)",
+            plain.as_secs_f64(),
+            time.as_secs_f64()
+        );
+    }
+    for mib in [8usize, 16, 32, 64, 128] {
+        let mut kept = DecodedBlocks::new(mib << 20);
+        let (time, digest) = pass(Some(&mut kept));
+        assert_eq!(digest, reference, "{mib} MiB");
+        println!(
+            "BENCH export requests of a day, kept in {mib} MiB: {:.2} s, {} decodes, {:.1} MiB kept at most ({build} \
+             build)",
+            time.as_secs_f64(),
+            kept.decodes(),
+            kept.peak_bytes() as f64 / f64::from(1 << 20)
+        );
+    }
+}
