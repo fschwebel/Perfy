@@ -226,7 +226,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   - `relabel-template`: perfy-store's relabel tests (`relabel::tests`). 21 copy the template `relabel-36-0.9` (one
     of them also `relabel-0-0.9`), one copies `relabel-34-0.75`, one builds its own template under a long folder,
     and three copy none.
-  - `compare-builds`: the four Compare tests of perfy-collector that copy only `compare-builds` (the replayed
+  - `compare-builds`: the five Compare tests of perfy-collector that copy only `compare-builds` (the replayed
     builds).
   - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
     `compare-builds`.
@@ -237,25 +237,45 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   - `live-f10d-gap` and `live-f10d-open` (item 522): the two tests that copy each of these templates, the live store
     of F10d with a 20 s gap (`f10d_gap_live`) and that of F10d across the 08:00 block boundary with the 08:00 block
     left open (`f10d_open_live`).
+  - `heavy-week` and `compare-raise-14-plain` (review of item 522): the two tests that copy each of these templates,
+    the store of a week of commit pressure of the Advice tests (`workload_cmd_tests.rs`: `heavy_week`) and the live
+    store of two builds across the 04:00 block on a machine whose drive models hold no whitespace run
+    (`compare_cmd_tests.rs`: `raise_14_plain_store`).
 
-  A new test that copies one of these templates joins its group; a new template gets a group of its own. The tests
-  of the `live-f10d` groups check that they run in their group (perfy-collector `relabel_tests.rs`: `in_group`,
-  which reads `NEXTEST_TEST_GROUP` under nextest and fails a test outside it), since an override that lists its
-  tests by name misses a new or renamed test without an error. Measured on 2026-12-21 with the relabel and Compare
-  tests alone (8 test threads, three interleaved runs, each without templates): the run took 8.6 to 8.9 s with a
-  group per Compare template, 11.1 to 12.3 s with one group for both, and 8.9 to 9.3 s without groups; the summed
-  test time was 28 s, 22 s and 52 s. Two replays at once share the disk's flushes (BC-3334), so the overlap
-  shortens the run and lengthens each build. Measured on 2026-12-21 for item 522 (the same method, from nextest
-  archives of the commit before and of the change): the 29 tests of the three `live-f10d` groups summed 131 to
-  139 s before and 28 to 30 s after; alone they took 17.0 to 18.4 s before and 20.5 to 20.9 s after, the 25 tests
-  of `live-f10d` running one after another; in runs of the whole perfy-collector unit-test binary (1034 tests:
-  152.5 to 158.3 s before, 145.4 to 164.5 s after) that group ended 44 to 64 s before the run's last test.
+  A new test that copies one of these templates joins its group. A new template gets a group of its own, unless the
+  tests that copy it also copy a template of an existing group: a test runs in one group, so the template joins that
+  group (`relabel-template` holds three templates, `live-f10d` two). `copy_into` names the groups of its template
+  and, under nextest, fails at once a test that runs in none of them (it reads `NEXTEST_TEST_GROUP`; BC-3450), since
+  an override that lists its tests by name misses a new or renamed test without an error. A group runs its tests'
+  time limits one after another (BC-3451): when a regression hangs every test of a group, the group holds the run
+  for its number of tests times their limit. The tests of `relabel-template` and of the three `live-f10d` groups,
+  whose longest took 1.2 s and 7.5 s in the gates of 2026-12-21 (templates built), are therefore ended after 60 s
+  (two periods of 30 s): at most 26 and 25 minutes for the two large groups, instead of 52 and 50; the waits of the
+  relabel worker tests give up after 25 s (`relabel_worker_tests.rs`: `STATE_WAIT`), so that such a test fails with
+  the worker's status before nextest ends it. The other groups keep the default 120 s: the Compare groups, whose
+  tests that build a template took 11 and 14 s in a gate (at most 10 minutes for the 5 tests of `compare-builds`),
+  and the other groups of two tests (4 minutes each).
+
+  Measured on 2026-12-21 with the relabel and Compare tests alone (8 test threads, three interleaved runs, each
+  without templates): the run took 8.6 to 8.9 s with a group per Compare template, 11.1 to 12.3 s with one group for
+  both, and 8.9 to 9.3 s without groups; the summed test time was 28 s, 22 s and 52 s. Two replays at once share the
+  disk's flushes (BC-3334), so the overlap shortens the run and lengthens each build. Measured on 2026-12-21 for
+  item 522 (the same method, from nextest archives of the commit before and of the change): the 29 tests of the
+  three `live-f10d` groups summed 131 to 139 s before and 28 to 30 s after; alone they took 17.0 to 18.4 s before
+  and 20.5 to 20.9 s after, the 25 tests of `live-f10d` running one after another; in runs of the whole
+  perfy-collector unit-test binary (1034 tests: 152.5 to 158.3 s before, 145.4 to 164.5 s after) that group ended
+  44 to 64 s before the run's last test. For its review (the same method, with the tests of `heavy-week`,
+  `compare-raise-14-plain`, `compare-builds` and `compare-game-then-build`, 11 tests): the two pairs summed 8.9 to
+  15.5 s before and 4.0 to 6.0 s after; the Compare test that copied `compare-builds` outside its group took 7.6 to
+  15.6 s, waiting in a test thread for the build, and 0.2 to 0.3 s in the group; the 11 tests summed 33.1 to 66.1 s
+  before and 20.4 to 26.1 s after.
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).
 - Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
-  profile uses 600 s periods and terminates after 6 (1 h). Exception: three fsync-bound `perfy-store` tests (the
+  profile uses 600 s periods and terminates after 6 (1 h). Exceptions: three fsync-bound `perfy-store` tests (the
   crash matrix of the daily job and two oracle tests) terminate after 5 periods (300 s), since their time is disk
-  wait that other writers multiply (BC-87).
+  wait that other writers multiply (BC-87); the tests of `relabel-template` and of the `live-f10d` groups terminate
+  after 60 s, since each group runs them one after another (BC-3451, above).
 
 Rules per tier:
 
@@ -283,22 +303,24 @@ Rules per tier:
   - `TestDir::new(label)`: unique directory under the system temporary folder, named from the label, the process
     id, a per-process counter and the current time; removed on drop. Databases created by tests live there, so
     parallel runs never share a file.
-  - `template::copy_into(name, dir, build)` (item 510): a fixture that several tests of one binary share (a sealed
-    store, a replayed week) is built once per build of the test executable and copied into each test's own
+  - `template::copy_into(name, groups, dir, build)` (item 510): a fixture that several tests of one binary share (a
+    sealed store, a replayed week) is built once per build of the test executable and copied into each test's own
     directory. The first test that asks builds it under the template's file lock, the others wait for the lock and
     copy its files; the templates live beside the test executable, in a folder named after the executable's size
     and modification time, so a rebuilt binary builds them again. `name` holds every parameter of the build, in
     lower-case letters, digits, `-`, `_` and `.` (Windows compares names without case; device names such as `nul`
-    are refused). The build runs in a `TestDir` under the system temporary folder, whose files are then copied
-    beside the executable: the build folder's path grows with the checkout's, and SQLite cannot open a path of 260
-    characters or more (BC-3335). A build that does not finish (a panic, or a test stopped at its time limit) is
-    not tried again in the same run: the run's other tests that ask for the template fail at once and name the
-    earlier attempt, and the next run builds it (BC-91). A store's copy is opened again like a store after a
-    restart (`Writer::resume`), so a fixture whose open block matters stages it before the build returns
-    (perfy-store `relabel_tests.rs`: `the_copied_template_holds_what_its_writer_held`); a store copied as one file
-    has its log folded first (perfy-collector `relabel_tests.rs`: `copy_folded`, used by the Compare templates and
-    by `live_template`, item 522), since a writer that closes while another connection is open leaves its last
-    commits in the log.
+    are refused). `groups` names the nextest test groups in which the template's tests run (section 3): under
+    nextest, a test that runs in none of them fails at once, before the build (BC-3450). The build runs in a
+    `TestDir` under the system temporary folder, whose files are then copied beside the executable: the build
+    folder's path grows with the checkout's, and SQLite cannot open a path of 260 characters or more (BC-3335). A
+    build that does not finish (a panic, or a test stopped at its time limit) is not tried again in the same run:
+    the run's other tests that ask for the template fail at once and name the earlier attempt, and the next run
+    builds it (BC-91). A store's copy is opened again like a store after a restart (`Writer::resume`), so a fixture
+    whose open block matters stages it before the build returns (perfy-store `relabel_tests.rs`:
+    `the_copied_template_holds_what_its_writer_held`); a store copied as one file has its log folded first
+    (perfy-collector `relabel_tests.rs`: `copy_folded`, used by the Compare templates, by `live_template` (item 522)
+    and by `heavy_week`), since a writer that closes while another connection is open leaves its last commits in
+    the log.
   - `check(name, cases, |rng, case| ...)`: deterministic property runner (DEC-77). `Rng` is xoshiro256** seeded
     through SplitMix64, with helpers for ranges, edge-biased integers (`edgy_i64`) and random bytes. The base seed
     is derived from the property name, so runs are reproducible; a failure panics with the seed and the case index.

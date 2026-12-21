@@ -155,6 +155,7 @@ fn store_with(
 ) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
     perfy_testkit::template::copy_into(
         &format!("relabel-{upgrade}-{marker}"),
+        &["relabel-template"],
         dir.path(),
         |into| drop(build(into, upgrade, marker)),
     );

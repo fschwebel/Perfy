@@ -5,7 +5,9 @@
 //! that asks for a template builds it while it holds an exclusive lock on the template's lock file, a test that
 //! asks meanwhile waits for the lock, and each test copies the finished files into its own directory, so the tests
 //! stay independent and can run in parallel. The tests of a template are put in a test group of one thread in
-//! `.config/nextest.toml`, so that they wait for the build outside the test threads.
+//! `.config/nextest.toml`, so that they wait for the build outside the test threads. A group's override lists its
+//! tests by name, so [`copy_into`] fails at once, under nextest, a test that runs outside the groups its template
+//! names (BC-3450): a new or renamed test would otherwise wait for the build in a test thread without an error.
 //!
 //! The templates live beside the test executable, in a folder named after the executable's size and modification
 //! time: a rebuilt executable never reads the templates of an earlier build, and the folders of earlier builds are
@@ -42,10 +44,30 @@ const PARTIAL: &str = ".partial";
 /// folder before it returns (a database connection included), so that its files are copied whole; a file still
 /// open fails the test. A `build` that panics leaves no template, and the other tests of the run that ask for it
 /// fail at once.
-pub fn copy_into(name: &str, dest: &Path, build: impl FnOnce(&Path)) {
+///
+/// `groups` names the nextest test groups (`.config/nextest.toml`) in which the tests that copy the template run:
+/// its own group, and the group of another template that a test copies beside it (a test runs in one group). Under
+/// nextest a test that runs in none of them fails at once, before the template is built or copied.
+pub fn copy_into(name: &str, groups: &[&str], dest: &Path, build: impl FnOnce(&Path)) {
+    in_groups(name, groups, std::env::var(GROUP_VARIABLE).ok().as_deref());
     let exe = std::env::current_exe().expect("test executable path");
     let (root, stamp) = location(&exe);
     copy_from(&root, &stamp, name, dest, build);
+}
+
+/// The variable in which nextest gives a test the name of its test group (`@global` for a test in none).
+const GROUP_VARIABLE: &str = "NEXTEST_TEST_GROUP";
+
+/// Fails a test that copies the template `name` while it runs in the test group `running` (`None`: not under
+/// nextest, which is not checked) when `running` is none of `groups`.
+fn in_groups(name: &str, groups: &[&str], running: Option<&str>) {
+    if let Some(running) = running {
+        assert!(
+            groups.contains(&running),
+            "a test that copies the template {name} runs in one of its nextest test groups {groups:?}, not in \
+             {running}: add the test to that group's override in .config/nextest.toml"
+        );
+    }
 }
 
 /// The templates' folder of the test executable `exe`, and the stamp of its build (its size and modification
@@ -510,6 +532,75 @@ mod tests {
                 builds.load(Ordering::SeqCst)
             ),
             (true, true, 0)
+        );
+    }
+
+    /// Set by [`only_a_test_outside_the_groups_of_its_template_is_stopped_before_the_build`] for its child: the
+    /// folder of the test.
+    const GROUP_BASE: &str = "PERFY_TESTKIT_TEMPLATE_GROUP_BASE";
+    /// Set with [`GROUP_BASE`]: the template the child asks for, one per child, since the attempt of a build that
+    /// panicked fails the next test of its run that asks for the same template.
+    const GROUP_TEMPLATE: &str = "PERFY_TESTKIT_TEMPLATE_GROUP_NAME";
+
+    /// The child process of [`only_a_test_outside_the_groups_of_its_template_is_stopped_before_the_build`]: asks
+    /// with [`copy_into`] for a template of the groups `fixtures` and `fixtures-beside`, whose build writes `built`
+    /// and panics, so that no template is left beside the test executable. Without [`GROUP_BASE`] it does nothing.
+    #[test]
+    fn group_check_child() {
+        let (Ok(base), Ok(name)) = (std::env::var(GROUP_BASE), std::env::var(GROUP_TEMPLATE))
+        else {
+            return; // Only the test below runs this, as its child.
+        };
+        let base = PathBuf::from(base);
+        let dest = TestDir::new_in(&base, "dest");
+        copy_into(
+            &name,
+            &["fixtures", "fixtures-beside"],
+            dest.path(),
+            |_: &Path| {
+                fs::write(base.join("built"), "").expect("built");
+                panic!("the build ran");
+            },
+        );
+    }
+
+    /// Runs [`group_check_child`] for the template `name` in the test group `group` (`None`: not under nextest);
+    /// returns whether the group check stopped it and whether it reached the build.
+    fn ask_from_group(name: &str, group: Option<&str>) -> (bool, bool) {
+        let base = TestDir::new("template-group");
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        child
+            .args(["template::tests::group_check_child", "--exact"])
+            .env(GROUP_BASE, base.path())
+            .env(GROUP_TEMPLATE, name);
+        match group {
+            Some(group) => child.env(GROUP_VARIABLE, group),
+            None => child.env_remove(GROUP_VARIABLE),
+        };
+        let out = child.output().expect("run the child");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            !out.status.success() && text.contains("add the test to that group's override"),
+            base.join("built").exists(),
+        )
+    }
+
+    /// Review 522-tests-2 (BC-3450): under nextest (`NEXTEST_TEST_GROUP`), a test that copies a template outside its
+    /// groups fails at once, before the build; a test in any of them, and a test run without nextest, reach the
+    /// build. Fails when the check is left out of `copy_into` or reads another variable.
+    #[test]
+    fn only_a_test_outside_the_groups_of_its_template_is_stopped_before_the_build() {
+        let outside = ask_from_group("group-outside", Some("@global"));
+        let beside = ask_from_group("group-beside", Some("fixtures-beside"));
+        let without_nextest = ask_from_group("group-unset", None);
+        assert_eq!(
+            (outside, beside, without_nextest),
+            ((true, false), (false, true), (false, true))
         );
     }
 

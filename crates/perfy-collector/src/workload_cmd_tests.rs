@@ -1500,6 +1500,27 @@ pub(super) fn heavy_store_of(
     heavy_store_holding(dir, main, GIB_U, game_hours, old_sessions, pressure_days)
 }
 
+/// The "now" of the stores of [`heavy_store`], in seconds since 1970.
+const HEAVY_NOW: i64 = T0 + 30 * DAY;
+
+/// [`heavy_store`] of a week of pressure without game hours or old sessions (`heavy_store(_, 0, 0, 7)`), copied into
+/// `dir` from its template (BC-3333: built once per build of the test binary, [`perfy_testkit::template`], its log
+/// folded first); its tests run in the nextest test group `heavy-week`.
+fn heavy_week(dir: &TestDir) -> (StoreView, Timestamp) {
+    perfy_testkit::template::copy_into("heavy-week", &["heavy-week"], dir.path(), |into| {
+        let built = TestDir::new("heavy-week");
+        drop(heavy_store(&built, 0, 0, 7));
+        crate::relabel::tests::copy_folded(
+            &built.join("data").join(crate::datadir::DB_FILE),
+            &into.join(crate::datadir::DB_FILE),
+        );
+    });
+    (
+        StoreView::open(&dir.join(crate::datadir::DB_FILE)).expect("view"),
+        Timestamp::from_secs(HEAVY_NOW),
+    )
+}
+
 /// [`heavy_store_of`] with the browser holding `browser_bytes` of GPU memory instead of 1 GiB.
 fn heavy_store_holding(
     dir: &TestDir,
@@ -1514,7 +1535,7 @@ fn heavy_store_holding(
     use perfy_model::process::{Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick};
     use perfy_store::labels::SessionRow;
     let h = 3600i64;
-    let now = T0 + 30 * DAY;
+    let now = HEAVY_NOW;
     let db = dir.join("data").join(crate::datadir::DB_FILE);
     std::fs::create_dir_all(dir.join("data")).expect("data directory");
     let conn = open(&db, Access::ReadWrite).expect("open");
@@ -2077,7 +2098,7 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
 #[test]
 fn the_cross_scan_of_a_week_of_pressure_reads_at_most_the_bound_of_hours() {
     let dir = TestDir::new("workload-cross-scan-week");
-    let (view, now) = heavy_store(&dir, 0, 0, 7);
+    let (view, now) = heavy_week(&dir);
     let shared = crate::advice_cmd::StressHours::default();
     let (_, notes) = telemetry_read(&view, now, &shared).expect("telemetry");
     assert_eq!(
@@ -2193,7 +2214,7 @@ fn advice_of_a_heavy_gamer_under_memory_pressure(bound: Bound) {
 #[test]
 fn the_cross_scan_stops_at_the_evaluations_bound_of_block_reads() {
     let dir = TestDir::new("workload-cross-scan-budget");
-    let (view, now) = heavy_store(&dir, 0, 0, 7);
+    let (view, now) = heavy_week(&dir);
     let shared = crate::advice_cmd::StressHours::with_budget(2);
     let (_, notes) = telemetry_read(&view, now, &shared).expect("telemetry");
     assert_eq!(shared.blocks(), 2);

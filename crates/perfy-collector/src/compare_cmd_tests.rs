@@ -38,13 +38,14 @@ fn starts() -> Vec<i64> {
 
 /// Copies the database of the template `name` into `dir` and returns its path. The template is the database that
 /// `build` returns, built in a directory of its own the first time a test of this binary asks for it
-/// ([`perfy_testkit::template`], item 510).
+/// ([`perfy_testkit::template`], item 510); its tests run in one of the nextest test groups `groups`.
 fn template(
     dir: &TestDir,
     name: &str,
+    groups: &[&str],
     build: fn(&TestDir) -> std::path::PathBuf,
 ) -> std::path::PathBuf {
-    perfy_testkit::template::copy_into(name, dir.path(), |into| {
+    perfy_testkit::template::copy_into(name, groups, dir.path(), |into| {
         let scratch = TestDir::new(name);
         let db = build(&scratch);
         copy_folded(&db, &into.join(crate::datadir::DB_FILE));
@@ -113,9 +114,15 @@ fn a_store_whose_log_a_reader_keeps_is_not_copied() {
     assert_eq!((failed, to.exists()), (true, false));
 }
 
-/// The store of [`replayed_builds`], copied into `dir`; returns its database path.
+/// The store of [`replayed_builds`], copied into `dir`; returns its database path. Its tests run in the group
+/// `compare-builds`, or in `compare-game-then-build` when they also copy that template.
 fn store(dir: &TestDir) -> std::path::PathBuf {
-    template(dir, "compare-builds", replayed_builds)
+    template(
+        dir,
+        "compare-builds",
+        &["compare-builds", "compare-game-then-build"],
+        replayed_builds,
+    )
 }
 
 /// The builds of [`starts`] replayed into `dir`, with their `perfy run` marks; returns the database path.
@@ -226,7 +233,12 @@ fn runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares() {
 
 /// The store of [`replayed_game_then_build`], copied into `dir`; returns its database path.
 fn game_then_build(dir: &TestDir) -> std::path::PathBuf {
-    template(dir, "compare-game-then-build", replayed_game_then_build)
+    template(
+        dir,
+        "compare-game-then-build",
+        &["compare-game-then-build"],
+        replayed_game_then_build,
+    )
 }
 
 /// The store of LE-05: day 0 holds 15 min of general use, the F3 game (2 min) and 15 min of general use; day 1 the
@@ -479,20 +491,43 @@ fn builds_across_a_classifier_raise_stay_comparable() {
     );
 }
 
-/// Item 308 (BC-2952): a BUILD session labelled by classifier version 13 at 00:10 and one labelled by version 14 at
-/// 04:10 (the next 4 h block), on a store whose inventory snapshot before them holds `facts` (`None`: no snapshot),
-/// its inventory table `damaged` or not; whether Compare says that the classifier versions differ.
-fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>, damaged: bool) -> bool {
+/// The start of the second build of [`raise_14_store`], in seconds after T0: the 04:00 block.
+const RAISE_14_BLOCK: i64 = 4 * 3600;
+
+/// The live store of two F2 builds, at 00:10 and at 04:10 (the next 4 h block), on a machine whose inventory snapshot
+/// before them holds `facts` (`None`: no snapshot), copied into `dir`; returns its database path.
+fn raise_14_store(dir: &TestDir, facts: Option<Vec<Item>>) -> std::path::PathBuf {
     let f2 = fixture_common::traces::f2();
-    let second_block = 4 * 3600;
-    let inputs: Vec<SecondInput> = [600, second_block + 600]
+    let inputs: Vec<SecondInput> = [600, RAISE_14_BLOCK + 600]
         .iter()
         .flat_map(|s| at(&f2, *s))
         .collect();
-    let h = crate::relabel::tests::live_with_facts(&format!("{name}-live"), &inputs, facts);
+    let h = crate::relabel::tests::live_with_facts("compare-raise-14-live", &inputs, facts);
+    crate::relabel::tests::copy(&h.dir.join("perfy.db"), dir)
+}
+
+/// [`raise_14_store`] of a machine that lists its second drive without a whitespace run, copied into `dir` from its
+/// template (BC-3333: two tests read it; group `compare-raise-14-plain`); returns its database path.
+fn raise_14_plain_store(dir: &TestDir) -> std::path::PathBuf {
+    template(
+        dir,
+        "compare-raise-14-plain",
+        &["compare-raise-14-plain"],
+        |scratch| raise_14_store(scratch, facts_listing_the_second_drive_as("B Fixture HDD")),
+    )
+}
+
+/// Item 308 (BC-2952): a BUILD session labelled by classifier version 13 at 00:10 and one labelled by version 14 at
+/// 04:10 (the next 4 h block), on the store that `store` copies into a directory (a [`raise_14_store`]), its
+/// inventory table `damaged` or not; whether Compare says that the classifier versions differ.
+fn versions_differ_across_raise_14(
+    name: &str,
+    store: fn(&TestDir) -> std::path::PathBuf,
+    damaged: bool,
+) -> bool {
     let dir = TestDir::new(name);
-    let db = crate::relabel::tests::copy(&h.dir.join("perfy.db"), &dir);
-    let block = Timestamp::from_secs(T0 + second_block);
+    let db = store(&dir);
+    let block = Timestamp::from_secs(T0 + RAISE_14_BLOCK);
     crate::relabel::tests::stamp(&db, Timestamp::from_micros(i64::MAX), 14, false);
     crate::relabel::tests::stamp(&db, block, 13, false);
     if damaged {
@@ -502,7 +537,7 @@ fn versions_differ_across_raise_14(name: &str, facts: Option<Vec<Item>>, damaged
     let c = compare(
         &view,
         (Timestamp::from_secs(T0), block),
-        (block, Timestamp::from_secs(T0 + 2 * second_block)),
+        (block, Timestamp::from_secs(T0 + 2 * RAISE_14_BLOCK)),
         &Filter {
             workload: Some(Workload::Build),
             label: None,
@@ -781,7 +816,7 @@ fn the_snapshot_limit_falls_back_only_beyond_it() {
 fn builds_of_versions_13_and_14_compare_on_a_machine_without_a_double_space_drive() {
     assert!(!versions_differ_across_raise_14(
         "compare-raise-14-plain",
-        facts_listing_the_second_drive_as("B Fixture HDD"),
+        raise_14_plain_store,
         false,
     ));
 }
@@ -792,7 +827,7 @@ fn builds_of_versions_13_and_14_compare_on_a_machine_without_a_double_space_driv
 fn builds_of_versions_13_and_14_do_not_compare_on_a_machine_with_a_double_space_drive() {
     assert!(versions_differ_across_raise_14(
         "compare-raise-14-double-space",
-        facts_listing_the_second_drive_as("B  Fixture  HDD"),
+        |dir| raise_14_store(dir, facts_listing_the_second_drive_as("B  Fixture  HDD")),
         false,
     ));
 }
@@ -803,7 +838,7 @@ fn builds_of_versions_13_and_14_do_not_compare_on_a_machine_with_a_double_space_
 fn builds_of_versions_13_and_14_do_not_compare_without_an_inventory_snapshot() {
     assert!(versions_differ_across_raise_14(
         "compare-raise-14-no-snapshot",
-        None,
+        |dir| raise_14_store(dir, None),
         false,
     ));
 }
@@ -814,7 +849,7 @@ fn builds_of_versions_13_and_14_do_not_compare_without_an_inventory_snapshot() {
 fn a_damaged_inventory_does_not_fail_compare_and_keeps_raise_14() {
     assert!(versions_differ_across_raise_14(
         "compare-raise-14-damaged",
-        facts_listing_the_second_drive_as("B Fixture HDD"),
+        raise_14_plain_store,
         true,
     ));
 }

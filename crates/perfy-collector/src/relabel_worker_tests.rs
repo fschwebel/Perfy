@@ -11,6 +11,12 @@ use perfy_store::writer_thread::{self, ThreadConfig};
 use perfy_testkit::TestDir;
 use std::sync::atomic::AtomicU32;
 
+/// The longest a test of the live F10d stores waits for a state of the worker (the end of its pass, a pause, a
+/// count): less than half of these tests' nextest limit of 60 s (`.config/nextest.toml`, BC-3451), so that a test
+/// with two such waits fails with the worker's status when the state never comes, instead of being ended by
+/// nextest. A pass over these stores ended within 4 s in the gates of 2026-12-21.
+const STATE_WAIT: Duration = Duration::from_secs(25);
+
 fn label(t: i64, state: State, workload: Option<Workload>) -> TickLabel {
     TickLabel {
         t: Timestamp::from_secs(T0 + t),
@@ -348,7 +354,7 @@ fn the_worker_relabels_through_the_writer_thread_and_survives_a_panic() {
         turns: None,
     })
     .expect("worker");
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + STATE_WAIT;
     while !ended.load(Ordering::Relaxed) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -613,9 +619,9 @@ impl Rig {
         .expect("worker")
     }
 
-    /// Waits until the pass ends (at most 300 s); true when it did.
+    /// Waits until the pass ends (at most [`STATE_WAIT`]); true when it did.
     fn wait_for_the_end(&self) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = Instant::now() + STATE_WAIT;
         while !self.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -698,7 +704,7 @@ fn a_block_not_ready_then_compacted_does_not_hold_the_pass() {
     );
     let mut rig = Rig::open(dir, db);
     let mut worker = rig.worker(Arc::new(rig.sender()));
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + STATE_WAIT;
     while worker.status().totals.not_ready == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -787,7 +793,7 @@ fn a_pass_and_an_advice_evaluation_never_read_at_the_same_time() {
         now: Timestamp::from_secs(T0 + 86_400),
         refresh: None,
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + STATE_WAIT;
     while (probed.load(Ordering::Relaxed) < 40 || worker.status().totals.stale < 4)
         && Instant::now() < deadline
     {
@@ -1197,7 +1203,7 @@ fn the_worker_counts_the_store_down_to_nothing_left() {
     let at_start = listed_progress(&listing(&rig.db), &HashSet::new());
     let mut worker = rig.worker(Arc::new(rig.sender()));
     let mut seen = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + STATE_WAIT;
     while !rig.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
         if let Some(p) = worker.status().progress {
             seen.push(p.left());
@@ -1239,7 +1245,7 @@ fn a_worker_held_by_a_game_or_the_battery_says_why_with_its_progress() {
     game.note(&label(0, State::Capped, Some(Workload::Game)), &[]);
     let held = |live: Arc<LiveLoad>, battery: bool| {
         let mut worker = rig.worker_with(Arc::new(rig.sender()), live, Arc::new(move || battery));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + STATE_WAIT;
         while matches!(worker.status().phase, Phase::Idle | Phase::Working)
             && Instant::now() < deadline
         {
@@ -1280,7 +1286,7 @@ fn the_progress_is_withdrawn_when_the_relabel_thread_ends() {
     // Held by a game: the worker publishes its progress, then waits.
     live.note(&label(0, State::Capped, Some(Workload::Game)), &[]);
     let mut worker = rig.worker_with(Arc::new(rig.sender()), live, Arc::new(|| false));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STATE_WAIT;
     while relabel_note().is_none_or(|n| n.pause != RelabelPause::Game) && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(10));

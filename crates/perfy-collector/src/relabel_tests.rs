@@ -149,34 +149,21 @@ pub(crate) const ACROSS_04: i64 = 4 * 3600 - 1500;
 /// boundary, so that its last 1397 seconds are in the 08:00 block, left open.
 pub(crate) const ACROSS_08: i64 = 8 * 3600 - 1500;
 
-/// Under nextest, fails at once a test that copies a template of the nextest test group `group`
-/// (`.config/nextest.toml`) while it runs outside that group. The group lists its tests by name, so a new or renamed
-/// test would otherwise wait for the template's build in a test thread.
-fn in_group(group: &str) {
-    if let Ok(running) = std::env::var("NEXTEST_TEST_GROUP") {
-        assert_eq!(
-            running, group,
-            "a test that copies a template of the nextest test group {group} runs in that group: add it to the \
-             group's override in .config/nextest.toml"
-        );
-    }
-}
-
 /// Copies into `dir` the store of the harness that `build` returns, kept as the template `name`, and returns its
 /// database path.
 ///
 /// Item 522: the store is built once per build of the test binary ([`perfy_testkit::template`]) and kept as one file,
 /// its log folded first ([`copy_folded`]), so a template serves only tests that read the database alone, not the
 /// harness's other state (its live ring, the inputs it gave the classifier). Its tests run one at a time in the
-/// nextest test group `group`, so that they wait for its build outside the test threads ([`in_group`]).
+/// nextest test group `group`, so that they wait for its build outside the test threads; a test outside it fails at
+/// once (`copy_into`).
 fn live_template(
     dir: &TestDir,
     group: &str,
     name: &str,
     build: impl FnOnce() -> Harness,
 ) -> PathBuf {
-    in_group(group);
-    perfy_testkit::template::copy_into(name, dir.path(), |into| {
+    perfy_testkit::template::copy_into(name, &[group], dir.path(), |into| {
         let h = build();
         copy_folded(&h.dir.join("perfy.db"), &into.join("perfy.db"));
     });
