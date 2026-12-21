@@ -1853,6 +1853,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   repeat. Standing exceptions: `link::RETRY`, `DENIED`, the supervisors, `MAX_BACKOFF` and the fast-lane restart
   back off; the lane's `SLOW_SKIP` is not an instance (those reads give values); the UI's immediate reconnect
   follows the user's command only.
+  Also the fixtures that the tests of one run share (`perfy_testkit::template`): is a build that did not finish tried
+  again by each of the run's other tests?
 - **Prevention**: a backoff that doubles while the failures follow each other, with a cap of a minute or more, and
   a reset only after a success (`perfy_agent::link::Backoff`, the supervisors' backoffs) that shows the condition
   gone: an open that succeeds before the failure comes back is none (the window's `Session::panics` is cleared only
@@ -1865,7 +1867,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `panics_in_a_row_wait_longer_until_a_connection_stays_open`,
   `ui::pages::timeline::score_lanes::tests::a_refused_key_waits_before_it_is_asked_again`, `ui_timeline`
   `a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes` (12 queries in 10 runs of the window
-  before the fix, 1 after); `perfy-broker` `intel_msr::tests::a_refusing_msr_is_read_eight_times_in_its_first_hour`.
+  before the fix, 1 after); `perfy-broker` `intel_msr::tests::a_refusing_msr_is_read_eight_times_in_its_first_hour`;
+  perfy-testkit `template::tests::the_other_tests_of_a_run_fail_at_once_after_a_build_that_did_not_finish`,
+  `a_build_stopped_with_its_process_fails_the_rest_of_its_run_at_once` (a child process ended while it builds; both fail
+  when the attempt is not recorded), `a_later_run_builds_a_template_an_earlier_run_did_not_finish`.
 - **Instances**:
   - SG3AR-F03 2026-10-05: the agent's GPU source after a GPU-list mismatch; now 1 s doubling to 60 s.
   - SG4-F17 2026-10-05: the PresentMon supervisor cleared its 60 s hold after a refused executable on a target
@@ -1919,6 +1924,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Degraded ("Super I/O image refused; board sensors not read") until a Super I/O sample with values comes
     (`broker_client::ingest_tests::the_pawnio_source_is_degraded_while_its_super_io_images_are_refused`, fails
     without the change).
+  - item 510 (daa2e971), 2026-12-21 (review 510-robustness-1 of e009c2d5): `perfy_testkit::template` built a template
+    again in each test of its one-thread group after a build that panicked or was stopped, each test until its own time
+    limit (a hang in the store's write path: 22 relabel tests of 120 s each, 44 min of the gate's 60 min tests step);
+    the template's lock file now holds the run of an attempt until it ends, the run's other tests fail at once naming
+    it, and the next run builds again.
 
 ### BC-96 Staleness check over files the artefact is not built from
 
@@ -2360,6 +2370,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     reason true for the three cases, and a sentence for emptier days without a long write). Searched: the other
     texts of `advice/ssd.rs` (the Unknown texts already name each side; the Fine and Slower texts read measured
     values). Test: `advice::ssd::tests::emptier_days_without_a_long_write_say_so`.
+  - item 514 (b340bdfb) review, 2026-12-20: the per-second `query timeline` printed "no label in the range (the online
+    classifier runs with the native source)" for a range whose labels were stored but did not read (514-correctness-3;
+    fixed: it prints "no label read in the range", then the note); the Inputs line of the cross scan's clock read error
+    said "the item gives no clocks" for an error in one 4 h block among several, while X.cooling still stated the other
+    blocks' clocks (514-robustness-6; fixed: the line counts the blocks left without clocks and without limits,
+    `ScanRead::clocks_left`, `limits_left`). Tests: `advice_reads_tests`
+    `query_timeline_leaves_out_only_the_labels_of_a_block_of_a_series_it_shows`,
+    `query_timeline_counts_the_other_blocks_not_read`,
+    `the_cross_scan_names_a_clock_block_that_does_not_decode_as_a_read_error`;
+    `workload_cmd_tests::the_inputs_lines_name_the_read_errors_of_the_optional_reads`. Open (next step 531): the window
+    shows the seconds the per-second `Timeline` leaves out as "Not recorded: no data from the Perfy service (...)"
+    (514-tests-3); the wire carries no cause.
 
 ### BC-133 Action button not disabled while its request is in flight
 
@@ -2498,7 +2520,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_gallery_inventory_uses_the_collectors_keys`; the gallery example's
   `the_live_hour_holds_the_running_games_frame_rate_from_its_first_second`,
   `the_week_has_a_frame_rate_only_during_its_evening_games`,
-  `the_empty_bottom_is_cropped_above_the_side_panels_bottom_border` and `dithered_empty_rows_are_cropped`.
+  `the_empty_bottom_is_cropped_above_the_side_panels_bottom_border` and `dithered_empty_rows_are_cropped`; `perfy`
+  `ui::source::trace::tests::a_hole_the_added_gaps_cover_gives_no_gap_of_its_own`.
 - **Instances**:
   - UIR-20 2026-10-06: `TraceSource` tier, gallery BIOS version and gallery frame rate (fixed).
   - M5.102 2026-10-06: `after_load(60.0).jitter(0.2)` in `crates/perfy/src/ui/fixture.rs` clamped to 0-1 000 fps.
@@ -2520,6 +2543,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     within one level; cropped, they hold 642 and 610 rows). Checked: the gallery's end of scrolling compares two
     whole images of the same page, which the dithering leaves equal; xtask's PNG reader decodes the icon rasters,
     which no window draws.
+  - item 311 (806fa555), 2026-12-20: `TraceSource::envelope` gave a hole of a series its own "no data" gap under the
+    gaps a test added over it (`with_gap`), an overlap the store never sends, so the chart test of a hole sent in parts
+    read the cursor through that extra gap (fixed: a hole that the added gaps cover together gives no gap of its own).
+    Checked: the gallery's week adds its sleeps and service stop over holes of its trace; the 8 README images are
+    byte-identical.
 
 ### BC-140 Deduplication of an unsorted sequence
 
@@ -2788,6 +2816,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - UIR-07 2026-10-06: `Model::freshness`, the reconnect countdown and `App::range_end` (fixed, track S).
   - UIF-05 2026-10-06: History's page range ended at the newest tick (fixed by UIR-07 and M5.68, track H1).
+  - Item 310 2026-12-21 (37abc147): the refresh time of the overview of Measurements' whole history
+    (`navigator::request`) was read on `App::range_end`, which the latest tick holds while the service records: a clock
+    set back an hour held a refused overview about 65 minutes instead of 5 (found by the review of 389e764c). Fixed: the
+    time is read on `App::clock`, and the range end stays the end of the query. Tests:
+    `navigator::tests::a_clock_gone_back_makes_the_refresh_due`; `ui_history_chart`
+    `a_clock_set_back_asks_a_refused_overview_again_in_both_themes`, which failed with the former timer.
+  - Checked and left (item 310): the charts' live interval (`HistoryState::live_due`) and the pinned Timeline range
+    (`range::Pinned::at`) are read on the range end on purpose: they move the range, which ends there.
 
 ### BC-156 Placeholder text that outlives its milestone
 
@@ -2920,10 +2956,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   and, for each hit reached from a draw function, whether its input changes between frames; anything over a whole
   answer or with one shape per cell is derived once per answer (request id) and borrowed.
 - **Prevention**: per-answer caches in egui's memory keyed by the answer's request id (`HistoryData::request`):
-  `cpu::Derived` and `chart::kept_lines`; lines drawn with `PlotPoints::Borrowed`; dense cell grids drawn as a
-  texture (`heat_strip::HistoryImage`), not a mesh. A summary drawn per column to bound the shapes keeps visible
-  what a reader looks for in it: the lanes item's columns give a gap or a limited run that touches a column before
-  a longer plain fill (`context::by_column` ranks, item 298).
+  `cpu::Derived` and `chart::kept_lines`; lines drawn with `PlotPoints::Borrowed`; dense cell grids drawn as a texture
+  (`heat_strip::HistoryImage`), not a mesh; dense lanes drawn from a tessellation kept under the key of their build and
+  the plot's geometry, made once the plot stands still (`lanes::KeptDrawing`, item 312). A summary drawn per column to
+  bound the shapes keeps visible what a reader looks for in it: the lanes item's columns give a gap or a limited run
+  that touches a column before a longer plain fill (`context::by_column` ranks, item 298).
 - **Regression test**: `perfy` unit tests `the_derived_values_are_kept_until_a_new_answer` (default tier) and
   `slow_the_cpu_chart_of_36_series_and_2048_columns_fits_the_frame_budget` (`slow` tier).
 - **Instances**:
@@ -2969,6 +3006,52 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     reader looks for; not affected. Unit test
     `ui::pages::history::context::tests::a_short_limited_run_or_gap_keeps_its_column` (failed: column 0 drawn Idle,
     the GPU second hidden).
+  - Item 317 2026-12-20 (d38d6ee0, e31af938): Measurements' lanes item computed an FNV-1a fingerprint of its whole
+    Timeline answer at each pass (each run's span, seconds, state, workload, limiter and reason) to tell whether to
+    build its lanes again: 55 µs per pass over 4 096 runs in a release build (a temporary timing test). Fixed: the
+    answer is read from the window's Timeline cache only when `TimelineCache::revised` gives another revision, and the
+    lanes are kept under it (`history::context::BuiltKey`), as Bottlenecks reads the cache since item 260. With the page
+    at 6 h, so that the lanes draw the whole answer, the first pass of a second of Measurements took 1.29 ms instead of
+    1.33 through the test harness and 1.02 ms instead of 1.09 as the window draws it, with the same shapes
+    (`ui_pass_cost` `slow_bench_pass_cost_measurements_4096_runs`, release, median of 40 interleaved runs, lower in 36
+    of them in both modes). Searched: the readers of the Timeline cache (Bottlenecks and the lanes item, both on the
+    revision now) and the hashes computed in `crates/perfy/src/ui` (`rg -n "DefaultHasher|wrapping_mul\(0x|\.hash\(&mut"
+    crates/perfy/src/ui`): the time column's key hashes the value marks' texts and the names (tens of strings),
+    `widgets::live` the font families, and Advice's decline fingerprint is a stored identity; none reads an answer at
+    each pass. Left: the lanes' legend sums the runs over the range shown at each pass (`context::shares`, 6 µs per pass
+    over 4 096 runs), as the range moves every second while following live data. Unit tests
+    `ui::pages::history::context::tests::the_lanes_are_built_once_per_answer` (fails when a pass reads the cache's
+    answer again) and `the_kept_lanes_follow_each_of_their_inputs`.
+  - Item 515 2026-12-20 (15e0db3a, cddaad4d): Components built Now's six tiles (`now::tiles`) in
+    `components::values::key_values` once for each row with live values (up to nine, the board, cooling and battery rows
+    included, which read none of them), at every pass: 1.13 ms of a pass of 1.58 ms with nothing new to show (release
+    `ui_pass_cost`, as the window draws it). Fixed: the page takes Now's kept strip (`now::KeptStrip`, item 509) once
+    per pass and gives its tiles to the rows: 0.45 ms. Unit tests
+    `ui::pages::components::values::tests::a_pass_without_new_data_builds_no_tile` and
+    `a_second_of_data_builds_the_tiles_again` count the builds (`now::tile_builds`, which leaves out those of the debug
+    comparison): none in 20 passes without new data and one for a second of data. A page whose rows build their own
+    tiles gives 160 and 9; one that builds them once per pass without the kept strip gives 20 and 10 (BC-3386).
+    Searched: the callers of `now::tiles`, of `power_tile::tile` and of the tile builders (`primary_gpu`,
+    `tops::frames`, `tops::storage`, `tops::network`): none in shipped code outside `KeptStrip`. In the same bench,
+    after the fix, no page's pass with nothing new to show costs more than 0.9 ms (Now 0.88, Measurements 0.87).
+  - Item 312 2026-12-20 (33c48bc9, 7873a00b; the instance item 298 left to Bottlenecks): Bottlenecks drew each run of
+    its answer as shapes of its own at every pass through the lanes widget (a rectangle per segment, the lines of each
+    hatch, each outline and mark), tessellated again at each frame: 10 326 shapes per pass over an answer of 4 096 runs
+    at 6 h, 19 011 with Details on, 2.23 and 4.08 ms per pass in a release build (`ui_pass_cost`
+    `slow_bench_pass_cost_bottlenecks_4096_runs`). Fixed: the lanes are tessellated once per key of the build they draw
+    (`timeline::BuiltKey`: the answer's revision and the page's options) and the plot's geometry, the painter's opacity
+    included, and drawn as meshes (`lanes::KeptDrawing`: one mesh per lane, cut after each hatch, whose lines keep their
+    own clip rect, and after each segment wider than 9 points that has a text, which is laid out at each pass and drawn
+    only when it fits): 1 936 and 1 960 shapes, 0.90 and 1.58 ms, the window's primitives unchanged vertex for vertex,
+    the page dimmed while disconnected included (BC-3390); a plot that moves draws its shapes one by one until it stands
+    still (BC-3389). Left: each hatched run still adds two shapes to a pass, the end of its lane's mesh and its lines
+    (the 852 hatches drawn over the bench's answer are 1 704 of its 1 936 shapes). Unit tests
+    `ui::lanes::drawn_tests::a_lane_of_narrow_solid_runs_adds_the_same_shapes_whatever_their_number` (failed: 4 103
+    shapes against 15), `each_hatched_run_adds_two_shapes_to_a_pass`,
+    `the_kept_tessellation_draws_what_the_shapes_draw`, `the_kept_tessellation_follows_each_of_its_inputs`;
+    `ui::pages::timeline::built_tests::the_lanes_are_tessellated_once_per_answer`. Checked: Measurements' lanes item
+    draws at most one rectangle per column and lane through the same widget, shape by shape, unchanged (1.13 and 1.14 ms
+    per pass); the charts' gaps (`history::gaps`) draw one shape per gap, as many as the gaps, not the samples.
 
 ### BC-176 Empty label node exposed to AccessKit
 
@@ -3133,8 +3216,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   moved, sent no query.
 - **Search**: every refresh path under `crates/perfy/src/ui` (`rg -n 'Refresh|Check again|take_page_refresh'`) and
   the deduplication of its send path (`rg -n '== round|answered|is_some_and\(\|\(r, _\)\|' crates/perfy/src/ui`).
-- **Prevention**: a refresh makes the request differ from the answered one (`query::Round::refresh`, the page's
-  refresh count), instead of relying on a range or a clock that moved.
+- **Prevention**: a refresh makes the request differ from the answered one (`query::Round::refresh`, the page's refresh
+  count; `Model::connected_at` for a new connection), instead of relying on a range or a clock that moved, or on a
+  revision that a read renews (item 310).
 - **Regression test**: kittest `ui_history_chart`
   `refresh_queries_the_charts_again_on_an_unchanged_range_in_both_themes` (default tier).
 - **Instances**:
@@ -3142,6 +3226,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - Item 294 2026-11-16: Measurements' estimated wall power chart, whose query is keyed by its columns and was not
     part of the page's rounds (fixed: `PowerView::refreshed`; BC-2964; `ui_power`
     `refresh_asks_the_power_chart_again_on_an_unchanged_range_in_both_themes`).
+  - Item 310 2026-12-21 (8d85b0c4, 37abc147): Bottlenecks' score lanes were keyed by range and columns only, so
+    "Refresh" or F5 over an unchanged range did not ask them, and neither did a new connection. 8d85b0c4 keyed them by
+    the revision of the Timeline answer read, which reading another answer kept by the window's cache renews: each click
+    on the workload filter then asked the same scores again (7 queries for 6 clicks) and lifted the wait of a refused
+    range (BC-91). 37abc147 keys them by the refresh count and the connection (`score_lanes::Key::refresh`,
+    `Key::connection`), asked once the Timeline answer of the page's key is shown. Tests: `ui_timeline`
+    `refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes`,
+    `the_workload_filter_asks_the_score_lanes_nothing_in_both_themes`,
+    `the_workload_filter_keeps_the_wait_of_a_refused_score_range_in_both_themes`;
+    `score_lanes::tests::a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again`.
+  - Item 310 2026-12-21 (389e764c, 37abc147): the whole-history overview, which "Refresh" did not ask at all (fixed with
+    BC-3392), then a pass kept from before the refresh, sent as it was (BC-3394).
+  - Open (next step 527): the Explain panel and the explained second's record (key: the selected second). "Refresh"
+    leaves a failed Explain until another second is selected. Re-explaining through `explain` would select the second
+    again and move Measurements' cursor, so the fix needs a request that does not select.
+  - Left (item 310): the series picker's presence, keyed by the range. A past range's presence does not change, and a
+    refusal only leaves the hint out.
 
 ### BC-222 Texture sized from data beyond the renderer's largest side
 
@@ -5564,6 +5665,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-store` `procs::tests::a_segment_above_the_validity_cap_is_refused_before_its_row_columns`.
 - **Instances**:
   - 2026-10-12: T4-F06 (fixed).
+  - item 330 (89b44d12), 2026-12-20: `inventory::decode` reserved the item list for the count it read (at most 4096
+    items, 192 KiB) before the items' decoder refused a blob too short for them; a count above a third of the remaining
+    bytes is now refused first with its own reason
+    (`inventory::tests::an_item_count_beyond_the_blob_is_refused_before_the_list_is_allocated`, which reads Truncated
+    without the check).
 
 ### BC-703 A format version raised without the deployed path that moves existing data to it
 
@@ -6909,6 +7015,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `corrupt`.
   Since item 504: `rg -n "read_procs\(|for_each_sealed\(|proc_seconds\(" crates/perfy-collector/src`; the `corrupt`
   field of every read must reach an "unknown" path.
+  Since items 513 and 514: `rg -n '\.points' crates/perfy-collector/src`, for each read of a raw series (`read_series`,
+  `read_series_kept`, `SeriesReads::read`, the recompute's `InputStream::next`) that keeps only `points` and so reads
+  the seconds of a sealed block that does not decode as seconds without the series; its `corrupt` rows must reach an
+  unknown path (`SeriesReads::read_known`, `advice_reads::unread_spans`), for the series the reader uses only (BC-3321),
+  leaving out what each series feeds (BC-3404).
 - **Prevention**: a cache keeps `Result` per key and every consumer has an "unknown" branch.
 - **Regression test**: `crates/perfy-collector/src/advice_cmd.rs`
   `a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate`.
@@ -6919,13 +7030,47 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     stress-test second could become a daily commit peak (fixed: the read fails naming the block;
     `the_hours_of_an_undecodable_block_do_not_read`,
     `an_undecodable_block_never_makes_its_stress_minutes_a_memory_peak`,
-    `another_groups_undecodable_block_leaves_the_hours_readable`). Open: `foreground_is` (the X3D game list) and
-    `recompute::proc_seconds` (D4's peak holder) also drop `corrupt` (with item 504's track).
+    `another_groups_undecodable_block_leaves_the_hours_readable`). Since closed: `foreground_is` (the X3D game list) by
+    item 503's follow-up and `recompute::proc_seconds` (D4's peak holder) by item 513 (both below).
   - 2026-12-20 (item 503's follow-up, 49fc753e): `advice_cmd::foreground_is` (the X3D game list) read the seconds of an
     undecodable analysed-group process block as seconds without the game in the foreground (fixed by
     `advice_cmd::undecodable_block`; `an_undecodable_process_block_leaves_the_game_list_unread`). Checked: D4's peak
-    holder (`holder_at` through `recompute::proc_seconds`) gives no holder either way. Open (next step 513):
+    holder (`holder_at` through `recompute::proc_seconds`) gives no holder either way. Fixed by item 513 (below):
     `recompute::proc_seconds` through `InputStream` (the relabel, Explain).
+  - item 513 (3d570c06), 2026-12-20: `recompute::InputStream` (the relabel and Explain) recomputed the seconds of a
+    process block of the analysed group that did not decode as seconds without process rows. The relabel rewrote their
+    older labels from inputs it could not read (F10d's 04:00 block: 1397 s relabelled, none kept), and Explain explained
+    such a second as one without processes. Fixed: their inputs are left out (`recompute::NotRead`). The relabel keeps
+    their labels through its path for a second without inputs. Explain answers "process rows not read at <second>: ..."
+    and names the seconds under its header. `recompute::undecodable_blocks` is the one filter:
+    `advice_cmd::undecodable_block` uses it too, and it also lists the blocks moved to quarantine (BC-3401). Tests:
+    `relabel::tests::an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled`,
+    `relabel::tests::another_groups_undecodable_process_block_changes_no_relabelled_label`,
+    `timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read`. Left as decided in
+    49fc753e: D4's peak holder (`recompute::proc_seconds`), which gives no holder either way, quarantined block
+    included. Open (older than the item, review 513-tests-2; next step 528): `InputStream::next` keeps `RawRead::points`
+    and drops `RawRead::corrupt`. A sample chunk of an analysed-group series that does not decode, stored or moved to
+    quarantine, therefore reads as a missing series over its block, and the relabel rewrites those seconds from the
+    other inputs. Measured on F10d's 04:00 block: an undecodable `frame.time.p50` chunk changed the state of all 1397 s;
+    undecodable `cpu.busy` chunks changed their confidence. Stated in analytics.md §11.3.
+  - item 514 (b340bdfb), 2026-12-20: the Advice and timeline readers of raw series kept only `RawRead.points`. A
+    `label.tags` block that did not decode read as seconds without tags: the cross scan counted no thermal-limit second
+    in its hours and no hour unreadable. A `label.state` or `label.workload` block read as no label, and a GPU holder
+    block read as that holder absent. Fixed in `timeline::stored_labels` (the cross scan, Explain's stored record,
+    `query timeline`, the pipe's Timeline, Compare), `workload_cmd::day_values` (the GAME seconds, the headroom),
+    `fill_slice` (the game VRAM, the AI placement), `advice_cmd::values_with` (the game list), `vram_peaks_with`,
+    `ClockSeries::read_kept`, `limit_seconds` and the cool-start clock's reads. Tests: `advice_reads_tests` (item 514
+    block), `timeline::tests::explain_names_a_stored_record_whose_label_block_does_not_decode_as_not_read`,
+    `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`. Open (next step 529): a
+    raw chunk moved to quarantine reads as samples without a value, with no corrupt row (BC-3401's case, for raw
+    chunks). The daily job moves the undecodable rows that its rollup, compaction and label-rollup steps meet, so a
+    block that does not decode when its day is processed reads as before item 514 from the next night on; the quarantine
+    table keeps no series to attribute the row to (review 514-correctness-1; stated in advisor.md §12.5a). The daily job
+    also writes the label rollups of a day with such a chunk from records without its values
+    (`label_rollup::roll_up_days_within` calls `write_day`). Open (next steps 530 and 528): the other reads that keep
+    `points` only, as listed by the search above (`advice_cmd::values` and its readers, the throttle seconds, Compare's
+    means, the reads of `recompute` and the relabel), are not checked yet. Checked and left: the X3D placement, which
+    counts a second only with every logical processor's flag.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -6994,6 +7139,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     day's raw rows, a cost that grows through the UTC day: 117-138 ms per request at 23:30 UTC on the bench store
     (`perfy-store` `slow_bench_label_rollups_of_a_timeline_per_minute`) (fixed: the counted series in dense columns,
     11-14 ms, and the readers keep the buckets of the day's sealed rows, `sealed_label_days`, 2.2-2.8 ms).
+  - item 516 (0f612914), 2026-12-21: `query::live_day` read or computed the whole sealed part of a day computed from raw
+    data whatever `[from, to)`, though a range that starts at or after the group's sealed-until mark uses none of it.
+    The series picker's round over the 15-minute preset, every 15 s, asked for today's sealed part of every minute-tier
+    series (420 of a 1 s period on the development PC), more of it after each seal of the UTC day (fixed: such a range
+    does not read the sealed part; a round after the 15 minutes that follow a seal took 17-19 ms against 573-609 ms,
+    `perfy-store` `bench_tests::slow_bench_series_picker_round_of_today`, release, three pinned runs each). Test:
+    `query::tests::a_range_after_the_sealed_until_mark_reads_no_sealed_block` (4 misses and 2 hits without the fix);
+    `ranges_from_and_across_the_sealed_until_mark_answer_like_the_stored_rollups` keeps the answers. Variant: the cost
+    depends on the UTC hour (five sealed blocks per series from 20:00). Search: `rg -n "day_start\(from\)|fn live_day"
+    crates/perfy-store/src`; left: `label_rollup::load_in` computes a whole day for a range after the mark, its sealed
+    rows once per seal (kept per day and level, `sealed_label_days`); `record::minute_record` reads whole days by design
+    (its range runs from a component's last change). Open: in the 15 minutes after a seal the picker's range starts
+    before the mark, and each series still reads today's whole sealed part to use its last minutes.
 
 ### BC-990 Stress-test seconds counted as normal use by a purchase rule
 
@@ -7153,6 +7311,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     gate runs; 2 of 320 runs with 24 copies at once). Fixed: both lanes take one reading on a still clock
     before the step (0 of 320). Also search: every `step_utc_micros` after a loop of `advance_micros` that does
     not wait for the lanes.
+  - item 502 (27471599), 2026-12-21 (review of item 502): `perfy-collector`
+    `ipc::advice_bg::tests::an_evaluation_running_across_a_sleep_ends_normally` moved the worker's injected clock 10
+    hours as the evaluation's first action, in no set order with the control thread's reading at the evaluation's start.
+    A step before that reading would let a deadline read from the clock pass the test (not seen in runs). Fixed:
+    `SleepClock::sleep_during_evaluation` waits for one more reading of the clock before the step; with a deadline on
+    the clock the test failed 8 of 8 runs. Also search: each injected clock that a thread moves while other threads read
+    it.
 
 ### BC-1030 A bit mask or code shown as a bare number
 
@@ -7508,6 +7673,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-10-14: the client's error text and the Compare handler (N4 track svc).
   - 2026-10-14: the window's own wording (N5 track uif); Compare's typed start 2000-2200 check is BC-1090.
+  - item 513 (3d570c06), 2026-12-20 (513-tests-4), the reverse case: Explain's answer for a stored second whose process
+    block does not decode is an answer about the data, but it went out as `Internal`. The window showed "The explanation
+    could not be made: the service could not answer: ..." with UTC times and storage terms. Fixed: it is sent as
+    `BadRequest`, like "no stored data", and the window has its own state and sentence (`ExplainView::NotRead`,
+    `NOT_READ_TEXT`). Tests:
+    `ipc::timeline_wire::tests::explain_of_a_second_that_was_not_read_is_a_bad_request_the_window_recognises`;
+    `ui_timeline` `a_second_whose_processes_were_not_read_shows_the_episode_summary_in_both_themes`.
 
 ### BC-1010 A share or a count from too little data shown as normal advice
 
@@ -7647,6 +7819,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_typed_start_outside_the_service_years_disables_compare_in_both_themes`.
 - **Instances**:
   - 2026-10-14: Compare's typed starts (fixed by N5 track uif).
+  - item 330 (89b44d12), 2026-12-20: Compare's span of 20 years from A's start to B's end, added to the service by the
+    same item; the page refuses it in words and disables the button
+    (`compare::tests::an_a_start_more_than_20_years_before_b_ends_is_refused_before_sending`, `ui_compare`
+    `an_a_start_more_than_20_years_before_b_ends_disables_compare_in_both_themes`). The bound is one constant of
+    perfy-wire, read by the service and the window, instead of a page copy.
 
 ### BC-1091 A number the window needs read back from a sentence of the service
 
@@ -8840,6 +9017,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     days recorded so far", which reads as the age of the store; a PC used on 8 days of the 30 has labels on 8 days
     while Perfy recorded for months (fixed: "on the N days with recorded use in the last 30 days"). Searched: the
     other readers of `labelled_days` (none). Test: `d13_names_the_days_its_labels_cover`.
+  - item 513 (3d570c06), 2026-12-20 (513-tests-6, older than the item): Explain's "Warm-up: 5 min of stored data before
+    this second" was computed from the recompute's start (`at - from`), while the trace's first line counts the seconds
+    it read (10 s after a block that was not read, a few after a service start). Fixed: "Warm-up: up to 5 min ...".
+    Test: `ui_timeline` `the_explain_panel_shows_the_summary_the_trace_and_the_top_processes`.
 
 ### BC-2302 Parts rounded on their own shown beside their rounded total
 
@@ -9055,6 +9236,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     ended after 10 s) and failed the start. Fixed: `Cycle::Refused` sends the Super I/O groups without values and no
     status. Tests: `pawnio_helper::tests` `a_refused_super_io_image_leaves_the_other_buses_sampling`,
     `a_refused_image_at_the_start_still_reaches_running`, `a_super_io_refused_alone_does_not_end_the_helper`.
+  - item 514 (b340bdfb) review, 2026-12-20 (514-robustness-4): the cool-start clock (`workload_cmd::cool_start_clock`)
+    failed whole on one stored block that did not decode around one run's start (item 514's first fix). X.cooling
+    therefore lost the clock learned from every run of the 30 days (the most recent 100) for as long as that run stayed
+    among them. Fixed: the runs whose read seconds meet such a block are left out and counted (`CoolRead::not_read`,
+    named in the Inputs line); a read error still fails the read. Test:
+    `advice_reads_tests::the_cool_start_clock_leaves_out_the_runs_of_a_block_of_its_series_that_does_not_decode` (equal
+    to the clock learned on the intact store without those runs).
 
 ### BC-2507 A bounded read ranked by one sum of weights that serve different purposes
 
@@ -9315,7 +9503,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: `perfy_collect::tsc::TscClock` is the one TSC calibration of shipped code: it starts again on
   `restart()` (Resume) and at a reading whose interval disagrees with the calibrated rate by more than
   `MAX_DISAGREEMENT_S` (1 s) or whose TSC or QPC went back. A wall-time duration counted as work is capped at a bound
-  no awake step reaches (`STEP_COUNTED_MAX` for `relabel_worker::Pacer::end_step`).
+  no awake step reaches (`STEP_COUNTED_MAX` for `relabel_worker::Pacer::end_step`). A deadline of a running job counts
+  awake time look by look, each step capped (`ipc::advice_bg::AwakeCount`: at most 1 s per look, one look every 50 ms),
+  as the runtime's assumed Resume does (`AWAKE_STEP_CAP_US`); the job's part times are recorded on the same clock and
+  leave out what the count left out, from the part that held the step (`advice_timing::Timings::leave_out`).
 - **Regression test**: `perfy-collect` `tsc::tests` (`a_sleep_the_clock_was_not_told_about_restarts_the_calibration`,
   `a_calibration_made_across_a_sleep_is_dropped_at_the_next_interval`,
   `a_counter_that_goes_back_restarts_the_calibration`, `any_readings_give_no_frequency_or_a_finite_positive_one`),
@@ -9330,7 +9521,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_first_record_two_and_a_half_seconds_after_a_long_freeze_is_not_hung`,
   `the_deadline_moves_by_the_whole_of_a_long_step`,
   `a_hold_before_the_heartbeat_deadline_is_armed_does_not_move_it` and
-  `a_hold_before_the_deadline_of_a_resume_is_armed_does_not_move_it`.
+  `a_hold_before_the_deadline_of_a_resume_is_armed_does_not_move_it`; `perfy-collector`
+  `ipc::advice_bg::tests::a_ten_hour_sleep_counts_one_second_toward_the_deadline`,
+  `an_evaluation_running_across_a_sleep_ends_normally` (fails with the deadline on the clock, 8 of 8 runs),
+  `the_times_of_an_evaluation_across_a_sleep_leave_the_sleep_out` (fails without `leave_out`: total 36 000.24 s),
+  `an_evaluation_keeps_at_most_eight_steps_left_out`,
+  `advice_timing::tests::a_step_left_out_comes_off_the_part_that_holds_it`.
 - **Instances**:
   - 2026-11-01: the self-cost and frame-capture TSC calibrations and the relabel pacer's step (LE-01); the health
     card's CPU share since the start (open, LE-21).
@@ -9370,6 +9566,24 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     right after the record's receive, with nothing that holds before them in the step; the rmsdk helper's
     `unfilled_since`, set after a read, can be moved by one step that holds that read, at most to the present, which
     lengthens its 30-minute bound only.
+  - item 502 (27471599), 2026-12-21 (performance hunt F11; review of item 502): the Advice worker's 60 s deadline was a
+    time on `Instant` (`run_one` in `crates/perfy-collector/src/ipc/advice_bg.rs`), so an evaluation running when the PC
+    suspended was ended as past its deadline at the first look after the resume, and the next one waited the retry's
+    minute (before a first result, the window and `perfy report` got an error meanwhile). Fixed: each look, every 50 ms,
+    adds the step since the previous one, at most 1 s. The evaluation's total and part times (`advice_timing`, on
+    `Instant`) counted the sleep as work: about 36 000 s after a 10-hour sleep in the service log, `AdviceStatus` and
+    the window's Health page (shown before with "past its deadline"). Fixed: the times are recorded on the worker's
+    clock (`advice_timing::record_on`), each step left out comes off the part that held it and off the total, and the
+    log line gives the time left out. Searched (`Instant::now() +`, `checked_add(`, `deadline` and `elapsed()` in
+    `perfy-collector`). Open: an evaluation on the query pool, which runs only when the worker did not start, times its
+    parts on `Instant` without a look loop, so a sleep during it counts in its times. Possible, not measured (next step
+    532): the agent session's 15 s silence limit (`ipc/agent_session.rs`), which a resume can pass before the agent's
+    next heartbeat, the agent then connecting again. Checked, not changed: the UI session's 600 s idle limit without
+    subscriptions (idleness is wall time; the clients connect again), the query pool's time-out (a query across a sleep
+    is answered `Timeout` and asked again), the evaluation's waits for the relabel step (`read_turns::ADVICE_WAIT`, 10
+    s) and for the facts reading (`advice_refresh::READ_WAIT`, 4 s), which a sleep ends early on their designed
+    fallbacks, the 10 s answer time of the slots for a given time (`Timed::current`: an answer that old is dropped, as
+    intended), and the console host's `--duration`.
 
 ### BC-2681 State bound once at start to series that register later
 
@@ -10168,6 +10382,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     from part of its inputs" (`Freshness::Estimated { processors }`, `model::estimated_text`; tests
     `an_estimated_value_of_another_source_has_the_general_text`, `ui_now` `an_estimated_value_has_no_warning_state`,
     both failing before), and `ui_now` `an_estimated_value_says_so` reads a core's clock of the CPU provider.
+  - item 513 (3d570c06), 2026-12-20 (513-correctness-3): Advice's Inputs line and doctor said the kept seconds'
+    "measurements are gone", which is false for seconds kept because their process block does not decode: their samples
+    are still stored. Fixed: "(their measurements are gone or unreadable)", checked in
+    `an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled`.
 
 ### BC-2752 A vendor's own word for a part used for another vendor's part
 
@@ -12761,24 +12979,47 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 ### BC-2957 Marks of one axis written with different numbers of decimals
 
-- **Class**: the marks of a value axis are written one by one, each with the decimals its own value needs (a whole
-  mark without any, the others with the unit's), so that one axis reads "1 / 0.50 / 0" or "70 °C / 72.5 °C / 75 °C":
-  the marks look of different precision, and a mark rounded to the unit's decimals can read like its neighbour.
+- **Class**: the marks of a value axis are written one by one, each with the decimals its own value needs (a whole mark
+  without any, the others with the unit's), so that one axis reads "1 / 0.50 / 0" or "70 °C / 72.5 °C / 75 °C": the
+  marks look of different precision, and a mark rounded to the unit's decimals can read like its neighbour. Or the axis
+  or scale chooses a step its marks' decimals cannot write: one finer than the last decimal, or 2.5 units of it;
+  neighbouring marks then round to one text ("1,101 V" twice, "4,60 GHz" four times, a tile scale "0 to 0,0 MB/s"), or a
+  mark reads another value ("1,103 V" for 1.1025 V).
 - **Numbering**: recorded as BC-2975 on item 291's track, the number that main gave meanwhile to "A thread that wakes
   on a fixed time-out to read a flag or a state whose writer could wake it" (item 255, 5838f0f4); renumbered on the
   track before its integration, to a number no branch had used; BC-2957 from its first commit on main, 7b96fbbf.
 - **Seen in**: 2026-11-16, review of item 291: the saturation score axis of Measurements read "1", "0.50" and "0".
-- **Search**: every formatter of axis marks (`rg -n "x_axis_formatter|y_axis_formatter|fn .*formatter|mark_text"
-  crates/perfy/src/ui`): does a mark's number of decimals come from the axis (its step), or from the mark's value?
-  And is it capped below what the step needs, so that neighbouring marks round to the same text?
-- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest that write
-  the step, at most the decimals of the axis's unit (`format::display_scale`) and at least two
-  (`axis::most_decimals`: three for volts), for the left axis, the right axis of a chart with two units and the
-  page's time column, which measures the same texts.
+- **Search**: every formatter of axis or scale marks (`rg -n
+  "x_axis_formatter|y_axis_formatter|fn .*formatter|mark_text|fn top_compact|fn range_compact" crates/perfy/src/ui`):
+  does a mark's number of decimals come from the axis (its step) or from the mark's value, and is it capped below what
+  the step needs, so that neighbouring marks round to the same text? Then every chooser of a step or a top (`rg -n
+  "fn value_grid|fn shared_axis|fn stepped_top|nice_step_ceil|value_steps" crates/perfy/src/ui`): can it choose a step
+  that the decimals its marks are written with do not write exactly?
+- **Prevention**: `axis::step_decimals`: the marks of an axis take the decimals of its step, the fewest that write the
+  step, at most the decimals of the axis's unit (`format::display_scale`) and at least two (`axis::most_decimals`: three
+  for volts), for the left axis, the right axis of a chart with two units and the page's time column, which measures the
+  same texts. `axis::exact_decimals` in `axis::value_grid` and `axis::shared_axis` (item 314): no step that those
+  decimals do not write exactly, so none finer than `axis::least_step` and none of 2.5 units of it; `value_grid` keeps
+  two labelled marks without the 2.5 step, down to egui_plot's label threshold (`axis::VALUE_LABEL_SHOWN`, BC-3381).
+  `axis::least_reach` in `chart::value_bounds`: automatic bounds that would hold fewer than two marks of the least step
+  reach its multiples around the drawn values. `format::least_top` in `tile::stepped_top`: a tile's stepped top is at
+  least one unit of the last decimal its scale is written with.
 - **Regression test**: `perfy` `axis::tests::the_marks_of_an_axis_share_the_decimals_of_its_step`,
-  `the_marks_of_a_volt_axis_by_five_millivolts_read_apart` (failed: "1,10 V", "1,10 V", "1,11 V");
-  `ui_history_views` `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (the painted
-  marks of the score axis).
+  `the_marks_of_a_volt_axis_by_five_millivolts_read_apart` (failed: "1,10 V", "1,10 V", "1,11 V"),
+  `the_marks_of_a_volt_axis_over_one_millivolt_read_apart` (failed: "1,100 V", "1,101 V", "1,101 V"),
+  `no_axis_marks_a_step_finer_than_its_units_last_decimal`,
+  `a_two_unit_axis_marks_no_step_finer_than_its_units_last_decimal` (failed: "1,100 V" five times),
+  `the_reach_is_the_multiples_around_the_values_unless_they_are_one_multiple`;
+  `chart::tests::automatic_bounds_reach_two_marks_of_the_least_step`,
+  `a_value_axis_labels_two_marks_that_read_apart_and_exactly`,
+  `a_chart_of_values_within_their_last_decimal_draws_them_between_two_marks_in_both_themes`,
+  `each_axis_of_a_two_unit_chart_takes_its_units_decimals_in_both_themes` (with the first unit's decimals given to the
+  right axis: "0,00 W" three times and "0,01 W" twice);
+  `widgets::tile::tests::a_stepped_top_is_one_unit_of_its_scales_last_decimal_or_more`,
+  `every_stepped_top_is_written_exactly`; `ui_tile_top`
+  `an_idle_drive_scales_its_tile_to_the_last_decimal_of_its_unit_in_both_themes` (failed: "max 0,0 MB/s");
+  `ui_history_views` `the_saturation_scores_read_from_0_to_1_without_a_percent_sign_in_both_themes` (the painted marks
+  of the score axis).
 - **Instances**:
   - 2026-11-16 (item 291): the value axes of the Measurements charts (`axis::y_formatter`, `axis::right_formatter`;
     fixed). Checked, not affected: the time axes of the charts and of Bottlenecks' lanes and the overview's labels
@@ -12786,9 +13027,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-17 (item 291): the marks had two decimals at most, so a step under 0.01 gave neighbours that read the
     same: a SoC voltage over 13 mV on a 160-point chart, by 0.005 V, read "1,10 V", "1,10 V", "1,11 V" (fixed: up to
     the unit's decimals). The two-decimal cap came from the formatter before item 291.
-    Not covered: a step finer than the unit's last decimal (a voltage that moves by less than about 5 mV, or a
-    2.5 step a decade below it, 0.0025 V) still rounds its marks; the axis's steps are not bounded by the unit's
-    resolution.
+    A step finer than the unit's last decimal, left open then, is covered by item 314 (below).
+  - 2026-12-20 (item 314, a7cd55b3): the value axes of the Measurements charts: `axis::value_grid` marked a voltage over
+    1 mV by 0.5 mV and a clock over 3 MHz by 1 MHz in GHz, and marked by 2.5 mV; `axis::shared_axis` marked a voltage
+    over 0.4 mV by 0.1 mV. Fixed by the least step and the bounds' reach; the one-mark band this left on Small charts is
+    BC-3381 (a7993f0b).
+  - 2026-12-20 (item 314, fa6ee898): Now's tile scales: for an idle drive at 4 KiB/s, `tile::stepped_top` took a top of
+    0.005 MB/s and `format::top_compact` wrote "max 0,0 MB/s". Fixed with `format::least_top`.
+  - 2026-12-20 (review of item 314, a7993f0b): no chart test paired units whose marks take different decimals, and the
+    chart test took only first-frame plot heights; both added.
+  - Checked, not affected (item 314): the time axes, the overview and Bottlenecks' lanes (time marks); the heat strip
+    (row names); the per-core charts (no marks); `learn::slots_more::two_digits` and `recording::history_size` (they
+    round values to significant figures and write no scale).
 
 ### BC-2958 A lookup by time takes the latest match instead of the entity it is asked for
 
@@ -13357,7 +13607,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`gaps::holds_data`). The page's gaps come from the collector's witnesses, the Load, the memory in use and its own
   working set, three providers (`navigator::page_series`): where all of them with a sample in the answer lack data,
   each piece by the most specific cause they report (`gaps::collector_lacking`); a gap of one of them alone never
-  counts, whatever its cause, as the store names a series' gap after any event inside it.
+  counts, whatever its cause, as a service before item 311 named a series' gap after any event inside it.
 - **Regression test**: `perfy` `gaps::tests::a_chart_counts_the_span_before_its_first_sample`,
   `one_witness_hole_is_no_gap_of_the_collector`, `a_witness_without_samples_is_no_gap_of_the_collector`,
   `a_long_hole_of_one_witness_leaves_the_collector_the_sleep_they_share` (failed: the whole hole as a sleep),
@@ -13381,9 +13631,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     3 h (fixed: only what every witness with a sample lacks). The tests had put a sleep in the Load alone; they put it
     in every series now, as the store reports it (`common::with_collector_gap`). Checked: the chart lines count each
     value series' gaps by design (a chart lacks a series' data in its gap); the CPU chart splits its band at any
-    series' gap, a drawing rule, not a count. Not fixed here: the store names a series' gap after any event inside it
-    (`perfy_store::event::gap_cause`), so a chart's line and shading, the cursor read-out and the estimated wall
-    power's missing columns still name a hole of one series of 3 h around a sleep of 10 s a sleep of 3 h.
+    series' gap, a drawing rule, not a count. Fixed by item 311 (806fa555; BC-3324, BC-3326): the store sends such a gap
+    in parts and the window keeps them apart.
 
 ### BC-2975 A thread that wakes on a fixed time-out to read a flag or a state whose writer could wake it
 
@@ -13450,6 +13699,31 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     cards first laid out before the data arrived kept a few rows and the gallery's page was 1,284 points short; they are
     now laid out again on a change of `now::CardsShape` and at least every 5 s
     (`the_places_of_the_cards_follow_the_data`, `a_place_follows_the_data_within_five_seconds`).
+  - 2026-12-20 (item 317, d38d6ee0, e31af938): Measurements' lanes item keeps its lanes in a `ui::kept::Kept`
+    (`history::context::kept`, `BuiltKey`: the revision of the answer read from the Timeline cache,
+    `Model::device_names_key` and the theme's visuals), so `Kept::get`'s debug comparison checks its key, and the
+    exception recorded for item 298 is gone. The former key named the theme by `dark_mode` alone, while the lanes'
+    colours also follow the text and weak text colours, which the look sets from the second pass (`App::draw`,
+    `look::install`) without changing `dark_mode`: lanes built before it would have kept egui's colours until the next
+    answer. Not observed (reasoned, not reproduced): the lanes need a Timeline answer, which needs the catalogue and a
+    request's round trip. No test changed a text colour within one theme while lanes were kept: the review of d38d6ee0
+    found that with a `dark_mode`-only key every perfy library test passed, and so did every default-tier test of the
+    files that give a Timeline answer. Unit test
+    `ui::pages::history::context::tests::the_kept_lanes_follow_each_of_their_inputs` changes the answer, the theme, the
+    weak text colour, the text colour and the inventory in turn (fails when the answer's revision, the device names or
+    the visuals are left out of the key; a key with `dark_mode` alone fails at the weak text colour, one with
+    `dark_mode` and the weak text colour at the text colour).
+  - 2026-12-20 (item 515, 15e0db3a, cddaad4d): Now's kept strip (`now::KeptStrip`) has a second reader, Components' key
+    values. Components gives the live model, while a paused Now gives the model it holds: one slot for two models, built
+    again in the first pass after each switch between the two pages, each time from the model given, whose revisions and
+    clock key are in the key. No shipped instance; unit test
+    `ui::pages::components::values::tests::while_now_is_paused_components_shows_the_live_values`. In test builds, the
+    comparison's fresh value is marked (`ui::kept::comparing`), so that a count of builds leaves it out (BC-3386).
+  - 2026-12-21 (review of item 312, 7873a00b): the plot's rect, an input of the lanes' kept tessellation
+    (`lanes::Geometry`), had no case of its own in
+    `ui::lanes::drawn_tests::the_kept_tessellation_follows_each_of_its_inputs`: the size case changed the clip rect with
+    it, so a key without the rect passed every test. The key was complete, so nothing shipped wrong. A case now moves
+    the plot under the same clip rect, and fails through the debug comparison when the rect is left out of the key.
 
 ### BC-2977 A kept answer refused while the back-off of its refresh runs
 
@@ -17956,20 +18230,37 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   condition compares a new time with a stored one; `rg -n "wait_timeout|park_timeout|recv_timeout" crates` for waits
   longer than a few seconds that neither a resume nor any new work ends.
 - **Prevention**: a wake-up condition also holds when the stored deadline has passed (`Kept::overdue`), or the wait
-  is bounded by a short re-check (`SystemTicker::RECHECK`) or ended at a resume.
+  is bounded by a short re-check (`SystemTicker::RECHECK`) or ended at a resume (`ipc::advice_bg::Trigger::resumed`,
+  called where the host wakes the sampling lanes; its test drives the host's resume command, not the method).
 - **Regression test**: perfy-collector `ipc::advice_schedule::tests::a_request_after_a_sleep_wakes_the_worker_whose_time_passed`,
   `a_request_after_a_sleep_wakes_the_worker_before_a_first_result`,
   `a_change_after_a_short_sleep_wakes_the_worker_while_a_client_is_present` (each fails without `Kept::overdue`),
-  `a_time_passed_during_an_evaluation_wakes_nothing`, `a_request_before_the_planned_time_wakes_nothing`.
+  `a_time_passed_during_an_evaluation_wakes_nothing`, `a_request_before_the_planned_time_wakes_nothing`;
+  `ipc::advice_bg::tests::a_resume_reads_the_facts_that_fell_due_during_the_sleep_at_once`,
+  `a_resume_runs_the_fallback_that_fell_due_during_a_short_sleep` and
+  `a_resume_runs_the_retry_that_fell_due_during_a_short_sleep` (each fails without the wake-up; the worker's clock is
+  injected, `advice_bg::Now`, and a test moves it forward to stand for a sleep);
+  `service::tests::the_service_wakes_the_advice_worker_at_a_resume` (the SCM's power events through the fake dispatcher;
+  fails without the host's call).
 - **Instances**:
   - item 501, 2026-12-20: the Advice worker's two conditional wake-ups, `Worker::kept` (`Kept::request`) and
     `WorkerShared::changed` (`Kept::changed`). The facts watch also calls `Kept::changed`, but on the worker's own
     thread, which polls the schedule right after it.
   - Checked and left (review R501): the worker's own facts timer, which no request ends, reads the facts up to 10
-    minutes late after a resume (next step 502); the broker client's reconnect back-off sleeps at most 30 s
+    minutes late after a resume (fixed, item 502); the broker client's reconnect back-off sleeps at most 30 s
     (`broker_client::MAX_BACKOFF`); the store writer's timed pass runs late after a resume, but any command wakes
     the writer, which then runs the overdue pass; nothing waits for the relabel worker's pace; the sampling lanes
     re-check within 5 s and wake at a resume.
+  - item 502 (27471599), 2026-12-21 (review R501-7): the Advice worker's own timers, which no request ends: the facts
+    reading, up to 10 minutes late after a resume, and a fallback or a retry that fell due during a sleep shorter than
+    the client's attention. Fixed: the host wakes the worker at each resume where it wakes the sampling lanes (the
+    service's `Resume` command, from the SCM's power event; the console host's `PowerRegisterSuspendResumeNotification`
+    callback, through `runtime::StartOptions::on_resume`); the worker logs the wake-up at the debug level
+    (`advice_bg::RESUMED_TEXT`). Searched again (`wait_timeout|recv_timeout|park_timeout` in `perfy-collector`): no
+    other long wait that only a timer ends; R501's checked list stands. Left: the console host's callback has no
+    automated test (it needs a real power event); the runtime's assumed Resume (sent when no Resume arrives within 60 s
+    of awake time after a Suspend) wakes the lanes, not the worker; a request or a change still wakes it
+    (`Kept::overdue`).
 
 ### BC-3293 A tool binary that acts on the repository fixed at its build, run from another worktree
 
@@ -18134,14 +18425,16 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 
 - **Class**: a computation over a family of series (the `label.*` series of the catalogue, the series of a group or a
   device) reads every member the catalogue lists and lets a catch-all arm ignore most of them; each run pays the reads
-  and decodes of members it never counts, and the cost grows as other features add members to the family.
+  and decodes of members it never counts, and the cost grows as other features add members to the family. A member that
+  does not decode, or does not read, can then change the result of a computation that never counts it.
 - **Seen in**: item 507, 2026-12-20 (F7 of the performance hunt): `label_rollup::read_seconds` read the 26 `label.*`
   series of a PC with one GPU, one disk and one network interface for each day it computed, and counted 14 (state,
   workload, confidence, tags, version, the roles); the scores, the reason, the headroom and the reference clock went
   to its `_` arm. A corrupt row of one of them also kept the relabel from writing the day's label rollups again.
 - **Search**: `rg -n 'starts_with\("label\.' crates/perfy-store/src crates/perfy-collector/src`, and the loops over a
   catalogue filtered by a metric prefix or a group that read each entry (`read_series`, `read_samples`,
-  `read_series_kept`, `stored_in`): does every series read feed the result?
+  `read_series_kept`, `timeline::stored_labels` or `stored_fields` with `|_| true`): does every series read feed the
+  result?
 - **Prevention**: the computation lists the series it counts (`label_rollup::Inputs`) and reads only those; a
   differential test against the earlier implementation shows the result unchanged (`label_rollup_reference.rs`).
 - **Regression test**: `perfy-store` `relabel::tests::a_row_the_label_rollups_do_not_read_does_not_keep_them` (the
@@ -18149,10 +18442,20 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   implementation kept them), `label_rollup::tests::load_equals_the_earlier_implementation_on_random_stores`.
 - **Instances**:
   - item 507, 2026-12-20: `label_rollup::read_seconds` (fixed: `read_inputs`).
-  - Open, next step 504 (F4 of the same hunt): the Advice's cross scan reads every label series of the catalogue and
-    uses about 7 (`workload_cmd::cross_scan`).
   - item 504, 2026-12-20: the Advice's cross scan read every label series of the catalogue (16 on the measure store) and
     used at most 8 (fixed: `workload_cmd::scan_metric`, read through `timeline::stored_labels`).
+  - item 514 (b340bdfb) review, 2026-12-20 (514-robustness-1, 514-robustness-2): Compare (`compare_cmd::complete`), the
+    per-second `query timeline`, the pipe's per-second `Timeline` and Explain's stored record read every label series
+    (`timeline::stored_in` with `|_| true`) and used 4 to 10 of them. Since item 514 makes the seconds of a block that
+    does not decode unknown, a block of a series they did not use left a whole compacted day out: a `label.tags` block
+    on one side of Compare gave "Coverage differs: 100 % ... against 25 %" (not comparable) and named nothing, and a
+    `label.score.cpu_all` block hid the day's timeline runs and Explain's record. Fixed: each reads the label series of
+    its fields (`timeline::stored_fields` with `run_field` or `record_field`, `compare_cmd::compared_field`);
+    `timeline::stored`, which reads every series, is for the tests only. Tests:
+    `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`; `advice_reads_tests`
+    `query_timeline_leaves_out_only_the_labels_of_a_block_of_a_series_it_shows`,
+    `the_pipe_timeline_leaves_out_only_the_runs_of_a_block_of_a_series_they_show`,
+    `explain_names_a_stored_record_not_read_only_for_a_series_it_prints`.
 
 ### BC-3322 Arrays indexed by position in place of a map keyed by value, losing the merge of a repeated key
 
@@ -18182,22 +18485,355 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 
 - **Class**: a cache bounded by bytes or entries evicts the entry stored first; a read that asks for more keys than the
   bound holds, in the same order each time (the days of a range, the series of a page), evicts each entry before the
-  next read asks for it, so every read misses and the cache only costs memory and stores.
+  next read asks for it, so every read misses and the cache only costs memory and stores. Keys of one age (the series of
+  one day) need a rule of their own: an order by the age of the data alone falls back to the order stored among them. A
+  rule that keeps the entries in use against new ones of the same age must let them go soon after their round stops, or
+  it holds back the next round.
 - **Seen in**: review of item 507 (507-correctness-3, Info), 2026-12-20: `sealed_label_days` evicted first-in-first-out;
   with more than about 10 full days after a lagging `label_rollup` mark, a 31-day Timeline missed every day at every
-  request (the reviewer's measurement: 14 days, three requests, 0 hits).
+  request (the reviewer's measurement: 14 days, three requests, 0 hits). Item 516, 2026-12-21: `sealed_days` on the
+  development PC's catalogue (488 series, 420 of them of a 1 s period outside the label group, each with an entry of
+  today's sealed part with or without samples): the series picker of Measurements asks every series in one column, the
+  minute tier over the 15-minute preset, every 15 s; in the 15 minutes after the 20:00 seal its round asked for 504 000
+  buckets against a bound of 131 072, and every round computed every series (`slow_bench_series_picker_round_of_today`:
+  0 of 420 found).
 - **Search**: `rg -n "pop_front\(\)" crates/perfy-store/src crates/perfy-collector/src` and the caches with a bound
   (`MAX_BYTES`, `MAX_BUCKETS`, budgets): in which order do their entries leave, and can one read ask for more than the
-  bound?
+  bound? Where entries leave by the age of their data, what decides among entries of the same age, and how long does an
+  entry no longer asked keep its place?
 - **Prevention**: evict by the age of the data (oldest days first) and do not store an entry older than every kept one
-  once the bound is reached (`SealedLabelDays::put`); or refuse new entries when full (`kept_blocks::DecodedBlocks`).
+  once the bound is reached (`SealedLabelDays::put`); among entries of the same age, do not store a new one while each
+  kept one was used within a set time, a small multiple of the shortest interval of the rounds it protects, and let one
+  unused for that time give way (`SealedDays::put`, `IDLE`: a minute, six times the window's shortest live interval of
+  10 s); or refuse new entries when full (`kept_blocks::DecodedBlocks`).
 - **Regression test**: `perfy-store` `sealed_label_days::tests::a_read_of_more_days_than_the_bound_keeps_the_newest`
-  (fails with eviction in the order stored).
+  (fails with eviction in the order stored);
+  `sealed_days::tests::a_round_of_more_entries_than_the_bound_finds_what_it_kept` and
+  `query::tests::a_round_of_more_sealed_days_than_the_cache_holds_finds_what_it_kept` (0 found instead of 109 with the
+  order stored), `sealed_days::tests::the_entries_of_the_oldest_data_leave_first`,
+  `an_entry_unused_for_idle_gives_way_to_a_new_one_of_data_as_old`,
+  `a_round_no_longer_asked_gives_way_a_minute_after_its_last_use` (fails with 15 minutes and with 10 s),
+  `the_cache_holds_at_most_max_buckets` (fails without the size guard).
 - **Instances**:
   - item 507 review, 2026-12-20: `SealedLabelDays::put` (fixed before the commit).
-  - Open (next step 516): `sealed_days::SealedDays::put` also evicts first-in-first-out; a round of tiered queries over
-    more than its 131,072 buckets would miss on every round; how many buckets one window round asks for is not
-    measured yet.
+  - item 516 (0f612914), 2026-12-21: `SealedDays::put` (fixed: in the 15 minutes after the 20:00 seal a round finds 109
+    of 420 series, 429-473 ms per round against 586-634 ms; release, three runs per build pinned to one logical
+    processor, under the load of other builds). Item 516's review (516-robustness-2): the first version kept entries in
+    use for 15 minutes, so the charts asked after the picker closed found no room for a quarter of an hour (fixed before
+    the commit: a minute). Class search: the `pop_front()` sites in perfy-store and perfy-collector are queues and time
+    windows (`inventory::Pace`, the note limits of `ipc/mod.rs`, `ipc/ring.rs`, `analytics.rs`, `settings_control.rs`),
+    not caches of reads; `kept_blocks::DecodedBlocks` refuses when full; `proc_catalogue::evict` evicts by time. No
+    other instance.
+
+### BC-3324 A gap named for its whole length after an event that explains a part of it
+
+- **Class**: the cause of a time range without data is chosen by whether an event lies anywhere in it, or overlaps it,
+  and the whole range takes that cause, though the event explains only part of it: a hole of one series of hours around
+  a sleep of seconds reads as a sleep of hours.
+- **Seen in**: item 296, 2026-11-17 (BC-2974's last instance). `perfy_store::event::gap_cause` named a series' gap after
+  any Suspend, Resume, recording stop, disk-full episode or forward clock step inside it. A hole of the Load of 3 h
+  around a sleep of 10 s was a sleep of 3 h in the chart's line and shading, the cursor read-out and the estimated wall
+  power's missing columns.
+- **Search**: every function that names or classifies an interval from point events or from other intervals: `rg -n
+  "fn .*cause|inside\(|\.any\(\|e\| match e" crates/perfy-store/src crates/perfy-collector/src crates/perfy/src/ui`. For
+  each one: does the event explain the whole interval, or only the time from it, to it or around it?
+- **Prevention**: an interval is cut where the time an event explains begins or ends, and each part is named by what
+  explains it (`event::GapCauses::parts`): recording stopped from a stop to the next start, a sleep from a Suspend to
+  its Resume, a disk-full episode over its own time, a forward clock step over the time it skipped. The rest is no data.
+  Only a piece no longer than the join (`QueryResult::gap_slack`: 2.5 periods, at least a minute) joins an explained
+  neighbour.
+- **Regression test**: perfy-store `event::tests::a_sleep_in_the_middle_of_a_gap_names_only_its_own_time`,
+  `each_cause_names_the_part_of_a_gap_it_explains`, `the_parts_before_and_after_a_sleep_keep_their_own_causes`,
+  `repeated_and_nested_suspends_name_the_whole_sleep`, `a_resume_without_a_suspend_names_the_gap_up_to_it`,
+  `recording_stopped_names_the_time_from_a_stop_to_the_next_start`, `the_parts_cover_their_gap_whatever_the_events`;
+  `view::tests::a_hole_around_a_sleep_is_split_at_the_sleep_on_the_minute_and_raw_tiers` (the old rule named the hole a
+  sleep; checked by running it on the scenario), `a_hole_around_a_sleep_is_split_at_the_sleep_on_the_hour_tier`;
+  perfy-collector `ipc::tests::a_hole_around_a_sleep_is_sent_in_parts_with_their_causes`,
+  `ipc::handlers::tests::the_parts_of_a_gap_are_joined_first_over_the_cap`.
+- **Instances**:
+  - item 311 (806fa555), 2026-12-20: fixed. `gap_cause`'s four rules (sleep, recording stop, disk full, clock step) are
+    replaced by `GapCauses::parts`. Its callers get the parts: the UI pipe's series replies (`handlers::gap_parts`, then
+    `merge_gaps` with the parts of a gap joined first), `perfy-collector doctor` and `query history`. Checked, not
+    affected: the `Sessions` reply lists sleeps and resumes as instants; the "Not recorded" gaps on the Bottlenecks page
+    carry no cause.
+
+### BC-3325 Events matched only inside the reported ends of an interval whose ends are approximate
+
+- **Class**: an interval's reported ends have a resolution (a tick period, a bucket), and the events that explain it are
+  looked for only inside those ends, while they lie within that resolution beside them, so the interval is left
+  unexplained; or the margin sized to find them also decides how much of the interval they explain.
+- **Seen in**: item 311, 2026-12-20. On the minute and hour tiers a gap is whole empty buckets, and the Suspend and
+  Resume of a sleep lie in the partly filled buckets beside it. `gap_cause` looked for them inside the gap only, so the
+  sleep of a series that sampled up to it read "no data" on ranges drawn from minute buckets. Checked by running the old
+  rule: a gap 15:00-16:00 with its Suspend at 14:55 and its Resume at 16:02 gave Unknown.
+- **Search**: every match of events or times against an interval computed at a coarser resolution than they have:
+  `rg -n "bucket_us|period_us" crates/perfy-store/src crates/perfy-collector/src` near reads of events or ticks. For
+  each one: are the interval's ends exact, what margin does the match need, and does that margin decide anything else?
+- **Prevention**: the events of an interval are looked for within a window of its ends that covers their resolution, and
+  only within it, so the result does not depend on what else was read (`QueryResult::gap_slack`'s window: the join, and
+  at least a bucket on a rollup tier). The window only finds events: the time that joins an explained part is the join,
+  sized by the series' own period (2.5 periods, at least a minute), never by the bucket (`event::GapSlack`).
+- **Regression test**: perfy-store `event::tests::events_at_the_ends_of_a_gap_name_it_within_the_slack`,
+  `the_window_finds_the_events_and_the_join_bounds_what_joins_them`,
+  `the_parts_of_a_gap_depend_only_on_the_events_of_its_window`;
+  `query::tests::the_gap_margins_follow_the_period_and_the_tier`;
+  `view::tests::a_hole_around_a_sleep_is_split_at_the_sleep_on_the_minute_and_raw_tiers` (the second series' minute
+  gap), `a_hole_around_a_sleep_is_split_at_the_sleep_on_the_hour_tier` (fails with one margin: a hole of 2 hours around
+  a sleep of 10 s was one sleep; and without the bucket in the window: the empty hour of a long sleep was no data),
+  `the_time_from_a_resume_to_the_first_tick_joins_the_sleep_up_to_a_minute`; perfy-collector
+  `ipc::tests::a_hole_around_a_sleep_is_sent_in_parts_with_their_causes`.
+- **Instances**:
+  - item 311 (806fa555), 2026-12-20: `gap_cause`, fixed with `GapCauses::parts`. Checked, not affected: the event reads
+    of `Timeline`, `Advice` and `Sessions` list the events of a range that a reader asked for, whose ends are exact.
+  - item 311 (806fa555), 2026-12-20 (review of the change): the first `GapCauses::parts` used one margin, at least a
+    bucket, as both the window and the join, so on the hour tier up to an hour of a series' own no data on each side of
+    a sleep, a recording stop, a disk-full episode or a clock step joined it: a hole of 2 hours around a sleep of 10 s
+    read as a sleep of 2 hours (fixed before the commit: `event::GapSlack`, two margins). Measured over 21 stored
+    resumes, a flat minute also left 0.4 s for a 30 s counter on the minute tier (its gap ended 59.6 s after the
+    Resume), hence the join of 2.5 periods.
+
+### BC-3326 Touching or overlapping intervals of different causes joined under one cause
+
+- **Class**: a list of intervals with causes is merged by joining every interval that touches or overlaps the last one,
+  under the most specific cause, or a time is named by the first interval of a list that holds it. The parts of a gap
+  become one interval with the cause of its most specific part, and a span without data takes the cause of a short
+  interval inside it.
+- **Seen in**: item 311, 2026-12-20, review of how the window draws the gaps the store now sends in parts. Checked by
+  running the old functions: `gaps::merge` joined the parts no data, sleep, no data into one sleep
+  (`[(10, 40, Suspend)]`), and named the span before a series' first sample, which the window adds as no data, after a
+  sleep inside it. `gaps::leading` counted only the first of the page's touching parts at the range's start as covered.
+  The cursor read-outs and the power chart's missing columns named a time by the first gap in the list that held it.
+- **Search**: `rg -n "rank\(|last_mut\(\)|\.find\(\|g\| g\.from <=" crates/perfy/src/ui`, and every fold over intervals
+  that carry a cause or a label. For each one: are touching intervals of different causes kept apart, and does an
+  overlap take the specific cause only where they overlap?
+- **Prevention**: `gaps::merge` gives each piece the highest-ranked cause of the intervals over it, joins touching
+  pieces of one cause and keeps touching pieces of different causes apart; `gaps::at` names a time by the most specific
+  interval that holds it, then the shortest; `gaps::intersect` joins its touching pieces of one cause; `gaps::leading`
+  follows touching page gaps from the range's start.
+- **Regression test**: perfy `gaps::tests::a_gap_sent_in_parts_keeps_each_part_and_its_cause`,
+  `overlapping_gaps_take_the_specific_cause_only_where_they_overlap`,
+  `an_intersection_joins_its_touching_pieces_of_one_cause`, `the_page_parts_at_the_start_cover_it_together`,
+  `the_gap_at_a_time_is_the_most_specific_that_holds_it`;
+  `power::tests::a_missing_column_takes_the_most_specific_input_gap_at_its_middle` (fails with the first match: the
+  columns from 10 to 70 s read as one no data); `ui_history_chart::a_hole_around_a_sleep_reads_by_part_in_both_themes`
+  (fails with the old `merge`: the CPU load chart's line read "1 no data (13 min 29 s), 1 sleep (1 min 00 s)").
+- **Instances**:
+  - item 311 (806fa555), 2026-12-20: fixed `gaps::merge`, `gaps::leading`, `gaps::intersect`, `legend::at_cursor`,
+    `power::at_cursor` and the power chart's missing columns. Checked, not affected: `gaps::with_uncovered` already
+    joins only touching pieces of one cause; the navigator paints each series' intervals and names none; the energy
+    computation in `ui/power.rs` (`merged`) merges intervals that carry no cause. The store sends one series' parts
+    without overlap, so the two cursor read-outs give the first match's answer on its gaps; `gaps::at` decides where
+    gaps of several series meet (the power chart's inputs).
+
+### BC-3327 A stored blob read whole before its size is checked
+
+- **Class**: a read of the store takes a row's blob into memory and only then passes it to a decoder whose caps refuse
+  it. `get::<Vec<u8>>`, and `get_ref` followed by `as_blob`, make SQLite read the whole value first, up to its limit of
+  10^9 bytes, so a value of any size in a damaged or tampered row is allocated before the refusal (`inventory::latest`
+  allocated the 16 newest at once). A form of BC-17 in which the allocation is SQLite's, before any Rust check.
+- **Seen in**: integration review of item 308, 2026-11-18 (Info): the inventory snapshot reads. Fixed by item 330, whose
+  review (330-robustness-2) found the same reads of the event payloads on request paths.
+- **Search**: `rg -n "Vec<u8>>\(|as_blob|: Vec<u8> = (r|row)\.get|get::<_, Vec<u8>>" crates/perfy-store/src` outside
+  tests (no other crate reads a blob), compared with the largest encoding of the blob kind each read takes.
+- **Prevention**: the read selects the column through `capped::capped_blob!`
+  (`CASE WHEN octet_length(data) > cap THEN -1 ELSE data END`): SQLite takes the byte length from the row's header
+  without reading the value (`OP_Column` with `OPFLAG_BYTELENARG`), and `capped::capped` gives the refusal its reason.
+  The cap is the kind's largest encoding, computed from the model's limits (`inventory::MAX_BLOB`,
+  `event::MAX_PAYLOAD`); the decoder refuses a longer slice first, and the rows are decoded one at a time.
+- **Regression test**: perfy-store `inventory::tests::an_oversized_blob_is_refused_without_being_read`,
+  `inventory::tests::the_latest_snapshot_is_read_without_the_rows_before_it` and
+  `event::tests::oversized_event_payloads_are_refused_without_being_read` (each in its own process under a SQLite heap
+  limit smaller than the value; with the values read whole, every read fails for lack of memory);
+  `event::tests::the_event_reads_skip_a_payload_beyond_the_cap_and_read_null_as_empty`,
+  `event::tests::the_largest_payload_is_an_inventory_change_at_the_cap`,
+  `inventory::tests::the_cap_is_the_largest_snapshot_and_a_longer_blob_is_refused_by_its_size`,
+  `capped::tests::a_capped_read_selects_blobs_up_to_the_cap_and_refuses_the_rest_with_their_reason`.
+- **Instances**:
+  - item 330 (89b44d12), 2026-12-20: `inventory::latest`, the history reads (`chosen_snapshot`), `KeysSeen::get` and
+    `last_names::last_names` (fixed, cap 4 599 811 bytes); the event reads `event::load_range_capped`,
+    `last_recording_change_within`, `last_recording_change`, `retention_codes_to_keep`, `last_retention_change`, `load`,
+    `record::last_changes` and `retention::recording_in_force` (fixed, cap 2 150 bytes).
+  - Open (TM-91 residual): the other blob reads, whose legitimate sizes reach MiB: raw ticks and chunks (`reader.rs`,
+    `relabel.rs`, `rmsdk_repair.rs`, `stats.rs`), stage rows (`shared_open.rs`, `reader.rs`, `seal.rs`), process blocks
+    (`proc_query.rs`, `proc_jobs.rs`), label episodes and sessions (`labels.rs`), rollups and label rollups, the format
+    statistics (`format_stats.rs`) and the blob rewrite (`migrate.rs`).
+
+### BC-3328 Two ranges of a request checked one by one while a read spans the gap between them
+
+- **Class**: a request carries two ranges and the service checks each against a longest length. A read for the request
+  covers from the first start to the last end, so the gap between the ranges, which no check bounds, sets the extent of
+  the read.
+- **Seen in**: integration review of item 308, 2026-11-18 (Info): Compare's inventory read (`compare_cmd::reached_read`)
+  spans the units of both windows, and only the read's row limit (`inventory::MAX_HISTORY`) bounded it. Fixed by item
+  330.
+- **Search**: the requests that carry two ranges or more
+  (`rg -n "a_from|b_from" crates/perfy-wire/src crates/perfy-collector/src crates/perfy/src`), and in their handlers the
+  reads bounded by a `min()` or `max()` over the ranges.
+- **Prevention**: the bound of the span from the first start to the last end is one constant of the wire crate
+  (`perfy_wire::advice::MAX_COMPARE_SPAN_US`, 20 years), checked by the service before the store is opened and by the
+  window before sending (BC-1090).
+- **Regression test**: perfy-collector `ipc::advice_wire::tests::compare_windows_more_than_20_years_apart_are_refused`;
+  perfy `ui::pages::compare::tests::an_a_start_more_than_20_years_before_b_ends_is_refused_before_sending`.
+- **Instances**:
+  - item 330 (89b44d12), 2026-12-20: `Compare`, the only request with two ranges (fixed). The other inventory-history
+    callers (`workload_cmd`, `recompute`) read one range.
+
+### BC-3329 A stored row refused with a reason that no caller reports
+
+- **Class**: a store read skips a row that does not decode (an oversized blob, a value of another type, a damaged
+  payload); the decoder's reason is dropped (`if let Ok`, `.ok()`, `let Ok .. else continue`), the read returns older
+  data as current, and nothing a person reads (doctor, a log, a reply) says that a row was refused or why.
+- **Seen in**: review of item 330, 2026-12-20 (330-robustness-4): `inventory::latest`, `KeysSeen::get`, `last_names` and
+  the history reads dropped the reason that `inventory::stored` gives; doctor showed the older snapshot as the last one,
+  or "no snapshot stored" when none decoded.
+- **Search**: `rg -n
+  "if let Ok\(.*(stored|decode)|(stored|decode)\(.*\)\.ok\(\)|let Ok\(.*\) =\s*(crate::)?\w*::?(stored|decode)"
+  crates/perfy-store/src` outside tests; for each read, whether it returns a count of the rows it skipped
+  (`HistoryRead::skipped`, `labels::Read::corrupt`, `LatestRead::refused`) and whether a caller shows it.
+- **Prevention**: a read that skips rows counts them and keeps the newest reason (`inventory::LatestRead`), and the
+  store's health report shows them (`perfy-collector doctor`: a problem line, and the count under the Inventory
+  section).
+- **Regression test**: perfy-store
+  `inventory::tests::the_latest_read_counts_the_rows_it_refused_with_the_newest_reason`; perfy-collector
+  `doctor::tests::a_refused_inventory_row_is_a_store_problem_and_counted_in_the_inventory_section`.
+- **Instances**:
+  - item 330 (89b44d12), 2026-12-20: `inventory::latest` (fixed: `latest_read`, doctor).
+  - Open: `KeysSeen::get` and `last_names` skip refused rows without a count; the event reads skip a refused payload
+    without a count; the history reads count their skipped rows (`HistoryRead::skipped`) without the reason.
+
+### BC-3330 A store workload counted from the samples of a window instead of the series the code walks
+
+- **Class**: a figure of the work a request does (entries, buckets, blocks) is counted from what an export or a query
+  window shows: the series with samples in that window, each given the group its sample cadence suggests. The code walks
+  other inputs: every catalogue series of a group, with or without samples (the group's ticks rows suffice), and the
+  group's own period, which decides its blocks. Series without samples are left out, and a series whose source gives a
+  value at every second or fifth tick of a 1 s group is counted in a 2 s or 5 s group, sealed daily.
+- **Seen in**: item 516, 2026-12-20: the picker's round was counted from a 10-minute `perfy export` as 302 series of a 1
+  to 5 s period outside the label group; a count from 3-minute exports (516-correctness-1) put 29 of them in groups of 2
+  s and 5 s, sealed daily. The catalogue read over the pipe with each series' group period (`QuerySeriesCoverage`,
+  2026-12-21) has 420: every series sampled more often than every 30 s is in a 1 s group, and 118 of them had no sample
+  in the export's window.
+- **Search**: measurements in `docs/` and in commit messages that count series, entries or blocks
+  (`rg -n "perfy export|series (at|of a) [0-9]+ s" docs/design docs/dev`): does the count come from the catalogue and
+  the store's groups, or from the samples of a window?
+- **Prevention**: count the inputs the code walks: the catalogue (`Request::Catalog`) with each series' group period
+  (the `period_us` of a `QuerySeriesCoverage` reply), and state the method with the figure.
+- **Regression test**: none (a measurement method).
+- **Instances**:
+  - item 516 (0f612914), 2026-12-21: the module documentation of `sealed_days.rs`, `storage.md` section 11 and a bench
+    comment (fixed before the commit: 420 series, 504 000 buckets after the 20:00 seal). Other documented counts not
+    re-checked.
+
+### BC-3331 Two builds timed by unpinned runs of a one-thread bench on a PC whose cores differ or are busy
+
+- **Class**: a single-threaded bench runs unpinned, alternately for two builds, on a PC with other load or with cores of
+  unequal speed: the scheduler places the thread on another core from run to run, the run times fall in two modes
+  further apart than the builds, and pairs of runs invert. The documented difference then depends on where the runs
+  landed.
+- **Seen in**: item 516, 2026-12-21, `slow_bench_series_picker_round_of_today` (release, median of 10 rounds per run)
+  under the load of other builds: unpinned, the new order took 411-635 ms and the old one 562-837 ms, and two of six
+  pairs inverted; pinned to one logical processor, 429-473 ms against 586-634 ms. The figures first documented (two
+  unpinned runs per build) put the saving at 37 to 55 %, a re-run in the review (516-tests-1) at 11 to 35 %.
+- **Search**: the documented A/B timings of benches (`rg -n "Measured \(release|runs? (of each|per) build" docs`): are
+  the runs pinned, how many per build, and under what load?
+- **Prevention**: pin the process to one logical processor (`start "" /b /wait /affinity <mask> <exe> ...` from `cmd`),
+  alternate the builds, run each at least three times, and state the statistic, the runs and the background load
+  (`perfy export --metric cpu.busy`, the package entity) with the figures.
+- **Regression test**: none (a measurement method).
+- **Instances**:
+  - item 516 (0f612914), 2026-12-21: `storage.md` section 11 (fixed before the commit). Other documented A/B timings not
+    re-checked.
+
+### BC-3333 A fixture that several tests share, built again by each test
+
+- **Class**: tests that need the same fixture (a store written frame by frame, a trace replayed through the console
+  host) each build it in their own directory, so a test binary pays the build once per test; under nextest each test is
+  a process of its own and the builds run side by side, each waiting in a test thread.
+- **Seen in**: item 510, 2026-12-21 (F10 of the performance hunt of 2026-12-20): perfy-store's relabel tests built the
+  same sealed label store 20 times; perfy-collector's Compare tests replayed the same builds 5 times and the
+  game-then-build store twice, 11 to 17 s each on 8 test threads.
+- **Search**: the fixture builders of the test modules
+  (`rg -n "fn [a-z_]*(store|live|replayed)[a-z_]*\(" crates --glob '*tests*.rs'`) and, for each, the calls with the same
+  arguments; the slowest tests of a gate log that share a setup. For a fixture kept as a template, how its build ends: a
+  store copied as one file needs its log folded first (`rg -n "fs::copy\(" crates --glob '*tests*.rs'`: a copy of
+  `perfy.db` without its `-wal`).
+- **Prevention**: `perfy_testkit::template::copy_into` builds the fixture once per build of the test binary, in a
+  `TestDir` under the system temporary folder (BC-3335), and copies it into each test's directory; a build that did not
+  finish fails the run's other tests at once (BC-91); the tests of a template share a nextest test group of one thread,
+  one group per template (`.config/nextest.toml`); a store fixture stages its open block before its build ends, and a
+  test compares a copy with a fresh build; a store copied as one file has its log folded first (`compare_cmd_tests.rs`
+  `copy_folded`), since a writer that closes while another connection is open leaves its last commits in the log.
+- **Regression test**: perfy-testkit `template::tests::tests_that_ask_at_the_same_time_build_it_once` (fails without the
+  lock), `a_template_is_made_while_another_one_is_being_built` (fails with one shared lock),
+  `a_build_that_panics_leaves_no_template`, `a_new_build_removes_the_templates_of_the_earlier_one`,
+  `a_copy_changed_by_its_test_leaves_the_template_as_built`, `the_stamp_changes_with_the_modification_time_alone` (fails
+  with a stamp of the size alone), `the_stamp_changes_with_the_size_alone`,
+  `a_name_that_windows_does_not_keep_apart_is_refused` (fails with the name check of e009c2d5); perfy-store
+  `relabel::tests::the_copied_template_holds_what_its_writer_held` (fails when the build does not stage; the failure
+  names the first differing tick); perfy-collector
+  `compare_cmd::tests::a_template_copy_holds_the_commits_left_in_the_log` (1 mark of 3 with a copy of the main file
+  alone), `a_store_whose_log_a_reader_keeps_is_not_copied`.
+- **Instances**:
+  - item 510 (e009c2d5), 2026-12-21: perfy-store `relabel_tests.rs` `store_with`; perfy-collector `compare_cmd_tests.rs`
+    `store` and `game_then_build`: summed per-test time 90.2 s to 23.5 s (8 test threads, three interleaved runs,
+    templates built in each run). With one group per Compare template (review 510-tests-3, daa2e971), measured on the
+    same binaries: 28.4 s summed and a run of 8.6-8.9 s, against 22.2 s and 11.1-12.3 s with one group for both.
+  - review 510-correctness-1 of e009c2d5, 2026-12-21: the Compare templates kept `perfy.db` alone, complete only when
+    the last writer's close folded the log; the replay host's relabel thread, left running after
+    `relabel_worker::STOP_WAIT`, can keep a connection open past that close (fixed in daa2e971: `copy_folded`).
+    Searched: the other copies of a store in tests take the log along (`relabel::tests::copy`, `jobs_tests` and
+    `retention_tests` `copy_db`, `datadir` `rows_still_in_the_log_are_in_the_moved_file`) or fold it first
+    (`rmsdk_repair_tests`); `slow_relabel_measure_store` copies after every connection closed.
+  - Found by the search, left open: perfy-collector `relabel_tests.rs`, where 9 tests build the same live store
+    (`live(_, &f10d(4 * 3600 - 1500), false)`), about 4 s each on 8 test threads; they read only its database (`h.dir`),
+    so the same template applies.
+
+### BC-3334 Tests whose store flushes every commit while they check rows, not durability
+
+- **Class**: a test writes its store through `perfy_store::db::open`, which sets `synchronous=FULL` (a flush of the
+  write-ahead log at each commit), while it checks what the store holds; its time is then mostly the wait for the disk,
+  and other writers on the same disk lengthen it (BC-87).
+- **Seen in**: item 510, 2026-12-21: perfy-collector's Advice replay tests (`workload_cmd::tests`, `advice_cmd::tests`,
+  93 tests): 335 s summed as shipped against 65 s with the writers at `synchronous=OFF` (the sum of each test's median
+  over three interleaved runs; the medians of the runs' sums 334 s and 70 s; 8 test threads, while two other tracks and
+  other workloads ran on the PC); item 500 had found them no faster at opt-level 1.
+- **Search**: the test writers (`rg -n "Writer::(new|resume)\(" crates --glob '*tests*.rs'`, and the console-host
+  replays `analytics::tests::replay`) that neither test durability (crash, recovery, power loss) nor set
+  `synchronous=OFF` (`rg -n "no_flush|\"synchronous\", \"OFF\"" crates`).
+- **Prevention**: a test that checks rows commits without a flush, as `retention_tests.rs` `no_flush` does; the
+  durability tests (crash matrix, recovery) keep `synchronous=FULL`.
+- **Regression test**: none yet.
+- **Instances**:
+  - item 510 (e009c2d5), 2026-12-21: the Advice replay tests above, open. The direct writers of `advice_cmd::tests` can
+    call `no_flush` on their connection. The console-host replays (`analytics::tests::replay`) open the store through
+    the collector's data directory, so their writers need a test setting in the collector.
+
+### BC-3335 A SQLite database a test makes under the build folder, whose path grows with the checkout's
+
+- **Class**: a test makes SQLite create or open a database in a folder derived from the test executable or the build
+  folder (`current_exe()`, `OUT_DIR`, the target folder). SQLite opens plain paths, without the `\\?\` prefix that std
+  adds, and the test executables are not long-path aware, so a database whose path (or its `-journal`'s) reaches 260
+  characters cannot be opened ("unable to open database file", with no word of the length). The test fails only in a
+  deeper checkout, the gate's copy (`<checkout>-gate`), `cargo llvm-cov`'s target or a scratch target folder.
+- **Seen in**: review 510-robustness-2 and 510-tests-1 of e009c2d5, 2026-12-21: `perfy_testkit::template` built the
+  relabel template in place, under `<target>\x86_64-pc-windows-msvc\debug\build\perfy-store\<hash>\out\` in
+  `perfy_store-<hash>.templates\<stamp>\.partial\relabel-36-0.9\perfy.db` (206 characters in the worktree); with a
+  target folder of 93 characters, 22 of 25 relabel tests failed, and a copied test binary failed from a database path of
+  252 characters.
+- **Search**: where tests make SQLite files
+  (`rg -n "db::open|StoreView::open|open_older|Connection::open" crates --glob '*tests*.rs'`, and the test modules in
+  `src`), then where each path comes from; `rg -n "current_exe\(\)|OUT_DIR|CARGO_TARGET_TMPDIR|built_artifact" crates`
+  for paths derived from the build folder; the console hosts' `--data-dir` in tests. Searched 2026-12-21: every other
+  test store lives in a `TestDir` or the perfy tests' `TempDir`, both under `%TEMP%`; the crash children
+  (`relabel_child`, the rmsdk repair children) open the path their parent gives, in its `TestDir`; xtask uses no SQLite.
+- **Prevention**: `perfy_testkit::template` runs every build in a `TestDir` under the system temporary folder and copies
+  its files beside the executable with std, which handles long paths; a test store is made in a `TestDir`.
+- **Regression test**: perfy-store `relabel::tests::a_template_under_a_long_folder_is_built_and_copied` (a 200-character
+  folder; "unable to open database file" before the fix); perfy-testkit
+  `template::tests::the_build_runs_under_the_temporary_folder_whatever_the_templates_folder` (fails when the build runs
+  in the templates' folder).
+- **Instances**:
+  - item 510, 2026-12-21 (review 510-tests-1 of e009c2d5): `perfy_testkit::template` (fixed in daa2e971).
 
 ### BC-3340 A lookup by process ID that ignores the ID's two low bits
 
@@ -18336,3 +18972,502 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: the live ring packs each frame into a boxed slice of its exact size (`ipc::ring`); the process
     encoder's batch is capped at 2^15 rows, a power of two (`procs::ENCODE_BATCH_ROWS`); the rmsdk repair counts
     capacities (`rmsdk_repair` `peak_bytes`); `open_column` states the spare capacity of growing vectors.
+
+### BC-3380 A whole-number test whose tolerance has an absolute floor
+
+- **Class**: a test that a float is a whole number, `(x - x.round()).abs() <= eps * x.abs().max(1.0)`, accepts any |x|
+  below eps as the whole number 0: a step or a value far smaller than one unit then passes as whole, and the code writes
+  it with no decimal or takes it for zero.
+- **Seen in**: item 314, 2026-12-20 (a7cd55b3), in two places: `axis::step_decimals` took a step of 1e-9 as written with
+  no decimal (tolerance `scaled.abs().max(1.0) * 1e-6`); the first draft of `axis::least_reach`, before the commit, took
+  a value of 1e-38 W for zero, so automatic bounds over 0 to 1e-38 W reached no mark.
+- **Search**: `rg -n "round\(\)\)\.abs\(\)" crates`; for each hit: can |x| be below the tolerance's floor, and is
+  "whole" or "on a multiple" then wrong (a step, a count of units, a multiple of 5 °C)?
+- **Prevention**: a whole-number test takes a tolerance relative to the value and requires `x.round() >= 1.0` when zero
+  is not a valid answer (`axis::exact_decimals`, `perfy-collector` `format::decimals`); a test of "on a multiple" takes
+  the tolerance relative to the value alone (`axis::least_reach`).
+- **Regression test**: `perfy` `axis::tests::a_step_is_written_exactly_with_a_whole_number_of_its_last_decimal` (failed:
+  Some(0) for 1e-9); `chart::tests::automatic_bounds_reach_two_marks_of_the_least_step`, its 1e-38 W case (failed with
+  the floor).
+- **Instances**:
+  - 2026-12-20 (item 314, a7cd55b3): `axis::step_decimals` (fixed: `exact_decimals`) and `axis::least_reach` before its
+    commit (fixed).
+  - Checked and left: `axis::shared_axis`'s test of a multiple of 5 °C keeps an absolute 1e-9, which no step reaches
+    since item 314 (none under 1e-6); `perfy-collector` `format::decimals` already requires `round() >= 1`;
+    `ui::format::FormatProfile::compact` writes a value below the floor with fewer decimals, the text still that value
+    rounded; `perfy-analyze` `advice::wired_link::speed_text` compares a value of at least 1 Gbit/s on purpose.
+
+### BC-3381 A ladder of steps thinned by a filter, its fallback threshold left as set for the whole ladder
+
+- **Class**: a chooser walks a ladder of candidate steps (the 1-2-2.5-5 steps of an axis) and falls back to a finer one
+  only past a threshold set for the ratio between neighbouring rungs of the whole ladder; a filter that removes a rung
+  (a step the marks' decimals cannot write) widens that ratio, and the fallback no longer reaches the rung that keeps
+  what it guards: an axis has one labelled mark, which gives no scale.
+- **Seen in**: review of item 314, 2026-12-20 (of a7cd55b3): `axis::value_grid` filtered out the step of 2.5 units of
+  the last decimal (0.0025 V, 0.025 GHz) and stepped down to the 2-unit step only when those marks stood 24 points apart
+  or more. On a Small chart's plot (103 to 106 points), a range of about 8.6 to 10 least steps took the 5-unit step,
+  which it holds once: 1.1012 to 1.1095 V read "1,105 V" alone, 4.512 to 4.595 GHz "4,55 GHz" alone. With the 2.5 step
+  these axes had three marks, two of them rounded.
+- **Search**: every chooser that filters a list of candidate steps or sizes and then falls back by a threshold (`rg -n
+  "fn value_grid|fn shared_axis|fn time_step|fn minor_time_step|fn stepped_top|value_steps" crates/perfy/src/ui`): with
+  the filtered rungs gone, does every fallback still reach a rung that keeps its guarantee (two labelled marks, a top
+  above the value) at the smallest size the window draws? Test the guarantee over a sweep of ranges and sizes, not rung
+  by rung.
+- **Prevention**: while its step gives fewer than two marks, `axis::value_grid` steps down to any finer step egui_plot
+  labels (more than 20 points apart, `axis::VALUE_LABEL_SHOWN`, where the chart's `LABEL_SPACING` starts); with rungs at
+  most 2.5 times apart and a plot of 100 points or more, a range that holds two multiples of the least step has two
+  labelled marks or more.
+- **Regression test**: `perfy` `axis::tests::a_range_over_two_least_steps_labels_two_marks` (failed: 1 890 of 185 130
+  ranges with one mark or none, the first 1.10013 to 1.10848 V on 100 points);
+  `chart::tests::a_value_axis_labels_two_marks_that_read_apart_and_exactly` (failed: "1,105 V" alone at 106 points),
+  `a_small_chart_of_values_over_nine_least_steps_paints_two_marks_in_both_themes` (failed: "1,105 V" alone on the
+  settled 105-point plot).
+- **Instances**:
+  - 2026-12-20 (item 314, a7993f0b): `axis::value_grid` (fixed).
+  - Checked, not affected: `axis::shared_axis` (filters the same steps, but takes the first that covers the values in
+    four intervals: five marks at every chart size); `axis::time_step` and `minor_time_step` (no filter; minor lines
+    carry no label); `tile::stepped_top` (no fallback: the larger of the 1-2-5 step and `format::least_top`).
+
+### BC-3383 A bench that times a smaller case than the one its figures name
+
+- **Class**: a bench builds a large input, but the part it times is left in a state chosen by a default (a range, view,
+  filter or page) that uses only part of that input, and its figures are written down as the cost over the whole input.
+- **Seen in**: review of item 317, 2026-12-20 (of d38d6ee0): `perfy` `ui_pass_cost`
+  `slow_bench_pass_cost_measurements_4096_runs` gave Measurements a Timeline answer of 4 096 runs over 6 hours but drew
+  the page at its default range, 15 minutes, where the lanes item draws about 165 of the runs (951 shapes against 1 872
+  at 6 h); docs/design/ui.md and the commit message gave its figures as the pass of Measurements over an answer of 4 096
+  runs.
+- **Search**: each `slow_bench_*` test (`rg -n "fn slow_bench_" crates`): the case that its label, its doc comment and
+  the documents that quote it name, against what the timed state draws, reads or queries (a range, view, page, filter or
+  tier left at its default), and whether the bench asserts the size of that case in the state it times.
+- **Prevention**: a bench asserts, in the state it times, the size of the case its label names (a visible period, the
+  activity a legend counts, a column count, a tier, the points read), and a figure quoted in a document names that state
+  ("with the page at 6 h").
+- **Regression test**: `perfy` `ui_pass_cost` `slow_bench_pass_cost_measurements_4096_runs` (slow tier) asserts in both
+  modes that the lanes' legend counts over 4 h of activity; `slow_bench_pass_cost_bottlenecks_4096_runs` asserts a
+  visible period of 6 h.
+- **Instances**:
+  - 2026-12-20 (item 317, e31af938): the bench above. Fixed: both modes set the 6 h preset before timing and read the
+    lanes' legend after it (the window's bench from one more pass with AccessKit on, `Bench::value`); measured again,
+    the first pass of a second went from 1.33 to 1.29 ms through the harness and from 1.09 to 1.02 ms in window mode
+    (median of 40 interleaved runs, shapes unchanged).
+  - Checked, not affected: the other benches that time a page or a query over an input they build:
+    `slow_bench_pass_cost_per_page` states that Bottlenecks and the lanes item draw no runs there and asserts live rings
+    of 15 minutes; `slow_bench_pass_cost_bottlenecks_4096_runs` asserts its visible period of 6 h; perfy-store's query
+    benches query inside the span their set-up writes and check the result (the tier, the column count, the same points
+    as the former reads, a record found). The other benches time one operation on a fixed input (a codec, a commit, a
+    seal, a reply, a PDH read, a provider's sample).
+
+### BC-3386 A test of work saved between passes that checks the kept value, not the work
+
+- **Class**: a test of a fix that keeps a value between passes asserts that the slot holds the same value from pass to
+  pass (pointer identity, a test-only accessor of the slot), not how often the saved work runs: work done again beside
+  the slot (another reader that builds the same value itself at each pass) passes the test. In debug builds, so in every
+  test, a `ui::kept` value is also built again at each use for the BC-2976 comparison, so a count of builds sees one per
+  use unless it leaves those out.
+- **Seen in**: review of item 515, 2026-12-20 (of 15e0db3a): the three Components tests checked which strip
+  `app.now_strip` held; a page that took Now's strip but built the six tiles again for each of its eight rows with live
+  values (160 builds in 20 passes) passed all three.
+- **Search**: `rg -n "\.kept\(\)|ptr_eq" crates/perfy/src crates/perfy/tests` in the tests of kept values; for each,
+  whether the value's builder has a caller outside the slot's `make` (a public builder another page can call), and
+  whether the test's name or doc promises a number of builds.
+- **Prevention**: a test of saved work counts the builds (a `cfg(test)` counter in the builder, such as
+  `now::tile_builds`), leaves out those of the debug comparison (`ui::kept::comparing`), and asserts the count a release
+  build makes.
+- **Regression test**: `perfy` `ui::pages::components::values::tests::a_pass_without_new_data_builds_no_tile` and
+  `a_second_of_data_builds_the_tiles_again` (160 and 9 builds when each row builds its tiles; 20 and 10 when the page
+  builds them once per pass without the kept strip), `ui::kept::tests::the_debug_comparison_is_told_from_a_build`.
+- **Instances**:
+  - 2026-12-20 (item 515, cddaad4d): the Components tests (fixed as above).
+  - Checked, not affected: the other tests of kept values (`ui_now_pass` for Now's strip, `timeline::built_tests`, the
+    `history::context` tests of Measurements' lanes) claim no more than that the slot keeps its value, which they check;
+    the builders they cover (`timeline::build`, `history::context::build`) are private and called only in the slot's
+    `make`; `now::tiles` is public and its only shipped caller is `KeptStrip`; the model's kept facts (CPU facts, device
+    names, support) are built in the UI only through their slots, their other builders reached from CLI report paths. A
+    temporary probe of Now's page counted 1 build in its first pass after a switch from Components, 0 in the next 20
+    passes, 1 for a second of data, then 0.
+
+### BC-3389 A kept result keyed on screen positions, made again at every pass while the view moves
+
+- **Class**: a pass keeps what it derives (a tessellation, a layout) under a key that holds screen positions (a plot's
+  rect, its clip rect); a scroll or a resize changes them at every pass, so each such pass makes the result again, keeps
+  it and leaves it at the next pass, at more than the cost of the work it replaces.
+- **Seen in**: review of item 312, 2026-12-21 (of 33c48bc9): Bottlenecks' lanes (`lanes::KeptDrawing`, keyed on the
+  plot's rect and clip rect) were tessellated again at every pass of a scroll or a resize: 1.85 ms per pass as the
+  window draws it, against 1.52 ms for the shapes drawn one by one (4 096 runs, release build, the window a point lower
+  or higher at each pass); about 1 ms more per pass with Details on in the review's measurement.
+- **Search**: the keys of what the window keeps between passes (`rg -n "Kept<|KeptDrawing<|get_temp|insert_temp"
+  crates/perfy/src/ui`): does one hold a rect, a position or a width that a scroll or a resize changes at every pass,
+  and does making the value cost more than the work done without it (a copy, a tessellation, allocations kept)?
+- **Prevention**: a value kept under screen positions is made only for a geometry that stands still, the one of the pass
+  before; a pass whose geometry moved does the direct work (`lanes::KeptDrawing::get`).
+- **Regression test**: `perfy` `ui::lanes::drawn_tests::a_moving_plot_is_tessellated_once_it_stands_still` (fails with
+  the check off); the moving cases of `ui_pass_cost` `slow_bench_pass_cost_bottlenecks_4096_runs` (`slow` tier).
+- **Instances**:
+  - 2026-12-21 (item 312, 7873a00b): `lanes::KeptDrawing` (fixed).
+  - Checked, not affected: the other values the window keeps are keyed by revisions, request ids, texts or sizes, and
+    none holds a screen position; those keyed by a width (`history::context::columns_kept`, the time column's marks) are
+    made again while a window is resized, from the same work a pass without them would do.
+
+### BC-3390 A kept drawing set aside, or faded again, on a dimmed page
+
+- **Class**: egui fades a shape as a painter of opacity below 1 adds it, so a mesh kept between passes would be copied
+  and faded at every pass; code that keeps a drawing therefore uses it only at opacity 1. The window dims whole pages
+  (DEC-119: every page but Settings and About at `DIMMED_OPACITY` while disconnected), and on such a page the drawing is
+  set aside and the work it saves is done again at every pass, or the kept mesh is copied at every pass.
+- **Seen in**: review of item 312, 2026-12-21 (of 33c48bc9): `lanes::plot` used its kept tessellation only at opacity 1,
+  its comment saying a fading painter was "never these pages"; disconnected, Bottlenecks drew 10 320 shapes per pass
+  again (19 002 with Details), 2.60 ms against 1.33 ms with the tessellation (release build, 4 096 runs).
+- **Search**: `rg -n "opacity\(\)|is_enabled\(\)|Shape::Mesh\(|Arc<Mesh>" crates/perfy/src/ui`: each check of a
+  painter's state that chooses a slower path, each shared mesh added through a painter that can fade, against the states
+  the app puts whole pages in (`App::page_opacity`).
+- **Prevention**: a kept tessellation is made for the painter's opacity, which is part of its key: each shape faded as
+  egui's `Painter::add` fades it (`lanes::faded`), the meshes added through a painter of opacity 1.
+- **Regression test**: `perfy` `ui::lanes::drawn_tests::the_kept_tessellation_draws_what_the_shapes_draw` (dimmed
+  cases), `a_lane_of_narrow_solid_runs_adds_the_same_shapes_whatever_their_number` (dimmed: 15 against 4 103 shapes
+  before), `ui::pages::timeline::built_tests::the_dimmed_lanes_are_drawn_from_a_kept_tessellation`; the disconnected
+  cases of `ui_pass_cost` `slow_bench_pass_cost_bottlenecks_4096_runs` (`slow` tier).
+- **Instances**:
+  - 2026-12-21 (item 312, 7873a00b): `lanes::plot` (fixed). Checked: no other code of the window reads a painter's
+    opacity or keeps a mesh; the heat strip's caption builds its mesh at each pass.
+
+### BC-3392 A retry time set on some paths only, so a refusal on the others is never asked again
+
+- **Class**: a component sends several kinds of request for one view (a first search, further passes, refreshes) but
+  sets the time of its next request only for some kinds; an error answer to another kind leaves no time set and nothing
+  asks again, so the refusal stays on screen for the rest of the session.
+- **Seen in**: item 310, 2026-12-21 (389e764c; open since the integration of items 297-302, 2026-11-17): the overview of
+  Measurements' whole history (`history::navigator::request`) set its 5-minute refresh only after a query that was not a
+  fitting pass; a refused first look back read "Not available" with its cause until the window closed, and "Refresh", F5
+  and a new connection did not ask it.
+- **Search**: every state in `crates/perfy/src/ui/pages` that keeps an error answer; for each request kind, whether its
+  error answer reaches the condition that asks again: a time, a key that changes, "Refresh", a new connection.
+- **Prevention**: set the time of the next request whenever any request is sent (`Navigator::sent`), not only on the
+  success paths, and read it on the wall clock (`App::clock`), not on `App::range_end` (BC-155); let "Refresh" and a new
+  connection make the answer stale, as the Timeline cache does.
+- **Regression test**: `perfy`
+  `ui::pages::history::navigator::tests::a_refused_first_look_back_is_asked_again_once_the_refresh_is_due`,
+  `a_refused_fitting_pass_is_asked_again_once_the_refresh_is_due`, `refresh_asks_the_overview_again_at_the_next_query`,
+  `a_new_connection_asks_the_overview_again`, `a_clock_gone_back_makes_the_refresh_due`; `ui_history_chart`
+  `a_refused_overview_is_asked_again_once_its_refresh_is_due_in_both_themes`,
+  `refresh_and_f5_ask_a_refused_overview_again_in_both_themes`,
+  `a_new_connection_asks_a_refused_overview_again_in_both_themes`,
+  `a_clock_set_back_asks_a_refused_overview_again_in_both_themes`; the first three window tests failed before 389e764c,
+  the fourth before 37abc147.
+- **Instances**:
+  - 2026-12-21 (item 310, 389e764c): the overview (fixed); since 37abc147 its refresh time is read on the wall clock
+    (BC-155).
+  - Checked and left (item 310): the Timeline cache (an error is an answer until "Refresh" or a new connection); the
+    score lanes (a wait of 2 s doubling up to 1 min; asked again after "Refresh" or a new connection); Now's power tile
+    (its key changes every 120 s); Advice and Settings (a time set at every request); the store span and Sessions (once
+    per connection or per settings); Health (a timer); the page gaps (each round of the charts); the series picker's
+    presence (per range: a refusal only leaves the "no data in range" hint out, and nothing false is shown).
+  - Open (next step 527): Bottlenecks' Explain panel and the explained second's record
+    (`TimelineState::explained`): a failed Explain stays until another second is selected (BC-221).
+
+### BC-3393 A cache bounded in entries whose entries' sizes span orders of magnitude
+
+- **Class**: a cache keeps at most N answers, but an answer's size depends on what was asked and on the service, from a
+  few hundred bytes to megabytes; the entry bound alone lets the cache hold N times the largest answer.
+- **Seen in**: item 310, 2026-12-21 (59dbc786): the window's Timeline cache kept 16 answers; one answer filled to every
+  limit the wire allows counts 14.6 MiB, so 16 held 233 MiB. 16 answers of 31 days per minute from the development PC
+  count 12.7 MiB (16.1 MiB of private bytes).
+- **Search**: every collection the window keeps across requests (`rg -n
+  "MAX_ENTRIES|swap_remove|BTreeMap<.*Answer|Vec<Entry>" crates/perfy/src/ui`), its bound, and the largest entry the
+  wire lets in.
+- **Prevention**: a byte bound next to the entry bound, counted from the lists' capacities and the texts
+  (`timeline::cache::answer_bytes` names every field, so a new field must be counted), with a test of answers filled to
+  every wire limit.
+- **Regression test**: `perfy` `ui::pages::timeline::cache::bytes_tests::the_largest_answers_are_kept_within_max_bytes`
+  (before the fix 16 kept, 233 MiB; after it 2 kept, 29.2 MiB),
+  `past_max_bytes_the_least_recently_asked_answer_leaves_first`, `sixteen_answers_of_31_days_per_minute_are_all_kept`,
+  `an_answer_counts_its_lists_and_texts`.
+- **Instances**:
+  - 2026-12-21 (item 310, 59dbc786): the Timeline cache (fixed, `MAX_BYTES` 32 MiB; its figures in MiB since 37abc147).
+  - Checked and left: Measurements' answers per chart (at most 10 charts, and they are what the page draws, not answers
+    kept for later); one answer each, not a cache: the score lanes, the Explain, the second's record, Advice and
+    Compare.
+
+### BC-3394 A follow-up request kept from before a refresh is sent after it as it was
+
+- **Class**: a view that searches in several passes keeps its next request, built from the answer of the pass before, so
+  its range ends at the time of that pass; "Refresh", a new connection or the view's refresh time comes while the
+  request is kept, and the view sends the kept request first and counts it as the refresh, so the refresh asks a range
+  that ends at an old time.
+- **Seen in**: review of item 310, 2026-12-21 (of 389e764c): the overview of Measurements' whole history
+  (`Navigator::due_round`) returned the pass kept in `next` before it checked "Refresh", F5, the connection or the
+  refresh time (the rule that sent it first dates from item 295). The answer of a fitting pass, taken while Bottlenecks
+  was shown, kept the next pass; F5 a day later, then Measurements, sent that pass with the end of the pass before, and
+  the overview drew the day since without data until its next refresh.
+- **Search**: every kept next request of the window (`rg -n "next: Option<|narrow: Option<" crates/perfy/src/ui`): what
+  clears it or moves its end on "Refresh" (`range::refresh_range`), on a new connection (`Model::connected_at`) and when
+  a timer falls due.
+- **Prevention**: check the refresh conditions before a kept request is sent; when a refresh is due, ask the kept
+  request up to the clock (`navigator::up_to`) or drop it (`refresh_range` clears the charts' `narrow`).
+- **Regression test**: `perfy`
+  `ui::pages::history::navigator::tests::a_pass_kept_from_before_a_refresh_is_asked_up_to_the_clock`,
+  `a_kept_pass_after_a_clock_gone_back_starts_the_search_again`; `ui_history_chart`
+  `a_pass_kept_while_away_is_asked_up_to_the_clock_after_f5_in_both_themes`; each failed with the former rule.
+- **Instances**:
+  - 2026-12-21 (item 310, 37abc147): the overview's kept pass (fixed).
+  - Checked and left: the charts' "All" passes (`HistoryState::narrow`), which `refresh_range` clears; Bottlenecks'
+    minute record (`scores::Next::AskMinute`), sent in the same poll as the answer it follows; the superseded Explain
+    (`TimelineState::explain_again`), asked for the same second, which does not depend on the clock.
+
+### BC-3401 A row moved to quarantine read as a time without that data
+
+- **Class**: a reader takes the absence of a row that the daily job or an upgrade's blob rewrite moved to quarantine as
+  the absence of data. The row's seconds then read as seconds without process rows (no foreground, no game, no stress
+  tool) instead of unknown. While the row was stored and did not decode, the reader handled it (BC-977); the quarantine
+  removes it from the reads that report it.
+- **Seen in**: item 513 (3d570c06) class search and review (513-correctness-1, 513-robustness-1), 2026-12-20. The daily
+  job moved an undecodable process block of the analysed group to quarantine (its process step reads each completed day
+  once) and compacted the label day, so the kept label block was pending again. `recompute::InputStream` then read the
+  block's seconds as seconds without process rows. The second relabel rewrote the 1397 s of F10d's 04:00 block that the
+  first had kept: LIMITED OTHER where the live labels were CAPPED and UNCONSTRAINED GAME. Explain explained them without
+  a note.
+- **Search**: `rg -n "read_procs\(|for_each_sealed\(|proc_blocks\(" crates/perfy-collector/src`. For each reader, check
+  whether a `quarantine` row of origin `proc_block` in its range (`ts` = the block start) is told apart from a span that
+  never had process rows. A raw chunk (of a sample or label series) moved to quarantine is BC-977's open instance
+  (next step 529).
+- **Prevention**: a reader of process rows gets its blocks through `recompute::undecodable_blocks`, which returns the
+  stored blocks that do not decode and the quarantined ones (`quarantine::rows_in`, `StoreView::quarantined`). The
+  quarantine table keeps no group: a quarantined block at a start where the analysed group has a stored block is another
+  group's; one at any other start counts as the analysed group's, since process rows come from the 1 s group only.
+- **Regression test**: perfy-collector
+  `relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job`,
+  `timeline::tests::explain_names_the_seconds_of_a_quarantined_process_block_as_not_read`,
+  `advice_cmd::tests::the_hours_of_a_quarantined_block_do_not_read`; perfy-store
+  `quarantine::tests::a_quarantined_process_block_is_listed_by_its_start_and_reason`.
+- **Instances**:
+  - item 513 (3d570c06), 2026-12-20: `recompute::InputStream` (the relabel, Explain), `advice_cmd::stress_hours` (D4,
+    H1-01, the cross scan) and `advice_cmd::foreground_is` (the X3D game list), all through the shared filter (fixed).
+    `an_undecodable_process_block_leaves_the_game_list_unread` and
+    `another_groups_undecodable_block_leaves_the_hours_readable` now cover the quarantine. Checked, not instances: D4's
+    peak holder (no holder either way); `query top`, which counts the "tick(s) with process data" it read.
+
+### BC-3402 A skipped element passed over the step that drains the state carried to it
+
+- **Class**: a replay in time order carries values to the elements that use them and drains them in the step that
+  handles an element. An element skipped with `continue` before that step leaves the values carried, so a run of skipped
+  elements holds all of them, past the stated bound.
+- **Seen in**: item 513 (3d570c06) review (513-robustness-2), 2026-12-20. `recompute::InputStream::next` left out the
+  seconds of a process block that does not decode before feeding the slow-group samples to the mapper. Over the block,
+  the stream held every slow sample: 140 values of one 10 s series over F10d's 04:00 block, 2800 for 20 series. The
+  module's stated bound is one slice.
+- **Search**: `rg -n "first_entry\(\)|pop_first\(\)|pop_front\(\)" crates/*/src` for buffers drained inside a loop; for
+  each, check whether a `continue` or an early `return` before the drain skips it.
+- **Prevention**: drain the values carried up to an element before deciding to skip it, when the drain does not depend
+  on the element being used (the mapper's slow window keeps `SLOW_KEPT` values per series either way).
+- **Regression test**: perfy-collector
+  `recompute::tests::the_slow_samples_held_over_a_block_that_is_not_read_stay_within_a_slice`.
+- **Instances**:
+  - item 513 (3d570c06), 2026-12-20: `recompute::InputStream::next` (fixed). Checked, not instances: `analytics`
+    `Worker::snapshot`/`facts_at` (bounded by `PENDING_FACTS_MAX`), `replay::record` `release` (bounded by
+    `MAX_PENDING`), `label_feed` (an unlabelled run ends after `RUN_END_SECONDS`).
+
+### BC-3403 A run kept as its first and last members, tested for membership by its range
+
+- **Class**: a summary of a set of times keeps the first member, the last member and a count, and a lookup tests a time
+  against `first..=last`. A time in a hole of the set (a second the store does not hold) is then taken as a member.
+- **Seen in**: item 513 (3d570c06) review (513-correctness-2), 2026-12-20. `timeline::render_explain` answered "was not
+  read" for a second with no stored data lying between two left-out seconds of a process block that does not decode,
+  because `recompute::NotRead` keeps only `first`, `last` and a count. The window showed it as a failure of the service
+  instead of expired raw data.
+- **Search**: `rg -n "\.first <= [a-z_]+ && [a-z_]+ <= [a-z_]+\.last" crates`, and range tests over runs
+  (`from <= t && t < to`); for each, check whether the run can have holes.
+- **Prevention**: a lookup by member uses the members (`Stored::left_out`, kept only for Explain's range) or runs cut at
+  holes (`timeline::second_runs` cuts at a missing second).
+- **Regression test**: perfy-collector `timeline::tests::a_gap_inside_a_block_that_was_not_read_has_no_stored_data`.
+- **Instances**:
+  - item 513 (3d570c06), 2026-12-20: `timeline::render_explain` over `NotRead` (fixed). Checked, not instances: the
+    window's gap lookups (`history` chart, cpu, legend, power), where a gap is one span; `timeline::run_at`, since
+    per-second runs are cut at a missing second and a run merged over the cap covers its gaps by design.
+
+### BC-3404 A per-second join that skips only an unknown series, or drops the whole second for a series feeding one part
+
+- **Class**: a reader combines several series per second (holders by rank, their local and non-local bytes, the tags)
+  and skips or zeroes only the value it lacks. When that value is unknown (a block that does not decode) rather than
+  absent, the second's result comes from a partial set: another holder becomes the best, a missing non-local reads as
+  0 bytes, a missing tag as no tag. The opposite fix is also wrong: leaving the whole second out for an unknown series
+  that feeds only one part of the result loses the parts the other series decide.
+- **Seen in**: item 514 (b340bdfb), 2026-12-20:
+  - `workload_cmd::ai_placement_read_with` took the best AI holder of a second among the ranks that had a local value,
+    so another AI holder's memory could enter the peak and the offload medians.
+  - `proc_gpu_peak` read an undecodable non-local series as 0 bytes, understating the game's candidate.
+  - `GameFold::day` read an undecodable tags block as no tag, so the E-core and GPU power counts lost those seconds.
+  - item 514 review (514-robustness-5): the first fix marked the unknown seconds of `label.tags` in the AI placement's
+    holder slots. A tags block alone therefore left the day's AI seconds out whole, including the peak, the AI process
+    and so the VRAM history's AI session, none of which the tags decide.
+- **Search**: per-second joins in `crates/perfy-collector/src/{workload_cmd,advice_cmd,advice_cpu}.rs` (slot buffers,
+  `value_at`, `latest_at`; `rg -n "unwrap_or\(0\.0\)|map_or\(0,|is_finite\(\)"`), and each `UnreadSlots` a reader fills.
+  For each joined series, ask whether its missing value can be unknown rather than absent, and which parts of the result
+  it feeds.
+- **Prevention**: mark the unknown seconds of every series a second joins, with one `UnreadSlots` per part they feed
+  (`advice_reads::UnreadSlots`, `DaySeries::unread`). Leave out what each series feeds before any series is combined:
+  - the whole second (or fail the read) when the series decides the second's selection, as the holders do;
+  - only its own part otherwise: the tags feed only the offload medians (`AiPlacementRead::offload_not_read`).
+  - A missing value at a known second keeps its meaning (absent).
+- **Regression test**: `perfy-collector` `advice_reads_tests`, default tier:
+  - `the_ai_placement_leaves_out_the_seconds_of_a_holder_block_that_does_not_decode` and
+    `the_game_vram_leaves_out_the_seconds_of_a_holder_block_that_does_not_decode`: each single spoiled holder series
+    reads as all of them spoiled.
+  - `the_ai_placement_leaves_a_tags_block_that_does_not_decode_out_of_the_offload_only`: peaks and processes as intact,
+    offload medians as all spoiled.
+  - `a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_its_seconds_out_of_the_headroom`.
+- **Instances**:
+  - item 514 (b340bdfb), 2026-12-20: the AI placement, the game VRAM and the GAME seconds (fixed); the AI placement's
+    tags (fixed by the item's review).
+  - Checked and left: the X3D placement (a second needs every logical processor's flag); the headroom (a second needs
+    its three label values); the cross scan (whole hours).
+
+### BC-3405 A differential test that passes when both sides return the same error
+
+- **Class**: a test compares two implementations (one pass against two reads, kept blocks against plain reads) by their
+  whole results, `Result`s included, and never asserts which variant they hold. When its fixture makes both sides fail
+  with the same error, for example after a later change turned one of the fixture's inputs into a read error, the test
+  compares two error strings and no longer checks the values it was written for.
+- **Seen in**: item 514 (b340bdfb) review (514-correctness-4), 2026-12-20: item 504's
+  `advice_reads_tests::the_one_pass_of_headroom_and_game_seconds_equals_the_two_reads` built its stores with the second
+  day's `label.tags` chunk spoiled. Since item 514 that chunk is a read error of the GAME seconds, so the one pass and
+  `game_seconds_alone` both returned the same `Err`, and nothing compared the GAME fold's use of the shared day buffers.
+- **Search**: the differential tests of the readers (`rg -n 'format!\("\{.*:\?\}"\) ==' crates --glob '*tests*'`, and
+  each `check(` property test that compares two readers). Does each side hold the values the test is about (`Ok`, a
+  non-empty list), asserted before the comparison?
+- **Prevention**: assert the variant and some content of one side (`one.1.is_ok()`, `!one.0.1.is_empty()`) before
+  comparing, and build the fixture so that the compared reads succeed. A change that turns a fixture input into an error
+  then fails the test instead of emptying it.
+- **Regression test**: `perfy-collector`
+  `advice_reads_tests::the_one_pass_of_headroom_and_game_seconds_equals_the_two_reads` (fails on the store with the
+  `label.tags` chunk spoiled); default tier.
+- **Instances**:
+  - item 514 (b340bdfb) review, 2026-12-20: the one-pass test (fixed: its stores spoil only a GPU holder's chunk, and
+    the GAME seconds must read).
+  - Checked: the cross-scan and slice-reader differential tests of the same file assert their results' content
+    (`CrossDay`, each reader's struct name), and the bound test compares `Ok` values.
+
+### BC-3407 A result's age counted from the end of a computation that spanned a sleep
+
+- **Class**: a computed result is stamped with the clock's time at the end of its computation and aged from that stamp
+  (its fallback, the window in which it answers as current), while its content is as of the computation's start. A sleep
+  of the PC during the computation, which `Instant` counts, then makes a result as old as the sleep count as new from
+  the resume.
+- **Seen in**: item 502 (27471599) review, 2026-12-21: once the Advice worker's deadline counted awake time, an
+  evaluation across a 10-hour sleep ended done, and `Kept::ended(shared.now(), ...)`
+  (`crates/perfy-collector/src/ipc/advice_bg.rs`) made its result, as of before the sleep, current for the fallback's
+  hour. Measured on the schedule's state machine (`Kept`): 30 requests from +10 s to +3490 s after the resume got that
+  result, 600 to 658 minutes old, before the next evaluation at +3603 s. The Advice page read "computed 10 h ago" with
+  its old-answer dot.
+- **Search**: `rg -n "fresh_at|computed_at|last_end|ended\(|adopted\(" crates`, and the fields set to `Instant::now()`
+  (or a `now` read) after a computation and later compared with a period (a fallback, a time to live, a "recent"
+  window): for each, whether the stamp is the end on a clock that counts a sleep while the content is as of the start.
+- **Prevention**: the age counts from the time the content is as of, or from the end in awake time
+  (`advice_bg::AwakeCount::end`: the start plus the awake time counted look by look); a test moves the injected clock
+  during the computation.
+- **Regression test**: `perfy-collector`
+  `ipc::advice_bg::tests::a_result_evaluated_across_a_sleep_is_evaluated_again_at_the_first_request` (fails with the end
+  on the clock: the first request after the resume got the result from before the sleep), default tier.
+- **Instances**:
+  - item 502 (27471599), 2026-12-21: the Advice worker's kept result (`Kept::ended`), the advice as of now that becomes
+    it (`Kept::adopted`) and the live slot's 10 s answer window (`Timed::ended` of `Run::Live`): fixed, from the end in
+    awake time. The schedule's gaps and back-off count from that end too, so the evaluation the first request starts
+    after the resume is not held by the minimum gap.
+  - Checked and left: the answer for a given time keeps the end on the clock (a sleep does not age an answer as of a
+    past time; its slot holds it 10 s for the reader that waits); the stored-sample totals
+    (`ipc::handlers::StoredTotals`) are stamped with the request's time at the scan's start; `LastNames` keeps no age;
+    the agent hub's stamps (refresh rates, display, input idle) are readings received at that time, not computations.
+
+### BC-3410 Work that every element of a loop shares, done again for each element
+
+- **Class**: a check loops over a set that grows with the hardware (the GPUs, the memory modules, the candidates) and
+  calls, for each element, a function that builds from the whole history what all elements share (the device lists and
+  their pairing at each change time), then keeps the element's part: the run time is the history's work times the set's
+  size.
+- **Seen in**: N4-DSR-D-02 of the delta review D (2026-11-01), item 100 (2026-12-21, 420a86a9): D3 called
+  `advice::devices::Family::changes_of(i, "resizable_bar")` for each discrete GPU, and each call built and paired the
+  GPU lists just before and just after every change of any GPU's Resizable BAR state: 17.6 to 21.5 s in a release build
+  (19.4 to 37.1 s in the test profile, by the PC's load) at the store's cap of 50 000 change events with 16 discrete
+  GPUs of one model (overhead.md §8.8).
+- **Search**: in `perfy-analyze` `advice/` (`devices.rs`, `watch.rs`, `rules.rs`, `cpu_rules.rs`, `slots.rs`,
+  `value.rs`, `workload_rules.rs`), the loops over devices or candidates (`for i in &`, `inv.indices(`) whose body calls
+  a function that reads the whole change history or builds device lists (`Family::new`, `devices(When::`, `pairs(`,
+  `value_before(`); in the collector's `advice_cmd.rs` and `workload_cmd.rs`, the loops over devices whose body reads
+  the store (`view.`) for data that is not the device's own.
+- **Prevention**: what the elements share is computed once, before the loop, for all of them, and the loop reads each
+  element's part (`Family::changes_by_device`).
+- **Regression test**: `advice::watch::tests::slow_bench_d3_and_the_stability_watch_at_the_event_cap` (slow tier: the
+  fastest of three runs of each check under 2 s, and each GPU's cited change by key, time and values; on the base D3's
+  fastest run took 17.6 to 29.3 s); the results stay those of the former reading:
+  `advice::devices::tests::each_device_s_own_changes_are_the_reference_s_on_random_histories` (default tier).
+- **Instances**:
+  - item 100 (N4-DSR-D-02), 2026-12-21 (420a86a9): D3's change evidence (`rules::d3`), fixed.
+  - Checked and left: the other per-device loops of the advice rules (`cpu_rules.rs` D12 and the memory total,
+    `rules::primary_gpu_device`, `slots.rs`, `value.rs`, `workload_rules.rs` `gpu_named` and the D2 speed loop) read the
+    snapshot keys of their own device; the collector's per-GPU loops (`advice_cmd.rs` VRAM peaks, `workload_cmd.rs` GPU
+    memory and placement) read each GPU's own series; `watch::post_bios` builds its lists at one time and pairs them
+    once; `perfy_model::change::tiers` runs once over all events.
+
+### BC-3411 A whole state built again at each step of a walk over a history
+
+- **Class**: a walk over the times of a history builds at each time a whole derived state (the lists of every device
+  just before and just after it), although the events of a time change only the parts they touch: the run time is the
+  times walked times the whole state, and a value that flaps makes many times.
+- **Seen in**: N4-DSR-D-02 of the delta review D (2026-11-01), item 100 (2026-12-21, 420a86a9): the D2 stability watch
+  built the module lists of each time with a slot label change anew, every key of every module found through a formatted
+  key and a search among all the family's keys: 2.9 to 3.7 s in a release build (3.2 to 5.6 s in the test profile) at
+  the cap of 50 000 change events with 16 modules whose slot label is not read in one snapshot of two. D3's walk per GPU
+  (BC-3410) built its lists the same way.
+- **Search**: the walks over change times in `perfy-analyze` (`for t in`, the callers of `Family::newest_first`,
+  formerly `times_newest_first`) and over days or blocks in the collector's Advice readers, for a builder of a whole
+  state called once per step (`devices(When::`, a full re-read per step).
+- **Prevention**: a step's state is built from the previous step's, again only for the parts with an event in between
+  (`Family::newest_first`), and a part that cannot change the result at a step is not looked at (the watch's module that
+  kept its index, at a time without a change that starts the watch).
+- **Regression test**: `advice::watch::tests::slow_bench_d3_and_the_stability_watch_at_the_event_cap` (slow tier; on the
+  base the watch's fastest run took 2.9 to 5.3 s, under 2 s required); the results stay those of the former reading:
+  `advice::devices::tests::the_family_reads_what_the_reference_reads_on_random_histories` and
+  `advice::watch::tests::the_watch_starts_where_the_reference_starts_it_on_random_histories` (default tier).
+- **Instances**:
+  - item 100 (N4-DSR-D-02), 2026-12-21 (420a86a9): the stability watch (`watch::watch_start`) and D3
+    (`Family::changes_by_device`), fixed.
+  - Checked and left: `watch::x3d_history` walks the D5 keys once, keeping the last value known per key;
+    `watch::post_bios` reads one time; the window's grouping of change events (`glossary::identity_rows`) works within
+    one second.
+
+### BC-3412 A test that asserts what its whole property campaign gathered, which one replayed case cannot gather
+
+- **Class**: a property test counts over its cases what the campaign covered (each kind of input came up, a total of
+  seconds or rows reached) and asserts it after `perfy_testkit::check` returns. With `PERFY_TEST_CASE` set, `check` runs
+  one case, which cannot gather it: the replay that a failing property prints fails at that assertion, also once the
+  property holds again, and so does every such test of a run that sets the variable to replay another property. The gate
+  refuses the variable, so only replays by hand meet it.
+- **Seen in**: the review of item 100 (2026-12-21, 100-correctness-1), before the item's commit 420a86a9: the new
+  `advice::watch::tests::the_watch_starts_where_the_reference_starts_it_on_random_histories` asserted after its campaign
+  that both kinds of watch start came up; `PERFY_TEST_CASE=7` failed with "moved 0, own 0" although the case held. A
+  scan found eight older tests of the same form, which all failed on the replay of case 0 (case 7 for the perfy-analyze
+  one).
+- **Search**: the calls `check("<name>", <cases>, |rng, case| ...)` (also `perfy_testkit::prop::check`) followed in
+  their test function by an assertion on state the cases gathered (`let mut seen`, `used`, counters, `Cell`s); run each
+  such test with `PERFY_TEST_CASE=0`. A local function or closure named `check` (perfy-win `oscheck.rs`, `exposure.rs`,
+  perfy `tests/ui_now_pass.rs`) is not the runner.
+- **Prevention**: such an assertion is made only when `perfy_testkit::prop::whole_campaigns()` holds (testing.md, "Seeds
+  and scale"); the runner's own tests run an explicit whole campaign (`Campaign::WHOLE`), whatever the environment.
+- **Regression test**: perfy-testkit `prop::tests::a_replayed_case_runs_alone_with_the_inputs_of_its_campaign` (default
+  tier) holds the replay that the guard relies on. No test finds a new instance: the gate refuses `PERFY_TEST_CASE`; the
+  search above does.
+- **Instances**:
+  - item 100, 2026-12-21, fixed (3a4beef8; the new watch test guarded before its commit, 420a86a9): perfy-analyze
+    `advice::watch::tests::the_watch_starts_where_the_reference_starts_it_on_random_histories` and `tests/properties.rs`
+    `pinned_spin_runs_with_wild_single_fields_never_panic`; perfy-collect `tests/presentmon_csv.rs`
+    `the_campaign_produces_accepted_and_dropped_rows`; perfy-collector
+    `advice_cmd::tests::the_memory_read_day_by_day_equals_the_read_of_the_window` and
+    `workload_cmd::tests::the_headroom_read_day_by_day_equals_the_read_of_the_window`; perfy-store
+    `pcol::tests::shaped_and_spiky_sequences_round_trip`; perfy-testkit
+    `prop::tests::values_in_ranges_draw_every_kind_of_value`, `runs_every_case_with_independent_seeds` and
+    `failure_reports_replay_information`.
+  - item 330 (89b44d12, 2026-12-20), found when the search ran again at the integration of 2026-12-21: perfy-store
+    `inventory::tests::snapshot_decoding_never_panics_on_arbitrary_bytes` asserted after its campaign of 100 000 cases
+    that more than 30 000 reached the items' decoder, and failed with "1 reached the items" when one case was replayed
+    (fixed in 916246ff with the same guard).
+  - Checked and left: perfy-store `rollup_tests.rs` `histograms_merge_like_the_union_of_samples` asserts after its
+    campaign on a fixed histogram, not on what the cases gathered.
