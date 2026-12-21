@@ -300,7 +300,8 @@ Rules per tier:
   `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (DEC-77). Dev-dependencies need cargo-vet
   `safe-to-run`; build scripts and proc-macros need `safe-to-deploy` (AGENTS.md §7).
 - **Seeds and scale**: `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays one failing case (outside the gate,
-  which refuses them);
+  which refuses them); the runner prints that line for a property that returns an error and for one that panics, in
+  its generator or in an assertion (BC-3429);
   `PERFY_TEST_CASES_SCALE=<n>` multiplies every case count (the `slow` campaigns use it to reach ≥ 10^6 cases per
   parser). There is no shrinking: generators bias towards small and edge values instead, and the failure message
   prints the input. A test that asserts what its whole campaign gathered (each kind of input came up, a total

@@ -2,8 +2,9 @@
 //!
 //! `check("name", cases, |rng, case| ...)` runs the property for `cases` generated inputs. The base seed
 //! is derived from the property name (stable across runs) unless `PERFY_TEST_SEED` overrides it;
-//! `PERFY_TEST_CASES_SCALE` multiplies the case count (slow campaigns). A failure panics with the seed and the
-//! case index, and `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays that single case. A test that asserts what
+//! `PERFY_TEST_CASES_SCALE` multiplies the case count (slow campaigns). A failure, an error the property returns or a
+//! panic in it or in its generator, panics with the seed and the case index, and
+//! `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays that single case. A test that asserts what
 //! its whole campaign gathered (each kind of input came up, a total reached) asserts it only when [`whole_campaigns`]
 //! holds: one replayed case cannot gather it (BC-3412).
 
@@ -74,7 +75,9 @@ pub fn whole_campaigns() -> bool {
     Campaign::from_env().case.is_none()
 }
 
-/// [`check`] for the campaign given.
+/// [`check`] for the campaign given. A case fails when the property returns an error or panics (an assertion, an
+/// `expect`, a generator's `Rng::below(0)`): either way the panic names the case and its replay line (BC-3429; a
+/// panic used to unwind through the loop without them).
 fn run<F>(name: &str, cases: u64, campaign: Campaign, mut property: F)
 where
     F: FnMut(&mut Rng, u64) -> Result<(), String>,
@@ -87,13 +90,28 @@ where
     };
     for case in range {
         let mut rng = Rng::new(case_seed(base, case));
-        if let Err(message) = property(&mut rng, case) {
-            panic!(
-                "property {name:?} failed at case {case}: {message}\n\
-                 replay: PERFY_TEST_SEED={base} PERFY_TEST_CASE={case}"
-            );
-        }
+        // The campaign stops at the first failure, so nothing the property holds is used after its panic.
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| property(&mut rng, case)));
+        let message = match outcome {
+            Ok(Ok(())) => continue,
+            Ok(Err(message)) => message,
+            Err(payload) => format!("it panicked: {}", panic_text(payload.as_ref())),
+        };
+        panic!(
+            "property {name:?} failed at case {case}: {message}\n\
+             replay: PERFY_TEST_SEED={base} PERFY_TEST_CASE={case}"
+        );
     }
+}
+
+/// The message of a panic's payload: the text of `panic!` and `assert!` (a `&str` or a `String`).
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic without a text message")
 }
 
 /// The values a judgement of values by their ranges meets at its edges or never expects: 0 and -0, a NaN, the
@@ -215,6 +233,44 @@ mod tests {
         assert!(message.contains("case 2"), "{message}");
         assert!(message.contains("PERFY_TEST_SEED="), "{message}");
         assert!(message.contains("boom"), "{message}");
+    }
+
+    /// BC-3429: a property that panics, in its generator (`Rng::below(0)`, a `&str` message) or in an assertion (a
+    /// formatted `String` message), fails with its case, the replay line and the panic's message, as one that returns
+    /// an error. Before, the panic left the campaign with neither the case nor the replay line.
+    #[test]
+    fn a_panic_in_the_property_reports_replay_information() {
+        let messages: Vec<String> = [false, true]
+            .into_iter()
+            .map(|formatted| {
+                let caught = std::panic::catch_unwind(|| {
+                    run("panics", 4, Campaign::WHOLE, |rng, case| {
+                        if case == 2 && formatted {
+                            panic!("the value {case} broke the property");
+                        } else if case == 2 {
+                            rng.below(0);
+                        }
+                        Ok(())
+                    })
+                });
+                *caught
+                    .expect_err("the property panics")
+                    .downcast::<String>()
+                    .expect("panic payload is a String")
+            })
+            .collect();
+        let missing: Vec<&String> = messages
+            .iter()
+            .zip(["below(0)", "the value 2 broke the property"])
+            .filter(|(m, text)| {
+                !(m.contains("failed at case 2")
+                    && m.contains("PERFY_TEST_CASE=2")
+                    && m.contains("PERFY_TEST_SEED=")
+                    && m.contains(text))
+            })
+            .map(|(m, _)| m)
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]
