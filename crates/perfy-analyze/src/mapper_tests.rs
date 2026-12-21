@@ -1154,10 +1154,18 @@ fn intel_package_series_reach_the_msr_signals() {
             pl1_time_s: Some(56.0),
         })
     );
+    // N3C-F10, item 116: Explain names neither limit source on an Intel machine whose IntelMSR reads give values.
+    let intel = m.layout().inventory(&MachineFacts::from_items(&[Item::new(
+        "cpu.vendor",
+        "GenuineIntel",
+    )
+    .expect("item")]));
     assert!(
-        !i.unavailable
+        !crate::explain::missing_sources(&i.unavailable, &intel)
             .iter()
-            .any(|(s, _)| *s == Source::RyzenMasterSdk)
+            .any(|(s, _)| matches!(s, Source::RyzenMasterSdk | Source::IntelMsr)),
+        "{:?}",
+        i.unavailable
     );
     let bad = m.second(
         Timestamp::from_secs(2),
@@ -1589,27 +1597,56 @@ fn agent_session_and_gpu_values_reach_the_classifier_input() {
     assert_eq!(none.session, SessionSignals::default());
 }
 
+/// AMD's GPU library entry of Explain's missing sources on a PC with the GPU `gpu`, whose agent session series give
+/// `session` at second 1.
+fn adlx_missing(gpu: &str, session: (Option<f64>, SampleFlags)) -> Option<(Source, Missing)> {
+    let keys = vec![
+        key("session.display.refresh", EntityKey::system()),
+        key("gpu.util", EntityKey::gpu(gpu).expect("a GPU")),
+    ];
+    Mapper::new(layout(&keys))
+        .map_flagged(
+            Timestamp::from_secs(1),
+            &[(SeriesId(0), session.0, session.1)],
+        )
+        .with(None)
+        .unavailable
+        .into_iter()
+        .find(|(s, _)| *s == Source::Adlx)
+}
+
 /// Item 467 (review 447, B2-05): AMD's GPU library is missing only where an AMD GPU is: on an Intel-only PC with the
 /// agent running, Explain named it missing "(the Perfy agent is not running in this session)"; with an AMD GPU and
 /// the agent running, the library is what is missing, not the agent.
 #[test]
 fn adlx_is_missing_only_on_a_pc_with_an_amd_gpu() {
-    let session = key("session.display.refresh", EntityKey::system());
-    let missing = |gpu: &str| {
-        let keys = vec![
-            session.clone(),
-            key("gpu.util", EntityKey::gpu(gpu).expect("a GPU")),
-        ];
-        Mapper::new(layout(&keys))
-            .second(Timestamp::from_secs(1), &[], None)
-            .unavailable
-            .into_iter()
-            .find(|(s, _)| *s == Source::Adlx)
-    };
-    assert_eq!(missing(r"PCI\VEN_8086&DEV_A780\3&1&0&0"), None);
+    let running = (Some(60.0), SampleFlags::NONE);
     assert_eq!(
-        missing(r"PCI\VEN_1002&DEV_7550\4&1&0&0"),
-        Some((Source::Adlx, ReasonCode::NotPresent))
+        (
+            adlx_missing(r"PCI\VEN_8086&DEV_A780\3&1&0&0", running),
+            adlx_missing(r"PCI\VEN_1002&DEV_7550\4&1&0&0", running)
+        ),
+        (
+            None,
+            Some((Source::Adlx, Missing::Unavailable(ReasonCode::NotPresent)))
+        )
+    );
+}
+
+/// Item 116 (BC-3419): the collector describes the agent's session series from its start, an agent in the session or
+/// not, and writes them SOURCE_ERROR without one. AMD's GPU library, which only the agent reads, was named "not
+/// present" there, as if the agent ran; it is named for the agent that is not running.
+#[test]
+fn adlx_is_missing_for_the_agent_when_no_agent_runs() {
+    assert_eq!(
+        adlx_missing(
+            r"PCI\VEN_1002&DEV_7550\4&1&0&0",
+            (None, SampleFlags::SOURCE_ERROR)
+        ),
+        Some((
+            Source::Adlx,
+            Missing::Unavailable(ReasonCode::NoAgentInSession)
+        ))
     );
 }
 
@@ -1617,13 +1654,523 @@ fn adlx_is_missing_only_on_a_pc_with_an_amd_gpu() {
 fn without_agent_series_the_agent_and_adlx_are_listed_as_unavailable() {
     let keys = vec![key("cpu.queue.ready", EntityKey::system())];
     let i = Mapper::new(layout(&keys)).second(Timestamp::from_secs(1), &[], None);
+    assert!(i.unavailable.contains(&(
+        Source::Agent,
+        Missing::Unavailable(ReasonCode::NoAgentInSession)
+    )));
+    assert!(i.unavailable.contains(&(
+        Source::Adlx,
+        Missing::Unavailable(ReasonCode::NoAgentInSession)
+    )));
+}
+
+/// The series of `metric` on `entity` written by `source` (a catalogue row).
+fn key_from(metric: &str, entity: EntityKey, source: &str) -> SeriesKey {
     assert!(
-        i.unavailable
-            .contains(&(Source::Agent, ReasonCode::NoAgentInSession))
+        metrics::spec(metric, source).is_some(),
+        "{metric} from {source}"
     );
-    assert!(
-        i.unavailable
-            .contains(&(Source::Adlx, ReasonCode::NoAgentInSession))
+    SeriesKey {
+        metric: MetricName::new(metric).expect("name"),
+        entity,
+        source: SourceName::new(source).expect("source"),
+    }
+}
+
+/// The sources a second names from their samples (item 116): those with series that gave no usable value.
+fn named(i: &SecondInput) -> Vec<(Source, Missing)> {
+    i.unavailable
+        .iter()
+        .copied()
+        .filter(|(_, m)| matches!(m, Missing::NoReading(_)))
+        .collect()
+}
+
+/// Seconds `from..=to` of `samples` (series id, value, flags) through `m`; the input of the last one.
+fn seconds(
+    m: &mut Mapper,
+    from: i64,
+    to: i64,
+    samples: &[(SeriesId, Option<f64>, SampleFlags)],
+) -> SecondInput {
+    let mut last = SecondInput::empty(Timestamp::from_secs(from));
+    for s in from..=to {
+        last = m.map_flagged(Timestamp::from_secs(s), samples).with(None);
+    }
+    last
+}
+
+/// Item 116 (BC-3419): PawnIO switched off writes SOURCE_ERROR every second for its Tctl while the Ryzen Master SDK
+/// reads it. The source was counted present from its series, and Explain said "missing sources: none"; it is named
+/// with what its samples carried, and the SDK, which gives a value, is not.
+#[test]
+fn a_source_that_sends_only_errors_is_missing_with_its_state() {
+    let pkg = EntityKey::cpu_package(0);
+    let keys = vec![
+        key_from("cpu.tctl", pkg.clone(), "rmsdk"),
+        key_from("cpu.tctl", pkg, "pawnio"),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let i = seconds(
+        &mut m,
+        1,
+        10,
+        &[
+            (SeriesId(0), Some(61.5), SampleFlags::NONE),
+            (SeriesId(1), None, SampleFlags::SOURCE_ERROR),
+        ],
+    );
+    assert_eq!(
+        named(&i),
+        [(
+            Source::AmdSmn,
+            Missing::NoReading(SampleFlags::SOURCE_ERROR)
+        )]
+    );
+}
+
+/// The CPU's limit sources Explain names on a machine of `vendor` for second `i` (`explain::missing_sources`).
+fn limit_sources(m: &Mapper, i: &SecondInput, vendor: &str) -> Vec<(Source, Missing)> {
+    let facts = MachineFacts::from_items(&[Item::new("cpu.vendor", vendor).expect("item")]);
+    crate::explain::missing_sources(&i.unavailable, &m.layout().inventory(&facts))
+        .into_iter()
+        .filter(|(s, _)| matches!(s, Source::RyzenMasterSdk | Source::IntelMsr))
+        .collect()
+}
+
+/// Item 116 (BC-3419, N3C-F10): wherever the broker service is installed, running or not, the Ryzen Master SDK's
+/// series exist on any CPU (its provider writes SOURCE_ERROR every second without the SDK or without a running broker),
+/// and the IntelMSR reads have no series: this build's broker does not pin their module. Explain named no limit source
+/// there: the SDK's series counted as present. An Intel machine misses the IntelMSR reads, which this build does not
+/// include, with or without the broker's series (116-correctness-1: "not present", the broker taken as running from
+/// the SDK's series); an AMD machine misses the SDK, with its samples' state, or not running without the broker.
+#[test]
+fn each_cpu_misses_the_limit_source_of_its_vendor() {
+    let pkg = EntityKey::cpu_package(0);
+    let keys = vec![
+        key_from("cpu.tctl", pkg.clone(), "rmsdk"),
+        key_from("cpu.ppt", pkg, "rmsdk"),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let broker = seconds(
+        &mut m,
+        1,
+        5,
+        &[
+            (SeriesId(0), None, SampleFlags::SOURCE_ERROR),
+            (SeriesId(1), None, SampleFlags::SOURCE_ERROR),
+        ],
+    );
+    let none = Mapper::new(layout(&[key("cpu.queue.ready", EntityKey::system())]));
+    let no_broker = none.clone().map(Timestamp::from_secs(1), &[]).with(None);
+    let not_in_this_build = Missing::Unavailable(ReasonCode::BuiltWithoutFeature);
+    assert_eq!(
+        (
+            limit_sources(&m, &broker, "GenuineIntel"),
+            limit_sources(&m, &broker, "AuthenticAMD"),
+            limit_sources(&none, &no_broker, "GenuineIntel"),
+            limit_sources(&none, &no_broker, "AuthenticAMD"),
+        ),
+        (
+            vec![(Source::IntelMsr, not_in_this_build)],
+            vec![(
+                Source::RyzenMasterSdk,
+                Missing::NoReading(SampleFlags::SOURCE_ERROR)
+            )],
+            vec![(Source::IntelMsr, not_in_this_build)],
+            vec![(
+                Source::RyzenMasterSdk,
+                Missing::Unavailable(ReasonCode::BrokerNotRunning)
+            )],
+        )
+    );
+}
+
+/// Item 116 (116-correctness-1): the reason of a CPU limit source without series in a build whose broker pins PawnIO's
+/// IntelMSR module. Without any series of the broker's sources the service is not installed: "not running". With them
+/// a stopped broker and one that runs without the source store the same SOURCE_ERROR samples of the SDK, so the reason
+/// says only that nothing of it is stored, never "not present". A build without the pin names the IntelMSR reads as
+/// not part of it, whatever the broker's series.
+#[test]
+fn a_limit_source_without_series_gets_no_reason_the_stored_data_cannot_tell() {
+    let reasons: Vec<Missing> = [
+        (Source::IntelMsr, true, false),
+        (Source::IntelMsr, true, true),
+        (Source::RyzenMasterSdk, true, false),
+        (Source::RyzenMasterSdk, false, true),
+        (Source::IntelMsr, false, true),
+    ]
+    .into_iter()
+    .map(|(source, pinned, broker)| absent_limit_source(source, pinned, broker))
+    .collect();
+    assert_eq!(
+        reasons,
+        [
+            Missing::Unavailable(ReasonCode::BrokerNotRunning),
+            Missing::NotStored,
+            Missing::Unavailable(ReasonCode::BrokerNotRunning),
+            Missing::NotStored,
+            Missing::Unavailable(ReasonCode::BuiltWithoutFeature),
+        ]
+    );
+}
+
+/// Item 116: a source whose samples are all STALE (the agent's reports stopped) is named stale.
+#[test]
+fn a_stale_source_is_missing_as_stale() {
+    let keys = vec![
+        key("session.interactive", EntityKey::system()),
+        key("cpu.queue.ready", EntityKey::system()),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let i = seconds(
+        &mut m,
+        1,
+        10,
+        &[
+            (SeriesId(0), None, SampleFlags::STALE),
+            (SeriesId(1), Some(2.0), SampleFlags::NONE),
+        ],
+    );
+    assert_eq!(
+        named(&i),
+        [(Source::Agent, Missing::NoReading(SampleFlags::STALE))]
+    );
+}
+
+/// Item 116: a healthy source is not named, also at a second whose sample is an error: one of its samples over the
+/// window had a usable value.
+#[test]
+fn a_source_with_a_reading_in_the_window_is_not_missing() {
+    let keys = vec![key_from("cpu.tctl", EntityKey::cpu_package(0), "pawnio")];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        1,
+        9,
+        &[(SeriesId(0), Some(55.0), SampleFlags::NONE)],
+    );
+    let i = seconds(
+        &mut m,
+        10,
+        10,
+        &[(SeriesId(0), None, SampleFlags::SOURCE_ERROR)],
+    );
+    assert_eq!(named(&i), Vec::new());
+}
+
+/// Item 116: the window is [`SOURCE_WINDOW_US`] (Explain's 300 s): a reading 300 s before the second still counts, one
+/// 301 s before does not.
+#[test]
+fn a_source_is_missing_once_its_last_reading_is_older_than_the_window() {
+    let keys = vec![key_from("cpu.tctl", EntityKey::cpu_package(0), "pawnio")];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        0,
+        0,
+        &[(SeriesId(0), Some(55.0), SampleFlags::NONE)],
+    );
+    let error = [(SeriesId(0), None, SampleFlags::SOURCE_ERROR)];
+    let at_300 = seconds(&mut m, 1, 300, &error);
+    let at_301 = seconds(&mut m, 301, 301, &error);
+    assert_eq!(
+        (named(&at_300).len(), named(&at_301).len()),
+        (0, 1),
+        "{:?}",
+        named(&at_301)
+    );
+}
+
+/// Item 116: the state is every fault the source's samples carried over the window (here an error, then stale samples:
+/// the helper failed, then stopped sending).
+#[test]
+fn the_state_names_every_fault_of_the_window() {
+    let keys = vec![key("session.interactive", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        1,
+        1,
+        &[(SeriesId(0), None, SampleFlags::SOURCE_ERROR)],
+    );
+    let i = seconds(&mut m, 2, 5, &[(SeriesId(0), None, SampleFlags::STALE)]);
+    assert_eq!(
+        named(&i),
+        [(
+            Source::Agent,
+            Missing::NoReading(SampleFlags::SOURCE_ERROR.with(SampleFlags::STALE))
+        )]
+    );
+}
+
+/// Item 116, DEC-125: a value flagged IMPLAUSIBLE is not used, and a source with only such values is named with that
+/// flag.
+#[test]
+fn a_source_with_only_implausible_values_is_missing() {
+    let keys = vec![key("cpu.queue.ready", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    let i = seconds(
+        &mut m,
+        1,
+        3,
+        &[(SeriesId(0), Some(4.0), SampleFlags::IMPLAUSIBLE)],
+    );
+    assert_eq!(
+        (i.cpu.ready_threads, named(&i)),
+        (
+            None,
+            vec![(
+                Source::ProcessSnapshot,
+                Missing::NoReading(SampleFlags::IMPLAUSIBLE)
+            )]
+        )
+    );
+}
+
+/// Item 116: a source is named only from its samples' flags. Series without any sample (PresentMon without a target,
+/// a carried reading) name nothing, and neither do samples whose flags are not given ([`Mapper::map`]).
+#[test]
+fn a_source_without_flagged_samples_is_not_named() {
+    let keys = vec![
+        key("frame.fps", EntityKey::system()),
+        key("session.interactive", EntityKey::system()),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let mut last = SecondInput::empty(Timestamp::from_secs(0));
+    for s in 1..=10 {
+        last = m
+            .map(Timestamp::from_secs(s), &[(SeriesId(1), None)])
+            .with(None);
+    }
+    assert_eq!(named(&last), Vec::new());
+}
+
+/// Item 116: a slower group's sample counts at the seconds it is used: NVMe health with only errors over the window is
+/// named, and one value among them keeps it present.
+#[test]
+fn a_slow_source_with_only_errors_is_missing() {
+    let keys = vec![key("disk.temp", synth::disk_entities()[0].clone())];
+    let period = 30 * SECOND_US;
+    let read = |m: &mut Mapper, value: Option<f64>, flags: SampleFlags| {
+        for tick in (0..300).step_by(30) {
+            m.slow_flagged(
+                Timestamp::from_secs(tick),
+                period,
+                &[(SeriesId(0), value, flags)],
+            );
+        }
+        named(&m.map_flagged(Timestamp::from_secs(299), &[]).with(None))
+    };
+    let failing = read(
+        &mut Mapper::new(layout(&keys)),
+        None,
+        SampleFlags::SOURCE_ERROR,
+    );
+    let reading = read(
+        &mut Mapper::new(layout(&keys)),
+        Some(41.0),
+        SampleFlags::NONE,
+    );
+    assert_eq!(
+        (failing, reading),
+        (
+            vec![(
+                Source::NvmeSmart,
+                Missing::NoReading(SampleFlags::SOURCE_ERROR)
+            )],
+            vec![]
+        )
+    );
+}
+
+/// Item 116: every source of a metric the mapper reads has a name in Explain's list ([`source_of`]); a source added
+/// to the catalogue for such a metric fails here until it has one.
+#[test]
+fn every_source_of_a_read_metric_is_named() {
+    let unnamed: Vec<String> = READS
+        .iter()
+        .flat_map(|(metric, form)| {
+            let f = field(metric, *form).expect("a field");
+            metrics::rows(metric)
+                .filter(move |r| r.entities.contains(form) && source_of(r.source, f).is_none())
+                .map(move |r| format!("{metric} on {} from {}", form.label(), r.source))
+        })
+        .collect();
+    assert_eq!(unnamed, Vec::<String>::new());
+}
+
+/// Item 116 (116-robustness-3): each named source stands for one provider of the catalogue's implemented rows of the
+/// metrics the mapper reads. PDH's GPU counters and its disk counters, two providers under the source name `pdh`, were
+/// one source, whose working half's values hid the other half's failure. A provider added under a named source fails
+/// here until the source is split ([`source_of`]).
+#[test]
+fn each_named_source_has_one_provider() {
+    let mut providers: BTreeMap<Source, BTreeSet<&str>> = BTreeMap::new();
+    for (metric, form) in READS {
+        let f = field(metric, *form).expect("a field");
+        for r in metrics::rows(metric).filter(|r| {
+            r.entities.contains(form) && matches!(r.status, metrics::Status::Implemented(_))
+        }) {
+            if let Some(source) = source_of(r.source, f) {
+                providers.entry(source).or_default().insert(r.provider);
+            }
+        }
+    }
+    let shared: Vec<String> = providers
+        .iter()
+        .filter(|(_, p)| p.len() > 1)
+        .map(|(source, p)| format!("{} from {p:?}", source.name()))
+        .collect();
+    assert_eq!(shared, Vec::<String>::new());
+}
+
+/// Item 116 (116-robustness-3): PDH's GPU provider failing every second while its disk counters read is named, and so
+/// is the converse; as one source, the working provider's values hid the other's failure ("missing sources: none").
+#[test]
+fn a_failing_pdh_provider_is_named_beside_the_working_one() {
+    let keys = vec![
+        key_from("gpu.util", synth::gpu_entities()[0].clone(), "pdh"),
+        key_from("disk.busy", synth::disk_entities()[0].clone(), "pdh"),
+    ];
+    let error = (None, SampleFlags::SOURCE_ERROR);
+    let value = (Some(0.5), SampleFlags::NONE);
+    let run = |gpu: (Option<f64>, SampleFlags), disk: (Option<f64>, SampleFlags)| {
+        let mut m = Mapper::new(layout(&keys));
+        named(&seconds(
+            &mut m,
+            1,
+            10,
+            &[(SeriesId(0), gpu.0, gpu.1), (SeriesId(1), disk.0, disk.1)],
+        ))
+    };
+    let fault = Missing::NoReading(SampleFlags::SOURCE_ERROR);
+    assert_eq!(
+        (run(error, value), run(value, error)),
+        (
+            vec![(Source::PdhGpu, fault)],
+            vec![(Source::PdhDisk, fault)]
+        )
+    );
+}
+
+/// Seconds `0..to` of one SATA drive whose SMART reads, every 600 s from second 0, give `read(tick)`, each slow frame
+/// fed before the seconds from its tick on as the recompute feeds them: per second, whether the classifier's input
+/// holds a temperature of the drive and whether SATA SMART is named missing.
+fn sata_seconds(to: i64, read: impl Fn(i64) -> (Option<f64>, SampleFlags)) -> Vec<(bool, bool)> {
+    let keys = vec![key_from(
+        "disk.temp",
+        synth::disk_entities()[0].clone(),
+        "ata",
+    )];
+    let mut m = Mapper::new(layout(&keys));
+    let period = 600 * SECOND_US;
+    (0..to)
+        .map(|t| {
+            if t % 600 == 0 {
+                let (value, flags) = read(t);
+                m.slow_flagged(
+                    Timestamp::from_secs(t),
+                    period,
+                    &[(SeriesId(0), value, flags)],
+                );
+            }
+            let i = m.map_flagged(Timestamp::from_secs(t), &[]).with(None);
+            (
+                i.disks.first().is_some_and(|d| d.composite_c.is_some()),
+                named(&i).iter().any(|(s, _)| *s == Source::AtaSmart),
+            )
+        })
+        .collect()
+}
+
+/// The seconds of [`sata_seconds`] whose SATA SMART is named missing.
+fn named_seconds(seconds: &[(bool, bool)]) -> Vec<i64> {
+    (0..)
+        .zip(seconds)
+        .filter(|(_, (_, missing))| *missing)
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// Item 116 (116-correctness-2): SATA SMART reads every 600 s, longer than the 300 s window, and the classifier uses a
+/// read from 600 s to 1800 s after it (the newest one first). A drive whose every read fails is named at each second a
+/// failed read is in use, from the first one's use on; its reads counted at their tick named it in 903 of the 1800
+/// seconds from 600 s to 2399 s.
+#[test]
+fn a_slow_source_whose_every_read_fails_is_named_while_its_reads_are_in_use() {
+    let seconds = sata_seconds(3000, |_| (None, SampleFlags::SOURCE_ERROR));
+    assert_eq!(named_seconds(&seconds), (600..3000).collect::<Vec<i64>>());
+}
+
+/// Item 116 (116-correctness-2): one failed SATA SMART read, at 1200 s, between readings. The classifier uses it from
+/// 1800 s to 2399 s; the drive is named once no reading it used is left in the 300 s window, from 2100 s to 2399 s, and
+/// never while a reading is in use. Counted at its tick, the failed read named the drive from 1200 s to 1500 s, while
+/// the input still held the reading of 600 s, and not from 1800 s on, while the input had none.
+#[test]
+fn a_slow_source_is_named_only_when_no_reading_of_it_was_used_in_the_window() {
+    let seconds = sata_seconds(3600, |tick| {
+        if tick == 1200 {
+            (None, SampleFlags::SOURCE_ERROR)
+        } else {
+            (Some(41.0), SampleFlags::NONE)
+        }
+    });
+    assert_eq!(named_seconds(&seconds), (2100..2400).collect::<Vec<i64>>());
+}
+
+/// Item 116 (116-correctness-3): a second recorded without being mapped ([`Mapper::note_flagged`]: the recompute's
+/// seconds of a process block that does not decode) counts for its sources: its reading keeps the source from being
+/// named for the 300 s after it, as a mapped second's does.
+#[test]
+fn a_second_noted_without_mapping_counts_for_its_sources() {
+    let keys = vec![key_from("cpu.tctl", EntityKey::cpu_package(0), "pawnio")];
+    let mut m = Mapper::new(layout(&keys));
+    for s in 1..=100 {
+        m.note_flagged(
+            Timestamp::from_secs(s),
+            &[(SeriesId(0), Some(55.0), SampleFlags::NONE)],
+        );
+    }
+    let error = [(SeriesId(0), None, SampleFlags::SOURCE_ERROR)];
+    let at_400 = seconds(&mut m, 101, 400, &error);
+    let at_401 = seconds(&mut m, 401, 401, &error);
+    assert_eq!(
+        (named(&at_400), named(&at_401)),
+        (
+            vec![],
+            vec![(
+                Source::AmdSmn,
+                Missing::NoReading(SampleFlags::SOURCE_ERROR)
+            )]
+        )
+    );
+}
+
+/// Item 116: the mapper keeps one entry per source of the bound series, whatever the number of series and seconds,
+/// and names each failing source once (the reference machine's series, 1000 s of errors).
+#[test]
+fn the_mapper_keeps_one_entry_per_source() {
+    let keys: Vec<SeriesKey> = synth::reference_series()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    let mut m = Mapper::new(layout(&keys));
+    let errors: Vec<(SeriesId, Option<f64>, SampleFlags)> = (0..keys.len())
+        .map(|i| (SeriesId(i as u32), None, SampleFlags::SOURCE_ERROR))
+        .collect();
+    let last = seconds(&mut m, 0, 999, &errors);
+    let sources: BTreeSet<Source> = keys
+        .iter()
+        .filter_map(|k| {
+            let f = field(k.metric.as_str(), EntityForm::of(&k.entity)?)?;
+            source_of(k.source.as_str(), f)
+        })
+        .collect();
+    assert_eq!(
+        (m.seen.len(), named(&last).len()),
+        (sources.len(), sources.len()),
+        "{sources:?}"
     );
 }
 

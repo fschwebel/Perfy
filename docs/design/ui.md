@@ -1293,7 +1293,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   in Sessions & events" link (DEC-139).
 - Explain side panel for the hovered second or the selected episode: per-resource S̃ bars; each contributing signal
   with value, threshold and provenance tag; the rule path; the confidence breakdown; missing sources with their
-  `Unavailable` reason. Beyond the raw retention: the label, episode and session only ([analytics.md](analytics.md)
+  `Unavailable` reason, or with what their samples carried when none had a usable value over the 300 s up to the
+  second, and where About, Sources shows the source's state (item 116). Beyond the raw retention: the label, episode
+  and session only ([analytics.md](analytics.md)
   §12). The raw retention is the service's history size (1, 7 or 30 days, or forever; [storage.md](storage.md)
   "History size", item 87), read from its settings (`timeline::raw_days`, `raw_cutoff`: the start of the UTC day
   that many days before today's, as the store's daily job counts; the default choice's 30 days before the settings

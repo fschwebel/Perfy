@@ -3,6 +3,9 @@
 
 use super::*;
 use crate::analytics::tests::{Harness, T0, at_power_limit, second};
+use perfy_analyze::signals::MsrSignals;
+use perfy_analyze::synth;
+use perfy_model::frame::SampleFlags;
 use std::path::Path;
 
 const SECONDS: i64 = 240;
@@ -497,4 +500,161 @@ fn explain_of_a_second_at_the_ends_of_the_time_scale_is_an_error() {
         let text = render_timeline(&view, 4, Timestamp::from_micros(t), None).expect("timeline");
         assert!(!text.is_empty());
     }
+}
+
+/// Item 116: Explain names a source from its samples over the 300 s up to the second (`mapper::SOURCE_WINDOW_US`),
+/// which its line states ("no usable reading in the last 300 s"); the recompute reads that span before the second, so
+/// the window holds only stored seconds the explanation read.
+#[test]
+fn the_missing_source_window_is_the_warm_up_of_the_recompute() {
+    assert_eq!(
+        recompute::WARM_UP_SECONDS.saturating_mul(1_000_000),
+        perfy_analyze::mapper::SOURCE_WINDOW_US
+    );
+}
+
+/// Second `t` of an Intel PC's scenario (all cores busy from second 60), its broker IntelMSR reads (source `pawnio`)
+/// with a value.
+fn intel_second(t: i64) -> perfy_analyze::SecondInput {
+    let mut s = second(t, 60);
+    s.cpu.msr = Some(MsrSignals {
+        package_temp_c: Some(62.0),
+        temp_limit_c: Some(100.0),
+        throttle: Some(0),
+        pl1_w: Some(125.0),
+        pl2_w: Some(253.0),
+        pl1_time_s: Some(56.0),
+    });
+    s
+}
+
+/// The trace of second 150 of an Intel PC's scenario ([`intel_second`]), whose IntelMSR reads give a value every
+/// second, or from second `muted.0` on only samples flagged `muted.1`.
+fn explain_intel(name: &str, muted: Option<(i64, SampleFlags)>) -> String {
+    let mut h = Harness::on(name, true, synth::Machine::i9_13900k());
+    for t in 0..SECONDS {
+        if let Some((from, flags)) = muted
+            && t == from
+        {
+            h.mute_as(&["pawnio"], flags);
+        }
+        h.feed(&intel_second(t));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default()).expect("explain")
+}
+
+/// Item 116 (BC-3419): PawnIO switched off writes SOURCE_ERROR for each of its series every second. Its series exist,
+/// so Explain counted it present and said "missing sources: none"; it names it with its samples' state.
+#[test]
+fn explain_names_a_source_that_sends_only_errors_as_missing() {
+    let text = explain_intel(
+        "timeline-explain-source-errors",
+        Some((0, SampleFlags::SOURCE_ERROR)),
+    );
+    assert!(
+        text.contains(
+            "missing source: Intel MSR reads (PawnIO) (no usable reading in the last 300 s: it was not available or \
+             reported errors; About, Sources says its current state)"
+        ),
+        "{text}"
+    );
+}
+
+/// Item 116: a helper that stopped sending leaves its series STALE; the source is named for it.
+#[test]
+fn explain_names_a_stale_source_as_missing() {
+    let text = explain_intel(
+        "timeline-explain-source-stale",
+        Some((0, SampleFlags::STALE)),
+    );
+    assert!(
+        text.contains(
+            "missing source: Intel MSR reads (PawnIO) (no usable reading in the last 300 s: it sent no new reading; \
+             About, Sources says its current state)"
+        ),
+        "{text}"
+    );
+}
+
+/// Item 116 (116-tests-3, BC-2750): an AMD PC whose broker runs without the Ryzen Master SDK installed. The SDK's
+/// provider reports the source absent, which the store keeps as SOURCE_ERROR samples as it keeps a failed read; the
+/// line names the absence before an error and where the window says the source's state, never "source errors".
+#[test]
+fn explain_words_an_absent_source_as_not_available() {
+    let mut h = Harness::new("timeline-explain-source-absent", true);
+    h.mute(&["rmsdk"]);
+    for t in 0..SECONDS {
+        h.feed(&second(t, 60));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("missing source"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "missing source: Ryzen Master SDK (no usable reading in the last 300 s: it was not available or reported \
+             errors; About, Sources says its current state)"
+        ],
+        "{text}"
+    );
+}
+
+/// Item 116 (116-correctness-3): the seconds of an undecodable process block are not mapped, yet their readings are
+/// stored. The IntelMSR reads gave values up to 200 s before the 00:00 block's end (04:00), errors after; the second
+/// 50 s after the block reads 250 s of the block, the last value among them 251 s before it. Explain counts it, so the
+/// source is not named: "no usable reading in the last 300 s" would contradict the stored data.
+#[test]
+fn explain_counts_the_readings_of_the_seconds_it_did_not_read() {
+    use crate::relabel::tests::{corrupt_proc_block, writer};
+    let end = 4 * 3600;
+    let mut h = Harness::on(
+        "timeline-explain-source-unread",
+        true,
+        synth::Machine::i9_13900k(),
+    );
+    for t in end - 400..end + 60 {
+        if t == end - 200 {
+            h.mute(&["pawnio"]);
+        }
+        h.feed(&intel_second(t));
+    }
+    h.stop();
+    let db = h.dir.join("perfy.db");
+    writer(&db)
+        .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
+        .expect("seal");
+    corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(
+        &view,
+        at(end + 50),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .expect("explain");
+    assert!(
+        text.contains("\nnot read: 250 s from ") && text.contains("missing sources: none"),
+        "{text}"
+    );
+}
+
+/// Item 116: a source that gives values is not named, also when it failed for a while within the 300 s (here from
+/// second 140, the last value 11 s before the explained second).
+#[test]
+fn explain_names_no_source_that_gave_a_reading() {
+    let healthy = explain_intel("timeline-explain-source-healthy", None);
+    let recent = explain_intel(
+        "timeline-explain-source-recent",
+        Some((140, SampleFlags::SOURCE_ERROR)),
+    );
+    assert!(
+        healthy.contains("missing sources: none") && recent.contains("missing sources: none"),
+        "{healthy}\n{recent}"
+    );
 }

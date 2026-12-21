@@ -26,7 +26,7 @@ use perfy_analyze::mapper::{Layout, MachineFacts, Mapper, OtherIn, ProcRowIn, Pr
 use perfy_analyze::pipeline::TickLabel;
 use perfy_analyze::signals::SecondInput;
 use perfy_collect::groups::LABEL_GROUP;
-use perfy_model::frame::GroupId;
+use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::{EntityKey, MetricName, SeriesId, SeriesKey, SourceName};
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
@@ -41,8 +41,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Seconds read before an explained second, so that smoothing, hysteresis and the 60 s windows are warm.
 pub const WARM_UP_SECONDS: i64 = 300;
 
-/// Stored values of one tick.
-type Values = Vec<(SeriesId, Option<f64>)>;
+/// Stored samples of one tick, as the mapper takes them (`Mapper::map_flagged`): the usable value and the flags, from
+/// which Explain names a source that gave no usable value (item 116).
+type Values = Vec<(SeriesId, Option<f64>, SampleFlags)>;
 
 /// The stored input of a range, ready to replay.
 pub struct Stored {
@@ -484,7 +485,8 @@ impl InputStream {
     /// process block of the analysed group that does not decode, stored or moved to quarantine, gets no input (L3,
     /// BC-977, item 513; [`undecodable_blocks`]): its process rows are unknown, and an input without them would read
     /// as a second without processes. The replay steps over it as over a gap, and the stream records it
-    /// ([`NotRead`]; [`read`] passes them on to Explain).
+    /// ([`NotRead`]; [`read`] passes them on to Explain); its stored samples still count for the sources Explain names
+    /// missing (`Mapper::note_flagged`, item 116).
     pub fn next(&mut self, view: &StoreView, to: Timestamp) -> Result<Vec<SecondInput>, String> {
         let from = self.next;
         if to <= from {
@@ -512,13 +514,13 @@ impl InputStream {
                     // left out, as the live path leaves it out (`Online::analysed_values`): the mapper holds a
                     // written-once series' last value through it.
                     if p.value.is_some() || !p.flags.is_empty() {
-                        second.push((id, p.usable()));
+                        second.push((id, p.usable(), p.flags));
                     }
                 } else if period > 1_000_000 {
                     self.slow
                         .entry((p.ts.micros(), group.0))
                         .or_default()
-                        .push((id, p.usable()));
+                        .push((id, p.usable(), p.flags));
                 }
             }
         }
@@ -542,18 +544,23 @@ impl InputStream {
                 let ((st, g), values) = entry.remove_entry();
                 let period = self.periods.get(&GroupId(g)).copied().unwrap_or(1_000_000);
                 self.mapper
-                    .slow(Timestamp::from_micros(st), period, &values);
+                    .slow_flagged(Timestamp::from_micros(st), period, &values);
             }
             if let Some(block) = unread
                 .iter()
                 .find(|b| t >= b.start.micros() && t < b.end.micros())
             {
+                // Item 116 (116-correctness-3): the second's readings are stored and decode; they count for Explain's
+                // missing sources, which say "no usable reading in the last 300 s" of the stored data.
+                self.mapper
+                    .note_flagged(Timestamp::from_micros(t), &samples);
                 self.leave_out(block, Timestamp::from_micros(t));
                 continue;
             }
             let mut input = self
                 .mapper
-                .second(Timestamp::from_micros(t), &samples, rows.get(&t));
+                .map_flagged(Timestamp::from_micros(t), &samples)
+                .with(rows.get(&t));
             input.processes_thinned = !rows.contains_key(&t) && thinned.contains(&t);
             input.cpu.stored_reference_mhz = references_since
                 .filter(|since| t >= *since)

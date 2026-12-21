@@ -15,7 +15,7 @@ use perfy_analyze::inventory::{CcdInfo, ClassifierConfig, CpuFacts, GroupKind, I
 use perfy_analyze::label::Tag;
 use perfy_analyze::pipeline::{TickLabel, classify};
 use perfy_analyze::score::ResourceId;
-use perfy_analyze::signals::{SecondInput, Source};
+use perfy_analyze::signals::{Missing, SecondInput, Source};
 use perfy_analyze::workload::Workload;
 use perfy_model::board::intel_msr::throttle;
 use perfy_model::status::ReasonCode;
@@ -322,12 +322,21 @@ fn n3c_f08_ecore_misplaced_is_for_intel_hybrids_without_v_cache() {
 }
 
 /// N3C-F10 (BC-1504): an Intel machine without the broker misses the broker's IntelMSR reads, not the Ryzen Master
-/// SDK; an AMD machine keeps the SDK.
+/// SDK; an AMD machine keeps the SDK. The mapper names both limit sources without series (item 116).
 #[test]
 fn n3c_f10_intel_without_the_broker_misses_the_msr_reads_not_the_sdk() {
     let inputs = trace(20, |t| {
         let mut i = intel_unlimited(t, 5500.0);
-        i.unavailable = vec![(Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning)];
+        i.unavailable = vec![
+            (
+                Source::RyzenMasterSdk,
+                Missing::Unavailable(ReasonCode::BrokerNotRunning),
+            ),
+            (
+                Source::IntelMsr,
+                Missing::Unavailable(ReasonCode::BrokerNotRunning),
+            ),
+        ];
         i
     });
     let cfg = ClassifierConfig::default();
@@ -335,7 +344,10 @@ fn n3c_f10_intel_without_the_broker_misses_the_msr_reads_not_the_sdk() {
     let e = explain(&inputs, &i9_13900k(), &cfg, at10).expect("second in range");
     assert_eq!(
         e.missing_sources,
-        [(Source::IntelMsr, ReasonCode::BrokerNotRunning)]
+        [(
+            Source::IntelMsr,
+            Missing::Unavailable(ReasonCode::BrokerNotRunning)
+        )]
     );
     assert!(
         e.render().contains(
@@ -347,7 +359,39 @@ fn n3c_f10_intel_without_the_broker_misses_the_msr_reads_not_the_sdk() {
     let amd = explain(&inputs, &ryzen_7950x(), &cfg, at10).expect("second in range");
     assert_eq!(
         amd.missing_sources,
-        [(Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning)]
+        [(
+            Source::RyzenMasterSdk,
+            Missing::Unavailable(ReasonCode::BrokerNotRunning)
+        )]
+    );
+}
+
+/// Item 116 (N3C-F10): wherever the broker service is installed, running or not, the Ryzen Master SDK's series exist
+/// on any CPU, and on an Intel CPU give only errors; the IntelMSR reads have no series, as this build does not include
+/// them (their module has no pin). An Intel machine misses the IntelMSR reads and never the SDK; an AMD machine misses
+/// the SDK, from its samples, and never the IntelMSR reads for having no series.
+#[test]
+fn with_the_broker_a_cpu_misses_the_limit_source_of_its_vendor() {
+    let sdk = (
+        Source::RyzenMasterSdk,
+        Missing::NoReading(perfy_model::frame::SampleFlags::SOURCE_ERROR),
+    );
+    let msr = (
+        Source::IntelMsr,
+        Missing::Unavailable(ReasonCode::BuiltWithoutFeature),
+    );
+    let inputs = trace(20, |t| {
+        let mut i = intel_unlimited(t, 5500.0);
+        i.unavailable = vec![sdk, msr];
+        i
+    });
+    let cfg = ClassifierConfig::default();
+    let at10 = Timestamp::from_secs(10);
+    let intel = explain(&inputs, &i9_13900k(), &cfg, at10).expect("second in range");
+    let amd = explain(&inputs, &ryzen_7950x(), &cfg, at10).expect("second in range");
+    assert_eq!(
+        (intel.missing_sources, amd.missing_sources),
+        (vec![msr], vec![sdk])
     );
 }
 

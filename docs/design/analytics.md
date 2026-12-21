@@ -133,7 +133,7 @@ out.
 | `u`, `u_core`, `unparked`, parked busy, busiest LP | `cpu.busy` (lp) and `cpu.parked` (lp): mean over unparked LPs; mean over cores of the busier unparked sibling | - |
 | CCD busy, `q` (ready threads), frequency, package power, DPC and interrupt time | `cpu.busy` (ccd), `cpu.queue.ready`, `cpu.freq.actual`, `cpu.power.package`, `cpu.dpc`, `cpu.interrupt` (pkg) | - |
 | SDK PPT, PPT limit, Tctl | `cpu.ppt`, `cpu.ppt.limit`, `cpu.tctl` (M4b; also from `pawnio` since M9: a source without a value in a second never erases the other's reading, BC-2740; when both have a value in a second, the Ryzen Master SDK's counts, whatever the series order, FPS-F01) | TDC, EDC, their limits and the cHTC limit are catalogued since M4b (`cpu.tdc`, `cpu.tdc.limit`, `cpu.edc`, `cpu.edc.limit`, `cpu.htc.limit`) but not read by the mapper yet |
-| Intel package temperature and limit, throttle mask, PL1, PL2, Tau (`CpuSignals::msr`) | `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time` (pkg, source `pawnio`, CS-B4). The throttle mask counts only as a whole number in 0 to 2^24 − 1, and only its defined bits (`throttle::ALL`) are kept (review N3B-F09); any other stored value is no reading | no broker, no PawnIO, IntelMSR not pinned, or an AMD CPU. With these series the Ryzen Master SDK is not listed as missing, and the CPU_ALL coverage item "SDK" is named "IntelMSR" on an Intel CPU |
+| Intel package temperature and limit, throttle mask, PL1, PL2, Tau (`CpuSignals::msr`) | `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time` (pkg, source `pawnio`, CS-B4). The throttle mask counts only as a whole number in 0 to 2^24 − 1, and only its defined bits (`throttle::ALL`) are kept (review N3B-F09); any other stored value is no reading | no broker, no PawnIO, IntelMSR not pinned, or an AMD CPU. On an Intel CPU Explain never lists the Ryzen Master SDK as missing, and lists these reads when they have no series or gave no usable value (item 116); the CPU_ALL coverage item "SDK" is named "IntelMSR" on an Intel CPU |
 | group unparked share | `cpu.parked` (lp) per core group | no parked flags |
 | reference frequency (`clock_deficit`) | the classifier's own episode clock (COOLING-REF, DEC-152): the median of `cpu.freq.actual` over the first 10 s of the current CPU_ALL episode (`tags::EpisodeClock`), not an input | none before the episode's 11th second or with fewer than 5 readings in its first 10 s |
 | WHEA events | - | no WHEA source |
@@ -1012,7 +1012,34 @@ before it runs as a service (AGENTS.md §6).
   - every contributing signal with its value, threshold, provenance tag ([PAL]/[MS]/[G]/[P]) and source status;
   - the rule path: idle gate, workload rule, causality marks, suppressions, tie-break, CAPPED tests (F, T, n, G, C, H);
   - the confidence breakdown: coverage, margin, independent signals, caps;
-  - missing sources with their `Unavailable` reason, worded (for example "the Perfy broker service is not running");
+  - missing sources with their `Unavailable` reason, worded (for example "the Perfy broker service is not running"),
+    or "no reading of it is stored for this range" when the stored series cannot tell why; and, from the stored
+    samples' flags (item 116, BC-3419), each source of a series the classifier reads whose samples used over the
+    300 s up to the second had no usable value and at least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those
+    flags ("missing source: Intel MSR reads (PawnIO) (no usable reading in the last 300 s: it was not available or
+    reported errors; About, Sources says its current state)"; `mapper::SOURCE_WINDOW_US`,
+    `SecondInput::unavailable`). Before, a source was counted present once it had series, so PawnIO switched off,
+    which wrote SOURCE_ERROR every second, left "missing sources: none".
+    - SOURCE_ERROR is worded for both of its causes: the runtime writes it for a failed read and for a source that
+      is absent, turned off or not installed (BC-2750); STALE reads "it sent no new reading", IMPLAUSIBLE "it gave
+      implausible readings". A cause that is the source's state names About, Sources, which shows that state now.
+    - A 1 s sample counts at its second; a slower group's sample counts at each second the classifier uses it
+      (`[tick + period, tick + 3·period)`, §3.1), so SATA SMART, read every 600 s, is named exactly while the
+      readings in use over the 300 s gave none. The seconds of a process block that does not decode count with
+      their stored samples (`Mapper::note_flagged`). A source whose series have no sample at all in the window (left
+      out of the frames: PresentMon without a target, a reading carried) is not named.
+    - A source name that two providers write is one source per provider (PDH's GPU counters and its disk counters),
+      so the values of one never hide the other's failure.
+    - The CPU's limit source is the vendor's (N3C-F10): an Intel CPU misses the IntelMSR reads, never the Ryzen
+      Master SDK, whose series exist wherever the broker service is installed, running or not; an AMD CPU misses the
+      SDK, never the IntelMSR reads for having no series. Without series the IntelMSR reads are "this build does not
+      include the feature" (their module has no pin, `intel_msr::MODULE_PINNED`), whatever the broker's state; once
+      pinned, "not running" without any series of the broker and "no reading of it is stored" with them, as a
+      stopped broker and one that runs without the reads store the same samples.
+    - AMD's GPU library without series (on a PC with an AMD GPU, item 467) is "not present" only when the agent's
+      session series gave a usable value over the window; otherwise "the Perfy agent is not running in this session".
+      The collector describes those series from its start, an agent in the session or not, so their existence does
+      not tell that the agent runs;
   - for a second of the AI workload (AI.2, [ai-inference.md](ai-inference.md) §4): lines "AI inference: model in
     ollama.exe on GPU 0: in VRAM 15.6 GB, in system memory 5.5 GB ...", the phase with compute and memory activity,
     and the limiter with the rule of §4.3 that decided; the AI tag lines name their values and thresholds, and

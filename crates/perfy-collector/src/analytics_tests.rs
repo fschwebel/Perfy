@@ -523,8 +523,10 @@ pub(crate) struct Harness {
     /// Series stored but not yet registered with the online classifier ([`Harness::late`]); their values are
     /// not in the frames until [`Harness::register_late`].
     late: Vec<(SeriesId, SeriesDesc)>,
-    /// Sources whose values the frames leave out (an agent that disconnected).
+    /// Sources whose values the frames leave out (an agent that disconnected), and the flag their samples carry
+    /// instead ([`Harness::mute_as`]).
     muted: Vec<String>,
+    muted_as: SampleFlags,
 }
 
 impl Harness {
@@ -642,6 +644,7 @@ impl Harness {
             gate,
             late,
             muted: Vec::new(),
+            muted_as: SampleFlags::SOURCE_ERROR,
         }
     }
 
@@ -675,7 +678,14 @@ impl Harness {
     /// registered. Item 309 (DEC-223): a series left out of a frame instead would be a second without a sample,
     /// through which the classifier holds a written-once series' last value.
     pub fn mute(&mut self, sources: &[&str]) {
+        self.mute_as(sources, SampleFlags::SOURCE_ERROR);
+    }
+
+    /// [`Harness::mute`] with the samples flagged `flags`: STALE, as the assembler writes the series of a provider that
+    /// sent nothing for two of its periods, or as the broker's providers write a group the helper stopped sending.
+    pub fn mute_as(&mut self, sources: &[&str], flags: SampleFlags) {
         self.muted = sources.iter().map(|s| (*s).to_owned()).collect();
+        self.muted_as = flags;
     }
 
     /// Feeds one second through the sink side, as the runtime's supervisor thread would (process section
@@ -686,7 +696,7 @@ impl Harness {
 
     /// [`Harness::feed`] with the process rows changed by `edit` before the sink sees them.
     pub fn feed_with(&mut self, input: &SecondInput, edit: impl FnOnce(&mut ProcessTick)) {
-        let muted = &self.muted;
+        let (muted, muted_as) = (&self.muted, self.muted_as);
         let mut samples: Vec<(SeriesId, Sample)> = self
             .synth
             .values(input)
@@ -695,7 +705,7 @@ impl Harness {
                 let sample = if muted.iter().any(|m| m == k.source.as_str()) {
                     Sample {
                         value: None,
-                        flags: SampleFlags::SOURCE_ERROR,
+                        flags: muted_as,
                     }
                 } else {
                     Sample {
@@ -774,12 +784,12 @@ impl Harness {
 
     /// The input the online path should give the classifier for this frame (the sink's rules, restated).
     fn expect(&mut self, frame: &GroupFrame, tick: Option<&ProcessTick>) -> SecondInput {
-        let samples: Vec<(SeriesId, Option<f64>)> = frame
+        let samples: Vec<Flagged> = frame
             .samples
             .iter()
-            .map(|(id, s)| (*id, self.online().stored(*id, s.usable())))
+            .map(|(id, s)| (*id, self.online().stored(*id, s.usable()), s.flags))
             .collect();
-        let mapped = self.mapper.map(frame.tick, &samples);
+        let mapped = self.mapper.map_flagged(frame.tick, &samples);
         let rows: Option<ProcSecond> = tick.map(stored_second);
         let input = mapped.with(rows.as_ref());
         let activity = if is_active(&input, &self.gate, &ClassifierConfig::default()) {
@@ -2285,7 +2295,7 @@ fn the_classifier_inputs_leave_implausible_samples_out() {
     };
     let values = h.online().live_values(&frame);
     assert_eq!(values.len(), h.ids.len());
-    assert!(values.iter().all(|(_, v)| v.is_none()));
+    assert!(values.iter().all(|(_, v, _)| v.is_none()));
     h.stop();
 }
 
@@ -2310,7 +2320,7 @@ fn the_analysed_inputs_leave_out_the_seconds_without_a_sample() {
         .online()
         .analysed_values(&frame)
         .iter()
-        .map(|(id, _)| *id)
+        .map(|(id, _, _)| *id)
         .collect();
     assert_eq!(kept, [ids[0], ids[2]]);
     assert_eq!(

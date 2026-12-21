@@ -555,7 +555,10 @@ Explain lines name the group by its label of §5.3 ("E-cores busy 0.62 ≥ 2 × 
 "inferred" for the plateau rule and for a PL1 or PL2 hit inferred from package power ("the processor reported a
 power limit without naming it, with package power within 3 % of PL1, in 5 of the last 5 samples (inferred)",
 N3C-F07). Without the SDK and the broker, an Intel CPU's missing source is the broker's IntelMSR reads, not the
-Ryzen Master SDK (N3C-F10).
+Ryzen Master SDK (N3C-F10). Item 116: an Intel CPU never misses the SDK, whose series exist wherever the broker
+service is installed, running or not, and give only errors there; it misses the IntelMSR reads when they have no
+series, as "this build does not include the feature" whatever the broker's state while the module has no pin
+(§4.4), or when their samples gave no usable value over the 300 s up to the second.
 
 ## 7. Advice
 

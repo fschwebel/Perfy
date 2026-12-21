@@ -73,8 +73,19 @@
 //!   value again. A sample without a value but with a flag (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold; the
 //!   callers leave the seconds without a sample out of the samples they pass ([`Mapper::map`]).
 //!
-//! Missing inputs follow §3: a signal without a series is `None` (never zero load). Sources the classifier
-//! knows but Perfy does not collect yet are listed in [`SecondInput::unavailable`].
+//! Missing inputs follow §3: a signal without a series is `None` (never zero load). [`SecondInput::unavailable`]
+//! lists the sources the second lacks (Explain's missing sources). The agent, the CPU's limit sources (the Ryzen Master
+//! SDK and the IntelMSR reads; Explain keeps the CPU vendor's, N3C-F10), AMD's GPU library on a PC with an AMD GPU and
+//! PresentMon are listed when no series of theirs is bound, with a reason ([`Missing::Unavailable`]), or as
+//! [`Missing::NotStored`] when the stored series do not tell why. From their samples' flags (item 116, BC-3419), each
+//! source of a bound series ([`Source`]) is listed when the samples of it that the classifier used over the
+//! [`SOURCE_WINDOW_US`] up to the second had no usable value and at least one flagged SOURCE_ERROR, STALE or
+//! IMPLAUSIBLE, with those flags ([`Missing::NoReading`]): a 1 s sample counts at its second, a slower group's at each
+//! second it is used. Such a source was counted present because its series exist: PawnIO turned off wrote SOURCE_ERROR
+//! every second, and Explain said "missing sources: none". The online path and the recompute give the flags with the
+//! values ([`Mapper::map_flagged`], [`Mapper::slow_flagged`]; [`Mapper::note_flagged`] for a second the recompute does
+//! not map); a source whose series have no sample at all (left out of the frames: PresentMon without a target, a
+//! reading carried) is not named.
 
 use crate::advice::cpus::{self, CpuVendor};
 use crate::inventory::{
@@ -82,11 +93,12 @@ use crate::inventory::{
     NetInfo, NetKind,
 };
 use crate::signals::{
-    ANY_ADAPTER, CpuSignals, DiskSignals, FrameSignals, GpuSignals, MemSignals, MsrSignals,
-    NetSignals, OtherProcesses, PackageSignals, ProcessGpu, ProcessGpuMemory, ProcessKey,
-    ProcessSample, SdkSignals, SecondInput, SessionSignals, Source, ThreadSample, busiest_clock,
-    throttle_bits,
+    ANY_ADAPTER, CpuSignals, DiskSignals, FrameSignals, GpuSignals, MemSignals, Missing,
+    MsrSignals, NetSignals, OtherProcesses, PackageSignals, ProcessGpu, ProcessGpuMemory,
+    ProcessKey, ProcessSample, SdkSignals, SecondInput, SessionSignals, Source, ThreadSample,
+    busiest_clock, throttle_bits,
 };
+use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, SeriesId, SeriesKey};
 use perfy_model::inventory::Item;
 use perfy_model::metrics::EntityForm;
@@ -117,6 +129,20 @@ pub const VENDOR_UTIL_SOURCES: [&str; 2] = ["adlx", "nvml"];
 /// leaves a 1 s series out (PawnIO's measurement carried over one cycle skipped on a busy bus; a reading of any of
 /// them is carried at most one period and the slack). Two seconds at most are held.
 pub const CARRY_US: i64 = 2_800_000;
+/// The span up to a second over which a source of a bound series must give a usable value not to be named missing for
+/// that second (item 116, BC-3419; [`SecondInput::unavailable`]): the 300 s that Explain recomputes before the second
+/// it explains (`perfy-collector` `recompute::WARM_UP_SECONDS`). A 1 s sample counts at its second, and a slower
+/// group's sample at each second the classifier uses it (`[tick + period, tick + 3·period)`, which can be longer than
+/// the window: SATA SMART reads every 600 s), so that a source is named when none of the readings of it that the
+/// explanation was computed from had a usable value over that span.
+pub const SOURCE_WINDOW_US: i64 = 300 * SECOND_US;
+/// The flags of a sample without a usable value that name a fault of its source ([`Missing::NoReading`]), in the order
+/// Explain words them. A sample without a value and without any of them (a counter RESET) names none.
+pub const SOURCE_FAULTS: [SampleFlags; 3] = [
+    SampleFlags::SOURCE_ERROR,
+    SampleFlags::STALE,
+    SampleFlags::IMPLAUSIBLE,
+];
 
 /// Item 411 (G-04, G-05): the NVML clock-event reasons the GPU tags read, as NVIDIA documents them (NVML API Reference,
 /// `nvmlClocksEventReasons`, R550, read 2026-11-23): 0x4 SW Power Cap, "the clocks have been optimized to ensure not to
@@ -497,6 +523,51 @@ struct Slot {
     /// The series' source writes each reading once ([`WRITTEN_ONCE`]): its last value is held through the seconds
     /// without a sample ([`CARRY_US`]).
     carried: bool,
+    /// The index in [`Layout::sources`] of the data source Explain names for the series ([`source_of`]); `None` for a
+    /// source name it does not know.
+    source: Option<usize>,
+}
+
+/// The data source of a series the mapper reads, from its source name (item 116, BC-3419): the source Explain names
+/// when the series' samples give no usable value ([`SecondInput::unavailable`]). A source name that two providers
+/// write is split by field, so that the values of one never hide the other's failure (116-robustness-3): PDH's GPU
+/// counters (provider `gpu`) and its disk counters (provider `disk`). PawnIO's Intel package series are its IntelMSR
+/// reads, its other series it reads (the AMD Tctl) its SMN reads. `None` for a name the catalogue gives no metric of
+/// [`READS`] (`every_source_of_a_read_metric_is_named`, `each_named_source_has_one_provider`).
+fn source_of(name: &str, field: Field) -> Option<Source> {
+    let msr = matches!(
+        field,
+        Field::Cpu(
+            CpuField::PackageTemp
+                | CpuField::TempLimit
+                | CpuField::Throttle
+                | CpuField::Pl1
+                | CpuField::Pl2
+                | CpuField::Pl1Time
+        )
+    );
+    Some(match name {
+        "pdh" if matches!(field, Field::Gpu(_)) => Source::PdhGpu,
+        "pdh" if matches!(field, Field::Disk(_)) => Source::PdhDisk,
+        "pdh-cpu" => Source::PdhCpu,
+        "pdh-mem" => Source::PdhMemory,
+        "nt-proc" => Source::ProcessSnapshot,
+        "emi" => Source::EnergyMeter,
+        RMSDK_SOURCE => Source::RyzenMasterSdk,
+        "pawnio" if msr => Source::IntelMsr,
+        "pawnio" => Source::AmdSmn,
+        "agent" => Source::Agent,
+        "d3dkmt" => Source::D3dkmt,
+        "adlx" => Source::Adlx,
+        "adl" => Source::Adl,
+        "nvml" => Source::Nvml,
+        "presentmon" => Source::PresentMon,
+        NVME_SOURCE => Source::NvmeSmart,
+        "ata" => Source::AtaSmart,
+        "iphlp" => Source::Network,
+        "wlan" => Source::Wlan,
+        _ => return None,
+    })
 }
 
 /// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`), canonical decimals only as the keys are
@@ -546,6 +617,9 @@ pub struct Layout {
     wifi: BTreeSet<usize>,
     /// Sources seen, for the missing-source list.
     has: BTreeSet<&'static str>,
+    /// The sources of the bound series ([`source_of`]), each once, in [`Source`] order: [`Slot::source`] indexes it,
+    /// and the mapper keeps what each one's samples gave (item 116, [`Seen`]).
+    sources: Vec<Source>,
 }
 
 impl Layout {
@@ -605,6 +679,10 @@ impl Layout {
             .map(|n| n.get(..2).and_then(|pc| ccd_rank.get(pc).copied()))
             .collect();
         let packages: Vec<EntityKey> = packages.into_values().collect();
+        let sources: BTreeSet<Source> = read
+            .iter()
+            .filter_map(|(_, key, _, f)| source_of(key.source.as_str(), *f))
+            .collect();
         let mut layout = Layout {
             lp_ccd,
             package: packages.first().cloned(),
@@ -613,6 +691,7 @@ impl Layout {
             gpus: gpus.into_iter().collect(),
             disks: disks.into_iter().collect(),
             nets: nets.into_iter().collect(),
+            sources: sources.into_iter().collect(),
             ..Layout::default()
         };
         let mut core_index: BTreeMap<(u32, u32, u32), usize> = BTreeMap::new();
@@ -654,21 +733,6 @@ impl Layout {
                     layout.wifi.insert(index);
                 }
                 Field::Cpu(
-                    CpuField::Tctl | CpuField::Ppt | CpuField::PptLimit | CpuField::HtcLimit,
-                ) => {
-                    layout.has.insert("sdk");
-                }
-                Field::Cpu(
-                    CpuField::PackageTemp
-                    | CpuField::TempLimit
-                    | CpuField::Throttle
-                    | CpuField::Pl1
-                    | CpuField::Pl2
-                    | CpuField::Pl1Time,
-                ) => {
-                    layout.has.insert("msr");
-                }
-                Field::Cpu(
                     CpuField::FrameP50
                     | CpuField::FrameP99
                     | CpuField::FrameFps
@@ -695,6 +759,8 @@ impl Layout {
             }
             let preferred = f == Field::Cpu(CpuField::Tctl) && key.source.as_str() == RMSDK_SOURCE;
             let carried = WRITTEN_ONCE.contains(&key.source.as_str());
+            let source = source_of(key.source.as_str(), f)
+                .and_then(|s| layout.sources.binary_search(&s).ok());
             // REL-F05: the vendor libraries' overall reading has its own field (it counts in `g`, PDH's does not).
             let f = if f == Field::Gpu(GpuField::Util)
                 && VENDOR_UTIL_SOURCES.contains(&key.source.as_str())
@@ -710,6 +776,7 @@ impl Layout {
                     index,
                     preferred,
                     carried,
+                    source,
                 },
             );
         }
@@ -1252,6 +1319,8 @@ struct Slow {
     tick: Timestamp,
     period_us: i64,
     value: Option<f64>,
+    /// The sample's flags: what it gives its source's tracking at each second it is used (item 116, [`Seen`]).
+    flags: SampleFlags,
 }
 
 /// Values of one second, by field and index.
@@ -1417,6 +1486,76 @@ pub struct Mapper {
     /// The last value of each series of [`WRITTEN_ONCE`] and its second (item 309, DEC-223): held through the seconds
     /// without a sample of it, at most [`CARRY_US`] after that second.
     carried: HashMap<SeriesId, (Timestamp, f64)>,
+    /// What the samples of each source of the bound series gave (item 116, BC-3419; [`Seen`]), by its index in
+    /// [`Layout::sources`]: one entry per source of the layout (at most one per [`Source`]), whatever the number of
+    /// series and seconds.
+    seen: Vec<Seen>,
+}
+
+/// What the samples of one source gave (item 116, BC-3419): the second of its last sample with a usable value, and per
+/// fault flag of [`SOURCE_FAULTS`] the second of its last sample without a usable value that carried it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Seen {
+    value: Option<Timestamp>,
+    faults: [Option<Timestamp>; SOURCE_FAULTS.len()],
+}
+
+impl Seen {
+    /// A sample of second `t`: its usable value, or the fault flags of a sample without one.
+    fn note(&mut self, t: Timestamp, value: Option<f64>, flags: SampleFlags) {
+        if value.is_some_and(f64::is_finite) {
+            self.value = Some(t);
+            return;
+        }
+        for (fault, at) in SOURCE_FAULTS.iter().zip(&mut self.faults) {
+            if flags.contains(*fault) {
+                *at = Some(t);
+            }
+        }
+    }
+
+    /// Whether one of the source's samples over the [`SOURCE_WINDOW_US`] up to `t` had a usable value.
+    fn reads(&self, t: Timestamp) -> bool {
+        self.value
+            .is_some_and(|at| at <= t && t.micros_since(at) <= SOURCE_WINDOW_US)
+    }
+
+    /// The fault flags of the source's samples over the [`SOURCE_WINDOW_US`] up to `t` when none of them there had a
+    /// usable value; `None` when one had, or when none carried a fault (a series left out of every frame there).
+    fn missing(&self, t: Timestamp) -> Option<SampleFlags> {
+        let within = |at: Option<Timestamp>| {
+            at.is_some_and(|at| at <= t && t.micros_since(at) <= SOURCE_WINDOW_US)
+        };
+        if self.reads(t) {
+            return None;
+        }
+        let flags = SOURCE_FAULTS
+            .iter()
+            .zip(&self.faults)
+            .filter(|(_, at)| within(**at))
+            .fold(SampleFlags::NONE, |all, (fault, _)| all.with(*fault));
+        (!flags.is_empty()).then_some(flags)
+    }
+}
+
+/// A sample of one series as the mapper takes it: the series, its value as stored, and its flags.
+trait Reading: Copy {
+    fn parts(self) -> (SeriesId, Option<f64>, SampleFlags);
+}
+
+/// A value without its flags ([`Mapper::map`], [`Mapper::slow`]): a sample without a value names no fault of its
+/// source.
+impl Reading for (SeriesId, Option<f64>) {
+    fn parts(self) -> (SeriesId, Option<f64>, SampleFlags) {
+        (self.0, self.1, SampleFlags::NONE)
+    }
+}
+
+/// A sample with its flags ([`Mapper::map_flagged`], [`Mapper::slow_flagged`]).
+impl Reading for (SeriesId, Option<f64>, SampleFlags) {
+    fn parts(self) -> (SeriesId, Option<f64>, SampleFlags) {
+        self
+    }
 }
 
 impl Mapper {
@@ -1424,6 +1563,7 @@ impl Mapper {
         Mapper {
             evicted_total: vec![0.0; layout.gpus.len()],
             throttle_total: vec![0.0; layout.disks.len()],
+            seen: vec![Seen::default(); layout.sources.len()],
             layout,
             slow: HashMap::new(),
             accumulated_slow: HashMap::new(),
@@ -1436,22 +1576,93 @@ impl Mapper {
         &self.layout
     }
 
-    /// A frame of a slower group (period > 1 s): kept for the seconds in `[tick + period, tick + 3·period)`.
+    /// A frame of a slower group (period > 1 s): kept for the seconds in `[tick + period, tick + 3·period)`. The
+    /// samples' flags are not given: [`Mapper::slow_flagged`].
     pub fn slow(&mut self, tick: Timestamp, period_us: i64, samples: &[(SeriesId, Option<f64>)]) {
-        for (id, value) in samples {
-            if self.layout.reads(*id) {
-                let kept = self.slow.entry(*id).or_default();
-                if kept.iter().any(|s| s.tick >= tick) {
-                    continue;
-                }
-                kept.push(Slow {
-                    tick,
-                    period_us,
-                    value: *value,
-                });
-                if kept.len() > SLOW_KEPT {
-                    kept.remove(0);
-                }
+        self.slow_samples(tick, period_us, samples);
+    }
+
+    /// [`Mapper::slow`] of samples with their flags, as the frame or the store gives them (the online path and the
+    /// recompute): a sample counts for its source's tracking at each second it is used, its value or, without a usable
+    /// value, its fault flags ([`SecondInput::unavailable`], item 116). It counted at its tick, and a SATA SMART read
+    /// (every 600 s, used from 600 s to 1800 s after it) named its source missing while the classifier still used the
+    /// read before it, and not while it used the failed one (116-correctness-2).
+    pub fn slow_flagged(
+        &mut self,
+        tick: Timestamp,
+        period_us: i64,
+        samples: &[(SeriesId, Option<f64>, SampleFlags)],
+    ) {
+        self.slow_samples(tick, period_us, samples);
+    }
+
+    fn slow_samples<R: Reading>(&mut self, tick: Timestamp, period_us: i64, samples: &[R]) {
+        for r in samples {
+            let (id, value, flags) = r.parts();
+            if !self.layout.reads(id) {
+                continue;
+            }
+            let kept = self.slow.entry(id).or_default();
+            if kept.iter().any(|s| s.tick >= tick) {
+                continue;
+            }
+            kept.push(Slow {
+                tick,
+                period_us,
+                // DEC-125: the value of an IMPLAUSIBLE sample is never used.
+                value: flags.usable(value),
+                flags,
+            });
+            if kept.len() > SLOW_KEPT {
+                kept.remove(0);
+            }
+        }
+    }
+
+    /// Per slow series, the newest kept sample whose window holds second `t` (`[tick + period, tick + 3·period)`), in
+    /// (tick, series) order.
+    fn due(&self, t: Timestamp) -> Vec<(SeriesId, Slow)> {
+        let mut due: Vec<(SeriesId, Slow)> = self
+            .slow
+            .iter()
+            .filter_map(|(id, kept)| {
+                kept.iter()
+                    .rev()
+                    .find(|s| {
+                        let from = s.tick.micros().saturating_add(s.period_us);
+                        let to = s
+                            .tick
+                            .micros()
+                            .saturating_add(s.period_us.saturating_mul(3));
+                        (from..to).contains(&t.micros())
+                    })
+                    .map(|s| (*id, *s))
+            })
+            .collect();
+        due.sort_by_key(|(id, s)| (s.tick, *id));
+        due
+    }
+
+    /// Records second `t` for the missing-source list only, without mapping it (item 116, 116-correctness-3): its 1 s
+    /// samples with their flags and the slower groups' samples in use at `t` count for their sources as in
+    /// [`Mapper::map_flagged`]; nothing else of the mapper changes. The recompute does not map a second whose process
+    /// block does not decode, yet the second's readings are stored: a source that gave a usable value there is not
+    /// named missing for the seconds after it.
+    pub fn note_flagged(&mut self, t: Timestamp, samples: &[(SeriesId, Option<f64>, SampleFlags)]) {
+        let due = self.due(t);
+        let l = &self.layout;
+        let readings = samples
+            .iter()
+            .map(|&(id, value, flags)| (id, flags.usable(value), flags))
+            .chain(due.iter().map(|(id, s)| (*id, s.value, s.flags)));
+        for (id, value, flags) in readings {
+            if let Some(seen) = l
+                .slots
+                .get(&id)
+                .and_then(|slot| slot.source)
+                .and_then(|k| self.seen.get_mut(k))
+            {
+                seen.note(t, value, flags);
             }
         }
     }
@@ -1472,22 +1683,45 @@ impl Mapper {
     ///
     /// `samples` holds the series that have a sample this second: a value, or `None` for a sample without one
     /// (invalid or flagged); a series without a sample (left out of the frame, stored as an invalid sample without a
-    /// flag) is left out. A series of [`WRITTEN_ONCE`] left out keeps its last value for [`CARRY_US`] (item 309).
+    /// flag) is left out. A series of [`WRITTEN_ONCE`] left out keeps its last value for [`CARRY_US`] (item 309). The
+    /// samples' flags are not given ([`Mapper::map_flagged`]), so no source is named missing from them.
     pub fn map(&mut self, t: Timestamp, samples: &[(SeriesId, Option<f64>)]) -> Mapped {
+        self.map_samples(t, samples)
+    }
+
+    /// [`Mapper::map`] of samples with their flags, as the frame or the store gives them (the online path and the
+    /// recompute): a source whose samples have no usable value over the [`SOURCE_WINDOW_US`] up to `t`, and carry a
+    /// fault flag there, is in the second's [`SecondInput::unavailable`] (item 116, BC-3419). The value of a sample
+    /// flagged IMPLAUSIBLE is not used (DEC-125).
+    pub fn map_flagged(
+        &mut self,
+        t: Timestamp,
+        samples: &[(SeriesId, Option<f64>, SampleFlags)],
+    ) -> Mapped {
+        self.map_samples(t, samples)
+    }
+
+    fn map_samples<R: Reading>(&mut self, t: Timestamp, samples: &[R]) -> Mapped {
         let l = &self.layout;
         let mut v = Values::new(l);
-        for (id, value) in samples {
-            if let Some(slot) = l.slots.get(id) {
-                v.put(*slot, *value);
-                if slot.carried {
-                    match value.filter(|x| x.is_finite()) {
-                        Some(x) => {
-                            self.carried.insert(*id, (t, x));
-                        }
-                        // A sample without a value (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold.
-                        None => {
-                            self.carried.remove(id);
-                        }
+        for r in samples {
+            let (id, value, flags) = r.parts();
+            let Some(slot) = l.slots.get(&id) else {
+                continue;
+            };
+            let value = flags.usable(value);
+            v.put(*slot, value);
+            if let Some(seen) = slot.source.and_then(|k| self.seen.get_mut(k)) {
+                seen.note(t, value, flags);
+            }
+            if slot.carried {
+                match value.filter(|x| x.is_finite()) {
+                    Some(x) => {
+                        self.carried.insert(id, (t, x));
+                    }
+                    // A sample without a value (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold.
+                    None => {
+                        self.carried.remove(&id);
                     }
                 }
             }
@@ -1498,32 +1732,15 @@ impl Mapper {
             .retain(|_, (at, _)| *at <= t && t.micros_since(*at) <= CARRY_US);
         for (id, (at, value)) in &self.carried {
             if *at < t
-                && !samples.iter().any(|(s, _)| s == id)
+                && !samples.iter().any(|r| r.parts().0 == *id)
                 && let Some(slot) = l.slots.get(id)
             {
                 v.put(*slot, Some(*value));
             }
         }
-        // Per slow series, the newest sample whose window holds this second.
-        let mut due: Vec<(SeriesId, Slow)> = self
-            .slow
-            .iter()
-            .filter_map(|(id, kept)| {
-                kept.iter()
-                    .rev()
-                    .find(|s| {
-                        let from = s.tick.micros().saturating_add(s.period_us);
-                        let to = s
-                            .tick
-                            .micros()
-                            .saturating_add(s.period_us.saturating_mul(3));
-                        (from..to).contains(&t.micros())
-                    })
-                    .map(|s| (*id, *s))
-            })
-            .collect();
-        due.sort_by_key(|(id, s)| (s.tick, *id));
-        for (id, s) in &due {
+        // Per slow series, the newest sample whose window holds this second; it counts for its source at this second
+        // (item 116).
+        for (id, s) in &self.due(t) {
             if let Some(slot) = l.slots.get(id) {
                 let fresh = self
                     .accumulated_slow
@@ -1536,6 +1753,9 @@ impl Mapper {
                     self.accumulated_slow.insert(*id, s.tick);
                 }
                 v.put(*slot, s.value);
+                if let Some(seen) = slot.source.and_then(|k| self.seen.get_mut(k)) {
+                    seen.note(t, s.value, s.flags);
+                }
             }
         }
         let mut input = SecondInput::empty(t);
@@ -1546,7 +1766,7 @@ impl Mapper {
         input.nets = nets(&v);
         input.frames = frames(&v);
         input.session = session(&v);
-        input.unavailable = self.unavailable();
+        input.unavailable = self.unavailable(t);
         Mapped {
             input,
             gpu_memory: gpu_memory(&v),
@@ -1850,20 +2070,42 @@ impl Mapper {
         out
     }
 
-    fn unavailable(&self) -> Vec<(Source, ReasonCode)> {
+    /// The sources second `t` lacks ([`SecondInput::unavailable`]): those without series, then those whose bound series
+    /// gave no usable value over the [`SOURCE_WINDOW_US`] up to `t` ([`Seen::missing`]), in [`Source`] order.
+    fn unavailable(&self, t: Timestamp) -> Vec<(Source, Missing)> {
         let mut out = Vec::new();
         if !self.layout.has.contains("agent") {
-            out.push((Source::Agent, ReasonCode::NoAgentInSession));
+            out.push((
+                Source::Agent,
+                Missing::Unavailable(ReasonCode::NoAgentInSession),
+            ));
         }
-        // Neither the Ryzen Master SDK nor the broker's IntelMSR reads: the classifier names the one of the CPU's
-        // vendor (`explain::missing_sources`, N3C-F10).
-        if !self.layout.has.contains("sdk") && !self.layout.has.contains("msr") {
-            out.push((Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning));
+        // The CPU's limit sources, the Ryzen Master SDK and the broker's IntelMSR reads, each without series
+        // ([`absent_limit_source`]); Explain keeps the one of the CPU's vendor (`explain::missing_sources`, N3C-F10).
+        // Item 116 (BC-3419): one entry stood for both, and only when neither had a series (a PawnIO Tctl counted as
+        // the SDK), so an Intel PC with the broker service, whose SDK series exist and give nothing there, named no
+        // limit source.
+        let broker_series = [Source::RyzenMasterSdk, Source::IntelMsr, Source::AmdSmn]
+            .iter()
+            .any(|s| self.layout.sources.contains(s));
+        for source in [Source::RyzenMasterSdk, Source::IntelMsr] {
+            if !self.layout.sources.contains(&source) {
+                out.push((
+                    source,
+                    absent_limit_source(
+                        source,
+                        perfy_model::board::intel_msr::MODULE_PINNED,
+                        broker_series,
+                    ),
+                ));
+            }
         }
         // Item 467 (review 447, B2-05): AMD's GPU library is missing only on a PC with an AMD GPU (PCI vendor 1002), or
         // whose GPUs are not known; an Intel-only or NVIDIA PC has nothing for it to read, and Explain named it
         // missing "(the Perfy agent is not running in this session)" while the agent ran. With the agent running, the
-        // library itself is what is missing.
+        // library itself is what is missing. Item 116 (BC-3419): the agent runs when its session series gave a usable
+        // value over the window; their existence does not tell, as the collector describes them from its start, an
+        // agent in the session or not, and the library read "not present" for every second without an agent.
         let amd_gpu = self.layout.gpus.is_empty()
             || self
                 .layout
@@ -1871,17 +2113,54 @@ impl Mapper {
                 .iter()
                 .any(|g| gpu_device(g).is_some_and(|d| d.starts_with("1002:")));
         if amd_gpu && !self.layout.has.contains("adlx") && !self.layout.has.contains("adl") {
-            let why = if self.layout.has.contains("agent") {
+            let agent_reads = self
+                .layout
+                .sources
+                .binary_search(&Source::Agent)
+                .ok()
+                .and_then(|k| self.seen.get(k))
+                .is_some_and(|seen| seen.reads(t));
+            let why = if agent_reads {
                 ReasonCode::NotPresent
             } else {
                 ReasonCode::NoAgentInSession
             };
-            out.push((Source::Adlx, why));
+            out.push((Source::Adlx, Missing::Unavailable(why)));
         }
         if !self.layout.has.contains("presentmon") {
-            out.push((Source::PresentMon, ReasonCode::NotPresent));
+            out.push((
+                Source::PresentMon,
+                Missing::Unavailable(ReasonCode::NotPresent),
+            ));
+        }
+        // Item 116 (BC-3419): a source with bound series was counted present from its series alone, so PawnIO
+        // switched off, which wrote SOURCE_ERROR every second, left Explain with "missing sources: none".
+        for (source, seen) in self.layout.sources.iter().zip(&self.seen) {
+            if let Some(flags) = seen.missing(t)
+                && !out.iter().any(|(s, _)| s == source)
+            {
+                out.push((*source, Missing::NoReading(flags)));
+            }
         }
         out
+    }
+}
+
+/// Why a CPU limit source has no bound series (N3C-F10, item 116). A build whose broker does not pin PawnIO's IntelMSR
+/// module (`intel_msr_pinned` false, `perfy_model::board::intel_msr::MODULE_PINNED`) does not read the IntelMSR reads,
+/// whatever the broker's state: this build does not include them. Otherwise, without a series of any of the broker's
+/// sources (`broker_series` false), the broker service is not installed: the Ryzen Master SDK's provider describes its
+/// series whenever it is, running or not. With broker series the stored samples do not tell why the source has none: a
+/// stopped broker and one that runs without the source both leave the SDK's series with SOURCE_ERROR samples only, so
+/// the reason is [`Missing::NotStored`] (116-correctness-1: "not present", from the broker counted as running because
+/// its series exist).
+fn absent_limit_source(source: Source, intel_msr_pinned: bool, broker_series: bool) -> Missing {
+    if source == Source::IntelMsr && !intel_msr_pinned {
+        Missing::Unavailable(ReasonCode::BuiltWithoutFeature)
+    } else if broker_series {
+        Missing::NotStored
+    } else {
+        Missing::Unavailable(ReasonCode::BrokerNotRunning)
     }
 }
 

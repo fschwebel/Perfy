@@ -11,6 +11,7 @@
 //! hardware series marked Degraded are passed as `None` by the caller (§9, proposed).
 
 use crate::workload::Workload;
+use perfy_model::frame::SampleFlags;
 use perfy_model::status::ReasonCode;
 use perfy_model::time::Timestamp;
 
@@ -48,8 +49,28 @@ pub struct SecondInput {
     /// when the stored label of such a second is IDLE with a confidence above 0. A stall (no process section was
     /// collected) never sets it.
     pub processes_thinned: bool,
-    /// Sources that are not available, with their reason (shown by Explain).
-    pub unavailable: Vec<(Source, ReasonCode)>,
+    /// The sources the second lacks, each once, with why: a source without series, with its reason, and a source whose
+    /// samples the classifier used over the [`crate::mapper::SOURCE_WINDOW_US`] up to the second gave no usable value,
+    /// with what they carried (item 116, BC-3419). Explain lists them, of the CPU's two limit sources only the vendor's
+    /// ([`crate::explain::missing_sources`]).
+    pub unavailable: Vec<(Source, Missing)>,
+}
+
+/// Why a source is in Explain's missing-source list ([`SecondInput::unavailable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// The source has no series: it is not available, for this reason.
+    Unavailable(ReasonCode),
+    /// Item 116 (116-correctness-1): the source has no series, and the stored data does not tell why (the Ryzen Master
+    /// SDK's series are stored with SOURCE_ERROR samples alike whether the broker service is stopped or runs without
+    /// the source).
+    NotStored,
+    /// Item 116 (BC-3419): the source has series, and none of their samples that the classifier used over the
+    /// [`crate::mapper::SOURCE_WINDOW_US`] up to the second had a usable value. The flags those samples carried:
+    /// SOURCE_ERROR (the source reported an error, or was absent: a component not installed, a source turned off, a
+    /// broker or agent not running), STALE (no fresh reading came), IMPLAUSIBLE (the reading was outside the metric's
+    /// physical range).
+    NoReading(SampleFlags),
 }
 
 /// CPU signals (§3, §5.1).
@@ -490,10 +511,15 @@ pub struct ProcessGpuMemory {
     pub nonlocal_bytes: u64,
 }
 
-/// Data sources named in Explain's missing-source list.
+/// Data sources named in Explain's missing-source list: each source of a series the classifier reads
+/// (`crate::mapper`, item 116).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
-    Pdh,
+    /// PDH's GPU engine and memory counters (source `pdh`, provider `gpu`).
+    PdhGpu,
+    /// PDH's disk counters (source `pdh`, provider `disk`): a provider of their own, which fails apart from the GPU
+    /// counters (116-robustness-3).
+    PdhDisk,
     ProcessSnapshot,
     RyzenMasterSdk,
     EnergyMeter,
@@ -505,13 +531,28 @@ pub enum Source {
     Network,
     /// The broker's IntelMSR reads through PawnIO (cpu-support.md §4.2): Intel's temperatures and power limits.
     IntelMsr,
+    /// PDH's processor counters (source `pdh-cpu`).
+    PdhCpu,
+    /// PDH's memory counters (source `pdh-mem`).
+    PdhMemory,
+    /// The broker's AMD SMN reads through PawnIO (`AMDFamily17`): the Tctl.
+    AmdSmn,
+    /// AMD's ADL PMLog through the agent: the GPU memory controller activity.
+    Adl,
+    /// NVIDIA's NVML through the agent.
+    Nvml,
+    /// The SATA drives' health log (SMART, device statistics).
+    AtaSmart,
+    /// The WLAN API's Wi-Fi signal strength (source `wlan`).
+    Wlan,
 }
 
 impl Source {
     pub const fn name(self) -> &'static str {
         match self {
             Source::IntelMsr => "Intel MSR reads (PawnIO)",
-            Source::Pdh => "PDH",
+            Source::PdhGpu => "PDH GPU counters",
+            Source::PdhDisk => "PDH disk counters",
             Source::ProcessSnapshot => "process snapshot",
             Source::RyzenMasterSdk => "Ryzen Master SDK",
             Source::EnergyMeter => "energy meter",
@@ -521,6 +562,13 @@ impl Source {
             Source::PresentMon => "PresentMon",
             Source::NvmeSmart => "NVMe SMART",
             Source::Network => "IP Helper",
+            Source::PdhCpu => "PDH processor counters",
+            Source::PdhMemory => "PDH memory counters",
+            Source::AmdSmn => "AMD SMN reads (PawnIO)",
+            Source::Adl => "ADL",
+            Source::Nvml => "NVML",
+            Source::AtaSmart => "SATA SMART",
+            Source::Wlan => "WLAN API",
         }
     }
 }

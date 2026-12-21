@@ -110,8 +110,12 @@ const DROP_LOG_EVERY: u64 = 1000;
 /// Frames of each slower group kept for a rebuilt mapper (LE-02), as many as the mapper keeps per slow series.
 const RECENT_SLOW_FRAMES: usize = 4;
 
-/// A frame of a slower group as the mapper takes it: its tick and its stored values.
-type SlowFrame = (Timestamp, Vec<(SeriesId, Option<f64>)>);
+/// A frame of a slower group as the mapper takes it: its tick and its stored values with their flags.
+type SlowFrame = (Timestamp, Vec<Flagged>);
+
+/// A sample as the mapper takes it (`Mapper::map_flagged`): the series, the value as stored (none for an IMPLAUSIBLE
+/// sample) and the sample's flags, from which Explain names a source that gave no usable value (item 116).
+pub(crate) type Flagged = (SeriesId, Option<f64>, SampleFlags);
 
 /// What [`prepare`] found and registered.
 pub struct Prepared {
@@ -794,7 +798,7 @@ impl Online {
                 continue;
             };
             for (tick, samples) in frames {
-                mapper.slow(*tick, period, samples);
+                mapper.slow_flagged(*tick, period, samples);
             }
         }
         self.gate_inventory = mapper.layout().inventory(&self.gate_facts);
@@ -874,12 +878,13 @@ impl Online {
     }
 
     /// The classifier's inputs from a live frame: each sample's stored value, none for an IMPLAUSIBLE one
-    /// (DEC-125: the classifier never uses a reading outside its metric's physical range).
-    pub(crate) fn live_values(&self, frame: &GroupFrame) -> Vec<(SeriesId, Option<f64>)> {
+    /// (DEC-125: the classifier never uses a reading outside its metric's physical range), with its flags (item 116:
+    /// the mapper names a source whose samples carry no usable value).
+    pub(crate) fn live_values(&self, frame: &GroupFrame) -> Vec<Flagged> {
         frame
             .samples
             .iter()
-            .map(|(id, s)| (*id, self.stored(*id, s.usable())))
+            .map(|(id, s)| (*id, self.stored(*id, s.usable()), s.flags))
             .collect()
     }
 
@@ -887,12 +892,12 @@ impl Online {
     /// nor a flag: the seconds without a sample of a series, as the store keeps them, which the mapper reads as
     /// such (item 309, DEC-223: it holds a written-once series' last value through them; `recompute` leaves them
     /// out the same way, so the relabel gives the live labels).
-    pub(crate) fn analysed_values(&self, frame: &GroupFrame) -> Vec<(SeriesId, Option<f64>)> {
+    pub(crate) fn analysed_values(&self, frame: &GroupFrame) -> Vec<Flagged> {
         frame
             .samples
             .iter()
             .filter(|(_, s)| s.value.is_some() || !s.flags.is_empty())
-            .map(|(id, s)| (*id, self.stored(*id, s.usable())))
+            .map(|(id, s)| (*id, self.stored(*id, s.usable()), s.flags))
             .collect()
     }
 
@@ -943,7 +948,7 @@ impl Online {
             None => None,
         };
         let samples = self.analysed_values(frame);
-        let mapped = self.mapper.map(frame.tick, &samples);
+        let mapped = self.mapper.map_flagged(frame.tick, &samples);
         let rows = section.as_ref().map(|s| stored_second(&s.data));
         let input = mapped.with(rows.as_ref());
         if let Some((timing, targeting)) = &mut self.frames
@@ -1202,7 +1207,7 @@ impl Online {
             return;
         }
         let samples = self.live_values(frame);
-        self.mapper.slow(frame.tick, period, &samples);
+        self.mapper.slow_flagged(frame.tick, period, &samples);
         let recent = self.recent_slow.entry(frame.group).or_default();
         recent.push_back((frame.tick, samples));
         while recent.len() > RECENT_SLOW_FRAMES {

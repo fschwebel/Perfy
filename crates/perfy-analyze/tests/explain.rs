@@ -10,7 +10,8 @@ use perfy_analyze::inventory::{ClassifierConfig, Inventory};
 use perfy_analyze::label::{Mark, State};
 use perfy_analyze::pipeline::classify;
 use perfy_analyze::score::ResourceId;
-use perfy_analyze::signals::{ProcessGpu, Source};
+use perfy_analyze::signals::{Missing, ProcessGpu, Source};
+use perfy_model::frame::SampleFlags;
 use perfy_model::status::ReasonCode;
 use perfy_model::time::Timestamp;
 use std::path::Path;
@@ -25,7 +26,10 @@ fn gpu_bound(t: i64) -> perfy_analyze::SecondInput {
     i.cpu.busy = Some(0.25);
     i.cpu.busy_core = Some(0.3);
     i.cpu.sdk = None;
-    i.unavailable = vec![(Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning)];
+    i.unavailable = vec![(
+        Source::RyzenMasterSdk,
+        Missing::Unavailable(ReasonCode::BrokerNotRunning),
+    )];
     add(
         &mut i,
         [on_dgpu(
@@ -96,7 +100,10 @@ fn explain_names_signals_thresholds_and_provenance() {
     assert!(cpu_1t.marks.is_empty() || cpu_1t.marks.contains(&Mark::Suppressed));
     assert_eq!(
         e.missing_sources,
-        vec![(Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning)]
+        vec![(
+            Source::RyzenMasterSdk,
+            Missing::Unavailable(ReasonCode::BrokerNotRunning)
+        )]
     );
 }
 
@@ -210,5 +217,60 @@ fn display_names_follow_the_ui_glossary() {
         workload_text(Workload::Build),
         "Compiling",
         "item 447: as every page names it"
+    );
+}
+
+/// Item 116 (BC-3419): a source whose series gave no usable value is named with what its samples carried over the
+/// 300 s Explain recomputes. SOURCE_ERROR is worded for both of its causes, a failed read and a source that is absent
+/// (the Ryzen Master SDK not installed beside the broker, a source turned off), never as errors alone (116-tests-3,
+/// BC-2750: "source errors" for a calm absence); a cause that is the source's state names where the window shows it.
+/// A source without a stored reading says so.
+#[test]
+fn a_source_without_a_usable_reading_is_named_with_its_state() {
+    let mut i = gpu_bound(70);
+    i.unavailable = vec![
+        (
+            Source::RyzenMasterSdk,
+            Missing::NoReading(SampleFlags::SOURCE_ERROR),
+        ),
+        (Source::Agent, Missing::NoReading(SampleFlags::STALE)),
+        (Source::PdhGpu, Missing::NoReading(SampleFlags::IMPLAUSIBLE)),
+        (
+            Source::Nvml,
+            Missing::NoReading(
+                SampleFlags::SOURCE_ERROR
+                    .with(SampleFlags::STALE)
+                    .with(SampleFlags::IMPLAUSIBLE),
+            ),
+        ),
+        (Source::AmdSmn, Missing::NotStored),
+    ];
+    let mut inputs = inputs();
+    inputs[70] = i;
+    let text = explain(
+        &inputs,
+        &Inventory::reference_machine(),
+        &ClassifierConfig::default(),
+        Timestamp::from_secs(70),
+    )
+    .expect("second in range")
+    .render();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("missing source"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "missing source: Ryzen Master SDK (no usable reading in the last 300 s: it was not available or reported \
+             errors; About, Sources says its current state)",
+            "missing source: agent (no usable reading in the last 300 s: it sent no new reading; About, Sources says \
+             its current state)",
+            "missing source: PDH GPU counters (no usable reading in the last 300 s: it gave implausible readings)",
+            "missing source: NVML (no usable reading in the last 300 s: it was not available or reported errors, sent \
+             no new reading and gave implausible readings; About, Sources says its current state)",
+            "missing source: AMD SMN reads (PawnIO) (no reading of it is stored for this range; About, Sources says \
+             its current state)",
+        ]
     );
 }

@@ -2,7 +2,9 @@
 //! second and reports why it got its label: per-resource raw S, S̃ and ON/OFF; every
 //! contributing signal with its value, thresholds and provenance; the rule path (idle gate, workload rule,
 //! causality marks, suppressions, tie-break, CAPPED tests); the confidence breakdown; missing sources with
-//! their `Unavailable` reason; and the error signals that create no score.
+//! their `Unavailable` reason (or that no reading of them is stored), or with what their samples carried when none
+//! had a usable value over the 300 s up to the second (item 116, [`crate::signals::Missing`]); and the error signals
+//! that create no score.
 //!
 //! The rendered trace is read by users (Timeline's Explain panel, `perfy explain`): resources, states, reasons and
 //! workloads are written with the display names of the UI glossary (`perfy/src/ui/glossary.rs`: "CPU (single
@@ -14,9 +16,9 @@ use crate::inventory::{ClassifierConfig, Inventory};
 use crate::label::{CappedTest, Confidence, LabelReason, Mark, State, class};
 use crate::pipeline::{Classifier, Detail, TickLabel};
 use crate::score::{ResourceId, ResourceKind, Term};
-use crate::signals::{SecondInput, Source, finite, ratio};
+use crate::signals::{Missing, SecondInput, Source, finite, ratio};
 use crate::workload::Workload;
-use perfy_model::status::ReasonCode;
+use perfy_model::frame::SampleFlags;
 use perfy_model::time::Timestamp;
 use std::fmt::Write as _;
 
@@ -64,7 +66,7 @@ pub struct Explanation {
     pub tag_notes: Vec<String>,
     /// AI inference (ai-inference.md §4): placement, phase and the limiter rule that decided.
     pub ai_notes: Vec<String>,
-    pub missing_sources: Vec<(Source, ReasonCode)>,
+    pub missing_sources: Vec<(Source, Missing)>,
     pub errors: Vec<String>,
 }
 
@@ -97,18 +99,23 @@ fn explained(
     e
 }
 
-/// The missing sources of a second for the CPU's vendor (N3C-F10): without either the Ryzen Master SDK or the
-/// broker's IntelMSR reads, an Intel CPU misses the IntelMSR reads, not an AMD tool.
+/// The missing sources of a second for the CPU's vendor (N3C-F10): the CPU's limit source is the Ryzen Master SDK on an
+/// AMD CPU and the broker's IntelMSR reads on an Intel CPU, and the mapper names each that has no series or gave no
+/// usable reading (item 116). An Intel CPU never misses the SDK, an AMD tool whose series exist wherever the broker
+/// service is installed and give nothing there; any other CPU (AMD, or a vendor not known) misses the IntelMSR reads
+/// only when their series gave no usable reading, never for having none.
 pub fn missing_sources(
-    unavailable: &[(Source, ReasonCode)],
+    unavailable: &[(Source, Missing)],
     inv: &Inventory,
-) -> Vec<(Source, ReasonCode)> {
+) -> Vec<(Source, Missing)> {
     let intel = inv.cpu.vendor == Some(crate::advice::cpus::CpuVendor::Intel);
     unavailable
         .iter()
-        .map(|(s, r)| match s {
-            Source::RyzenMasterSdk if intel => (Source::IntelMsr, *r),
-            _ => (*s, *r),
+        .copied()
+        .filter(|(s, m)| match s {
+            Source::RyzenMasterSdk => !intel,
+            Source::IntelMsr => intel || matches!(m, Missing::NoReading(_)),
+            _ => true,
         })
         .collect()
 }
@@ -273,6 +280,54 @@ pub fn reason_text(r: LabelReason) -> &'static str {
 /// `advice::words::workload_name`); the trace said "Game" and "Build" where the window said Gaming and Compiling.
 pub fn workload_text(w: Workload) -> &'static str {
     crate::advice::words::workload_name(w)
+}
+
+/// Where the window shows a source's state now, with its reason ("About, Sources"), as Explain's missing-source lines
+/// name it.
+pub const SOURCE_STATE_PAGE: &str = "About, Sources says its current state";
+
+/// Why a source is missing, in words: the reason of a source that is not available ("the Perfy broker service is not
+/// running"), that no reading of it is stored, or what the samples of a source carried when none had a usable value
+/// (item 116): "no usable reading in the last 300 s: it was not available or reported errors". SOURCE_ERROR is worded
+/// as broadly as the runtime writes it, for a failed read and for a source that is absent, turned off or not installed
+/// alike (116-tests-3, BC-2750: "source errors" called a calm absence a fault); a sample STALE "sent no new reading",
+/// one IMPLAUSIBLE "gave implausible readings". A line whose cause is the source's state names where the window shows
+/// it ([`SOURCE_STATE_PAGE`]).
+pub fn missing_text(m: Missing) -> String {
+    match m {
+        Missing::Unavailable(reason) => reason.describe().to_owned(),
+        Missing::NotStored => {
+            format!("no reading of it is stored for this range; {SOURCE_STATE_PAGE}")
+        }
+        Missing::NoReading(flags) => {
+            let what: Vec<&str> = [
+                (
+                    SampleFlags::SOURCE_ERROR,
+                    "was not available or reported errors",
+                ),
+                (SampleFlags::STALE, "sent no new reading"),
+                (SampleFlags::IMPLAUSIBLE, "gave implausible readings"),
+            ]
+            .into_iter()
+            .filter(|(f, _)| flags.contains(*f))
+            .map(|(_, words)| words)
+            .collect();
+            let window = crate::mapper::SOURCE_WINDOW_US.div_euclid(1_000_000);
+            let state = match what.split_last() {
+                None => String::new(),
+                Some((last, [])) => format!(": it {last}"),
+                Some((last, rest)) => format!(": it {} and {last}", rest.join(", ")),
+            };
+            let page = if flags.contains(SampleFlags::SOURCE_ERROR)
+                || flags.contains(SampleFlags::STALE)
+            {
+                format!("; {SOURCE_STATE_PAGE}")
+            } else {
+                String::new()
+            };
+            format!("no usable reading in the last {window} s{state}{page}")
+        }
+    }
 }
 
 /// A resource mark in words ("caused by Memory").
@@ -483,8 +538,8 @@ impl Explanation {
         if self.missing_sources.is_empty() {
             let _ = writeln!(s, "missing sources: none");
         }
-        for (src, reason) in &self.missing_sources {
-            let _ = writeln!(s, "missing source: {} ({})", src.name(), reason.describe());
+        for (src, why) in &self.missing_sources {
+            let _ = writeln!(s, "missing source: {} ({})", src.name(), missing_text(*why));
         }
         for e in &self.errors {
             let _ = writeln!(s, "error: {e}");
