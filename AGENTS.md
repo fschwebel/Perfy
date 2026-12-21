@@ -88,8 +88,9 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
 
 - Test groups limited to one test at a time (`max-threads = 1`, `.config/nextest.toml`): `etw` holds the ETW tests;
   `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared for hardware tests and hold none yet;
-  `relabel-template` and `compare-templates` hold the tests that copy a template store (`perfy_testkit::template`,
-  item 510), so that the first builds it and the others copy it.
+  `relabel-template`, `compare-builds` and `compare-game-then-build` hold the tests that copy template stores
+  (`perfy_testkit::template`, item 510): each group runs its tests one at a time, the first test that asks for a
+  template builds it and the others copy it (the templates of each group: testing.md section 3).
 - Tests inject every global name (pipe names, ETW session names, `Global\Access_*` mutex names) as
   `perfy-test-<uuid>`, so they never block board vendor utilities, HWiNFO or AMD's own capture. Each test uses its own temporary
   data directory.

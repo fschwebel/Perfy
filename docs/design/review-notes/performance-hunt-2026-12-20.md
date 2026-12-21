@@ -46,10 +46,12 @@ M6 also shows where the rest of the suite's time goes: the tests whose time did 
 (the Advice replays of `perfy-collector`, the store's daily-job and oracle tests, the broker) wait on the disk or the
 clock. For the Advice replays it is the disk, measured on 2026-12-21 (item 510): the 93 tests of `workload_cmd` and
 `advice_cmd` in the default profile summed 335 s with the store's writers at `synchronous=FULL`, as shipped, and 65 s
-in a build whose writers commit with `synchronous=OFF` (medians of three interleaved runs of each build, 8 test
-threads; the run took 53 to 58 s against 11 to 13 s). About four fifths of their time is the wait for the flush of
-each commit; the four slowest `advice_cmd` tests, whose writers use the default stage policy (a commit for every 5 s
-of ticks), took 11 to 36 times as long with the flushes as without.
+in a build whose writers commit with `synchronous=OFF` (the sum of each test's median over three interleaved runs of
+each build; the medians of the three runs' sums are 334 s and 70 s; 8 test threads; the run took 53 to 58 s against
+11 to 13 s). Unlike the runs of section 1, these ran while two other tracks built and tested and other workloads ran
+on the PC, which lengthens the waits for the disk. About four fifths of their time (79 to 81 %, by either statistic)
+is the wait for the flush of each commit; the four slowest `advice_cmd` tests, whose writers use the default stage
+policy (a commit for every 5 s of ticks), took 11 to 36 times as long with the flushes as without.
 
 ## 3. Findings
 

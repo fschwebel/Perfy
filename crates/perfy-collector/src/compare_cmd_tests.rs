@@ -46,9 +46,85 @@ fn template(
     perfy_testkit::template::copy_into(name, dir.path(), |into| {
         let scratch = TestDir::new(name);
         let db = build(&scratch);
-        std::fs::copy(&db, into.join(crate::datadir::DB_FILE)).expect("template database");
+        copy_folded(&db, &into.join(crate::datadir::DB_FILE));
     });
     dir.join(crate::datadir::DB_FILE)
+}
+
+/// Copies the store `db`, whose writers are closed, to `to` as one file: its write-ahead log is folded into it first.
+/// The last writer's close folds the log only when no other connection is open, and the replay host can leave its
+/// relabel thread reading past its stop (`relabel_worker::STOP_WAIT`), so the log may still hold the last commits
+/// (review 510-correctness-1). A reader that keeps the log busy fails the build instead of leaving a template
+/// without them.
+fn copy_folded(db: &std::path::Path, to: &std::path::Path) {
+    perfy_store::db::checkpoint_truncate(db).unwrap_or_else(|e| {
+        panic!(
+            "fold the log of {} before its copy: {e}; a connection still reads it",
+            db.display()
+        )
+    });
+    std::fs::copy(db, to).expect("template database");
+}
+
+/// Records `count` `perfy run` marks in the store at `db`, one a minute from `first` minutes after T0, each committed
+/// with a stage row; the writer is closed when it returns.
+fn record_marks(db: &std::path::Path, first: i64, count: i64) {
+    let mut w = Writer::resume(
+        open(db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    for minute in first..first + count {
+        w.record(Event::Mark {
+            ts: Timestamp::from_secs(T0 + 60 * minute),
+            stop: false,
+            label: "build".to_owned(),
+            sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            run: None,
+            root: None,
+        });
+        w.stage().expect("stage");
+    }
+}
+
+/// The number of events the store at `db` holds.
+fn events(db: &std::path::Path) -> usize {
+    StoreView::open(db)
+        .expect("view")
+        .events(Timestamp::from_secs(0), Timestamp::from_secs(T0 + DAY))
+        .expect("events")
+        .len()
+}
+
+/// Review 510-correctness-1: a writer that closes while another connection is open (here an idle reader) leaves its
+/// commits in the log; the template's copy holds them (a copy of the main file alone held 1 mark of 3).
+#[test]
+fn a_template_copy_holds_the_commits_left_in_the_log() {
+    let dir = TestDir::new("compare-fold");
+    let db = dir.join(crate::datadir::DB_FILE);
+    record_marks(&db, 0, 1);
+    let reader = open(&db, Access::ReadOnly).expect("reader");
+    record_marks(&db, 1, 2);
+    let copy = TestDir::new("compare-fold-copy");
+    copy_folded(&db, &copy.join(crate::datadir::DB_FILE));
+    drop(reader);
+    assert_eq!(events(&copy.join(crate::datadir::DB_FILE)), 3);
+}
+
+/// Review 510-correctness-1: while a reader keeps the log busy (a read transaction older than the last commits),
+/// the copy fails instead of leaving out the commits the log holds.
+#[test]
+fn a_store_whose_log_a_reader_keeps_is_not_copied() {
+    let dir = TestDir::new("compare-fold-busy");
+    let db = dir.join(crate::datadir::DB_FILE);
+    record_marks(&db, 0, 1);
+    let reader = StoreView::open(&db).expect("reader");
+    record_marks(&db, 1, 2);
+    let copy = TestDir::new("compare-fold-busy-copy");
+    let to = copy.join(crate::datadir::DB_FILE);
+    let failed = std::panic::catch_unwind(|| copy_folded(&db, &to)).is_err();
+    drop(reader);
+    assert_eq!((failed, to.exists()), (true, false));
 }
 
 /// The store of [`replayed_builds`], copied into `dir`; returns its database path.

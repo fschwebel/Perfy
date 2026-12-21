@@ -25,6 +25,11 @@ pub struct TestDir {
 impl TestDir {
     /// Creates the directory. `label` (letters, digits, `-`) makes failures easier to trace.
     pub fn new(label: &str) -> Self {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    /// [`TestDir::new`] in the existing folder `base` instead of the system temporary folder.
+    pub(crate) fn new_in(base: &Path, label: &str) -> Self {
         let clean: String = label
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -35,7 +40,7 @@ impl TestDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = base.join(format!(
             "perfy-test-{clean}-{}-{n}-{nanos}",
             std::process::id()
         ));

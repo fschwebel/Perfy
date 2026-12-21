@@ -191,6 +191,31 @@ pub fn stored(w: &Writer) -> Stored {
     out
 }
 
+/// The first tick at which `a` and `b` differ, as a short text: its group, its index, each side's tick count and
+/// each side's tick and samples there; `None` when they hold the same ticks. A store of a day prints megabytes, so
+/// a test asserts on this instead of on the stores themselves.
+pub fn first_difference(a: &Stored, b: &Stored) -> Option<String> {
+    let groups: std::collections::BTreeSet<GroupId> = a.keys().chain(b.keys()).copied().collect();
+    groups.into_iter().find_map(|group| {
+        let (x, y) = (
+            a.get(&group).map_or(&[][..], Vec::as_slice),
+            b.get(&group).map_or(&[][..], Vec::as_slice),
+        );
+        (0..x.len().max(y.len()))
+            .find(|i| x.get(*i) != y.get(*i))
+            .map(|i| {
+                format!(
+                    "group {}, tick {i} of {} against {}: {:?} against {:?}",
+                    group.0,
+                    x.len(),
+                    y.len(),
+                    x.get(i),
+                    y.get(i)
+                )
+            })
+    })
+}
+
 /// Per series, the first and the last tick of `data` at which it has a sample (valid or flagged).
 pub fn spans_of(data: &Stored) -> BTreeMap<SeriesId, (Timestamp, Timestamp)> {
     let mut spans: BTreeMap<SeriesId, (Timestamp, Timestamp)> = BTreeMap::new();

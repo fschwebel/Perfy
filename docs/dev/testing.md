@@ -210,12 +210,24 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
 - Test groups with `max-threads = 1` for exclusive resources. `etw` is assigned (the PresentMon ETW tests and the 3D
   window test, which must not run beside each other). `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared, and no
   override assigns a test to them yet; assign one when a test touches that resource.
-- Test groups with `max-threads = 1` for the tests that copy one template store (section 4, item 510):
-  `relabel-template` (perfy-store's relabel tests) and `compare-templates` (the six Compare tests of perfy-collector
-  that copy the replayed builds or the game-then-build store). The first test of a group builds the template and the
-  others copy it; nextest keeps a test that waits for its group out of the test threads, where tests run side by
-  side would each wait for the one build in a thread of its own. A new test that copies one of these templates joins
-  its group.
+- Test groups with `max-threads = 1` for the tests that copy template stores (section 4, item 510). Each group runs
+  its tests one at a time, and the first test that asks for a template builds it while the others copy it; nextest
+  keeps a test that waits for its group out of the test threads, where tests run side by side would each wait for
+  the one build in a thread of their own. The groups run beside each other, so the builds of different templates
+  overlap:
+  - `relabel-template`: perfy-store's relabel tests (`relabel::tests`). 21 copy the template `relabel-36-0.9` (one
+    of them also `relabel-0-0.9`), one copies `relabel-34-0.75`, one builds its own template under a long folder,
+    and three copy none.
+  - `compare-builds`: the four Compare tests of perfy-collector that copy only `compare-builds` (the replayed
+    builds).
+  - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
+    `compare-builds`.
+
+  A new test that copies one of these templates joins its group; a new template gets a group of its own. Measured
+  on 2026-12-21 with the relabel and Compare tests alone (8 test threads, three interleaved runs, each without
+  templates): the run took 8.6 to 8.9 s with a group per Compare template, 11.1 to 12.3 s with one group for both,
+  and 8.9 to 9.3 s without groups; the summed test time was 28 s, 22 s and 52 s. Two replays at once share the
+  disk's flushes (BC-3334), so the overlap shortens the run and lengthens each build.
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).
 - Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
@@ -253,9 +265,17 @@ Rules per tier:
     store, a replayed week) is built once per build of the test executable and copied into each test's own
     directory. The first test that asks builds it under the template's file lock, the others wait for the lock and
     copy its files; the templates live beside the test executable, in a folder named after the executable's size
-    and modification time, so a rebuilt binary builds them again. `name` holds every parameter of the build. A
-    store's copy is opened again like a store after a restart (`Writer::resume`), so a fixture whose open block
-    matters stages it before the build returns (`relabel_tests.rs`: `the_copied_template_holds_what_its_writer_held`).
+    and modification time, so a rebuilt binary builds them again. `name` holds every parameter of the build, in
+    lower-case letters, digits, `-`, `_` and `.` (Windows compares names without case; device names such as `nul`
+    are refused). The build runs in a `TestDir` under the system temporary folder, whose files are then copied
+    beside the executable: the build folder's path grows with the checkout's, and SQLite cannot open a path of 260
+    characters or more (BC-3335). A build that does not finish (a panic, or a test stopped at its time limit) is
+    not tried again in the same run: the run's other tests that ask for the template fail at once and name the
+    earlier attempt, and the next run builds it (BC-91). A store's copy is opened again like a store after a
+    restart (`Writer::resume`), so a fixture whose open block matters stages it before the build returns
+    (`relabel_tests.rs`: `the_copied_template_holds_what_its_writer_held`); a store copied as one file has its log
+    folded first (`compare_cmd_tests.rs`: `copy_folded`), since a writer that closes while another connection is
+    open leaves its last commits in the log.
   - `check(name, cases, |rng, case| ...)`: deterministic property runner (DEC-77). `Rng` is xoshiro256** seeded
     through SplitMix64, with helpers for ranges, edge-biased integers (`edgy_i64`) and random bytes. The base seed
     is derived from the property name, so runs are reproducible; a failure panics with the seed and the case index.

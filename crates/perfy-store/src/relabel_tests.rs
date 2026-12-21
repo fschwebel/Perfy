@@ -158,6 +158,11 @@ fn store_with(
         dir.path(),
         |into| drop(build(into, upgrade, marker)),
     );
+    resumed(dir)
+}
+
+/// The store copied into `dir`, opened again by a writer as after a restart.
+fn resumed(dir: &TestDir) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
     let conn = db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let w = Writer::resume(conn, policy()).expect("resume");
     let series = label_metrics(&w);
@@ -231,9 +236,11 @@ fn pending(w: &Writer, labels: &LabelSeries, version: u32) -> Vec<i64> {
 }
 
 /// Item 510: the copied template, resumed, holds what the writer that built it held: every sealed block, the open
-/// block (20:00 to 21:00 of day 2) and the series' spans.
+/// block (20:00 to 21:00 of day 2) and the series' spans. A difference is told by its first tick (the stores hold
+/// 16 200 ticks a side).
 #[test]
 fn the_copied_template_holds_what_its_writer_held() {
+    use crate::testutil::{first_difference, stored};
     let fresh = TestDir::new("relabel-template-fresh");
     let built = build(fresh.path(), 36, 0.9);
     let dir = TestDir::new("relabel-template-copy");
@@ -242,9 +249,28 @@ fn the_copied_template_holds_what_its_writer_held() {
         series.iter().map(|(_, id)| w.series_span(*id)).collect()
     };
     assert_eq!(
-        (crate::testutil::stored(&copy), spans(&copy)),
-        (crate::testutil::stored(&built), spans(&built))
+        (
+            first_difference(&stored(&copy), &stored(&built)),
+            spans(&copy)
+        ),
+        (None, spans(&built))
     );
+}
+
+/// Item 510 (review 510-tests-1): the templates live beside the test executable, in the build folder, whose path
+/// grows with the checkout's, and SQLite opens no path of 260 characters or more. A template whose folder is that
+/// long is built and copied as under a short one (before: SQLite could not open its database, "unable to open
+/// database file").
+#[test]
+fn a_template_under_a_long_folder_is_built_and_copied() {
+    let base = TestDir::new("relabel-long");
+    let root = base.path().join("t".repeat(200));
+    let dir = TestDir::new("relabel-long-copy");
+    perfy_testkit::template::copy_from(&root, "1-2", "relabel-36-0.9", dir.path(), |into| {
+        drop(build(into, 36, 0.9));
+    });
+    let (w, _, labels) = resumed(&dir);
+    assert_eq!(pending(&w, &labels, NEW), [32, 28, 24, 0]);
 }
 
 #[test]
