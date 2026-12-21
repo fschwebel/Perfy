@@ -276,6 +276,56 @@ fn slow_every_page_draws_hostile_data_campaign() {
     });
 }
 
+/// Item 526 (BC-3428): the settings generator draws every choice without a pending change, and with one each choice
+/// that has a longer choice to keep (Keep summaries too); the longest has none. It panicked with "below(0)" on a
+/// pending change of the longest choice, Keep everything, and never drew one for Keep summaries, so the campaign
+/// above drew nothing from item 206 (2026-11-10) to item 526.
+#[test]
+fn hostile_settings_draw_every_choice_with_and_without_a_pending_change() {
+    use perfy_model::retention::Choice;
+    let mut drawn = std::collections::BTreeSet::new();
+    perfy_testkit::check("hostile-settings-choices", 200, |rng, _| {
+        let reply = hostile::settings(rng);
+        drawn.insert((reply.choice.code(), reply.pending.is_some()));
+        Ok(())
+    });
+    // BC-3412: one replayed case draws one reply.
+    if perfy_testkit::prop::whole_campaigns() {
+        let expected: std::collections::BTreeSet<(u8, bool)> = Choice::all()
+            .iter()
+            .flat_map(|c| {
+                let has_longer = Choice::all().iter().any(|l| l.code() > c.code());
+                [(c.code(), false), (c.code(), has_longer)]
+            })
+            .collect();
+        assert_eq!(drawn, expected);
+    }
+}
+
+/// Item 526 (BC-3428): each settings reply of the hostile generator reaches the window as drawn. The trace source
+/// encodes and decodes every answer, so a reply the wire refuses (a pending change that does not shorten) would reach
+/// the pages as an error instead of the hostile settings the campaign means to draw.
+#[test]
+fn every_hostile_settings_reply_reaches_the_window_as_drawn() {
+    use perfy::ui::source::trace_settings::ServedSettings;
+    let ack = perfy_wire::ui::HelloAck {
+        proto_version: perfy_wire::ui::PROTO_VERSION,
+        build_id: perfy_ipc::client::build_id(),
+    };
+    perfy_testkit::check("hostile-settings-on-the-wire", 200, |rng, _| {
+        let drawn = hostile::settings(rng);
+        let served = ServedSettings::served(drawn.clone()).answer(
+            &ack,
+            perfy_wire::ui::Request::Settings,
+            perfy_model::time::Timestamp::from_micros(0),
+        );
+        match served {
+            Ok(reply) if reply == drawn => Ok(()),
+            other => Err(format!("{drawn:?} reached the window as {other:?}")),
+        }
+    });
+}
+
 #[test]
 fn every_page_draws_with_no_data_at_all() {
     let mut trace = fixture_trace();

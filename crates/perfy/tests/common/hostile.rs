@@ -583,16 +583,23 @@ pub fn health(rng: &mut perfy_testkit::Rng) -> HealthReply {
 }
 
 /// History and recording settings a broken or newer service could send (#87, #88), valid on the wire: any choice,
-/// a grace of any times (in the past, at the ends of time) for a shortening, a stop at any time, sizes from zero
-/// to `u64::MAX`, any ratio and day count, and a file error of hostile text.
+/// a shortening from any longer choice (the longest has none) whose grace has any times (in the past, at the ends of
+/// time), a stop at any time, sizes from zero to `u64::MAX`, any ratio and day count, and a file error of hostile
+/// text.
 pub fn settings(rng: &mut Rng) -> perfy_wire::settings::SettingsReply {
     use perfy_model::retention::Choice;
     use perfy_wire::settings::{MeasuredProfile, PendingChange, Recording, SettingsReply};
     let all = Choice::all();
     let choice = all[rng.below(all.len() as u64) as usize];
     let time = |rng: &mut Rng| Timestamp::from_micros(rng.edgy_i64());
-    let pending = (choice != Choice::KeepSummaries && rng.chance(0.5)).then(|| {
-        let longer = &all[choice.code() as usize..];
+    // The kept choice of a shortening keeps more than the reply's: a higher code, the wire's rule. Picked by that
+    // rule, not by a choice's place in the list or by naming the longest (BC-3428).
+    let longer: Vec<Choice> = all
+        .iter()
+        .copied()
+        .filter(|c| c.code() > choice.code())
+        .collect();
+    let pending = (!longer.is_empty() && rng.chance(0.5)).then(|| {
         let kept = longer[rng.below(longer.len() as u64) as usize];
         let at = time(rng);
         let before = |rng: &mut Rng| {
