@@ -1302,9 +1302,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   arrive or from a service without them). A second before the cutoff is not asked, and it, or one the collector
   holds no raw data for, reads "Second-by-second detail is kept 7 days (History and recording, in Settings): this
   second is explained from its label, episode and session." ("No second-by-second detail is stored for this second:
-  ..." with raw data kept forever; item 281, BC-2959). Tests: `timeline`
-  `the_raw_retention_follows_the_services_choice`, `the_raw_cutoff_counts_whole_utc_days_before_today`;
-  `ui_timeline` `the_raw_retention_is_the_one_of_the_history_size_in_both_themes`.
+  ..." with raw data kept forever; item 281, BC-2959). Explain takes the default 30 days only from a service without
+  settings (protocol before 7); before the settings of the connection are known (the window asks them again at each
+  connection) and after a failed request of them, it takes no cutoff and asks the service, which says whether it
+  holds the second (`timeline::explain_cutoff`, item 527, BC-3432: decided from the default 30 days, a second older
+  than that read "No second-by-second detail is stored for this second" under "Keep everything", unasked). Tests:
+  `timeline`
+  `the_raw_retention_follows_the_services_choice`, `the_raw_cutoff_counts_whole_utc_days_before_today`,
+  `the_explain_cutoff_waits_for_the_settings_of_the_connection`; `ui_timeline`
+  `the_raw_retention_is_the_one_of_the_history_size_in_both_themes`,
+  `a_second_clicked_before_the_settings_of_a_connection_are_known_is_asked_in_both_themes`.
 - Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): the range bar of the range
   shared with Measurements (item 297, §3.2 "One time context"; `history::shared_bar` over `widgets::range_bar`,
   LUI-40: presets of 15 min to All, 15 min by default, "Custom", Earlier and Later by half the range, Zoom out, Back,
@@ -1329,15 +1336,26 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Measurements' charts selects nothing (E2 of the item's review). "Refresh" or F5 on either page and a new connection
   ask the second explained again, its Explain and its stored record, the next time Bottlenecks is drawn and once
   (item 527, BC-221, BC-3392: before, a failed Explain read "The explanation could not be made" until another second
-  was selected): the second keeps the count of "Refresh" and the connection it was asked on (or its Explain answered
-  over: a second clicked while the service was away is asked once on the next connection), and is asked without
-  being selected again, so that the selected second and Measurements' cursor stay where they are; a second selected
-  after the refresh is asked once, by its selection. Tests: `ui_timeline`
-  `refresh_and_f5_ask_a_refused_explain_and_record_again_in_both_themes`,
+  was selected): the second keeps the count of "Refresh" and the connection it was asked on (or its Explain or record
+  answered over: a second clicked while the service was away is asked once on the next connection, BC-3431), and is
+  asked without being selected again, so that the selected second and Measurements' cursor stay where they are; a
+  second selected after the refresh is asked once, by its selection. A new connection asks it once the connection's
+  settings are known (they decide whether a second past the raw retention is asked, BC-3432), and not while a request
+  of it is in flight: the session sends that request on the new connection (one held while the service is busy, too).
+  While it is asked again, the panel keeps what it shows of the second, the fold "How Perfy decided" and its keyboard
+  focus included, as the lanes keep theirs ("Updating"), until the new answer (BC-3433: before, it read "Explaining").
+  Tests: `ui_timeline`
+  `refresh_and_f5_ask_a_refused_explain_and_record_again_in_both_themes` (pressed on either page),
   `a_new_connection_asks_a_refused_explain_and_record_again_in_both_themes`,
   `asking_the_second_explained_again_moves_neither_it_nor_measurements_cursor_in_both_themes`,
   `a_second_selected_before_the_timeline_answer_is_asked_once_in_both_themes`,
-  `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`. Over protocol 2 the page shows the
+  `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`,
+  `a_second_past_the_retention_clicked_while_the_service_is_away_is_read_once_in_both_themes`,
+  `a_second_clicked_while_away_is_asked_once_after_a_busy_reconnection_in_both_themes`,
+  `a_new_connection_on_bottlenecks_asks_an_old_second_kept_forever_in_both_themes`,
+  `a_new_connection_on_bottlenecks_leaves_a_second_past_the_retention_unasked_in_both_themes`,
+  `the_answer_stays_shown_while_the_second_is_asked_again_in_both_themes`,
+  `f5_leaves_the_keyboard_focus_on_the_trace_fold_in_both_themes`. Over protocol 2 the page shows the
   "older service" sentence. Not yet: opening Compare
   from a segment (the per-resource S̃ bars are in the Explain panel, item 282).
 - Details on click (DEC-139, TL-NO-LISTS): the page has no Runs, Episodes or Sessions list under the lanes (the full
@@ -2848,13 +2866,14 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
     for the connection to the service" or "Loading the advice from the service". The Hardware support summary reads
     "Not checked now: CPU, GPU, ..." when no component could be checked, not "0 of 8 components supported";
   - a request made while the service is away waits in the session's queue and goes on the next connection, and its
-    answer belongs to that connection: Advice, Compare and Bottlenecks' Explain record the connection an answer came
-    over when they take it (item 527, BC-3431: before, such advice was cleared with "The advice from before the
-    reconnection was cleared; it is loaded again" and asked a second time, and such a comparison read "From before
-    the disconnection"). Tests: `ui_advice`
+    answer belongs to that connection: Advice, Compare, and Bottlenecks for the Explain and the stored record of the
+    second it explains, keep the connection an answer came over when they take it (item 527, BC-3431: before, such
+    advice was cleared with "The advice from before the reconnection was cleared; it is loaded again" and asked a
+    second time, and such a comparison read "From before the disconnection"). Tests: `ui_advice`
     `advice_asked_while_the_service_is_away_is_shown_once_connected_in_both_themes`, `ui_compare`
     `a_comparison_asked_while_the_service_is_away_has_no_disconnection_note_in_both_themes`, `ui_timeline`
-    `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`.
+    `a_second_explained_while_the_service_is_away_is_asked_once_in_both_themes`,
+    `a_second_past_the_retention_clicked_while_the_service_is_away_is_read_once_in_both_themes`.
 - **FormatProfile**: no `perfy-win` API reads the Windows user locale (`GetLocaleInfoEx`). The decimal style is a
   per-user setting (decimal point with U+202F grouping, or decimal comma with space grouping), dates are ISO 8601
   and times 24-hour. The zone (PG-04, `ui::tz::TimeZone::system`) is the zone Windows uses, named by its registry

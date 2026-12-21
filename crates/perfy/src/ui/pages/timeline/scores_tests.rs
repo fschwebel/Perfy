@@ -607,6 +607,60 @@ fn the_record_takes_its_parts_and_ignores_stale_ones() {
     assert_eq!(s.error.as_ref().map(|(at, _)| *at), Some(t));
 }
 
+/// The answer of a `QuerySeriesMeans` of one minute: each series' mean.
+fn means(values: &[(u32, f32)]) -> Result<(SeriesData, ColumnMeans), SourceError> {
+    let data = answer(Tier::Minute, values)?;
+    Ok((
+        data,
+        ColumnMeans::means_only(values.iter().map(|(_, v)| vec![*v]).collect()),
+    ))
+}
+
+/// Item 527 (BC-3431): an answer to the record of the second explained, its own or its minute's means, counts the
+/// second as asked on the connection it came over, as its Explain's answer does. A second past the raw retention asks
+/// its record alone: asked while the service was away (on no connection), it was asked a second time on the next
+/// connection (527-correctness-2).
+#[test]
+fn an_answer_to_the_record_counts_the_second_as_asked_on_its_connection() {
+    use super::super::{Explained, TimelineState};
+    let t = Timestamp::from_secs(1_791_072_000);
+    let (on, later) = (
+        Some(Timestamp::from_secs(100)),
+        Some(Timestamp::from_secs(200)),
+    );
+    let series = catalogue(&[("label.state", EntityKey::system())]);
+    for (case, scope) in [("its own", Scope::Second), ("its minute's", Scope::Minute)] {
+        let mut s = TimelineState {
+            explained: Some(Explained {
+                at: t,
+                refresh: 0,
+                connection: None,
+            }),
+            second: SecondRecord {
+                asked: Some(Asked {
+                    at: t,
+                    scope,
+                    pending: vec![7],
+                    values: Vec::new(),
+                    past_raw: false,
+                }),
+                ..SecondRecord::default()
+            },
+            ..TimelineState::default()
+        };
+        let next = match scope {
+            Scope::Second => s.accept_record(7, &answer(Tier::Raw, &[(1, 2.0)]), &series, on),
+            Scope::Minute => s.accept_record_means(7, &means(&[(1, 2.0)]), &series, on),
+        };
+        assert_eq!(next, Next::Taken, "{case}");
+        assert_eq!(
+            [s.stale_second(0, on), s.stale_second(0, later)],
+            [None, Some(t)],
+            "{case}"
+        );
+    }
+}
+
 /// The bars keep at least 3:1 against their track (the lanes' background) in both themes, in every family colour
 /// and its second shade (WCAG 1.4.11).
 #[test]

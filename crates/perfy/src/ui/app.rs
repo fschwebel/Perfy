@@ -767,11 +767,12 @@ impl App {
                 Some(Event::Series { request, result }) => {
                     use crate::ui::pages::timeline::scores::{self, Next, Scope};
                     // Item 282: the stored record of the second Bottlenecks explains.
-                    match self
-                        .timeline
-                        .second
-                        .accept(request, &result, &self.model.series)
-                    {
+                    match self.timeline.accept_record(
+                        request,
+                        &result,
+                        &self.model.series,
+                        self.model.connected_at,
+                    ) {
                         Next::NotOurs => {
                             // Item 283: the score lanes of Bottlenecks, else the History page.
                             let now = self.clock.now_utc();
@@ -784,10 +785,12 @@ impl App {
                     }
                 }
                 Some(Event::SeriesMeans { request, result }) => {
-                    let ours =
-                        self.timeline
-                            .second
-                            .accept_means(request, &result, &self.model.series);
+                    let ours = self.timeline.accept_record_means(
+                        request,
+                        &result,
+                        &self.model.series,
+                        self.model.connected_at,
+                    );
                     if ours == crate::ui::pages::timeline::scores::Next::NotOurs
                         && !self.history.power.accept(request, &result)
                         && !self.now_power.accept(request, &result)

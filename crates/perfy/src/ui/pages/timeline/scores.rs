@@ -125,6 +125,11 @@ impl SecondRecord {
         self.asked.as_ref().is_some_and(|a| a.at == at)
     }
 
+    /// The second whose record is being asked.
+    pub fn asked_at(&self) -> Option<Timestamp> {
+        self.asked.as_ref().map(|a| a.at)
+    }
+
     /// Takes one part of the answer `request`; the values are read with the catalogue `series`. Stale answers (a
     /// request of a second asked before) are not ours.
     fn take(

@@ -1760,10 +1760,14 @@ mod tests {
             Err(SourceError::new(crate::ui::source::ErrorKind::Server, "x")),
             connected
         ));
-        assert!(
-            s.result_notes(&cx, connected).is_empty(),
-            "{:?}",
-            s.result_notes(&cx, connected)
+        // 527-tests-2: the result is taken, on the answer's connection; no note alone also holds with no result.
+        assert_eq!(
+            (
+                s.data.is_some(),
+                s.answered.as_ref().map(|a| a.connected_at),
+                s.result_notes(&cx, connected)
+            ),
+            (true, Some(connected), Vec::<&str>::new())
         );
     }
 

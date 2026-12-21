@@ -1068,6 +1068,8 @@ fn a_comparison_asked_while_the_service_is_away_has_no_disconnection_note_in_bot
         h.get_by_label("Reconnect now").click();
         h.run_steps(6);
         assert_eq!(asked.load(SeqCst), 1, "{look:?}: asked once");
+        // 527-tests-2: the result is shown; no note alone also holds when no result was taken.
+        assert_eq!(value_of(&h, "Wall time better is"), "Lower", "{look:?}");
         assert!(
             !has_value(&h, "Result note"),
             "{}",
