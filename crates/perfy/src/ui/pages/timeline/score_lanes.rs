@@ -12,8 +12,9 @@
 //! is asked again, twice as long at each refusal that follows, at most [`RETRY_MAX_US`], until an answer; another
 //! range is asked at once. Before, a range refused while no earlier answer was kept was asked again at each answer.
 //!
-//! The scores are asked again with each answer of the Timeline they are drawn with ([`Key::answer`], item 310): after
-//! "Refresh" or F5 and on a new connection, which ask the Timeline again, also over an unchanged range.
+//! "Refresh" or F5 and a new connection ask the scores again, also over an unchanged range ([`Key::refresh`],
+//! [`Key::connection`], item 310), once the Timeline answer they bring is shown; the workload filter, which the scores
+//! do not depend on, asks nothing. Nothing is asked while the service is not connected.
 
 use super::scores;
 use crate::ui::app::App;
@@ -31,16 +32,21 @@ use perfy_wire::timeline::TimelinePer;
 use perfy_wire::ui::{Column, MAX_QUERY_IDS, MAX_QUERY_PX, SeriesData, SeriesQuery};
 use std::collections::BTreeMap;
 
-/// The range and the columns of a request, and the Timeline answer the lanes are drawn with.
+/// The range and the columns of a request, the count of "Refresh" and the connection it is asked on.
+///
+/// Item 310 (BC-221): before, a range asked or answered last was not asked again, so "Refresh" left the scores of
+/// before. Keyed then by the revision of the Timeline answer read, which reading another answer kept by the window's
+/// cache renews, each click on another workload filter asked the same scores again and lifted the wait of a refused
+/// range (BC-91).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     pub from: Timestamp,
     pub to: Timestamp,
     pub px: u16,
-    /// The revision of the Timeline answer shown (`TimelineState::data`): another answer of the same range ("Refresh"
-    /// or F5, a new connection) asks the scores again (item 310, BC-221: before, a range asked or answered last was
-    /// not asked again, so "Refresh" left the scores of before).
-    pub answer: u64,
+    /// How many times "Refresh" or F5 asked both pages again (`HistoryState::refreshes`).
+    pub refresh: u64,
+    /// The connection the scores are asked on (`Model::connected_at`).
+    pub connection: Option<Timestamp>,
 }
 
 /// The columns of one series.
@@ -169,9 +175,9 @@ impl ScoreLanes {
 }
 
 /// Asks the scores of `key` unless they were asked last or refused less than their wait ago (BC-91); nothing when the
-/// catalogue holds no score series.
+/// catalogue holds no score series, nor while the service is not connected (the scores kept stay drawn).
 pub fn ask(app: &mut App, key: Key) {
-    if !app.timeline.score_lanes.due(key, app.clock.now_utc()) {
+    if !app.model.is_connected() || !app.timeline.score_lanes.due(key, app.clock.now_utc()) {
         return;
     }
     let ids: Vec<SeriesId> = app

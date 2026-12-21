@@ -14,7 +14,7 @@
 //! - At most [`MAX_ENTRIES`] keys are kept; the least recently asked one without a request in flight leaves first.
 //! - Item 310: the answers kept hold at most [`MAX_BYTES`] ([`answer_bytes`]): past it, the least recently asked key
 //!   leaves, never the key just answered, the key asked last nor a key in flight. The entry bound alone let 16
-//!   answers filled to the wire's caps hold about 245 MB.
+//!   answers filled to the wire's caps hold about 233 MiB.
 //!
 //! The replies are shared (`Arc`), so that a page keeps the one it shows without copying its runs at every frame.
 //! Each answer taken has a revision of its own ([`TimelineCache::revised`]): Bottlenecks keeps what it builds from
@@ -36,9 +36,9 @@ use std::sync::Arc;
 pub const MAX_ENTRIES: usize = 16;
 
 /// The bytes the answers kept hold at most ([`answer_bytes`]), unless the answers of the key just answered, of the key
-/// asked last and of the keys in flight hold more by themselves (item 310). Each answer holds at most about 15 MB
+/// asked last and of the keys in flight hold more by themselves (item 310). Each answer holds at most about 14.6 MiB
 /// (every cap of the wire filled: `the_largest_answers_are_kept_within_max_bytes`); 16 answers of 31 days per minute
-/// of the development PC held 13.3 MB on 2026-12-21, so the bound leaves real answers alone.
+/// of the development PC held 12.7 MiB on 2026-12-21, so the bound leaves real answers alone.
 pub const MAX_BYTES: usize = 32 << 20;
 
 /// What one Timeline request asks: its range (as the service accepts it), resolution and workload filter.

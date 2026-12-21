@@ -69,7 +69,8 @@ fn lanes_draw_finite_scores_in_catalogue_order() {
         from: t(0),
         to: t(4),
         px: 4,
-        answer: 0,
+        refresh: 0,
+        connection: None,
     };
     let columns = vec![
         (
@@ -103,7 +104,8 @@ fn lanes_draw_finite_scores_in_catalogue_order() {
         from: t(0),
         to: t(40),
         px: 4,
-        answer: 0,
+        refresh: 0,
+        connection: None,
     };
     let lanes = super::lanes(
         &(wide, vec![(SeriesId(1), vec![col(0, 0.5)])]),
@@ -129,7 +131,8 @@ fn lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected() {
         from: t(0),
         to: t(4),
         px: 4,
-        answer: 0,
+        refresh: 0,
+        connection: None,
     };
     let drive = |model: &str| EntityKey::disk(model, "S3R1AL-T35T-0001").expect("key");
     let series: BTreeMap<SeriesId, SeriesInfo> = [
@@ -212,7 +215,8 @@ fn the_lanes_take_their_parts_and_ignore_others() {
         from: t(0),
         to: t(60),
         px: 60,
-        answer: 0,
+        refresh: 0,
+        connection: None,
     };
     let mut s = ScoreLanes {
         asked: Some(Asked {
@@ -266,13 +270,15 @@ fn a_refused_key_waits_before_it_is_asked_again() {
         from: t(0),
         to: t(60),
         px: 60,
-        answer: 0,
+        refresh: 0,
+        connection: None,
     };
     let other = Key {
         from: t(60),
         to: t(120),
         px: 60,
-        answer: 0,
+        refresh: 0,
+        connection: None,
     };
     let refused = Err(SourceError::new(ErrorKind::Server, "BadRequest"));
     let mut s = ScoreLanes::default();
@@ -318,16 +324,17 @@ fn a_refused_key_waits_before_it_is_asked_again() {
     assert!(!s.due(key, Timestamp::from_micros(i64::MAX - 1)));
 }
 
-/// Item 310 (BC-221): another answer of the Timeline over the same range ("Refresh" or F5, a new connection) asks the
-/// scores again, once, and lifts the wait of a refusal; the answer they were asked with does not. Before, a range
-/// asked or answered last was not asked again, and "Refresh" left the scores of before.
+/// Item 310 (BC-221): "Refresh" or F5 and a new connection ask the scores of the same range again, once; a refusal
+/// then waits as any other, until the next "Refresh" or connection. Before, a range asked or answered last was not
+/// asked again, and "Refresh" left the scores of before.
 #[test]
-fn another_timeline_answer_of_the_same_range_asks_the_scores_again() {
+fn a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again() {
     let shown = Key {
         from: t(0),
         to: t(60),
         px: 60,
-        answer: 1,
+        refresh: 0,
+        connection: Some(t(-5)),
     };
     let mut s = ScoreLanes::default();
     asking(&mut s, shown, 1);
@@ -337,12 +344,29 @@ fn another_timeline_answer_of_the_same_range_asks_the_scores_again() {
     });
     assert!(s.accept(1, &none, t(0)));
     assert!(!s.due(shown, t(0)), "answered");
-    let refreshed = Key { answer: 2, ..shown };
-    assert!(s.due(refreshed, t(0)), "the Timeline answered again");
+    let refreshed = Key {
+        refresh: 1,
+        ..shown
+    };
+    assert!(s.due(refreshed, t(0)), "Refresh or F5");
     asking(&mut s, refreshed, 2);
     assert!(!s.due(refreshed, t(0)), "in flight");
     let refused = Err(SourceError::new(ErrorKind::Server, "BadRequest"));
     assert!(s.accept(2, &refused, t(0)));
     assert!(!s.due(refreshed, t(1)), "refused: it waits");
-    assert!(s.due(Key { answer: 3, ..shown }, t(1)), "answered again");
+    let reconnected = Key {
+        connection: Some(t(30)),
+        ..refreshed
+    };
+    assert!(s.due(reconnected, t(1)), "a new connection");
+    assert!(
+        s.due(
+            Key {
+                refresh: 2,
+                ..refreshed
+            },
+            t(1)
+        ),
+        "Refresh again"
+    );
 }

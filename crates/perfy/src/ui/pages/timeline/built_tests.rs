@@ -243,7 +243,8 @@ fn the_kept_score_lanes_follow_the_catalogue_and_the_columns() {
             from: t(0),
             to: t(900),
             px: 4,
-            answer: 0,
+            refresh: 0,
+            connection: None,
         };
         let column = Column {
             index: 0,

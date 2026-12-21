@@ -4922,15 +4922,7 @@ fn refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes() {
         let (mut h, asked) = gpu_source_asked(look);
         show_details(&mut h);
         h.run_steps(3);
-        let scored = |asked: &Arc<Mutex<Asked>>| {
-            asked
-                .lock()
-                .expect("lock")
-                .label_queries
-                .iter()
-                .filter(|q| q.px > 1)
-                .count()
-        };
+        let scored = score_queries;
         let timelines = |asked: &Arc<Mutex<Asked>>| asked.lock().expect("lock").timelines.len();
         let (before, asked_timelines) = (scored(&asked), timelines(&asked));
         assert!(before > 0, "the scores of the range are asked");
@@ -4954,6 +4946,85 @@ fn refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes() {
             all_lane_names(&h).iter().any(|n| n == "GPU score"),
             "{:?}",
             all_lane_names(&h)
+        );
+    }
+}
+
+/// The score queries (a range in columns) `asked` holds.
+fn score_queries(asked: &Arc<Mutex<Asked>>) -> usize {
+    asked
+        .lock()
+        .expect("lock")
+        .label_queries
+        .iter()
+        .filter(|q| q.px > 1)
+        .count()
+}
+
+/// Clicks the workload filter "Compiling" and then "(All)", `times` times: the first "Compiling" asks the filtered
+/// Timeline, the others read the answers the window's cache keeps.
+fn toggle_workload(h: &mut Harness<'static, App>, times: usize) {
+    for _ in 0..times {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Compiling")
+            .click();
+        h.run();
+        h.get_by_label("(All)").click();
+        h.run();
+    }
+}
+
+/// Item 310 (BC-221): another workload filter over an unchanged range asks nothing of the score lanes, which do not
+/// depend on it: neither the filter's first answer nor the answers read again from the window's Timeline cache; the
+/// lanes stay drawn. Before, the lanes were keyed by the revision of the Timeline answer read, which each click
+/// renewed: 6 clicks asked the same scores 6 more times. In both themes.
+#[test]
+fn the_workload_filter_asks_the_score_lanes_nothing_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, asked) = gpu_source_asked(look);
+        show_details(&mut h);
+        h.run_steps(3);
+        let before = score_queries(&asked);
+        assert!(before > 0, "the scores of the range are asked");
+        let timelines = asked.lock().expect("lock").timelines.len();
+        toggle_workload(&mut h, 3);
+        h.run_steps(4);
+        assert_eq!(
+            asked.lock().expect("lock").timelines.len(),
+            timelines + 1,
+            "the filtered Timeline asked once"
+        );
+        assert_eq!(score_queries(&asked), before, "the scores not asked again");
+        assert!(
+            all_lane_names(&h).iter().any(|n| n == "GPU score"),
+            "{:?}",
+            all_lane_names(&h)
+        );
+    }
+}
+
+/// Item 310 (BC-91): another workload filter keeps the wait of a refused score range: on the test's clock, which
+/// stands still, the range is not asked again. Before, each click lifted the wait and asked the refused range again
+/// at once (7 refusals for 6 clicks). In both themes.
+#[test]
+fn the_workload_filter_keeps_the_wait_of_a_refused_score_range_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, asked) = Labelled::new(seconds());
+        source.records.insert(t(100).micros(), gpu_second());
+        source.score_error = Some(SourceError::new(
+            ErrorKind::Server,
+            "BadRequest: too many columns",
+        ));
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        h.run_steps(3);
+        assert_eq!(score_queries(&asked), 1, "refused once");
+        toggle_workload(&mut h, 3);
+        h.run_steps(4);
+        assert_eq!(score_queries(&asked), 1, "the refused range waits");
+        let status = value_of(&h, "Bottlenecks scores status");
+        assert!(
+            status.starts_with("The saturation scores of the range could not be loaded"),
+            "{status}"
         );
     }
 }

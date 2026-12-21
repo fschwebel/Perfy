@@ -18,9 +18,10 @@
 //!
 //! The retained span is not known in advance: like "All", the navigator first looks one year back at [`FIT_PX`]
 //! columns and narrows to the first column with data, then queries from there to the clock on a fixed grid
-//! ([`on_grid`]). It queries again every [`REFRESH_S`] seconds while Measurements is shown, whether the overview is
-//! open or not, so that it opens at once; a refused query, the first look back included, is asked again then, from
-//! the year back, and "Refresh" or F5 on either page and a new connection ask again at once (item 310).
+//! ([`on_grid`]). It queries again every [`REFRESH_S`] seconds of the wall clock while Measurements is shown, whether
+//! the overview is open or not, so that it opens at once; a refused query, the first look back included, is asked
+//! again then, from the year back, and "Refresh" or F5 on either page and a new connection ask again the next time
+//! Measurements is drawn (at once while it is shown), a pass found before them up to the clock (item 310).
 //!
 //! The same series, with the memory in use and the collector's own working set as further witnesses
 //! ([`page_series`]), give the status line the page's gaps (item 296, [`page_gaps`]): with each round of the charts'
@@ -151,8 +152,8 @@ pub(super) struct Navigator {
     fits: u8,
     /// The latest answer shown.
     answer: Option<Result<Answer, SourceError>>,
-    /// When the next refresh is due: [`REFRESH_S`] after the latest query sent, whatever it was, so that an error
-    /// answer of any query, the first look back included, is asked again (item 310).
+    /// When the next refresh is due on the wall clock: [`REFRESH_S`] after the latest query sent, whatever it was, so
+    /// that an error answer of any query, the first look back included, is asked again (item 310).
     due: Option<Timestamp>,
     /// "Refresh" or F5 was asked since the latest query was sent (item 310).
     refreshed: bool,
@@ -182,46 +183,64 @@ impl Navigator {
         self.refreshed = true;
     }
 
-    /// The query to send at `now` on `connection`, if one is due (none while one is in flight): a further fitting
-    /// pass; the first look back while nothing is answered; and once the refresh is due, after "Refresh" or F5, or on
-    /// a new connection, the answered span again up to `now`, or after an error the first look back again, the
-    /// overview saying "Loading" meanwhile. A clock gone back before the latest query makes the refresh due, so that
-    /// it never waits longer than [`REFRESH_S`].
+    /// The query to send on `connection`, if one is due (none while one is in flight), `end` being the end of the
+    /// ranges ending now (`App::range_end`) and `clock` the wall clock: a further fitting pass; the first look back
+    /// while nothing is answered; and once the refresh is due, after "Refresh" or F5, or on a new connection, the
+    /// answered span again up to `end`, or after an error the first look back again, the overview saying "Loading"
+    /// meanwhile. A pass kept from before them is then asked up to `end` too ([`up_to`]). The refresh time is read on
+    /// `clock`: a clock gone back before the latest query makes it due at once, and a smaller step back delays it by
+    /// the step, so by less than [`REFRESH_S`].
     ///
     /// Item 310: only a query that was not a fitting pass set the refresh time, so an error answer of the first look
-    /// back (or of a later fitting pass) was shown for good: nothing asked the overview again in the session.
-    fn due_round(&mut self, now: Timestamp, connection: Option<Timestamp>) -> Option<NavRound> {
+    /// back (or of a later fitting pass) was shown for good: nothing asked the overview again in the session. The time
+    /// was then read on `end`, which the latest tick holds while the service records, so that a clock set back an
+    /// hour held a refusal an hour longer; and a pass kept while Measurements was not shown was sent with its own end
+    /// after "Refresh" or F5.
+    fn due_round(
+        &mut self,
+        end: Timestamp,
+        clock: Timestamp,
+        connection: Option<Timestamp>,
+    ) -> Option<NavRound> {
         if self.pending.is_some() {
             return None;
         }
-        if let Some(round) = self.next.take() {
-            return Some(round);
-        }
         let timed = self
             .due
-            .is_some_and(|due| now >= due || due.micros_since(now) > REFRESH_US);
+            .is_some_and(|due| clock >= due || due.micros_since(clock) > REFRESH_US);
         let again = timed || self.refreshed || self.connection != connection;
+        if let Some(round) = self.next.take() {
+            if !again {
+                return Some(round);
+            }
+            if let Some(round) = up_to(round, end) {
+                return Some(round);
+            }
+            // A fitting pass that starts after the clock (gone back): the search starts again.
+            self.fits = 0;
+        }
         match &self.answer {
-            None => Some(first_look_back(now)),
-            Some(Ok(answer)) if again => Some(on_grid(answer.data.from, now)),
+            None => Some(first_look_back(end)),
+            Some(Ok(answer)) if again => Some(on_grid(answer.data.from, end)),
             Some(Err(_)) if again => {
                 self.answer = None;
-                Some(first_look_back(now))
+                Some(first_look_back(end))
             }
             Some(_) => None,
         }
     }
 
-    /// Records `round`, sent as `request` at `now` on `connection`: the next refresh is due [`REFRESH_S`] later.
+    /// Records `round`, sent as `request` on `connection` when the wall clock read `clock`: the next refresh is due
+    /// [`REFRESH_S`] later.
     fn sent(
         &mut self,
         request: u64,
         round: NavRound,
-        now: Timestamp,
+        clock: Timestamp,
         connection: Option<Timestamp>,
     ) {
         self.pending = Some((request, round));
-        self.due = now.checked_add_micros(REFRESH_US);
+        self.due = clock.checked_add_micros(REFRESH_US);
         self.refreshed = false;
         self.connection = connection;
     }
@@ -422,6 +441,21 @@ fn column_loads(
         .collect()
 }
 
+/// Item 310 (BC-3394): `round`, a pass kept from before a refresh that is now due, asked up to `end` instead of its own
+/// end: a fitting pass from its start, a final pass on the grid from its start; `None` for a fitting pass that does not
+/// start before `end` (a clock gone back). Before, the kept pass was sent as it was: the answer of a fitting pass taken
+/// while another page was shown kept the next pass, and "Refresh" a day later asked the span up to the day before, so
+/// that the overview drew the day since without data.
+fn up_to(round: NavRound, end: Timestamp) -> Option<NavRound> {
+    if !round.fitting {
+        Some(on_grid(round.from, end))
+    } else if round.from < end {
+        Some(NavRound { to: end, ..round })
+    } else {
+        None
+    }
+}
+
 /// The first look back from `now`: [`LOOK_BACK_S`] at [`FIT_PX`] columns, to find where the data starts.
 fn first_look_back(now: Timestamp) -> NavRound {
     NavRound {
@@ -446,13 +480,16 @@ pub(super) fn request(app: &mut App) {
         return;
     }
     let ids: Vec<SeriesId> = series.iter().map(|(id, _)| *id).collect();
-    let now = app.range_end();
+    let end = app.range_end();
+    // Item 310 (BC-155): the refresh time is read on the wall clock, not on the range end, which the latest tick holds
+    // while the service records, also when the clock is set back.
+    let clock = app.clock.now_utc();
     let connection = app.model.connected_at;
-    let Some(round) = app.history.nav.due_round(now, connection) else {
+    let Some(round) = app.history.nav.due_round(end, clock, connection) else {
         return;
     };
     let request = app.request_id();
-    app.history.nav.sent(request, round, now, connection);
+    app.history.nav.sent(request, round, clock, connection);
     app.history.nav.weights = series;
     app.send(Command::QueryMeans {
         request,
@@ -1270,6 +1307,15 @@ mod tests {
         Ok(answer_of(vec![series_of(1, &[(0, 0.5, 1.0)])]))
     }
 
+    /// The query `nav` sends on `connection` at `at`, the range end and the wall clock both, if one is due.
+    fn due_at(
+        nav: &mut Navigator,
+        at: Timestamp,
+        connection: Option<Timestamp>,
+    ) -> Option<NavRound> {
+        nav.due_round(at, at, connection)
+    }
+
     /// `nav` asks at `at` on `connection` and is answered `result`: the query it sent, if it sent one.
     fn ask(
         nav: &mut Navigator,
@@ -1277,7 +1323,7 @@ mod tests {
         connection: Option<Timestamp>,
         result: &Result<(SeriesData, ColumnMeans), SourceError>,
     ) -> Option<NavRound> {
-        let round = nav.due_round(at, connection)?;
+        let round = due_at(nav, at, connection)?;
         nav.sent(7, round, at, connection);
         assert!(nav.accept(7, result));
         Some(round)
@@ -1299,27 +1345,30 @@ mod tests {
     fn a_refused_first_look_back_is_asked_again_once_the_refresh_is_due() {
         let mut nav = refused_first_look_back();
         for s in [0, 1, 60, REFRESH_S - 1] {
-            assert_eq!(nav.due_round(t(s), ON), None, "{s} s after the refusal");
+            assert_eq!(due_at(&mut nav, t(s), ON), None, "{s} s after the refusal");
         }
         assert_eq!(
-            nav.due_round(t(REFRESH_S), ON),
+            due_at(&mut nav, t(REFRESH_S), ON),
             Some(first_look_back(t(REFRESH_S)))
         );
         assert!(nav.answer.is_none(), "loading the whole history");
+    }
+
+    /// An answer with data in the last column of the year: the pass after a first look back fits again.
+    fn late() -> Result<(SeriesData, ColumnMeans), SourceError> {
+        Ok(answer_of(vec![series_of(1, &[(FIT_PX - 1, 0.5, 1.0)])]))
     }
 
     /// Item 310: a refusal of a fitting pass after the first look back is asked again at the refresh time too.
     #[test]
     fn a_refused_fitting_pass_is_asked_again_once_the_refresh_is_due() {
         let mut nav = Navigator::default();
-        // Data in the last column of the year: the next pass fits again.
-        let late = Ok(answer_of(vec![series_of(1, &[(FIT_PX - 1, 0.5, 1.0)])]));
-        ask(&mut nav, t(0), ON, &late);
+        ask(&mut nav, t(0), ON, &late());
         let fitting = ask(&mut nav, t(1), ON, &refused()).expect("a fitting pass");
         assert!(fitting.fitting, "{fitting:?}");
-        assert_eq!(nav.due_round(t(REFRESH_S), ON), None);
+        assert_eq!(due_at(&mut nav, t(REFRESH_S), ON), None);
         assert_eq!(
-            nav.due_round(t(1 + REFRESH_S), ON),
+            due_at(&mut nav, t(1 + REFRESH_S), ON),
             Some(first_look_back(t(1 + REFRESH_S)))
         );
     }
@@ -1334,53 +1383,134 @@ mod tests {
         span
     }
 
-    /// Item 310: "Refresh" or F5 asks the overview again at once: after a refusal from the start, after an answer its
-    /// span again up to the clock; a query in flight is not doubled, and the one after its answer is the refresh.
+    /// Item 310: "Refresh" or F5 asks the overview again at the next query: after a refusal from the start, after an
+    /// answer its span again up to the clock; a query in flight is not doubled, and the one after its answer is the
+    /// refresh.
     #[test]
-    fn refresh_asks_the_overview_again_at_once() {
+    fn refresh_asks_the_overview_again_at_the_next_query() {
         let mut nav = refused_first_look_back();
         nav.refresh();
-        assert_eq!(nav.due_round(t(1), ON), Some(first_look_back(t(1))));
+        assert_eq!(due_at(&mut nav, t(1), ON), Some(first_look_back(t(1))));
         let mut nav = Navigator::default();
         let span = answered_overview(&mut nav);
-        assert_eq!(nav.due_round(t(10), ON), None, "answered");
+        assert_eq!(due_at(&mut nav, t(10), ON), None, "answered");
         nav.refresh();
-        let again = nav.due_round(t(10), ON).expect("refreshed");
+        let again = due_at(&mut nav, t(10), ON).expect("refreshed");
         assert_eq!(again, on_grid(span.from, t(10)));
         nav.sent(8, again, t(10), ON);
         nav.refresh();
-        assert_eq!(nav.due_round(t(11), ON), None, "in flight");
+        assert_eq!(due_at(&mut nav, t(11), ON), None, "in flight");
         assert!(nav.accept(8, &answered()));
-        assert_eq!(nav.due_round(t(11), ON), Some(on_grid(again.from, t(11))));
+        assert_eq!(
+            due_at(&mut nav, t(11), ON),
+            Some(on_grid(again.from, t(11)))
+        );
         nav.sent(9, on_grid(again.from, t(11)), t(11), ON);
         assert!(nav.accept(9, &answered()));
-        assert_eq!(nav.due_round(t(12), ON), None, "refreshed once");
+        assert_eq!(due_at(&mut nav, t(12), ON), None, "refreshed once");
     }
 
-    /// Item 310: a new connection asks the overview again at once, an error of the previous connection from the start.
+    /// Item 310: a new connection asks the overview again at the next query, an error of the previous connection from
+    /// the start.
     #[test]
     fn a_new_connection_asks_the_overview_again() {
         let mut nav = refused_first_look_back();
-        assert_eq!(nav.due_round(t(1), AGAIN), Some(first_look_back(t(1))));
+        assert_eq!(due_at(&mut nav, t(1), AGAIN), Some(first_look_back(t(1))));
         let mut nav = Navigator::default();
         let span = answered_overview(&mut nav);
-        assert_eq!(nav.due_round(t(1), ON), None);
-        assert_eq!(nav.due_round(t(1), AGAIN), Some(on_grid(span.from, t(1))));
+        assert_eq!(due_at(&mut nav, t(1), ON), None);
+        assert_eq!(
+            due_at(&mut nav, t(1), AGAIN),
+            Some(on_grid(span.from, t(1)))
+        );
     }
 
-    /// Item 310: a clock gone back before the latest query makes the refresh due, so that the refresh never waits
-    /// longer than [`REFRESH_S`]; the clock standing still does not.
+    /// Item 310 (BC-155): the refresh time is read on the wall clock. A clock gone back before the latest query makes
+    /// the refresh due at once while the range end stays where the latest tick holds it (`App::range_end`), and the
+    /// query ends there; a step back that stays after the latest query delays the refresh by the step; the clock
+    /// standing still does not make it due. Before, the time was read on the range end, so that a clock set back an
+    /// hour while the service recorded held a refusal an hour longer.
     #[test]
     fn a_clock_gone_back_makes_the_refresh_due() {
         let mut nav = refused_first_look_back();
-        assert_eq!(nav.due_round(t(0), ON), None);
-        assert_eq!(nav.due_round(t(-1), ON), Some(first_look_back(t(-1))));
+        assert_eq!(nav.due_round(t(1), t(0), ON), None, "standing still");
+        assert_eq!(
+            nav.due_round(t(1), t(-3_600), ON),
+            Some(first_look_back(t(1)))
+        );
+        // 200 s after the query the clock goes back 60 s: the refresh comes 60 s later, at the clock's 300 s.
+        let mut nav = refused_first_look_back();
+        assert_eq!(nav.due_round(t(200), t(140), ON), None, "60 s back");
+        assert_eq!(nav.due_round(t(300), t(REFRESH_S - 1), ON), None);
+        assert_eq!(
+            nav.due_round(t(301), t(REFRESH_S), ON),
+            Some(first_look_back(t(301)))
+        );
         let mut nav = Navigator::default();
         let span = answered_overview(&mut nav);
         assert_eq!(
-            nav.due_round(t(-86_400), ON),
-            Some(on_grid(span.from, t(-86_400)))
+            nav.due_round(t(1), t(-86_400), ON),
+            Some(on_grid(span.from, t(1)))
         );
+    }
+
+    /// `nav` with its first look back at `t(0)` answered with data in the last column of the year: the fitting pass
+    /// after it is kept for the next query (an answer taken while Measurements is not shown); returns that pass.
+    fn kept_fitting_pass(nav: &mut Navigator) -> NavRound {
+        ask(nav, t(0), ON, &late()).expect("the first look back");
+        let kept = nav.next.expect("a pass kept");
+        assert!(kept.fitting && kept.to == t(0), "{kept:?}");
+        kept
+    }
+
+    /// Item 310 (BC-3394): a pass kept from before "Refresh", F5, a new connection or the refresh time is asked up to
+    /// the clock: a fitting pass from its start, a final pass on the grid from its start; without them it is sent as
+    /// it is. Before, it was sent as it was: the answer of a fitting pass taken while another page was shown kept the
+    /// next pass, and F5 a day later asked the span up to the day before, so that the overview drew the day since
+    /// without data.
+    #[test]
+    fn a_pass_kept_from_before_a_refresh_is_asked_up_to_the_clock() {
+        let day = t(86_400);
+        let mut nav = Navigator::default();
+        let kept = kept_fitting_pass(&mut nav);
+        assert_eq!(due_at(&mut nav, t(1), ON), Some(kept), "as it is");
+        let mut nav = Navigator::default();
+        kept_fitting_pass(&mut nav);
+        nav.refresh();
+        let refreshed = NavRound { to: day, ..kept };
+        assert_eq!(due_at(&mut nav, day, ON), Some(refreshed), "Refresh or F5");
+        let mut nav = Navigator::default();
+        kept_fitting_pass(&mut nav);
+        assert_eq!(due_at(&mut nav, day, AGAIN), Some(refreshed), "connection");
+        let mut nav = Navigator::default();
+        kept_fitting_pass(&mut nav);
+        assert_eq!(
+            due_at(&mut nav, t(REFRESH_S), ON),
+            Some(NavRound {
+                to: t(REFRESH_S),
+                ..kept
+            }),
+            "the refresh time"
+        );
+        // A final pass kept: data from the first column of the year.
+        let mut nav = Navigator::default();
+        ask(&mut nav, t(0), ON, &answered()).expect("the first look back");
+        let last = nav.next.expect("the final pass kept");
+        assert!(!last.fitting && last.to >= t(0), "{last:?}");
+        nav.refresh();
+        assert_eq!(due_at(&mut nav, day, ON), Some(on_grid(last.from, day)));
+    }
+
+    /// Item 310: a fitting pass kept from before a refresh that starts after the clock (gone back) is not asked: the
+    /// search starts again from the first look back.
+    #[test]
+    fn a_kept_pass_after_a_clock_gone_back_starts_the_search_again() {
+        let mut nav = Navigator::default();
+        let kept = kept_fitting_pass(&mut nav);
+        nav.refresh();
+        let before = Timestamp::from_micros(kept.from.micros() - 1_000_000);
+        assert_eq!(due_at(&mut nav, before, ON), Some(first_look_back(before)));
+        assert_eq!(nav.fits, 0, "counted from the start");
     }
 
     /// A UTC instant: `h` o'clock on a UTC date.

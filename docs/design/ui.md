@@ -640,9 +640,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   recently asked one without a request in flight leaving first; and the answers kept hold at most 32 MiB as
   `cache::answer_bytes` counts them (the lists' capacities and the texts; item 310): past it, the least recently
   asked key leaves, never the key just answered, the key asked last nor a key in flight. 16 answers of 31 days per
-  minute of the development PC counted 13.3 MB on 2026-12-21 (the process's private bytes grew 16.9 MB with the
-  allocator's overhead), so the bound leaves them all; one answer filled to every cap of the wire counts 15.3 MB, and
-  16 of them held 245 MB under the entry bound alone. Tests: `ui_timeline`
+  minute of the development PC counted 12.7 MiB on 2026-12-21 (the process's private bytes grew 16.1 MiB with the
+  allocator's overhead), so the bound leaves them all; one answer filled to every cap of the wire counts 14.6 MiB, and
+  16 of them held 233 MiB under the entry bound alone (2 kept since, 29.2 MiB). Tests: `ui_timeline`
   `switching_pages_keeps_the_range_follow_live_and_the_second_in_both_themes`,
   `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes`,
   `one_timeline_request_per_key_serves_both_pages_in_both_themes`,
@@ -688,12 +688,17 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   open or not, so that the overview opens at once: one year back first to find where the data starts, then from
   there every 5 minutes on a fixed grid (item 238). A refused query, the first look back included, is asked again 5
   minutes after it was sent, from the year back ("Loading the whole history" meanwhile); "Refresh" or F5 on either
-  page and a new connection ask the overview again at once, and a clock gone back before the latest query makes the
-  refresh due (item 310: before, only a query that was not a fitting pass set the time of the next one, so a refused
-  first look back stayed until the window was closed, and "Refresh" did not ask the overview). Tests:
-  `ui_history_chart` `a_refused_overview_is_asked_again_once_its_refresh_is_due_in_both_themes`,
+  page and a new connection ask the overview again the next time Measurements is drawn (at once while it is shown),
+  and a pass found before them is asked up to the clock, not up to the end of the pass before. The 5 minutes are
+  read on the wall clock, not on the range end, which the latest tick holds while the service records: a clock gone
+  back before the latest query makes the refresh due at once (item 310: before, only a query that was not a fitting
+  pass set the time of the next one, so a refused first look back stayed until the window was closed, and "Refresh"
+  did not ask the overview). Tests: `ui_history_chart`
+  `a_refused_overview_is_asked_again_once_its_refresh_is_due_in_both_themes`,
   `refresh_and_f5_ask_a_refused_overview_again_in_both_themes`,
   `a_new_connection_asks_a_refused_overview_again_in_both_themes`,
+  `a_clock_set_back_asks_a_refused_overview_again_in_both_themes`,
+  `a_pass_kept_while_away_is_asked_up_to_the_clock_after_f5_in_both_themes`,
   `whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_themes`,
   `the_overviews_brush_pans_resizes_and_centres_the_range_in_both_themes`,
   `the_overviews_state_is_kept_for_the_next_session`,
@@ -1409,28 +1414,32 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   stored saturation score (`label.score.*`), "GPU score", "VRAM score", ..., in the catalogue order of the Saturation
   rows, after the resource lanes and before the tag lanes. They are read with `QuerySeries` over the range shown
   (requests of at most 64 series, one column per point of the plot and at most one per second up to 6 h, per minute
-  beyond: the Timeline's own resolution), asked again when the range changes and with each answer of the Timeline they
-  are drawn with, so that "Refresh" or F5 and a new connection ask them again over an unchanged range (item 310,
-  BC-221: before, a range asked or answered last was not asked again, and the lanes kept the scores of before); with
-  Details off nothing is asked. Each column takes the resource's family colour (DEC-130), more opaque the higher its
-  highest score (in tenths; touching columns of one level are one segment); a column without a finite value or under
-  0.05 is not drawn, a score out of 0-1 is clamped. A lane is named as the resource's Saturation row (item 302,
-  BC-2999: "Disk D: (HDD) score", never the entity key), its full name in the hover text; a device the inventory no
-  longer lists has no lane (BC-2952). The lane's name has the meaning on hover ("saturation score, 0 to 1, not a
-  utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the pointer first
-  ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The legend adds "Score
-  lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and the Explain panel's
-  Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks scores status") and the
-  other lanes stay; the refused range is asked again 2 s later, then after a wait that doubles at each refusal that
-  follows, at most a minute, until an answer; another range is asked at once (BC-91, item 297: before, a range refused
-  while no earlier answer was kept was asked again at each answer, as fast as the service refused it). The gallery's
-  scene `timeline-full-details` shows them. Tests: `timeline::score_lanes::tests`
-  (`a_refused_key_waits_before_it_is_asked_again`, `another_timeline_answer_of_the_same_range_asks_the_scores_again`);
-  `ui_timeline` `score_lanes_appear_with_details_on_only_in_both_themes`, `a_score_lane_names_its_value_on_hover`,
+  beyond: the Timeline's own resolution), asked again when the range or the columns change, and after "Refresh" or F5
+  and on a new connection, also over an unchanged range, once the Timeline answer they bring is shown (item 310,
+  BC-221: before, a range asked or answered last was not asked again, and the lanes kept the scores of before). The
+  workload filter, which the scores do not depend on, asks nothing, and nothing is asked while the service is not
+  connected; with Details off nothing is asked. Each column takes the resource's family colour (DEC-130), more opaque
+  the higher its highest score (in tenths; touching columns of one level are one segment); a column without a finite
+  value or under 0.05 is not drawn, a score out of 0-1 is clamped. A lane is named as the resource's Saturation row
+  (item 302, BC-2999: "Disk D: (HDD) score", never the entity key), its full name in the hover text; a device the
+  inventory no longer lists has no lane (BC-2952). The lane's name has the meaning on hover ("saturation score, 0 to
+  1, not a utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the
+  pointer first ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The
+  legend adds "Score lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and the
+  Explain panel's Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks scores
+  status") and the other lanes stay; the refused range is asked again 2 s later, then after a wait that doubles at
+  each refusal that follows, at most a minute, until an answer; another range is asked at once (BC-91, item 297:
+  before, a range refused while no earlier answer was kept was asked again at each answer, as fast as the service
+  refused it). The gallery's scene `timeline-full-details` shows them. Tests: `timeline::score_lanes::tests`
+  (`a_refused_key_waits_before_it_is_asked_again`,
+  `a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again`); `ui_timeline`
+  `score_lanes_appear_with_details_on_only_in_both_themes`, `a_score_lane_names_its_value_on_hover`,
   `absurd_or_absent_scores_keep_the_page_rendering`,
   `score_lanes_name_drives_by_their_device_and_leave_out_unplugged_ones_in_both_themes`,
   `a_refused_score_query_is_not_asked_again_at_every_frame_in_both_themes`,
-  `refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes`.
+  `refresh_asks_the_score_lanes_again_on_an_unchanged_range_in_both_themes`,
+  `the_workload_filter_asks_the_score_lanes_nothing_in_both_themes`,
+  `the_workload_filter_keeps_the_wait_of_a_refused_score_range_in_both_themes`.
 - Strip selector (TL-AGG): "Per second", "1 min", "5 min", "30 min" under the range bar. "Per second" asks the service
   per second and is offered for ranges up to 6 h (disabled, with the reason as hover text, beyond); the default is per
   second up to 6 h, else 1 min, and the choice is kept for the session only. The other sizes ask per minute; 5 and

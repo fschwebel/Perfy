@@ -413,6 +413,12 @@ impl HistoryState {
         range
     }
 
+    /// How many times "Refresh" or F5 asked either page again (`refresh_range`): what makes a request of an unchanged
+    /// range differ from the one answered (BC-221), such as Bottlenecks' score lanes (item 310).
+    pub(crate) fn refreshes(&self) -> u64 {
+        self.refresh
+    }
+
     /// The selected second, shared by Measurements and Bottlenecks (item 297, SD6, SD10): the second last selected (a
     /// click or a key on Bottlenecks' lanes, "What limited this?", "Show in Measurements"), which Bottlenecks explains.
     /// The pointer on Measurements' charts does not change it (E2 of the item's review, BC-2969): before, it was the

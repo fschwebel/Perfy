@@ -2414,13 +2414,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     ui.add_space(4.0);
     let wide = ui.available_width() >= SIDE_BY_SIDE_MIN;
     let mut built = None;
+    // Item 310: the score lanes are asked for the answer of the page's key, not for one drawn while it loads.
+    let current = !updating;
     if wide {
         ui.horizontal_top(|ui| {
             let left = ui.available_width() - EXPLAIN_WIDTH - ui.spacing().item_spacing.x;
             let lanes = ui
                 .vertical(|ui| {
                     ui.set_width(left);
-                    built = lanes_part(ui, app, &reply, size);
+                    built = lanes_part(ui, app, (&reply, current), size);
                 })
                 .response
                 .rect
@@ -2431,7 +2433,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             });
         });
     } else {
-        built = lanes_part(ui, app, &reply, size);
+        built = lanes_part(ui, app, (&reply, current), size);
         explain_panel(ui, app, &reply, None);
     }
     ui.add_space(8.0);
@@ -2545,11 +2547,12 @@ fn kept_build(app: &App, c: &Colours, size: StripSize) -> Option<Arc<Built>> {
 }
 
 /// The lanes in strips of `size`, their keyboard and pointer handling, and the visible period's line; returns what
-/// the page built from its answer (the events' texts are drawn later).
+/// the page built from its answer (the events' texts are drawn later). `current`: the answer is the page key's, not
+/// one drawn while it loads or is asked again.
 fn lanes_part(
     ui: &mut egui::Ui,
     app: &mut App,
-    reply: &TimelineReply,
+    (reply, current): (&TimelineReply, bool),
     size: StripSize,
 ) -> Option<Arc<Built>> {
     let colours = Colours::of(ui);
@@ -2560,16 +2563,18 @@ fn lanes_part(
         .selected_second()
         .map(whole_second)
         .filter(|t| reply.from <= *t && *t < reply.to);
-    // Item 283: with Details on, the score lanes are asked at one column per point of the plot, and again with each
-    // answer of the Timeline (item 310).
-    if app.timeline.details {
+    // Item 283: with Details on, the score lanes are asked at one column per point of the plot. Item 310 (BC-221):
+    // again after "Refresh" or F5 and on a new connection, once the answer they bring is shown, so that an answer
+    // drawn while another loads is not asked again; another workload filter asks nothing.
+    if app.timeline.details && current {
         let width = ui.available_width() * (1.0 - lanes::LABEL_SHARE);
         let seconds = reply.to.micros_since(reply.from) / SECOND_US;
         let key = score_lanes::Key {
             from: reply.from,
             to: reply.to,
             px: score_lanes::columns_for(seconds, reply.per, width),
-            answer: app.timeline.data.revision(),
+            refresh: app.history.refreshes(),
+            connection: app.model.connected_at,
         };
         score_lanes::ask(app, key);
     }

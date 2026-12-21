@@ -1261,8 +1261,8 @@ fn a_refused_overview_is_asked_again_once_its_refresh_is_due_in_both_themes() {
     }
 }
 
-/// Item 310: "Refresh" and F5 ask a refused overview again at once; before, they asked the charts and the Timeline
-/// again but not the overview. In both themes.
+/// Item 310: "Refresh" and F5 on Measurements ask a refused overview again at once; before, they asked the charts and
+/// the Timeline again but not the overview. In both themes.
 #[test]
 fn refresh_and_f5_ask_a_refused_overview_again_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -1281,8 +1281,8 @@ fn refresh_and_f5_ask_a_refused_overview_again_in_both_themes() {
     }
 }
 
-/// Item 310: a new connection asks a refused overview again at once (the refusal belonged to the connection before),
-/// in both themes.
+/// Item 310: a new connection asks a refused overview again (the refusal belonged to the connection before) the next
+/// time Measurements is drawn: not while About is shown, at once when Measurements is opened again; in both themes.
 #[test]
 fn a_new_connection_asks_a_refused_overview_again_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -1306,6 +1306,125 @@ fn a_new_connection_asks_a_refused_overview_again_in_both_themes() {
         h.run_steps(6);
         assert!(looks.load(Ordering::SeqCst) > 1, "asked again");
         assert!(overview_drawn(&h), "{}", value_of(&h, OVERVIEW_NAME));
+    }
+}
+
+/// Item 310 (BC-155): the overview's refresh time is read on the wall clock. A clock set back an hour while the service
+/// records (the trace's latest tick, which holds the range end, ahead of the clock) asks a refused overview again at
+/// once. Before, the time was read on the range end, and the refusal stayed until the clock had come back to it, 65
+/// minutes after the refusal instead of 5. In both themes.
+#[test]
+fn a_clock_set_back_asks_a_refused_overview_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, clock, refuse, looks) = refused_overview(look);
+        refuse.store(false, Ordering::SeqCst);
+        clock.step_utc_micros(-3_600_000_000);
+        h.run_steps(6);
+        assert!(looks.load(Ordering::SeqCst) > 1, "asked again");
+        assert!(overview_drawn(&h), "{}", value_of(&h, OVERVIEW_NAME));
+    }
+}
+
+/// The ranges of the overview's fitting passes asked (`QuerySeriesMeans` at [`FIT_PX`] columns), in order.
+type Looks = Arc<Mutex<Vec<(Timestamp, Timestamp)>>>;
+
+/// A feed over the trace that holds back the answers of the overview's fitting passes while `hold` is set, and
+/// records their ranges; everything else is answered at once.
+struct HoldingLookBack {
+    inner: InlineFeed<TraceSource>,
+    hold: Arc<AtomicBool>,
+    looks: Looks,
+    requests: Vec<u64>,
+    held: Vec<perfy::ui::source::Event>,
+}
+
+impl Feed for HoldingLookBack {
+    fn send(&mut self, command: Command) {
+        if let Command::QueryMeans { request, query } = &command
+            && query.px == FIT_PX
+        {
+            self.looks
+                .lock()
+                .expect("lock")
+                .push((query.from, query.to));
+            self.requests.push(*request);
+        }
+        self.inner.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<perfy::ui::source::Event> {
+        use perfy::ui::source::Event;
+        let hold = self.hold.load(Ordering::SeqCst);
+        let mut out = Vec::new();
+        for event in self.inner.poll() {
+            match &event {
+                Event::SeriesMeans { request, .. } if hold && self.requests.contains(request) => {
+                    self.held.push(event);
+                }
+                _ => out.push(event),
+            }
+        }
+        if !hold {
+            out.append(&mut self.held);
+        }
+        out
+    }
+}
+
+/// Item 310 (BC-3394): the answer of the overview's first look back, taken while Bottlenecks is shown, keeps the next
+/// pass for Measurements; F5 a day later, then Measurements, asks that pass up to the clock. Before, the pass was sent
+/// with the end of the look back, a day old, and the overview drew the day since without data until its next refresh.
+/// In both themes.
+#[test]
+fn a_pass_kept_while_away_is_asked_up_to_the_clock_after_f5_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let hold = Arc::new(AtomicBool::new(true));
+        let looks: Looks = Arc::default();
+        let feed = HoldingLookBack {
+            inner: InlineFeed::new(trace_source()),
+            hold: Arc::clone(&hold),
+            looks: Arc::clone(&looks),
+            requests: Vec::new(),
+            held: Vec::new(),
+        };
+        let clock = Arc::new(perfy_model::time::ManualClock::new(last_tick(&trace())));
+        let app = App::new(perfy::ui::app::AppConfig {
+            feed: Box::new(feed),
+            clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
+            zone: zone(),
+            prefs_store: None,
+            prefs: perfy::ui::prefs::Prefs {
+                theme: look.theme,
+                number_style: look.numbers,
+            },
+            local: Box::new(perfy::ui::local::FixedLocal::default()),
+            endpoint: None,
+            reconnector: None,
+        });
+        let mut h = harness(app);
+        h.run();
+        open(&mut h, "Measurements");
+        h.run_steps(4);
+        let first = looks.lock().expect("lock").clone();
+        assert_eq!(first.len(), 1, "the first look back, its answer held");
+        open(&mut h, "Bottlenecks");
+        hold.store(false, Ordering::SeqCst);
+        h.run_steps(4);
+        assert_eq!(
+            looks.lock().expect("lock").len(),
+            1,
+            "asked on Measurements only"
+        );
+        clock.advance_micros(86_400_000_000);
+        let day_later = Timestamp::from_micros(last_tick(&trace()).micros() + 86_400_000_000);
+        h.key_press(egui::Key::F5);
+        h.run();
+        open(&mut h, "Measurements");
+        h.run_steps(4);
+        let asked = looks.lock().expect("lock").clone();
+        let (from, to) = *asked.get(1).expect("the pass kept");
+        assert!(from > first[0].0, "from the data found: {asked:?}");
+        assert!(to >= day_later, "up to the clock: {asked:?}");
     }
 }
 
