@@ -626,14 +626,19 @@ mod tests {
     #[test]
     fn arbitrary_instance_names_never_panic() {
         let (kept, skipped) = name_campaign("process_gpu_names", 100_000);
-        assert!(kept > 10_000, "{kept} kept");
-        assert!(skipped > 10_000, "{skipped} skipped");
+        // BC-3412: one replayed case keeps or skips one name.
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(kept > 10_000, "{kept} kept");
+            assert!(skipped > 10_000, "{skipped} skipped");
+        }
     }
 
     #[test]
     fn slow_arbitrary_instance_names_never_panic_in_a_million_cases() {
         let (kept, skipped) = name_campaign("process_gpu_names_slow", 1_000_000);
-        assert!(kept > 100_000 && skipped > 100_000, "{kept} {skipped}");
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(kept > 100_000 && skipped > 100_000, "{kept} {skipped}");
+        }
     }
 
     #[test]

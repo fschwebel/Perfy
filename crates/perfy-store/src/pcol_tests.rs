@@ -283,12 +283,17 @@ fn long_column_campaign(name: &str, cases: u64) -> (u64, u64) {
 #[test]
 fn mutated_long_columns_never_panic() {
     let (decoded, refused) = long_column_campaign("pcol-long-mutation", 50_000);
-    assert!(decoded > 1_000 && refused > 10_000, "{decoded} {refused}");
+    // BC-3412: one replayed case is decoded or refused once.
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(decoded > 1_000 && refused > 10_000, "{decoded} {refused}");
+    }
 }
 
 /// T4-F03: the slow tier's 10^6 mutations of long columns.
 #[test]
 fn slow_mutated_long_columns_never_panic_in_a_million_cases() {
     let (decoded, refused) = long_column_campaign("pcol-long-mutation-slow", 1_000_000);
-    assert!(decoded > 20_000 && refused > 200_000, "{decoded} {refused}");
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(decoded > 20_000 && refused > 200_000, "{decoded} {refused}");
+    }
 }

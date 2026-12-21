@@ -1424,8 +1424,12 @@ mod tests {
 
     /// The share of mutated inputs that decode, and the refusals reached past the magic and the length,
     /// prove that a campaign exercised the bodies (SG3B-F06, BC-21: 10^6 random strings almost never got past
-    /// the magic).
+    /// the magic). Asserted only on a whole campaign (BC-3412: one replayed case decodes one input per
+    /// parser).
     fn assert_reached_the_bodies(reach: &[Reach; 3], cases: u64) {
+        if !perfy_testkit::prop::whole_campaigns() {
+            return;
+        }
         for (i, (name, min_refusals)) in [("record", 15), ("hello", 3), ("command", 3)]
             .into_iter()
             .enumerate()

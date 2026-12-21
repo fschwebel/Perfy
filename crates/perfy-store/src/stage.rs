@@ -709,13 +709,18 @@ mod tests {
     #[test]
     fn mutated_blobs_never_panic() {
         let (decoded, refused) = stage_campaign("stage-mutation", 100_000);
-        assert!(decoded > 1_000, "{decoded} decoded");
-        assert!(refused > 10_000, "{refused} refused");
+        // BC-3412: one replayed case is decoded or refused once.
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(decoded > 1_000, "{decoded} decoded");
+            assert!(refused > 10_000, "{refused} refused");
+        }
     }
 
     #[test]
     fn slow_mutated_blobs_never_panic_in_a_million_cases() {
         let (decoded, refused) = stage_campaign("stage-mutation-slow", 1_000_000);
-        assert!(decoded > 10_000 && refused > 100_000, "{decoded} {refused}");
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(decoded > 10_000 && refused > 100_000, "{decoded} {refused}");
+        }
     }
 }

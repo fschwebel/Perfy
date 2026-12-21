@@ -2041,13 +2041,18 @@ pub(crate) mod tests {
     #[test]
     fn mutated_blobs_never_panic() {
         let (decoded, refused) = blob_campaign("inventory-blob-mutation", 100_000);
-        assert!(decoded > 2_500 && refused > 25_000, "{decoded} {refused}");
+        // BC-3412: one replayed case is decoded or refused once.
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(decoded > 2_500 && refused > 25_000, "{decoded} {refused}");
+        }
     }
 
     /// The parser campaign of conventions.md §2.4 for the snapshot blob.
     #[test]
     fn slow_mutated_blobs_never_panic_in_a_million_cases() {
         let (decoded, refused) = blob_campaign("inventory-blob-mutation-slow", 1_000_000);
-        assert!(decoded > 25_000 && refused > 250_000, "{decoded} {refused}");
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(decoded > 25_000 && refused > 250_000, "{decoded} {refused}");
+        }
     }
 }

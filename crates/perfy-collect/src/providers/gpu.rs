@@ -2021,7 +2021,10 @@ mod tests {
     #[test]
     fn mutated_process_memory_names_never_panic() {
         let (accepted, refused) = process_memory_campaign("gpu_process_memory_names", 50_000);
-        assert!(accepted > 5_000 && refused > 5_000, "{accepted} {refused}");
+        // BC-3412: one replayed case is accepted or refused once.
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(accepted > 5_000 && refused > 5_000, "{accepted} {refused}");
+        }
     }
 
     /// SG6D-F03 (TM-15, testing.md: at least 10^6 cases per parser in the slow tier).
@@ -2029,10 +2032,12 @@ mod tests {
     fn slow_process_memory_names_never_panic_in_a_million_cases() {
         let (accepted, refused) =
             process_memory_campaign("gpu_process_memory_names_slow", 1_000_000);
-        assert!(
-            accepted > 100_000 && refused > 100_000,
-            "{accepted} {refused}"
-        );
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(
+                accepted > 100_000 && refused > 100_000,
+                "{accepted} {refused}"
+            );
+        }
     }
 
     #[test]

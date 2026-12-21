@@ -1038,7 +1038,7 @@ fn arbitrary_property(input: &[u8]) -> Result<bool, String> {
 }
 
 /// Runs the arbitrary-input property and checks that the generator reaches both outcomes often enough for the
-/// property to mean something.
+/// property to mean something, on a whole campaign (BC-3412: one replayed case is accepted or rejected).
 fn arbitrary_campaign(name: &str, cases: u64) {
     let (mut accepted, mut total) = (0u64, 0u64);
     check(name, cases, |rng, _| {
@@ -1046,15 +1046,17 @@ fn arbitrary_campaign(name: &str, cases: u64) {
         accepted += u64::from(arbitrary_property(&gen_arbitrary(rng))?);
         Ok(())
     });
-    assert!(
-        accepted * 20 >= total,
-        "only {accepted} of {total} inputs accepted"
-    );
-    assert!(
-        (total - accepted) * 20 >= total,
-        "only {} of {total} inputs rejected",
-        total - accepted
-    );
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(
+            accepted * 20 >= total,
+            "only {accepted} of {total} inputs accepted"
+        );
+        assert!(
+            (total - accepted) * 20 >= total,
+            "only {} of {total} inputs rejected",
+            total - accepted
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
