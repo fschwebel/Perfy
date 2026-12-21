@@ -469,18 +469,23 @@ Specifications of the controls under test:
   controls; CR/LF inside log fields) and fuzzed in the `slow` tier (≥ 10^6 cases). PresentMon rows with a wrong column
   count or non-numeric fields are dropped and counted.
 - **Store blob and process-name decoders** (SG4-F14): the stage blob, the process blob, the inventory snapshot blob
-  (item 330), the process column codec (`pcol.rs`) and the PDH `GPU Engine` instance-name parser each run mutation
-  campaigns of valid inputs (bit flips, edge bytes, extreme varints such as the zigzag form of `i64::MIN`,
-  truncation, wrong value counts; mutated grammar tokens and edge numbers for the names) and arbitrary-bytes
-  campaigns: 10^5 cases in the default tier and 10^6 in `slow` (`slow_mutated_blobs_never_panic_in_a_million_cases`
-  in `stage.rs`, `procs.rs` and `inventory.rs`,
+  (item 330), the event payloads (item 520), the process column codec (`pcol.rs`) and the PDH `GPU Engine`
+  instance-name parser each run mutation campaigns of valid inputs (bit flips, edge bytes, extreme varints such as
+  the zigzag form of `i64::MIN`, truncation, wrong value counts; mutated grammar tokens and edge numbers for the
+  names; an event payload read as another kind or an unknown one) and arbitrary-bytes campaigns: 10^5 cases in the
+  default tier and 10^6 in `slow` (`slow_mutated_blobs_never_panic_in_a_million_cases` in `stage.rs`, `procs.rs`
+  and `inventory.rs`, `slow_mutated_payloads_never_panic_in_a_million_cases` and
+  `slow_payloads_with_arbitrary_bytes_never_panic_in_a_million_cases` in `event_campaign_tests.rs`,
   `slow_arbitrary_instance_names_never_panic_in_a_million_cases`,
   `slow_pcol_arbitrary_bytes_never_panic_in_a_million_cases`,
   `slow_mutated_long_columns_never_panic_in_a_million_cases`). The mutation campaigns and the instance-name
   campaigns guard that both accepted and refused inputs occur. Arbitrary bytes almost never form a valid blob: the
   inventory blob's arbitrary-bytes campaign guards instead that a share of its cases reaches the items' decoder; the
   stage, process and `pcol` ones have no guard (the stage and process ones keep their counts small to reach the
-  inner decoders). A panic is reported with its replay seed. The event payloads and the inventory snapshots are read
+  inner decoders). The event payloads' arbitrary bytes follow a start of a valid payload of each kind; both event
+  campaigns check that every payload the decoder accepts is the encoding of a valid event of the row's kind, and
+  guard, kind by kind, that a stated share of the cases reaches the kind's decoder past the payload's first field
+  (the shares measured are in the test file). A panic is reported with its replay seed. The event payloads and the inventory snapshots are read
   through a size cap that SQLite applies from the row's header (item 330, BC-3327); the tests
   `event::tests::oversized_event_payloads_are_refused_without_being_read` and
   `inventory::tests::an_oversized_blob_is_refused_without_being_read` run their reads under a SQLite heap limit

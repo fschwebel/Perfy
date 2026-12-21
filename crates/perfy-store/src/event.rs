@@ -2424,3 +2424,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "event_campaign_tests.rs"]
+mod campaign_tests;
