@@ -2917,10 +2917,20 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
 (`ipc::advice_bg`):
 
 - A worker evaluates on a below-normal thread of its own (not the query pool), one evaluation at a time. An
-  evaluation still running after 60 s, or when the service stops, is interrupted (the store reads' interrupt,
-  BC-975); the previous result stays. Its memory is that of one evaluation, whose reads are bounded (BOUND) and
-  which keeps at most 16 MiB of decoded blocks for the reader under way (item 504, below), plus the last result, a
-  bounded `AdviceReply`, and the memo of sealed process blocks below.
+  evaluation still running after 60 s of awake time, or when the service stops, is interrupted (the store reads'
+  interrupt, BC-975); the previous result stays. Item 502 (BC-2680): the worker looks at the evaluation every 50 ms
+  and counts the time since its previous look, at most 1 s, so a sleep of the PC during an evaluation counts 1 s;
+  before, the deadline was a time on the monotonic clock, which counts the sleep, so such an evaluation was ended
+  at the first look after the resume and the next one waited the retry's minute (before a first result, the
+  window and `perfy report` got an error meanwhile). The same count places the evaluation's end at its start plus
+  its awake time (`AwakeCount::end`): the result of an evaluation across a sleep is then as old as its time says
+  after the resume, and the schedule below counts its age, its gaps and its back-off from that end (an answer for
+  a given time, which a sleep does not age, is held 10 s from the end on the clock). The evaluation's times (the
+  service log's line, `AdviceStatus`, the window's Health page) leave the sleep out too, all but the second the
+  deadline counts, from the part that held it, which the times record on the worker's clock
+  (`Timings::leave_out`); the log line gives the time left out. Its memory is that of one evaluation, whose reads
+  are bounded (BOUND) and which keeps at most 16 MiB of decoded blocks for the reader under way (item 504, below),
+  plus the last result, a bounded `AdviceReply`, and the memo of sealed process blocks below.
 - Memo of sealed process blocks (item 503, 2026-12-20; `advice_memo`): the worker keeps, across its evaluations,
   the per-hour results of each sealed 4 h process block that an evaluation read whole through
   `advice_cmd::StressHours` (the stress-tool seconds and D4's commit holders), with what they were computed from:
@@ -2961,6 +2971,15 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     machine PATH), which each evaluation read again and handed to the store when they differed, are read every 10
     minutes by the worker's control thread without an evaluation (`FactsWatch`): the store records their changes
     at the pace it did, and nothing is read while recording is stopped.
+  - After a sleep of the PC (item 502, BC-3292): the worker's timed wait does not count the sleep while the
+    monotonic clock does, so the facts reading, the fallback or a retry whose time passed during the sleep waited
+    the rest of that wait, up to 10 minutes. The host wakes the worker at each resume, where it wakes the sampling
+    lanes (the service at its power event, the console host at its own notification, `Trigger::resumed`; the
+    worker logs the wake-up at the debug level): what fell due runs then, the fallback and a retry only while a
+    client is still present, as at any other time. A result evaluated across the sleep is as old as its time
+    (above): the first request after a sleep longer than the fallback's hour finds it out of date and is told the
+    advice is being prepared, as after any pause, and the evaluation it starts is not held by the gap after the
+    evaluation that ended at the resume.
 - Reads by day (item 254, 2026-11-15; recommendation 2 of the audit): the headroom (three label series over 30
   days), the SoC voltage (30 days) and D4's memory series (7 days) are read one UTC day at a time
   (`advice_cmd::utc_days`); a day of a 1 Hz series is 86 400 points, 2.6 MiB in the store's read, where the window

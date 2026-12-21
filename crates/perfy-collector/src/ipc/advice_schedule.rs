@@ -162,9 +162,10 @@ impl Kept {
 
     /// Whether the next evaluation's time has passed while none runs. After a resume the worker can still be in a
     /// wait that does not count the time the PC slept, while `Instant` does (BC-3292): up to
-    /// [`Schedule::facts_every`] with the service's facts watch, up to the due time without one. A request or a
-    /// change must then wake it, although no time moved earlier (`Kept::bring_forward` compares with the past
-    /// time). In the other cases the wake-up finds the worker busy or about to wake, and costs nothing.
+    /// [`Schedule::facts_every`] with the service's facts watch, up to the due time without one. The host's resume
+    /// wakes it (item 502, `Trigger::resumed`); before that wake-up, or after a resume the host did not report, a
+    /// request or a change must wake it, although no time moved earlier (`Kept::bring_forward` compares with the
+    /// past time). In the other cases the wake-up finds the worker busy or about to wake, and costs nothing.
     fn overdue(&self, now: Instant) -> bool {
         !self.running && self.due.is_some_and(|(at, _)| at <= now)
     }
@@ -279,6 +280,9 @@ impl Kept {
 
     /// The evaluation started with `token` ended at `now`, with a result (`kept`) or without one. The next one is
     /// planned: the retry after a failure, the changes that arrived meanwhile after their gap, else the fallback.
+    /// The worker gives the end in awake time (item 502, `advice_bg::AwakeCount::end`): after a sleep of the PC
+    /// during the evaluation it is earlier than the end on the clock by the sleep, so the result's age, the gaps
+    /// and the back-off count from about the result's time, not from the resume.
     pub fn ended(&mut self, now: Instant, token: u64, kept: bool, pace: &Schedule) {
         self.running = false;
         self.catching_up = false;
@@ -305,7 +309,7 @@ impl Kept {
     }
 
     /// An evaluation as of now that started with `token` gave the kept result at `now` (LC-06): it counts as the
-    /// kept result's evaluation.
+    /// kept result's evaluation. `now` is its end in awake time, as for [`Kept::ended`].
     pub fn adopted(&mut self, now: Instant, token: u64, pace: &Schedule) {
         self.evaluated = Some(token);
         self.fresh_at = Some(now);

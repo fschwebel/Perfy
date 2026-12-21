@@ -1,7 +1,9 @@
 //! The Advice evaluation off the request path (ADVICE-BG, ipc.md §6.3, advisor.md §12).
 //!
 //! - [`Worker`]: a control thread evaluates the advice on a below-normal thread of its own (not the query pool),
-//!   each evaluation interrupted past [`Schedule::deadline`] or at the stop. Item 254 (P-F01): the kept result is
+//!   each evaluation interrupted past [`Schedule::deadline`] of awake time (item 502: a sleep of the PC counts at
+//!   most 1 s, in the age of its result and in its times as well, `AwakeCount`) or at the stop. Item 254 (P-F01):
+//!   the kept result is
 //!   evaluated on request and when its inputs changed ([`Trigger`], [`InventoryWatch`]), and every
 //!   [`Schedule::every`] while a client keeps asking, never while none does ([`super::advice_schedule::Kept`]
 //!   holds the rules); before it, an evaluation ran 15 s after the start and every 10 minutes without condition.
@@ -10,7 +12,9 @@
 //!   request is refused with [`perfy_wire::ui::ADVICE_PREPARING`] (a busy-type refusal) and starts the
 //!   evaluation. Every [`Schedule::facts_every`] the control thread has the facts a user fixes in Windows read
 //!   again ([`FactsWatch`]), as each evaluation did while it ran every 10 minutes: the store keeps recording their
-//!   changes at that pace, and a change marks the result out of date.
+//!   changes at that pace, and a change marks the result out of date. Item 502: the host's resume wakes the control
+//!   thread ([`Trigger::resumed`]), whose timed wait does not count the sleep, so what fell due during the sleep
+//!   runs at the resume.
 //!   An `Advice` with a time is evaluated by the worker too ([`Worker::timed`], ADVICE-PARTS:
 //!   on the query pool it did not fit the query time-out on a large store): refused as being prepared until its
 //!   result is ready, the client asking again. Without a worker both run on the query pool ([`evaluate_timed`]).
@@ -204,7 +208,8 @@ pub struct Schedule {
     /// The fallback: while a client keeps asking and nothing changed, the kept result is evaluated again this long
     /// after it was computed (item 254; 10 minutes before it, with or without a client).
     pub every: Duration,
-    /// An evaluation still running after this is interrupted; the previous result stays.
+    /// An evaluation still running after this much awake time is interrupted (item 502: a sleep of the PC counts at
+    /// most 1 s, `awake_after`); the previous result stays.
     pub deadline: Duration,
     /// An inventory or settings change is evaluated this long after it arrives (later changes join it).
     pub settle: Duration,
@@ -324,6 +329,84 @@ pub fn taking_turns(evaluate: Evaluate, turns: Arc<crate::read_turns::ReadTurns>
 /// How often the worker's control thread looks at a running evaluation (deadline, stop) and repeats its interrupt.
 const SLICE: Duration = Duration::from_millis(50);
 
+/// The longest step between two looks at a running evaluation that counts toward its deadline (item 502, BC-2680).
+/// The control thread looks every [`SLICE`]; a longer step is a sleep of the PC, which `Instant` counts, or a
+/// thread held up that long, and only its first second counts.
+const AWAKE_STEP_MAX: Duration = Duration::from_secs(1);
+
+/// The awake time of a running evaluation at a look at `now`: `awake`, counted up to the previous look at `last`,
+/// plus the step since that look, at most [`AWAKE_STEP_MAX`] (item 502). Before, the deadline was a time on
+/// `Instant`, so an evaluation running when the PC slept was ended as past its deadline at the first look after the
+/// resume, and the next one waited the retry's back-off.
+fn awake_after(awake: Duration, last: Instant, now: Instant) -> Duration {
+    awake.saturating_add(now.saturating_duration_since(last).min(AWAKE_STEP_MAX))
+}
+
+/// The steps longer than [`AWAKE_STEP_MAX`] that one evaluation keeps for its times; a further one is joined to the
+/// last kept one. A sleep of the PC is one such step.
+const SKIPS_MAX: usize = 8;
+
+/// The awake time of one running evaluation, counted at each look of the control thread (item 502, BC-2680): a step
+/// counts at most [`AWAKE_STEP_MAX`] ([`awake_after`]). The rest of a longer step (a sleep of the PC, which the clock
+/// counts, or a control thread held up that long) is left out: of the deadline, of the evaluation's times
+/// ([`Timings::leave_out`]), and of the age of its result ([`AwakeCount::end`]).
+struct AwakeCount {
+    start: Instant,
+    last: Instant,
+    awake: Duration,
+    /// The steps longer than [`AWAKE_STEP_MAX`]: the looks before and after each one, and the time it left out; at
+    /// most [`SKIPS_MAX`].
+    skipped: Vec<(Instant, Instant, Duration)>,
+}
+
+impl AwakeCount {
+    fn new(start: Instant) -> AwakeCount {
+        AwakeCount {
+            start,
+            last: start,
+            awake: Duration::ZERO,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// A look at `now`; returns the awake time since the start.
+    fn look(&mut self, now: Instant) -> Duration {
+        let step = now.saturating_duration_since(self.last);
+        if let Some(left) = step.checked_sub(AWAKE_STEP_MAX).filter(|l| !l.is_zero()) {
+            if self.skipped.len() < SKIPS_MAX {
+                self.skipped.push((self.last, now, left));
+            } else if let Some(joined) = self.skipped.last_mut() {
+                joined.1 = now;
+                joined.2 = joined.2.saturating_add(left);
+            }
+        }
+        self.awake = awake_after(self.awake, self.last, now);
+        self.last = now;
+        self.awake
+    }
+
+    /// The evaluation's end in awake time: its start plus the awake time up to the last look. It is the end on the
+    /// clock unless a step was left out; after a sleep during the evaluation it is earlier by the sleep, all but the
+    /// second counted, so that the result's age counts from about its time and not from the resume.
+    fn end(&self) -> Instant {
+        self.start.checked_add(self.awake).unwrap_or(self.last)
+    }
+
+    /// Leaves the steps left out of `timings`, recorded on the same clock; returns the time left out of them.
+    fn leave_out_of(&self, timings: &mut Timings) -> Duration {
+        self.skipped
+            .iter()
+            .fold(Duration::ZERO, |sum, &(from, to, left)| {
+                sum.saturating_add(timings.leave_out(from, to, left))
+            })
+    }
+}
+
+/// The worker's monotonic clock: `Instant::now` in the service. A test moves it forward to stand for a sleep of the
+/// PC, which `Instant` counts while the worker's timed waits do not (BC-3292). The evaluation's times are recorded on
+/// it too ([`crate::advice_timing::record_on`]).
+type Now = crate::advice_timing::Clock;
+
 /// TIMED-SLOT (N2-review-2026-10-14-late L1): the times other than now that wait, run or hold their answer at
 /// once, each in a slot of its own, so that readers of different times wait beside each other instead of replacing
 /// each other's slot. The memory is that of this many bounded `AdviceReply`.
@@ -344,6 +427,8 @@ struct WorkerState {
     running: bool,
     /// The running evaluation's interrupt.
     interrupt: Option<Arc<Interrupt>>,
+    /// The host reported a resume of the PC that the control thread has not logged yet ([`Trigger::resumed`]).
+    resumed: bool,
     /// The last kept result.
     result: Option<Arc<AdviceReply>>,
     /// The last evaluation failed and no result is kept: its error, for the `Advice` request's refusal.
@@ -379,9 +464,10 @@ impl Timed {
         }
     }
 
-    /// Waits, runs, or ended less than `gap` ago.
-    fn current(&self, gap: Duration) -> bool {
-        self.ended.is_none_or(|e| e.elapsed() < gap)
+    /// Waits, runs, or ended less than `gap` before `now`.
+    fn current(&self, gap: Duration, now: Instant) -> bool {
+        self.ended
+            .is_none_or(|e| now.saturating_duration_since(e) < gap)
     }
 }
 
@@ -396,6 +482,7 @@ struct WorkerShared {
     state: Mutex<WorkerState>,
     wake: Condvar,
     schedule: Schedule,
+    clock: Now,
 }
 
 impl WorkerShared {
@@ -403,17 +490,34 @@ impl WorkerShared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The worker's clock ([`Now`]).
+    fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
     /// An input of the kept result changed: it is out of date from now on, and evaluated again when a client asks
     /// or is present ([`Kept::changed`]).
     fn changed(&self, reason: &'static str, change: Change) {
         let mut s = self.lock();
-        if s.kept
-            .changed(Instant::now(), reason, change, &self.schedule)
-        {
+        let now = self.now();
+        if s.kept.changed(now, reason, change, &self.schedule) {
             self.wake.notify_all();
         }
     }
+
+    /// The PC resumed: wakes the control thread, so that it looks at the clock again ([`Trigger::resumed`]).
+    fn resumed(&self) {
+        // Under the lock: the control thread reads the clock and starts its wait while it holds the lock, so the
+        // wake-up cannot fall between the two and be lost.
+        let mut s = self.lock();
+        s.resumed = true;
+        self.wake.notify_all();
+    }
 }
+
+/// The control thread's debug line when the host's resume woke it ([`Trigger::resumed`]).
+pub const RESUMED_TEXT: &str =
+    "woken at a resume of the PC: it runs what fell due during the sleep";
 
 /// Tells the worker that an input of the advice changed; does nothing once the server is gone. Item 254: the
 /// change marks the kept result out of date; it is evaluated while a client is present, else at the next request.
@@ -434,6 +538,18 @@ impl Trigger {
     pub fn telemetry(&self, reason: &'static str) {
         if let Some(w) = self.0.upgrade() {
             w.changed(reason, Change::Telemetry);
+        }
+    }
+
+    /// The PC resumed from a sleep (item 502, review R501-7): the host calls it where it wakes the sampling lanes
+    /// (the service's power event, the console host's notification). The worker's timed wait does not count the
+    /// sleep while `Instant` does (BC-3292), so the facts reading, a fallback or a retry whose time passed during
+    /// the sleep waited the rest of that wait, up to [`Schedule::facts_every`]. Woken, the worker runs at once what
+    /// is due: the facts reading, and the evaluation only while a client is present ([`Kept::poll`]). The control
+    /// thread logs the wake-up at the debug level ([`RESUMED_TEXT`]), after the evaluation it runs, if any.
+    pub fn resumed(&self) {
+        if let Some(w) = self.0.upgrade() {
+            w.resumed();
         }
     }
 }
@@ -484,15 +600,37 @@ impl Worker {
         evaluate: Evaluate,
         facts: Option<FactsWatch>,
     ) -> std::io::Result<Worker> {
+        Worker::start_on(
+            Arc::new(Instant::now),
+            schedule,
+            log,
+            record,
+            jobs,
+            evaluate,
+            facts,
+        )
+    }
+
+    /// [`Worker::start`] on the clock `clock` ([`Now`]).
+    fn start_on(
+        clock: Now,
+        schedule: Schedule,
+        log: Arc<Logger>,
+        record: Arc<Evaluations>,
+        jobs: impl Fn() -> Option<Job> + Send + 'static,
+        evaluate: Evaluate,
+        facts: Option<FactsWatch>,
+    ) -> std::io::Result<Worker> {
         let shared = Arc::new(WorkerShared {
             state: Mutex::new(WorkerState {
                 facts_due: facts
                     .as_ref()
-                    .and_then(|_| Instant::now().checked_add(schedule.facts_every)),
+                    .and_then(|_| clock().checked_add(schedule.facts_every)),
                 ..WorkerState::default()
             }),
             wake: Condvar::new(),
             schedule,
+            clock,
         });
         let control = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -522,7 +660,7 @@ impl Worker {
     /// date, until the evaluation it started ended; with the error when the evaluations so far failed and none
     /// runs.
     pub fn kept(&self) -> Result<Arc<AdviceReply>, Refusal> {
-        let now = Instant::now();
+        let now = self.shared.now();
         let mut s = self.shared.lock();
         if s.stop {
             return Err((ErrorCode::Unavailable, "the service is stopping".to_owned()));
@@ -566,8 +704,10 @@ impl Worker {
             return self.live(&mut s, at);
         }
         let gap = self.shared.schedule.live_gap;
+        // `now` is the service's UTC clock; the slots' ends are on the worker's monotonic one.
+        let instant = self.shared.now();
         // An answer older than the gap is gone, read or not: its time is evaluated again when asked.
-        s.timed.retain(|t| t.current(gap));
+        s.timed.retain(|t| t.current(gap, instant));
         if let Some(t) = s.timed.iter_mut().find(|t| t.at == at) {
             return match &t.state {
                 TimedState::Pending | TimedState::Running => Err(preparing()),
@@ -600,12 +740,13 @@ impl Worker {
     /// asking within the gap, a reader cannot restart or replace another reader's, and two start at least the gap
     /// apart.
     fn live(&self, s: &mut WorkerState, at: Timestamp) -> Result<Arc<AdviceReply>, Refusal> {
+        let now = self.shared.now();
         // Item 254: the reader of a Refresh is a client that is present.
-        s.kept.refresh_asked(Instant::now());
+        s.kept.refresh_asked(now);
         if let Some(l) = &s.live {
             let recent = l
                 .ended
-                .is_some_and(|e| e.elapsed() < self.shared.schedule.live_gap);
+                .is_some_and(|e| now.saturating_duration_since(e) < self.shared.schedule.live_gap);
             match &l.state {
                 TimedState::Pending | TimedState::Running => return Err(preparing()),
                 TimedState::Done(r) if recent => return Ok(Arc::clone(r)),
@@ -674,12 +815,19 @@ enum Run {
 /// the result for [`Schedule::live_gap`], so a waiting request for a given time runs next. TIMED-SLOT: nor can the
 /// times hold the kept result back: once it is due, it runs right after an evaluation for a given time. Item 254:
 /// the kept result is due by [`Kept::poll`], and with nothing due and no reading of the facts to come the wait has
-/// no time-out: the thread sleeps until a request or a change.
-fn next(shared: &WorkerShared) -> Option<Run> {
+/// no time-out: the thread sleeps until a request or a change. Item 502: a timed wait does not count a sleep of the
+/// PC while the clock does, so the host's resume ends it ([`Trigger::resumed`]) and what fell due meanwhile runs.
+fn next(shared: &WorkerShared, log: &Logger) -> Option<Run> {
     let mut s = shared.lock();
     loop {
         if s.stop {
             return None;
+        }
+        if std::mem::take(&mut s.resumed) {
+            drop(s);
+            log.debug("advice", RESUMED_TEXT);
+            s = shared.lock();
+            continue;
         }
         if let Some(t) = s.live.as_mut()
             && matches!(t.state, TimedState::Pending)
@@ -691,7 +839,7 @@ fn next(shared: &WorkerShared) -> Option<Run> {
             let token = s.kept.token();
             return Some(Run::Live(at, token));
         }
-        let now = Instant::now();
+        let now = shared.now();
         let due = s.kept.poll(now, &shared.schedule);
         let kept_due = matches!(due, Due::Run(_));
         if !(kept_due && s.after_timed)
@@ -747,7 +895,7 @@ fn control_loop(
     evaluate: &Evaluate,
     facts: Option<&FactsWatch>,
 ) {
-    while let Some(run) = next(shared) {
+    while let Some(run) = next(shared, log) {
         if run == Run::Facts {
             read_facts(shared, log, facts);
             continue;
@@ -762,7 +910,7 @@ fn control_loop(
         // An evaluation as of now read the facts a user fixes itself (LC-06): the watch's next reading counts from
         // its end.
         if read_again && facts.is_some() {
-            s.facts_due = Instant::now().checked_add(shared.schedule.facts_every);
+            s.facts_due = shared.now().checked_add(shared.schedule.facts_every);
         }
     }
 }
@@ -777,7 +925,7 @@ fn read_facts(shared: &WorkerShared, log: &Logger, facts: Option<&FactsWatch>) {
             false
         })
     });
-    let now = Instant::now();
+    let now = shared.now();
     let mut s = shared.lock();
     s.facts_due = facts.and_then(|_| now.checked_add(shared.schedule.facts_every));
     if changed
@@ -812,17 +960,31 @@ fn timed_refusal(outcome: EvaluationOutcome, error: Refusal) -> Refusal {
     }
 }
 
-/// Records how one evaluation ended: in `record` (the kept result's or a given time's), and in the worker's state
-/// (the kept result, or the slot of its time, which nothing removes while its evaluation runs).
-fn settle(
-    shared: &WorkerShared,
-    record: &Evaluations,
-    run: Run,
+/// How one evaluation ended ([`settle`]).
+struct Ended {
     line: EvaluationLine,
     error: Option<String>,
     result: Result<AdviceReply, Refusal>,
+    /// Its result becomes the kept result when it is newer (an evaluation as of now, LC-06).
     adopt: bool,
-) {
+    /// Its end in awake time ([`AwakeCount::end`], item 502): the end on the clock, earlier by a sleep of the PC
+    /// that fell during the evaluation.
+    end: Instant,
+}
+
+/// Records how one evaluation ended: in `record` (the kept result's or a given time's), and in the worker's state
+/// (the kept result, or the slot of its time, which nothing removes while its evaluation runs). Item 502: the kept
+/// result and the advice as of now count their age from the end in awake time, so a result evaluated across a sleep
+/// is as old as its time says, and the schedule's gaps and back-off count from that end as well; the answer for a
+/// given time, which a sleep does not age, is held [`Schedule::live_gap`] from the end on the clock.
+fn settle(shared: &WorkerShared, record: &Evaluations, run: Run, ended: Ended) {
+    let Ended {
+        line,
+        error,
+        result,
+        adopt,
+        end,
+    } = ended;
     let outcome = line.outcome;
     match run {
         Run::Facts => {}
@@ -842,7 +1004,7 @@ fn settle(
             }
             // Item 254: the next evaluation is planned from this end (the retry, a change that arrived meanwhile
             // after its gap, else the fallback).
-            s.kept.ended(Instant::now(), token, kept, &shared.schedule);
+            s.kept.ended(end, token, kept, &shared.schedule);
         }
         Run::Timed(at, token) | Run::Live(at, token) => {
             record.finished_timed(line);
@@ -856,7 +1018,10 @@ fn settle(
                 && t.at == at
                 && matches!(t.state, TimedState::Running)
             {
-                t.ended = Some(Instant::now());
+                t.ended = Some(match run {
+                    Run::Live(..) => end,
+                    _ => shared.now(),
+                });
                 t.state = match result {
                     Ok(reply) => {
                         let reply = Arc::new(reply);
@@ -878,16 +1043,17 @@ fn settle(
                 s.result = Some(reply);
                 s.failed = None;
                 // Item 254: it counts as the kept result's evaluation, with the changes it started with.
-                s.kept.adopted(Instant::now(), token, &shared.schedule);
+                s.kept.adopted(end, token, &shared.schedule);
             }
         }
     }
 }
 
-/// Runs one evaluation on its own below-normal thread and waits for it, interrupting it past the deadline or on a
-/// stop (repeated every [`SLICE`]: SQLite drops an interrupt that arrives between statements). `job.at` is when it
-/// starts; an evaluation for a given time is evaluated as of that time. Returns whether the evaluation had the
-/// facts a user fixes read again (its job's refresh).
+/// Runs one evaluation on its own below-normal thread and waits for it, interrupting it past the deadline (in awake
+/// time, [`AwakeCount`]) or on a stop (repeated every [`SLICE`]: SQLite drops an interrupt that arrives between
+/// statements). `job.at` is when it starts; an evaluation for a given time is evaluated as of that time. Its times
+/// are recorded on the worker's clock and leave out what the awake count left out (item 502). Returns whether the
+/// evaluation had the facts a user fixes read again (its job's refresh).
 fn run_one(
     shared: &WorkerShared,
     log: &Logger,
@@ -922,12 +1088,13 @@ fn run_one(
     let (tx, rx) = mpsc::channel::<Outcome>();
     let thread_interrupt = Arc::clone(&interrupt);
     let thread_evaluate = Arc::clone(evaluate);
+    let thread_clock = Arc::clone(&shared.clock);
     let spawned = std::thread::Builder::new()
         .name("perfy-advice".to_owned())
         .spawn(move || {
             let low = perfy_win::sched::below_normal_priority();
             let out = perfy_store::interrupt::scope(&thread_interrupt, || {
-                crate::advice_timing::record(|| {
+                crate::advice_timing::record_on(&thread_clock, || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thread_evaluate(&job)))
                         .unwrap_or_else(|_| {
                             Err((ErrorCode::Internal, "the evaluation panicked".to_owned()))
@@ -949,18 +1116,26 @@ fn run_one(
                 Some(&text),
             );
             let refusal = (ErrorCode::Internal, text.clone());
-            settle(shared, record, run, line, Some(text), Err(refusal), false);
+            let ended = Ended {
+                line,
+                error: Some(text),
+                result: Err(refusal),
+                adopt: false,
+                end: shared.now(),
+            };
+            settle(shared, record, run, ended);
             return false;
         }
     };
-    let deadline = Instant::now() + shared.schedule.deadline;
+    // Item 502 (BC-2680): the deadline counts the awake time since the start, look by look.
+    let mut count = AwakeCount::new(shared.now());
     let (mut past, mut stopped) = (false, false);
     let received = loop {
         match rx.recv_timeout(SLICE) {
             Ok(out) => break Some(out),
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                past |= Instant::now() >= deadline;
+                past |= count.look(shared.now()) >= shared.schedule.deadline;
                 stopped |= shared.lock().stop;
                 if past || stopped {
                     interrupt.interrupt();
@@ -968,13 +1143,15 @@ fn run_one(
             }
         }
     };
+    // The step up to the end counts as the others do.
+    count.look(shared.now());
     // A stop interrupts the job directly (`Worker::request_stop`), possibly before a slice saw it.
     stopped |= interrupt.is_interrupted() && shared.lock().stop;
     let priority = handle.join().ok();
     if let Some(Err(e)) = priority {
         log.warn("advice", &format!("advice thread priority unchanged: {e}"));
     }
-    let (result, timings) = received.unwrap_or_else(|| {
+    let (result, mut timings) = received.unwrap_or_else(|| {
         (
             Err((
                 ErrorCode::Internal,
@@ -983,6 +1160,8 @@ fn run_one(
             Timings::default(),
         )
     });
+    // Item 502 (BC-2680): a sleep of the PC during the evaluation is not part of its times.
+    let left_out = count.leave_out_of(&mut timings);
     let outcome = match &result {
         Ok(_) => EvaluationOutcome::Done,
         Err(_) if stopped => EvaluationOutcome::Stopped,
@@ -997,14 +1176,33 @@ fn run_one(
         )),
         (Err((_, e)), _) => Some(e.clone()),
     };
-    let text = log_text(&format!("advice evaluation ({reason})"), outcome, &timings);
+    let mut text = log_text(&format!("advice evaluation ({reason})"), outcome, &timings);
+    if !left_out.is_zero() {
+        text.push_str(&left_out_note(left_out));
+    }
     match &error {
         None => log.info("advice", &text),
         Some(e) => log.warn("advice", &format!("{text} ({e})")),
     }
     let line = evaluation_line(started, &timings, outcome, error.as_deref());
-    settle(shared, record, run, line, error, result, adopt);
+    let ended = Ended {
+        line,
+        error,
+        result,
+        adopt,
+        end: count.end(),
+    };
+    settle(shared, record, run, ended);
     read_again
+}
+
+/// The log line's note of the time left out of an evaluation's times (item 502): "; 36000.00 s left out (the PC
+/// slept, or the worker did not run)".
+fn left_out_note(left_out: Duration) -> String {
+    format!(
+        "; {:.2} s left out (the PC slept, or the worker did not run)",
+        left_out.as_secs_f64()
+    )
 }
 
 #[cfg(test)]
@@ -1018,6 +1216,7 @@ mod tests {
                 ("cross scan", Duration::from_millis(1500)),
             ],
             total: Duration::from_millis(4210),
+            ..Timings::default()
         }
     }
 
@@ -1165,6 +1364,319 @@ mod tests {
         assert!(detail.contains("not finished within"), "{detail}");
         // Item 254: the retry waits its back-off, one minute after the first failure.
         assert!(detail.ends_with("tries again in about 1 min"), "{detail}");
+    }
+
+    const MIN: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The worker's clock, which a test moves forward to stand for a sleep of the PC: `Instant` counts the sleep,
+    /// while the worker's timed waits and its looks at a running evaluation end no sooner (BC-3292). It counts its
+    /// readings, which tell a test when the worker looked at it.
+    #[derive(Clone, Default)]
+    struct SleepClock {
+        slept: Arc<Mutex<Duration>>,
+        reads: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl SleepClock {
+        fn now(&self) -> Now {
+            let clock = self.clone();
+            Arc::new(move || {
+                clock
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Instant::now() + *clock.slept.lock().unwrap_or_else(PoisonError::into_inner)
+            })
+        }
+
+        /// The PC sleeps for `d`.
+        fn sleep(&self, d: Duration) {
+            *self.slept.lock().unwrap_or_else(PoisonError::into_inner) += d;
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Waits until the clock was read `n` more times (at most 10 s).
+        fn wait_reads(&self, n: u64) {
+            let until = self.reads() + n;
+            let start = Instant::now();
+            while self.reads() < until && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// In an evaluation: the PC sleeps for `d` between two looks of the control thread at the evaluation, after
+        /// the control thread's reading at its start (a sleep before that reading would be part of no step, and a
+        /// deadline read from the clock would pass the test), and resumes for three more looks.
+        fn sleep_during_evaluation(&self, d: Duration) {
+            self.wait_reads(1);
+            self.sleep(d);
+            self.wait_reads(3);
+        }
+
+        /// Waits until the clock was not read for 200 ms (at most 10 s): the worker waits for its next event.
+        fn quiet(&self) {
+            let start = Instant::now();
+            let (mut reads, mut since) = (self.reads(), Instant::now());
+            while since.elapsed() < Duration::from_millis(200)
+                && start.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                if self.reads() != reads {
+                    (reads, since) = (self.reads(), Instant::now());
+                }
+            }
+        }
+    }
+
+    /// [`start`] on `clock`.
+    fn start_on_clock(
+        clock: &SleepClock,
+        schedule: Schedule,
+        evaluate: Evaluate,
+        facts: Option<FactsWatch>,
+    ) -> (Worker, Arc<Evaluations>) {
+        let record = Arc::new(Evaluations::default());
+        let w = Worker::start_on(
+            clock.now(),
+            schedule,
+            crate::logging::null(),
+            Arc::clone(&record),
+            jobs,
+            evaluate,
+            facts,
+        )
+        .expect("worker");
+        (w, record)
+    }
+
+    /// Item 502 (BC-2680): the deadline of a running evaluation counts awake time only. Looks every 50 ms, with a
+    /// 10-hour sleep after 10 s of them: the sleep counts 1 s, so the 60 s deadline passes 49 s of looks after the
+    /// resume, not at the first look after it.
+    #[test]
+    fn a_ten_hour_sleep_counts_one_second_toward_the_deadline() {
+        let deadline = Schedule::default().deadline;
+        let start = Instant::now();
+        let resume = start + Duration::from_secs(10) + 10 * HOUR;
+        let looks = (1..=200)
+            .map(|k| start + SLICE * k)
+            .chain((0..2000).map(|k| resume + SLICE * k));
+        let (mut awake, mut last) = (Duration::ZERO, start);
+        let mut passed = None;
+        for now in looks {
+            awake = awake_after(awake, last, now);
+            last = now;
+            if awake >= deadline {
+                passed = Some(now.saturating_duration_since(resume));
+                break;
+            }
+        }
+        assert_eq!(passed, Some(Duration::from_secs(49)));
+    }
+
+    /// Item 502: an evaluation keeps at most [`SKIPS_MAX`] steps left out for its times, whatever the number of
+    /// long steps; a further one is joined to the last kept one, so none of the time left out is lost. Twenty steps
+    /// of 3 s leave out 2 s each.
+    #[test]
+    fn an_evaluation_keeps_at_most_eight_steps_left_out() {
+        let start = Instant::now();
+        let mut count = AwakeCount::new(start);
+        for k in 1..=20 {
+            count.look(start + 3 * k * Duration::from_secs(1));
+        }
+        let left = count
+            .skipped
+            .iter()
+            .fold(Duration::ZERO, |sum, s| sum + s.2);
+        assert_eq!(
+            (count.skipped.len(), left),
+            (SKIPS_MAX, Duration::from_secs(40))
+        );
+    }
+
+    /// Item 502 (BC-2680): an evaluation running when the PC sleeps 10 hours ends normally after the resume. Before,
+    /// its deadline was a time on `Instant`, which counts the sleep: the first look after the resume interrupted it
+    /// as past its deadline, and before a first result the requests got an error until the retry a minute later.
+    #[test]
+    fn an_evaluation_running_across_a_sleep_ends_normally() {
+        let clock = SleepClock::default();
+        let evaluate: Evaluate = {
+            let clock = clock.clone();
+            Arc::new(move |job: &Job| {
+                clock.sleep_during_evaluation(10 * HOUR);
+                if perfy_store::interrupt::interrupted() {
+                    Err((ErrorCode::Internal, "interrupted".to_owned()))
+                } else {
+                    Ok(reply(job.at))
+                }
+            })
+        };
+        let (w, record) = start_on_clock(&clock, schedule(Duration::from_secs(60)), evaluate, None);
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        let s = wait_for(&record, |s| s.evaluations > 0);
+        assert_eq!(
+            s.last.map(|l| (l.outcome, l.error)),
+            Some((EvaluationOutcome::Done, None))
+        );
+    }
+
+    /// Item 502 (BC-2680): the result of an evaluation across a sleep of 10 hours is as old as its time once the PC
+    /// resumed. The first request after the resume finds it out of date and is told the advice is being prepared;
+    /// the evaluation it starts runs at once, the minimum gap (here 1 minute) counting from the end in awake time.
+    /// Before, the result counted as computed at the resume, and the requests got it as current for an hour.
+    #[test]
+    fn a_result_evaluated_across_a_sleep_is_evaluated_again_at_the_first_request() {
+        let clock = SleepClock::default();
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let evaluate: Evaluate = {
+            let (clock, runs) = (clock.clone(), Arc::clone(&runs));
+            Arc::new(move |_: &Job| {
+                let n = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    clock.sleep_during_evaluation(10 * HOUR);
+                }
+                Ok(reply(Timestamp::from_secs(T0 + i64::from(n))))
+            })
+        };
+        let (w, record) = start_on_clock(
+            &clock,
+            Schedule {
+                min_gap: MIN,
+                ..schedule(Duration::from_secs(60))
+            },
+            evaluate,
+            None,
+        );
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        wait_for(&record, |s| s.evaluations > 0);
+        let first = w.kept().map(|r| r.at);
+        let start = Instant::now();
+        let answer = loop {
+            match w.kept().map(|r| r.at) {
+                Err(e) if e == preparing() && start.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => break other,
+            }
+        };
+        assert_eq!(
+            (first, answer),
+            (Err(preparing()), Ok(Timestamp::from_secs(T0 + 1)))
+        );
+    }
+
+    /// Item 502 (BC-2680): the times of an evaluation across a sleep of 10 hours leave the sleep out, all but the
+    /// second its deadline counts, from the part that held it. Before, that part and the total counted the sleep:
+    /// about 36 000 s in the log line, `AdviceStatus` and the window's Health page.
+    #[test]
+    fn the_times_of_an_evaluation_across_a_sleep_leave_the_sleep_out() {
+        let clock = SleepClock::default();
+        let evaluate: Evaluate = {
+            let clock = clock.clone();
+            Arc::new(move |job: &Job| {
+                crate::advice_timing::mark("before the sleep");
+                clock.sleep_during_evaluation(10 * HOUR);
+                crate::advice_timing::mark("across the sleep");
+                Ok(reply(job.at))
+            })
+        };
+        let (w, record) = start_on_clock(&clock, schedule(Duration::from_secs(60)), evaluate, None);
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        let last = wait_for(&record, |s| s.evaluations > 0).last;
+        let longest = last
+            .as_ref()
+            .and_then(|l| l.parts.iter().map(|p| p.us).chain([l.total_us]).max());
+        assert!(longest.is_some_and(|us| us < 10_000_000), "{last:?}");
+    }
+
+    /// Item 502 (review R501-7): the facts reading, 10 minutes ahead, falls due while the PC sleeps 10 hours. The
+    /// worker's timed wait does not count the sleep, so it read the facts up to 10 minutes after the resume; the
+    /// host's resume wakes it, and it reads them at once. Nothing is evaluated: no client asked (item 254).
+    #[test]
+    fn a_resume_reads_the_facts_that_fell_due_during_the_sleep_at_once() {
+        let clock = SleepClock::default();
+        let readings = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let facts: FactsWatch = {
+            let readings = Arc::clone(&readings);
+            Arc::new(move || {
+                readings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            })
+        };
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (w, _record) = start_on_clock(
+            &clock,
+            schedule(Duration::from_secs(60)),
+            counting(&runs),
+            Some(facts),
+        );
+        clock.quiet();
+        clock.sleep(10 * HOUR);
+        w.trigger().resumed();
+        let start = Instant::now();
+        while readings.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        clock.quiet();
+        assert_eq!(
+            (
+                readings.load(std::sync::atomic::Ordering::SeqCst),
+                runs.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (1, 0)
+        );
+    }
+
+    /// The evaluations within 10 s of a resume: a client asks once and the first evaluation (one that fails when
+    /// `fails`) ends; the PC then sleeps 3 minutes, past the fallback (2 minutes after a result) or the retry (1
+    /// minute after a failure), and resumes while the client still counts as present (for 5 minutes after its
+    /// request).
+    fn evaluations_after_a_short_sleep(fails: bool) -> u32 {
+        let clock = SleepClock::default();
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let evaluate: Evaluate = {
+            let runs = Arc::clone(&runs);
+            Arc::new(move |job: &Job| {
+                if runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 && fails {
+                    Err((ErrorCode::Internal, "store read failed".to_owned()))
+                } else {
+                    Ok(reply(job.at))
+                }
+            })
+        };
+        let (w, record) = start_on_clock(
+            &clock,
+            Schedule {
+                every: 2 * MIN,
+                ..schedule(Duration::from_secs(60))
+            },
+            evaluate,
+            None,
+        );
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        wait_for(&record, |s| s.evaluations > 0);
+        clock.quiet();
+        clock.sleep(3 * MIN);
+        w.trigger().resumed();
+        wait_for(&record, |s| s.evaluations > 1).evaluations
+    }
+
+    /// Item 502 (review R501-7): the fallback falls due while the PC sleeps less than a client's attention; the
+    /// resume wakes the worker, which evaluates the result again at once, the client being still present. Before,
+    /// the worker waited out the rest of its wait, which did not count the sleep.
+    #[test]
+    fn a_resume_runs_the_fallback_that_fell_due_during_a_short_sleep() {
+        assert_eq!(evaluations_after_a_short_sleep(false), 2);
+    }
+
+    /// Item 502 (review R501-7): the same for the retry after a failed first evaluation.
+    #[test]
+    fn a_resume_runs_the_retry_that_fell_due_during_a_short_sleep() {
+        assert_eq!(evaluations_after_a_short_sleep(true), 2);
     }
 
     /// A stop interrupts the running evaluation, and the worker ends within the stop's wait.

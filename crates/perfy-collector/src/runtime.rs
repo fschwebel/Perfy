@@ -373,6 +373,10 @@ pub struct StartOptions {
     /// Sees every inventory snapshot before it is stored (ADVICE-BG: a change of facts asks for a new Advice
     /// evaluation).
     pub on_inventory: Option<InventoryListener>,
+    /// Called at each resume notification of `os_power` (the console host), after the lanes were woken (item 502:
+    /// the Advice worker's timed wait does not count the sleep). The service gets its resume from the SCM, and the
+    /// host calls the same at its `Resume` command.
+    pub on_resume: Option<ResumeListener>,
     /// Start held (#88: the settings say recording is stopped): no provider is polled before a Release.
     pub held: bool,
     /// Whether recording is stopped from Settings (#88): the inventory snapshots taken meanwhile are not stored.
@@ -400,6 +404,10 @@ pub(crate) fn gated_read(
 
 /// Sees each inventory snapshot ([`StartOptions::on_inventory`]).
 pub type InventoryListener = Box<dyn Fn(&perfy_model::inventory::Snapshot) + Send>;
+
+/// Learns of each resume of the PC ([`StartOptions::on_resume`]); it runs on the power notification's thread, so it
+/// returns at once (no I/O, no wait longer than a short lock).
+pub type ResumeListener = Box<dyn Fn() + Send + Sync>;
 
 /// The inventory thread's read of the machine at a time ([`perfy_collect::inventory::snapshot`] in production).
 pub type InventoryRead = fn(Timestamp) -> perfy_model::inventory::Snapshot;
@@ -433,7 +441,8 @@ pub struct Started {
 /// snapshots the machine at start, hourly, after a resume and after device changes, and sends the snapshots
 /// to the store (sensors.md section 12): the device notifications and, with `os_power`, the resume notification
 /// request a snapshot here; the host requests the one after a resume command through [`Started::inventory`].
-/// With `recorder`, frames and process rows are also written to a trace file (`--record`). With `analytics`,
+/// The resume notification also calls `on_resume` (item 502). With `recorder`, frames and process rows are also
+/// written to a trace file (`--record`). With `analytics`,
 /// the online classifier runs in the sink; during a replay it never drops a second (the replay waits for it).
 pub fn start(
     registration: Registration,
@@ -451,6 +460,7 @@ pub fn start(
         agents,
         inventory_seed,
         on_inventory,
+        on_resume,
         held,
         recording,
     } = options;
@@ -545,7 +555,7 @@ pub fn start(
     }
     let events = handle.events();
     let power_log = Arc::clone(log);
-    let on_resume = trigger.clone();
+    let resume_snapshot = trigger.clone();
     let power = os_power.then(|| {
         SuspendResumeNotification::register(move |event| match event {
             PowerEvent::Suspend => {
@@ -555,8 +565,11 @@ pub fn start(
             }
             PowerEvent::Resume => {
                 events.send(RuntimeEvent::Resume);
-                if let Some(t) = &on_resume {
+                if let Some(t) = &resume_snapshot {
                     t.request();
+                }
+                if let Some(resumed) = &on_resume {
+                    resumed();
                 }
             }
         })

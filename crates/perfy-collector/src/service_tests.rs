@@ -816,3 +816,47 @@ fn the_service_takes_an_inventory_snapshot_after_a_resume() {
     let (code, _) = scm.join();
     assert_eq!(code, 0);
 }
+
+/// Item 502: the service wakes the Advice worker at a resume (the SCM's power event, which reaches the host as its
+/// `Resume` command), so that what fell due during the sleep runs then: the worker's timed wait does not count the
+/// sleep. The worker logs the wake-up at the debug level; without the host's call, nothing wakes it.
+#[test]
+fn the_service_wakes_the_advice_worker_at_a_resume() {
+    let (_dir, paths) = tree(
+        "service-resume-advice",
+        Some("config_version = 1\n[log]\nlevel = \"debug\"\n"),
+    );
+    let (handler, commands, ack) = ScmCommands::new(SUSPEND_HOLD);
+    let mut layout = Layout::service(&paths, ack);
+    // The debug level of `config.toml`, which the test user owns.
+    layout.config_access = test_access();
+    // A console pipe (the service's own needs its account): it starts the IPC server, and with it the worker.
+    let args = ConsoleArgs {
+        pipe: Some(perfy_ipc::name::test_name()),
+        ..service_args(&paths, Source::None)
+    };
+    let memory = perfy_model::log::Memory::default();
+    let log = logging::service(&paths.data());
+    log.add_target(Box::new(memory.clone()), Level::Debug, false);
+    let scm = FakeScm::start(handler, move |core| {
+        core.running();
+        serve(&layout, &args, Vec::new(), &commands, &log)
+    });
+    let woken = || {
+        memory
+            .lines()
+            .iter()
+            .any(|l| l.contains(crate::ipc::advice_bg::RESUMED_TEXT))
+    };
+    for event in [PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC] {
+        assert_eq!(scm.control(Control::Power { event }), NO_ERROR);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !woken() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let seen = woken();
+    assert_eq!(scm.control(Control::Stop), NO_ERROR);
+    let _ = scm.join();
+    assert!(seen, "{}", memory.lines().join("\n"));
+}

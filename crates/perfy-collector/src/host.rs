@@ -663,6 +663,11 @@ pub fn run_with(
                 Box::new(move |s: &perfy_model::inventory::Snapshot| watch.seen(s))
                     as runtime::InventoryListener
             }),
+            // Item 502: the console host's resume notification wakes the Advice worker, as the `Resume` command
+            // does below.
+            on_resume: advice_trigger
+                .clone()
+                .map(|t| Box::new(move || t.resumed()) as runtime::ResumeListener),
         },
     )
     .and_then(|started| match &mut replay {
@@ -895,6 +900,11 @@ pub fn run_with(
                     // inventory snapshot at resume); the console host's own notification requests one as well.
                     if let Some(trigger) = &inventory_trigger {
                         trigger.request();
+                    }
+                    // Item 502: the Advice worker's timed wait did not count the sleep; what fell due during it (the
+                    // facts reading, a fallback, a retry) runs now rather than up to 10 minutes later.
+                    if let Some(t) = &advice_trigger {
+                        t.resumed();
                     }
                     say(out, "resume: providers re-baseline, sampling restarts");
                 }
