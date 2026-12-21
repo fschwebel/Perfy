@@ -4829,6 +4829,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `gpu::SOURCE_PDH` of `perfy_collect::providers`).
 - **Search**: `rg -n "\.sources\b|providers" crates/perfy/src`: loops and maps over `StatusReply::sources` and
   `DiagnosticsReply::providers`.
+  Item 116: also the states keyed by a source name in the analyzer and the collector (`rg -n
+  "source_of|\.source\.as_str\(\)" crates/perfy-analyze/src crates/perfy-collector/src`), each checked against the
+  catalogue's providers of that name.
 - **Prevention**: `sensors::merged_sources` gives one entry per source name with the worse status and summed samples.
 - **Regression test**: `ui_sensors` `a_source_name_reported_by_two_providers_is_one_row_in_both_themes`;
   `runtime::tests::a_failing_factory_under_a_started_providers_source_name_adds_no_status`.
@@ -4839,6 +4842,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     episode's model, which the episodes name a drive by (fixed: the larger count of those drives, each capped by
     its window); test `workload_cmd::tests`
     `an_episodes_throttle_window_stops_at_the_next_one_and_bounds_its_count`.
+  - review of item 116 (116-robustness-3, 116-tests-5), 2026-12-21: Explain's missing-source tracking kept `pdh` as one
+    source, so a failing PDH GPU provider was hidden by the disk counters' values, and the converse (fixed in 549bc0cc:
+    `Source::PdhGpu` and `Source::PdhDisk`, split by field in `mapper::source_of`; tests perfy-analyze
+    `mapper::tests::a_failing_pdh_provider_is_named_beside_the_working_one` and the guard
+    `each_named_source_has_one_provider` over the catalogue's implemented rows). Checked and left: `d3dkmt`, whose
+    second provider (`gpu statistics`, `gpu.vram.evicted`) is Planned; the guard fails once that row is implemented.
 
 ### BC-406 A grid or a minimum width that keeps a page wider than a narrow window
 
@@ -9505,6 +9514,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   "get_or_insert|first_|started: Instant|origin: Instant" crates` (anchors taken once and used in a rate) and `rg -n
   "elapsed\(\)" crates` (wall-time intervals counted as work or busy time, each read for a division or a sum). Open: the
   Perfy health card's "Collector CPU ... since it started" (`crates/perfy/src/ui/pages/health.rs`, LE-21, window track).
+  Also `saturating_duration_since` and `duration_since` on `Instant` (`rg -n "saturating_duration_since|duration_since"
+  crates`), which a search for `elapsed()` misses: the agent's call watchdog and the D3DKMT settle gate use it (item
+  524).
 - **Prevention**: `perfy_collect::tsc::TscClock` is the one TSC calibration of shipped code: it starts again on
   `restart()` (Resume) and at a reading whose interval disagrees with the calibrated rate by more than
   `MAX_DISAGREEMENT_S` (1 s) or whose TSC or QPC went back. A wall-time duration counted as work is capped at a bound
@@ -9589,6 +9601,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     s) and for the facts reading (`advice_refresh::READ_WAIT`, 4 s), which a sleep ends early on their designed
     fallbacks, the 10 s answer time of the slots for a given time (`Timed::current`: an answer that old is dropped, as
     intended), and the console host's `--duration`.
+  - item 524's investigation, 2026-12-21: the agent's call watchdog (`contain::hang`), checked and left by item 292's
+    review, logs a `poll()` frozen across a sleep as hung at every wake (9 of 9 in the agent's logs; open, next step
+    549). Possible, not confirmed: `perfy-collect` `gpu_settle::Gate::run` times a D3DKMT read on `Instant`, so a read
+    across a suspend would start the 10 s settle that the D3DKMT temperature shows at 14 of 19 wakes (open, next step
+    550).
 
 ### BC-2681 State bound once at start to series that register later
 
@@ -10310,6 +10327,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`rg -n "SourceStatus::|reason_tone|status_tone|status_word|expected_absence|reason_phrase" crates/perfy/src`): the
   tones (`ui::tone`), Sensors & coverage, the Hardware support card and report (`ui::support`, `cli::hwreport`), Now's
   rows and absence lines, Components and Measurements.
+  Item 116: also the words given to the SOURCE_ERROR flag (`rg -n "SOURCE_ERROR" crates/perfy-analyze/src
+  crates/perfy/src/ui`), which the runtime writes for a source that is absent, turned off or not installed as for a
+  failed read.
 - **Prevention**: one classification, `tone::standing` (Reads, Off, NotHere, Passing, Fault), with an exhaustive match
   over the reason codes and the golden table `crates/perfy/tests/golden/standing.txt`; every page draws a source's state
   from it (DEC-166).
@@ -10329,6 +10349,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 339): a GPU vendor switched off by its own part of the agent's merged GPU status was a "not
     read" limitation on the Hardware support card, which judged "off" on the received merged status (Degraded)
     (fixed: `support::got` judges the shown status; BC-3030).
+  - review of item 116 (116-tests-3), 2026-12-21: Explain's new missing-source line worded SOURCE_ERROR samples as
+    "source errors", while the runtime also writes that flag for a source that is absent, turned off or not installed,
+    such as the Ryzen Master SDK beside the broker, PawnIO switched off or no agent in the session (fixed in 549bc0cc:
+    "it was not available or reported errors; About, Sources says its current state"; tests perfy-analyze
+    `tests/explain.rs` `a_source_without_a_usable_reading_is_named_with_its_state` and perfy-collector
+    `timeline::tests::explain_words_an_absent_source_as_not_available`).
 
 ### BC-2751 A sentence that promises a behaviour the code does not have
 
@@ -13503,6 +13529,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   part's fault.
 - **Search**: `rg -n "page_fault\(" crates/perfy/tests crates/perfy/src crates/perfy/examples`, and for each check of
   a page that draws a part with `App::draw_part`, whether it reads the part's faults.
+  For each read, also check when it is made: one read after several actions misses a fault that a later frame cleared
+  (BC-3430).
 - **Prevention**: `App::faults_on(page)` gives the page's own fault and those of its parts; the fault checks of a
   page with parts read it.
 - **Regression test**: `ui_history_lanes`
@@ -18744,25 +18772,72 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 ### BC-3329 A stored row refused with a reason that no caller reports
 
 - **Class**: a store read skips a row that does not decode (an oversized blob, a value of another type, a damaged
-  payload); the decoder's reason is dropped (`if let Ok`, `.ok()`, `let Ok .. else continue`), the read returns older
-  data as current, and nothing a person reads (doctor, a log, a reply) says that a row was refused or why.
+  payload); the decoder's reason is dropped (`if let Ok`, `.ok()`, `let Ok .. else continue`, or a caller that takes
+  only the events or snapshots of a read that counts), the read returns older data as current, and nothing a person
+  reads (doctor, a log, a reply) says that a row was refused or why.
 - **Seen in**: review of item 330, 2026-12-20 (330-robustness-4): `inventory::latest`, `KeysSeen::get`, `last_names` and
   the history reads dropped the reason that `inventory::stored` gives; doctor showed the older snapshot as the last one,
   or "no snapshot stored" when none decoded.
 - **Search**: `rg -n
   "if let Ok\(.*(stored|decode)|(stored|decode)\(.*\)\.ok\(\)|let Ok\(.*\) =\s*(crate::)?\w*::?(stored|decode)"
-  crates/perfy-store/src` outside tests; for each read, whether it returns a count of the rows it skipped
-  (`HistoryRead::skipped`, `labels::Read::corrupt`, `LatestRead::refused`) and whether a caller shows it.
-- **Prevention**: a read that skips rows counts them and keeps the newest reason (`inventory::LatestRead`), and the
-  store's health report shows them (`perfy-collector doctor`: a problem line, and the count under the Inventory
-  section).
+  crates/perfy-store/src` outside tests; `rg -n "\.events\(|events_read\(|inventory_history\("
+  crates/perfy-collector/src` for callers that take only the rows of a read that counts; for each read, whether it
+  returns a count of the rows it skipped and the newest one's reason (`HistoryRead::skipped` and `reason`,
+  `LatestRead::refused`, `EventRead::refused` and `refused_before`, `labels::Read::corrupt`) and whether a caller with a
+  place for text shows both; for a read that takes its rows in more than one order (two passes, a `UNION ALL`, a sort
+  after the read), whether the reason kept is the newest row's by its order key.
+- **Prevention**: a read that skips rows counts them and keeps the newest one's reason through `capped::Refusals`, keyed
+  by the row's time and id or its id whatever order the read takes the rows in; a caller with a place for text shows
+  both (the notes of the Sessions and Timeline replies and the Advice inputs, `sessions_wire::refused_events_notes`;
+  Compare's not-checked lines; the Advice Inputs lines; the host's log at start); the store's health report reads every
+  row of each table (`inventory::refused_rows`, `event::refused_rows`) and shows one problem line per table, with the
+  counts of its bounded reads beside them (`perfy-collector doctor`).
 - **Regression test**: perfy-store
   `inventory::tests::the_latest_read_counts_the_rows_it_refused_with_the_newest_reason`; perfy-collector
-  `doctor::tests::a_refused_inventory_row_is_a_store_problem_and_counted_in_the_inventory_section`.
+  `doctor::tests::a_refused_inventory_row_is_a_store_problem_and_counted_in_the_inventory_section`; item 519:
+  perfy-store `capped::tests::refusals_count_every_row_and_keep_the_newest_reason_in_any_order`,
+  `inventory::tests::a_history_read_counts_the_rows_it_refused_with_the_newest_reason`,
+  `the_read_of_every_row_counts_the_rows_it_refused_with_the_newest_reason`,
+  `last_names::tests::the_rows_refused_are_counted_with_the_newest_reason`,
+  `event::tests::the_newest_change_reads_count_the_newer_rows_they_refused`,
+  `the_history_choices_read_counts_the_changes_it_refused`,
+  `a_range_read_counts_the_rows_it_refused_with_the_newest_reason`,
+  `the_last_changes_read_counts_the_inventory_changes_it_refused`, `the_read_of_every_row_counts_every_refused_row`
+  (each read's test fails with the reason kept in read order, the first or the last row's; the history read's with
+  both); perfy-collector `doctor::tests::the_report_of_a_store_with_refused_rows_matches_its_golden`,
+  `each_table_with_refused_rows_is_one_problem_counted_by_the_read_of_every_row`,
+  `host::retention_record_tests::refused_history_changes_are_logged_with_the_newest_reason`,
+  `host::recording_record_tests::refused_recording_changes_are_logged_with_the_state_read`,
+  `workload_cmd::tests::a_snapshot_that_does_not_decode_leaves_the_others_in_use`,
+  `ipc::sessions_wire::tests::refused_event_rows_are_named_in_the_notes`,
+  `ipc::advice_wire::tests::the_rows_the_event_read_refused_are_named_beside_the_list`,
+  `compare_cmd::tests::the_event_rows_a_sides_read_of_its_marks_refused_are_named`,
+  `advice_cmd::checks_tests::the_inputs_line_of_the_changes_names_the_rows_their_read_refused`.
 - **Instances**:
   - item 330 (89b44d12), 2026-12-20: `inventory::latest` (fixed: `latest_read`, doctor).
-  - Open: `KeysSeen::get` and `last_names` skip refused rows without a count; the event reads skip a refused payload
-    without a count; the history reads count their skipped rows (`HistoryRead::skipped`) without the reason.
+  - item 519 (676f2949), 2026-12-21: the open instances of item 330 (fixed). `KeysSeen::get` (its read,
+    `inventory::each_row`, counts; the writer has no reader to tell, and doctor runs the same read) and `last_names`
+    (`LastNames::refused`, `reason`; the window's names have no place for a count); the event reads `load_range_capped`
+    (`EventRead`), `last_recording_change_read` and `last_recording_change_within`, `last_retention_change`
+    (`LastEvent`), `retention_codes_to_keep` (`RetentionCodes`), `record::last_changes_read` (`LastChanges`): the host
+    logs its start reads, doctor its 24 h read; the history reads (`HistoryRead::reason`, named in the Advice Inputs).
+    Checked and left: `retention::recording_in_force` counts none (the rows it passes over lie in the days its pass
+    deletes); `event::load` returns each refusal in place; Compare's verdict (`compare_cmd::reached_read`) takes any
+    skipped row as "cannot tell" and shows no text.
+  - review of item 519 (519-correctness-2, 519-robustness-2, 519-tests-3), 2026-12-21: the Sessions reply and
+    `advice_wire::events` (the Timeline and Advice replies) dropped `EventRead`'s count with a notes list at hand;
+    Compare's runs (`compare_cmd::runs`) and the Advice's inventory changes (`advice_cmd::evaluate_bounded`) read
+    through `view.events`, which drops it (fixed in 676f2949: the notes, a not-checked line per side, the Inputs line;
+    the cool-start clock reads the newest of the changes' rows again, comment at `workload_cmd::cool_start_clock`).
+  - Open (next step 517): `inventory::history` drops `HistoryRead::skipped` and `reason` for Explain and the relabel
+    replay (`recompute::InputStream::open`).
+  - Open (next step 554): the window's Compare page (`crates/perfy/src/ui/pages/compare.rs`) says
+    "No perfy run in the last 30 days" from the events-left-out note alone (`glossary::events_left_out`), so a refused
+    stop mark, now named in its own note, does not make it say that a run may be missing.
+  - Open (same class, outside item 519's list): the label reads keep the ids of the rows they refuse without the reason
+    (`labels::Read::corrupt`: episodes, sessions, longest sessions), and their callers show a count only
+    (`ipc::sessions_wire`, `ipc::timeline_wire`, `timeline.rs`, `query.rs`, the Advice reads); the format statistics
+    count undecodable blobs without a reason (`format_stats::FormatStats::undecodable`, item 518's path).
 
 ### BC-3330 A store workload counted from the samples of a window instead of the series the code walks
 
@@ -19881,6 +19956,132 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - `ui::fixture::merged` stays within trace ids (it refuses two traces that share a group id);
     - `doctor` reads the store's group ids, which are the collector's.
 
+### BC-3419 A source counted present or running from its series while its samples carry no usable value
+
+- **Class**: whether a source is missing or present, or whether the component behind it runs, is decided from the
+  existence of its series (bound in the layout, registered in the catalogue) instead of from what their samples carried.
+  A provider that describes its series whether its component works or not keeps them, writing SOURCE_ERROR or STALE
+  every second while the component does not work. So the source reads as present and the component as running. Causes
+  include a source switched off after a safety check, a component that is not installed, a stopped service, an agent
+  without a session, or a helper that stopped.
+- **Seen in**:
+  - item 116 (EXPLAIN-OFF; PROGRESS row of 2026-11-03), fixed in 549bc0cc on 2026-12-21:
+    `perfy_analyze::mapper::Mapper::unavailable` read `Layout::has`, which is filled from the bound series. PawnIO
+    switched off wrote SOURCE_ERROR for each of its series every second, and Explain printed "missing sources: none".
+  - The same function's CPU limit-source entry fired only when no SDK-field or MSR-field series existed, and a PawnIO
+    Tctl counted as the SDK. The Ryzen Master SDK's series exist wherever the broker service is installed and on an
+    Intel CPU give only errors, so an Intel PC with the broker named no limit source.
+  - review of item 116, 2026-12-21 (116-correctness-1), before the commit (549bc0cc): the first fix took the SDK's
+    series as proof that the broker runs and named the IntelMSR reads "not present". A stopped broker stores the same
+    samples.
+- **Search**:
+  - `rg -n "has\.(contains|insert)|sources\.contains|first_ts|last_ts" crates/perfy-analyze/src
+    crates/perfy-collector/src`.
+  - The readers that choose by source name from the catalogue (`rg -n "\.source == \"" crates`).
+  - The providers' descriptions (`rg -n "fn describe" crates/perfy-collector/src crates/perfy-collect/src`).
+  - For each, check whether a statement that a source works, is missing or that its component runs rests on its samples'
+    values or only on its series, and whether the provider describes its series only while its component works.
+- **Prevention**:
+  - A source counts as present only from a usable value of its samples over a stated window (`mapper::Seen`,
+    `SOURCE_WINDOW_US`, tied to `recompute::WARM_UP_SECONDS` by a test).
+  - A component counts as running only from a usable value of its own samples (the agent, for the reason given to AMD's
+    GPU library).
+  - A reason that the stored samples cannot tell is not guessed (`Missing::NotStored`); the IntelMSR reads' reason
+    follows `intel_msr::MODULE_PINNED`.
+  - The flags travel with the values to the mapper (`Mapper::map_flagged`, `slow_flagged`).
+  - A guard test names every source of a metric the mapper reads (`every_source_of_a_read_metric_is_named`).
+  - Each CPU limit source gets its own entry, and `explain::missing_sources` keeps the vendor's.
+- **Regression test**: default tier.
+  - perfy-analyze `mapper::tests::a_source_that_sends_only_errors_is_missing_with_its_state`,
+    `a_stale_source_is_missing_as_stale`, `a_source_with_a_reading_in_the_window_is_not_missing`,
+    `a_source_is_missing_once_its_last_reading_is_older_than_the_window`,
+    `each_cpu_misses_the_limit_source_of_its_vendor`,
+    `a_limit_source_without_series_gets_no_reason_the_stored_data_cannot_tell`,
+    `adlx_is_missing_for_the_agent_when_no_agent_runs`.
+  - perfy-collector `timeline::tests::explain_names_a_source_that_sends_only_errors_as_missing`,
+    `explain_names_a_stale_source_as_missing`, `explain_names_no_source_that_gave_a_reading`.
+  - With the naming disabled, the error, stale and window tests fail; with the reasons taken from the series, the
+    limit-source and ADLX tests fail.
+- **Instances**:
+  - item 116 (549bc0cc), 2026-12-21:
+    - `Mapper::unavailable`'s source list (fixed: named from the samples' flags).
+    - Its CPU limit-source entry (fixed: one entry per limit source, filtered by vendor in `explain::missing_sources`).
+    - The IntelMSR reads' reason, "not present" whenever the SDK's series existed (review 116-correctness-1; fixed:
+      "this build does not include the feature" while the module has no pin; once pinned, "not running" without broker
+      series and `Missing::NotStored` with them).
+    - AMD's GPU library's reason, "not present" whenever the agent's session series existed, which the collector
+      describes from its start with or without an agent (found by this class's search; fixed: decided from the agent's
+      usable values over the window).
+  - Open (next step 546; integration review of item 116's late part, 2026-12-21): with the agent's
+    session values usable, AMD's GPU library without series reads "not present", which the stored samples cannot tell
+    from ADLX refused, turned off or failing to open, and so it reads for up to 300 s after the agent stops.
+  - Open (next step 547; the same review): `Layout::new` marks AMD's GPU library present by field whatever the
+    provider, so the NVML series of an NVIDIA GPU hide an AMD GPU's library without series (shown by a scratch test).
+  - Checked and left:
+    - D14's power limits: `advice_cpu::power_limits`; `PowerLimitSummary::has_data` needs a value.
+    - The SoC voltage fold: `advice_cmd::soc_voltage` folds usable values.
+    - `Layout`'s NVMe and Wi-Fi index sets: device kinds, not source health.
+    - The agent's own entry and PresentMon's: listed only without any series, which happens only without their providers
+      (both describe their series from the collector's start); with series they are named from their samples.
+    - The window's off-source wording: `perfy::ui::off::lost` uses the catalogue only to name what is lost.
+    - `perfy report`, doctor and the hardware report: live source statuses.
+    - Compare's coverage: labelled seconds.
+
+### BC-3420 A sample judged at its own time while its consumer uses it later and for longer
+
+- **Class**: a check over a fixed window up to a second ("no usable reading in the last 300 s") counts each sample at
+  its timestamp. The consumer of the samples uses a slower group's sample over a later span (`[tick + period, tick +
+  3·period)`), which can be longer than the window. The check then judges other samples than those in use: it names the
+  source while the consumer still holds a good reading, and not while the reading in use is a failed one.
+- **Seen in**: review of item 116, 2026-12-21 (116-correctness-2, 116-robustness-2, 116-tests-1), before the commit
+  (549bc0cc). `Mapper::slow_flagged` noted a slow sample's flags at its tick against the 300 s `SOURCE_WINDOW_US`. SATA
+  SMART reads every 600 s, and each read is used from 600 s to 1800 s after it. A drive whose every read failed was
+  named in 903 of 1800 seconds, and one failed read named it from 1200 s to 1500 s while the classifier's input held the
+  reading of 600 s.
+- **Search**: every judgement of a sample's age, freshness or presence over a window (`rg -n
+  "micros_since|SOURCE_WINDOW_US|MAX_AGE|max_age|period_us" crates/perfy-analyze/src crates/perfy-collector/src
+  crates/perfy/src/ui`). For samples of the slower groups (`metrics::SLOW_SOURCES`: batteries and PDH thermal zones 5 s,
+  NVMe 30 s, volumes 60 s, SATA 600 s), check whether the window, and the time a sample counts at, match how long its
+  consumer uses it.
+- **Prevention**: a slow sample counts for the check at each second it is in use (`Mapper::map_flagged` notes the due
+  samples with their flags, `Slow::flags`). The check and the consumer then read the same samples whatever the period.
+- **Regression test**: perfy-analyze
+  `mapper::tests::a_slow_source_whose_every_read_fails_is_named_while_its_reads_are_in_use` and
+  `a_slow_source_is_named_only_when_no_reading_of_it_was_used_in_the_window` (600 s period; both fail when the samples
+  count at their tick), default tier.
+- **Instances**:
+  - review of item 116, 2026-12-21: `Mapper::slow_flagged` (fixed in 549bc0cc: a slow sample noted at each second it is
+    due).
+  - Checked and left:
+    - The mapper's written-once hold (`CARRY_US`): 1 s series only.
+    - The AI and VRAM absence holds (`ai::ABSENT_KEEP_SECONDS`, `pipeline::VRAM_ABSENT_KEEP_SECONDS`): process rows of
+      each second.
+    - The window's freshness (`ui::model::Freshness::Old`): two and a half of the series' own periods.
+
+### BC-3421 A statement about a span drawn from the seconds a replay mapped, while the seconds it stepped over hold data
+
+- **Class**: a replay steps over some stored seconds (a process block that does not decode) and leaves them out of every
+  state it keeps. A statement about the span up to a second ("no usable reading in the last 300 s") then rests on the
+  mapped seconds only, although the skipped seconds' other readings are stored and decode.
+- **Seen in**: review of item 116, 2026-12-21 (116-correctness-3), before the commit (549bc0cc).
+  `recompute::InputStream::next` went on to the next second before `Mapper::map_flagged` for a second of an undecodable
+  process block. A source whose last values lay in those seconds was therefore named with "no usable reading in the last
+  300 s" for any second up to 300 s after the block.
+- **Search**: the replays that leave seconds out (`rg -n "leave_out|left_out|not_read|continue;"
+  crates/perfy-collector/src/recompute.rs crates/perfy-collector/src/relabel.rs`). For each state they keep across
+  seconds, check whether a statement made from it covers the skipped seconds.
+- **Prevention**: a skipped second still records what such a statement needs (`Mapper::note_flagged`: the source
+  tracking only, nothing the classifier reads), or the statement says that it covers only the seconds read.
+- **Regression test**: perfy-collector `timeline::tests::explain_counts_the_readings_of_the_seconds_it_did_not_read`
+  (fails without the call) and perfy-analyze `mapper::tests::a_second_noted_without_mapping_counts_for_its_sources`,
+  default tier.
+- **Instances**:
+  - review of item 116, 2026-12-21: the recompute's source tracking (fixed in 549bc0cc: `Mapper::note_flagged`).
+  - Checked and left:
+    - The classifier's own state over such a block: stepped over as a gap by design (L3, BC-977, item 513).
+    - The slow samples held over a block (`the_slow_samples_held_over_a_block_that_is_not_read_stay_within_a_slice`).
+    - The relabel: it reads through the same `InputStream` and stores no missing-source list.
+
 ### BC-3422 A test of a refusal rule whose inputs never break that rule alone
 
 - **Class**: a test checks that a decoder refuses what breaks a rule (a text limit, a combination of flag bits), but
@@ -20009,6 +20210,184 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     corrupt rows, counts or skipped days; `proc_query::read_procs` turns an open-block decode error into a conversion
     error on purpose (CR-R5-F01: an in-memory block, the read fails).
 
+### BC-3428 A generator that draws an enumeration's values by position, count or name instead of the property it means
+
+- **Class**: a test generator, a test's list of "every value", or a guard or filter in either picks an enumeration's
+  values by a fixed count (`all()[rng.below(6)]`), a code used as a position (`&all[choice.code() as usize..]`), a
+  prefix of the list, a hand-written list, or one named value (`choice != Choice::KeepSummaries`, `VERSION`,
+  `Role::Button`). What it means is a property: every value, the list's length, the choices longer than one, the last,
+  the versions a decoder accepts, the widgets a user presses. Once the enumeration grows, the generator stops drawing
+  the new value without any failure, draws another subset, or empties its range, and then `rng.below(0)` panics before
+  the case is drawn. A test that reaches every value can still leave out what the value shows: a sweep over every page
+  whose source serves no data for some of them lays out only those pages' empty state.
+- **Seen in**: item 526 (2026-12-21, from item 317's review), fixed in 70f39a9b:
+  - `perfy` `ui_faults` `slow_every_page_draws_hostile_data_campaign` panicked with "below(0)" in `hostile::settings`,
+    at case 27 of 100 on the generator of 2026-12-09, the first case that drew a pending change of Keep everything.
+  - The kept choice came from `&all[choice.code() as usize..]`, which is empty for the last choice, while the guard
+    named Keep summaries, the last choice before item 206 (2026-11-10) added Keep everything.
+  - The campaign, which is also BC-2857's regression test, had not completed since.
+  - The review of the class search found the campaign's own presses (`Role::Button` alone) and four more sites it had
+    missed.
+- **Search**:
+  - `rg -n "(all\(\)|ALL)\[(rng|r)\.below\([0-9]+\)|try_from\((rng|r)\.below\([0-9]+\)" crates` and
+    `rg -n "code\(\) as usize|from_code\([0-9]+ \+ (rng|r)\.|from_bits\([^;]*rng\.below\([0-9]+" crates`.
+  - Hand-written lists of every value of an enumeration that has `all()` or `ALL`: `const PAGES`,
+    `for page in ["Now", "Measurements", ...]`, `const STATES`, an inline `[X::A, X::B, ...][rng.below(n)]`,
+    `match rng.below(n) { 0 => X_VERSION, ... }`.
+  - One named variant in a generator or a filter: `!= X::Variant &&`, `kind: X::Variant`,
+    `query_all_by_role(Role::Button)` in a loop that presses.
+  - A campaign that seals a blob at `VERSION` or at `ACCEPTED_VERSIONS[rng.below(<literal>)]` while its decoder accepts
+    several versions.
+  - Lists that give each workload a program (`"game.exe", "ollama.exe", ...`).
+  - Sweeps whose sources answer Unsupported for a page they sweep (no `with_sessions` or `with_timeline`).
+  - A list of values written next to its count (`[0, 1, u64::MAX][rng.below(3)]`) is not an instance.
+- **Prevention**:
+  - Draw by the list's length (`X::all()[rng.below(X::all().len() as u64) as usize]`), and a blob's version from its
+    decoder's list or range (`ACCEPTED_VERSIONS`, `VERSION..=SUMMARY_VERSION`).
+  - Take a subset with a filter that states the property (`c.code() > choice.code()`, `Minimum::of(w).is_some()`,
+    `egui::accessibility::is_input(role)`).
+  - Cover every value by using the list itself (`Page::ALL`), and serve each value's data (the sweep's sources answer
+    every page).
+  - Draw sample flags under `SampleFlags::ALL`.
+  - Give the generator or the campaign a check that every value is drawn and reached, on whole campaigns only (BC-3412):
+    the workloads labelled, the versions read and decoded, the roles pressed, the pages drawn with their content.
+- **Regression test**:
+  - `perfy` `ui_faults`:
+    - `hostile_settings_draw_every_choice_with_and_without_a_pending_change` and
+      `every_hostile_settings_reply_reaches_the_window_as_drawn`: both panicked with "below(0)" before the fix.
+    - `every_page_draws_hostile_data`: buttons, collapsing headers, radio buttons and check boxes pressed; failed with
+      Button-only presses.
+  - `perfy` `ui_widths` `open_at`'s content checks, run by every sweep: failed on the former sources.
+  - `perfy-model` `frame::tests::all_holds_every_flag_and_bounds_what_from_bits_accepts`.
+  - `perfy-analyze` `tests/properties.rs` `hostile_and_missing_inputs_never_panic`: every workload labelled; failed with
+    "no second labelled [Render]".
+  - `perfy-store` `stage::tests::mutated_blobs_never_panic`: every accepted version reads blobs, and versions 3 and 4
+    decode some; failed on the former draw.
+  - The search above finds the other forms.
+- **Instances**:
+  - 2026-12-21 (item 526, 70f39a9b): `perfy` `tests/common/hostile.rs` `settings` (fixed).
+  - 2026-12-21 (item 526, 057a97d2), values not drawn (fixed):
+    - perfy-collector `settings_file_tests::random_settings`: 6 of 7 retention choices, since item 206.
+    - perfy-analyze `tests/workload_advice.rs` `random_telemetry`: 7 of 8 workloads, OTHER never, since RENDER
+      (2026-11-03).
+    - perfy-wire and perfy-replay `tests/fixtures`: 6 of 7 sample flags, IMPLAUSIBLE never, since DEC-125 (2026-10-10),
+      which updated perfy-store's two draws by hand.
+    - perfy `ui_widths` `PAGES`: 9 of 10 pages, Sessions never, since 2026-10-13.
+    - `hostile::timeline` events: the change kind only.
+  - Same commit, every value drawn but fragile (fixed):
+    - perfy-model `retention::tests` and `config::tests`;
+    - perfy-store `chunk::tests` and `validity::tests`;
+    - perfy-broker `supervisor_tests` (RMSDK fields);
+    - perfy-analyze `tests/advice.rs` (System-log kinds);
+    - perfy `ui_faults` (certifications, `PAGES`) and `ui_advice_badge` (item states);
+    - `hostile.rs`: units, reason codes, flags, item, label and service states, timeline resolution.
+  - 2026-12-21 (item 526's review), missed by the first search (fixed):
+    - perfy `ui_faults` `press_buttons` pressed `Role::Button` alone: no collapsing header since egui 0.37 (item 352,
+      2026-11-19), and never a radio button or check box (0f39f034, now `press_widgets`).
+    - Page lists without Sessions & events, Components and Know your PC (b0580f72):
+      - `ui_faults` `a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working`: 6 of the 9 other pages;
+      - `ui_shell` `a_stopped_service_shows_its_badge_and_banner_on_every_page_in_both_themes`: 7 of 10 pages.
+    - perfy `ui_widths`: 057a97d2 reached Sessions & events, but neither data set served a Sessions or Timeline reply,
+      so Sessions & events and Bottlenecks were swept with no data (b43072a6).
+    - perfy-analyze `tests/properties.rs` `wild_second`: six programs written on 2026-10-03, none for RENDER
+      (2026-11-03) (2918d0a8).
+    - perfy-store `stage.rs` campaigns sealed at versions 0, 1 and 3 only (13f0736f):
+      - version 2 never drawn since 2026-10-05, version 4 since 2026-11-03;
+      - R3-F04 of the review of 2026-10-06, deferred as Info until item 526;
+      - same commit, fragile: the version draws of `labels_tests.rs` and `label_rollup_tests.rs`, written by hand, and
+        perfy-replay `TraceReader::version`'s comment "1 to 5".
+  - Checked and left:
+    - perfy-analyze `label::tests` slices `Tag::all()` by position, but in the test of the append-only layout, which
+      first asserts position = code.
+    - perfy-store `migrate` keeps a position in `Blob::ALL` in memory only; its saved position is keyed by table and
+      column.
+    - perfy `prefs::tests` uses `Certification::ALL[n]` as sample values in a round trip that then covers every
+      certification.
+    - perfy-collector `host::kept_after_rejection` names Keep everything after an unreadable store; that choice keeps
+      every tier forever, the maximum by definition.
+    - `settings_file::choice` takes its highest code from `Choice::all().last()`.
+    - perfy-analyze `KINDS`: ResourceKind has no list.
+    - perfy `cli/export.rs` tests index their own fake series by id.
+    - perfy `ui_shell` `every_page_says_it_needs_the_service_in_one_wording_in_both_themes` lists the six pages that
+      call `app::not_connected_text`. Compare keeps its form and notes, Know your PC has its own longer line, and
+      Settings and About work without the service.
+    - perfy `ui_cpu_families` `now_history_and_components_never_say_ccd_or_smt_on_intel` lists the three pages that show
+      CPU groups.
+    - perfy-collector `workload_cmd_tests` `codes` are sample codes of a headroom read, not every workload.
+    - perfy-store `procs.rs` `block_campaign` draws `BLOCK_VERSIONS` by its length; ticks, rollup and chunk blobs accept
+      one version.
+    - The arrays of perfy-analyze `tests/advice.rs` indexed by `rng.below(<literal>)` have that length.
+    - The other `query_all_by_role(Role::Button)` sites (`ui_advice_decline`, `ui_advice_badge`,
+      `common::component_rows`) look for named buttons and fail when one is missing.
+
+### BC-3429 A property runner that gives the failing case and its replay line only for an error the property returns
+
+- **Class**: a campaign runner reports the case and the seed needed to replay it when the property returns an error. A
+  panic inside the property unwinds through the runner's loop without them: an assertion, an `expect`, an index, or a
+  generator's `Rng::below(0)`. The failure then shows its message and location, not which case of the campaign failed,
+  and finding the case takes replays of the cases one at a time.
+- **Seen in**: item 526 (2026-12-21; 526-correctness-4 and 526-tests-5 of its review), fixed in d2489917:
+  - The slow window campaign `ui_faults` `slow_every_page_draws_hostile_data_campaign` ended after 23.5-31.4 s with
+    "below(0)" alone.
+  - Its case, 27, was found by 28 single-case replays.
+  - `perfy_testkit::prop::run` matched `Err` only, while the module documentation, the crate documentation and
+    testing.md "Seeds and scale" promise the replay information for any failure.
+- **Search**: the campaign loops that print a replay line or a case number
+  (`rg -n "PERFY_TEST_SEED|replay:|for case in 0\.\." crates xtask`). For each, check whether a panic in the property,
+  its generator or the code under test gives the case too.
+- **Prevention**: the runner runs each case under `catch_unwind` and fails a panicking case as an erroring one
+  (`prop::run`, `panic_text`). A property needs no `catch_unwind` of its own for that.
+- **Regression test**: perfy-testkit `prop::tests::a_panic_in_the_property_reports_replay_information`, covering a
+  generator's `below(0)` (a `&str` payload) and a formatted panic (a `String` payload). It failed before the fix: the
+  payload was the bare panic message.
+- **Instances**:
+  - 2026-12-21 (item 526, d2489917): `perfy_testkit::prop::run` (fixed); every `check` campaign gives the replay line on
+    a panic since that commit.
+  - Checked and left:
+    - perfy-store `stage::tests::stage_campaign` wraps its decoder in `catch_unwind` itself.
+    - The campaign loops written by hand have no replay of one case (no `PERFY_TEST_CASE`); a rerun of the test
+      reproduces a panic at the same case, with its location, and the case number in their messages describes the
+      failures their assertions catch (`setup::data`'s comment "a failure names its case" holds for those):
+      - perfy-broker `setup::data::tests` (`campaign`, `mutation_campaign`), `setup::jobs::tests::reader_shape_campaign`
+        and `broker::intel_msr_tests::garbage_registers_never_panic`;
+      - xtask `leak.rs` `the_one_pass_matcher_finds_exactly_what_the_reference_finds`;
+      - xtask `reportscrub.rs` `property`, `random_reports_with_a_raw_control_are_refused` and
+        `slow_arbitrary_text_campaign`.
+
+### BC-3430 A fault check read once after a sequence of actions, when a later frame clears the fault one action raised
+
+- **Class**: a test drives the window through several actions (presses, frames, page changes) and reads, only at the
+  end, a fault record that clears itself: the page guard forgets a page's fault at its next draw without a panic. A
+  panic that one action raises (a press handler on hostile data) is caught and recorded, then cleared by a later frame
+  or by a press of the notice's "Try again now", and the test passes. BC-2970 is about which faults a check reads; this
+  class is about when it reads them.
+- **Seen in**: item 526's review (2026-12-21, 526-robustness-2), fixed in 3237283e:
+  - `ui_faults` `failed_pages` read `App::faults_on(page)` once after `press_buttons`, which also pressed the notice's
+    "Try again now" (not a page title).
+  - A Settings drawer that panicked in the frame of its first press gave 1 panic raised and 0 faults read.
+- **Search**: `rg -n "faults_on\(|page_fault\(" crates/perfy/tests`. For each read, check whether actions that run
+  frames (`click`, `run`, `step`, `open`, `pass`) came between the action that can fail and the read, and whether the
+  content checks in between would fail while the notice shows.
+- **Prevention**:
+  - Read the faults after each action (`ui_faults` `faults_now`, on every page, since a press can open another one).
+  - Stop a page's presses at its first fault.
+  - Do not press the notice's "Try again now" in a campaign.
+- **Regression test**: `ui_faults` `a_panic_that_one_press_raises_is_reported`. It failed on the former reading: the
+  panic was raised and `failed_pages` returned no fault.
+- **Instances**:
+  - 2026-12-21 (item 526, 3237283e): `ui_faults` `press_buttons` and `failed_pages` (fixed; the press helper is now
+    `press_widgets`). They serve `every_page_draws_hostile_data`, `slow_every_page_draws_hostile_data_campaign`,
+    `every_page_draws_with_no_data_at_all` and `every_page_draws_with_no_connection`.
+  - 2026-12-21 (item 526, ab5dd8e0): `ui_support` `every_open_row_draws_with_unknown_sources_and_absurd_values` read
+    Components' fault once after pressing every row (fixed: read after the first draw and after each row's press).
+  - Checked and left:
+    - `ui_history_lanes` `hostile_answers_keep_the_lanes_and_the_charts_drawing`: one press, then the read.
+    - `ui_power` `hostile_series_never_break_the_power_views`: three runs of at most 16 frames within the guard's 1 s
+      back-off, no press.
+    - `common::draw_page` and its callers in `ui_cpu_families` and `ui_off`: two runs, no press.
+    - `ui_recording`'s and `ui_learn` `no_fault`'s `page_fault` reads come after content checks of the same page, which
+      fail while its notice shows.
+
 ### BC-3434 A path argument joined part by part to a root, so an absolute path with a drive becomes drive-relative
 
 - **Class**: a tool takes a folder argument documented as relative to a root and builds it by joining each
@@ -20030,3 +20409,54 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     argument whole (`root.join`), which keeps an absolute path; the other part-by-part joins (`bench-format`'s
     `under`, `boards.rs`) build paths from constants or the repository's data; `calibrate`, `facts` and `hwinfo`
     take `--out` as given.
+
+### BC-3435 A health report whose check of stored rows rides on a bounded read made for another purpose
+
+- **Class**: a store health report checks for refused rows through a read that a feature makes and that stops early: the
+  newest rows until one decodes, the rows of a time window. A refused row outside that read's reach (a snapshot older
+  than the latest one that decodes, an event of last week) is never checked, and the report says "no problem found" for
+  a store whose reads leave rows out.
+- **Seen in**: item 519, 2026-12-21: `perfy-collector doctor` counted the refused inventory rows only among those the
+  latest read met before the first snapshot that decodes (item 330), and no refused event row at all.
+- **Search**: each check of `doctor.rs` `problems` that reads stored rows: which rows its read reaches (`LIMIT`, a time
+  window, a stop at the first match), and whether the problem it reports claims more than those rows.
+- **Prevention**: a check of a table's rows reads every row, one at a time (`inventory::refused_rows`,
+  `event::refused_rows`), and gives the table's one problem line; a bounded read's count is shown as that read's (the
+  newer rows the latest read refused, the event rows of the last 24 h, the disk-full rows before them).
+- **Regression test**: perfy-collector
+  `doctor::tests::each_table_with_refused_rows_is_one_problem_counted_by_the_read_of_every_row` (the bounded reads count
+  1 of the 2 refused inventory rows and 2 of the 3 refused event rows),
+  `the_report_of_a_store_with_refused_rows_matches_its_golden`.
+- **Instances**:
+  - item 519 (676f2949), 2026-12-21: the inventory and event checks of `doctor` (fixed). Checked: `quick_check` reads
+    every page; the self-cost, gap, disk-full and quarantine lines are those of the windows the report names (last hour,
+    last 24 h).
+
+### BC-3436 A read's count named by its range while the read also counts rows it looked up outside it
+
+- **Class**: a read takes, beside the rows of its range, rows outside it that decide the state at its start (the
+  disk-full episodes that started before a range, the snapshot in effect before it, the last recording change before a
+  gap) and counts what it refuses or skips in one number; a caller names that number by the range ("of the last 24 h",
+  "of the window"), so a row refused days before the range is reported as one of it, and a reader looks for the damage
+  in the wrong period.
+- **Seen in**: review of item 519, 2026-12-21 (519-correctness-1, 519-robustness-1, 519-tests-1): `perfy-collector
+  doctor` printed "1 event row(s) of the last 24 h refused" for a disk-full row refused three days earlier, which
+  `event::load_range_capped` looks up before its range among the `LOOKBACK_ROWS` newest rows.
+- **Search**: reads with a part outside their range (a `UNION ALL` of rows before `from`, a `before` read, a lookback):
+  `rg -n "LOOKBACK_ROWS|before_with|ts < \?1" crates/perfy-store/src`; for each count such a read returns, whether it
+  mixes the parts, and whether a caller's text or a field's doc names it by the range.
+- **Prevention**: a read counts the rows of its range apart from those it looks up outside it (`EventRead::refused` and
+  `refused_before`), and a caller names each part by what it is ("disk-full event row(s) from before the last 24 h",
+  "from before the range").
+- **Regression test**: perfy-store `event::tests::a_range_read_counts_the_rows_it_refused_with_the_newest_reason`;
+  perfy-collector `doctor::tests::a_refused_disk_full_row_before_the_window_is_not_counted_as_a_row_of_it`,
+  `ipc::sessions_wire::tests::refused_event_rows_are_named_in_the_notes`,
+  `ipc::advice_wire::tests::the_rows_the_event_read_refused_are_named_beside_the_list` (all fail, with the doctor's
+  golden and problem tests, when the read counts both parts as the range's).
+- **Instances**:
+  - review of item 519, 2026-12-21: `EventRead::refused` and doctor's line of the last 24 h (fixed in 676f2949:
+    `refused_before`, a line and a reply note of their own); the doc of `workload_cmd::DisplaysRead::skipped` called the
+    history read's count "of the window" while it holds the rows before the window newer than the snapshot in effect
+    (fixed: the doc; the Inputs line names no period). Checked: `HistoryRead::skipped` documents both parts;
+    `last_recording_change_within` counts only the recording changes newer than the one it returns, at or before its
+    time, and `LastEvent` says so.
