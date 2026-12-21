@@ -637,14 +637,19 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   request (item 289, BC-2963) is forgotten and asked again by the next page that needs its key; "Refresh" or F5 on
   either page and a new connection make every answer stale, asked again as a page needs it and readable until its
   new answer arrives; an error is an answer, not asked again until stale (BC-91); at most 16 keys are kept, the least
-  recently asked one without a request in flight leaving first. Tests: `ui_timeline`
+  recently asked one without a request in flight leaving first; and the answers kept hold at most 32 MiB as
+  `cache::answer_bytes` counts them (the lists' capacities and the texts; item 310): past it, the least recently
+  asked key leaves, never the key just answered, the key asked last nor a key in flight. 16 answers of 31 days per
+  minute of the development PC counted 13.3 MB on 2026-12-21 (the process's private bytes grew 16.9 MB with the
+  allocator's overhead), so the bound leaves them all; one answer filled to every cap of the wire counts 15.3 MB, and
+  16 of them held 245 MB under the entry bound alone. Tests: `ui_timeline`
   `switching_pages_keeps_the_range_follow_live_and_the_second_in_both_themes`,
   `a_range_that_does_not_follow_ends_at_one_second_on_both_pages_in_both_themes`,
   `one_timeline_request_per_key_serves_both_pages_in_both_themes`,
   `a_shared_range_over_31_days_shows_its_last_31_days_on_bottlenecks_in_both_themes`,
   `superseded::the_limiter_shares_ask_again_after_bottlenecks_replaced_their_request_in_both_themes`,
   `superseded::bottlenecks_asks_again_after_the_limiter_shares_replaced_its_request_in_both_themes`;
-  `timeline::cache::tests`; `range::tests`
+  `timeline::cache::tests`, `timeline::cache::bytes_tests`; `range::tests`
   `the_timeline_range_is_kept_until_the_range_changes_or_the_live_interval_passes`,
   `a_range_that_does_not_follow_is_taken_once_for_both_pages`,
   `now_takes_the_timeline_range_again_and_drops_the_selected_second`; `history::tests`

@@ -12,6 +12,9 @@
 //! - An error is an answer: its key is not asked again until it is stale (BC-91: a refusal that persists is not asked
 //!   at every frame).
 //! - At most [`MAX_ENTRIES`] keys are kept; the least recently asked one without a request in flight leaves first.
+//! - Item 310: the answers kept hold at most [`MAX_BYTES`] ([`answer_bytes`]): past it, the least recently asked key
+//!   leaves, never the key just answered, the key asked last nor a key in flight. The entry bound alone let 16
+//!   answers filled to the wire's caps hold about 245 MB.
 //!
 //! The replies are shared (`Arc`), so that a page keeps the one it shows without copying its runs at every frame.
 //! Each answer taken has a revision of its own ([`TimelineCache::revised`]): Bottlenecks keeps what it builds from
@@ -21,11 +24,22 @@ use crate::ui::app::App;
 use crate::ui::kept::Tracked;
 use crate::ui::source::{Command, SourceError};
 use perfy_model::time::Timestamp;
-use perfy_wire::timeline::{TimelinePer, TimelineReply, TimelineRequest};
+use perfy_wire::advice::{EventLine, Line, Share};
+use perfy_wire::timeline::{
+    EpisodeLine, Name, NameSeconds, SessionLine, TimelinePer, TimelineReply, TimelineRequest,
+    TimelineRun,
+};
+use std::mem::size_of;
 use std::sync::Arc;
 
 /// The keys kept at most.
 pub const MAX_ENTRIES: usize = 16;
+
+/// The bytes the answers kept hold at most ([`answer_bytes`]), unless the answers of the key just answered, of the key
+/// asked last and of the keys in flight hold more by themselves (item 310). Each answer holds at most about 15 MB
+/// (every cap of the wire filled: `the_largest_answers_are_kept_within_max_bytes`); 16 answers of 31 days per minute
+/// of the development PC held 13.3 MB on 2026-12-21, so the bound leaves real answers alone.
+pub const MAX_BYTES: usize = 32 << 20;
 
 /// What one Timeline request asks: its range (as the service accepts it), resolution and workload filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +72,130 @@ impl Key {
 /// An answer: the reply, shared, or why there is none.
 pub type Answer = Result<Arc<TimelineReply>, SourceError>;
 
+/// The bytes `answer` holds on the heap (item 310): the reply with the two counters of its `Arc`, and the capacity of
+/// each of its lists and texts; an error's text. The allocator's own overhead is left out.
+pub fn answer_bytes(answer: &Answer) -> usize {
+    match answer {
+        Ok(reply) => reply_bytes(reply).saturating_add(2 * size_of::<usize>()),
+        Err(e) => e.detail.capacity(),
+    }
+}
+
+/// The bytes of `reply` and of every list and text it holds. Every field is named, so that a field added to the wire
+/// types fails to compile here until it is counted.
+pub fn reply_bytes(reply: &TimelineReply) -> usize {
+    let TimelineReply {
+        from: _,
+        to: _,
+        per: _,
+        workload: _,
+        runs,
+        runs_left_out: _,
+        episodes,
+        episodes_left_out: _,
+        sessions,
+        sessions_left_out: _,
+        events,
+        notes,
+    } = reply;
+    [
+        size_of::<TimelineReply>(),
+        list_bytes(runs, run_bytes),
+        list_bytes(episodes, episode_bytes),
+        list_bytes(sessions, session_bytes),
+        list_bytes(events, |e| {
+            let EventLine {
+                at: _,
+                kind: _,
+                text,
+            } = e;
+            line_bytes(text)
+        }),
+        list_bytes(notes, line_bytes),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
+}
+
+/// The capacity of `items` and what each item holds besides (`heap`).
+fn list_bytes<T>(items: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
+    items.iter().map(heap).fold(
+        items.capacity().saturating_mul(size_of::<T>()),
+        usize::saturating_add,
+    )
+}
+
+/// A name's text: decoded or cut to its length exactly (`Name` does not give its capacity).
+fn name_bytes(name: &Name) -> usize {
+    name.as_str().len()
+}
+
+fn line_bytes(line: &Line) -> usize {
+    line.0.capacity()
+}
+
+fn share_bytes(share: &Share) -> usize {
+    let Share { name, share: _ } = share;
+    line_bytes(name)
+}
+
+fn run_bytes(run: &TimelineRun) -> usize {
+    let TimelineRun {
+        from: _,
+        to: _,
+        seconds: _,
+        state: _,
+        limiter,
+        also_on,
+        workload: _,
+        confidence: _,
+        reason,
+        tags,
+    } = run;
+    [
+        limiter.as_ref().map_or(0, name_bytes),
+        list_bytes(also_on, name_bytes),
+        reason.as_ref().map_or(0, name_bytes),
+        list_bytes(tags, name_bytes),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
+}
+
+fn episode_bytes(episode: &EpisodeLine) -> usize {
+    let EpisodeLine {
+        start: _,
+        end: _,
+        resource,
+        sustained: _,
+        confidence: _,
+        workload: _,
+        tags,
+        top,
+    } = episode;
+    name_bytes(resource)
+        .saturating_add(list_bytes(tags, name_bytes))
+        .saturating_add(list_bytes(top, share_bytes))
+}
+
+fn session_bytes(session: &SessionLine) -> usize {
+    let SessionLine {
+        start: _,
+        end: _,
+        workload: _,
+        seconds: _,
+        limiters,
+        top,
+        fps_p50: _,
+        fps_p1: _,
+    } = session;
+    let limiter = |l: &NameSeconds| {
+        let NameSeconds { name, seconds: _ } = l;
+        name_bytes(name)
+    };
+    list_bytes(limiters, limiter).saturating_add(list_bytes(top, share_bytes))
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     key: Key,
@@ -71,6 +209,8 @@ struct Entry {
     connection: Option<Timestamp>,
     /// When the key was last asked for, by the cache's counter: the least recently asked key leaves first.
     used: u64,
+    /// The bytes the answer holds ([`answer_bytes`]), 0 without one.
+    bytes: usize,
 }
 
 impl Entry {
@@ -117,6 +257,14 @@ impl TimelineCache {
         self.entries.len()
     }
 
+    /// The bytes the answers kept hold ([`answer_bytes`]).
+    pub fn bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| e.bytes)
+            .fold(0, usize::saturating_add)
+    }
+
     /// Whether no key is kept.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -137,11 +285,37 @@ impl TimelineCache {
         let Some(entry) = self.entries.iter_mut().find(|e| e.request == Some(request)) else {
             return false;
         };
+        let answer = result.map(Arc::new);
+        entry.bytes = answer_bytes(&answer);
         entry.request = None;
-        *entry.answer = Some(result.map(Arc::new));
+        *entry.answer = Some(answer);
         entry.stale = false;
         entry.connection = connection;
+        let key = entry.key;
+        self.shed(key);
         true
+    }
+
+    /// Item 310: while the answers kept hold more than [`MAX_BYTES`], the least recently asked key leaves; never
+    /// `taken` (the key just answered), the key asked last (the page shown asks its key at every pass) nor a key in
+    /// flight, whose answer stays readable until its new one replaces it.
+    fn shed(&mut self, taken: Key) {
+        let last = self.entries.iter().map(|e| e.used).max();
+        while self.bytes() > MAX_BYTES {
+            let Some(i) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.key != taken && Some(e.used) != last && e.request.is_none() && e.bytes > 0
+                })
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i)
+            else {
+                return;
+            };
+            self.entries.swap_remove(i);
+        }
     }
 
     /// Forgets `request`, which the session did not send because a newer Timeline request replaced it (BC-2963): its
@@ -202,6 +376,7 @@ impl TimelineCache {
             stale: false,
             connection,
             used: self.clock,
+            bytes: 0,
         });
     }
 }
@@ -225,6 +400,10 @@ pub fn ask(app: &mut App, key: Key) {
         },
     });
 }
+
+#[cfg(test)]
+#[path = "cache_bytes_tests.rs"]
+mod bytes_tests;
 
 #[cfg(test)]
 mod tests {
