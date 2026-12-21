@@ -318,7 +318,7 @@ console host to a peak of 134-138 MiB of private bytes (69-71 MiB before).
 - Keeping each group's ticks before the samples (dropping kept samples to make room for them) was measured and left
   out: 5,047 decodes against 7,953 at 16 MiB, but 2.78-2.85 s against 2.88-3.11 s (five rounds, alternately): a
   ticks blob of a regular group decodes in about 0.05 ms.
-- End to end: release console hosts of the base (fc762c54) and of the change, each on its own copy of a store
+- End to end: release console hosts of the base (420a86a9) and of the change, each on its own copy of a store
   written by this bench up to 03:15 UTC (81.6 MB, `--source none`), a full-day `perfy export` of every series in turns
   on 2026-12-21 at 05:09 UTC: one export per host to start, then four rounds of base and change. One client for both:
   a release build with debug assertions in the `perfy` crate

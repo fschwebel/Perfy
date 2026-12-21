@@ -10386,6 +10386,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     "measurements are gone", which is false for seconds kept because their process block does not decode: their samples
     are still stored. Fixed: "(their measurements are gone or unreadable)", checked in
     `an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled`.
+  - 2026-12-21 (review of item 266, 38bead78): the window's start-failure box said that Perfy's service "will keep
+    recording in the background" without asking whether it ran (fixed: `ui::start::Service::query`, the sentence only
+    while the service has a process, "not running, so nothing is being recorded" without one, nothing without an answer;
+    `the_service_sentence_follows_the_services_state`).
 
 ### BC-2752 A vendor's own word for a part used for another vendor's part
 
@@ -15432,6 +15436,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   summary read, are reported on their own.
 - **Instances**:
   - 2026-11-20 (item 361 review L2): `ConvertFrom-PerfyPresentMonRecord` and `Get-PerfyFrameTimingProblem` (fixed).
+  - 2026-12-21 (review of item 266, 38bead78): the start-failure box put every failure before eframe's application
+    creator down to OpenGL ("because its graphics (OpenGL) did not start", with the driver advice), a window that
+    Windows did not create included (glutin-winit's `DisplayBuilder` creates it first on WGL; eframe reports it as
+    `NoGlutinConfigs`), and a winit error (fixed: `ui::start::label` by eframe's variant, `NoGlutinConfigs` told apart
+    by its winit source; `a_renderer_whose_window_did_not_start_blames_no_graphics`,
+    `each_kind_of_error_names_the_part_that_failed`). Left: while the window runs, every failure gets the driver advice
+    (decision D2 of next step 266).
 
 ### BC-3073 A live value shown from its latest sample without its age
 
@@ -18336,6 +18347,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `sealed_label_days::tests::an_entry_answers_only_the_series_it_was_computed_from` and
     `an_entry_answers_only_the_bytes_it_was_computed_from`, and under four reader threads
     (`shared_reads_from_several_threads_answer_as_fresh_reads`).
+  - item 506 (573d097b), 2026-12-21: the decoded blocks a pipe connection keeps for its `QuerySeries`
+    (`ipc::kept_reads`, `StoreView::query_series_kept`), used only when the request's snapshot holds the ticks blob, the
+    tick count and the chunk blob they were decoded from. Review 506-tests-4 and 506-tests-5: no test failed with the
+    expiry's refresh changed, and none interrupted a read through kept blocks (fixed before the commit: removing any
+    identity condition or making any of four mutations of the expiry fails a test, and
+    `query::tests::kept_queries_interrupted_at_each_check_leave_blocks_that_answer_right` interrupts each request at
+    each of its checks).
 
 ### BC-3301 A part's timing mark placed after another read than the one it names
 
@@ -19214,6 +19232,121 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     minute record (`scores::Next::AskMinute`), sent in the same poll as the answer it follows; the superseded Explain
     (`TimelineState::explain_again`), asked for the same second, which does not depend on the clock.
 
+### BC-3395 A failure that ends the window told only on standard error, which a Start-menu start does not show
+
+- **Class**: `perfy.exe` is a console program whose manifest detaches it from any console when the shell starts it
+  (DEC-98). A failure that keeps the window from opening, or ends it, and that is reported only on standard error is
+  seen by nobody who started Perfy from the Start menu. The window does not appear, or disappears, without a word.
+- **Seen in**: S-F13 of the 0.2.4 performance and stability audit (2026-11-15), item 266 (2026-12-21, 5e9cfd63).
+  eframe's errors at the window's start (no OpenGL context or pixel format: Remote Desktop, a virtual machine, a driver
+  without OpenGL 2) and at run time (a failed buffer swap), and a panic that unwinds out of eframe (its pixel-format
+  search panics when it finds no format), went to standard error only.
+- **Search**: the paths of `perfy.exe`'s `main` and `ui::run` that return an error or end the process (`rg -n
+  "eprintln|ExitCode::FAILURE|process::exit" crates/perfy/src/main.rs crates/perfy/src/ui/mod.rs`), and the other
+  windowed process, `perfy-agent` (`windows_subsystem = "windows"`).
+- **Prevention**: a failure of eframe's start or run goes through `ui::start::run_window` and `ui::start::report`, which
+  pair the line on standard error with a message box (`ui::start::show`, ui.md §1.3).
+- **Regression test**: `perfy` `ui::start::tests`: the texts by stage, part and service state;
+  `the_run_says_where_the_window_failed` (stand-ins for eframe's run);
+  `a_failure_with_a_box_writes_its_line_and_shows_the_box`, `a_refusal_before_eframe_writes_its_line_and_shows_no_box`,
+  `a_box_that_fails_adds_its_own_line`.
+- **Instances**:
+  - 2026-12-21 (item 266, 5e9cfd63): eframe's start error, its run-time error and a panic out of it (fixed: the box).
+  - 2026-12-21 (review of item 266, 38bead78): no test ran the stage tracking of `ui::run` or the box call of `main`
+    (moved into `run_window` and `report`, tested with stand-ins; mutations of both fail tests).
+  - Checked and left: the refusal of the OpenGL library override `GLUTIN_WGL_OPENGL_DLL` before eframe starts (standard
+    error alone; from the Start menu nothing appears; a box for it is decision D3 of next step 266); the failure of
+    `restrict_dll_search_to_system32` in `main` (before any window); a release build's `--pipe` (a command line); the
+    single-instance lines (the window opens anyway); `perfy-agent`, whose start failures the window reports (Status
+    `NoAgentInSession`, the agent's exit codes in `ui::local`).
+
+### BC-3396 A modal dialog where nobody can close it
+
+- **Class**: a Perfy process shows a modal dialog of its own (a message box, a task dialog) where nobody can see or
+  close it: on a window station without visible display surfaces, in session 0 (whose `WinSta0` can carry `WSF_VISIBLE`
+  but which nobody views), or on a desktop other than the one the user sees (a desktop a program created on `WinSta0`);
+  or a test shows one. The thread waits for ever (a test waits until its limit). Related: BC-3186 (the loader's
+  dialogs).
+- **Seen in**: item 266 (2026-12-21, 5e9cfd63), while adding the window's start-failure box: `perfy ui` started in
+  session 0 would have waited on a box nobody sees. Prevented before it shipped; the first check (`WSF_VISIBLE` alone)
+  still let a box through in session 0's `WinSta0` and on a hidden desktop of `WinSta0` (review of item 266, fixed in
+  38bead78).
+- **Search**: `rg -n "MessageBox|TaskDialog|DialogBox" crates --type rust` (2026-12-21: the only call is in
+  `crates/perfy-win/src/dialog.rs`).
+- **Prevention**: `perfy_win::dialog::error_box` shows a box only where `dialog::interactive` (`can_show`) finds a
+  session other than 0, `WSF_VISIBLE` on the process's window station and the thread's desktop `Default`. The only test
+  that calls `error_box` does so on a desktop it created and nobody sees (testing.md section 1).
+- **Regression test**: `perfy-win`
+  `dialog::tests::a_box_is_offered_only_on_the_users_desktop_of_a_visible_station_outside_session_0`,
+  `os_a_window_station_of_its_own_is_not_interactive` (fails when `interactive` ignores the flag),
+  `os_a_box_on_a_desktop_nobody_sees_returns_without_showing` (times out without the desktop check or without
+  `error_box`'s check).
+- **Instances**:
+  - 2026-12-21 (item 266, 5e9cfd63): `perfy_win::dialog::error_box` (prevented).
+  - 2026-12-21 (review of item 266, 38bead78): `dialog::interactive` read only `WSF_VISIBLE`; a box in session 0's
+    `WinSta0` or on a hidden desktop of `WinSta0` would have waited for ever (fixed: the session and the thread's
+    desktop are checked too).
+
+### BC-3397 An event loop that outlives its run, fed by a modal loop on its thread
+
+- **Class**: a windowing library's event loop stays on its thread after its run (eframe keeps winit's `EventLoop` in a
+  thread-local), with its message window and its raw-input registration, and without a handler it buffers every event it
+  receives, without a bound. A modal loop on that thread (a message box, a dialog) dispatches the thread's messages to
+  it, so memory grows with the user's input for as long as the dialog is open.
+- **Seen in**: review of item 266 (2026-12-21, of 5e9cfd63): the window's start-failure box runs on the thread where
+  eframe ran; winit 0.30.13 registers mice and keyboards for raw input (`RIDEV_DEVNOTIFY`) for its thread's message
+  window when its event loop is created, and `EventLoopRunner::send_event` buffers each event while no handler runs
+  (`reset_runner` keeps the buffer). The review measured, with a scratch winit 0.30.13 probe, 200,000 buffered events
+  adding 38,108 KiB of private bytes; the growth under real input was not measured.
+- **Search**: modal loops on the thread of winit's event loop and code that runs on the main thread after
+  `eframe::run_native` returns: `rg -n
+  "MessageBox|TaskDialog|DialogBox|GetSaveFileName|IFileSaveDialog|TrackPopupMenu|ShellExecute" crates --type rust`
+  (2026-12-21: the box only; the window's `ShellExecuteExW` calls run on worker threads, `ui::local`).
+- **Prevention**: `ui::start::show` calls `perfy_win::dialog::stop_raw_input` (`RIDEV_REMOVE` for mice and keyboards, no
+  target window) before the box.
+- **Regression test**: `perfy-win` `dialog::tests::os_stop_raw_input_removes_the_mouse_and_keyboard_registrations`
+  (fails with `RIDEV_REMOVE` cleared). The call in `show` has no test (no test shows the box).
+- **Instances**:
+  - 2026-12-21 (review of item 266, 38bead78): the start-failure box after eframe's run (fixed).
+
+### BC-3398 A replay cut taken from a group's newest frame while each series keeps the span before its own newest sample
+
+- **Class**: a replay sends a consumer only the frames it keeps, and bounds them per group from the group's newest
+  frame. The consumer, however, keeps a span per series, counted from that series' own newest sample. A series missing
+  from its group's newest frames (a source that stopped, or one written once per reading, DEC-223) then receives less
+  than the whole replay leaves it, and its ring statistics and sparkline differ.
+- **Seen in**: item 510, 2026-12-21, review of 82574ee8 (510-correctness-1, 510-robustness-1, 510-tests-1):
+  `TraceSource::with_live_span` replayed each group from 15 minutes before its newest frame served, while `Model::apply`
+  trims each series' ring from the newest frame that holds it. With the gallery's ADLX series silenced for the last
+  60 s, a ring of 841 samples instead of 901 and another 15-minute maximum; a series written every 2 s, 450 samples
+  instead of 451; one written once a minute, 15 instead of 16. The doc promised equal rings under a condition (a sample
+  every 90 s) that these series met. No caller was affected: in the gallery's hour as served, every series is in every
+  frame of its group.
+- **Search**: the code that cuts frames by tick for a consumer that keeps a span (`rg -n
+  "frames.retain|filter\(\|f\| f.tick" crates xtask`), and the spans themselves (`rg -n "LIVE_SPAN_US|WINDOW_US"
+  crates`). For each cut, check whether its reference (a group's or the trace's newest frame) is the consumer's (each
+  series' own newest sample).
+- **Prevention**: `TraceSource::replay_from` bounds each group at 15 minutes before the oldest of its selected series'
+  newest samples served. The doc of `with_live_span` states what the replay leaves equal: the latest tick, and each
+  series' latest value and ring. It also states when the period is equal too: 10 samples or more in the series' last
+  15 minutes. `ui_widths` checks the gallery's hour both ways.
+- **Regression test**: perfy
+  `ui::source::trace::tests::the_live_span_keeps_15_minutes_of_a_series_that_stopped_before_its_group`,
+  `the_live_span_keeps_15_minutes_of_a_series_written_once_per_reading`,
+  `the_live_span_keeps_15_minutes_of_a_series_written_once_a_minute` and
+  `the_live_span_keeps_15_minutes_of_each_selected_series` (each fails with the group's newest frame as the bound);
+  `the_live_span_keeps_15_minutes_of_two_series_written_in_turn` (fails when the frames' series are compared by their
+  number only); `the_live_span_replays_the_last_15_minutes_of_each_group`; default tier. `ui_widths`
+  `the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay` guards the gallery's data and passes with either
+  bound.
+- **Instances**:
+  - 2026-12-21 (item 510, 82574ee8; fixed by 3110fd08 before its integration): `TraceSource::with_live_span`.
+  - Checked and left: the collector's live ring (`ipc::ring::WINDOW_US`) counts its 15 minutes from the newest frame of
+    any group by design (ipc.md §6.5), and the window says where its rings start (`Model::ring_start`, LD-03); the
+    gallery's `drives` scene, `ui::fixture`'s lead and perfy-collector `tests/replay.rs` cut a trace by tick, as a
+    window or a run receives it; `tests/common::silenced` and the cuts in `ui_now`, `ui_now_cpu`, `ui_history` and the
+    gallery remove a series' samples on purpose.
+
 ### BC-3401 A row moved to quarantine read as a time without that data
 
 - **Class**: a reader takes the absence of a row that the daily job or an upgrade's blob rewrite moved to quarantine as
@@ -19437,19 +19570,25 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 ### BC-3412 A test that asserts what its whole property campaign gathered, which one replayed case cannot gather
 
 - **Class**: a property test counts over its cases what the campaign covered (each kind of input came up, a total of
-  seconds or rows reached) and asserts it after `perfy_testkit::check` returns. With `PERFY_TEST_CASE` set, `check` runs
-  one case, which cannot gather it: the replay that a failing property prints fails at that assertion, also once the
-  property holds again, and so does every such test of a run that sets the variable to replay another property. The gate
-  refuses the variable, so only replays by hand meet it.
+  seconds or rows reached) and asserts it after `perfy_testkit::check` returns, in the test function or in a helper
+  that runs the campaign (the helper asserts, or returns the counts to the test that asserts). With `PERFY_TEST_CASE`
+  set, `check` runs one case, which cannot gather it: the replay that a failing property prints fails at that
+  assertion, also once the property holds again, and so does every such test of a run that sets the variable to replay
+  another property. The gate refuses the variable, so only replays by hand meet it.
 - **Seen in**: the review of item 100 (2026-12-21, 100-correctness-1), before the item's commit 420a86a9: the new
   `advice::watch::tests::the_watch_starts_where_the_reference_starts_it_on_random_histories` asserted after its campaign
   that both kinds of watch start came up; `PERFY_TEST_CASE=7` failed with "moved 0, own 0" although the case held. A
   scan found eight older tests of the same form, which all failed on the replay of case 0 (case 7 for the perfy-analyze
   one).
 - **Search**: the calls `check("<name>", <cases>, |rng, case| ...)` (also `perfy_testkit::prop::check`) followed in
-  their test function by an assertion on state the cases gathered (`let mut seen`, `used`, counters, `Cell`s); run each
-  such test with `PERFY_TEST_CASE=0`. A local function or closure named `check` (perfy-win `oscheck.rs`, `exposure.rs`,
-  perfy `tests/ui_now_pass.rs`) is not the runner.
+  their test function by an assertion on state the cases gathered (`let mut seen`, `used`, counters, `Cell`s), and
+  every function that calls `check` without being a test (a helper: `fn <x>_campaign(name, cases) -> (u64, u64)`,
+  `-> [Reach; 3]`, or one that asserts after `check` itself), with the assertions after its call and on what it
+  returns (`assert_reached_the_bodies`); run each such test with `PERFY_TEST_CASE=0`. A local function or closure
+  named `check` (perfy-win `oscheck.rs`, `exposure.rs`, perfy `tests/ui_now_pass.rs`, perfy-model `metrics::check`) is
+  not the runner, and a campaign that draws its own `Rng` in a loop without `check` (perfy-broker `setup::data`,
+  `setup::jobs`; perfy-wire `tests/campaign.rs`, `tests/agent.rs`; perfy-replay `tests/campaign.rs`) is not an
+  instance.
 - **Prevention**: such an assertion is made only when `perfy_testkit::prop::whole_campaigns()` holds (testing.md, "Seeds
   and scale"); the runner's own tests run an explicit whole campaign (`Campaign::WHOLE`), whatever the environment.
 - **Regression test**: perfy-testkit `prop::tests::a_replayed_case_runs_alone_with_the_inputs_of_its_campaign` (default
@@ -19471,6 +19610,179 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (fixed in 916246ff with the same guard).
   - Checked and left: perfy-store `rollup_tests.rs` `histograms_merge_like_the_union_of_samples` asserts after its
     campaign on a fixed histogram, not on what the cases gathered.
+  - item 520, 2026-12-21, found while the event payload campaigns were written and by their review (520-robustness-1),
+    fixed in 825c50da; item 100's search, also when it ran again at the integration of 2026-12-21, looked at test
+    functions only. Tests that assert what a helper returned: perfy-store `inventory::tests::mutated_blobs_never_panic`,
+    `procs::tests::mutated_blobs_never_panic`, `stage::tests::mutated_blobs_never_panic` and
+    `pcol::tests::mutated_long_columns_never_panic`; perfy-collect
+    `providers::gpu::tests::mutated_process_memory_names_never_panic` and
+    `providers::process_gpu::tests::arbitrary_instance_names_never_panic`; perfy-wire
+    `broker::tests::decoders_survive_structured_mutations_and_reach_the_bodies` (through `assert_reached_the_bodies`);
+    and a helper that asserts itself, perfy-model `toml_subset_tests::arbitrary_campaign`
+    (`arbitrary_input_never_panics_and_accepted_input_round_trips`); each with its `slow_` version. All 16 failed with
+    `PERFY_TEST_CASE=0` on the default and slow profiles and pass with `=0` and `=7` after the guard. The event payload
+    campaigns of item 520 were written with the guard. Checked and left: the helpers that return nothing and assert
+    nothing after `check` (perfy-store `pcol_tests::arbitrary_bytes_campaign`, perfy-model `board_tests::campaign` and
+    `config::tests::config_campaign`, perfy-collector `settings_file_tests::campaign`, perfy
+    `learn::cond_tests::property`).
+
+### BC-3413 A cache's differential test whose row changes miss what the cache holds
+
+- **Class**: a property test compares answers read through a cache with answers read without it while stored rows
+  change between requests. The changes miss what the cache holds at the next request (any row, the newest block of a
+  random series, a block the next request reads from the open block or not at all), or no change alters one of the
+  columns its identity check compares. A cache that ignores a changed row is never asked about one, and the test passes
+  with a condition of the identity check removed.
+- **Seen in**: item 506 (573d097b), 2026-12-21, before the commit. `perfy-store`
+  `query::tests::kept_queries_equal_queries_as_the_rows_change` passed with the chunk-bytes condition of a kept column
+  removed (`reader::read_sealed`): the chunk it changed was any chunk row, and the next round's export windows read
+  older blocks first, which dropped each series' kept column. Its first fix targeted the newest block of a random
+  series starting at or before the last window; review 506-tests-5 measured the re-asked window decoding again after
+  only 6 of 46 changes (the window read the open block, or the block lay outside it). No test changed a ticks row's
+  tick count, so the tick-count condition of `DecodedBlocks::same_ticks` could be removed with every test passing.
+- **Search**: the differential and property tests of every cache that outlives a request or a read
+  (`rg -n "kept|cache|memo" crates/perfy-store/src crates/perfy-collector/src --glob '*test*'`). Remove one condition
+  of its key or identity check at a time and run the test (BC-3300's prevention). For a test that still passes, check
+  whether its changes can hit an entry the cache holds at the next request, and whether some change alters each column
+  the check compares.
+- **Prevention**: pick the changed row among the entries the cache holds now (`DecodedBlocks::kept_columns`, a test
+  seam) and ask the request that reads it right after the change. Give each compared column a change of its own (the
+  bytes, the counts). Run each identity condition's removal once when the test is written.
+- **Regression test**, default tier:
+  - `perfy-store` `query::tests::kept_queries_equal_queries_as_the_rows_change`: fails at case 0, round 0 without the
+    chunk-bytes condition; case 3, round 0 without the ticks-blob condition; case 0, round 3 without the tick-count
+    condition.
+  - `reader::tests::kept_reads_equal_reads_as_the_rows_change`: fails at cases 6, 4 and 21 for the same three
+    conditions.
+  - `perfy-collector` `ipc::kept_reads::tests::os_answers_through_kept_blocks_equal_fresh_ones_as_the_store_changes`.
+- **Instances**:
+  - item 506 (573d097b), 2026-12-21: `kept_queries_equal_queries_as_the_rows_change` (fixed before the commit). In
+    80 % of the rounds that have a kept column, the window asked again holds a tick of a random kept column, and that
+    block's chunk or ticks row is the one changed. A ticks row given another tick count joins the changes.
+  - item 260, found by this search on 2026-12-21: `reader::tests::kept_reads_equal_reads_as_the_rows_change` had no
+    tick-count change (fixed in 573d097b).
+  - Checked and left:
+    - `label_rollup::tests::kept_days_answer_as_fresh_reads_through_the_changes_of_the_store` (item 507) fails without
+      the tick-count condition of `BlockRows::same_bytes`.
+    - `query::tests::views_with_the_cache_of_sealed_days_answer_like_views_without_it` and
+      `sealed_days::tests::an_entry_answers_only_the_rows_it_was_computed_from` fail with the chunk rows left out of
+      `sealed_days::Rows`.
+
+### BC-3414 Per-connection state that a long-lived client keeps for the connection's life
+
+- **Class**: a server keeps state per connection to speed up its next requests (a cache, a buffer). It frees that
+  state only when the connection ends, or after an idle time that any request resets. A client that keeps its
+  connection open for hours holds the state as long; the window's live charts ask every 15 s. Every open connection
+  can hold it at once, and the bound per connection times the connections is not counted in the process's memory
+  budget. So the process's memory grows with the connections, past its budget.
+- **Seen in**:
+  - item 506 (573d097b), 2026-12-21, in the design: decoded blocks kept per connection and dropped only at its end
+    would have stayed for the window's life after one History view.
+  - The reviewed code then kept up to 64 MiB on each of two connections, dropped 60 s after the last `QuerySeries` of
+    any kind. A full-day export took a console host to 134-138 MiB of private bytes, against V5's 100 MB (review
+    506-correctness-1).
+  - The History page's default range asks every 15 s and reads only the open block. It kept its place, and the blocks
+    of a read across the last seal, for as long as it was shown (506-correctness-2).
+  - R476-B7, 2026-12-06 (fixed in 8ab381d7): the pipe write slot kept each connection's largest reply, up to 16 MiB.
+- **Search**: the state the pipe sessions keep across requests (`crates/perfy-collector/src/ipc/session.rs` `run`,
+  `agent_session.rs`, `perfy-ipc` `conn.rs`, `perfy-win` `pipe.rs` write slots) and in the broker's and agent's
+  servers. For each, check:
+  - its bound per connection;
+  - how many connections can hold it at once;
+  - that product against the V5 budget, together with the load that comes with it;
+  - what resets its expiry besides a request that uses it.
+- **Prevention**:
+  - a byte bound per connection and a cap on the connections that hold the state at once, their product counted in the
+    V5 budget with the load it comes with (`ipc::kept_reads`: 16 MiB, one connection, beside an export's replies);
+  - an expiry counted from the last request that used the state, and the state freed as soon as a request leaves it
+    empty;
+  - or a buffer shrunk after each use (`perfy_win::pipe::WRITE_KEPT`).
+- **Regression test**, `perfy-collector` `ipc::kept_reads::tests`, default tier:
+  - `os_a_connection_drops_its_blocks_once_idle`;
+  - `the_blocks_last_kept_idle_after_the_last_request_that_read_sealed_blocks`: fails when the requests that read
+    sealed blocks do not reset the expiry;
+  - `requests_of_the_open_block_keep_no_place_and_do_not_extend_the_blocks`: fails when every request resets it, or
+    when empty blocks keep their place;
+  - `os_at_most_kept_connections_keep_blocks`;
+  - `held_blocks_take_a_place_until_the_last_holder_drops_them`.
+- **Instances**:
+  - item 506 (573d097b), 2026-12-21: the kept blocks of `QuerySeries` (fixed before the commit). Now 16 MiB, one
+    connection, the expiry counted from the last request that read sealed blocks, released when empty. The export's
+    peak is 78.7 MiB on a console host (overhead.md §4.5).
+  - R476-B7, 2026-12-06: the pipe write slot (fixed in 8ab381d7, recorded under BC-151: shrunk to 64 KiB after each
+    write).
+  - Checked and left: a UI session's subscriptions (a cursor and the selected ids, at most 8 per connection); the agent
+    session (a byte budget and two times).
+
+### BC-3415 A bounded cache that builds an entry before it checks that the entry fits
+
+- **Class**: a cache bounded by bytes builds each entry (packs, encodes, copies) and only then compares its size with
+  the room left. Once the cache is full, every later miss pays for the build and throws the entry away, so a cache
+  smaller than its working set costs more than no cache.
+- **Seen in**: item 506 (573d097b), 2026-12-21, while sizing the kept blocks of `QuerySeries` within V5. `perfy-store`
+  `DecodedBlocks::column` (item 260, 34e30199) packed every decoded column before the budget refused it; packing costs
+  about as much as decoding a compacted day. `perfy export`'s windows of a day through 16 MiB took 5.3-5.7 s against
+  5.6 s without kept blocks, and 4.2 s with the fix (release bench on a busy PC).
+- **Search**: the bounded caches and buffers of the store and the collector
+  (`rg -n "fn fits|budget|MAX_BYTES|KEPT_BYTES" crates/perfy-store/src crates/perfy-collector/src`). For each insert:
+  is the costly part (packing, encoding, cloning) done before the check, and is there a cheap lower bound of the
+  entry's size to check first?
+- **Prevention**: check a lower bound of the entry's size before building it (`DecodedBlocks::column`: the chunk bytes
+  and one byte per sample). A test counts the builds once the cache is full.
+- **Regression test**: `perfy-store` `reader::tests::a_column_that_cannot_fit_is_not_packed` (packs 3 columns instead
+  of 1 without the check), default tier.
+- **Instances**:
+  - item 506 (573d097b), 2026-12-21: `DecodedBlocks::column`, which had packed before the check since item 260
+    (34e30199, 2026-11-17); fixed. It also served item 260's relabel and item 504's Advice readers whenever their
+    budget was full.
+  - Checked and left:
+    - `DecodedBlocks::keep_ticks` keeps ticks that the read decodes anyway.
+    - `SealedLabelDays::put` (item 507) and `sealed_days::SealedDays::put` store buckets that the request computed
+      anyway.
+    - `advice_memo::keep` (item 503) evicts older blocks instead of refusing, and refuses only an entry larger than the
+      whole bound.
+
+### BC-3422 A test of a refusal rule whose inputs never break that rule alone
+
+- **Class**: a test checks that a decoder refuses what breaks a rule (a text limit, a combination of flag bits), but
+  none of its inputs breaks that rule while the rest of the input is valid: a property campaign whose generator keeps
+  the rule and whose mutations almost never form an input that breaks only it, or a unit test whose input is refused
+  for another reason before the rule is read and that asserts only that a refusal happens (`is_err()`). The rule can
+  then regress with every test passing, while the test is cited as the rule's evidence.
+- **Seen in**: the review of item 520 (2026-12-21, 520-correctness-1 and 520-tests-1), before the item's
+  integration: the event payload campaigns (627536c2) checked the text limits of every event the decoder accepted, but
+  no case held a text over its limit in a payload that otherwise decodes; with the decoder's annotation text cap at
+  481, 960 or 2 150 bytes, or the SID caps of annotations and history changes at 368, every event test passed, both
+  10^6-case campaigns included. In `event.rs`, the "unknown mark bits" payload `[8, 1, b'a', 0]` of
+  `events_round_trip_and_bad_payloads_are_errors` has had a known bit since bit 3 announced a run's root (DEC-99
+  item 4): it was refused as cut short, and a decoder that accepted mark bits up to 31 passed it.
+- **Search**: for each campaign that checks rules on what a decoder accepts (a `check_valid` of the accepted value, an
+  encoder that refuses it), list the rules and the generated or mutated input that breaks each one alone, and run the
+  campaign with the rule taken out of the decoder (a cap raised by one byte, a condition dropped; a temporary
+  environment switch, the file restored and its SHA-256 checked): its default tier must fail. For each assertion that
+  names a rule and checks only that a refusal happens (`assert!(<decode>(...).is_err(), "<rule>")`), print the
+  refusal's reason (a temporary `eprintln!` before it) and compare it with the rule.
+- **Prevention**: a campaign builds, in a stated share of its cases, inputs that break each rule it checks alone (a
+  text 1 to 16 bytes over its limit, a flipped bit of the first byte), asserts the exact refusal where the input holds
+  the field (the refusal by size as soon as the payload holds the text's length), and guards that share, rule by
+  rule, on a whole campaign (BC-3412). A unit test of a rule asserts the exact refusal (`assert_eq!(..., Err(...))`).
+- **Regression test**: perfy-store `event::tests::each_text_one_byte_over_its_limit_is_refused_by_its_size`,
+  `event::campaign_tests::mutated_payloads_never_panic` and `payloads_with_arbitrary_bytes_never_panic` (default
+  tier: each of the nine text caps raised by one byte, doubled or removed fails all three; the guard asks that at
+  least 15 % of each text's over-limit cases are checked against the refusal by size), and
+  `the_campaigns_start_from_valid_payloads_or_a_text_over_its_limit`.
+- **Instances**:
+  - item 520, 2026-12-21, found by the review of 627536c2, fixed in a1c2342d: the nine text limits of the event
+    payloads (inventory key and values, annotation text and SID, mark label and SID, recording and history change
+    SIDs); the mark flag rules (a run on a start, a CPU time without a run), which only the slow tier and the unit
+    test caught before; the "unknown mark bits" case of `events_round_trip_and_bad_payloads_are_errors` (now bits 16
+    and the "mark bits" refusal).
+  - Left: a decoder that accepts an inventory change without a value (bits 0) fails only the unit test and the slow
+    mutation campaign (case 949418): a flipped bit leaves the value's bytes after the key.
+  - Checked, not instances (2026-12-21): the other decoder campaigns of the workspace check that nothing panics, their
+    counts or the canonical form, not named rules; the other named refusal assertions of `event.rs` and the 17 of
+    perfy-store `labels_tests.rs`, `label_rollup_tests.rs` and `inventory.rs` are each refused for the reason they name.
+  - Not searched: the other named `is_err()` refusal assertions of the workspace.
 
 ### BC-3434 A path argument joined part by part to a root, so an absolute path with a drive becomes drive-relative
 
