@@ -29,7 +29,9 @@ use perfy_collect::groups::LABEL_GROUP;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::{EntityKey, MetricName, SeriesId, SeriesKey, SourceName};
 use perfy_model::time::Timestamp;
+use perfy_store::bytes::DecodeError;
 use perfy_store::catalogue::SeriesEntry;
+use perfy_store::inventory::{LeftOutRow, MAX_HISTORY};
 use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_store::proc_query::ProcRead;
 use perfy_store::quarantine::{CorruptRow, Origin};
@@ -65,6 +67,8 @@ pub struct Stored {
     pub not_read: Vec<NotRead>,
     /// The ticks (µs) of those seconds, at most one per second of the range, as `inputs` ([`Stored::not_read_at`]).
     pub left_out: HashSet<i64>,
+    /// The inventory snapshots the read of the facts left out ([`Facts::left_out`]), which Explain names.
+    pub facts_left_out: FactsLeftOut,
 }
 
 /// Why the process rows of a block of the analysed group are unknown (L3, BC-977).
@@ -275,6 +279,101 @@ fn stored_references(
 pub struct Facts {
     pub facts: MachineFacts,
     pub snapshots: Vec<(Timestamp, MachineFacts)>,
+    /// The snapshots the read left out, whose facts the replay does not apply.
+    pub left_out: FactsLeftOut,
+}
+
+/// The inventory snapshots that the read of a range's facts left out (item 517, BC-3329). The replay applies the facts
+/// of the snapshots it read: where a snapshot left out would have applied, the facts in effect before it stay. At the
+/// start of the range those are the facts of the newest snapshot before it that decodes among the 16 newest rows
+/// before it (`perfy_store::inventory::HistoryRead::before`), or no facts at all when none of those rows decodes
+/// ([`FactsLeftOut::start_unread`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FactsLeftOut {
+    /// The rows refused (a blob over its size cap, one that does not decode, a value that is no blob; `None`: a row
+    /// gone before its blob was read), by time, with why: those within the range, and those before it newer than the
+    /// snapshot in effect at its start (`perfy_store::inventory::LeftOutRows::rows`, at most 1 016).
+    pub rows: Vec<LeftOutRow>,
+    /// Rows before the range were refused and none of the rows the read examined there decodes (at most the 16 newest):
+    /// the replay starts from no facts (`MachineFacts::default`), where the snapshot in effect would have applied.
+    pub start_unread: bool,
+    /// More than `inventory::MAX_HISTORY` rows within the range: the time of the first one that was not read
+    /// (`LeftOutRows::unread_from`); it and those after it were not applied.
+    pub unread_from: Option<Timestamp>,
+}
+
+impl FactsLeftOut {
+    /// What was left out that a replay which stepped the seconds up to `last` (`None`: none) could have applied: a
+    /// snapshot taken at `t` applies from the first second stepped after `t` (analytics.md §3.1), so the rows taken at
+    /// or after `last` change nothing that it stepped. The relabel's facts read reaches 24 h past its block, its replay
+    /// only as far as what began in the block stays open (517-correctness-1).
+    pub fn stepped_until(self, last: Option<Timestamp>) -> FactsLeftOut {
+        let Some(last) = last else {
+            return FactsLeftOut::default();
+        };
+        FactsLeftOut {
+            rows: self.rows.into_iter().filter(|(t, _)| *t < last).collect(),
+            start_unread: self.start_unread,
+            unread_from: self.unread_from.filter(|t| *t < last),
+        }
+    }
+
+    /// Why the newest of the refused rows was refused.
+    fn newest(&self) -> Option<&DecodeError> {
+        self.rows.iter().rev().find_map(|(_, why)| why.as_ref())
+    }
+
+    /// What was left out, in the words of Explain's note and of the relabel's log line; `None` when nothing was.
+    pub fn text(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.rows.is_empty() {
+            let newest = self
+                .newest()
+                .map_or_else(String::new, |why| format!(" (the newest: {why})"));
+            parts.push(format!(
+                "{} stored inventory snapshot(s) could not be read{newest}: their machine facts were not applied",
+                self.rows.len()
+            ));
+        }
+        if self.start_unread {
+            parts.push(
+                "no row read before the range decodes (at most the 16 newest are read), so the recompute started \
+                 without machine facts"
+                    .to_owned(),
+            );
+        }
+        if self.unread_from.is_some() {
+            parts.push(format!(
+                "more than {MAX_HISTORY} inventory snapshots are stored in the range: the machine facts of those after \
+                 the first {MAX_HISTORY} were not applied"
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// The facts of the inventory snapshots in effect over `[from, to)`, each snapshot mapped to its facts as the store
+/// decodes it, with the rows the read left out (BC-3329: they were dropped without a word).
+///
+/// BOUND (item 517): one decoded snapshot at a time (up to about 4.8 MB at the item limits), and the facts of at most
+/// `MAX_HISTORY` + 1, each at most about 54 KB (`MachineFacts::from_items`): 54 MB in all, with at most 1 016 rows
+/// left out. The snapshots of the range were all decoded and held before they were mapped: up to 4.8 GB.
+fn facts_of(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Facts, String> {
+    let (read, left) = view
+        .inventory_history_with_left_out(from, to, |s| {
+            (s.taken_at, MachineFacts::from_items(s.items()))
+        })
+        .map_err(ctx("inventory"))?;
+    let start_unread = read.before.is_none() && left.rows.iter().any(|(t, _)| *t < from);
+    Ok(Facts {
+        facts: read.before.map(|(_, facts)| facts).unwrap_or_default(),
+        snapshots: read.within,
+        left_out: FactsLeftOut {
+            rows: left.rows,
+            start_unread,
+            unread_from: left.unread_from,
+        },
+    })
 }
 
 /// Whether the stored reference clocks of the labels are read ([`read`], Explain) or not (the relabel, whose
@@ -320,7 +419,8 @@ pub struct InputStream {
 
 impl InputStream {
     /// Prepares the stream from `from`: the layout of the series stored over `[from, layout_to)`, the facts in
-    /// effect at `from` and the snapshots taken within `[from, facts_to)`.
+    /// effect at `from` and the snapshots taken within `[from, facts_to)`, with the rows their read left out
+    /// ([`facts_of`]).
     pub fn open(
         view: &StoreView,
         from: Timestamp,
@@ -398,18 +498,7 @@ impl InputStream {
             label_series("label.confidence"),
         );
         let version_labels = label_series("label.version");
-        let (before, within) = view
-            .inventory_history(from, facts_to)
-            .map_err(ctx("inventory"))?;
-        let facts = Facts {
-            facts: before
-                .map(|s| MachineFacts::from_items(s.items()))
-                .unwrap_or_default(),
-            snapshots: within
-                .iter()
-                .map(|s| (s.taken_at, MachineFacts::from_items(s.items())))
-                .collect(),
-        };
+        let facts = facts_of(view, from, facts_to)?;
         Ok((
             InputStream {
                 mapper: Mapper::new(layout.clone()),
@@ -645,6 +734,7 @@ pub fn read(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Stored, 
         labelled,
         not_read: stream.not_read,
         left_out: stream.left_out.unwrap_or_default(),
+        facts_left_out: facts.left_out,
     })
 }
 
@@ -761,3 +851,7 @@ fn explain_fed(
 #[cfg(test)]
 #[path = "recompute_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "recompute_facts_tests.rs"]
+mod facts_tests;

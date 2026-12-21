@@ -386,6 +386,40 @@ fn explain_names_a_stored_record_whose_label_block_does_not_decode_as_not_read()
     );
 }
 
+/// Item 517 (BC-3329): two inventory rows of the recomputed range do not decode (a version byte the build does not
+/// know, then an item count beyond the blob): a note under the header names them with the newer one's reason, where
+/// the recompute left them out without a word. The snapshot stored at T0 - 1 s, inside the range and before the
+/// refused rows, applies from T0 as it did online, so the explanation and the stored record still agree.
+#[test]
+fn explain_names_the_inventory_snapshots_it_could_not_read() {
+    let h = scenario("timeline-explain-inventory-refused");
+    let db = h.dir.join("perfy.db");
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+    for (s, data) in [(100, vec![0x09]), (120, vec![0x01, 0x05])] {
+        conn.execute(
+            "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+            (at(s).micros(), data),
+        )
+        .expect("row");
+    }
+    drop(conn);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    let notes: Vec<&str> = text.lines().filter(|l| l.starts_with("note: ")).collect();
+    assert_eq!(
+        (notes, text.contains("differs")),
+        (
+            vec![
+                "note: 2 stored inventory snapshot(s) could not be read (the newest: invalid data: inventory item \
+                 count beyond the blob): their machine facts were not applied"
+            ],
+            false
+        ),
+        "{text}"
+    );
+}
+
 #[test]
 fn explain_outside_the_stored_data_is_an_error() {
     let h = scenario("timeline-explain-none");

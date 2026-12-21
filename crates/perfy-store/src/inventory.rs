@@ -10,12 +10,13 @@
 //! refuses a longer one by its length, without reading it into memory ([`stored_data!`]), and holds one blob at a
 //! time; [`decode`] refuses a longer slice before reading it. Decoding a blob of `n` bytes allocates its key and value
 //! bytes (fewer than `n`) and a list of at most `n / 3` items, at most `inventory::MAX_ITEMS`. A history read keeps
-//! what its caller maps each snapshot to ([`history_with`]); [`history`] keeps the snapshots themselves, at most
-//! [`MAX_HISTORY`] + 1 of them.
+//! what its caller maps each snapshot to ([`history_with`], [`history_with_left_out`], [`history_newest_with`]),
+//! never the snapshots themselves (item 517: at most [`MAX_HISTORY`] + 1 of them, about 4.8 GB at the item limits).
 //!
 //! Refused rows (item 519, BC-3329): each read counts the rows it refuses and keeps the newest one's reason
-//! ([`LatestRead`], [`HistoryRead`], `last_names::LastNames`); [`refused_rows`] reads every row, as the check of keys
-//! new to the inventory does, for `perfy-collector doctor`.
+//! ([`LatestRead`], [`HistoryRead`], `last_names::LastNames`); [`history_with_left_out`] also gives each of them with
+//! its time ([`LeftOutRows`], item 517); [`refused_rows`] reads every row, as the check of keys new to the inventory
+//! does, for `perfy-collector doctor`.
 
 use crate::bytes::{DecodeError, Reader, Writer, varint_len};
 use crate::capped::{Refusals, RowsRefused, capped};
@@ -179,19 +180,6 @@ pub fn latest_read(conn: &Connection) -> rusqlite::Result<LatestRead> {
 /// Snapshots stored within `[from, to)` at most (a burst of device changes stores a few).
 pub const MAX_HISTORY: usize = 1000;
 
-/// The snapshots in effect over `[from, to)`: the last one taken before `from` and those taken within the
-/// range (by time, at most [`MAX_HISTORY`]); rows that do not decode are skipped. Every snapshot read is kept: at most
-/// [`MAX_HISTORY`] + 1, each of up to about 4.8 MB decoded at the item limits (4096 items of 96 + 1024 bytes); a
-/// caller that needs less of each maps them as they are decoded ([`history_with`]).
-pub fn history(
-    conn: &Connection,
-    from: Timestamp,
-    to: Timestamp,
-) -> rusqlite::Result<(Option<Snapshot>, Vec<Snapshot>)> {
-    let read = history_with(conn, from, to, |s| s)?;
-    Ok((read.before, read.within))
-}
-
 /// What [`history_with`] read, each snapshot already mapped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRead<T> {
@@ -210,12 +198,32 @@ pub struct HistoryRead<T> {
     pub reason: Option<DecodeError>,
 }
 
+/// A row a history read left out (item 517): when it was taken, and why it was refused (`None`: gone between the
+/// choice of the rows and the read of its blob).
+pub type LeftOutRow = (Timestamp, Option<DecodeError>);
+
+/// What [`history_with_left_out`] left out, row by row (item 517), for a caller that applies the snapshots of the range
+/// only up to a time it learns after the read: the relabel's replay steps the tail after its block only while
+/// something that began in the block is open, so it names only the rows taken before the last second it stepped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LeftOutRows {
+    /// Each row counted in [`HistoryRead::skipped`], by time and then id. Those before the range are newer than the
+    /// snapshot in effect at its start and among the 16 newest rows before it; those within it are among its first
+    /// [`MAX_HISTORY`] rows: at most 1 016 in all.
+    pub rows: Vec<LeftOutRow>,
+    /// When the read was cut ([`HistoryRead::truncated`]): the time of the first row within the range that it did not
+    /// read.
+    pub unread_from: Option<Timestamp>,
+}
+
 /// The rows a history read left out: those it refused, by time and id ([`Refusals`]), and those gone between the choice
 /// of the rows and the read of their blob, counted without a reason (nothing deletes an inventory snapshot, storage.md
-/// §10).
+/// §10); and each of them, by time and id, for [`LeftOutRows`] (at most the 16 rows before the range and the
+/// [`MAX_HISTORY`] within it that the read examines).
 struct LeftOut {
     refused: Refusals<(i64, i64)>,
     gone: u32,
+    rows: Vec<((i64, i64), Option<DecodeError>)>,
 }
 
 impl LeftOut {
@@ -223,35 +231,71 @@ impl LeftOut {
         LeftOut {
             refused: Refusals::new(),
             gone: 0,
+            rows: Vec::new(),
         }
     }
 
-    /// [`HistoryRead::skipped`] and [`HistoryRead::reason`].
-    fn into_parts(self) -> (u32, Option<DecodeError>) {
+    /// Counts the row of time and id `key`, refused for `why` (`None`: gone).
+    fn note(&mut self, key: (i64, i64), why: Option<DecodeError>) {
+        match &why {
+            Some(e) => self.refused.note(key, e.clone()),
+            None => self.gone = self.gone.saturating_add(1),
+        }
+        self.rows.push((key, why));
+    }
+
+    /// [`HistoryRead::skipped`], [`HistoryRead::reason`] and [`LeftOutRows::rows`].
+    fn into_parts(mut self) -> (u32, Option<DecodeError>, Vec<LeftOutRow>) {
         let (refused, reason) = self.refused.into_parts();
-        (refused.saturating_add(self.gone), reason)
+        // The rows before the range come newest first, those within it oldest first.
+        self.rows.sort_by_key(|(key, _)| *key);
+        let rows = self
+            .rows
+            .into_iter()
+            .map(|((ts, _), why)| (Timestamp::from_micros(ts), why))
+            .collect();
+        (refused.saturating_add(self.gone), reason, rows)
     }
 }
 
-/// [`history`] with each snapshot mapped by `f` as soon as it is decoded, so that one decoded snapshot is held at a
-/// time, and with what the read left out ([`HistoryRead::truncated`], [`HistoryRead::skipped`] and its reason).
+/// The snapshots in effect over `[from, to)`: the last one taken before `from` and those taken within the range (by
+/// time, at most [`MAX_HISTORY`]), each mapped by `f` as soon as it is decoded, so that one decoded snapshot is held
+/// at a time (each up to about 4.8 MB at the item limits: 4096 items of 96 + 1024 bytes); rows that do not decode are
+/// skipped, and the read says what it left out ([`HistoryRead::truncated`], [`HistoryRead::skipped`] and its reason).
 pub fn history_with<T>(
     conn: &Connection,
     from: Timestamp,
     to: Timestamp,
-    mut f: impl FnMut(Snapshot) -> T,
+    f: impl FnMut(Snapshot) -> T,
 ) -> rusqlite::Result<HistoryRead<T>> {
+    Ok(history_with_left_out(conn, from, to, f)?.0)
+}
+
+/// [`history_with`] with each row it left out and the time of the first row within the range that it did not read
+/// ([`LeftOutRows`], item 517).
+pub fn history_with_left_out<T>(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+    mut f: impl FnMut(Snapshot) -> T,
+) -> rusqlite::Result<(HistoryRead<T>, LeftOutRows)> {
     let mut left = LeftOut::new();
     let before = before_with(conn, from, &mut f, &mut left)?;
-    let (within, truncated) = within_with(conn, from, to, false, &mut f, &mut left)?;
-    let (skipped, reason) = left.into_parts();
-    Ok(HistoryRead {
-        before,
-        within,
-        truncated,
-        skipped,
-        reason,
-    })
+    let (within, unread) = within_with(conn, from, to, false, &mut f, &mut left)?;
+    let (skipped, reason, rows) = left.into_parts();
+    Ok((
+        HistoryRead {
+            before,
+            within,
+            truncated: unread.is_some(),
+            skipped,
+            reason,
+        },
+        LeftOutRows {
+            rows,
+            unread_from: unread.map(Timestamp::from_micros),
+        },
+    ))
 }
 
 /// [`history_with`] for a reader of the latest data (item 483, review R483-F3): with more than [`MAX_HISTORY`] rows
@@ -264,14 +308,15 @@ pub fn history_newest_with<T>(
     mut f: impl FnMut(Snapshot) -> T,
 ) -> rusqlite::Result<HistoryRead<T>> {
     let mut left = LeftOut::new();
-    let (mut within, truncated) = within_with(conn, from, to, true, &mut f, &mut left)?;
+    let (mut within, unread) = within_with(conn, from, to, true, &mut f, &mut left)?;
     within.reverse();
+    let truncated = unread.is_some();
     let before = if truncated {
         None
     } else {
         before_with(conn, from, &mut f, &mut left)?
     };
-    let (skipped, reason) = left.into_parts();
+    let (skipped, reason, _) = left.into_parts();
     Ok(HistoryRead {
         before,
         within,
@@ -334,11 +379,11 @@ fn chosen_mapped<T>(
     Ok(match chosen_snapshot(blob, (id, ts))? {
         Some(Ok(s)) => Some(f(s)),
         Some(Err(why)) => {
-            left.refused.note((ts, id), why);
+            left.note((ts, id), Some(why));
             None
         }
         None => {
-            left.gone = left.gone.saturating_add(1);
+            left.note((ts, id), None);
             None
         }
     })
@@ -363,8 +408,8 @@ fn before_with<T>(
 }
 
 /// The snapshots taken within `[from, to)`, at most [`MAX_HISTORY`] rows, the oldest first, or the newest first with
-/// `newest`, each mapped by `f` as it is decoded; rows that do not decode are counted in `left`. With whether more
-/// rows were stored than read.
+/// `newest`, each mapped by `f` as it is decoded; rows that do not decode are counted in `left`. With the time (µs) of
+/// the first row in that order that was not read, when more rows were stored than read.
 fn within_with<T>(
     conn: &Connection,
     from: Timestamp,
@@ -372,7 +417,7 @@ fn within_with<T>(
     newest: bool,
     f: &mut impl FnMut(Snapshot) -> T,
     left: &mut LeftOut,
-) -> rusqlite::Result<(Vec<T>, bool)> {
+) -> rusqlite::Result<(Vec<T>, Option<i64>)> {
     // One row more than the limit tells a full read from a read of exactly the limit.
     let limit = i64::try_from(MAX_HISTORY.saturating_add(1)).unwrap_or(i64::MAX);
     let sql = if newest {
@@ -381,13 +426,13 @@ fn within_with<T>(
         WITHIN_OLDEST_SQL
     };
     let rows = chosen(conn, sql, (from.micros(), to.micros(), limit))?;
-    let truncated = rows.len() > MAX_HISTORY;
+    let unread = rows.get(MAX_HISTORY).map(|(_, ts)| *ts);
     let mut blob = conn.prepare(BLOB_SQL)?;
     let mut within = Vec::new();
     for row in rows.into_iter().take(MAX_HISTORY) {
         within.extend(chosen_mapped(&mut blob, row, f, left)?);
     }
-    Ok((within, truncated))
+    Ok((within, unread))
 }
 
 /// Every row of the table, in id order, for [`each_row`].
@@ -1284,14 +1329,42 @@ pub(crate) mod tests {
         for (t, v) in [(10, "a"), (20, "b"), (30, "c"), (40, "d")] {
             record(&mut conn, &snap(t, &[("wsl.config", v)])).expect("record");
         }
-        let (before, within) =
-            history(&conn, Timestamp::from_secs(25), Timestamp::from_secs(40)).expect("history");
-        assert_eq!(before.map(|s| s.taken_at), Some(Timestamp::from_secs(20)));
-        let at: Vec<Timestamp> = within.iter().map(|s| s.taken_at).collect();
-        assert_eq!(at, [Timestamp::from_secs(30)], "the end is exclusive");
-        let (before, within) =
-            history(&conn, Timestamp::from_secs(0), Timestamp::from_secs(15)).expect("history");
-        assert!(before.is_none() && within.len() == 1);
+        let taken = |from: i64, to: i64| {
+            let read = history_with(
+                &conn,
+                Timestamp::from_secs(from),
+                Timestamp::from_secs(to),
+                |s| s.taken_at.micros() / 1_000_000,
+            )
+            .expect("history");
+            (read.before, read.within)
+        };
+        assert_eq!(
+            (taken(25, 40), taken(0, 15)),
+            ((Some(20), vec![30]), (None, vec![10])),
+            "the end is exclusive"
+        );
+    }
+
+    /// Item 517: a history read gives each snapshot to its caller as soon as it is decoded, before it decodes the next
+    /// one, so the caller holds one decoded snapshot at a time (a read that kept them held up to `MAX_HISTORY` + 1,
+    /// about 4.8 MB each at the item limits): the snapshot before the range, then each one within it.
+    #[test]
+    fn a_history_read_maps_each_snapshot_before_it_decodes_the_next() {
+        let dir = TestDir::new("store-inventory-history-one-at-a-time");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        for (t, v) in [(10, "a"), (20, "b"), (30, "c"), (40, "d"), (50, "e")] {
+            record(&mut conn, &snap(t, &[("wsl.config", v)])).expect("record");
+        }
+        DECODED.with(|d| d.set(0));
+        let read = history_with(
+            &conn,
+            Timestamp::from_secs(25),
+            Timestamp::from_secs(60),
+            |_| DECODED.with(std::cell::Cell::get),
+        )
+        .expect("history");
+        assert_eq!((read.before, read.within), (Some(1), vec![2, 3, 4]));
     }
 
     /// Stores raw rows of the inventory table: `(seconds, value)`, a snapshot of `wsl.config` = `value`, or a row
@@ -2016,6 +2089,48 @@ pub(crate) mod tests {
                 (Some(10), vec![20, 30], 2, Some(version.clone())),
                 (Some(10), vec![20, 30], 2, Some(version)),
                 (Some(10), vec![20], 1, Some(TOO_LONG)),
+            ]
+        );
+    }
+
+    /// Item 517: the read with the rows it left out gives each row counted in `skipped` with its time and reason, by
+    /// time whatever order it met them in (the row over the cap before the range, then the one within it that does
+    /// not decode), and, for a read cut at `MAX_HISTORY` rows of its range, the time of the first row it did not read.
+    #[test]
+    fn a_history_read_gives_each_row_it_left_out_and_the_first_row_it_did_not_read() {
+        let dir = TestDir::new("store-inventory-history-left-out");
+        let conn = refused_store(&dir);
+        let cut_dir = TestDir::new("store-inventory-history-left-out-cut");
+        let many = open(&cut_dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let n = i64::try_from(MAX_HISTORY).expect("limit");
+        raw_rows(
+            &many,
+            (1..=n + 1).map(|t| (t, (t != 2).then(|| t.to_string()))),
+        );
+        let s = Timestamp::from_secs;
+        let left_out = |conn: &Connection, from: i64, to: i64| {
+            let (read, left) =
+                history_with_left_out(conn, s(from), s(to), |_| ()).expect("history");
+            (read.skipped, left)
+        };
+        let version = DecodeError::Invalid("inventory snapshot version");
+        assert_eq!(
+            [left_out(&conn, 17, 40), left_out(&many, 1, n + 2)],
+            [
+                (
+                    2,
+                    LeftOutRows {
+                        rows: vec![(s(15), Some(TOO_LONG)), (s(25), Some(version.clone()))],
+                        unread_from: None
+                    }
+                ),
+                (
+                    1,
+                    LeftOutRows {
+                        rows: vec![(s(2), Some(version))],
+                        unread_from: Some(s(n + 1))
+                    }
+                ),
             ]
         );
     }

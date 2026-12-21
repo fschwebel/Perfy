@@ -1025,6 +1025,144 @@ fn every_listed_displays_facts_are_read_by_index() {
     assert_eq!(listed_displays("99"), Some(MAX_DISPLAYS));
 }
 
+/// Items sorted by key, as a snapshot holds them.
+fn sorted_items(pairs: impl IntoIterator<Item = (String, String)>) -> Vec<Item> {
+    let mut items: Vec<Item> = pairs
+        .into_iter()
+        .map(|(k, v)| Item::new(&k, &v).expect("item"))
+        .collect();
+    items.sort_by(|a, b| a.key.cmp(&b.key));
+    items
+}
+
+/// The items of `gpus` GPUs, `disks` disks and `groups` core groups, whose device ids, disk models and processor name
+/// have `device`, `model` and `name` bytes.
+fn device_items(
+    (gpus, disks, groups): (u32, u32, u32),
+    (device, model, name): (usize, usize, usize),
+) -> Vec<Item> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for n in 0..gpus {
+        let id = format!("10DE:{:04X}", n % 0x1_0000);
+        pairs.push((format!("gpu.{n}.device"), format!("{id:0<device$}")));
+        pairs.push((format!("gpu.{n}.kind"), "discrete".to_owned()));
+    }
+    for n in 0..disks {
+        pairs.push((format!("disk.{n}.model"), format!("{n:x<model$}")));
+        pairs.push((format!("disk.{n}.class"), "nvme".to_owned()));
+    }
+    for c in 0..groups {
+        pairs.push((format!("cpu.pkg0.ccd{c}.l3_bytes"), "33554432".to_owned()));
+        pairs.push((format!("cpu.pkg0.ccd{c}.kind"), "ccd".to_owned()));
+    }
+    pairs.push(("cpu.name".to_owned(), "n".repeat(name)));
+    sorted_items(pairs)
+}
+
+/// The counts of a [`MachineFacts`]' lists: GPUs, disks, groups with an L3 size, groups with a kind.
+type Counts = (usize, usize, usize, usize);
+
+/// The lengths in bytes of the longest device id, disk model and processor name of a [`MachineFacts`].
+type Longest = (usize, usize, usize);
+
+/// The counts and the longest texts of `facts`.
+fn extent(facts: &MachineFacts) -> (Counts, Longest) {
+    (
+        (
+            facts.gpus.len(),
+            facts.disks.len(),
+            facts.ccd_l3.len(),
+            facts.ccd_groups.len(),
+        ),
+        (
+            facts.gpus.iter().map(|g| g.device.len()).max().unwrap_or(0),
+            facts.disks.iter().map(|d| d.model.len()).max().unwrap_or(0),
+            facts.cpu_name.as_ref().map_or(0, String::len),
+        ),
+    )
+}
+
+/// Item 517: up to their caps, the facts keep every device the collector lists (64 GPUs, 64 disks, 64 core groups)
+/// and every text whole (a 16-byte device id, a 513-byte disk model, a processor name of the item's 1 024 bytes).
+#[test]
+fn the_facts_keep_every_device_and_text_up_to_their_caps() {
+    let facts = MachineFacts::from_items(&device_items(
+        (MAX_GPU_FACTS, MAX_DISK_FACTS, MAX_GROUP_FACTS as u32),
+        (
+            MAX_GPU_DEVICE,
+            MAX_DISK_MODEL,
+            perfy_model::inventory::MAX_VALUE,
+        ),
+    ));
+    assert_eq!(
+        extent(&facts),
+        (
+            (64, 64, 64, 64),
+            (16, 513, perfy_model::inventory::MAX_VALUE)
+        )
+    );
+}
+
+/// Item 517: a snapshot at the item limits lists more GPUs, disks and core groups than the collector does, with texts
+/// of the item's 1 024 bytes: the facts keep the GPUs and disks below index 64, the first 64 core groups of each list
+/// and the texts cut to their caps, where they kept every device with its text whole.
+#[test]
+fn the_facts_of_a_snapshot_at_the_item_limits_keep_the_caps() {
+    let max = perfy_model::inventory::MAX_VALUE;
+    let snapshot = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(0),
+        device_items((900, 700, 400), (max, max, max)),
+    )
+    .expect("4 001 items, within the snapshot's limits");
+    assert_eq!(
+        extent(&MachineFacts::from_items(snapshot.items())),
+        ((64, 64, 64, 64), (16, 513, max))
+    );
+}
+
+/// Item 517: a text over its cap is cut at a character boundary, never inside a character: a device id with two-byte
+/// characters from byte 9 keeps 15 of its bytes, a disk model with a three-byte character over byte 513 keeps 511.
+#[test]
+fn texts_over_their_cap_are_cut_at_a_character_boundary() {
+    let device = format!("10de:2684{}", "é".repeat(5));
+    let model = format!("{}€ end", "m".repeat(511));
+    let facts = MachineFacts::from_items(&sorted_items([
+        ("gpu.0.device".to_owned(), device),
+        ("disk.0.model".to_owned(), model),
+        ("disk.0.class".to_owned(), "ssd".to_owned()),
+    ]));
+    assert_eq!(
+        (
+            facts.gpus.first().map(|g| g.device.as_str()),
+            facts.disks.first().map(|d| d.model.as_str())
+        ),
+        (Some("10DE:2684ééé"), Some("m".repeat(511).as_str()))
+    );
+}
+
+/// Item 517: a device id longer than `VVVV:DDDD` matches no GPU, cut or not (a cut one keeps at least 13 bytes): the
+/// GPU of the entity key gets no fact (discrete, the default) from it, and the fact of the exact id (integrated).
+#[test]
+fn a_device_id_cut_at_its_cap_matches_no_gpu() {
+    let gpu = EntityKey::gpu(r"PCI\VEN_10DE&DEV_2684&SUBSYS_16F110DE&REV_A1\4&1a2b3c4d&0&0008")
+        .expect("a GPU");
+    let l = layout(&[key("gpu.util", gpu)]);
+    let kind = |device: &str| {
+        let facts = MachineFacts::from_items(&sorted_items([
+            ("gpu.0.device".to_owned(), device.to_owned()),
+            ("gpu.0.kind".to_owned(), "integrated".to_owned()),
+        ]));
+        l.inventory(&facts).gpus.first().map(|g| g.kind)
+    };
+    assert_eq!(
+        (
+            kind(&format!("10DE:2684{}", "0".repeat(40))),
+            kind("10DE:2684")
+        ),
+        (Some(GpuKind::Discrete), Some(GpuKind::Integrated))
+    );
+}
+
 /// Item 482: `session.display.index` gives the second's display as a whole index from 0 to 15; a sample without a
 /// value (STALE) and any other stored value (AGENTS.md section 15: a fraction, a negative or larger number, NaN,
 /// infinite) give none.

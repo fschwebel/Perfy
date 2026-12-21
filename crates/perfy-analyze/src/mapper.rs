@@ -905,6 +905,40 @@ pub fn listed_displays(count: &str) -> Option<usize> {
         .map(|n| n.min(MAX_DISPLAYS))
 }
 
+/// The GPUs whose facts [`MachineFacts::from_items`] reads (item 517): `gpu.0` to `gpu.63`. The collector lists at
+/// most 64 adapters, numbered from 0 (`perfy_win::d3dkmt` enumerates at most 64;
+/// `perfy_collect::inventory::gpu_facts`).
+pub const MAX_GPU_FACTS: u32 = 64;
+
+/// The disks whose facts [`MachineFacts::from_items`] reads (item 517): `disk.0` to `disk.63`. The collector probes
+/// `\\.\PhysicalDrive0` to `63` (`perfy_collect::providers::disk::MAX_DISK_NUMBER`) and lists each disk once,
+/// numbered from 0.
+pub const MAX_DISK_FACTS: u32 = 64;
+
+/// The core groups whose L3 size, and whose kind and EfficiencyClass, [`MachineFacts::from_items`] reads, each the
+/// first ones in key order (item 517). The collector lists one group per L3 cache of a package and per E-core
+/// cluster of a hybrid one (`perfy_collect::providers::cpu`, cpu-support.md §5.2). On the largest processors of 2026 a
+/// package holds at most 16 CCDs of one or two L3 caches each, and such processors are built for two packages at most:
+/// 64 groups (an estimate from the vendors' specifications; a group beyond it is classified without its facts).
+pub const MAX_GROUP_FACTS: usize = 64;
+
+/// The longest `gpu.N.device` that [`MachineFacts::from_items`] keeps, in bytes (item 517). The collector writes
+/// `VVVV:DDDD` (9 bytes), the only form a GPU's entity key gives ([`gpu_device`]): a longer value matches no GPU, and
+/// cut at a character boundary it keeps at least 13 bytes, so it still matches none.
+pub const MAX_GPU_DEVICE: usize = 16;
+
+/// The longest `disk.N.model` that [`MachineFacts::from_items`] keeps, in bytes (item 517): the collector writes the
+/// vendor id and the product id of the disk's device descriptor with a space between them
+/// (`perfy_collect::providers::disk::model_name`), two ASCII texts that it reads through at most 256 bytes each
+/// (`perfy_win::storage::parse_device_descriptor`). A longer model comes only from bytes that are not ASCII.
+pub const MAX_DISK_MODEL: usize = 513;
+
+/// `text` cut to at most `max` bytes, at a character boundary.
+fn cut(text: &str, max: usize) -> &str {
+    text.get(..text.floor_char_boundary(max))
+        .unwrap_or_default()
+}
+
 /// Machine facts of the inventory snapshot (sensors.md §12) that the classifier needs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MachineFacts {
@@ -1021,6 +1055,18 @@ impl MachineFacts {
     /// `disk.N.class` (`nvme`, `ssd`, `hdd`), `display.count` (decimal), `display.N.mode` (`<w>x<h> <rate> Hz`),
     /// `display.N.vrr`, `cpu.pkgP.ccdC.l3_bytes` (decimal), `cpu.vendor`, `cpu.name` and `cpu.pkgP.ccdC.kind` and
     /// `.efficiency_class` (cpu-support.md §5.2). Unknown or malformed values are left out.
+    ///
+    /// BOUND (item 517): the facts of the devices the collector lists and no more, so that a replay that holds the
+    /// facts of up to 1 001 snapshots (`recompute::InputStream::open`) holds no more than they take: the GPUs below
+    /// [`MAX_GPU_FACTS`], the disks below [`MAX_DISK_FACTS`] and the first [`MAX_GROUP_FACTS`] core groups of each
+    /// list, a device cut to [`MAX_GPU_DEVICE`] bytes and a disk model to [`MAX_DISK_MODEL`] bytes, each at a character
+    /// boundary. The displays are at most [`MAX_DISPLAYS`], and `cpu.name` is kept whole: SMBIOS sets no length to the
+    /// processor version string, and the item's own cap of 1 024 bytes (`perfy_model::inventory::MAX_VALUE`) holds one
+    /// per snapshot. The facts of a snapshot at these caps take about 54 KB; those of a snapshot at the item limits
+    /// took up to 4.6 MB (4 096 GPUs of 1 024-byte device ids). Measured on 2026-12-21 (test profile, six runs):
+    /// 1 001 of them 54.0 to 54.2 MB of private bytes, a test bound of 60 MB that a raised cap exceeds (85.0 MB with
+    /// 256 core groups; perfy-collector
+    /// `recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`).
     pub fn from_items(items: &[Item]) -> MachineFacts {
         let mut gpus: BTreeMap<u32, GpuFact> = BTreeMap::new();
         let mut disks: BTreeMap<u32, (Option<String>, Option<DiskClass>)> = BTreeMap::new();
@@ -1037,7 +1083,9 @@ impl MachineFacts {
             let v = item.value.as_str();
             match parts.as_slice() {
                 ["gpu", n, name] => {
-                    let Ok(n) = n.parse::<u32>() else { continue };
+                    let Some(n) = n.parse::<u32>().ok().filter(|n| *n < MAX_GPU_FACTS) else {
+                        continue;
+                    };
                     let g = gpus.entry(n).or_insert_with(|| GpuFact {
                         device: String::new(),
                         kind: None,
@@ -1045,7 +1093,7 @@ impl MachineFacts {
                         hags: None,
                     });
                     match *name {
-                        "device" => g.device = v.to_ascii_uppercase(),
+                        "device" => g.device = cut(v, MAX_GPU_DEVICE).to_ascii_uppercase(),
                         "kind" => {
                             g.kind = match v {
                                 "discrete" => Some(GpuKind::Discrete),
@@ -1065,10 +1113,12 @@ impl MachineFacts {
                     }
                 }
                 ["disk", n, name] => {
-                    let Ok(n) = n.parse::<u32>() else { continue };
+                    let Some(n) = n.parse::<u32>().ok().filter(|n| *n < MAX_DISK_FACTS) else {
+                        continue;
+                    };
                     let d = disks.entry(n).or_default();
                     match *name {
-                        "model" => d.0 = Some(v.to_owned()),
+                        "model" => d.0 = Some(cut(v, MAX_DISK_MODEL).to_owned()),
                         "class" => {
                             d.1 = match v {
                                 "nvme" | "ssd" => Some(DiskClass::Nvme),
@@ -1098,7 +1148,10 @@ impl MachineFacts {
                     else {
                         continue;
                     };
-                    if bytes > 0 && !ccd_l3.iter().any(|(e, _)| *e == entity) {
+                    if bytes > 0
+                        && ccd_l3.len() < MAX_GROUP_FACTS
+                        && !ccd_l3.iter().any(|(e, _)| *e == entity)
+                    {
                         ccd_l3.push((entity, bytes));
                     }
                 }
@@ -1106,6 +1159,9 @@ impl MachineFacts {
                     let Some(entity) = group_entity(pkg, ccd) else {
                         continue;
                     };
+                    if ccd_groups.len() >= MAX_GROUP_FACTS && !ccd_groups.contains_key(&entity) {
+                        continue;
+                    }
                     let g = ccd_groups.entry(entity).or_insert((None, None));
                     if *name == "kind" {
                         g.0 = g.0.or(GroupKind::parse(v));
@@ -1120,6 +1176,7 @@ impl MachineFacts {
                         _ => None,
                     }
                 }
+                // Whole: one value per snapshot, at most the item's 1 024 bytes (item 517).
                 ["cpu", "name"] => cpu_name = Some(v.to_owned()),
                 _ => {}
             }

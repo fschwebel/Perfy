@@ -162,7 +162,11 @@ out.
   `gpu.N.device` against the `VEN_` and `DEV_` fields of the GPU's entity key; `disk.N.class`, matched by
   `disk.N.model` against the model part of the disk's entity key; `display.count` and each listed display's
   `display.N.mode`, the EDID preferred timing, which the CAPPED tests read only in a second without the agent's
-  refresh rate, and `display.N.vrr`, by index, item 482). A snapshot applies
+  refresh rate, and `display.N.vrr`, by index, item 482). The facts are those of the devices the collector lists
+  (item 517, `MachineFacts::from_items`): the GPUs and disks below index 64 and the first 64 core groups, with a
+  device id cut at a character boundary to 16 bytes (the collector writes 9) and a disk model to 513 (the longest it
+  writes from the descriptor's ASCII fields), so that a replay that holds the facts of up to 1 001 snapshots holds at
+  most about 54 KB of each. A snapshot applies
   from the first whole second after it was taken, and only when the inventory it gives differs from the
   inventory in use; the new inventory restarts the classifier's state, as a gap does. The offline recompute
   applies the stored snapshots by the same rule (`perfy_analyze::engine::LabelEngine`). A compute-only adapter
@@ -879,6 +883,22 @@ before it runs as a service (AGENTS.md §6).
     seconds from the other inputs, so their labels can differ from the online ones (measured on 2026-12-20 on
     F10d's 04:00 block: an undecodable `frame.time.p50` chunk changed the state of all 1397 s, undecodable
     `cpu.busy` chunks their confidence).
+  - An inventory snapshot that the replay's read refuses (a blob over its size cap, one that does not decode, a value
+    that is no blob) is not applied, and neither are those past the 1 000 rows of the range that one read returns: the
+    facts in effect before them stay, so the labels of the seconds after them can differ from the online ones (item
+    517, BC-3329; `recompute::FactsLeftOut`). At a range's start those are the facts of the newest snapshot before it
+    that decodes among the 16 newest rows before it (`inventory::HistoryRead::before`); when none of them decodes, the
+    replay starts without machine facts (every GPU discrete with no dedicated memory, a disk's class unknown unless it
+    has an NVMe health series, no V-Cache CCD, no TjMax). A block counts the rows left out that its replay stepped
+    past (taken before the last second it stepped, `FactsLeftOut::stepped_until`): its read of the facts reaches 24 h
+    past the block, its replay only as far as what began in the block stays open. A refused row therefore counts for
+    the blocks whose replays stepped past it, and for every later block while it is the newest row before their
+    ranges, until a snapshot that decodes is stored after it. The worker logs the first three blocks of a pass
+    relabelled so ("block <start> relabelled: 1 stored inventory snapshot(s) could not be read (the newest:
+    <reason>): their machine facts were not applied", followed by "no row read before the range decodes (at most the
+    16 newest are read), so the recompute started without machine facts" in that case) and counts them all in the
+    pass's totals ("N block(s) replayed without all of their inventory snapshots"), where the replay left such rows
+    out without a word.
 - **What is rewritten**, in one transaction on the writer thread (`Writer::relabel_block`), in the label group only
   (pinned to id 10, `relabel::LABEL_GROUP_ID`; a rewrite of another group, of a series whose metric does not start
   with `label.`, or whose labels were read from another series than `label.version` is refused; label metrics in
@@ -942,9 +962,10 @@ before it runs as a service (AGENTS.md §6).
   the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it also says
   "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
   failing (N3R-F05, N3R-F19; the only part from the worker's state). The service log records the start and end of
-  each pass (blocks, seconds relabelled and kept, failed and stale blocks, seconds replayed, busy time, commit
-  time). At the end of a pass the Advice worker is told that its inputs changed (ADVICE-BG trigger; item 254: the
-  evaluation runs while a client asks for the advice, else at the next request). Its cost is the
+  each pass (blocks, seconds relabelled and kept, failed and stale blocks, blocks replayed without all of their
+  inventory snapshots, seconds replayed, busy time, commit time). At the end of a pass the Advice worker is told that
+  its inputs changed (ADVICE-BG trigger; item 254: the evaluation runs while a client asks for the advice, else at
+  the next request). Its cost is the
   self-cost series `self.relabel.busy` (sensors.md §14, part of `self.cpu.time`): while it runs, the Sensors
   own-cost card and doctor's self-cost line say how much of the collector's CPU time it takes (N3R-F09). A row on
   the Perfy health card needs a new pipe message (protocol 7); not built.
@@ -1068,7 +1089,15 @@ before it runs as a service (AGENTS.md §6).
   store does not hold stays "no stored data", also between two seconds that were not read (`Stored::not_read_at`).
   When the recomputed range holds such seconds, a line under the header names them ("not read: N s from ... to ...,
   which the recompute skips as a gap: ...") and the classifier steps over them as over a
-  gap. The stored record is read from the label series of the fields the line prints (the state, the roles, the
+  gap. The recompute reads the inventory snapshots of its range one at a time, each mapped to its machine facts as it
+  is decoded (item 517, `recompute::facts_of`), and applies the facts of those it read: a row that its read refuses (a
+  blob over its size cap, one that does not decode, a value that is no blob; within the range, or before it and newer
+  than the snapshot in effect at its start) and the rows past the 1 000 that one read returns are named by a note
+  under the header (BC-3329), where they were left out without a word: "note: 2 stored inventory snapshot(s) could
+  not be read (the newest: <reason>): their machine facts were not applied". When none of the 16 newest rows before
+  the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are read),
+  so the recompute started without machine facts" (§11.3). The stored record is read from the label
+  series of the fields the line prints (the state, the roles, the
   workload, the confidence, the tags and the version; item 514, BC-3321). A stored record whose block of one of them
   does not decode (a sealed chunk of the series, or the group's ticks) is unknown (item 514, BC-977): Explain prints
   "stored record: not read (<series>: the block of <start> does not decode (<reason>))", where it printed a record
@@ -1212,7 +1241,17 @@ Verification:
   did not add up in either coincident evaluation. If they did, the 7-day figures would reach about 102 MiB (67.4
   plus 35); the Advice peak of a 30-day window is not measured here. The pass's CPU was 32.7 s over 660 s
   (49.5 ms/s). Since these runs the two take turns (§11.3, Pacing: `read_turns`): the relabel does not read while an
-  evaluation runs, so a pass and an evaluation no longer read together, and their peaks cannot add up.
+  evaluation runs, so a pass and an evaluation no longer read together, and the peaks of their reads cannot add up.
+  What a block's plan holds between its reads stays allocated while an evaluation runs (N3R-F20, TM-93): the
+  per-slice state, a few MiB (estimated); the decoded blocks it keeps from one slice to the next (§11.3 Replay, item
+  260, after the runs above), at most 32 MiB (`relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and 25.3 MiB over a
+  compacted day of 200 series, measured); and the machine facts of the replay's range (item 517), at most those of
+  1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB) measured at the caps of `MachineFacts::from_items`
+  (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`, test profile, six
+  runs on 2026-12-21). Added to the 7-day evaluation's 67.4 MiB (estimated by adding the figures, not measured):
+  about 93 MiB with the kept blocks of a compacted day of 200 series, 2 MiB below DEC-81's 95.4 MiB before the
+  per-slice state; about 119 MiB with the facts of a store written to their caps (write access to `data\`, TM-91),
+  and about 151 MiB with both at their bounds, above it.
 - Acceptance (V4, M10): scenarios S1-S7 are recorded by scripts that write the UTC window and expected labels; the
   exported trace is scored offline. Run A calibrates the [P] thresholds; run B must match within ±10 points and then
   becomes a regression trace. Expected: S1 idle → IDLE ≥ 90 %; S2 `cargo build --release -j32` → CPU_ALL ≥ 60 % of

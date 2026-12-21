@@ -586,13 +586,24 @@ impl Rig {
         live: Arc<LiveLoad>,
         on_battery: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Worker {
+        self.worker_logging(committer, live, on_battery, crate::logging::null())
+    }
+
+    /// [`Rig::worker_with`] that logs to `log`.
+    fn worker_logging(
+        &self,
+        committer: Arc<dyn Committer>,
+        live: Arc<LiveLoad>,
+        on_battery: Arc<dyn Fn() -> bool + Send + Sync>,
+        log: Arc<perfy_model::log::Logger>,
+    ) -> Worker {
         Worker::spawn(Options {
             db: self.db.clone(),
             sender: committer,
             config: Arc::new(ClassifierConfig::default),
             live,
             on_battery,
-            log: crate::logging::null(),
+            log,
             budget: Budget {
                 ms_per_s: 1000,
                 step_ms: 1,
@@ -963,6 +974,113 @@ fn a_block_whose_ticks_row_exceeds_its_cap_is_skipped_at_once_and_the_pass_ends(
         ),
         (true, (1, 0, 1), 1, vec![first], Some((0, ticks))),
         "{status:?}"
+    );
+}
+
+/// Stores a raw inventory row `data` taken at `secs` after T0 in `db`.
+fn inventory_row(db: &Path, secs: i64, data: &[u8]) {
+    let conn = perfy_store::db::open(db, perfy_store::db::Access::ReadWrite).expect("open");
+    conn.execute(
+        "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+        (Timestamp::from_secs(T0 + secs).micros(), data),
+    )
+    .expect("row");
+}
+
+/// Runs a worker on `rig` until its pass ends, logging at the Info level: whether it ended, its status and the lines
+/// it logged.
+fn logged_pass(rig: &mut Rig) -> (bool, Status, Vec<String>) {
+    let memory = perfy_model::log::Memory::default();
+    let log = crate::logging::null();
+    log.set_level(perfy_model::log::Level::Info);
+    log.add_target(
+        Box::new(memory.clone()),
+        perfy_model::log::Level::Info,
+        false,
+    );
+    let mut worker = rig.worker_logging(
+        Arc::new(rig.sender()),
+        Arc::new(LiveLoad::default()),
+        Arc::new(|| false),
+        log,
+    );
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    (ended, status, memory.lines())
+}
+
+/// Item 517 (BC-3329, 517-correctness-1): an inventory row that does not decode at 03:50, within the replays of both
+/// blocks, and one at 06:00 for another reason, after the last second both replays step (04:23) and within the 24 h
+/// that their reads of the facts reach. Each block is relabelled from the facts of the snapshot before the 03:50 row,
+/// and the worker logs each with that row alone and its reason, and counts both in the pass's totals, where the replay
+/// left the rows out without a word. The 06:00 row changed nothing that either replay stepped: counted over the read's
+/// whole range, each block named 2 rows with the 06:00 row's reason.
+#[test]
+fn a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted() {
+    let mut rig = Rig::damaged("relabel-facts-left-out", |db| {
+        inventory_row(db, 4 * 3600 - 600, &[0x09]);
+        inventory_row(db, 6 * 3600, &[0x01, 0x05]);
+    });
+    let (ended, status, lines) = logged_pass(&mut rig);
+    let left_out = |block: &str| {
+        let line = format!(
+            "block {block} relabelled: 1 stored inventory snapshot(s) could not be read (the newest: invalid data: \
+             inventory snapshot version): their machine facts were not applied"
+        );
+        lines.iter().filter(|l| l.ends_with(&line)).count()
+    };
+    assert_eq!(
+        (
+            ended,
+            (status.totals.blocks, status.totals.facts_left_out),
+            left_out("2026-10-04T04:00:00Z"),
+            left_out("2026-10-04T00:00:00Z"),
+            lines
+                .iter()
+                .any(|l| l.contains("2 block(s) replayed without all of their inventory snapshots")),
+        ),
+        (true, (2, 2), 1, 1, true),
+        "{status:?}\n{lines:#?}"
+    );
+}
+
+/// Item 517 (517-tests-3): a minute of an idle desktop in each of four 4 h blocks from 04:00, and an inventory row that
+/// does not decode at 01:00, newer than the snapshot stored before the start and older than every replay's range: it
+/// is the snapshot in effect at the start of every block, so each block is replayed without it. The pass's totals
+/// count the four blocks, and the worker logs only the first three of the pass ([`LOG_LIMIT`]), not one line per
+/// block of a store whose every later block counts the row.
+#[test]
+fn only_the_first_blocks_of_a_pass_replayed_without_an_inventory_snapshot_are_logged() {
+    let inputs: Vec<_> = [4, 8, 12, 16]
+        .into_iter()
+        .flat_map(|h| {
+            crate::relabel::tests::f10d(h * 3600 + 600)
+                .into_iter()
+                .take(60)
+        })
+        .collect();
+    let h = live("relabel-facts-log-limit-live", &inputs, false);
+    let dir = TestDir::new("relabel-facts-log-limit");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    assert_eq!(pending_starts(&db).len(), 4);
+    inventory_row(&db, 3600, &[0x09]);
+    let mut rig = Rig::open(dir, db);
+    let (ended, status, lines) = logged_pass(&mut rig);
+    let logged = lines
+        .iter()
+        .filter(|l| l.contains(" relabelled: 1 stored inventory snapshot(s) could not be read"))
+        .count();
+    assert_eq!(
+        (
+            ended,
+            (status.totals.blocks, status.totals.facts_left_out),
+            logged
+        ),
+        (true, (4, 4), 3),
+        "{status:?}\n{lines:#?}"
     );
 }
 

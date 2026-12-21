@@ -365,23 +365,9 @@ impl StoreView {
         Ok(crate::last_names::last_names(&self.conn, latest, deadline)?)
     }
 
-    /// The inventory snapshots in effect over `[from, to)` ([`crate::inventory::history`]).
-    pub fn inventory_history(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> Result<
-        (
-            Option<perfy_model::inventory::Snapshot>,
-            Vec<perfy_model::inventory::Snapshot>,
-        ),
-        ViewError,
-    > {
-        Ok(crate::inventory::history(&self.conn, from, to)?)
-    }
-
-    /// [`StoreView::inventory_history`] with each snapshot mapped by `f` as it is decoded, and what the read left out
-    /// ([`crate::inventory::history_with`]).
+    /// The inventory snapshots in effect over `[from, to)`, each mapped by `f` as it is decoded, and what the read left
+    /// out ([`crate::inventory::history_with`]). No read keeps the decoded snapshots of a range (item 517: up to
+    /// 1 001 of about 4.8 MB each at the item limits); a caller keeps what it maps them to.
     pub fn inventory_history_with<T>(
         &self,
         from: Timestamp,
@@ -389,6 +375,25 @@ impl StoreView {
         f: impl FnMut(perfy_model::inventory::Snapshot) -> T,
     ) -> Result<crate::inventory::HistoryRead<T>, ViewError> {
         Ok(crate::inventory::history_with(&self.conn, from, to, f)?)
+    }
+
+    /// [`StoreView::inventory_history_with`] with each row the read left out, by time, and the time of the first row
+    /// within the range that it did not read ([`crate::inventory::history_with_left_out`], item 517).
+    pub fn inventory_history_with_left_out<T>(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        f: impl FnMut(perfy_model::inventory::Snapshot) -> T,
+    ) -> Result<
+        (
+            crate::inventory::HistoryRead<T>,
+            crate::inventory::LeftOutRows,
+        ),
+        ViewError,
+    > {
+        Ok(crate::inventory::history_with_left_out(
+            &self.conn, from, to, f,
+        )?)
     }
 
     /// [`StoreView::inventory_history_with`] that keeps the newest rows of a range with more than

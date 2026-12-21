@@ -444,6 +444,11 @@ Written by the collector (track A) in each inventory snapshot; read by the class
 
 A missing `kind` (snapshots written before this change) is read as `ccd` on AMD and `cores` otherwise.
 
+The classifier reads the `l3_bytes`, `kind` and `efficiency_class` facts of the first 64 groups in key order
+(`perfy_analyze::mapper::MAX_GROUP_FACTS`, item 517): a package of the largest processors of 2026 holds at most 16
+CCDs of one or two L3 caches each, on two packages at most (an estimate from the vendors' specifications). A group
+beyond them is classified without its facts.
+
 ### 5.3 Labels per family (window, Explain, reports)
 
 | Family | Group label | Core label | Logical-processor hover |

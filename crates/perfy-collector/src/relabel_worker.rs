@@ -534,6 +534,9 @@ pub struct Totals {
     pub refused: u64,
     /// Days whose stored rollups were kept (a sealed row of the day does not decode or is in quarantine, N3R-F18).
     pub rollups_kept: u64,
+    /// Blocks rewritten from a replay that stepped past inventory snapshots its read left out (item 517, BC-3329):
+    /// refused rows, or more rows in its range than one read returns. The first [`LOG_LIMIT`] of a pass are logged.
+    pub facts_left_out: u64,
     /// Seconds the replays stepped (warm-ups and tails included).
     pub replayed: u64,
     /// Busy time of the planner.
@@ -1171,6 +1174,11 @@ fn commit(
                     ),
                 );
             }
+            // Item 517 (BC-3329): the replay stepped past inventory snapshots its read of the facts left out; the first
+            // blocks of the pass say how many and why (a refused row counts for each block whose replay stepped past
+            // it, and for the later ones while it is the newest row before their ranges), the totals count all.
+            let left_out = stats.facts_left_out.text();
+            let mut earlier = 0u64;
             set_status(status, |s| {
                 s.totals.blocks += 1;
                 s.totals.relabelled += stats.relabelled;
@@ -1178,7 +1186,19 @@ fn commit(
                 s.totals.kept += stats.kept;
                 s.totals.replayed += stats.replayed;
                 s.totals.rollups_kept += u64::from(first);
+                if left_out.is_some() {
+                    earlier = s.totals.facts_left_out;
+                    s.totals.facts_left_out += 1;
+                }
             });
+            if let Some(text) = left_out
+                && earlier < u64::from(LOG_LIMIT)
+            {
+                o.log.warn(
+                    "relabel",
+                    &format!("block {} relabelled: {text}", crate::format::utc(start)),
+                );
+            }
             Ok(true)
         }
         Applied::Stale => {
@@ -1205,8 +1225,9 @@ pub fn totals_text(version: u32, totals: &Totals) -> String {
     format!(
         "relabel to classifier version {version}: {} block(s), {} s relabelled ({} s now without a label), {} s kept (no \
          stored measurements, or a process block that does not decode), \
-         {} block(s) failed, {} transient error(s), {} rewrite(s) refused, {} day(s) kept their rollups, {} changed \
-         meanwhile, {} waiting for a seal; {} s replayed in {:.1} s busy; commits {:.1} s, the longest {} ms",
+         {} block(s) failed, {} transient error(s), {} rewrite(s) refused, {} day(s) kept their rollups, {} block(s) \
+         replayed without all of their inventory snapshots, {} changed meanwhile, {} waiting for a seal; {} s replayed \
+         in {:.1} s busy; commits {:.1} s, the longest {} ms",
         totals.blocks,
         totals.relabelled,
         totals.unlabelled,
@@ -1215,6 +1236,7 @@ pub fn totals_text(version: u32, totals: &Totals) -> String {
         totals.transient,
         totals.refused,
         totals.rollups_kept,
+        totals.facts_left_out,
         totals.stale,
         totals.not_ready,
         totals.replayed,

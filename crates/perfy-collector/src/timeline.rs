@@ -751,6 +751,10 @@ pub fn render_explain(
             not_read_cause(n)
         ));
     }
+    // Item 517 (BC-3329): the inventory snapshots the recompute's read of the machine facts refused or did not reach.
+    if let Some(text) = data.facts_left_out.text() {
+        out.push_str(&format!("note: {text}\n"));
+    }
     // Resource names: the classifier's indexes ("GPU 0", the trace's words) and their devices; a GPU by the name
     // its driver registers (inventory `gpu.N.name`), else its PCI ids.
     let gpu_names = gpu_names(view);

@@ -164,9 +164,15 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   be `VVVV:DDDD` hex, an adapter key `net/` and an interface GUID, kept in its canonical lower-case form). The
   `Inventory` reply ([ipc.md](ipc.md) §6.4) and the Explain trace use it.
   Reads (R476-B2): the table has no index on `ts` (one needs schema v3, which every earlier build refuses to open).
-  A history read (`inventory::history_with`, `history_newest_with`: Compare, Explain, the Advice game displays)
-  chooses its rows by `id` and `ts` only and then reads the blob of each chosen row by id, so the scan of the table
-  and its sort carry no snapshot; they carried every blob, overflow pages included. The `Inventory` request's
+  A history read (`inventory::history_with`, `history_with_left_out`, `history_newest_with`: Compare, Explain and the
+  relabel replay, the Advice game displays) chooses its rows by `id` and `ts` only and then reads the blob of each
+  chosen row by id, so the scan of the table and its sort carry no snapshot; they carried every blob, overflow pages
+  included. It gives
+  each snapshot to its caller as it is decoded and keeps only what the caller maps it to (item 517): no read holds
+  the decoded snapshots of a range, up to 1 001 of about 4.8 MB each at the item limits, which Explain and the relabel
+  replay held before they mapped them (`recompute::InputStream::open`, about 4.8 GB), and their machine facts take at
+  most about 54 KB per snapshot (`MachineFacts::from_items`, [threat-model.md](../security/threat-model.md) TM-91).
+  The `Inventory` request's
   identity of the stored snapshots is the id and time of the newest row (`inventory::identity`, through the primary
   key), where it counted every row every 5 s. Measured (release build, 2026-12-06,
   `slow_bench_inventory_history_on_two_weeks_of_flapping_facts`: 2 000 snapshots of 22.7 KB): a history read of 100
@@ -207,7 +213,11 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   inventory rows the latest read refused, the event rows of its last 24 hours and, apart, the disk-full rows before
   them that its read looked up. The retention's read of the recording change in force counts none: the rows it
   passes over lie in the days its pass deletes. The inventory history that Explain and the relabel replay read
-  (`inventory::history`, through `recompute::InputStream::open`) still drops the count (BC-3329, open). Measured with
+  (`recompute::InputStream::open`) is named the same way since item 517: a note of the Explain trace and a log line
+  of the relabel worker for the first blocks of a pass, counted in the pass's totals ([analytics.md](analytics.md)
+  §11.3, §12). That read (`inventory::history_with_left_out`) also gives each row it left out with its time, at most
+  1 016, and the time of the first row it did not read, so that a relabel counts only the rows taken before the last
+  second its replay stepped. Measured with
   the benches above (release build, 2026-12-21, three
   runs while other builds ran): the read of every event row 10.5 to 10.7 ms over 60 000 marks, of every inventory
   row 105.4 to 106.6 ms over 2 000 snapshots of 22.7 KB; the range read of 50 000 marks 41.9 to 42.4 ms and the

@@ -12,7 +12,7 @@
 
 use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
 use crate::label_feed::{Fed, LabelFeed};
-use crate::recompute::{InputStream, References};
+use crate::recompute::{FactsLeftOut, InputStream, References};
 use perfy_analyze::ClassifierConfig;
 use perfy_analyze::engine::LabelEngine;
 use perfy_analyze::pipeline::{Episode, Settled, TickLabel};
@@ -73,7 +73,7 @@ pub trait Host {
 }
 
 /// What the plan of one block found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlanStats {
     /// Seconds of an older version that get the labels of this build.
     pub relabelled: u64,
@@ -84,6 +84,10 @@ pub struct PlanStats {
     /// Of the relabelled seconds, those whose new result is no label (LV-03: the idle gate cannot judge them; their
     /// label series get no value). Counted in `relabelled` too (LV-SR-10).
     pub unlabelled: u64,
+    /// The inventory snapshots the replay's read of the machine facts left out, of those taken before the last second
+    /// it stepped (item 517, BC-3329; [`FactsLeftOut::stepped_until`]), which the worker logs: the replay kept the
+    /// facts in effect before each of them, none at its start when no row read before its range decodes.
+    pub facts_left_out: FactsLeftOut,
 }
 
 /// The plan of one block.
@@ -557,6 +561,8 @@ pub(crate) fn plan_block_with(
         kept: 0,
         replayed: r.replayed,
         unlabelled: r.unlabelled,
+        // The facts were read up to `limit`, 24 h past the block at most; the replay stepped less (517-correctness-1).
+        facts_left_out: facts.left_out.stepped_until(r.last_t),
     };
     // Older seconds without a new label keep theirs, with their rows: only the rows that start at relabelled
     // seconds are replaced (N3R-F03).

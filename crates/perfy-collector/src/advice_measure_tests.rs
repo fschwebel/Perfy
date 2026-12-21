@@ -579,7 +579,7 @@ fn slow_bench_the_advice_reads_on_the_14_day_store() {
 /// test in a process of its own, so nothing else allocates meanwhile. The large vectors of a read come from the
 /// system and go back to it, so they show in full; small blocks that the heap kept from the store's writer are
 /// used first, which makes the figure a lower bound.
-fn peak_private_bytes<T>(f: impl FnOnce() -> T) -> (T, u64) {
+pub(crate) fn peak_private_bytes<T>(f: impl FnOnce() -> T) -> (T, u64) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let private = || perfy_win::sched::process_memory().map_or(0, |m| m.private_bytes);
     let before = private();

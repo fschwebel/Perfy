@@ -85,6 +85,7 @@ fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> 
         labelled,
         not_read: stream.not_read,
         left_out: stream.left_out.unwrap_or_default(),
+        facts_left_out: facts.left_out,
     }
 }
 
