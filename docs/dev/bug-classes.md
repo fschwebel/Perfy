@@ -1986,9 +1986,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: M9.18 (track PawnIO follow-up), 2026-10-05: M9.17 made the supervisor publish a helper's own
   `Starting` detail; `supervisor_tests.rs` `a_side_effect_before_a_stop_is_persisted` waited for the supervisor's
   `starting the helper`, replaced within milliseconds, and failed after 30 s.
-- **Search**: `rg -n "wait_for\(|wait_until\(" crates --glob "*tests*.rs"` for predicates on a detail text; for each,
-  whether a later status can replace it before the poll sees it (the five `settle` waits and the PawnIO supervisor
-  tests are fine).
+- **Search**: `rg -n "wait_for\(|wait_until\(" crates`, kept to test code (BC-3444; widened from a file-name glob on
+  2026-12-21, not run again since), for predicates on a detail text; for each, whether a later status can replace it
+  before the poll sees it (the five `settle` waits and the PawnIO supervisor tests are fine).
 - **Prevention**: wait for the last status of the sequence under test (here the helper's own `Starting`), or for a
   state, not for an intermediate detail.
 - **Regression test**: `a_side_effect_before_a_stop_is_persisted`, waiting for the helper's `Starting` detail.
@@ -6411,6 +6411,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-13: N2 review L-1: 1000 annotations a day pushed a BIOS change out (fixed: annotations rank after
     setting and device changes).
   - 2026-10-13: SESSIONS-PAGE: the protocol 4 `Sessions` reply ranks under its caps from the start.
+  - item 530's review (530-tests-5), fixed in 7ebf2d8a, 2026-12-21: item 530 first gave five inputs a conditional Inputs
+    line each (the integrated GPU without use read, the power source, the AI sessions' GPU memory, the NVMe
+    temperatures, the NVMe thermal-management time), before the D16 to D19 line, so two blocks that did not decode
+    pushed the reply's last lines ("platform facts", and D16 to D19 with the blocks they could not read) past
+    `MAX_INPUTS` (16). Fixed: one "samples not read, left out:" line for all of them; test
+    `advice_points_tests::the_inputs_lines_of_samples_not_read_leave_the_replys_last_line_in_place`. Open (next step
+    559): the reply still cuts its last lines when other conditional lines fill it (item 410's order).
 
 ### BC-821 A string literal whose line continuation was lost, leaving a run of spaces in the text
 
@@ -7041,6 +7048,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the seconds of a sealed block that does not decode as seconds without the series; its `corrupt` rows must reach an
   unknown path (`SeriesReads::read_known`, `advice_reads::unread_spans`), for the series the reader uses only (BC-3321),
   leaving out what each series feeds (BC-3404).
+  Since item 530: `rg -n "query_series\(" crates/perfy-collector/src`, for each reader of rollups or envelopes that
+  drops `QueryResult::corrupt` (D11, D17, H1-01's daily peaks, D16's envelope, the doctor's gap list; next step 557).
 - **Prevention**: a cache keeps `Result` per key and every consumer has an "unknown" branch.
 - **Regression test**: `crates/perfy-collector/src/advice_cmd.rs`
   `a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate`.
@@ -7088,10 +7097,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     block that does not decode when its day is processed reads as before item 514 from the next night on; the quarantine
     table keeps no series to attribute the row to (review 514-correctness-1; stated in advisor.md §12.5a). The daily job
     also writes the label rollups of a day with such a chunk from records without its values
-    (`label_rollup::roll_up_days_within` calls `write_day`). Open (next steps 530 and 528): the other reads that keep
-    `points` only, as listed by the search above (`advice_cmd::values` and its readers, the throttle seconds, Compare's
-    means, the reads of `recompute` and the relabel), are not checked yet. Checked and left: the X3D placement, which
+    (`label_rollup::roll_up_days_within` calls `write_day`). The other reads that keep `points` only, as listed by the
+    search above: `advice_cmd::values` and its readers, the throttle seconds and Compare's means, fixed by item 530
+    (below); open (next step 528), the reads of `recompute` and the relabel. Checked and left: the X3D placement, which
     counts a second only with every logical processor's flag.
+  - item 530 (7ebf2d8a), 2026-12-21: the readers of raw series that kept only `RawRead.points` read the seconds of a
+    block that does not decode as seconds without the series, so the day-0 rules stated absences from data they could
+    not read (BC-3443). Fixed: `advice_cmd::values` (D4, D6, D7, D16's counts), `soc_voltage`, `newest_where`,
+    `advice_cpu::read` (D12, D13, D14), `workload_cmd::values` (H1-03), `nvme_temp_peaks`, `nvme_throttle`, Compare's
+    `mean_of`, `doctor::collector_values` and, after its review (530-correctness-5), `query::render_now`; tests
+    `advice_points_tests` (26). Checked: `x3d_placement_with`. Left: the recompute's reads (next step 528). Open (next
+    step 557): the readers of rollups and envelopes (`query_series`) drop `QueryResult::corrupt`: D11, D17, H1-01's
+    daily peaks, D16's envelope, the doctor's gap list.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -7545,9 +7562,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   gate fails on a busy machine although nothing regressed.
 - **Seen in**: 2026-10-14, next step 45 (BOUND review, Info): the two 2 s asserts of the heavy-gamer Advice
   evaluation and of its GAME VRAM read (2.25 s during a gate run of track svc).
-- **Search**: `rg -n "took < |elapsed\(\) < " crates --glob "*tests*.rs"` and the in-file test modules. Standing:
-  `advice_cmd.rs` 5 s is the query time-out; bounds on a wait that must not happen (a push that never blocks, a skipped
-  read, a stop flush) are large margins over milliseconds.
+- **Search**: `rg -n "took < |elapsed\(\) < " crates`, kept to test code (BC-3444; widened from a file-name glob and the
+  in-file test modules on 2026-12-21, not run again since). Standing: `advice_cmd.rs` 5 s is the query time-out; bounds
+  on a wait that must not happen (a push that never blocks, a skipped read, a stop flush) are large margins over
+  milliseconds.
 - **Prevention**: a default-tier bound on a computation is the limit the product needs (the 5 s query time-out), not
   the measured time, and it bounds the CPU time of the reading thread (`perfy_win::sched::thread_cpu_time_us`). The
   tight wall bound lives in a `slow_` twin that runs alone (`threads-required = "num-test-threads"` override of the
@@ -9114,9 +9132,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: 2026-10-15, FLAKY-LOAD (step 78): `perfy-broker`
   `broker::supervisor::tests::a_helper_that_keeps_flooding_is_ended` waited for "stopped: 241 samples over 24 a
   second dropped in this run".
-- **Search**: `rg -n "dropped in this run|faster than" crates --glob "*tests*.rs"`. Kept:
-  `a_sustained_flood_ends_the_run` charges every record at one `Instant`; the status flood and first-flood event tests
-  match a prefix only.
+- **Search**: `rg -n "dropped in this run|faster than" crates`, kept to test code (BC-3444; widened from a file-name
+  glob on 2026-12-21, not run again since). Kept: `a_sustained_flood_ends_the_run` charges every record at one
+  `Instant`; the status flood and first-flood event tests match a prefix only.
 - **Prevention**: a real-time flood test checks the bound (more drops than `MAX_DROPPED`), not the count; exact counts
   belong to tests that charge the bucket with given instants.
 - **Regression test**: `perfy-broker` `broker::supervisor::tests::a_helper_that_keeps_flooding_is_ended`,
@@ -11137,10 +11155,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   BC-87.
 - **Seen in**: 111 LOAD-TESTS (2026-11-04), full gates and `NEXTEST_TEST_THREADS=32`: four tests (see the Regression
   test field) failed under load.
-- **Search**: `rg -n "get_waiting\(|pool.run\(Duration::from_millis|elapsed\(\) < Duration::from_millis|
-  sleep\(Duration::from_(millis|secs)\(" crates --glob "*tests*"` and the `mod tests` of
-  `crates/perfy-collector/src/ipc`: does the asserted result need another thread to have run within the wait, and
-  what is each bound's margin over the work it bounds?
+- **Search**: `rg -n "get_waiting\(|pool.run\(Duration::from_millis|elapsed\(\) <
+  Duration::from_millis|sleep\(Duration::from_(millis|secs)\(" crates`, kept to test code (BC-3444; widened on
+  2026-12-21 from a file-name glob and the `mod tests` of `crates/perfy-collector/src/ipc`, not run again since): does
+  the asserted result need another thread to have run within the wait, and what is each bound's margin over the work it
+  bounds?
 - **Prevention**: wait for the event (the scan's end `StoredTotals::wait_idle`, a job's start signal, a count) with a
   long cap instead of a fixed window; keep a bound test's relation by seconds, not milliseconds.
 - **Regression test**: the fixed tests, run 5 times at `NEXTEST_TEST_THREADS=32`:
@@ -12036,8 +12055,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     ("a frame: Timeout" once on 2026-11-05; 300 runs alone and 80 under load passed). Failed again on 2026-12-21, its
     second recorded failure: item 332's run of the perfy-collect and perfy-collector tests together while other
     workloads ran on the development PC, after 20 s (the test's `WAIT` bound; the message was not kept); it passed
-    alone in 0.04 s and in item 332's gate (7621 of 7621 tests, no retry). Open (next step 545): a
-    stress run under load.
+    alone in 0.04 s and in item 332's gate (7621 of 7621 tests, no retry). Failed a third time on 2026-12-21, in the
+    first gate of item 530 (7ebf2d8a), under load: "a frame: Timeout" after 20.0 s, the message of the first failure; it
+    passed alone in 0.04 s and in the second gate on the same tree. Open (next step 545): a stress run under load.
 
 ### BC-2908 A staged step that moves aside a folder an installed component owns
 
@@ -18467,6 +18487,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `compact_tests`, `jobs_tests`, `rollup_tests` and `reader.rs` are followed by assertions on the corrupt row or the
     quarantine, which fail on an unchanged blob; in `reader::tests::kept_reads_equal_reads_as_the_rows_change` an
     unchanged blob only leaves one random step without a change.
+  - item 530's review (530-tests-9), fixed in 7ebf2d8a, 2026-12-21: the second half of
+    `advice_points_tests::d4_takes_a_label_block_that_does_not_decode_over_high_seconds_as_a_read_error` spoiled a label
+    block of a day that D4's cause never reads (that day had no high-commit second); its assertion held whatever the
+    reader did with the block, and a mutant that took any spoiled label block for a read error passed every test. Fixed:
+    the fixture has high-commit seconds on the third day, so the spoiled block of that day is read and holds none.
 
 ### BC-3320 A strict comparison with the smallest value used as "no lower bound"
 
@@ -18908,11 +18933,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Seen in**: item 510, 2026-12-21 (F10 of the performance hunt of 2026-12-20): perfy-store's relabel tests built the
   same sealed label store 20 times; perfy-collector's Compare tests replayed the same builds 5 times and the
   game-then-build store twice, 11 to 17 s each on 8 test threads.
-- **Search**: the fixture builders of the test modules
-  (`rg -n "fn [a-z_]*(store|live|replayed)[a-z_]*\(" crates --glob '*tests*.rs'`) and, for each, the calls with the same
-  arguments; the slowest tests of a gate log that share a setup. For a fixture kept as a template, how its build ends: a
-  store copied as one file needs its log folded first (`rg -n "fs::copy\(" crates --glob '*tests*.rs'`: a copy of
-  `perfy.db` without its `-wal`).
+- **Search**: the fixture builders of the test modules (`rg -n "fn [a-z_]*(store|live|replayed)[a-z_]*\(" crates`, kept
+  to test code) and, for each, the calls with the same arguments; the slowest tests of a gate log that share a setup.
+  For a fixture kept as a template, how its build ends: a store copied as one file needs its log folded first (`rg -n
+  "fs::copy\(" crates`, kept to test code: a copy of `perfy.db` without its `-wal`). Both searches widened from a
+  file-name glob on 2026-12-21 (BC-3444), not run again since.
 - **Prevention**: `perfy_testkit::template::copy_into` builds the fixture once per build of the test binary, in a
   `TestDir` under the system temporary folder (BC-3335), and copies it into each test's directory; a build that did not
   finish fails the run's other tests at once (BC-91); the tests of a template share a nextest test group of one thread,
@@ -18953,16 +18978,47 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   93 tests): 335 s summed as shipped against 65 s with the writers at `synchronous=OFF` (the sum of each test's median
   over three interleaved runs; the medians of the runs' sums 334 s and 70 s; 8 test threads, while two other tracks and
   other workloads ran on the PC); item 500 had found them no faster at opt-level 1.
-- **Search**: the test writers (`rg -n "Writer::(new|resume)\(" crates --glob '*tests*.rs'`, and the console-host
-  replays `analytics::tests::replay`) that neither test durability (crash, recovery, power loss) nor set
-  `synchronous=OFF` (`rg -n "no_flush|\"synchronous\", \"OFF\"" crates`).
-- **Prevention**: a test that checks rows commits without a flush, as `retention_tests.rs` `no_flush` does; the
-  durability tests (crash matrix, recovery) keep `synchronous=FULL`.
-- **Regression test**: none yet.
+- **Search**: the store writers that test code makes, `rg -n "\bWriter::(new|resume)\((?:[^)]|$)" crates` (the pattern
+  leaves out `FrameWriter`, `TraceWriter`, `BufWriter` and the argument-less byte writers), kept to test code: the
+  `tests/` folders, `*tests*.rs`, perfy-store `testutil.rs` and the `#[cfg(test)]` modules of other files (BC-3444); the
+  perfy-store tests built on `testutil::fixture` (`rg -n "\bfixture\(" crates/perfy-store/src`); the stores that a
+  console host writes for a test (`analytics::tests::replay`, the `--console` hosts of `tests/`). Leave out the tests of
+  durability (crash, recovery, power loss) and the writers that already commit without a flush (`rg -n
+  "no_flush|\"synchronous\", \"OFF\"" crates`). Extended by review 523-tests-2 (2026-12-21): the earlier `--glob
+  '*tests*.rs'` missed 15 files with store writers in test code and listed 19 without one.
+- **Prevention**: a test that checks what its store holds commits without a flush: `no_flush` on its writer's connection
+  (perfy-store `retention_tests.rs` and `stats.rs`, perfy-collector `analytics::tests::no_flush`; docs/dev/testing.md
+  section 4, "Stores written by tests"). The daily job's crash matrix and the kill harness keep `synchronous=FULL`. A
+  writer without flushes is opt-in per test, not a default of a shared fixture: perfy-store `testutil::fixture` also
+  makes the crash matrix's template and the kill harness's child writer (`recovery_child`). An integration test under
+  `tests/` cannot import `analytics::tests::no_flush` and needs a helper of its own.
+- **Regression test**: none. The change makes tests faster, not different: a time limit on them would fail under load
+  (BC-87), and a scan of the test sources would need a mark for the tests that keep `FULL`.
 - **Instances**:
   - item 510 (e009c2d5), 2026-12-21: the Advice replay tests above, open. The direct writers of `advice_cmd::tests` can
     call `no_flush` on their connection. The console-host replays (`analytics::tests::replay`) open the store through
-    the collector's data directory, so their writers need a test setting in the collector.
+    the collector's data directory, so their writers need a test setting in the collector. The direct writers were fixed
+    by item 523 (9d141ad6); the console-host replays are open.
+  - item 523 (9d141ad6), 2026-12-21: the direct writers of perfy-collector's `advice_cmd::tests` (18),
+    `advice_cmd::checks_tests` (`Store::new`) and `workload_cmd::tests` (10: `heavy_store_holding`,
+    `game_seconds_store`, the headroom property, six inventory writers before a replay, and the daily job after the
+    replayed week) call `analytics::tests::no_flush`. For the 109 tests of the default profile, the sum of per-test
+    medians went from 360.6 s to 297.6 s (three interleaved runs of each build from nextest archives, 8 test threads,
+    other tracks running). `advice_cmd::tests` went from 53.0 s to 3.4 s, and the 40 `workload_cmd` tests without a
+    replay from 30.2 s to 12.0 s. Open: the 26 `workload_cmd` tests that replay through the console host (275.4 s
+    before, 281.0 s after), whose writer is the host's own (a collector setting, next step 523).
+  - review 523-tests-2 of 9d141ad6, 2026-12-21 (fa78fa86): found by the extended search, open, not measured (133 store
+    writers in the test code of 42 files, 29 of them without a flush): the Advice writers (next step 523) of
+    perfy-collector `advice_reads_tests` (1), `advice_memo_tests` (1), `advice_cpu_tests` (2), `advice_drive_tests` (2),
+    `advice_points_tests` (2), the slow-tier `advice_measure_tests` (3), `advice_refresh::tests` (2),
+    `ipc::advice_wire::tests` (1) and `tests/query_advice.rs` (6; the review measured its three slowest tests at 4.6 to
+    8.8 s with 4 test threads); the other writers (next step 560): 37 in 16 other perfy-collector files, 46
+    in 13 perfy-store files, among them `testutil::fixture` (198 calls in 28 files, 5 of them followed by `no_flush`),
+    whose tests include the oracle tests `query::tests::raw_queries_equal_the_m4_oracle` and
+    `jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing`, and 1 in perfy
+    `tests/power_tiers.rs`. Review 523-tests-1 (fa78fa86): testing.md section 4 gave the rule as done and named the
+    console-host replays among the tests that keep `FULL`; it now says where the rule holds, which writers still flush
+    (the oracle tests not moved yet) and that a writer without flushes is opt-in per test.
 
 ### BC-3335 A SQLite database a test makes under the build folder, whose path grows with the checkout's
 
@@ -18976,9 +19032,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `perfy_store-<hash>.templates\<stamp>\.partial\relabel-36-0.9\perfy.db` (206 characters in the worktree); with a
   target folder of 93 characters, 22 of 25 relabel tests failed, and a copied test binary failed from a database path of
   252 characters.
-- **Search**: where tests make SQLite files
-  (`rg -n "db::open|StoreView::open|open_older|Connection::open" crates --glob '*tests*.rs'`, and the test modules in
-  `src`), then where each path comes from; `rg -n "current_exe\(\)|OUT_DIR|CARGO_TARGET_TMPDIR|built_artifact" crates`
+- **Search**: where tests make SQLite files (`rg -n "db::open|StoreView::open|open_older|Connection::open" crates`, kept
+  to test code; BC-3444: widened on 2026-12-21 from a file-name glob and the test modules in `src`, not run again
+  since), then where each path comes from; `rg -n "current_exe\(\)|OUT_DIR|CARGO_TARGET_TMPDIR|built_artifact" crates`
   for paths derived from the build folder; the console hosts' `--data-dir` in tests. Searched 2026-12-21: every other
   test store lives in a `TestDir` or the perfy tests' `TempDir`, both under `%TEMP%`; the crash children
   (`relabel_child`, the rmsdk repair children) open the path their parent gives, in its `TestDir`; xtask uses no SQLite.
@@ -19592,6 +19648,18 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     tags (fixed by the item's review).
   - Checked and left: the X3D placement (a second needs every logical processor's flag); the headroom (a second needs
     its three label values); the cross scan (whole hours).
+  - item 530 (7ebf2d8a), 2026-12-21, checked: D12's engines (fixed: a second in which one series of an engine did not
+    read is left out of that engine, whatever its other series hold); D4's commit and limit (a second needs both); D7's
+    traffic (BC-3442).
+  - item 530's review (530-correctness-3), fixed in 7ebf2d8a, 2026-12-21, the class's other half over time instead of
+    series: D6 read every kept reading of `disk.crc_errors` and left any disk with an undecodable block anywhere
+    unjudged, while only the blocks that meet its 30 days, or one before them with no reading read in between, can
+    change the rises it counts; a block wholly before them, with a reading read after it, withheld the verdict for as
+    long as it was kept (for good with "Keep everything"). Fixed: `advice_cmd::DisksNotRead` passes D6 only the spans
+    that can change its count; the others hide at most the date of the last rise (then not given) or the oldest kept
+    reading (`NotRead::oldest`). Tests:
+    `advice_points_tests::d6_judges_a_count_whose_blocks_before_its_window_do_not_decode`,
+    `d6_dates_no_rise_that_a_block_which_does_not_decode_may_hold`.
 
 ### BC-3405 A differential test that passes when both sides return the same error
 
@@ -19603,9 +19671,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `advice_reads_tests::the_one_pass_of_headroom_and_game_seconds_equals_the_two_reads` built its stores with the second
   day's `label.tags` chunk spoiled. Since item 514 that chunk is a read error of the GAME seconds, so the one pass and
   `game_seconds_alone` both returned the same `Err`, and nothing compared the GAME fold's use of the shared day buffers.
-- **Search**: the differential tests of the readers (`rg -n 'format!\("\{.*:\?\}"\) ==' crates --glob '*tests*'`, and
-  each `check(` property test that compares two readers). Does each side hold the values the test is about (`Ok`, a
-  non-empty list), asserted before the comparison?
+- **Search**: the differential tests of the readers (`rg -n 'format!\("\{.*:\?\}"\) ==' crates`, kept to test code,
+  BC-3444: widened from a file-name glob on 2026-12-21, not run again since; and each `check(` property test that
+  compares two readers). Does each side hold the values the test is about (`Ok`, a non-empty list), asserted before the
+  comparison?
 - **Prevention**: assert the variant and some content of one side (`one.1.is_ok()`, `!one.0.1.is_empty()`) before
   comparing, and build the fixture so that the compared reads succeed. A change that turns a fixture input into an error
   then fails the test instead of emptying it.
@@ -20588,3 +20657,144 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (fixed: the doc; the Inputs line names no period). Checked: `HistoryRead::skipped` documents both parts;
     `last_recording_change_within` counts only the recording changes newer than the one it returns, at or before its
     time, and `LastEvent` says so.
+
+### BC-3441 An older reading taken for the newest past a block that did not read
+
+- **Class**: a reader that wants the newest value of a series keeps only the decoded points. When the block holding the
+  newest readings does not decode, it takes an older block's reading for the newest. When the latest-sample read returns
+  only the block that does not decode, it finds none. A state that changed in that block then reads as unchanged, or as
+  never read ("no data").
+- **Seen in**:
+  - item 530 (7ebf2d8a), 2026-12-21: `advice_cmd::newest_where` (D16's warning, spare and wear; D18; D19),
+    `advice_cpu::latest` (D14's limits), D4's RAM in `memory_with`, the doctor's latest self-cost values.
+  - item 530's review (530-correctness-5): `query::render_now` (`perfy-collector query now`) printed "no data" for such
+    a series; its footer counted the row without naming it.
+- **Search**: `rg -n "\.rev\(\)\.(find|map)|max_by_key\(\|\(t, _\)\| \*t\)|\.last\(\)\.copied\(\)|fn latest|fn
+  newest|view\.latest\(" crates/perfy-collector/src`. For each "newest" value of a raw series, ask whether a span of the
+  read after it makes it unknown. For each `StoreView::latest`, ask whether its `corrupt` rows reach the output.
+- **Prevention**:
+  - A newest value counts only if no unread span of the read lies after it (`advice_reads::unread_after`).
+  - A `StoreView::latest` with `corrupt` rows is not known, unless the catalogue's last tick is older than the window
+    (`advice_cmd::Newest::NotRead`). A table row shows "not read (the block of ... does not decode)".
+  - A value derived from the newest reading is not named while that reading is not known (D12's "Windows can use").
+- **Regression test**: perfy-collector `advice_points_tests`:
+  - `d16_judges_no_drive_whose_newest_warning_does_not_decode`
+  - `d18_takes_no_older_power_mode_for_the_newest`
+  - `d19_says_nothing_of_a_link_whose_newest_speed_does_not_decode`
+  - `d4_sizes_nothing_when_the_newest_ram_reading_does_not_decode`
+  - `the_cpu_telemetry_leaves_out_and_names_what_it_could_not_read`
+  - `d14_checks_no_limit_whose_newest_reading_does_not_decode`
+  - `the_doctor_takes_no_older_self_cost_value_for_the_latest`
+  - `query_now_names_a_series_whose_newest_block_does_not_decode`
+- **Instances**:
+  - item 530 (7ebf2d8a), 2026-12-21: the readers above (fixed).
+  - Its review: `query::render_now` (fixed) and D12's RAM figure in `cpu_rules::d12` (fixed: not named while the newest
+    `mem.total` reading is not known).
+
+### BC-3442 A choice of the largest sum among sums with parts not read
+
+- **Class**: a reader picks the source with the largest sum over a window, or compares two sums ("on battery most of the
+  time"), from sums that leave out unread samples. Those samples could make another source the largest, or tip the
+  comparison. The choice, and what a rule concludes from it, then rests on unknown data. The leader's own unread samples
+  only add to its lead.
+- **Seen in**:
+  - item 530 (7ebf2d8a), 2026-12-21: `advice_cmd::network`, D7's primary link.
+  - item 530's review (530-robustness-2): D13 said "this laptop ran on battery most of the time" from the `power.ac`
+    seconds read (`AcPower::mostly_on_battery`), while the seconds of a block that does not decode count on neither
+    source. 20 h on AC power in such a block and 2 h on battery read gave "Nothing to change" for the Power saver plan.
+- **Search**: `rg -n "best\.is_none_or\(|max_by\(|max_by_key\(|mostly_|> .*_seconds" crates/perfy-collector/src
+  crates/perfy-analyze/src/advice` over sums of raw series. Can the samples not read change the order?
+- **Prevention**: the choice is known only when no other source's unread samples can change it.
+  - D7's primary link: only when no interface other than the leader has unread samples
+    (`NetworkRead::primary_not_known`). With no traffic read at all, it is not known either.
+  - D13's battery: only when the battery seconds read outnumber the AC seconds read plus the seconds not read.
+  - Otherwise the rule treats the choice as not known.
+- **Regression test**:
+  - perfy-collector `advice_points_tests::d7_names_no_primary_link_when_traffic_readings_do_not_decode` (both cases, and
+    no traffic read)
+  - perfy-collector `advice_points_tests::d13_takes_no_power_source_for_battery_from_readings_that_do_not_decode`
+  - perfy-analyze `cpu_rules::tests::d13_takes_no_power_source_for_battery_from_readings_not_read`
+- **Instances**: item 530 (7ebf2d8a), 2026-12-21: D7 (fixed); its review: D13 (fixed).
+
+### BC-3443 One value for "absent" and for "could not be read" in a rule's input
+
+- **Class**: a rule input has one value for "no reading" (`None`, an empty list, an entry left out, no item) that the
+  reader also passes for readings it could not read. Or the rule does not read the entry that says they could not be
+  read. The rule then states an absence: "no drive reports a warning", "no adapter other than Wi-Fi had a link", "no
+  SATA link error", "stayed below 90 %", "a brief reading", "nothing to change", "recorded none", "not recorded yet".
+- **Seen in**:
+  - item 530 (7ebf2d8a), 2026-12-21: D2's note, D4, D6, D7, D12, D16 and D19 had no input that said a series did not all
+    read.
+  - item 530's review (530-correctness-1): the SoC voltage item never read the entry. A block holding the sustained
+    excess gave "a brief reading", or no item as if within the limit. D2's note kept "below the limit" beside the entry.
+  - item 530's review (530-correctness-2): D14 took a limit passed as `None` for one the register did not give: PL1 at
+    4095 W in the block not read, with PL2 within Intel's figure, gave "nothing to change".
+  - item 530's review (530-tests-6): D18 said "no recent reading"; D12 said "not recorded yet" when every 3D reading was
+    in such blocks.
+  - item 530's review (530-correctness-4): the entries' entity was cut to 64 bytes and escaped, while the rules compare
+    it with the raw model. A long or escaped model matched no entry, so its disk was judged as fully read.
+- **Search**: the input types of `perfy_analyze::advice` (Option fields documented "None: no reading", lists), and each
+  rule's absence verdicts (Ok, NotApplicable, "below", "not risen", "no ... reports", "not recorded").
+  - Can the reader pass the same value for data it could not read?
+  - Does the rule read `Telemetry::not_read` on every path that states the absence, including paths that return before
+    the check?
+  - For entries matched to inputs by a text, is the text the same on both sides (no cut, no escaping on one side only)?
+- **Prevention**: the reader passes such series in `Telemetry::not_read`, with the entity as the inputs carry it. A rule
+  reading such a series states no absence from it, keeps what the readings read show, and names the series as a missing
+  input.
+- **Regression test**:
+  - perfy-analyze `rules::tests`:
+    - `d4_with_commit_readings_not_read_concludes_only_the_pressure_they_show`
+    - `d6_judges_no_count_with_readings_not_read`
+    - `d7_names_no_primary_link_with_traffic_readings_not_read`
+    - `d2_names_the_soc_voltage_readings_not_read`
+    - `the_soc_voltage_item_states_no_absence_from_readings_not_read`
+    - `d2s_speed_step_states_the_soc_limit_when_soc_readings_were_not_read`
+  - perfy-analyze `cpu_rules::tests`:
+    - `d12_advises_nothing_from_use_readings_not_read`
+    - `d12_names_use_readings_not_read_instead_of_use_not_recorded`
+    - `d14_checks_no_limit_whose_newest_reading_was_not_read`
+  - perfy-analyze, other modules:
+    - `power_settings::tests::a_newest_reading_that_could_not_be_read_is_never_one_not_recorded`
+    - `health::tests::a_drive_with_readings_not_read_is_never_one_that_reports_nothing`
+    - `wired_link::tests::an_adapter_whose_newest_speed_was_not_read_leaves_no_link_judged_fine`
+  - perfy-collector `advice_points_tests`:
+    - `the_soc_voltage_item_concludes_nothing_from_readings_that_do_not_decode`
+    - `d14_checks_no_limit_whose_newest_reading_does_not_decode`
+    - `d12_names_the_use_it_could_not_read_instead_of_no_use`
+    - `a_read_error_of_the_links_is_no_adapter_without_a_link`
+    - `the_rules_entries_keep_the_disk_model_whole`
+- **Instances**:
+  - item 530 (7ebf2d8a), 2026-12-21: D2's note, D4, D6, D7, D12, D16, D19 and D19's read error (fixed).
+  - Its review: the SoC voltage item and D2's speed step, D14, D18, D12's paths before its check, the entries' entity
+    (fixed).
+  - Checked and left: H1-03's and X.nvme's peaks (they only show presence); X.nvme's throttle (an unlisted episode
+    counts as not read); X.power (a limit not read is `IntelGain::Unread`).
+  - Open (next step 558): the read errors of D16 and D18 still say "not stored" or "not recorded" in
+    their summaries. Their state is insufficient evidence, and the Inputs paragraph names the error.
+
+### BC-3444 A recorded search that selects test code by file name
+
+- **Class**: a bug class's Search line selects test code with a file-name glob (`--glob '*tests*.rs'` or `'*tests*'`);
+  such a glob matches no file under a `tests/` folder and no `#[cfg(test)]` module of a file whose name lacks "tests",
+  so a rerun of the search misses those instances and a class can be closed while they remain.
+- **Seen in**: item 523's review (523-tests-2) of 9d141ad6, 2026-12-21: BC-3334's search (`rg -n
+  "Writer::(new|resume)\(" crates --glob '*tests*.rs'`) missed 15 files whose test code makes a store writer, among them
+  `advice_cmd.rs` (`advice_cmd::tests`, which item 523 found by hand), `advice_refresh.rs`, `ipc/advice_wire.rs` and
+  `tests/query_advice.rs`. Checked 2026-12-21: both globs select none of the 404 files under the `tests/` folders of
+  `crates`.
+- **Search**: `rg -n "glob ['\"]\*tests\*" docs/dev/bug-classes.md`, then whether the line also covers the `tests/`
+  folders and the `#[cfg(test)]` modules of the other files.
+- **Prevention**: a search over test code runs over all of `crates` and keeps the hits in test code: the `tests/`
+  folders, `*tests*.rs`, perfy-store `testutil.rs` and the `#[cfg(test)]` modules of other files; its pattern names the
+  item it looks for closely enough that items of the same name drop out (BC-3334: `\bWriter::(new|resume)\((?:[^)]|$)`
+  for the store writer, not `FrameWriter`, `TraceWriter` or a byte writer).
+- **Regression test**: none yet. A check of docs/dev/bug-classes.md beside `ui_shell` `bug_class_ids_are_unique` could
+  refuse a Search line whose only scope for test code is such a glob (next step 561).
+- **Instances**:
+  - item 523's review (523-tests-2) of 9d141ad6, 2026-12-21 (fa78fa86): BC-3334's Search line, extended in its entry.
+  - Found by the search, 2026-12-21: the Search lines of BC-98, BC-2502, BC-3333 (two searches) and BC-3405 (the glob as
+    their only file scope for test code), BC-1050 and BC-3335 (the glob and the in-file test modules, no `tests/`
+    folder), BC-2891 (the glob and the `mod tests` of `crates/perfy-collector/src/ipc`). Widened to all of `crates`,
+    kept to test code, with the integration of item 523; not run again with the wider scope, so the instances they
+    missed are unknown (next step 561).
