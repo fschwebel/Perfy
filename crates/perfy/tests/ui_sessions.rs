@@ -11,120 +11,12 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, Page};
 use perfy::ui::source::trace::TraceSource;
-use perfy_model::time::Timestamp;
-use perfy_wire::advice::{EventKind, EventLine, Line, Share};
-use perfy_wire::sessions::{Peak, SessionSummary, SessionsReply, StateSeconds};
-use perfy_wire::timeline::{
-    EpisodeLine, LabelState, Name, NameSeconds, TimelinePer, TimelineReply,
-};
+use perfy_wire::advice::{EventKind, EventLine, Line};
+use perfy_wire::sessions::{SessionSummary, SessionsReply};
+use perfy_wire::timeline::{LabelState, TimelineReply};
 
-const T0: i64 = 1_791_000_000;
-
-fn at(s: i64) -> Timestamp {
-    Timestamp::from_secs(T0 + s)
-}
-
-fn name(n: &str) -> Name {
-    Name::cut(n).expect("name")
-}
-
-fn game() -> SessionSummary {
-    SessionSummary {
-        start: at(0),
-        end: at(3_600),
-        workload: 2,
-        seconds: 3_600,
-        states: vec![
-            StateSeconds {
-                state: LabelState::Limited,
-                seconds: 2_700,
-            },
-            StateSeconds {
-                state: LabelState::Capped,
-                seconds: 900,
-            },
-        ],
-        limiters: vec![NameSeconds {
-            name: name("CPU_ALL"),
-            seconds: 2_700,
-        }],
-        peaks: vec![Peak {
-            name: name("CPU_ALL"),
-            score: 0.97,
-        }],
-        top: vec![Share {
-            name: Line("game.exe".to_owned()),
-            share: 0.5,
-        }],
-        fps_p50: Some(144.0),
-        fps_p1: Some(62.0),
-    }
-}
-
-fn build() -> SessionSummary {
-    SessionSummary {
-        start: at(7_200),
-        end: at(7_320),
-        workload: 3,
-        seconds: 120,
-        states: Vec::new(),
-        limiters: Vec::new(),
-        peaks: Vec::new(),
-        top: Vec::new(),
-        fps_p50: None,
-        fps_p1: None,
-    }
-}
-
-fn reply() -> SessionsReply {
-    SessionsReply {
-        from: at(-86_400),
-        to: at(86_400),
-        workload: None,
-        sessions: vec![game(), build()],
-        sessions_left_out: 0,
-        events: vec![
-            EventLine {
-                at: at(600),
-                kind: EventKind::Annotation,
-                text: Line("note: new cooler \u{202e}fitted".to_owned()),
-            },
-            EventLine {
-                at: at(5_000),
-                kind: EventKind::Sleep,
-                text: Line("the PC went to sleep".to_owned()),
-            },
-        ],
-        events_left_out: 0,
-        notes: Vec::new(),
-    }
-}
-
-fn episodes() -> TimelineReply {
-    TimelineReply {
-        from: at(0),
-        to: at(3_600),
-        per: TimelinePer::Minute,
-        workload: Some(2),
-        runs: Vec::new(),
-        runs_left_out: 0,
-        episodes: vec![EpisodeLine {
-            start: at(60),
-            end: at(600),
-            resource: name("CPU_ALL"),
-            sustained: true,
-            confidence: 0.8,
-            workload: Some(2),
-            tags: vec![name("thermal_limit")],
-            top: Vec::new(),
-        }],
-        episodes_left_out: 2,
-        sessions: Vec::new(),
-        sessions_left_out: 0,
-        events: Vec::new(),
-        notes: Vec::new(),
-    }
-}
+// The fixtures are shared with the width sweep (item 526).
+use common::sessions::{at, build, episodes, name, reply};
 
 fn page(source: TraceSource, look: Look) -> Harness<'static, App> {
     let mut h = source_harness(source, look);

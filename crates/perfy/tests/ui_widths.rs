@@ -21,7 +21,7 @@ mod machine;
 
 use eframe::egui;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, AppConfig, Page};
 use perfy::ui::prefs::Prefs;
 use perfy::ui::source::session::InlineFeed;
@@ -52,7 +52,9 @@ fn default_look() -> common::Look {
 /// and `ppp` pixels per point, on Now once the live data is replayed, as a user opens it. Over the machine, the
 /// source replays the 15 minutes the window keeps of each series (`TraceSource::with_live_span`), which leave it the
 /// rings, latest values and periods of the whole hour's replay
-/// ([`the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay`]).
+/// ([`the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay`]). Both data sets answer the Sessions and
+/// Timeline requests (`common::sessions`), so that Sessions & events and Bottlenecks are swept with their content,
+/// not only with the line that says a recorded trace has none (item 526).
 fn window(data: Data, width: f32, ppp: f32, look: common::Look) -> Harness<'static, App> {
     let (source, end, zone) = match data {
         Data::Machine => (
@@ -70,6 +72,9 @@ fn window(data: Data, width: f32, ppp: f32, look: common::Look) -> Harness<'stat
             common::zone(),
         ),
     };
+    let source = source
+        .with_sessions(common::sessions::reply())
+        .with_timeline(common::sessions::timeline());
     let app = App::new(AppConfig {
         feed: Box::new(InlineFeed::new(source)),
         clock: Arc::new(ManualClock::new(end)),
@@ -93,11 +98,38 @@ fn window(data: Data, width: f32, ppp: f32, look: common::Look) -> Harness<'stat
     h
 }
 
-/// Opens `page` in `h` at `width` x `height` points, as the side bar does, and lets it draw its data.
+/// Opens `page` in `h` at `width` x `height` points, as the side bar does, and lets it draw its data. On Sessions &
+/// events it also opens the game session, as a user does, so that a session's detail is swept with the lists. The
+/// pages that draw the sessions and timeline replies must show them: item 526 found Sessions & events and
+/// Bottlenecks swept with no data, their content laid out at no width.
 fn open_at(h: &mut Harness<'static, App>, page: Page, width: f32, height: f32) {
     h.set_size(egui::vec2(width, height));
     h.state_mut().page = page;
     h.run_steps(SETTLE);
+    match page {
+        Page::Sessions => {
+            let game = |h: &Harness<'static, App>| {
+                h.query_all_by_role(egui::accesskit::Role::DisclosureTriangle)
+                    .filter_map(|n| n.accesskit_node().label())
+                    .find(|l| l.starts_with("Gaming") && l.contains(" \u{b7} "))
+                    .unwrap_or_else(|| panic!("no game session on {}", page.title()))
+            };
+            let heading = game(h);
+            h.get_by_label(&heading).scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label(&heading).click();
+            h.run_steps(SETTLE);
+            assert!(
+                common::has_value(h, "Session 2 states"),
+                "the game session is open"
+            );
+        }
+        Page::Timeline => assert!(
+            common::has_value(h, "Visible period"),
+            "Bottlenecks draws its runs"
+        ),
+        _ => {}
+    }
 }
 
 /// The window's model after every frame a subscription to `source` pushes.

@@ -25,6 +25,7 @@ use std::sync::Arc;
 pub mod docs;
 pub mod hostile;
 pub mod layout;
+pub mod sessions;
 pub mod shape;
 
 /// The committed scrubbed trace (tests/fixtures/traces/README.md).
