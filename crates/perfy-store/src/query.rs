@@ -12,10 +12,10 @@
 //! Rollup tiers read the stored rollups of the days before the `rollup` mark and compute the buckets of
 //! later days (today, and yesterday before the daily job ran) from the raw samples on the fly, with the
 //! values a rollup holds ([`rollup::envelope`]); the sealed part of such a day is kept for the views of a
-//! database ([`crate::sealed_days`]). A rollup bucket enters the envelope at its start (or at `from` for the
-//! first, partial bucket) with its minimum, maximum, mean and sample count. A bucket with one valid sample is no
-//! gap, so the time a column's data covers is its sample count times the series' sampling period
-//! ([`QueryResult::period_us`]), not the column less its gaps.
+//! database ([`crate::sealed_days`]), and a range that starts after it does not read it. A rollup bucket enters
+//! the envelope at its start (or at `from` for the first, partial bucket) with its minimum, maximum, mean and sample
+//! count. A bucket with one valid sample is no gap, so the time a column's data covers is its sample count times the
+//! series' sampling period ([`QueryResult::period_us`]), not the column less its gaps.
 //!
 //! Gaps: on the raw tier, every interval between consecutive ticks of the series' group longer than 1.5
 //! sampling periods (and before the first or after the last tick of the range); on rollup tiers, every
@@ -436,7 +436,11 @@ fn sealed_buckets(
 
 /// The buckets of the day `[day, next)`, which has no stored rollup, from raw samples: the sealed part
 /// ([`sealed_buckets`]) and the open block's part, split at the group's sealed-until mark (every sealed tick
-/// lies before it, every tick of the open block at or after it).
+/// lies before it, every tick of the open block at or after it). A query whose range starts at or after the end of
+/// the sealed part (`from`) does not read it (item 516): every bucket of it ends at or before that end, and
+/// [`tier_in`] uses no bucket that ends at or before `from`. Without this, a range of the open block on a rollup tier
+/// (the series picker's 15 minutes in one column, every 15 s) read or computed the whole sealed part of today for
+/// every series, more of it at each seal of the day (BC-980).
 #[allow(clippy::too_many_arguments)]
 fn live_day(
     conn: &Connection,
@@ -446,6 +450,7 @@ fn live_day(
     meta: &SeriesMeta,
     level: Level,
     (day, next): (Timestamp, Timestamp),
+    from: Timestamp,
     corrupt: &mut Vec<CorruptRow>,
 ) -> Result<Vec<BucketEnvelope>, QueryError> {
     // The split needs a mark on the bucket grid (marks are block starts: whole hours). Without a mark (no
@@ -469,6 +474,7 @@ fn live_day(
     let open_part = read_open_samples(open, series, meta, sealed_end, next);
     let mut buckets = rollup::envelope(level, day, usable(&open_part));
     if count > 0
+        && from < sealed_end
         && let Some(sealed) = sealed_buckets(
             conn,
             memo,
@@ -561,6 +567,7 @@ pub(crate) fn tier_in(
                         meta,
                         level,
                         (day, next),
+                        from,
                         &mut corrupt,
                     )?)
                 };

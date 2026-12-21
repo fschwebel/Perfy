@@ -608,6 +608,156 @@ fn the_sealed_part_of_a_day_is_computed_once_for_the_views_of_a_database() {
     );
 }
 
+/// BC-3323 (item 516): a round of queries over more sealed buckets than the readers' cache holds, asked again in the
+/// same order, finds what it kept. The series picker of Measurements asks every series of the catalogue over the page
+/// range in one column, 64 series per request; over the 15-minute preset that is the minute tier, and in the 15
+/// minutes after a seal the range starts before the new mark, so each series computes the sealed part of today. Here
+/// 120 series of a 1 Hz group with one sample a minute from 00:00 to 20:10, asked over 19:55 to 20:10: 1 200 minute
+/// buckets each, 144 000 in all, more than `MAX_BUCKETS`. Evicted in the order they were stored, the entries of each
+/// request left before the next round asked for them, and the second round found none.
+#[test]
+fn a_round_of_more_sealed_days_than_the_cache_holds_finds_what_it_kept() {
+    use crate::sealed_days::MAX_BUCKETS;
+    let dir = TestDir::new("query-sealed-days-round");
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, policy());
+    w.register_group(GroupId(1), "1 Hz", SECOND).expect("group");
+    let ids: Vec<SeriesId> = (0..120)
+        .map(|i| {
+            w.register_series(
+                &crate::testutil::desc(&format!("m{i}"), 1.0),
+                GroupId(1),
+                ts(BASE),
+            )
+            .expect("series")
+        })
+        .collect();
+    let end = BASE + 20 * HOUR + 10 * MINUTE;
+    let mut t = BASE;
+    while t < end {
+        let samples: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, Some(((t / MINUTE) % 50) as f64), SampleFlags::NONE))
+            .collect();
+        w.accept(&frame(GroupId(1), t, &samples)).expect("accept");
+        t += MINUTE;
+    }
+    w.stage().expect("flush");
+    let path = dir.join("perfy.db");
+    let shared = Arc::new(SharedOpenBlock::new());
+    let round = || -> u64 {
+        let before = shared.sealed_day_stats().hits;
+        for request in ids.chunks(64) {
+            let view = StoreView::open_shared(&path, &shared).expect("view");
+            for id in request {
+                let r = view
+                    .query_series(*id, ts(end - 15 * MINUTE), ts(end), 1)
+                    .expect("query");
+                assert_eq!(r.tier, Tier::L1);
+            }
+        }
+        shared.sealed_day_stats().hits - before
+    };
+    assert_eq!(round(), 0, "the first round computes every series");
+    assert_eq!(
+        round(),
+        (MAX_BUCKETS / 1_200) as u64,
+        "the second finds the 109 series kept"
+    );
+    assert!(shared.sealed_day_stats().buckets <= MAX_BUCKETS);
+}
+
+/// One sample a minute of `pair` (series of group 1, 1 s) over `[from, to)`, the second series valid every third
+/// minute only, and none from 20:20 to 20:30 of day 0; staged.
+fn minutes_of(w: &mut Writer, pair: [SeriesId; 2], from: i64, to: i64) {
+    let hole = (BASE + 20 * HOUR + 20 * MINUTE)..(BASE + 20 * HOUR + 30 * MINUTE);
+    let mut t = from;
+    while t < to {
+        if !hole.contains(&t) {
+            let m = (t - BASE) / MINUTE;
+            w.accept(&frame(
+                GroupId(1),
+                t,
+                &[
+                    (pair[0], Some((m % 50) as f64), SampleFlags::NONE),
+                    (pair[1], (m % 3 == 0).then_some(1.0), SampleFlags::NONE),
+                ],
+            ))
+            .expect("accept");
+        }
+        t += MINUTE;
+    }
+    w.stage().expect("flush");
+}
+
+/// BC-980 (item 516): a query whose range starts at or after the group's sealed-until mark reads nothing of the
+/// sealed part of the day, whose buckets all end before the range. The series picker of Measurements asks every
+/// series over the last 15 minutes in one column, the minute tier, every 15 s; each of its queries computed or read
+/// the whole sealed part of today, up to 1 200 buckets of up to five 4 h blocks, to use none of it. Here one sample a
+/// minute from 00:00 to 20:40, so the mark is at 20:00: queries from 20:00 on, on the minute and the hour tier,
+/// through a view with the readers' cache, ask it for nothing (before, 4 misses and 2 hits).
+#[test]
+fn a_range_after_the_sealed_until_mark_reads_no_sealed_block() {
+    use crate::sealed_days::SealedDayStats;
+    let dir = TestDir::new("query-after-the-mark");
+    let (mut w, series) = fixture(dir.path(), policy());
+    let pair = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
+    let seal = BASE + 20 * HOUR;
+    minutes_of(&mut w, pair, BASE, seal + 40 * MINUTE);
+    let shared = Arc::new(SharedOpenBlock::new());
+    let view = StoreView::open_shared(&dir.join("perfy.db"), &shared).expect("view");
+    for (from, to, tier) in [
+        (seal + 5 * MINUTE, seal + 35 * MINUTE, Tier::L1),
+        (seal, seal + 40 * MINUTE, Tier::L1),
+        (seal, seal + HOUR, Tier::L2),
+    ] {
+        for s in pair {
+            let r = view.query_series(s, ts(from), ts(to), 1).expect("query");
+            assert_eq!(r.tier, tier);
+            assert!(!r.columns.is_empty(), "the open block's minutes are read");
+        }
+    }
+    assert_eq!(shared.sealed_day_stats(), SealedDayStats::default());
+}
+
+/// Item 516: ranges that start at the sealed-until mark or after it, and ranges across it, answer on the minute and
+/// the hour tier as the stored rollups of the day do once the daily job ran: the open block's part of the day alone
+/// gives every bucket of a range after the mark. One sample a minute from 00:00 to 21:10 (the mark at 20:00, a hole
+/// from 20:20 to 20:30), then on to 00:10 of the next day and the daily job.
+#[test]
+fn ranges_from_and_across_the_sealed_until_mark_answer_like_the_stored_rollups() {
+    let dir = TestDir::new("query-after-the-mark-rollups");
+    let (mut w, series) = fixture(dir.path(), policy());
+    let pair = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
+    let seal = BASE + 20 * HOUR;
+    let live_end = seal + HOUR + 10 * MINUTE;
+    minutes_of(&mut w, pair, BASE, live_end);
+    let asks = [
+        (seal + 5 * MINUTE, seal + 50 * MINUTE, 3, Tier::L1),
+        (seal, seal + HOUR, 7, Tier::L1),
+        (seal, seal + HOUR, 1, Tier::L2),
+        (seal - 30 * MINUTE, seal + 30 * MINUTE, 4, Tier::L1),
+        (seal - HOUR, seal + HOUR, 2, Tier::L2),
+    ];
+    let answers = |w: &Writer| -> Vec<QueryResult> {
+        asks.iter()
+            .flat_map(|(from, to, px, tier)| {
+                pair.iter()
+                    .map(move |s| columns(w, *s, *from, *to, *px, *tier))
+            })
+            .collect()
+    };
+    let live = answers(&w);
+    assert!(live.iter().all(|r| !r.columns.is_empty()));
+    minutes_of(&mut w, pair, live_end, BASE + DAY + 10 * MINUTE);
+    w.run_daily(
+        ts(BASE + DAY + 5 * MINUTE),
+        &crate::jobs::JobPolicy::default(),
+    )
+    .expect("daily job");
+    assert_eq!(answers(&w), live);
+}
+
 /// A chunk blob holding the samples of `blob` with every valid value raised by one.
 fn raised(blob: &[u8]) -> Vec<u8> {
     let mut samples = crate::chunk::decode_chunk(blob).expect("chunk");

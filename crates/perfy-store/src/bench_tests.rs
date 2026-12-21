@@ -270,14 +270,13 @@ fn slow_bench_query_inside_the_open_block() {
     );
 }
 
-/// A store for the charts of today (P-F14 of the 0.2.4 audit): 30 series at 1 Hz, five sealed 4 h blocks
+/// A store for the charts of today (P-F14 of the 0.2.4 audit): `series` series at 1 Hz, five sealed 4 h blocks
 /// (00:00 to 20:00, written directly, with the group's sealed-until mark) and half an hour in the open block,
 /// staged. No daily job ran, so no day has a stored rollup. Returns the series and the end of the data.
-fn store_of_today(dir: &TestDir) -> (Writer, Vec<SeriesId>, i64) {
-    const SERIES: usize = 30;
-    let (mut w, ids) = wide_writer(dir, SERIES, StagePolicy::default());
+fn store_of_today(dir: &TestDir, series: usize) -> (Writer, Vec<SeriesId>, i64) {
+    let (mut w, ids) = wide_writer(dir, series, StagePolicy::default());
     let mut rng = Rng::new(10);
-    let mut values = vec![0i64; SERIES];
+    let mut values = vec![0i64; series];
     for block in 0..5 {
         let start = BASE + block * 4 * HOUR;
         let ticks: Vec<Timestamp> = (0..14_400).map(|i| ts(start + i * SECOND)).collect();
@@ -317,7 +316,7 @@ fn store_of_today(dir: &TestDir) -> (Writer, Vec<SeriesId>, i64) {
 fn slow_bench_rollup_tier_of_today() {
     use crate::view::StoreView;
     let dir = TestDir::new("bench-today");
-    let (_w, ids, end) = store_of_today(&dir);
+    let (_w, ids, end) = store_of_today(&dir, 30);
     let path = dir.join("perfy.db");
     let from = BASE - 6 * DAY;
     bench("7 days in minute buckets, 30 series, no cache", 10, || {
@@ -342,7 +341,7 @@ fn slow_bench_rollup_tier_of_today_cached() {
     use crate::shared_open::SharedOpenBlock;
     use crate::view::StoreView;
     let dir = TestDir::new("bench-today-cached");
-    let (_w, ids, end) = store_of_today(&dir);
+    let (_w, ids, end) = store_of_today(&dir, 30);
     let path = dir.join("perfy.db");
     let from = BASE - 6 * DAY;
     let shared = std::sync::Arc::new(SharedOpenBlock::new());
@@ -377,6 +376,77 @@ fn slow_bench_rollup_tier_of_today_cached() {
         stats.buckets,
         (stats.buckets * std::mem::size_of::<crate::rollup::BucketEnvelope>()) as f64 / 1e6
     );
+}
+
+/// Rounds of the series picker over `[from, to)` on the store at `path` (item 516): the series `ids` in one column, 64
+/// per request and view, through a new readers' cache. Prints the first round, the median and p95 of the next 10,
+/// and how many series the last one found in the cache.
+fn picker_rounds(path: &std::path::Path, ids: &[SeriesId], (from, to): (i64, i64), name: &str) {
+    use crate::shared_open::SharedOpenBlock;
+    use crate::view::StoreView;
+    let shared = std::sync::Arc::new(SharedOpenBlock::new());
+    let round = || {
+        let before = shared.sealed_day_stats().hits;
+        let time = timed(|| {
+            for request in ids.chunks(64) {
+                let view = StoreView::open_shared(path, &shared).expect("view");
+                for id in request {
+                    let r = view.query_series(*id, ts(from), ts(to), 1).expect("query");
+                    assert_eq!(r.tier, Tier::L1);
+                    std::hint::black_box(r);
+                }
+            }
+        });
+        (time, shared.sealed_day_stats().hits - before)
+    };
+    let (first, hits) = round();
+    println!(
+        "BENCH series picker round {name}, {} series in minute buckets, first round: {:.1} ms, {hits} hits",
+        ids.len(),
+        first.as_secs_f64() * 1e3
+    );
+    let mut found = 0;
+    bench(
+        &format!(
+            "series picker round {name}, {} series in minute buckets",
+            ids.len()
+        ),
+        10,
+        || {
+            let (time, hits) = round();
+            found = hits;
+            time
+        },
+    );
+    println!(
+        "BENCH series picker round {name}: {found} of {} series from the cache, {} buckets held",
+        ids.len(),
+        shared.sealed_day_stats().buckets
+    );
+}
+
+/// The rounds of the series picker of Measurements over the 15-minute preset (item 516): every series of the
+/// catalogue in one column, each on the minute tier. 420 series at 1 Hz (the development PC's catalogue series of
+/// the groups sealed in 4 h blocks outside the label group, 2026-12-21), today from five sealed 4 h blocks and half
+/// an hour in the open block. In the 15 minutes after the 20:00 seal (the round of 20:10, over 19:55 to 20:10) each
+/// series needs the sealed part of today: 504 000 buckets, more than the readers' cache holds, so the first round
+/// computes every series and the next ones find what the cache kept (BC-3323). After those 15 minutes (the round of
+/// 20:30, over 20:15 to 20:30) the range starts after the sealed part, which no series reads (BC-980).
+#[test]
+fn slow_bench_series_picker_round_of_today() {
+    const SERIES: usize = 420;
+    let dir = TestDir::new("bench-picker-round");
+    let (_w, ids, end) = store_of_today(&dir, SERIES);
+    let path = dir.join("perfy.db");
+    let seal = BASE + 20 * HOUR;
+    let minutes = |m: i64| m * 60 * SECOND;
+    picker_rounds(
+        &path,
+        &ids,
+        (seal - minutes(5), seal + minutes(10)),
+        "after the 20:00 seal",
+    );
+    picker_rounds(&path, &ids, (end - minutes(15), end), "at 20:30");
 }
 
 /// The seal of one 4 h block of 300 series at 1 Hz (P-F19 of the 0.2.4 audit), staged every 5 s: the frame of

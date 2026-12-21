@@ -971,14 +971,51 @@ Resolution = max(sensor LSB, analysis step):
   that met a corrupt row is not kept; an entry outlives a row that became corrupt after it was computed until the next seal
   or until the writer moves the row aside. A day in which no sealed block of the group starts (the days before
   the first data of a store) is not read at all. Without a mark (a store filled without a writer) the day is read
-  whole, as before. Bound: 131 072 buckets (4 MiB), the entries stored first leave first. Measured (release build,
-  30 series over 7 days in minute buckets, today from five sealed 4 h blocks and the open block, no daily job
-  yet; `slow_bench_rollup_tier_of_today`, 2026-11-15): 78 to 79 ms per round before; 68 to 69 ms without the
+  whole, as before. A range that starts at or after the mark (the open block's part of today) reads nothing of the
+  sealed part (item 516, BC-980): every bucket of it ends before the range. Before, each such query read or computed
+  the whole sealed part of today, up to 1 200 minute buckets from up to five 4 h blocks per series, to use none of it.
+  Bound: 131 072 buckets (4 MiB). To make room, the entries of the oldest data leave first: by day,
+  then by sealed-until mark (an entry computed before a seal leaves before one computed after it), then the one used
+  least recently; a new entry of data older than that of every kept entry is not kept, nor one of data as old as the
+  oldest kept while each kept entry of that age was used within the last minute (item 516, BC-3323): six times the
+  shortest interval at which the window asks a range it follows again (10 s; the series picker over the 15-minute
+  preset asks every 15 s). So a round of queries over more buckets than the bound, asked again in the same order,
+  finds what it kept the time before; when the entries stored first left first, each entry of such a round left
+  before the round asked for it again. A round no longer asked gives way to the next round a minute after its last
+  use (with 15 minutes, the charts asked after the picker closed found no room for a quarter of an hour).
+  Such rounds exist. The series picker of Measurements asks every series of the catalogue over the page range in one
+  column: over the 15-minute preset, every 15 s, the minute tier for every series sampled every 18 s or more often.
+  Its range starts before the mark in the 15 minutes after each seal (00:00, 04:00, ..., 20:00 UTC); each series of a
+  group sealed in 4 h blocks (a period of 1.4 s or less) then asks for the sealed part of today, with or without
+  samples (its group's ticks rows suffice), and the series of groups sealed in daily blocks have none of today. The
+  development PC's catalogue (488 series, 2026-12-21; each series' group period read over the pipe with
+  `QuerySeriesCoverage`) holds 470 series of a 1 s period, 50 of them in the label group (computed each time, never
+  kept), and 18 of 30 s to 10 min. The other 420 series of a 1 s period ask for 100 800 buckets after the 04:00 seal
+  (within the bound), 201 600 after the 08:00 one, 504 000 after the 20:00 one (the bound keeps 109 entries) and,
+  after midnight until the daily job, the whole day before, 604 800 (91 entries). The charts of the Overview and of the
+  six views on the minute tier (7 days, 30 days in 864 columns or more, 24 h in fewer than 1 728) take at most 62
+  series of that catalogue, 89 280 buckets, within the bound; a layout of the user's (up to 10 charts of 64 series;
+  "all N" in the picker checks a whole family) can take more than the 91 to 109 entries the bound holds, and keeps
+  what fits in the same way. Compare reads raw samples and asks nothing of the cache. Measured (release build,
+  `slow_bench_series_picker_round_of_today`: 420 series at 1 Hz, today from five sealed 4 h blocks and half an hour of
+  the open block, 64 series per view; each run gives the median of 10 rounds after a first one; three runs of each
+  build, alternately, the process pinned to one logical processor while other builds ran on the PC: the package
+  18.9 % busy on average, 61.9 % at most; 2026-12-21). In the 15 minutes after the 20:00 seal, a round found 109 of
+  the 420 series in the cache, 0 when the entries stored first left first, and took 429 to 473 ms against 586 to
+  634 ms. After those 15 minutes, a round reads no sealed block: 17 to 19 ms, against 573 to 609 ms before item 516
+  and 420 to 449 ms with the new order alone (109 series found).
+  Measured when the cache came (release build, 30 series over 7 days in minute buckets, today from five sealed 4 h
+  blocks and the open block, no daily job yet; `slow_bench_rollup_tier_of_today`, 2026-11-15): 78 to 79 ms per
+  round before; 68 to 69 ms without the
   cache; with it 73 to 74 ms for the first round and 3.0 ms for the next ones, 1.15 MB held. Tested:
-  `the_sealed_part_of_a_day_is_computed_once_for_the_views_of_a_database`, and
+  `the_sealed_part_of_a_day_is_computed_once_for_the_views_of_a_database`,
   `views_with_the_cache_of_sealed_days_answer_like_views_without_it` (random frames, seals, a daily job, a label
   chunk rewritten in place, chunk and ticks rows moved to quarantine; it fails without the label rule and
-  without either row count).
+  without either row count), `a_round_of_more_sealed_days_than_the_cache_holds_finds_what_it_kept` (120 series
+  of 1 200 buckets asked twice in 64-series requests over 19:55 to 20:10: the second round finds 109 of them; 0 with
+  eviction in the order stored), `a_range_after_the_sealed_until_mark_reads_no_sealed_block` (4 misses and 2 hits
+  before item 516), `ranges_from_and_across_the_sealed_until_mark_answer_like_the_stored_rollups`, and the cache's own
+  tests in `sealed_days.rs` (the order of eviction, `IDLE`'s minute, the bound).
   The Advice worker's memo of sealed process blocks (item 503, advisor.md §12.5a) checks `proc_block` rows by
   identity too: row id, block start, tick and row counts and blob length (`proc_query::sealed_blocks`, which reads
   the record, not the blob's pages), for the blocks before the group's sealed-until mark. A process block is
