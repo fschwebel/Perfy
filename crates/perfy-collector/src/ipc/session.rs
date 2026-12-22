@@ -90,28 +90,8 @@ pub(super) struct Out<'a> {
 impl Out<'_> {
     /// Sends one message; an error means the connection is unusable.
     fn send(&mut self, m: &ServerMessage) -> Result<(), ()> {
-        let frame = self.encode(m)?;
+        let frame = encode(m, self.redaction)?;
         self.write(frame)
-    }
-
-    /// One message as a frame; one that does not encode (a cap exceeded) becomes an `Internal` error.
-    fn encode(&self, m: &ServerMessage) -> Result<Vec<u8>, ()> {
-        m.to_frame().or_else(|e| {
-            let req_id = match m {
-                ServerMessage::Reply { req_id, .. } => Some(*req_id),
-                _ => None,
-            };
-            let fallback = ServerMessage::Error(ErrorReply {
-                req_id,
-                code: ErrorCode::Internal,
-                detail: sanitize::redacted(
-                    &format!("the answer could not be encoded: {e}"),
-                    self.redaction,
-                    MAX_DETAIL,
-                ),
-            });
-            fallback.to_frame().map_err(|_| ())
-        })
     }
 
     /// Writes one frame from [`Out::encode`], handing its buffer to the pipe (item 539: not copied into the pipe's
@@ -148,13 +128,33 @@ impl Out<'_> {
     }
 
     /// Sends a reply; the reply is dropped once encoded, before its frame is written (item 539: a `QuerySeries`
-    /// reply of 8 MB is not held while its frame of 8 MB waits for the client).
+    /// reply of 8 MB is not held while its frame of 8 MB waits for the client). The message is a temporary of the
+    /// statement that encodes it, so nothing can hold it past that statement.
     fn reply(&mut self, req_id: u64, reply: Reply) -> Result<(), ()> {
-        let m = ServerMessage::Reply { req_id, reply };
-        let frame = self.encode(&m)?;
-        drop(m);
+        let frame = encode(&ServerMessage::Reply { req_id, reply }, self.redaction)?;
         self.write(frame)
     }
+}
+
+/// One message as a frame ([`ServerMessage::to_frame`]); one that does not encode (a cap exceeded) becomes an
+/// `Internal` error for the same request, its detail redacted. `Err` only when that error does not encode either.
+pub(super) fn encode(m: &ServerMessage, redaction: &Redaction) -> Result<Vec<u8>, ()> {
+    m.to_frame().or_else(|e| {
+        let req_id = match m {
+            ServerMessage::Reply { req_id, .. } => Some(*req_id),
+            _ => None,
+        };
+        let fallback = ServerMessage::Error(ErrorReply {
+            req_id,
+            code: ErrorCode::Internal,
+            detail: sanitize::redacted(
+                &format!("the answer could not be encoded: {e}"),
+                redaction,
+                MAX_DETAIL,
+            ),
+        });
+        fallback.to_frame().map_err(|_| ())
+    })
 }
 
 /// The error answer to a refused frame prefix.

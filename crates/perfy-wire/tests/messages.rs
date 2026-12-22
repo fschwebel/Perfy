@@ -93,6 +93,37 @@ fn a_series_data_frame_is_built_at_its_size() {
     });
 }
 
+/// Item 539: the `SeriesMeans` and `SeriesCoverage` replies' `encoded_len` is their encoded length, and their frames
+/// are built in buffers of exactly their size, as a `SeriesData` reply's (the window asks up to 7,200 columns).
+#[test]
+fn means_and_coverage_frames_are_built_at_their_size() {
+    check("wire-means-coverage-frame-size", 5_000, |rng, _| {
+        let (reply, counted, len) = if rng.chance(0.5) {
+            let m = fixtures::series_means(rng);
+            let len = to_bytes(&m).map_err(|e| e.to_string())?.len();
+            (Reply::SeriesMeans(m.clone()), m.encoded_len(), len)
+        } else {
+            let c = fixtures::series_coverage(rng);
+            let len = to_bytes(&c).map_err(|e| e.to_string())?.len();
+            (Reply::SeriesCoverage(c.clone()), c.encoded_len(), len)
+        };
+        let msg = ServerMessage::Reply {
+            req_id: fixtures::u64v(rng),
+            reply,
+        };
+        let frame = msg.to_frame().map_err(|e| e.to_string())?;
+        (counted == len && frame.capacity() == frame.len())
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "{counted} bytes counted for {len}; frame of {} in {}",
+                    frame.len(),
+                    frame.capacity()
+                )
+            })
+    });
+}
+
 /// Item 539: the largest `SeriesData` reply of `perfy export` (64 series of 7,200 columns, each with 1,024 gaps) is
 /// framed in a buffer of its size. Per series: the id (1 byte), the column count (2), 128 columns of 17 bytes and
 /// 7,072 of 18 (indexes from 128 take two bytes), the gap count (2) and 1,024 gaps of 17 bytes: 146,885 bytes; with

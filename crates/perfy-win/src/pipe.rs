@@ -398,6 +398,13 @@ impl Op {
         unsafe { CancelIoEx(handle, self.ov.get()) };
         let _ = self.result(handle, true);
     }
+
+    /// Replaces the slot's buffer with `data` and returns the old one, once an operation still pending on it is
+    /// cancelled and waited for (SG1A-F10, item 539): the old buffer is never freed while the OS reads it.
+    fn replace_buf(&mut self, handle: HANDLE, data: Vec<u8>) -> Vec<u8> {
+        self.cancel(handle);
+        std::mem::replace(&mut self.buf, data)
+    }
 }
 
 // SAFETY: the raw pointer inside OVERLAPPED is the event handle owned by the same `Op`; kernel handles and
@@ -720,8 +727,7 @@ impl Pipe {
         let h = self.raw();
         // A write left pending (none should be) is cancelled and waited for before its buffer is replaced
         // (SG1A-F10).
-        self.write.cancel(h);
-        self.write.buf = data;
+        drop(self.write.replace_buf(h, data));
         let written = self.write_slot(deadline_after(timeout));
         self.trim_write_slot();
         written
@@ -1069,6 +1075,84 @@ mod tests {
         let got = reader.join().unwrap();
         assert!(got.ends_with(b"after"), "{} bytes", got.len());
         assert!(got[..got.len() - 5].iter().all(|&b| b == 5));
+    }
+
+    /// Regression (SG1A-F10, item 539): replacing the write slot's buffer (`write_owned`) ends a write left pending
+    /// on it first, so the old buffer is returned, and freed, only once the OS no longer reads it.
+    #[test]
+    fn os_replacing_the_write_buffer_ends_a_pending_write_first() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let _client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        let h = srv.raw();
+        srv.write.buf = vec![5u8; 1 << 20];
+        let len = u32::try_from(srv.write.buf.len()).unwrap();
+        let ptr = srv.write.buf.as_ptr();
+        let ov = srv.write.fresh(h);
+        // SAFETY: `ptr` points to `len` readable bytes of the slot's buffer, which stays allocated and untouched
+        // until the write completes or is cancelled (replace_buf below cancels and waits first); `ov` is the slot's
+        // boxed OVERLAPPED; the handle is live.
+        let ok = unsafe { WriteFile(h, ptr, len, std::ptr::null_mut(), ov) };
+        // SAFETY: reads the calling thread's last-error value; no preconditions.
+        assert!(ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING);
+        srv.write.pending = true;
+        let old = srv.write.replace_buf(h, b"after".to_vec());
+        assert_eq!(
+            (srv.write.pending, old.len(), srv.write.buf.as_slice()),
+            (false, 1 << 20, b"after".as_slice())
+        );
+    }
+
+    /// Regression (SG1A-F10, item 539): `write_owned` cancels and waits for a write left pending before it replaces,
+    /// and so frees, the buffer that write reads; the new data arrives after the part of the old write that the pipe
+    /// had taken in (less than the old write: the client reads only after `write_owned` has cancelled it).
+    #[test]
+    fn os_write_owned_cancels_a_pending_write_before_replacing_its_buffer() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        let h = srv.raw();
+        srv.write.buf = vec![5u8; 1 << 20];
+        let len = u32::try_from(srv.write.buf.len()).unwrap();
+        let ptr = srv.write.buf.as_ptr();
+        let ov = srv.write.fresh(h);
+        // SAFETY: `ptr` points to `len` readable bytes of the slot's buffer, which stays allocated and untouched
+        // until the write completes or is cancelled (write_owned below cancels and waits first); `ov` is the slot's
+        // boxed OVERLAPPED; the handle is live.
+        let ok = unsafe { WriteFile(h, ptr, len, std::ptr::null_mut(), ov) };
+        // SAFETY: reads the calling thread's last-error value; no preconditions.
+        assert!(ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING);
+        srv.write.pending = true;
+        let reader = std::thread::spawn(move || {
+            // The client reads once `write_owned` has had the time to cancel the old write.
+            std::thread::sleep(Duration::from_millis(300));
+            let mut got = Vec::new();
+            let end = Instant::now() + Duration::from_secs(20);
+            while !got.ends_with(b"after") && Instant::now() < end {
+                if let ReadOutcome::Data(d) = client.read(Duration::from_millis(200)).unwrap() {
+                    got.extend_from_slice(d);
+                }
+            }
+            got
+        });
+        srv.write_owned(b"after".to_vec(), Duration::from_secs(10))
+            .unwrap();
+        let pending = srv.write.pending;
+        let got = reader.join().unwrap();
+        let before = got.len().saturating_sub(5);
+        assert_eq!(
+            (
+                pending,
+                got.ends_with(b"after"),
+                got[..before].iter().all(|&b| b == 5),
+                before < 1 << 20
+            ),
+            (false, true, true, true),
+            "{} bytes",
+            got.len()
+        );
     }
 
     /// R476-B7: after a large message, written or timed out, the write slot keeps at most `WRITE_KEPT` bytes of

@@ -1207,41 +1207,44 @@ wire_struct!(SeriesData {
     series: (list "series envelopes", MAX_QUERY_IDS),
 });
 
+/// The bytes a list encodes to: its count as a varint, then its elements of `len` bytes each.
+fn list_len<T>(items: &[T], len: impl Fn(&T) -> usize) -> usize {
+    items
+        .iter()
+        .map(len)
+        .fold(varint_len(items.len() as u64), usize::saturating_add)
+}
+
+/// The bytes a [`Column`] encodes to: the index as a varint, then first, min, max and last as four f32.
+fn column_len(c: &Column) -> usize {
+    varint_len(u64::from(c.index)).saturating_add(16)
+}
+
+/// The bytes a [`Gap`] encodes to: two timestamps as zigzag varints, then the reason's byte.
+fn gap_len(g: &Gap) -> usize {
+    varint_len(zigzag(g.from.micros()))
+        .saturating_add(varint_len(zigzag(g.to.micros())))
+        .saturating_add(1)
+}
+
+/// The bytes a reply of envelopes encodes to: the tier's byte, then the list of envelopes of `len` bytes each.
+fn envelopes_len<T>(series: &[T], len: impl Fn(&T) -> usize) -> usize {
+    list_len(series, len).saturating_add(1)
+}
+
 impl SeriesEnvelope {
     /// The bytes this envelope encodes to, when it encodes (item 539: the reply's buffer is allocated at this size).
     pub fn encoded_len(&self) -> usize {
-        let columns: usize = self
-            .columns
-            .iter()
-            // The index as a varint, then first, min, max and last as four f32.
-            .map(|c| varint_len(u64::from(c.index)).saturating_add(16))
-            .fold(0, usize::saturating_add);
-        let gaps: usize = self
-            .gaps
-            .iter()
-            // Two timestamps as zigzag varints, then the reason's byte.
-            .map(|g| {
-                varint_len(zigzag(g.from.micros()))
-                    .saturating_add(varint_len(zigzag(g.to.micros())))
-                    .saturating_add(1)
-            })
-            .fold(0, usize::saturating_add);
         varint_len(u64::from(self.id.0))
-            .saturating_add(varint_len(self.columns.len() as u64))
-            .saturating_add(columns)
-            .saturating_add(varint_len(self.gaps.len() as u64))
-            .saturating_add(gaps)
+            .saturating_add(list_len(&self.columns, column_len))
+            .saturating_add(list_len(&self.gaps, gap_len))
     }
 }
 
 impl SeriesData {
     /// The bytes this reply encodes to, when it encodes: the tier's byte, the envelope count and the envelopes.
     pub fn encoded_len(&self) -> usize {
-        self.series
-            .iter()
-            .map(SeriesEnvelope::encoded_len)
-            .fold(1, usize::saturating_add)
-            .saturating_add(varint_len(self.series.len() as u64))
+        envelopes_len(&self.series, SeriesEnvelope::encoded_len)
     }
 }
 
@@ -1331,7 +1334,24 @@ wire_struct!(SeriesMeans {
     series: (list "series envelopes", MAX_QUERY_IDS),
 });
 
+impl MeanEnvelope {
+    /// The bytes this envelope encodes to, when it encodes ([`SeriesEnvelope::encoded_len`] with a mean, an f32,
+    /// per column).
+    pub fn encoded_len(&self) -> usize {
+        varint_len(u64::from(self.id.0))
+            .saturating_add(list_len(&self.columns, |c| {
+                column_len(&c.column).saturating_add(4)
+            }))
+            .saturating_add(list_len(&self.gaps, gap_len))
+    }
+}
+
 impl SeriesMeans {
+    /// The bytes this reply encodes to, when it encodes ([`SeriesData::encoded_len`]).
+    pub fn encoded_len(&self) -> usize {
+        envelopes_len(&self.series, MeanEnvelope::encoded_len)
+    }
+
     /// The envelopes as [`SeriesData`], and the means of each series' columns in the same order.
     pub fn split(self) -> (SeriesData, Vec<Vec<f32>>) {
         let mut means = Vec::with_capacity(self.series.len());
@@ -1468,7 +1488,27 @@ pub struct SampleCounts {
     pub samples: Vec<u32>,
 }
 
+impl CountEnvelope {
+    /// The bytes this envelope encodes to, when it encodes ([`MeanEnvelope::encoded_len`] with the period and each
+    /// column's sample count as varints).
+    pub fn encoded_len(&self) -> usize {
+        varint_len(u64::from(self.id.0))
+            .saturating_add(varint_len(self.period_us))
+            .saturating_add(list_len(&self.columns, |c| {
+                column_len(&c.mean.column)
+                    .saturating_add(4)
+                    .saturating_add(varint_len(u64::from(c.samples)))
+            }))
+            .saturating_add(list_len(&self.gaps, gap_len))
+    }
+}
+
 impl SeriesCoverage {
+    /// The bytes this reply encodes to, when it encodes ([`SeriesData::encoded_len`]).
+    pub fn encoded_len(&self) -> usize {
+        envelopes_len(&self.series, CountEnvelope::encoded_len)
+    }
+
     /// The reply without the counts: what `QuerySeriesMeans` answers for the same query.
     pub fn into_means(self) -> SeriesMeans {
         SeriesMeans {
@@ -1863,19 +1903,23 @@ impl ServerMessage {
         Ok(bytes)
     }
 
-    /// The payload's length where it is worth computing before the encoding: a `SeriesData` reply (up to 9.4 MB
-    /// for a `perfy export` request); 0 for the others, whose buffer grows as they are encoded. A reply beyond the
-    /// cap is refused once encoded; the hint never asks more than the cap.
+    /// The payload's length where it is worth computing before the encoding: the replies of series columns,
+    /// `SeriesData` (up to 9.4 MB for a `perfy export` request), `SeriesMeans` and `SeriesCoverage` (up to about
+    /// 12 MB at the request caps, 64 series of 7,200 columns; the window asks up to 7,200 columns per request); 0
+    /// for the others, whose buffer grows as they are encoded. A reply beyond the cap is refused once encoded; the
+    /// hint never asks more than the cap.
     fn frame_len_hint(&self) -> usize {
-        match self {
-            ServerMessage::Reply {
-                req_id,
-                reply: Reply::SeriesData(data),
-            } => varint_len(*req_id)
-                .saturating_add(1)
-                .saturating_add(data.encoded_len()),
-            _ => 0,
-        }
+        let ServerMessage::Reply { req_id, reply } = self else {
+            return 0;
+        };
+        let body = match reply {
+            Reply::SeriesData(data) => data.encoded_len(),
+            Reply::SeriesMeans(means) => means.encoded_len(),
+            Reply::SeriesCoverage(coverage) => coverage.encoded_len(),
+            _ => return 0,
+        };
+        // The request id, the reply's tag, then the reply.
+        varint_len(*req_id).saturating_add(1).saturating_add(body)
     }
 
     /// Decodes a buffer holding exactly one frame.

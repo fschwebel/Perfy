@@ -380,7 +380,8 @@ counters as above.
 
 - Every export wrote the same 29,732,822 rows, 1,666,092,666 bytes, with the same SHA-256 for both builds. The
   times overlap (means 9.62 s and 10.11 s of wall time, 5.50 s and 5.60 s of host CPU) on a PC running other builds;
-  the counting pass of `encoded_len` is not timed apart. Between exports both hosts held 40-44 MiB, against 16-26 MiB
+  the counting pass of `encoded_len` is not timed apart, and five runs per build on a loaded PC do not exclude a
+  cost of a few percent from it and from the allocation per reply. Between exports both hosts held 40-44 MiB, against 16-26 MiB
   on the store of 03:15 UTC (inferred: the shared copy of an open block of 18.5 h instead of 3.25 h); the before
   host's peak, above V5's 100 MB on this store, is under it after the change.
 
@@ -421,9 +422,13 @@ each. A query costs its rebuild time (section 4.5) on a query thread.
   held a median of 38.5 MiB above its request's start (item 539, section 4.5, measured on 2026-12-22 on a store with
   18.5 h in the open block, where the peak reached 99.9-102.9 MiB); since item 539 a median of 17.8 MiB at its largest
   step (the reply's envelopes and its frame; the frame alone while it is written), and that export's peak is
-  75.1-79.0 MiB. Not measured on the installed service: on the estimate above, an export at the end of a block (about
-  45-50 MB held with the shared copy) would reach about 64-70 MB with its replies and about 81-87 MB with the kept
-  blocks (82-96 MB and 99-113 MB before item 539). The
+  75.1-79.0 MiB. Not measured on the installed service; estimated from the estimate above (about 45-50 MB held at
+  the end of a block, with the shared copy) plus what an export added on the console host, its peak less the level
+  between exports. Before item 539, on the store of 03:15 UTC: 60.6 MiB less 16-26 MiB, 35-45 MiB (36-47 MB), so
+  about 81-97 MB with the replies, and about 98-114 MB with the kept blocks at their 16 MiB (16.8 MB). On the store
+  of 18:34 UTC, where the console host kept blocks in both builds: 99.9-102.9 MiB less 40-44 MiB, 56-63 MiB
+  (59-66 MB), so about 104-116 MB, before item 539; 75.1-79.0 MiB less 40-44 MiB, 31-39 MiB (33-41 MB), so about
+  78-91 MB, with it, and about 61-74 MB without the kept blocks (less their bound of 16.8 MB). The
   decoded blocks of the Advice readers count toward the evaluation's memory, at most 16 MiB (item 504, §8.7), and
   the first evaluation of a process gained about 81 MiB in a test process (§8.6, §8.7); neither is in the estimate
   above.

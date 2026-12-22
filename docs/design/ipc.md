@@ -559,9 +559,11 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   written from the pipe's write slot (an overlapped write needs a buffer that outlives a cancelled call); after each
   write the slot keeps at most 64 KiB (`perfy_win::pipe::WRITE_KEPT`, R476-B7: it kept the largest reply, up to
   16 MiB per connection). Item 539: a UI-pipe session encodes each message after its frame prefix in one buffer
-  (`ServerMessage::to_frame`; a `SeriesData` reply's buffer allocated at its encoded length) and hands that buffer
-  to the slot (`Pipe::write_owned`) instead of copying it, and drops a reply once encoded, before its frame is
-  written; every other framed write (`FrameConn::write_payload`) hands its frame over too.
+  (`ServerMessage::to_frame`; the buffer of a `SeriesData`, `SeriesMeans` or `SeriesCoverage` reply allocated at
+  its encoded length, the others grown as they are encoded) and hands that buffer to the slot (`Pipe::write_owned`,
+  which ends a write still pending on the slot before it frees the slot's old buffer, SG1A-F10) instead of copying
+  it, and drops a reply once encoded, before its frame is written; every other framed write
+  (`FrameConn::write_payload`) hands its frame over too.
 - Kept blocks (item 506, `perfy-collector` `ipc::kept_reads`): a connection's `QuerySeries` requests read the raw tier
   through the decoded sealed blocks of each series' last read of sealed blocks (`StoreView::query_series_kept`), so
   `perfy export`'s 2 h windows decode a compacted day once per series instead of once per window while the day's

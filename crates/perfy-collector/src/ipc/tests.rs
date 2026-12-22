@@ -18,7 +18,7 @@ use perfy_store::db::{Access, open};
 use perfy_store::view::StoreView;
 use perfy_store::writer::{StagePolicy, Writer};
 use perfy_testkit::TestDir;
-use perfy_wire::ui::{ClientKind, ErrorCode, Push, Reply, Request, SeriesSelection};
+use perfy_wire::ui::{ClientKind, ErrorCode, Push, Reply, Request, SeriesSelection, ServerMessage};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -1110,6 +1110,42 @@ fn the_series_reply_is_the_coverage_reply_less_its_means_and_counts() {
         })
         .collect();
     assert_eq!(answers, vec![(true, true); 2]);
+}
+
+/// Item 539 (`Out::send`, `Out::reply`): an answer that does not encode (here a `SeriesData` reply of more envelopes
+/// than the wire's list cap) is sent as an `Internal` error for the same request, so the connection stays usable;
+/// an answer that encodes is sent as its own frame.
+#[test]
+fn an_answer_that_does_not_encode_is_sent_as_an_internal_error_of_its_request() {
+    let envelopes = |n: usize| {
+        Reply::SeriesData(perfy_wire::ui::SeriesData {
+            tier: perfy_wire::ui::Tier::Raw,
+            series: (0..n)
+                .map(|i| perfy_wire::ui::SeriesEnvelope {
+                    id: SeriesId(u32::try_from(i).expect("id")),
+                    columns: Vec::new(),
+                    gaps: Vec::new(),
+                })
+                .collect(),
+        })
+    };
+    let answer = |n: usize| {
+        let m = ServerMessage::Reply {
+            req_id: 7,
+            reply: envelopes(n),
+        };
+        let frame = session::encode(&m, &Redaction::none()).expect("a frame");
+        match ServerMessage::from_frame(&frame).expect("one frame") {
+            ServerMessage::Error(e) => Some((e.req_id, e.code)),
+            ServerMessage::Reply { req_id: 7, .. } => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    let cap = perfy_wire::ui::MAX_QUERY_IDS;
+    assert_eq!(
+        (answer(cap), answer(cap + 1)),
+        (None, Some((Some(7), ErrorCode::Internal)))
+    );
 }
 
 /// Records an inventory snapshot taken at `secs` with `items` in the store at `db`.
