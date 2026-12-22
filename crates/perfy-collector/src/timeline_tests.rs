@@ -428,6 +428,10 @@ fn explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_de
     let inside = render_explain(&view, at(4 * 3600 - 100), &cfg).expect("explained");
     let after = render_explain(&view, at(4 * 3600 + 10), &cfg).expect("explained");
     let noted = |text: &str| text.lines().any(|l| l.starts_with(WITHOUT_P50));
+    // 571-tests-1: the stored label may also come from the relabel, so the line names no writer of it.
+    let claim = inside.lines().find(|l| l.starts_with(WITHOUT_P50)).map(|l| {
+        l.ends_with("so the explanation can differ from the label stored for it, which Perfy computed with them")
+    });
     let warm_up = after.lines().nth(1).map(|l| {
         l.starts_with(
             "read without: 290 s from 2026-10-04T03:55:10Z to 2026-10-04T03:59:59Z, which the recompute reads from the \
@@ -438,10 +442,11 @@ fn explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_de
         (
             noted(&inside),
             inside.contains("\nstate "),
+            claim,
             noted(&after),
             warm_up
         ),
-        (true, true, false, Some(true)),
+        (true, true, Some(true), false, Some(true)),
         "{inside}\n{after}"
     );
 }

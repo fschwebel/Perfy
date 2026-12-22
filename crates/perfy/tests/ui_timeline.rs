@@ -1948,7 +1948,7 @@ const EXPLAINED_WITHOUT_LINE: &str = "explained without frame.time.p50 and 2 mor
                                       frame.time.p50 and of 2 more series in the block of 2026-10-04T00:00:00Z do \
                                       not decode (frame.time.p50: checksum mismatch); this second is recomputed from \
                                       the series that decode, so the explanation can differ from the label stored for \
-                                      it, which the online classifier gave with them";
+                                      it, which Perfy computed with them";
 
 /// Item 571 (BC-3454): the service explained the second without the samples of some series, whose stored block does
 /// not decode. The panel shows the trace, as for any second, and a note that names the series in the window's words
@@ -1970,7 +1970,7 @@ fn a_second_explained_without_some_measurements_shows_the_trace_and_a_note_in_bo
             (
                 "Some of the measurements stored for this second cannot be read (the stored data is damaged): Frame \
                  time p50 and 2 more series. \"How Perfy decided\" is recomputed without them, so it can differ from \
-                 the label above, which Perfy gave with them at the time."
+                 the label above, which Perfy computed with them."
                     .to_owned(),
                 false,
                 true

@@ -229,8 +229,8 @@ pub fn explained_without(r: &ExplainReply) -> Option<String> {
 pub fn explained_without_text(series: &str) -> String {
     format!(
         "Some of the measurements stored for this second cannot be read (the stored data is damaged): {series}. \
-         \"{TRACE_FOLD}\" is recomputed without them, so it can differ from the label above, which Perfy gave with \
-         them at the time."
+         \"{TRACE_FOLD}\" is recomputed without them, so it can differ from the label above, which Perfy computed \
+         with them."
     )
 }
 

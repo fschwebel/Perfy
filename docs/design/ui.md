@@ -1466,8 +1466,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     item 514). "Explain note" for a second the service explained without the samples of some series, whose stored
     block does not decode (item 571, BC-3454; the answer's line "explained without <series>..."): "Some of the
     measurements stored for this second cannot be read (the stored data is damaged): Frame time p50 and 2 more series.
-    "How Perfy decided" is recomputed without them, so it can differ from the label above, which Perfy gave with them
-    at the time." (the first series by its Measurements name, `timeline::explained_without`), then the fold as for any
+    "How Perfy decided" is recomputed without them, so it can differ from the label above, which Perfy computed with
+    them." (the first series by its Measurements name, `timeline::explained_without`), then the fold as for any
     second (tests `a_second_explained_without_some_measurements_shows_the_trace_and_a_note_in_both_themes`,
     `a_second_explained_from_all_its_measurements_has_no_note`). Then the fold "How Perfy decided" (its
     line count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: up to 5 min

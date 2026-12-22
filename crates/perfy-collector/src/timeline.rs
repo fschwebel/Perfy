@@ -779,11 +779,12 @@ pub fn render_explain(
             not_read_cause(n)
         ));
     }
-    // Item 571: the second itself, which the window says in a note beside the trace.
+    // Item 571: the second itself, which the window says in a note beside the trace. The line names no writer of the
+    // stored label (571-tests-1): the relabel writes labels too, and a block it relabelled can be damaged later.
     if let Some(n) = data.read_without_at(at) {
         out.push_str(&format!(
             "{EXPLAINED_WITHOUT} {}: {}; this second is recomputed from the series that decode, so the explanation \
-             can differ from the label stored for it, which the online classifier gave with them\n",
+             can differ from the label stored for it, which Perfy computed with them\n",
             unread_series(&n.cause),
             not_read_cause(n)
         ));

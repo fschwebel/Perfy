@@ -1220,9 +1220,10 @@ before it runs as a service (AGENTS.md §6).
   the recompute reads from the series that decode: the samples of <series> in the block of <start> do not decode
   (<reason>)" ("the samples of <series> and of N more series ..."), and the explained second itself the line
   "explained without <series>[ and N more series]: <the same cause>; this second is recomputed from the series that
-  decode, so the explanation can differ from the label stored for it, which the online classifier gave with them"
-  (`timeline::EXPLAINED_WITHOUT`), which the window says in a note (ui.md). Item 528 answered "measurements not read at
-  <second>: ..." there, for every second of the stored block: a whole UTC day once compacted (tests
+  decode, so the explanation can differ from the label stored for it, which Perfy computed with them"
+  (`timeline::EXPLAINED_WITHOUT`), which the window says in a note (ui.md). The line names no writer of the stored
+  label: the relabel also writes labels, and a block it relabelled can be damaged later (571-tests-1). Item 528
+  answered "measurements not read at <second>: ..." there, for every second of the stored block: a whole UTC day once compacted (tests
   `explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode`,
   `a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_series_that_decode`). A second after
   the block whose warm-up holds such seconds gets their "read without" line and not the second's own. A block of
