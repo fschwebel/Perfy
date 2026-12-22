@@ -659,6 +659,37 @@ mod tests {
         assert_eq!((s.status.clone(), *opens.borrow()), (SourceStatus::Ok, 1));
     }
 
+    /// Item 549 (BC-2680): a sleep counts one step of [`QUIET_STEP_MAX`] (1 s) toward [`SILENCE`], and the silence
+    /// counted before it goes on after the wake: a report, 2 s of reads without one, an 8-hour sleep, then reads every
+    /// 100 ms close the interface as silent at the read that reaches 10 s (2 + 1 + 7 s), 7 s after the wake.
+    #[test]
+    fn a_silence_across_a_sleep_counts_the_sleep_as_one_step() {
+        let (mut s, q, _) = source(true);
+        let t = Instant::now();
+        q.borrow_mut().push_back(Ok(Some(report())));
+        let mut out = Vec::new();
+        for n in 0..=20 {
+            s.poll(t + Duration::from_millis(100 * n), &mut out);
+        }
+        let wake = t + Duration::from_secs(8 * 3600);
+        let silent = |out: &[AgentMessage]| {
+            out.iter().any(|m| {
+                matches!(
+                    m,
+                    AgentMessage::CoolerStatus(SourceStatus::Unavailable { detail, .. })
+                        if detail == "no status report for 10 s"
+                )
+            })
+        };
+        let closed_at = (0..=100)
+            .map(|n| Duration::from_millis(100 * n))
+            .find(|after| {
+                s.poll(wake + *after, &mut out);
+                silent(&out)
+            });
+        assert_eq!(closed_at, Some(Duration::from_secs(7)));
+    }
+
     /// BC-3049 (item 309): a read error of 300 bytes made a status detail the wire cannot carry; the link dropped
     /// the status whole. It is cut to the wire's 256 bytes and the status encodes.
     #[test]

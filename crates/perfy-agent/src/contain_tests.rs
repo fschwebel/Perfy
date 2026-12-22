@@ -499,6 +499,33 @@ fn the_next_look_for_a_hang_follows_the_awake_count() {
     );
 }
 
+/// Item 549 (BC-2680): while the agent is not connected, the reconnection loop looks at the sources at least every
+/// heartbeat (`link::wait_between`), so a call that hangs then counts its awake time and is reported at 31 s, as while
+/// connected; the next connection is told at its first look (R28b-F02). A look at 1 s while connected, the
+/// connection lost, looks every 5 s while disconnected, a new connection at 40 s.
+#[test]
+fn a_call_that_hangs_while_disconnected_is_reported_and_told_to_the_next_connection() {
+    let (mut faulty, mode, since) = in_poll();
+    let _ = faulty.hang(since + S(1), HANG_LIMIT, Some(1));
+    let reported = (6..=36)
+        .step_by(5)
+        .map(S)
+        .find(|at| faulty.hang(since + *at, HANG_LIMIT, None).is_some());
+    let told = faulty.hang(since + S(40), HANG_LIMIT, Some(2));
+    *mode.lock().unwrap_or_else(PoisonError::into_inner) = Mode::Healthy;
+    let told_hung = matches!(
+        told,
+        Some((
+            _,
+            Some(AgentMessage::GpuStatus(SourceStatus::Unavailable {
+                reason: ReasonCode::Hung,
+                ..
+            }))
+        ))
+    );
+    assert_eq!((reported, told_hung), (Some(S(31)), true));
+}
+
 /// The waits after `n` panics in a row (no quiet run in between), in seconds.
 fn waits(thread: &mut SourceThread, n: u32) -> Vec<Option<u64>> {
     (0..n)

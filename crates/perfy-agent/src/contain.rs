@@ -31,8 +31,9 @@
 //! - Item 549 (BC-2680): a call's length is its awake time, counted look by look: each look adds the step since the
 //!   previous look at that call, at most [`AWAKE_STEP_MAX`]. `Instant` counts a sleep of the PC, and a call frozen
 //!   across a sleep was reported hung at every wake, before the call returned and before the agent's own resume
-//!   notification; a sleep now counts at most one step. The connection thread looks at least every heartbeat while
-//!   connected, so a step while awake stays under the cap; the time between two connections counts one step.
+//!   notification; a sleep now counts at most one step. The connection thread looks at least every heartbeat, while
+//!   connected and in its waits between two connections (`link::wait_between`), so a step while awake stays under
+//!   the cap and a hang is reported 30 to 35 s after it began, also across a disconnection.
 //! - A new connection learns the state of a source that is down (R28b-F02): a source waiting for its rebuild
 //!   after a panic sends its last `Unavailable{Panicked}` status again, and a source still in a hung call is
 //!   reported `Unavailable{Hung}` again, so the collector never shows such a source as merely silent.
@@ -71,8 +72,8 @@ pub const MAX_LEAKS: u32 = 6;
 /// A call into a source longer than this, in awake time, is a hang.
 pub const HANG_LIMIT: Duration = Duration::from_secs(30);
 /// The longest step between two looks at a call that counts toward [`HANG_LIMIT`] (item 549, BC-2680): one second
-/// over the heartbeat, which bounds the connection thread's waits while connected. A longer step is a sleep of the
-/// PC, which `Instant` counts, or a connection thread held up or not connected that long; only this much of it
+/// over the heartbeat, which bounds the connection thread's waits, connected or between two connections. A longer
+/// step is a sleep of the PC, which `Instant` counts, or a connection thread held up that long; only this much of it
 /// counts.
 pub const AWAKE_STEP_MAX: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_S + 1);
 

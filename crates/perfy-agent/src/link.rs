@@ -77,6 +77,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest wait of a connected session without a wake-up event (its creation failed): the polled read of before
 /// item 255.
 const POLL: Duration = Duration::from_millis(100);
+/// The longest wait between two looks for a hung source while the agent is not connected ([`wait_between`]): the
+/// heartbeat, which bounds the connected session's waits too, so that each step of a call's awake count stays under
+/// [`crate::contain::AWAKE_STEP_MAX`] (item 549).
+const LOOK_EVERY: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_S);
 
 /// Something the agent reports (foreground app, input idle, GPU values, ...). Each source is built and used on a
 /// thread of its own ([`crate::contain::Runner`]), so a vendor session never changes threads.
@@ -444,8 +448,49 @@ pub fn run(
             log.warn("link", &format!("{problem}; retrying"));
             last_problem = problem;
         }
-        if stop.sleep(wait) {
+        if wait_between(stop, wait, started.as_deref_mut(), log) {
             return Ending::Stopped;
+        }
+    }
+}
+
+/// Waits `wait` before the next connection attempt, looking at the sources for a hung call at its start and at least
+/// every [`LOOK_EVERY`] (item 549, BC-2680). The watchdog counts a call's awake time look by look, each step at most
+/// [`crate::contain::AWAKE_STEP_MAX`]; with looks by the connected session alone, the time between two connections
+/// counted one step, so a call that hung then was reported up to about 24 s after the reconnection, the collector
+/// seeing the source as merely silent meanwhile. A hang found here is logged, and the next connection is told at its first look
+/// (R28b-F02). A connection attempt between two waits takes at most about 3 s (the pipe's 1 s open, the Hello's 2 s
+/// answer). Returns whether the agent stops.
+fn wait_between(stop: &Stop, wait: Duration, sources: Option<&mut [Runner]>, log: &Logger) -> bool {
+    wait_looking(stop, wait, LOOK_EVERY, HANG_LIMIT, sources, log)
+}
+
+/// [`wait_between`] with the time between two looks and the hang limit given.
+fn wait_looking(
+    stop: &Stop,
+    wait: Duration,
+    every: Duration,
+    limit: Duration,
+    mut sources: Option<&mut [Runner]>,
+    log: &Logger,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        if let Some(sources) = sources.as_deref_mut() {
+            let now = Instant::now();
+            for s in sources.iter_mut() {
+                if let Some((line, _)) = s.hang(now, limit, None) {
+                    log.warn("link", &line);
+                }
+            }
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        // `Stop::sleep` counts whole milliseconds: less than one is the end of the wait.
+        if left < Duration::from_millis(1) {
+            return false;
+        }
+        if stop.sleep(left.min(every)) {
+            return true;
         }
     }
 }
@@ -457,7 +502,7 @@ mod tests {
     use perfy_ipc::server::{Connection, Handler, Listener, ListenerConfig};
     use perfy_wire::ui::HelloAck;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     /// A fake collector that accepts the Hello and forwards every later message.
@@ -593,6 +638,77 @@ mod tests {
             &crate::logging::logger(None),
             Some(wake),
         )
+    }
+
+    /// A source whose `poll()` says it has started, then does not return until `release` is set (a vendor call that
+    /// hangs).
+    struct Stuck {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Source for Stuck {
+        fn poll(&mut self, _now: Instant, _out: &mut Vec<AgentMessage>) {
+            self.entered.store(true, Ordering::Release);
+            while !self.release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Item 549 (BC-2680): between two connections the agent looks at its sources for a hung call, so a call that
+    /// hangs while the agent is not connected is found during the wait (logged, and told to the next connection at
+    /// its first look) instead of being counted as one step at the reconnection. Here with a 200 ms limit and a look
+    /// every 50 ms during a 600 ms wait. Before, the wait was a plain sleep and nothing was found.
+    #[test]
+    fn os_a_call_that_hangs_between_two_connections_is_found_during_the_wait() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
+        let log = crate::logging::logger(None);
+        let memory = perfy_model::log::Memory::default();
+        log.add_target(
+            Box::new(memory.clone()),
+            perfy_model::log::Level::Info,
+            false,
+        );
+        let mut sources = start_sources(
+            vec![Spec {
+                name: "stuck",
+                make: Box::new(move || {
+                    Ok(Box::new(Stuck {
+                        entered: Arc::clone(&e),
+                        release: Arc::clone(&r),
+                    }) as Box<dyn Source>)
+                }),
+                status: None,
+            }],
+            &log,
+            None,
+        );
+        // The connection that ends while the source is in its call.
+        sources[0].connected(1);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < end, "the source never entered poll()");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sources[0].disconnected();
+        let stop = Stop::new().unwrap();
+        let stopped = wait_looking(
+            &stop,
+            Duration::from_millis(600),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            Some(&mut sources),
+            &log,
+        );
+        let found = memory
+            .lines()
+            .iter()
+            .any(|l| l.contains("source stuck: poll() did not return within 200 ms"));
+        release.store(true, Ordering::Release);
+        assert_eq!((stopped, found), (false, true), "{:?}", memory.lines());
     }
 
     /// Sends a message that cannot be encoded (volumes out of drive-letter order), then an input idle time,
