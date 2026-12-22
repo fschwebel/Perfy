@@ -1172,6 +1172,55 @@ mod tests {
         );
     }
 
+    /// BC-3433 with N6 F3: after "Refresh", an energy answer from a coarser tier leaves the energy shown before
+    /// drawn and not fresh (so the session is asked again, in columns at least one bucket wide); the answer that
+    /// fits its columns replaces it.
+    #[test]
+    fn a_coarser_energy_answer_after_a_refresh_keeps_the_shown_energy_until_the_wider_answer() {
+        use perfy_wire::ui::{SeriesData, Tier};
+        let t = |s: i64| Timestamp::from_secs(1_790_000_040 + s);
+        let key: SessionKey = (t(0), t(900), 2);
+        let narrow = Grid::of(t(0), t(900), ENERGY_COLUMNS);
+        let answer = |tier| -> EnergyAnswer {
+            Ok((
+                SeriesData {
+                    tier,
+                    series: Vec::new(),
+                },
+                crate::ui::source::ColumnMeans::default(),
+            ))
+        };
+        let mut state = SessionsState {
+            open: Some(key),
+            energy_pending: Some((7, key, narrow)),
+            ..SessionsState::default()
+        };
+        assert!(state.accept_energy(7, &answer(Tier::Raw)));
+        assert!(state.energy_fresh);
+        state.refresh();
+        state.energy_pending = Some((8, key, narrow));
+        assert!(state.accept_energy(8, &answer(Tier::Minute)));
+        assert!(
+            state
+                .energy
+                .as_ref()
+                .is_some_and(|(k, g, _)| *k == key && *g == narrow),
+            "the energy shown before stays drawn"
+        );
+        assert!(!state.energy_fresh, "not fresh: asked again");
+        let wider = Grid::at_least(t(0), t(900), ENERGY_COLUMNS, state.energy_floor_us(key));
+        assert_eq!(wider.width_us, 60 * SECOND_US);
+        state.energy_pending = Some((9, key, wider));
+        assert!(state.accept_energy(9, &answer(Tier::Minute)));
+        assert!(
+            state.energy_fresh
+                && state
+                    .energy
+                    .as_ref()
+                    .is_some_and(|(k, g, _)| *k == key && *g == wider)
+        );
+    }
+
     /// DEC-172: a Rendering session says what it ran on, from the tags of its Timeline runs; another workload, or a
     /// span without RENDER runs, gets no line.
     #[test]

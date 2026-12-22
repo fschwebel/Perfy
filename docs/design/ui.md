@@ -1631,7 +1631,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   device as on Advice and Compare (LE-20, decisions U34 A and U24 a: one display unplug is "Display ...
   removed: ..." and the count's row, not one line per inventory key), and lines counting the shorter sessions
   and less important events the reply left out. Over protocol 3 the page shows the "older service" sentence.
-  Tests: `tests/ui_sessions.rs` (both themes), the hostile battery (`hostile::sessions`, `ui_faults`).
+  Refresh and F5 ask the open session's episodes and energy again; what the page showed of them stays drawn until
+  the new answer or error replaces it (BC-3433, item 555; before, they read "Loading the episodes from the service"
+  and "Energy (estimated): loading"), an energy answer from a coarser tier included, which is asked again in wider
+  columns meanwhile. An answer to a request sent before the refresh is not taken.
+  Tests: `tests/ui_sessions.rs` (both themes), the hostile battery (`hostile::sessions`, `ui_faults`);
+  `ui_sessions` `refresh_and_f5_keep_the_open_sessions_episodes_and_energy_until_the_new_answers_in_both_themes`,
+  `an_error_after_refresh_replaces_the_open_sessions_episodes_and_energy_in_both_themes`; `sessions::tests`
+  `an_answer_asked_before_a_refresh_is_not_taken`,
+  `a_coarser_energy_answer_after_a_refresh_keeps_the_shown_energy_until_the_wider_answer`.
 - Energy per session (DEC-144, [sensors.md](sensors.md) §17): an opened session also asks one `QuerySeriesMeans` of
   the estimate's inputs over its span (at most 1 024 columns, `power::Grid`; asked again in columns at least one
   bucket wide when the answer comes from a coarser tier, as on Measurements) and shows "Energy (estimated): 0.42 kWh,
