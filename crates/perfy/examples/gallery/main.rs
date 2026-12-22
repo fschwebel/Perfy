@@ -1816,6 +1816,7 @@ fn drives(mut trace: Trace) -> Trace {
 fn full_source(trace: Trace) -> TraceSource {
     let status = full_status(&trace);
     TraceSource::new(trace)
+        .with_live_span()
         .with_status(status)
         .with_inventory(machine::inventory())
         .with_advice(docs::advice_with_expo())
@@ -1846,6 +1847,7 @@ fn laptop_source(trace: Trace) -> TraceSource {
     }
     let status = status_of(&trace, &[], false);
     TraceSource::new(trace)
+        .with_live_span()
         .with_status(status)
         .with_inventory(inventory)
         .with_advice(docs::advice())
@@ -3103,6 +3105,79 @@ mod tests {
                 size.token
             );
         }
+    }
+
+    /// The window's model after every frame a subscription to `source` pushes, and how many frames that was.
+    fn replayed(mut source: TraceSource) -> (perfy::ui::model::Model, usize) {
+        source.connect().expect("connects");
+        source.subscribe(SeriesSelection::All).expect("subscribes");
+        let mut model = perfy::ui::model::Model::default();
+        let mut frames = 0;
+        while let Some((_, Push::Frame(f))) = source.next_push(Duration::ZERO).expect("a push") {
+            model.apply(perfy::ui::source::Event::Frame(f));
+            frames += 1;
+        }
+        (model, frames)
+    }
+
+    /// Item 537: the scenes over the live hour (the README images and their states) replay the 15 minutes the window
+    /// keeps of each series, a quarter of the hour's frames (item 510), not the whole hour over several passes.
+    #[test]
+    fn the_live_hour_scenes_replay_the_live_span() {
+        let hour = machine::live_hour();
+        let all = hour.frames.len();
+        for (name, source) in [
+            ("full", full_source(hour.clone())),
+            ("laptop", laptop_source(hour)),
+        ] {
+            let (_, frames) = replayed(source);
+            assert!(
+                frames * 2 < all,
+                "{name}: {frames} of the hour's {all} frames replayed"
+            );
+        }
+    }
+
+    /// Item 537: the live span leaves the window, of each variant of the live hour that a scene shows, what the whole
+    /// replay leaves it: the latest tick and every series' ring, latest value and period (the premise of the live
+    /// span, `ui_widths` `the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay`). A variant that fails
+    /// it must keep the whole replay.
+    #[test]
+    fn the_live_span_leaves_each_live_hour_variant_the_live_data_of_its_whole_replay() {
+        let hour = machine::live_hour();
+        let variants = [
+            ("hour", hour.clone()),
+            ("relabel", machine::live_hour_relabel()),
+            (
+                "no agent",
+                silence(hour.clone(), &["adlx", "adl", "kraken", "agent"], 600),
+            ),
+            (
+                "no broker",
+                silence(hour.clone(), &["rmsdk", "pawnio"], 600),
+            ),
+            ("frozen", silence(hour.clone(), &["adlx"], FROZEN_FOR_S)),
+            ("estimated", estimated(hour.clone())),
+            ("drives", drives(hour)),
+        ];
+        let mut differ = Vec::new();
+        for (name, trace) in variants {
+            let (span, _) = replayed(TraceSource::new(trace.clone()).with_live_span());
+            let (whole, _) = replayed(TraceSource::new(trace));
+            if span.latest_tick != whole.latest_tick {
+                differ.push(format!(
+                    "{name}: latest tick {:?} (whole replay: {:?})",
+                    span.latest_tick, whole.latest_tick
+                ));
+            }
+            let ids: BTreeSet<_> = span.live.keys().chain(whole.live.keys()).collect();
+            for id in ids {
+                if format!("{:?}", span.live.get(id)) != format!("{:?}", whole.live.get(id)) {
+                    differ.push(format!("{name}: {id:?} holds other live data"));
+                }
+            }
+        }
+        assert_eq!(differ, Vec::<String>::new());
     }
 
     /// Item 296 (BC-139): the live hour shows a game that runs through it: its frame rate is the running game's from
