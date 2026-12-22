@@ -832,10 +832,11 @@ impl Grid {
         let width_us = width_s.saturating_mul(1_000_000);
         let start = from.micros().div_euclid(width_us).saturating_mul(width_us);
         let end = to.micros();
-        let n = end
-            .saturating_sub(start)
-            .saturating_add(width_us - 1)
+        // BC-3573: the columns that cover `[start, end)`, rounded up without a sum that can saturate.
+        let covered = end.saturating_sub(start);
+        let n = covered
             .div_euclid(width_us)
+            .saturating_add(i64::from(covered.rem_euclid(width_us) != 0))
             .clamp(1, max_px);
         Grid {
             from: Timestamp::from_micros(start),
@@ -1490,6 +1491,18 @@ mod tests {
         let g = Grid::of(t(0), t(400 * 86_400), 1024);
         assert!((1..=MAX_MEANS_PX).contains(&g.px), "{g:?}");
         assert!(g.to() >= t(400 * 86_400), "{g:?}");
+    }
+
+    /// BC-3573: a range that ends within one column of `i64::MAX` is covered by its grid, and a range that spans the
+    /// whole `i64` is in the most columns allowed, not in one fewer than its width needs.
+    #[test]
+    fn a_range_at_the_top_of_the_time_scale_is_covered_by_its_grid() {
+        let top = Timestamp::from_micros(i64::MAX - 1);
+        let g = Grid::of(Timestamp::from_micros(i64::MAX - 90_000_000), top, 1024);
+        assert!(g.from.micros() <= i64::MAX - 90_000_000, "{g:?}");
+        assert!(g.to() >= top, "{g:?}");
+        let all = Grid::of(Timestamp::from_micros(i64::MIN), top, 1024);
+        assert_eq!(i64::from(all.px), i64::from(MAX_MEANS_PX));
     }
 
     /// N6 F7, POWER-COVERAGE: a range too long for 1 024 columns of an hour (60 days, and the History "All" range of

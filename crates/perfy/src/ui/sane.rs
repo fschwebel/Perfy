@@ -20,6 +20,20 @@ pub fn time(t: Timestamp) -> Timestamp {
     Timestamp::from_micros(t.micros().clamp(-LIMIT_US, LIMIT_US))
 }
 
+/// `x` rounded up to a multiple of `n`: `x` itself on a multiple, else the next one. `None` when `n` is 0 or less, or
+/// when no multiple of `n` at or after `x` fits in an `i64` (BC-3573: a sum with a saturating add gave the largest
+/// multiple below `x` there, a value under its input).
+pub fn round_up(x: i64, n: i64) -> Option<i64> {
+    if n <= 0 {
+        return None;
+    }
+    // `rem_euclid` lies in [0, n), so `n - offset` lies in (0, n].
+    match x.rem_euclid(n) {
+        0 => Some(x),
+        offset => x.checked_add(n - offset),
+    }
+}
+
 fn gap(g: &mut Gap) {
     g.from = time(g.from);
     g.to = time(g.to);
@@ -166,5 +180,23 @@ mod tests {
         };
         assert_eq!(f.tick.micros(), -LIMIT_US);
         assert_eq!(f.group, GroupId(1));
+    }
+
+    /// BC-3573: a round-up gives a multiple at or after its input, or `None`, never a value below the input.
+    #[test]
+    fn a_round_up_is_at_or_after_its_input_or_none() {
+        assert_eq!(round_up(0, 5), Some(0));
+        assert_eq!(round_up(10, 5), Some(10));
+        assert_eq!(round_up(11, 5), Some(15));
+        assert_eq!(round_up(-11, 5), Some(-10));
+        assert_eq!(round_up(7, 0), None);
+        assert_eq!(round_up(7, -3), None);
+        let n = 1_000_000;
+        let below = i64::MAX - i64::MAX % n;
+        assert_eq!(round_up(below, n), Some(below));
+        for x in [below + 1, i64::MAX - 1, i64::MAX] {
+            assert_eq!(round_up(x, n), None, "{x}");
+        }
+        assert_eq!(round_up(i64::MIN, n), Some(i64::MIN - i64::MIN % n));
     }
 }

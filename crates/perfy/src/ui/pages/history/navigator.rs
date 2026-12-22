@@ -359,15 +359,16 @@ fn on_grid(from: Timestamp, to: Timestamp) -> NavRound {
         .unwrap_or(2_592_000);
     let w = step_s.saturating_mul(1_000_000);
     let start = from.micros().div_euclid(w).saturating_mul(w);
-    let end = to
-        .micros()
-        .saturating_add(w.saturating_sub(1))
+    // BC-3573: rounded up with a checked add. Where no multiple of `w` at or after `to` fits in an `i64`, the end is
+    // `i64::MAX` itself, in a last column cut short, so that the range still covers `to`.
+    let (end, whole) = match crate::ui::sane::round_up(to.micros(), w) {
+        Some(end) => (end.max(start.saturating_add(w)), true),
+        None => (i64::MAX, false),
+    };
+    let columns = end.saturating_sub(start);
+    let px = columns
         .div_euclid(w)
-        .saturating_mul(w)
-        .max(start.saturating_add(w));
-    let px = end
-        .saturating_sub(start)
-        .div_euclid(w)
+        .saturating_add(i64::from(!whole && columns.rem_euclid(w) != 0))
         .clamp(1, i64::from(perfy_wire::ui::MAX_QUERY_PX));
     NavRound {
         from: Timestamp::from_micros(start),
@@ -1183,6 +1184,22 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// BC-3573: a query whose end lies within one column of `i64::MAX` covers it. Rounded up through a saturating
+    /// sum, its end was the last multiple below it (775 807 us short at 1 s columns).
+    #[test]
+    fn the_navigator_query_of_a_range_at_the_top_of_the_time_scale_covers_it() {
+        for (from, to) in [
+            (i64::MAX - 10_000_000, i64::MAX - 1),
+            (i64::MAX - 10_000_000, i64::MAX),
+            (i64::MAX - 3_000_000_000, i64::MAX - 500_000),
+        ] {
+            let r = on_grid(Timestamp::from_micros(from), Timestamp::from_micros(to));
+            assert!(r.from.micros() <= from, "{from}..{to}: {r:?}");
+            assert!(r.to.micros() >= to, "{from}..{to}: {r:?}");
+            assert!((1..=NAV_PX + 1).contains(&r.px), "{from}..{to}: {r:?}");
+        }
     }
 
     /// One series' envelope of `(column, mean, max)` and its column means.
