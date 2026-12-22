@@ -1077,8 +1077,12 @@ mod tests {
         assert!(rows[0].ends_with(",bg_spinner+power"), "{rows:?}");
     }
 
-    /// Item 577 (BC-3526): a per-second Timeline whose runs the service merged over its cap (its note, as the
-    /// collector writes it) does not give exact names: the export keeps the `f32` decoding and its "?".
+    /// Item 577 (BC-3526): a per-second Timeline whose notes carry the merged-runs note (as the collector writes it)
+    /// does not give exact names: the export keeps the `f32` decoding and its "?". This ties the wording of the note
+    /// on both sides; it is not a fix of a defect a real reply showed: the export asks Timelines of at most 3600
+    /// runs, never merged, and a merged reply also has `runs_left_out > 0`, which `tag_names` refuses first. The
+    /// reply here (the note with no run left out) is one the collector does not send; the collector's side is
+    /// `timeline_wire` `runs_merged_over_the_cap_carry_the_note_perfy_export_finds`.
     #[test]
     fn the_tags_of_merged_runs_are_not_taken_as_exact() {
         use perfy_analyze::label::{Tag, Tags};

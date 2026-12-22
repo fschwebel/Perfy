@@ -480,6 +480,31 @@ fn checked_range(req: &TimelineRequest) -> Result<(Timestamp, Timestamp), Refusa
     Ok((from, to))
 }
 
+/// The runs of a reply over `range` within [`MAX_RUNS`]. H3-01 (BC-1056): over the cap, neighbouring runs are merged
+/// ([`coalesce`]), so the whole range stays covered, and a note in `notes` says so in the words of
+/// `perfy_wire::timeline::merged_runs_note`, which `perfy export` reads back (item 577, BC-3526). More separate
+/// stretches of data than the cap: the newest are kept (the range's live end).
+fn capped_runs(
+    runs: Vec<TimelineRun>,
+    range: (Timestamp, Timestamp),
+    unit: i64,
+    notes: &mut Vec<String>,
+) -> Vec<TimelineRun> {
+    let runs_total = runs.len();
+    let (mut runs, width) = coalesce(runs, range, unit, MAX_RUNS);
+    if let Some(width) = width {
+        notes.push(perfy_wire::timeline::merged_runs_note(
+            runs_total,
+            &super::sessions_wire::span(u64::try_from(width).unwrap_or(0)),
+            runs.len(),
+        ));
+    }
+    if runs.len() > MAX_RUNS {
+        runs.drain(..runs.len() - MAX_RUNS);
+    }
+    runs
+}
+
 /// The reply of `req` over `[from, to)` (whole units) and the spans of the range whose stored labels were not read
 /// (item 531): per second, the blocks of the runs' label series that do not decode, in place or moved to quarantine
 /// (item 514), cut to their ticks ([`crate::timeline::StoredRead::left_out`]); per minute, the minutes the label rollups leave out for such a block
@@ -535,21 +560,8 @@ fn reply(
             kept
         }
     };
-    // H3-01 (BC-1056): over the cap, neighbouring runs are merged, so the whole range stays covered.
     let runs_total = runs.len();
-    let (mut runs, width) = coalesce(runs, (from, to), unit, MAX_RUNS);
-    if let Some(width) = width {
-        // In the words `perfy export` finds (item 577, BC-3526).
-        notes.push(perfy_wire::timeline::merged_runs_note(
-            runs_total,
-            &super::sessions_wire::span(u64::try_from(width).unwrap_or(0)),
-            runs.len(),
-        ));
-    }
-    // More separate stretches of data than the cap: the newest are kept (the range's live end).
-    if runs.len() > MAX_RUNS {
-        runs.drain(..runs.len() - MAX_RUNS);
-    }
+    let runs = capped_runs(runs, (from, to), unit, &mut notes);
     let episodes = view.episodes(from, to).map_err(internal)?;
     if !episodes.corrupt.is_empty() {
         notes.push(format!(

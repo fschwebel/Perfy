@@ -409,6 +409,39 @@ fn a_merged_run_takes_its_main_label() {
     assert!(width.is_some());
 }
 
+/// Item 577 (BC-3526): the runs of a reply over the cap (5000 runs of one second, alternating labels) are merged
+/// and the reply's notes carry the merged-runs note in the words `perfy export` finds
+/// (`perfy_wire::timeline::is_merged_runs_note`), once; within the cap no note is added.
+#[test]
+fn runs_merged_over_the_cap_carry_the_note_perfy_export_finds() {
+    let runs: Vec<TimelineRun> = (0..5000)
+        .map(|s| {
+            let state = if s % 2 == 0 {
+                LabelState::Limited
+            } else {
+                LabelState::Unconstrained
+            };
+            run(s, s + 1, state, Some(2))
+        })
+        .collect();
+    let mut notes = Vec::new();
+    let kept = capped_runs(runs.clone(), (at(0), at(5000)), SECOND_US, &mut notes);
+    assert!(kept.len() <= MAX_RUNS, "{}", kept.len());
+    let found: Vec<&String> = notes
+        .iter()
+        .filter(|n| perfy_wire::timeline::is_merged_runs_note(n))
+        .collect();
+    assert_eq!(found.len(), 1, "{notes:?}");
+    let mut within = Vec::new();
+    let all = capped_runs(
+        runs[..MAX_RUNS].to_vec(),
+        (at(0), at(5000)),
+        SECOND_US,
+        &mut within,
+    );
+    assert_eq!((all.len(), within.len()), (MAX_RUNS, 0), "{within:?}");
+}
+
 /// BC-2882 (#130): the note of a workload filter names the workload as the window does ("Only Game is shown" before).
 #[test]
 fn the_filter_note_names_the_workload_as_the_window_does() {
