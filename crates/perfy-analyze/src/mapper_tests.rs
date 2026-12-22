@@ -2723,6 +2723,16 @@ fn the_mapper_keeps_one_entry_per_source() {
         .map(|i| (SeriesId(i as u32), None, SampleFlags::SOURCE_ERROR))
         .collect();
     let last = seconds(&mut m, 0, 999, &errors);
+    // The agent's session series written SOURCE_ERROR alone are worded as the agent not running (item 569).
+    let no_agent = Missing::Unavailable(ReasonCode::NoAgentInSession);
+    let failing: Vec<Source> = last
+        .unavailable
+        .iter()
+        .filter(|(s, m)| {
+            matches!(m, Missing::NoReading(_)) || (*s == Source::Agent && *m == no_agent)
+        })
+        .map(|(s, _)| *s)
+        .collect();
     let sources: BTreeSet<Source> = keys
         .iter()
         .filter_map(|k| {
@@ -2731,7 +2741,7 @@ fn the_mapper_keeps_one_entry_per_source() {
         })
         .collect();
     assert_eq!(
-        (m.seen.len(), named(&last).len()),
+        (m.seen.len(), failing.len()),
         (sources.len(), sources.len()),
         "{sources:?}"
     );
@@ -3517,12 +3527,12 @@ fn amd_gpu_library_back_after_a_gap_is_named_for_a_second_inside_the_gap() {
     assert_eq!(in_gap, Some((Source::Adlx, Missing::NotStored)));
 }
 
-/// Item 567 (BC-3470): a source whose samples over the window carry only flags has series there: the agent's session
-/// series written SOURCE_ERROR (no agent in the session, as the collector writes them) name it from its flags, not as a
-/// source without series. Guards the rule against counting usable values only.
+/// Item 567 (BC-3470): a source whose samples over the window carry only flags has series there: the Ryzen Master SDK's
+/// series written SOURCE_ERROR (the broker runs without the SDK, as the collector writes them) name it from its flags,
+/// not as a source without series. Guards the rule against counting usable values only.
 #[test]
 fn a_source_with_only_flagged_samples_in_the_window_has_series() {
-    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let keys = vec![key_from("cpu.tctl", EntityKey::cpu_package(0), "rmsdk")];
     let mut m = Mapper::new(layout(&keys));
     let i = seconds(
         &mut m,
@@ -3531,8 +3541,52 @@ fn a_source_with_only_flagged_samples_in_the_window_has_series() {
         &[(SeriesId(0), None, SampleFlags::SOURCE_ERROR)],
     );
     assert_eq!(
-        agent_entry(&i),
-        Some((Source::Agent, Missing::NoReading(SampleFlags::SOURCE_ERROR)))
+        named(&i),
+        [(
+            Source::RyzenMasterSdk,
+            Missing::NoReading(SampleFlags::SOURCE_ERROR)
+        )]
+    );
+}
+
+/// The agent's entry for a second 400 whose session series carried `flags` and no value.
+fn agent_entry_flagged(flags: SampleFlags) -> Option<(Source, Missing)> {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    agent_entry(&seconds(&mut m, 1, 400, &[(SeriesId(0), None, flags)]))
+}
+
+/// Item 569 (BC-3482): the agent's session series written SOURCE_ERROR only (no agent in the session shown on the
+/// computer's own screen, as the collector writes them) give the agent the words of the AMD GPU library's line, which
+/// names that cause; they read "was not available or reported errors" beside it.
+#[test]
+fn an_agent_with_only_error_samples_is_worded_as_not_running() {
+    assert_eq!(
+        agent_entry_flagged(SampleFlags::SOURCE_ERROR),
+        Some((
+            Source::Agent,
+            Missing::Unavailable(ReasonCode::NoAgentInSession)
+        ))
+    );
+}
+
+/// Item 569 (BC-3482): an agent that ran (stale reports) keeps the flags' words, alone or with the error of its
+/// leaving, and so does one whose values were implausible: only SOURCE_ERROR alone says there was no agent.
+#[test]
+fn an_agent_that_ran_keeps_the_words_of_its_flags() {
+    let stale_then_gone = SampleFlags::SOURCE_ERROR.with(SampleFlags::STALE);
+    let implausible = SampleFlags::SOURCE_ERROR.with(SampleFlags::IMPLAUSIBLE);
+    assert_eq!(
+        [
+            agent_entry_flagged(SampleFlags::STALE),
+            agent_entry_flagged(stale_then_gone),
+            agent_entry_flagged(implausible),
+        ],
+        [
+            Some((Source::Agent, Missing::NoReading(SampleFlags::STALE))),
+            Some((Source::Agent, Missing::NoReading(stale_then_gone))),
+            Some((Source::Agent, Missing::NoReading(implausible))),
+        ]
     );
 }
 

@@ -1117,7 +1117,11 @@ before it runs as a service (AGENTS.md §6).
       agent is not running in this session" for a second hours before, the agent running now).
       - No agent: "no Perfy agent was running in the session shown on the computer's own screen; About, Sources
         says its current state". The collector counts the agent of the active console session alone, so an agent
-        running in a Remote Desktop session counts as not running.
+        running in a Remote Desktop session counts as not running. The agent's own line takes these words when its
+        session series carried SOURCE_ERROR alone over the 300 s (`mapper::no_reading`, item 569, BC-3482), the
+        only flag the agent's provider writes for an agent not in the session; with STALE or IMPLAUSIBLE too (an
+        agent that ran) it keeps the flags' words. It read "no usable reading ... it was not available or reported
+        errors" beside the AMD GPU library's no-agent words, for one cause.
       - No series of any of the broker's sources (none with a sample over the 300 s, as below): "Perfy's hardware
         sensors service was not installed, or Perfy could not reach it; Components says its current state". The collector writes their series whenever the service is
         installed, running or not, so the cause is a service not installed (or, rarely, a connection thread that did

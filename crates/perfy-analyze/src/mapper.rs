@@ -2295,10 +2295,26 @@ impl Mapper {
             if let Some(flags) = seen.missing(t)
                 && !out.iter().any(|(s, _)| s == source)
             {
-                out.push((*source, Missing::NoReading(flags)));
+                out.push((*source, no_reading(*source, flags)));
             }
         }
         out
+    }
+}
+
+/// What a source whose samples gave no usable value over the window is missing for (item 569, BC-3482). The agent's
+/// session series carried SOURCE_ERROR alone: the collector's agent provider writes it only for an agent not in the
+/// session shown on the computer's own screen (`Absent{NoAgentInSession}`), and an agent that ran writes STALE for a
+/// value it did not report, so the agent's line takes the words of the AMD GPU library's line, which names the same
+/// cause ([`ReasonCode::NoAgentInSession`]). It read "no usable reading in the last 300 s: it was not available or
+/// reported errors" beside "no Perfy agent was running in the session shown on the computer's own screen" for one
+/// cause. SOURCE_ERROR with STALE or IMPLAUSIBLE (an agent that ran, then left) keeps the flags' words, and any other
+/// source keeps them whatever it carried.
+fn no_reading(source: Source, flags: SampleFlags) -> Missing {
+    if source == Source::Agent && flags == SampleFlags::SOURCE_ERROR {
+        Missing::Unavailable(ReasonCode::NoAgentInSession)
+    } else {
+        Missing::NoReading(flags)
     }
 }
 

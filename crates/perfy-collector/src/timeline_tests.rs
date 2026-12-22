@@ -1168,16 +1168,36 @@ fn explain_guesses_no_reason_for_amd_gpu_library_without_series_while_the_agent_
 /// Item 546 (BC-3459, BC-3460, 546-tests-3): without an agent in the session shown on the computer's own screen, AMD's
 /// GPU library is named for the agent, which was not running there at that second, and the agent by what its samples
 /// carried, both by their About, Sources rows. They read "ADLX (the Perfy agent is not running in this session)" and
-/// "agent (...)".
+/// "agent (...)". Item 569 (BC-3482): the agent's line read "no usable reading in the last 300 s: it was not available
+/// or reported errors" beside the library's, for one cause; both name it the same way.
 #[test]
 fn explain_names_amd_gpu_library_for_the_agent_that_was_not_running() {
     assert_eq!(
         explain_without_adlx_series("timeline-explain-adlx-no-agent", false),
+        [NO_SDK, NO_ADLX, NO_AGENT]
+    );
+}
+
+/// Item 569 (BC-3482): an agent that ran and whose reports went stale keeps the flags' words in the same trace; the
+/// library keeps its own rule (no usable value from the agent over the 300 s names the agent as not running).
+#[test]
+fn explain_keeps_the_flags_words_for_an_agent_that_ran_and_sent_nothing() {
+    let mut h = Harness::without("timeline-explain-agent-stale", &["adlx", "adl"]);
+    h.mute_as(&["agent"], SampleFlags::STALE);
+    for t in 0..SECONDS {
+        let mut s = second(t, 60);
+        s.session.interactive = Some(true);
+        h.feed(&s);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    assert_eq!(
+        missing_lines(&view, 150),
         [
             NO_SDK,
             NO_ADLX,
-            "missing source: Perfy agent (no usable reading in the last 300 s: it was not available or reported \
-             errors; About, Sources says its current state)",
+            "missing source: Perfy agent (no usable reading in the last 300 s: it sent no new reading; About, Sources \
+             says its current state)",
         ]
     );
 }
