@@ -129,7 +129,7 @@ pub enum End {
     /// eframe returned an error ([`reason`]).
     Error(Failure),
     /// A panic unwound out of eframe: its message, the crate where it happened and the place in the source
-    /// ([`PanicSite::shown`]: the file's name and the line; none without the hook).
+    /// ([`PanicSite::shown`]: the file from its crate's folder and the line; none without the hook).
     Panic {
         message: String,
         origin: Origin,
@@ -198,8 +198,115 @@ fn is_crate_folder(folder: &str, name: &str) -> bool {
         .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// The most bytes of the file name that [`PanicSite::shown`] keeps.
-const MAX_SITE_FILE: usize = 64;
+/// Whether `folder` is a registry crate's folder `<name>-<major>.<minor>.<patch>[...]`, as Cargo names the folders
+/// of `registry\src\<index>` (a profile folder such as `ann-2` is not one).
+fn is_versioned_folder(folder: &str) -> bool {
+    folder.match_indices('-').any(|(at, _)| {
+        let Some(version) = folder.get(at..).and_then(|rest| rest.strip_prefix('-')) else {
+            return false;
+        };
+        let mut parts = version.splitn(3, '.');
+        let digits = |part: Option<&str>| {
+            part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        at > 0
+            && digits(parts.next())
+            && digits(parts.next())
+            && parts
+                .next()
+                .is_some_and(|patch| patch.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// Where the crate's part of a source path's components starts, and how many components name the crate: Perfy's
+/// crate `crates\perfy` or `crates\perfy-*` (2), a dependency's registry folder after `registry\src\<index>` or at
+/// the start of a path already cut (1), the standard library's `library\core`, `library\alloc` or `library\std`
+/// (2). Every root that the build or a release build's remapping writes (a profile folder, `%CARGO_HOME%`,
+/// `%RUSTUP_HOME%`, `%PERFY%`) lies before these components, so the part from there holds none.
+fn crate_part(folders: &[&str]) -> Option<(usize, usize)> {
+    let perfy = folders.windows(2).rposition(
+        |pair| matches!(pair, ["crates", name] if *name == "perfy" || name.starts_with("perfy-")),
+    );
+    let registry = || {
+        folders
+            .windows(4)
+            .rposition(|w| matches!(w, ["registry", "src", _, krate] if is_versioned_folder(krate)))
+            .and_then(|at| at.checked_add(3))
+    };
+    let already_cut = || {
+        folders
+            .first()
+            .is_some_and(|first| is_versioned_folder(first))
+            .then_some(0)
+    };
+    let library = || {
+        folders.windows(2).rposition(
+            |pair| matches!(pair, ["library", name] if ["core", "alloc", "std"].contains(name)),
+        )
+    };
+    perfy
+        .map(|at| (at, 2))
+        .or_else(|| registry().or_else(already_cut).map(|at| (at, 1)))
+        .or_else(|| library().map(|at| (at, 2)))
+}
+
+/// The part of the source path `path` that a report shows: from the crate's folder ([`crate_part`]:
+/// `crates\perfy\src\ui\pages\mod.rs`, `egui-0.37.0\src\ui.rs`), so that a file whose name many crates share
+/// (`mod.rs`, `lib.rs`) is told apart, and no folder of the build account (a profile, Cargo's registry, a remapped
+/// root) is shown; the file name alone for a path without a crate's folder. Longer than `max` bytes, the folders
+/// between the crate's and the last ones that fit become an ellipsis (`winit-0.30.13\…\runner.rs`); the file name
+/// alone when even that does not fit (the caller bounds it).
+fn source_place(path: &str, max: usize) -> String {
+    let folders: Vec<&str> = path.split(['\\', '/']).collect();
+    let name = folders.last().copied().unwrap_or_default();
+    let Some((start, head)) = crate_part(&folders).filter(|&(start, head)| {
+        start
+            .checked_add(head)
+            .is_some_and(|end| end < folders.len())
+    }) else {
+        return name.to_owned();
+    };
+    // Each component before the crate's is followed by one separator byte.
+    let bytes_of = |components: &[&str]| {
+        components.iter().fold(0_usize, |sum, c| {
+            sum.saturating_add(c.len()).saturating_add(1)
+        })
+    };
+    let shown = folders
+        .get(..start)
+        .and_then(|before| path.get(bytes_of(before)..))
+        .unwrap_or(name);
+    if shown.len() <= max {
+        return shown.to_owned();
+    }
+    let head_end = folders
+        .get(start..)
+        .and_then(|from| from.get(..head))
+        .map_or(0, bytes_of);
+    let Some(head_text) = shown.get(..head_end) else {
+        return name.to_owned();
+    };
+    let fixed = head_end.saturating_add(sanitize::ELLIPSIS.len_utf8());
+    shown
+        .match_indices(['\\', '/'])
+        .map(|(at, _)| at)
+        .filter(|&at| at >= head_end)
+        .filter_map(|at| shown.get(at..))
+        .find(|tail| fixed.saturating_add(tail.len()) <= max)
+        .map_or_else(
+            || name.to_owned(),
+            |tail| format!("{head_text}{}{tail}", sanitize::ELLIPSIS),
+        )
+}
+
+/// The most bytes of the file's part that [`PanicSite::shown`] keeps (with the panic's message cut to
+/// [`MAX_PANIC_MESSAGE`], the place and a line number of any size fit in the [`MAX_DETAIL`] bytes of the detail).
+const MAX_SITE_FILE: usize = 72;
+
+const _: () = assert!(
+    "panic: ".len() + MAX_PANIC_MESSAGE + " (at ".len() + MAX_SITE_FILE + ":4294967295)".len()
+        <= MAX_DETAIL
+);
 
 /// Where a panic happened in the source, as the hook of [`record_panics`] sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,12 +319,13 @@ pub struct PanicSite {
 }
 
 impl PanicSite {
-    /// The place as the technical detail shows it, `<file name>:<line>`: only the last component of the path, so that
-    /// no folder of the build account (a profile folder, the registry's) reaches the box or a report, and the name
-    /// escaped and bounded by [`MAX_SITE_FILE`] bytes.
+    /// The place as the technical detail shows it, `<file>:<line>`: the file from its crate's folder
+    /// ([`source_place`]), so that a report tells `mod.rs` files apart and no folder of the build account (a profile
+    /// folder, the registry's, a remapped root) reaches the box or a report, escaped and bounded by
+    /// [`MAX_SITE_FILE`] bytes.
     pub fn shown(&self) -> String {
-        let name = self.file.rsplit(['\\', '/']).next().unwrap_or_default();
-        format!("{}:{}", sanitize::text(name, MAX_SITE_FILE), self.line)
+        let file = source_place(&self.file, MAX_SITE_FILE);
+        format!("{}:{}", sanitize::text(&file, MAX_SITE_FILE), self.line)
     }
 }
 
@@ -473,7 +581,7 @@ pub fn run_guarded(run: impl FnOnce() -> Result<(), eframe::Error>) -> End {
 /// panic, which the detail's cut would otherwise take off the end.
 const MAX_PANIC_MESSAGE: usize = 200;
 
-/// The failure's text of a panic: `panic: <message> (at <file name>:<line>)`, the message redacted and bounded by
+/// The failure's text of a panic: `panic: <message> (at <file>:<line>)`, the message redacted and bounded by
 /// [`MAX_PANIC_MESSAGE`] (redacted first, so that the cut leaves no part of a profile folder's name), the place left
 /// out when the hook did not record it.
 fn panic_text(message: &str, at: Option<&str>, redaction: &Redaction) -> String {
@@ -622,9 +730,10 @@ pub fn notice(
     }
 }
 
-/// `raw` as the box shows it: each Rust source location cut to its file name (winit writes `os error at <its source
-/// file's full path>:<line>: <the system's message>`, under the build account's profile in a debug build), user
-/// profile folders redacted, control characters escaped, at most [`MAX_DETAIL`] bytes.
+/// `raw` as the box shows it: each Rust source location cut to its crate's part ([`source_place`]; winit writes `os
+/// error at <its source file's full path>:<line>: <the system's message>`, under the build account's profile in a
+/// debug build; a panic's place is already cut and stays as it is), user profile folders redacted, control
+/// characters escaped, at most [`MAX_DETAIL`] bytes.
 pub fn detail(raw: &str, redaction: &Redaction) -> String {
     let cut: Vec<String> = raw
         .split(' ')
@@ -633,10 +742,7 @@ pub fn detail(raw: &str, redaction: &Redaction) -> String {
                 .and_then(|at| word.split_at_checked(at))
                 .map_or_else(
                     || word.to_owned(),
-                    |(path, rest)| {
-                        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-                        format!("{file}{rest}")
-                    },
+                    |(path, rest)| format!("{}{rest}", source_place(path, MAX_DETAIL)),
                 )
         })
         .collect();
@@ -941,6 +1047,10 @@ mod tests {
         text.split("\n\n").nth(1).unwrap_or_default().to_owned()
     }
 
+    /// This file as the place of a panic shows it: Cargo compiles a workspace member with paths relative to the
+    /// workspace, which start at the crate's folder.
+    const THIS_FILE: &str = r"crates\perfy\src\ui\start.rs";
+
     /// `end` without the place of a panic, which must be a line of this file (the tests that compare the ends of
     /// `run_guarded` leave the place to their own tests, as a line number moves with every edit).
     fn unlocated(end: End) -> End {
@@ -949,7 +1059,7 @@ mod tests {
                 message,
                 origin,
                 at: Some(at),
-            } if at.starts_with("start.rs:") => End::Panic {
+            } if at.starts_with(&format!("{THIS_FILE}:")) => End::Panic {
                 message,
                 origin,
                 at: None,
@@ -1125,7 +1235,7 @@ mod tests {
         .unwrap_err();
         let shown = result.notice.expect("a box").text;
         let expected = format!(
-            "panic: attempt to subtract with overflow (at start.rs:{})",
+            "panic: attempt to subtract with overflow (at {THIS_FILE}:{})",
             line.get()
         );
         assert_eq!(
@@ -1137,54 +1247,122 @@ mod tests {
         );
     }
 
-    /// The place is the file's name: a panic in a dependency under a user profile's registry folder, a path of a
-    /// release build (remapped) and a workspace-relative path show no folder, and a message that holds a profile
-    /// folder is redacted.
+    fn shown_at(file: &str) -> String {
+        PanicSite {
+            file: file.to_owned(),
+            line: 12,
+        }
+        .shown()
+    }
+
+    /// The place is the file from its crate's folder, so that a report tells apart the many `mod.rs` and `lib.rs`
+    /// files: a dependency under a user profile's registry folder (debug build), under a release build's remapped
+    /// roots, one of Perfy's crates (workspace-relative) and the standard library show their crate and no folder
+    /// above it; a path without a crate's folder (a profile folder whose name looks like a version included) shows
+    /// its file name alone.
     #[test]
-    fn the_place_of_a_panic_shows_no_folder_and_the_message_is_redacted() {
+    fn the_place_of_a_panic_names_its_crate_and_no_folder_above_it() {
         let sites = [
             r"C:\Users\jdoe\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.30.0\src\ui.rs",
             r"%USERPROFILE%\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.30.0\src\ui.rs",
             r"%CARGO_HOME%/registry/src/x/egui-0.30.0/src/ui.rs",
             r"crates\perfy\src\ui\pages\mod.rs",
+            r"%PERFY%\crates\perfy-model\src\lib.rs",
+            r"%RUSTUP_HOME%\toolchains\1.100.0-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\cell.rs",
+            r"C:\Users\ann-2\src\x.rs",
             "main.rs",
         ]
-        .map(|file| {
-            PanicSite {
-                file: file.to_owned(),
-                line: 12,
-            }
-            .shown()
-        });
+        .map(shown_at);
+        assert_eq!(
+            sites,
+            [
+                r"egui-0.30.0\src\ui.rs:12",
+                r"egui-0.30.0\src\ui.rs:12",
+                "egui-0.30.0/src/ui.rs:12",
+                r"crates\perfy\src\ui\pages\mod.rs:12",
+                r"crates\perfy-model\src\lib.rs:12",
+                r"library\core\src\cell.rs:12",
+                "x.rs:12",
+                "main.rs:12",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    /// The box's detail keeps the place's crate folder (the cut of source locations in the detail leaves a place
+    /// already cut as it is), and a message that holds a profile folder is redacted.
+    #[test]
+    fn the_detail_of_a_panic_keeps_the_crate_of_its_place_and_redacts_the_message() {
         let shown = text(
             Stage::Running,
             End::Panic {
                 message: r"cannot read C:\Users\jdoe\AppData\x.toml".to_owned(),
                 origin: Origin::Other,
-                at: Some(sites[0].clone()),
+                at: Some(shown_at(
+                    r"C:\Users\jdoe\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.30.0\src\ui.rs",
+                )),
             },
         );
+        assert!(
+            shown.ends_with(
+                r"Technical detail: panic: cannot read %USERPROFILE%\AppData\x.toml (at egui-0.30.0\src\ui.rs:12)"
+            ),
+            "{shown}"
+        );
+    }
+
+    /// A place longer than MAX_SITE_FILE keeps its crate's folder and the last folders that fit, the others become an
+    /// ellipsis, and the detail keeps that form; a file name longer than the bound alone is cut to it.
+    #[test]
+    fn a_long_place_keeps_its_crate_and_file_within_the_bound() {
+        let deep = format!(
+            r"%CARGO_HOME%\registry\src\x\winit-0.30.13\src\{}event_loop\runner.rs",
+            r"platform_impl\windows\".repeat(4)
+        );
+        let long_name = format!(r"crates\perfy\src\{}.rs", "n".repeat(200));
+        let [deep, long_name] = [deep, long_name].map(|file| shown_at(&file));
+        let detail = detail(&format!("panic: x (at {deep})"), &redaction());
         assert_eq!(
-            (sites, shown.ends_with(
-                r"Technical detail: panic: cannot read %USERPROFILE%\AppData\x.toml (at ui.rs:12)"
-            )),
             (
-                ["ui.rs:12", "ui.rs:12", "ui.rs:12", "mod.rs:12", "main.rs:12"].map(str::to_owned),
-                true
+                deep.len() <= MAX_SITE_FILE + ":12".len(),
+                deep.clone(),
+                detail,
+                long_name.len() <= MAX_SITE_FILE + ":12".len(),
+            ),
+            (
+                true,
+                format!(
+                    r"winit-0.30.13\{}\windows\platform_impl\windows\event_loop\runner.rs:12",
+                    sanitize::ELLIPSIS
+                ),
+                format!(r"panic: x (at {deep})"),
+                true,
             )
         );
     }
 
+    /// A control character in the place's file is escaped: the detail stays one line.
+    #[test]
+    fn a_control_character_in_the_place_is_escaped() {
+        let shown = shown_at("crates\\perfy\\src\\a\nb.rs");
+        assert_eq!(shown, r"crates\perfy\src\a\u{a}b.rs:12");
+    }
+
     /// A long panic message (a failed assertion that prints its operands) is cut before the place, so that the
-    /// 300-byte detail still ends with the place.
+    /// 300-byte detail still ends with the place, even one of the longest size with the largest line number.
     #[test]
     fn a_long_panic_message_keeps_the_place_in_the_detail() {
+        let at = PanicSite {
+            file: format!(r"crates\perfy\{}.rs", "p".repeat(MAX_SITE_FILE)),
+            line: u32::MAX,
+        }
+        .shown();
         let shown = text(
             Stage::Running,
             End::Panic {
                 message: "x".repeat(2_000),
                 origin: Origin::Perfy,
-                at: Some("start.rs:7".to_owned()),
+                at: Some(at.clone()),
             },
         );
         let detail = shown
@@ -1193,7 +1371,7 @@ mod tests {
             .unwrap_or_default();
         assert!(
             detail.len() <= MAX_DETAIL
-                && detail.ends_with(&format!("{} (at start.rs:7)", sanitize::ELLIPSIS)),
+                && detail.ends_with(&format!("{} (at {at})", sanitize::ELLIPSIS)),
             "{detail}"
         );
     }
@@ -1258,10 +1436,10 @@ mod tests {
     }
 
     /// winit's errors carry the full path of its source file: a debug build's lies under the build account's
-    /// profile, a release build's under the remapped `%CARGO_HOME%` (xtask `remap`). The box keeps the file name,
-    /// the line and the system's message, and no folder.
+    /// profile, a release build's under the remapped `%CARGO_HOME%` (xtask `remap`). The box keeps the file from
+    /// its crate's folder, the line and the system's message, and no folder above the crate's.
     #[test]
-    fn the_detail_keeps_a_source_files_name_and_no_folder() {
+    fn the_detail_keeps_a_source_files_crate_part_and_no_folder_above_it() {
         let registry = r"\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\winit-0.30.13\src\platform_impl\windows";
         let debug = format!(
             r"window: os error at C:\Users\Ann{registry}\window.rs:1234: Access is denied. (os error 5)"
@@ -1273,8 +1451,8 @@ mod tests {
         assert_eq!(
             [detail(&debug, &redaction()), detail(&release, &redaction())],
             [
-                "window: os error at window.rs:1234: Access is denied. (os error 5)",
-                "window: os error at window.rs:77: Access is denied. (os error 5)"
+                r"window: os error at winit-0.30.13\src\platform_impl\windows\window.rs:1234: Access is denied. (os error 5)",
+                r"window: os error at winit-0.30.13\src\platform_impl\windows/window.rs:77: Access is denied. (os error 5)"
             ]
         );
     }

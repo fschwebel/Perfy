@@ -209,12 +209,17 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   `ui::start::origin` reads the crate from the file: a registry folder `<name>-<version>` for eframe, egui_glow,
   glow, glutin, glutin-winit and glutin_wgl_sys (the graphics) or winit and egui-winit (the window), `crates\perfy`
   or `crates\perfy-*` for Perfy's own crates, anything else (or no file) another crate. The record holds one place per
-  thread and is read once. The technical detail of a panic reads `panic: <message> (at <file name>:<line>)`
-  (`ui::start::panic_text`, item 578): the place keeps only the last component of the recorded path, since the build
-  records the account's profile folder in a debug build and Cargo's registry folder in a dependency's path, and a
-  release build's `--remap-path-prefix` (`xtask/src/remap.rs`) leaves roots such as `%USERPROFILE%`, `%CARGO_HOME%`
-  or `%PERFY%` that tell a reader nothing; the message is redacted and cut to 200 bytes before the place is added, so
-  that the 300-byte cut of the detail never takes the place off. Without a record (no hook), the detail has no place.
+  thread and is read once. The technical detail of a panic reads `panic: <message> (at <file>:<line>)`
+  (`ui::start::panic_text`, item 578), the file from its crate's folder (`ui::start::source_place`):
+  `crates\perfy\src\ui\pages\mod.rs:57` for Perfy's crates, `egui-0.37.0\src\ui.rs:12` for a dependency's registry
+  folder, `library\core\src\cell.rs:3` for the standard library, so that a report tells apart the many files named
+  `mod.rs` or `lib.rs`. Every root that the build writes lies above these folders: the account's profile folder and
+  Cargo's registry index in a debug build, the roots `%USERPROFILE%`, `%CARGO_HOME%`, `%RUSTUP_HOME%` or `%PERFY%`
+  that a release build's `--remap-path-prefix` (`xtask/src/remap.rs`) leaves, so none is shown. A path without one of
+  these folders shows its file name alone. The place is escaped and at most 72 bytes (`MAX_SITE_FILE`): the folders
+  between the crate's and the last ones that fit become an ellipsis (`winit-0.30.13\…\event_loop\runner.rs`). The
+  message is redacted and cut to 200 bytes before the place is added, so that the 300-byte cut of the detail never
+  takes the place off. Without a record (no hook), the detail has no place.
 
   The box then says what Perfy's service does meanwhile, from the Service Control Manager's answer for the service
   `Perfy` (`ui::start::Service::query`, `SERVICE_QUERY_STATUS` only): with a process, "Perfy's service does not need
@@ -222,8 +227,9 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   being recorded and how to start it, in the words of the window's connection notice; without an answer, nothing.
   It ends with the error as a technical detail: eframe's error in short words (`ui::start::reason`, labelled by
   `ui::start::label`; the text of a failed pixel-format search writes out the whole configuration template), each
-  Rust source location cut to its file name (winit writes the full path of its source file, under the build
-  account's profile in a debug build), profile folders redacted, controls escaped, at most 300 bytes
+  Rust source location cut to its crate's part as a panic's place is (winit writes the full path of its source
+  file, under the build account's profile in a debug build: `winit-0.30.13\src\platform_impl\windows\window.rs:1234`
+  is kept, a panic's place stays as it is), profile folders redacted, controls escaped, at most 300 bytes
   (`ui::start::MAX_DETAIL`). The Start-menu shortcut's name in the installer is tested against the texts.
 - `perfy.exe` writes the error line on standard error first ("perfy: the window failed: ..."), then shows the box
   (`ui::start::report` and `ui::start::show`; `perfy_win::dialog::error_box`: OK button, error icon,
