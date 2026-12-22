@@ -851,6 +851,17 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (at least 7 days)"); many observed days with a fill on one of them stay a one-off, unchanged. A level that is not
   from the last 24 h (no raw reading, so the newest day's highest) names its day in every summary, as the evidence
   line did.
+- Readings that could not be read (item 557, BC-977, BC-3443; §12.5a): the days' highest fill levels, the latest level
+  and each day's long writes are envelopes (`advice_drive`); a stored rollup row or block of `disk.fill` or
+  `disk.write.bytes` that does not decode is data not read, passed in `Telemetry::not_read` with the drive's model and
+  named in the Inputs line, and a latest level that a newer reading in such data may change is not passed. D11 then
+  states no absence from the drive's data: a slowdown the readings read show stays advised, with the note "Some of the
+  fill level or write readings of <drive> could not be read (the stored data is damaged): the speeds compared come from
+  the readings read."; a drive below the threshold at its latest reading read stays fine; any other verdict (full with
+  nothing to compare, "no day at most 65 % full was recorded", "kept their speed", "had no long write", a one-off, no
+  fill level stored) becomes "Some of the fill level or write readings of <drive> could not be read (the stored data
+  is damaged): the slowdown of a nearly full SSD cannot be judged yet.", the series among the missing inputs. Before,
+  such a day read as a day without a fill level or long writes (`advice_drive_tests::d11_takes_*`).
 
 ### D12 Integrated graphics memory
 
@@ -1056,7 +1067,14 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   judged: what its readings read show (a rise, a warning, a worn-out drive) is still advised, but no "has not risen" or
   "unchanged" is said of a count not fully read, the drive is never among those that report nothing, and the item
   says "The health readings of <drive> could not all be read, so it is not judged." (insufficient evidence when
-  nothing else is advised or watched, a note otherwise; the series in the missing inputs).
+  nothing else is advised or watched, a note otherwise; the series in the missing inputs). Item 557 (BC-977): the
+  envelope of a count before the 30 days (its oldest kept reading and highest value, `advice_cmd::health_span`) reads
+  a stored rollup row or block that does not decode as not read too: such a span is passed when it can change what D16
+  reads (no reading read after it before the 30 days, so it may hold a higher value than the highest read; or none
+  before it, so it may hold the oldest kept reading that "unchanged since the oldest reading Perfy keeps" names), and is
+  only named in the Inputs line when readings read lie on both sides of it. Before, a count whose oldest day did not
+  decode was "unchanged since the oldest reading Perfy keeps" while that reading was lower
+  (`advice_points_tests::d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_decode`).
 
 - Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):
   the drive health series of [sensors.md](sensors.md) §6.2, read by no rule before. Module `advice::health`. Inputs
@@ -1156,6 +1174,13 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   latest readings (...): Windows needs free space on its drive to install updates, .... Perfy has no reading of the
   drive's free space in the last 24 hours, so it cannot tell whether that much is free.", with the free space named
   among the missing inputs. Confidence high: the fill level is read from Windows every minute.
+- A free space reading that could not be read (item 557, BC-977, BC-3443; §12.5a): when a stored block of `disk.free`
+  that does not decode may hold a reading newer than the newest one read, the collector passes no free space for the
+  disk (`advice_cmd::drive_free`) and the series in `Telemetry::not_read`. D17 then says "The newest reading of the
+  free space on the disk that holds Windows could not be read (the stored data is damaged), so whether updates have
+  room is not known." (with the fill level read: "... Perfy could not read the newest reading of the drive's free
+  space (the stored data is damaged), so it cannot tell whether that much is free."), never "was not recorded in the
+  last 24 hours"; the missing input names the block, and a fill level not read the same way is named too.
 - Insufficient evidence without `disk.<i>.system`, with several disks marked, without the disk's model, with two
   stored disks of its model, or without a usable free space or fill level in the last 24 h (a free space that is
   NaN, infinite, negative or above 2^60 bytes, a fill level that is NaN, infinite, below 0 or above 1.05, is no
@@ -2872,7 +2897,11 @@ request).
   within the evaluation's bound of 48 block reads, read after D4 and before H1-04, N4-COL-01);
   a minute of an hour that did not read is not a peak candidate, and the Inputs paragraph counts them. A peak
   minute that a bound leaves unchecked leaves the need unsized (no kit, the daily peaks named as missing; N4-COL-01,
-  BC-2686): the peaks of the other days would understate it, and the Inputs paragraph says so. The kit is the smallest
+  BC-2686): the peaks of the other days would understate it, and the Inputs paragraph says so. So does a minute whose
+  memory data could not be read (item 557, BC-977: a stored rollup row or block of `mem.commit`, `mem.total` or
+  `mem.available` that does not decode; before, a `mem.commit` day that did not decode read as a day without memory
+  data), named in the line of samples not read ("daily memory peaks over the last 30 days: 86400 s, so the RAM need is
+  not sized (...)"). The kit is the smallest
   two-module kit of the installed type (`memory.N.type`; DDR5 modules up to 64 GB, DDR4 up to 32 GB) that holds the
   need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
   modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
@@ -3235,11 +3264,26 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   `advice_points_tests`, on a seeded store with the chunk of each series spoiled in turn, of an AM5 desktop, an Intel
   desktop and an Intel hybrid laptop; the rules' own in `rules_tests`, `cpu_rules_tests`, `power_settings_tests`,
   `health_tests` and `wired_link_tests`). The quarantined blocks above are read the same way by these readers (item
-  529). Not covered: the
-  readers of rollups and envelopes (`StoreView::query_series`), whose `QueryResult::corrupt` D11, D17, H1-01's daily
-  memory peaks, D16's envelope before its window and the doctor's gap list do not read yet; D16's and D18's read
-  errors still read "not stored" or "not recorded" in their summaries (their state is insufficient evidence, and the
-  Inputs paragraph names the error).
+  529). Not covered: D16's and D18's read errors still read "not stored" or "not recorded" in their summaries (their
+  state is insufficient evidence, and the Inputs paragraph names the error).
+- The readers of envelopes (item 557, 2026-12-22, BC-977, BC-3443): `StoreView::query_series` returns the data of a
+  stored row it could not decode as a gap and names the row in `QueryResult::corrupt` (a rollup row, whose span is its
+  UTC day, or a sealed block read for a day without a rollup). Each reader takes those spans as not read
+  (`advice_reads::query_known`, `unread_spans`), names them and passes them to the rules as item 530's readers do:
+  D11's fill levels, latest level and long writes (§3 D11), D17's free space (§3 D17), D16's envelope before its 30
+  days (§3 D16), H1-01's daily memory peaks (§12.2b: the need is not sized), and `perfy-collector doctor`'s gap list
+  ([sensors.md](sensors.md) §16: "not read" lines apart from the gaps, and a problem line). Before, each read those
+  days or minutes as time without data: D11 advised a full drive with "no day at most 65 % full was recorded" while
+  ten such days were stored, D17 said that the free space was not recorded, D16 said a count was "unchanged since the
+  oldest reading Perfy keeps" while that reading was lower, H1-01 sized the need from the other days, and the doctor
+  listed a gap ("no data") (tests `advice_drive_tests::d11_takes_*`, `d17_takes_*`, `advice_points_tests::h1_01_*`,
+  `d16_says_nothing_unchanged_*`, `the_doctor_names_a_rollup_*`; the rules' own in `ssd_tests` and
+  `system_volume_tests`). The H1-01 part joins the line of samples not read, and the others the lines of their
+  inputs, so the reply keeps its 16 Inputs lines (BC-820). A row moved to quarantine gives these readers no span: a
+  rolled-up day reads its stored rollup, which a raw row moved after the rollup was written left whole, as a raw row
+  left undecodable in place leaves it; where the query reads raw data (the raw tier, and the days not rolled up yet
+  on a rollup tier), a raw row moved to quarantine reads as a gap (next step 584), as a rollup row moved to
+  quarantine does on every tier, since it keeps no series ([storage.md](storage.md) §4).
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000

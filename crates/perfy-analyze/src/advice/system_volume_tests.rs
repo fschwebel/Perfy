@@ -442,3 +442,60 @@ fn amounts_round_toward_what_stays_true() {
     assert_eq!(free_text(1840.2 * GB), "1840 GB");
     assert_eq!(to_free_text(10.000_000_1 * GB), "10.1 GB");
 }
+
+/// The entry of a series of the Windows disk whose newest readings could not be read (item 557).
+fn not_read(metric: &str) -> crate::advice::inputs::NotRead {
+    crate::advice::inputs::NotRead {
+        metric: metric.to_owned(),
+        entity: "Fixture NVMe 2TB".to_owned(),
+        seconds: 14_400,
+        cause: format!(
+            "{metric}: the block of 2026-10-04T08:00:00Z does not decode (bad checksum)"
+        ),
+        oldest: false,
+    }
+}
+
+/// Item 557 (BC-977, BC-3443): a free space reading of the last 24 h that could not be read (a stored block that does
+/// not decode) is not known, never "not recorded": D17 says so and names the series. Before, the read passed no drive,
+/// and D17 said that the free space was not recorded in the last 24 hours.
+#[test]
+fn a_free_space_reading_that_could_not_be_read_is_never_one_not_recorded() {
+    let mut t = Telemetry::default();
+    t.not_read.push(not_read("disk.free"));
+    let item = eval(&inventory("C:"), &t);
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.summary,
+        "The newest reading of the free space on the disk that holds Windows could not be read (the stored data is \
+         damaged), so whether updates have room is not known."
+    );
+    assert_eq!(item.missing, [not_read("disk.free").missing()]);
+    plain(&item);
+    // With the fill level read, the information names the free space reading as not read.
+    let mut t = telemetry(Some(0.87));
+    t.not_read.push(not_read("disk.free"));
+    let item = eval(&inventory("C:"), &t);
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.summary.ends_with(
+            "Perfy could not read the newest reading of the drive's free space (the stored data is damaged), so it \
+             cannot tell whether that much is free."
+        ),
+        "{}",
+        item.summary
+    );
+    plain(&item);
+    // A fill level not read either is named too.
+    let mut t = Telemetry::default();
+    t.not_read.push(not_read("disk.free"));
+    t.not_read.push(not_read("disk.fill"));
+    let item = eval(&inventory("C:"), &t);
+    assert_eq!(
+        item.missing,
+        [
+            not_read("disk.free").missing(),
+            not_read("disk.fill").missing()
+        ]
+    );
+}

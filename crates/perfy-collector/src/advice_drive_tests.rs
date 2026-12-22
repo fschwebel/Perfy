@@ -377,10 +377,9 @@ fn a_drive_left_without_days_is_not_named_for_its_latest_level() {
         })
         .collect();
     entries.extend(copies);
-    let failing =
-        |_: &StoreView, _: &SeriesEntry, _: Timestamp| -> Result<Option<LatestFill>, String> {
-            Err("disk.fill (latest): no such series".to_owned())
-        };
+    let failing = |_: &StoreView, _: &SeriesEntry, _: Timestamp| -> Result<LatestKnown, String> {
+        Err("disk.fill (latest): no such series".to_owned())
+    };
     let now = Timestamp::from_secs(DAY0 + 4 * DAY_S + 20 * 3600);
     let read = read_drives_with(
         &view,
@@ -416,10 +415,9 @@ fn a_latest_level_error_keeps_the_drives_days_and_is_named() {
     drop(f.w);
     let view = StoreView::open(&dir.join("perfy.db")).expect("view");
     let entries = view.series().expect("catalogue");
-    let failing =
-        |_: &StoreView, _: &SeriesEntry, _: Timestamp| -> Result<Option<LatestFill>, String> {
-            Err("disk.fill (latest): no such series".to_owned())
-        };
+    let failing = |_: &StoreView, _: &SeriesEntry, _: Timestamp| -> Result<LatestKnown, String> {
+        Err("disk.fill (latest): no such series".to_owned())
+    };
     let now = Timestamp::from_secs(DAY0 + 4 * DAY_S + 20 * 3600);
     let read = read_drives_with(
         &view,
@@ -631,4 +629,220 @@ fn the_history_of_a_bounded_number_of_drives_is_read() {
         "the first drive in order is read (and fails), the second is not"
     );
     assert_eq!(DRIVES_MAX, 64);
+}
+
+/// Item 557: flips the last byte of the stored rows that `sql` selects (`id, data`) in `table`, checked to be at least
+/// one.
+fn spoil_rows(db: &std::path::Path, table: &str, sql: &str, params: (i64, i64)) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut st = conn.prepare(sql).expect("query");
+        st.query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("rows")
+            .map(|r| r.expect("row"))
+            .collect()
+    };
+    assert!(!rows.is_empty(), "{sql} {params:?}");
+    for (id, mut data) in rows {
+        if let Some(last) = data.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute(
+            &format!("UPDATE {table} SET data = ?1 WHERE id = ?2"),
+            (data, id),
+        )
+        .expect("spoil");
+    }
+}
+
+/// The fixture's drive filling up and writing slower (14 days), with the Windows disk named in the inventory and its
+/// free space read every minute from 20:00 on day 13 (its daily block); the daily job ran and the blocks up to day 14 at noon are sealed.
+/// Returns the store's file and the evaluation time.
+fn rolled_up(dir: &TestDir) -> (std::path::PathBuf, Timestamp) {
+    let mut f = Fixture::new(dir, "nvme", true).filling(480.0, 120.0);
+    let now = Timestamp::from_secs(DAY0 + 14 * DAY_S + 12 * 3600);
+    let items: Vec<InvItem> = [
+        ("disk.count", "1"),
+        ("disk.0.model", MODEL),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "C:"),
+        ("disk.0.system", "yes"),
+    ]
+    .iter()
+    .map(|(k, v)| InvItem::new(k, v).expect("item"))
+    .collect();
+    f.w.record_inventory(
+        &Snapshot::new(Timestamp::from_secs(DAY0 + 14 * DAY_S), items).expect("snapshot"),
+    )
+    .expect("inventory");
+    let disk = EntityKey::disk(MODEL, "SN-PLACEHOLDER").expect("key");
+    let free =
+        f.w.register_series(
+            &metrics::desc("disk.free", disk, "volume").expect("desc"),
+            MINUTE,
+            Timestamp::from_secs(DAY0),
+        )
+        .expect("series");
+    for m in 0..240 {
+        f.w.accept(&GroupFrame {
+            group: MINUTE,
+            tick: Timestamp::from_secs(DAY0 + 13 * DAY_S + 20 * 3600 + m * 60),
+            samples: vec![(
+                free,
+                Sample {
+                    value: Some(50e9),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("free");
+    }
+    f.w.stage().expect("stage");
+    f.w.run_daily(now, &perfy_store::jobs::JobPolicy::default())
+        .expect("daily job");
+    f.w.seal_due(now).expect("seal");
+    f.w.stage().expect("stage");
+    drop(f.w);
+    (dir.join("perfy.db"), now)
+}
+
+/// The D11 and D17 items of the store `db` as of `now`, and the Inputs paragraph.
+fn items_of(db: &std::path::Path, now: Timestamp) -> (Item, Item, String) {
+    let view = StoreView::open(db).expect("view");
+    let e = crate::advice_cmd::evaluate(&view, now).expect("evaluate");
+    let item = |rule| e.day0.item(rule, Check::DayZero).expect("item").clone();
+    (item(RuleId::D11), item(RuleId::D17), e.inputs)
+}
+
+/// Item 557 (BC-977): D11 reads the days' highest fill levels as one envelope over its 90 days, from the rollups.
+/// With the ten emptier days' `disk.fill` rollups spoiled, those days are not read, never days without a fill level:
+/// D11 does not judge the drive and names the series. Before, it advised the drive as full with "no day at most 65 %
+/// full was recorded to compare them with" (low confidence), while ten such days are stored.
+#[test]
+fn d11_takes_fill_rollups_that_do_not_decode_as_not_read() {
+    let dir = TestDir::new("advice-drive-rollups");
+    let (db, now) = rolled_up(&dir);
+    let (d11, _, _) = items_of(&db, now);
+    assert_eq!(d11.state, State::Advised, "{}", d11.summary);
+    let fill = StoreView::open(&db)
+        .expect("view")
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "disk.fill")
+        .expect("fill");
+    spoil_rows(
+        &db,
+        "rollup",
+        "SELECT id, data FROM rollup WHERE series = ?1 AND day < ?2",
+        (i64::from(fill.id.0), (DAY0 + 10 * DAY_S) * 1_000_000),
+    );
+    let (d11, _, inputs) = items_of(&db, now);
+    assert_eq!(d11.state, State::InsufficientEvidence, "{}", d11.summary);
+    assert!(
+        d11.summary.starts_with(
+            "Some of the fill level or write readings of the Fixture TLC SSD 2TB drive (C:) could not be read"
+        ),
+        "{}",
+        d11.summary
+    );
+    assert!(!d11.summary.contains("was recorded"), "{}", d11.summary);
+    assert!(
+        d11.missing.iter().any(|m| m
+            .contains("disk.fill: the rollup of the day of 2026-10-01T00:00:00Z does not decode")),
+        "{:?}",
+        d11.missing
+    );
+    let line = inputs
+        .lines()
+        .find(|l| {
+            l.trim_start()
+                .starts_with("drives with a stored write rate:")
+        })
+        .unwrap_or_default();
+    assert!(
+        line.contains("864000 s not read, left out (disk.fill: "),
+        "{line}"
+    );
+}
+
+/// Item 557 (BC-977): D17's newest free space reading lies in a stored block that does not decode: the free space is
+/// not known, and D17 says that the reading could not be read. Before, the drive was passed without a reading, and D17
+/// said that Perfy had no reading of the drive's free space in the last 24 hours.
+#[test]
+fn d17_takes_a_free_space_block_that_does_not_decode_as_not_read() {
+    let dir = TestDir::new("advice-drive-free-block");
+    let (db, now) = rolled_up(&dir);
+    let (_, d17, _) = items_of(&db, now);
+    assert!(d17.summary.contains("has 50.0 GB free"), "{}", d17.summary);
+    let free = StoreView::open(&db)
+        .expect("view")
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "disk.free")
+        .expect("free");
+    spoil_rows(
+        &db,
+        "raw_chunk",
+        "SELECT id, data FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+        (i64::from(free.id.0), (DAY0 + 13 * DAY_S) * 1_000_000),
+    );
+    let (_, d17, inputs) = items_of(&db, now);
+    assert!(
+        d17.summary
+            .contains("Perfy could not read the newest reading of the drive's free space"),
+        "{}",
+        d17.summary
+    );
+    assert!(
+        d17.missing
+            .iter()
+            .any(|m| m.contains("disk.free: the block of 2026-10-14T00:00:00Z does not decode")),
+        "{:?}",
+        d17.missing
+    );
+    assert!(
+        inputs.contains(
+            "(free space of the disks over the last 24 h): 0 drives; 43200 s not read, left out"
+        ),
+        "{inputs}"
+    );
+}
+
+/// Item 557 (BC-977): D11 reads each day's long writes as a per-minute envelope, from the minute rollups. With the four
+/// full days' `disk.write.bytes` rollups spoiled, their minutes are not read, never minutes without a long write: D11
+/// does not judge the drive and names the series. Before, it said that the drive "had no long write ... on the full
+/// days to compare".
+#[test]
+fn d11_takes_write_rollups_that_do_not_decode_as_not_read() {
+    let dir = TestDir::new("advice-drive-write-rollups");
+    let (db, now) = rolled_up(&dir);
+    let writes = StoreView::open(&db)
+        .expect("view")
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "disk.write.bytes")
+        .expect("writes");
+    spoil_rows(
+        &db,
+        "rollup",
+        "SELECT id, data FROM rollup WHERE series = ?1 AND day >= ?2",
+        (i64::from(writes.id.0), (DAY0 + 10 * DAY_S) * 1_000_000),
+    );
+    let (d11, _, _) = items_of(&db, now);
+    assert_eq!(d11.state, State::InsufficientEvidence, "{}", d11.summary);
+    assert!(
+        !d11.summary.contains("had no long write"),
+        "{}",
+        d11.summary
+    );
+    assert!(
+        d11.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry disk.write.bytes of Fixture TLC SSD 2TB: 96 h of readings could not be read (disk.write.bytes: the rollup of the day of")),
+        "{:?}",
+        d11.missing
+    );
 }

@@ -2224,34 +2224,66 @@ const HEALTH_COUNTS: [&str; 4] = [
 /// D16: the state readings of the drive health providers.
 const HEALTH_STATES: [&str; 3] = ["disk.critical_warning", "disk.spare", "disk.wear"];
 
+/// What [`health_span`] read: the count, the spans that can change it, and those only named.
+type HealthSpan = (Option<CounterSpan>, Vec<UnreadSpan>, Vec<UnreadSpan>);
+
 /// D16: a lifetime count over every kept reading, as D6 reads its link errors: the raw samples of the last
 /// [`D16_RISE_DAYS`] days, and before them one envelope column for the oldest kept reading and the highest value, so
 /// that a reading of years of "Keep everything" is never held at once (a rise counts only above that highest value,
 /// [`counter_rises`]). `None` without a reading in the window. Item 530 (BC-977): with the spans of the window whose
 /// samples did not read (a stored block that does not decode), which may hold rises; before, they read as readings
-/// that never were.
+/// that never were. Item 557 (BC-977): the envelope before the window too: a stored rollup row or block of it that does
+/// not decode is counted with the window's spans when it can change what D16 reads (no reading read after it before the
+/// window, so it may hold a higher value than the highest read, and a rise of the window may be none; or no reading
+/// read before it, so it may hold the oldest kept reading, which "unchanged since" names), and is only named (the third
+/// list) when readings read lie on both sides of it, as a lifetime count that does not fall then stays between them.
+/// Before, such a span read as time without readings.
 fn health_span(
     view: &StoreView,
     e: &SeriesEntry,
     since: Timestamp,
     to: Timestamp,
-) -> Result<(Option<CounterSpan>, Vec<UnreadSpan>), String> {
+) -> Result<HealthSpan, String> {
     checkpoint()?;
-    let (window, unread) = values(view, e, since, to)?;
+    let (window, mut unread) = values(view, e, since, to)?;
+    let mut named = Vec::new();
     let mut before_window: Option<(Timestamp, f64, f64)> = None;
     if let Some(first) = e.first_ts.filter(|f| *f < since) {
         checkpoint()?;
-        let q = view
-            .query_series(e.id, first, since, 1)
-            .map_err(ctx("query"))?;
+        let (q, spans) =
+            crate::advice_reads::query_known(view, e, (first, since), 1).map_err(ctx("query"))?;
         before_window = q
             .columns
             .first()
             .filter(|c| c.first.is_finite() && c.max.is_finite())
             .map(|c| (first, c.first, c.max));
+        // Whether `[a, b)` holds a reading read (one envelope column).
+        let read_in = |a: i64, b: i64| -> Result<bool, String> {
+            if a >= b {
+                return Ok(false);
+            }
+            checkpoint()?;
+            let q = view
+                .query_series(
+                    e.id,
+                    Timestamp::from_micros(a),
+                    Timestamp::from_micros(b),
+                    1,
+                )
+                .map_err(ctx("query"))?;
+            Ok(q.columns.iter().any(|c| c.max.is_finite()))
+        };
+        for span in spans {
+            let between = read_in(first.micros(), span.from)? && read_in(span.to, since.micros())?;
+            if between {
+                named.push(span);
+            } else {
+                unread.push(span);
+            }
+        }
     }
     let (Some(last), Some(head)) = (window.last(), window.first()) else {
-        return Ok((None, unread));
+        return Ok((None, unread, named));
     };
     let mut v: Vec<(i64, f64)> = Vec::with_capacity(window.len().saturating_add(1));
     if let Some((_, _, highest)) = before_window {
@@ -2273,6 +2305,7 @@ fn health_span(
             last_rise_at,
         }),
         unread,
+        named,
     ))
 }
 
@@ -2388,16 +2421,18 @@ fn newest_where(
 /// stored block that does not decode), by the drive's model: a count's unread samples are left out of its span (they
 /// may hold rises), and a state whose newest reading may be in such a block is not passed (`None`). Before, a count
 /// read them as readings that never were, and a state took an older reading for the newest or had none. D16 judges no
-/// such drive as one that reports nothing.
+/// such drive as one that reports nothing. Item 557: the third list holds every span, those of the envelope before the
+/// window that change nothing D16 reads included, for the Inputs line ([`health_span`]).
 pub(crate) fn drive_health(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<(Vec<DriveHealth>, NotReadSeries), String> {
+) -> Result<(Vec<DriveHealth>, NotReadSeries, NotReadSeries), String> {
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     let since = before(now, D16_RISE_DAYS * DAY_US);
     let mut drives: BTreeMap<&str, DriveHealth> = BTreeMap::new();
     let mut not_read = NotReadSeries::default();
+    let mut all = NotReadSeries::default();
     for e in entries.iter().filter(|e| {
         matches!(e.source.as_str(), "ata" | "nvme")
             && (HEALTH_COUNTS.contains(&e.metric.as_str())
@@ -2426,8 +2461,9 @@ pub(crate) fn drive_health(
         };
         let unread = match (count, state) {
             (Some(slot), _) => {
-                let (span, unread) = health_span(view, e, since, to)?;
+                let (span, unread, named) = health_span(view, e, since, to)?;
                 *slot = span;
+                all.add(&e.metric, &model, &named);
                 unread
             }
             (None, Some(slot)) => {
@@ -2438,8 +2474,9 @@ pub(crate) fn drive_health(
             (None, None) => Vec::new(),
         };
         not_read.add(&e.metric, &model, &unread);
+        all.add(&e.metric, &model, &unread);
     }
-    Ok((drives.into_values().collect(), not_read))
+    Ok((drives.into_values().collect(), not_read, all))
 }
 
 /// D18 (item 410): the newest `power.saver`, `power.effective_mode` with a power mode (codes 0 to 4: a game in Game
@@ -2581,17 +2618,21 @@ pub(crate) fn links_read_error(
 /// not keep a freed drive judged short. A disk without a raw reading in the window is left out (a store from before
 /// item 419 has no such series: not recorded, never 0). BOUND (BC-975): only the series with a sample in the window
 /// (`last_ts`; a disk removed long ago keeps its series row) are read, at most [`crate::advice_drive::DRIVES_MAX`]
-/// of them, one query each.
+/// of them, one query each. Item 557 (BC-977): a disk whose newer readings may lie in a stored block of the window that
+/// does not decode (the envelope returns its data as a gap) is not passed: its free space is not known, and its series
+/// goes to the second list, for the rules (`Telemetry::not_read`: D17 then says that the reading could not be read, not
+/// that none was recorded) and the Inputs line.
 pub(crate) fn drive_free(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<Vec<DriveFree>, String> {
+) -> Result<(Vec<DriveFree>, NotReadSeries), String> {
     const MINUTE_US: i64 = 60_000_000;
     let to = Timestamp::from_micros(now.micros().div_euclid(MINUTE_US).saturating_mul(MINUTE_US));
     let from = Timestamp::from_micros(to.micros().saturating_sub(FREE_HOURS * HOUR_US));
     let columns = u32::try_from(FREE_HOURS.saturating_mul(60)).unwrap_or(u32::MAX);
     let mut out = Vec::new();
+    let mut not_read = NotReadSeries::default();
     for e in entries
         .iter()
         .filter(|e| e.metric == "disk.free" && e.last_ts.is_some_and(|t| t >= from))
@@ -2601,8 +2642,7 @@ pub(crate) fn drive_free(
             continue;
         };
         checkpoint()?;
-        let r = view
-            .query_series(e.id, from, to, columns)
+        let (r, unread) = crate::advice_reads::query_known(view, e, (from, to), columns)
             .map_err(ctx("disk.free (latest)"))?;
         if r.tier != perfy_store::query::Tier::Raw {
             continue;
@@ -2614,8 +2654,18 @@ pub(crate) fn drive_free(
             .map(|c| (c.index, c.last))
             .collect();
         let Some(newest) = readings.iter().map(|(i, _)| *i).max() else {
+            not_read.add(&e.metric, &model, &unread);
             continue;
         };
+        let after = crate::advice_reads::unread_after(
+            &unread,
+            from.micros()
+                .saturating_add(i64::from(newest).saturating_mul(MINUTE_US)),
+        );
+        if !after.is_empty() {
+            not_read.add(&e.metric, &model, &after);
+            continue;
+        }
         let oldest = newest.saturating_sub(FILL_LEVEL_MINUTES.saturating_sub(1));
         let mut recent: Vec<f64> = readings
             .iter()
@@ -2634,7 +2684,7 @@ pub(crate) fn drive_free(
             });
         }
     }
-    Ok(out)
+    Ok((out, not_read))
 }
 
 /// 248 (DEC-205, AR-04): how many times a lifetime counter rose between two consecutive samples (`(micros, value)`,
@@ -2950,7 +3000,8 @@ pub(crate) fn evaluate_bounded(
     mark("drive health, power settings, wired links and free space (D16 to D19)");
     // Item 530 (BC-977): each line names the samples its read could not read (a stored block that does not decode).
     let health_line = match &health_read {
-        Ok((d, unread)) => {
+        // Item 557: every span, those that change nothing D16 reads included.
+        Ok((d, _, unread)) => {
             // The drives with a reading in the window (a series whose readings are all older counts as none).
             let read = d
                 .iter()
@@ -2998,10 +3049,11 @@ pub(crate) fn evaluate_bounded(
         Err(e) => format!("read error ({e})"),
     };
     let free_line = match &free_read {
-        Ok(f) => format!(
-            "{} {}",
+        Ok((f, unread)) => format!(
+            "{} {}{}",
             f.len(),
-            if f.len() == 1 { "drive" } else { "drives" }
+            if f.len() == 1 { "drive" } else { "drives" },
+            unread.seconds().suffix()
         ),
         Err(e) => format!("read error ({e})"),
     };
@@ -3019,6 +3071,8 @@ pub(crate) fn evaluate_bounded(
         health_read.as_ref().ok().map(|r| &r.1),
         power_read.as_ref().ok().map(|r| &r.1),
         links_read.as_ref().ok().map(|r| &r.1),
+        free_read.as_ref().ok().map(|r| &r.1),
+        drive_read.as_ref().ok().map(|r| &r.unread),
     ]
     .into_iter()
     .flatten()
@@ -3037,7 +3091,7 @@ pub(crate) fn evaluate_bounded(
         drive_health: health_read.map(|r| r.0).unwrap_or_default(),
         power_state: power_read.ok().and_then(|r| r.0),
         wired_links: links_read.map(|r| r.0).unwrap_or_default(),
-        drive_free: free_read.unwrap_or_default(),
+        drive_free: free_read.map(|r| r.0).unwrap_or_default(),
         not_read,
     };
     mark("SoC voltage, disks and the System log");
@@ -3148,8 +3202,9 @@ pub(crate) fn evaluate_bounded(
         telemetry.drive_writes.len(),
         match &drive_read {
             Err(e) => format!("fill level and long writes: read error ({e})"),
+            // Item 557 (BC-977): the data its envelopes could not read, last.
             Ok(r) => format!(
-                "fill level on {} drive-days of the last {} days, long writes read on {} of them (at most {}){}{}{}{}",
+                "fill level on {} drive-days of the last {} days, long writes read on {} of them (at most {}){}{}{}{}{}",
                 r.fill_days,
                 crate::advice_drive::DRIVE_DAYS,
                 r.write_days,
@@ -3190,7 +3245,8 @@ pub(crate) fn evaluate_bounded(
                         rest.len().saturating_add(1),
                         rest.len()
                     ),
-                }
+                },
+                r.unread.seconds().suffix()
             ),
         }
     ));

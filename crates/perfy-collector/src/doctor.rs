@@ -306,6 +306,10 @@ pub struct Report {
     pub self_cost: Option<SelfCostFacts>,
     /// The last gaps of the 1 s timeline in the window, in parts with their cause, and how many parts there were.
     pub gaps: (Vec<GapPart>, usize),
+    /// Item 557 (BC-977): the spans of the window whose stored rows of that series do not decode (`QueryResult::corrupt`,
+    /// whose data the query returns as a gap), in time order: data not read, named apart and left out of `gaps`, at
+    /// most [`MAX_LISTED`] (the newest), and how many there were.
+    pub gaps_not_read: (Vec<crate::advice_reads::UnreadSpan>, usize),
     /// The last committed tick of the 1 s timeline.
     pub last_sample: Option<Timestamp>,
     pub events: Vec<Event>,
@@ -440,6 +444,7 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         adapters: None,
         self_cost: None,
         gaps: (Vec::new(), 0),
+        gaps_not_read: (Vec::new(), 0),
         last_sample: None,
         events: Vec::new(),
         events_refused: None,
@@ -530,16 +535,20 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
     let window = one_second.and_then(|e| {
         let from = e.first_ts.map_or(from, |f| f.max(from));
         let to = e.last_ts.map_or(now, |t| t.min(now));
-        (from < to).then_some((e.id, from, to))
+        (from < to).then_some((e, from, to))
     });
-    if let Some((id, from, to)) = window
-        && let Ok(result) = view.query_series(id, from, to, 1440)
+    if let Some((e, from, to)) = window
+        && let Ok((result, unread)) = crate::advice_reads::query_known(&view, e, (from, to), 1440)
     {
-        // Item 311: each gap in parts, each named by what happened in it, as the window gets them.
-        let parts = crate::ipc::handlers::gap_parts(&view, &result);
+        // Item 311: each gap in parts, each named by what happened in it, as the window gets them. Item 557 (BC-977):
+        // the spans of stored rows that do not decode are named as not read, not as time without data.
+        let parts = without_unread(crate::ipc::handlers::gap_parts(&view, &result), &unread);
         let total = parts.len();
         let listed = parts.into_iter().rev().take(MAX_LISTED).rev().collect();
         report.gaps = (listed, total);
+        let total = unread.len();
+        let listed = unread.into_iter().rev().take(MAX_LISTED).rev().collect();
+        report.gaps_not_read = (listed, total);
     }
     // Item 519: with the rows of the window the read refused, the disk-full rows before it apart, and those of every
     // row of the table.
@@ -552,6 +561,45 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
     }
     report.events_refused_in_all = table_refusals(view.event_refused_rows());
     report
+}
+
+/// Item 557 (BC-977): `parts` without the time of `unread`, the spans of stored rows that do not decode: a part that
+/// no record explains ([`perfy_store::event::GapCause::Unknown`], "no data") loses what such a span covers, split
+/// around it, and one that a record explains (a sleep, a stop of recording, a full disk, a clock step) keeps it, as
+/// that time held no data either way. BOUND: at most one part more per span.
+fn without_unread(parts: Vec<GapPart>, unread: &[crate::advice_reads::UnreadSpan]) -> Vec<GapPart> {
+    if unread.is_empty() {
+        return parts;
+    }
+    let mut out = Vec::with_capacity(parts.len().saturating_add(unread.len()));
+    for part in parts {
+        if part.cause != perfy_store::event::GapCause::Unknown {
+            out.push(part);
+            continue;
+        }
+        let mut pieces = vec![(part.from.micros(), part.to.micros())];
+        for u in unread {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|(a, b)| {
+                    if u.to <= a || b <= u.from {
+                        vec![(a, b)]
+                    } else {
+                        [(a, u.from.min(b)), (u.to.max(a), b)]
+                            .into_iter()
+                            .filter(|(x, y)| x < y)
+                            .collect()
+                    }
+                })
+                .collect();
+        }
+        out.extend(pieces.into_iter().map(|(a, b)| GapPart {
+            from: Timestamp::from_micros(a),
+            to: Timestamp::from_micros(b),
+            cause: part.cause,
+        }));
+    }
+    out
 }
 
 /// What is wrong, one line each (empty: healthy).
@@ -617,6 +665,15 @@ pub fn problems(r: &Report) -> Vec<String> {
         });
     if let Some((n, why)) = events {
         out.push(format!("store: {n} event row(s) refused: {why}"));
+    }
+    // Item 557 (BC-977): a stored row of the 1 s timeline that does not decode is damage to the store too.
+    let (not_read, n) = &r.gaps_not_read;
+    if let Some(newest) = not_read.last() {
+        out.push(format!(
+            "store: {n} stored row(s) of the 1 s timeline in the last 24 h do not decode, their data not read (the \
+             newest: {})",
+            shown(&newest.cause)
+        ));
     }
     if let Some(s) = r.inventory.as_ref().and_then(|i| i.latest.as_ref()) {
         for i in s.items().iter().filter(|i| i.key.ends_with(".error")) {
@@ -1050,6 +1107,22 @@ pub fn render(r: &Report) -> String {
             format::span(g.to.micros().saturating_sub(g.from.micros())),
             g.cause.label()
         ));
+    }
+    // Item 557 (BC-977): the stored rows that do not decode, not read rather than without data.
+    let (not_read, n) = &r.gaps_not_read;
+    if *n > 0 {
+        out.push_str(&format!(
+            "  not read in the 1 s timeline (stored data that does not decode): {n}\n"
+        ));
+        for u in not_read {
+            out.push_str(&format!(
+                "    {} to {} ({}): not read ({})\n",
+                format::utc(Timestamp::from_micros(u.from)),
+                format::utc(Timestamp::from_micros(u.to)),
+                format::span(u.to.saturating_sub(u.from)),
+                shown(&u.cause)
+            ));
+        }
     }
     let count = |f: fn(&Event) -> bool| r.events.iter().filter(|e| f(e)).count();
     out.push_str(&format!(

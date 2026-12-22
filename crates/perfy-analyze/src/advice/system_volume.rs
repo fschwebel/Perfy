@@ -214,13 +214,36 @@ pub fn d17(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
         "{} advises freeing space on this drive.",
         RuleId::D11.title()
     );
+    // Item 557 (BC-977, BC-3443): the newest free space or fill level readings of the disk that may lie in stored data
+    // that does not decode: the reading is not known, never "not recorded".
+    let unread = |metric: &str| {
+        telemetry.not_read.iter().find(|n| {
+            !n.oldest && n.metric == metric && crate::mapper::same_disk_model(&n.entity, model)
+        })
+    };
     let Some((at, bytes, _)) = free else {
-        item.missing.push(free_missing);
+        let free_unread = unread("disk.free");
+        item.missing
+            .push(free_unread.map_or(free_missing, |n| n.missing()));
+        if fill.is_none()
+            && let Some(n) = unread("disk.fill")
+        {
+            item.missing.push(n.missing());
+        }
         let Some((fill_at, f)) = fill else {
-            item.summary =
+            item.summary = if free_unread.is_some() {
+                "The newest reading of the free space on the disk that holds Windows could not be read (the stored \
+                 data is damaged), so whether updates have room is not known."
+            } else {
                 "How much space is free on the disk that holds Windows was not recorded in the last 24 hours."
-                    .to_owned();
+            }
+            .to_owned();
             return item;
+        };
+        let no_free = if free_unread.is_some() {
+            "Perfy could not read the newest reading of the drive's free space (the stored data is damaged)"
+        } else {
+            "Perfy has no reading of the drive's free space in the last 24 hours"
         };
         // Item 410's information, from the fill level alone (a store from before item 419).
         let (subject, across) = subject(&letters);
@@ -229,8 +252,7 @@ pub fn d17(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
         item.why = Some("the fill level is read from Windows every minute".to_owned());
         item.summary = format!(
             "{subject} is {} full{across} at the latest readings ({}): Windows needs free space on its drive to \
-             install updates, {UPDATES_NEED}. Perfy has no reading of the drive's free space in the last 24 hours, \
-             so it cannot tell whether that much is free.",
+             install updates, {UPDATES_NEED}. {no_free}, so it cannot tell whether that much is free.",
             words::pct(f),
             when(fill_at)
         );

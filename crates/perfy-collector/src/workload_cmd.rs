@@ -1668,6 +1668,11 @@ pub(crate) struct MinutesRead {
     /// N4-COL-01 (BC-2686): the day whose peak minute a bound left unchecked and the days after it, not read: the RAM
     /// need is then not sized.
     pub days_not_checked: usize,
+    /// Item 557 (BC-977): the minutes of the window whose memory data could not be read (a stored rollup row or block of
+    /// `mem.commit`, `mem.total` or `mem.available` that does not decode, whose data the envelope returns as a gap), and
+    /// the first cause: a day's peak may lie in them, so the peaks of the other days would understate the need, and the
+    /// RAM need is not sized (as for a day not checked).
+    pub not_read: UnreadSeconds,
 }
 
 /// The minutes (µs of their start) in which a stress tool ran, from the shared stress-tool hours
@@ -1730,7 +1735,9 @@ impl StressMinutes<'_> {
 /// are skipped (the day's next-highest minute counts). Days with fewer than [`DAY_MIN_MINUTES`] minutes of data are
 /// left out when another day has that many. N4-COL-01 (BC-2686): a peak-candidate minute that a bound of process-row
 /// reads left unchecked gives no peaks at all (`None`, counted in [`MinutesRead::days_not_checked`]): the peaks of
-/// the other days would understate the need, and the reads left go to the cross scan.
+/// the other days would understate the need, and the reads left go to the cross scan. Item 557 (BC-977): so does a
+/// minute whose data could not be read ([`MinutesRead::not_read`]); before, such a day read as a day without memory data
+/// (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it.
 fn memory_need(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -1745,15 +1752,21 @@ fn memory_need(
         find(entries, "mem.total", "mem"),
         find(entries, "mem.available", "mem"),
     );
-    let minutes = |e: &SeriesEntry, day: i64, pick: fn(&perfy_store::m4::Column) -> f64| {
-        view.query_series(
-            e.id,
-            Timestamp::from_micros(day),
-            Timestamp::from_micros(day.saturating_add(DAY_US)),
+    // Item 557 (BC-977): the spans of the days read whose data could not be read.
+    let mut unread: Vec<UnreadSpan> = Vec::new();
+    let mut minutes = |e: &SeriesEntry, day: i64, pick: fn(&perfy_store::m4::Column) -> f64| {
+        crate::advice_reads::query_known(
+            view,
+            e,
+            (
+                Timestamp::from_micros(day),
+                Timestamp::from_micros(day.saturating_add(DAY_US)),
+            ),
             DAY_MINUTES,
         )
         .map_err(ctx("memory"))
-        .map(|r| {
+        .map(|(r, spans)| {
+            unread.extend(spans);
             r.columns
                 .iter()
                 .filter(|c| pick(c).is_finite())
@@ -1795,6 +1808,13 @@ fn memory_need(
             .collect();
         v.sort_by(|x, y| y.1.total_cmp(&x.1));
         days.push((day, v));
+    }
+    if !unread.is_empty() {
+        stress.read.not_read.add(
+            crate::advice_reads::span_seconds(&unread),
+            unread.first().map(|u| u.cause.as_str()),
+        );
+        return Ok((None, stress.read));
     }
     let full = days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
     days.retain(|(_, v)| !full || v.len() >= DAY_MIN_MINUTES);
@@ -3694,6 +3714,13 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
 /// (gpu.vram.dedicated: the block of ... does not decode (...))".
 pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
     let mut out = Vec::new();
+    // Item 557 (BC-977): H1-01's daily memory peaks, read as per-minute envelopes.
+    if let Some(e) = &n.minutes.not_read.cause {
+        out.push(format!(
+            "daily memory peaks over the last {WORKLOAD_DAYS} days: {} s, so the RAM need is not sized ({e})",
+            n.minutes.not_read.seconds
+        ));
+    }
     if let Some(e) = &n.ai_vram_not_read.cause {
         out.push(format!(
             "dedicated GPU memory during the AI sessions: {} s ({e})",

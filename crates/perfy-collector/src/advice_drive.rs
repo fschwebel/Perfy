@@ -13,8 +13,14 @@
 //! - BOUND (BC-975): at most [`DRIVE_WRITE_DAYS_MAX`] days of write minutes over all drives, newest first; the
 //!   write data of a drive the inventory names a hard disk is not read (D11 leaves hard disks out). The job's
 //!   interrupt is checked before every read.
+//! - Item 557 (BC-977): a stored rollup row or block of these reads that does not decode is data not read, never time
+//!   without data: its spans go to [`DriveRead::unread`], which the evaluation passes to the rules
+//!   (`Telemetry::not_read`: D11 then states no absence of a fill level or of long writes for the drive, and D17 no
+//!   absence of a fill reading) and names in the Inputs line; a latest level whose newer readings may lie in such a
+//!   span is not passed.
 
 use crate::advice_cmd::{checkpoint, disk_model};
+use crate::advice_reads::{NotReadSeries, UnreadSpan, query_known, unread_after};
 use perfy_analyze::advice::inputs::{
     DriveDay, DriveWrites, FILL_LEVEL_MINUTES, LONG_WRITE_MIN_BPS, LONG_WRITE_RUN_MINUTES,
     LatestFill,
@@ -59,6 +65,12 @@ pub struct DriveRead {
     /// Item 375 (review F02 of 370): the drives whose latest level a store error stopped, as "<model>: <error>", in
     /// drive order; they keep their days, and the rule takes the newest day's highest, dated.
     pub latest_errors: Vec<String>,
+    /// Item 557 (BC-977): the `disk.fill` and `disk.write.bytes` data of the drives kept with their days that could not
+    /// be read (a stored rollup row or block of the window that does not decode, whose data the envelope returns as a
+    /// gap): the days' highest fill levels and long writes are those of the data read, and the latest level is not
+    /// passed when a reading after the newest one read may be in such a span. For the rules (`Telemetry::not_read`)
+    /// and the Inputs line.
+    pub unread: NotReadSeries,
 }
 
 /// The drives with a `disk.write.bytes` series, one per entity, in (model, entity) order, without days: what D11
@@ -132,29 +144,35 @@ fn hard_disk(inventory: Option<&Snapshot>, model: &str) -> bool {
     !classes.is_empty() && classes.iter().all(|c| *c == "hdd")
 }
 
+/// What [`day_fills`] read: (day start µs, highest fill) per day, and the spans whose data could not be read.
+type DayFills = (Vec<(i64, f64)>, Vec<UnreadSpan>);
+
 /// The highest `disk.fill` of each UTC day `first..first + days` (day numbers), as (day start µs, fill). Item 375
 /// (review F07 of 370): the newest day is read up to `now` only, so an evaluation as of a past time takes none of
-/// that day's later readings; the days before it are whole.
+/// that day's later readings; the days before it are whole. Item 557 (BC-977): with the spans whose data could not be
+/// read (a stored rollup row or block that does not decode); a day's highest is that of the readings read.
 fn day_fills(
     view: &StoreView,
     e: &SeriesEntry,
     first: i64,
     days: i64,
     now: Timestamp,
-) -> Result<Vec<(i64, f64)>, String> {
+) -> Result<DayFills, String> {
     let from = first.saturating_mul(DAY_US);
     let newest = from.saturating_add(days.saturating_sub(1).saturating_mul(DAY_US));
+    let mut unread = Vec::new();
     // Review F08 of 375: the interrupt is checked before each read.
-    let query = |start: i64, end: i64, px: u32| -> Result<Vec<Column>, String> {
+    let mut query = |start: i64, end: i64, px: u32| -> Result<Vec<Column>, String> {
         checkpoint()?;
-        view.query_series(
-            e.id,
-            Timestamp::from_micros(start),
-            Timestamp::from_micros(end),
+        let (r, spans) = query_known(
+            view,
+            e,
+            (Timestamp::from_micros(start), Timestamp::from_micros(end)),
             px,
         )
-        .map(|r| r.columns)
-        .map_err(|e| format!("disk.fill: {e}"))
+        .map_err(|e| format!("disk.fill: {e}"))?;
+        unread.extend(spans);
+        Ok(r.columns)
     };
     let mut out = Vec::new();
     if days > 1 {
@@ -190,7 +208,7 @@ fn day_fills(
             .reduce(f64::max);
         out.extend(highest.map(|h| (newest, h)));
     }
-    Ok(out)
+    Ok((out, unread))
 }
 
 /// 370 (BC-3076): the level the drive is at ([`LatestFill`]; a day's fill is its highest), from the `disk.fill`
@@ -198,21 +216,18 @@ fn day_fills(
 /// window ends there, so an evaluation as of a past time takes no later reading. Item 375 (review of 370): the median of the readings of
 /// the [`FILL_LEVEL_MINUTES`] up to the newest one, so one odd reading does not decide (F06), with the minute of the
 /// newest (F04); from raw samples only, as past raw retention a column's last is a rollup bucket's mean (F05).
-/// `None` when the window holds no raw reading.
-fn latest_fill(
-    view: &StoreView,
-    e: &SeriesEntry,
-    now: Timestamp,
-) -> Result<Option<LatestFill>, String> {
+/// `None` when the window holds no raw reading. Item 557 (BC-977): with the spans of the window whose readings could not
+/// be read (a stored block that does not decode) that may hold a reading newer than the newest one read; the level is
+/// then not known (`None`), never the level of an older reading.
+fn latest_fill(view: &StoreView, e: &SeriesEntry, now: Timestamp) -> Result<LatestKnown, String> {
     // Review F05 of 375: the window ends at the start of the minute of `now`, so its 1 440 columns are UTC minutes and
     // the stated minute is the newest reading's (a reading of the current partial minute waits for the next run).
     let to = Timestamp::from_micros(now.micros().div_euclid(MINUTE_US).saturating_mul(MINUTE_US));
     let from = Timestamp::from_micros(to.micros().saturating_sub(DAY_US));
-    let r = view
-        .query_series(e.id, from, to, DAY_MINUTES)
+    let (r, unread) = query_known(view, e, (from, to), DAY_MINUTES)
         .map_err(|e| format!("disk.fill (latest): {e}"))?;
     if r.tier != Tier::Raw {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let readings: Vec<(u32, f64)> = r
         .columns
@@ -221,8 +236,16 @@ fn latest_fill(
         .map(|c| (c.index, c.last))
         .collect();
     let Some(newest) = readings.iter().map(|(i, _)| *i).max() else {
-        return Ok(None);
+        return Ok((None, unread));
     };
+    let after = unread_after(
+        &unread,
+        from.micros()
+            .saturating_add(i64::from(newest).saturating_mul(MINUTE_US)),
+    );
+    if !after.is_empty() {
+        return Ok((None, after));
+    }
     let oldest = newest.saturating_sub(FILL_LEVEL_MINUTES.saturating_sub(1));
     let mut recent: Vec<f64> = readings
         .iter()
@@ -232,7 +255,7 @@ fn latest_fill(
     recent.sort_by(f64::total_cmp);
     // Review F04 of 375: the lower middle of an even count, so of two readings one high one does not keep a freed
     // drive judged full.
-    Ok(recent
+    let level = recent
         .get(recent.len().saturating_sub(1) / 2)
         .map(|&fill| LatestFill {
             at: Timestamp::from_micros(
@@ -240,28 +263,32 @@ fn latest_fill(
                     .saturating_add(i64::from(newest).saturating_mul(MINUTE_US)),
             ),
             fill,
-        }))
+        });
+    Ok((level, Vec::new()))
 }
 
 /// The long-write minute rates of the UTC day starting at `day` (µs). Item 375 (review F07 of 370): the minutes that
 /// start at `now` or later are left out, so an evaluation as of a past time takes no later write (a minute that
-/// straddles `now` counts).
+/// straddles `now` counts). Item 557 (BC-977): with the spans of the day whose data could not be read, which may hold
+/// long writes.
 fn day_rates(
     view: &StoreView,
     e: &SeriesEntry,
     day: i64,
     now: Timestamp,
-) -> Result<Vec<f64>, String> {
-    let r = view
-        .query_series(
-            e.id,
+) -> Result<(Vec<f64>, Vec<UnreadSpan>), String> {
+    let (r, unread) = query_known(
+        view,
+        e,
+        (
             Timestamp::from_micros(day),
             Timestamp::from_micros(day.saturating_add(DAY_US)),
-            DAY_MINUTES,
-        )
-        .map_err(|e| format!("disk.write.bytes: {e}"))?;
+        ),
+        DAY_MINUTES,
+    )
+    .map_err(|e| format!("disk.write.bytes: {e}"))?;
     if r.tier == Tier::L2 || r.period_us <= 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), unread));
     }
     let per_minute = u64::try_from(MINUTE_US.div_euclid(r.period_us)).unwrap_or(0);
     let before: Vec<Column> = r
@@ -269,7 +296,7 @@ fn day_rates(
         .into_iter()
         .filter(|c| day.saturating_add(i64::from(c.index).saturating_mul(MINUTE_US)) < now.micros())
         .collect();
-    Ok(long_write_rates(&before, per_minute))
+    Ok((long_write_rates(&before, per_minute), unread))
 }
 
 /// D11's drives and days as of `now` ([`DriveRead`]).
@@ -297,10 +324,16 @@ struct Drive<'a> {
     error: Option<String>,
     /// The store error of its latest-level read (review F06 of 375: named only while its days are kept).
     latest_error: Option<String>,
+    /// Item 557: the spans of its `disk.fill` and `disk.write.bytes` reads whose data could not be read.
+    fill_unread: Vec<UnreadSpan>,
+    writes_unread: Vec<UnreadSpan>,
 }
 
+/// A drive's latest level ([`latest_fill`]) and the spans that may hold a newer reading.
+type LatestKnown = (Option<LatestFill>, Vec<UnreadSpan>);
+
 /// The read of a drive's latest level ([`latest_fill`]; a test seam).
-type LatestRead = dyn Fn(&StoreView, &SeriesEntry, Timestamp) -> Result<Option<LatestFill>, String>;
+type LatestRead = dyn Fn(&StoreView, &SeriesEntry, Timestamp) -> Result<LatestKnown, String>;
 
 /// [`drive_writes`] with the history of at most `max_drives` drives and at most `max_days` day reads of write
 /// minutes. FILL-HARDEN (I3, AGENTS.md §15): a store error on one drive leaves that drive without days and is
@@ -343,6 +376,8 @@ fn read_drives_with(
             write_days: 0,
             error: None,
             latest_error: None,
+            fill_unread: Vec::new(),
+            writes_unread: Vec::new(),
         };
         let (mut fills, mut latest_level) = (Vec::new(), None);
         if drives.len() >= max_drives {
@@ -356,13 +391,19 @@ fn read_drives_with(
             {
                 checkpoint()?;
                 match crate::advice_cmd::optional(day_fills(view, f, first, DRIVE_DAYS, now))? {
-                    Ok(f) => fills = f,
+                    Ok((f, unread)) => {
+                        fills = f;
+                        drive.fill_unread = unread;
+                    }
                     Err(e) => drive.error = Some(e),
                 }
                 if drive.error.is_none() {
                     checkpoint()?;
                     match crate::advice_cmd::optional(latest(view, f, now))? {
-                        Ok(l) => latest_level = l,
+                        Ok((l, unread)) => {
+                            latest_level = l;
+                            drive.fill_unread.extend(unread);
+                        }
                         Err(e) => drive.latest_error = Some(e),
                     }
                 }
@@ -405,7 +446,8 @@ fn read_drives_with(
             continue;
         };
         match crate::advice_cmd::optional(day_rates(view, writes, day, now))? {
-            Ok(rates) => {
+            Ok((rates, unread)) => {
+                drive.writes_unread.extend(unread);
                 if let Some(d) = read.drives.get_mut(i).and_then(|w| w.days.get_mut(j)) {
                     d.long_write_rates = rates;
                 }
@@ -427,6 +469,10 @@ fn read_drives_with(
                 if let Some(e) = &d.latest_error {
                     read.latest_errors.push(format!("{}: {e}", w.model));
                 }
+                // Item 557: only a drive kept with its days passes what it could not read.
+                read.unread.add("disk.fill", &w.model, &d.fill_unread);
+                read.unread
+                    .add("disk.write.bytes", &w.model, &d.writes_unread);
             }
         }
     }

@@ -47,12 +47,19 @@
 //! episodes' reads, Compare's means and the doctor's self-cost) read through [`read_known`] too, and each leaves out
 //! what an unknown span would decide; [`NotReadSeries`] keeps the spans per series for the day-0 rules
 //! (`perfy_analyze::advice::inputs::NotRead`) and the Inputs lines (advisor.md §12.5a).
+//!
+//! Item 557 (ROLLUP-READERS, BC-977): the readers of envelopes (`StoreView::query_series`: D11's fill levels and long
+//! writes, D17's free space, D16's envelope before its window, H1-01's daily memory peaks and the doctor's gap list)
+//! read through [`query_known`], whose spans come from `QueryResult::corrupt`, the stored rows the query could not
+//! decode and returned as a gap (a rollup row's span is its UTC day). A row moved to quarantine gives them no span
+//! (next step 584).
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
 use perfy_store::kept_blocks::DecodedBlocks;
-use perfy_store::quarantine::CorruptRow;
+use perfy_store::quarantine::{CorruptRow, Origin};
+use perfy_store::query::QueryResult;
 use perfy_store::reader::{RawPoint, RawRead};
 use perfy_store::view::{StoreView, ViewError};
 
@@ -85,15 +92,29 @@ impl UnreadSpan {
 /// range could not decode, and (item 529) those of the raw rows of `e` moved to quarantine, its chunks and its group's
 /// ticks rows ([`StoreView::quarantined_blocks`]), each over its block as it was at the move. A block the reader
 /// fetched that ends before `from` (it starts before the range, and the group has no block after it up to `from`)
-/// gives no span. A block both stored and moved (a ticks row and a chunk of one block) gives one span. In time order.
+/// gives no span. A block both stored and moved (a ticks row and a chunk of one block) gives one span. Item 557
+/// (BC-977): a stored rollup row that does not decode (an envelope read, [`query_known`]) holds the series' buckets of
+/// one UTC day at one level, so its span is that day. In time order.
 pub(crate) fn unread_spans(
     view: &StoreView,
     e: &SeriesEntry,
     corrupt: &[CorruptRow],
+    range: (Timestamp, Timestamp),
+) -> Result<Vec<UnreadSpan>, ViewError> {
+    spans(view, e, corrupt, range, true)
+}
+
+/// [`unread_spans`], with the spans of the raw rows of `e` moved to quarantine when `moved` is set, or without them
+/// (an envelope, [`query_known`]).
+fn spans(
+    view: &StoreView,
+    e: &SeriesEntry,
+    corrupt: &[CorruptRow],
     (from, to): (Timestamp, Timestamp),
+    moved: bool,
 ) -> Result<Vec<UnreadSpan>, ViewError> {
     let mut out: Vec<UnreadSpan> = Vec::new();
-    let mut add = |start: Timestamp, end: Timestamp, how: &str, reason: &str| {
+    let mut add = |start: Timestamp, end: Timestamp, what: &str, how: &str, reason: &str| {
         let (a, b) = (
             start.micros().max(from.micros()),
             end.micros().min(to.micros()),
@@ -103,7 +124,7 @@ pub(crate) fn unread_spans(
                 from: a,
                 to: b,
                 cause: format!(
-                    "{}: the block of {} {how} ({reason})",
+                    "{}: {what} of {} {how} ({reason})",
                     e.metric,
                     crate::format::utc(start),
                 ),
@@ -111,15 +132,27 @@ pub(crate) fn unread_spans(
         }
     };
     for c in corrupt {
-        let end = view.block_end(e.group, c.ts)?;
-        add(c.ts, end, "does not decode", &c.reason);
+        let (end, what) = match c.origin {
+            Origin::Rollup => (
+                Timestamp::from_micros(c.ts.micros().saturating_add(DAY_US)),
+                "the rollup of the day",
+            ),
+            _ => (view.block_end(e.group, c.ts)?, "the block"),
+        };
+        add(c.ts, end, what, "does not decode", &c.reason);
     }
     // Item 529 (BC-977): a row the daily job or an upgrade's blob rewrite moved to quarantine is no longer read: its
     // chunk's ticks read as samples without a value, its ticks row's seconds as seconds without a tick.
-    for q in view.quarantined_blocks(e.group, e.id, from, to)? {
+    let moved_rows = if moved {
+        view.quarantined_blocks(e.group, e.id, from, to)?
+    } else {
+        Vec::new()
+    };
+    for q in moved_rows {
         add(
             q.ts,
             q.end,
+            "the block",
             "does not decode and was moved to quarantine",
             &q.reason,
         );
@@ -140,6 +173,30 @@ pub(crate) fn quarantined_at(
         .quarantined_blocks(e.group, e.id, t, next)?
         .into_iter()
         .next())
+}
+
+/// µs in a UTC day: the span of a stored rollup row.
+const DAY_US: i64 = 86_400_000_000;
+
+/// Item 557 (BC-977): an envelope of `e` over `[from, to)` in `px` columns (`StoreView::query_series`) with the spans of
+/// the range whose data is unknown: those of the stored rows the query could not decode (`QueryResult::corrupt`: a
+/// rollup row, or a sealed block read for a day without one), whose data the query returns as a gap. A reader of an
+/// envelope takes those spans as not read, never as time without data.
+///
+/// A row moved to quarantine gives no span here (item 529's spans are those of the raw reads). A rolled-up day reads
+/// its stored rollup, which a raw row moved after the rollup was written left whole, as a raw row left undecodable in
+/// place leaves it. Where the query reads raw data (the raw tier, and the days not rolled up yet on a rollup tier), a
+/// raw row moved to quarantine reads as a gap (next step 584), as a rollup row moved to quarantine does on every tier:
+/// it keeps no series (advisor.md §12.5a).
+pub(crate) fn query_known(
+    view: &StoreView,
+    e: &SeriesEntry,
+    (from, to): (Timestamp, Timestamp),
+    px: u32,
+) -> Result<(QueryResult, Vec<UnreadSpan>), ViewError> {
+    let result = view.query_series(e.id, from, to, px)?;
+    let unread = spans(view, e, &result.corrupt, (from, to), false)?;
+    Ok((result, unread))
 }
 
 /// A read of a series ([`SeriesReads::read_known`]): its points and the spans of its range whose samples are unknown.

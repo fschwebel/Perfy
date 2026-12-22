@@ -2390,14 +2390,19 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   not admin-only); the collector's self-cost over the last hour (mean and p95 CPU ms/s against the V5 budget,
   latest working set, private bytes, handles, threads; item 530: the samples of a stored block that does not decode are
   left out and named in a "not read" line, and a latest value that such a block may hold reads "-"); the gaps of the 1 s
-  timeline with their cause and the store events of the last 24 h. Rows that the store's reads refuse (a blob over its
+  timeline with their cause and the store events of the last 24 h. Item 557 (BC-977): a stored row of that timeline's
+  series that does not decode (a rollup row, or a sealed block of a day without one), whose data the query returns as
+  a gap, is not listed as a gap ("no data"): its time leaves the gaps no record explains, and a line "not read in the 1
+  s timeline (stored data that does not decode): N" lists the spans, each with the row and its reason; the gaps a
+  record explains (a sleep, a stop of recording) keep their time. Rows that the store's reads refuse (a blob over its
   kind's cap, one that does not decode; items 330 and 519, [storage.md](storage.md) §4): under the inventory, the newer
   rows the latest read refused and the rows of the whole table refused; under the events, those of the last 24 h (left
   out of the counts), apart from them the disk-full rows before the 24 h that the read looks up for an episode reaching
   into them, and those of the whole table; each with the newest one's reason and what is read without them. Problems
   (exit code 1): a source unavailable for a reason other than `NotPresent`, `NotSupported`, `DisabledByConfig`,
   `BuiltWithoutFeature` or `NeedsUserSession`; a store that does not open or fails `quick_check`; refused inventory or
-  event rows (one line per table, counted by the read of every row); inventory `*.error` items; PATH directories
+  event rows (one line per table, counted by the read of every row); stored rows of the 1 s timeline in the last 24 h
+  that do not decode (item 557); inventory `*.error` items; PATH directories
   writable by non-administrators (D8); mean CPU above 15 ms/s or private bytes of 100 MB or more; disk-full or
   quarantine events. Goldens: `crates/perfy-collector/tests/golden/doctor-report.txt` (fixture database, sizes and
   efficiency redacted) and `doctor-report-refused.txt` (the same with refused rows in both tables). The UI exe has no

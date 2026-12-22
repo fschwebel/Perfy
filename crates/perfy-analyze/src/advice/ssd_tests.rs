@@ -714,3 +714,80 @@ fn d11_reads_the_class_of_its_own_drives_only() {
         (None, None, "Whether the drives are SSDs is not known.")
     );
 }
+
+/// The entry of the drive's `metric` with readings that could not be read (item 557).
+fn not_read(metric: &str) -> crate::advice::inputs::NotRead {
+    crate::advice::inputs::NotRead {
+        metric: metric.to_owned(),
+        entity: MODEL.to_owned(),
+        seconds: 86_400,
+        cause: format!(
+            "{metric}: the rollup of the day of 2026-10-03T00:00:00Z does not decode (bad checksum)"
+        ),
+        oldest: false,
+    }
+}
+
+/// Item 557 (BC-977, BC-3443): fill level or write readings of the drive that could not be read (a stored rollup row
+/// that does not decode) may hold the emptier days or the long writes the comparison lacks, so D11 states no absence
+/// from them: a drive full with nothing read to compare is not judged (before: "no day at most 65 % full was
+/// recorded", advised), nor one whose long writes kept their speed, and a drive with no fill level read is not one
+/// whose fill level is not stored.
+#[test]
+fn readings_that_could_not_be_read_are_never_an_absence() {
+    let always_full: Vec<DriveDay> = (0..14).map(|n| d(n, 0.85, 4, 120.0)).collect();
+    let mut t = telemetry(always_full);
+    t.not_read.push(not_read("disk.fill"));
+    let item = run(&ssd(), &t);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert_eq!(
+        item.summary,
+        "Some of the fill level or write readings of the Fixture QLC SSD 2TB drive (D:) could not be read (the \
+         stored data is damaged): the slowdown of a nearly full SSD cannot be judged yet."
+    );
+    assert_eq!(item.missing, [not_read("disk.fill").missing()]);
+    assert_plain(&item);
+    // Long writes that kept their speed: the writes not read may hold slower ones.
+    let mut t = telemetry(filling(480.0, 450.0));
+    t.not_read.push(not_read("disk.write.bytes"));
+    let item = run(&ssd(), &t);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    // No fill level read at all.
+    let mut t = telemetry(Vec::new());
+    t.not_read.push(not_read("disk.fill"));
+    let item = run(&ssd(), &t);
+    assert!(
+        item.summary
+            .starts_with("Some of the fill level or write readings"),
+        "{}",
+        item.summary
+    );
+}
+
+/// Item 557: what the readings read show stays: a slowdown is advised with a note, a drive below the threshold at its
+/// latest reading read is fine, and another drive's entry changes nothing.
+#[test]
+fn readings_that_could_not_be_read_keep_what_the_readings_read_show() {
+    let mut t = telemetry(filling(480.0, 120.0));
+    t.not_read.push(not_read("disk.write.bytes"));
+    let item = run(&ssd(), &t);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(
+        item.notes,
+        [
+            "Some of the fill level or write readings of the Fixture QLC SSD 2TB drive (D:) could not be read (the \
+          stored data is damaged): the speeds compared come from the readings read."
+        ]
+    );
+    assert_eq!(item.missing, [not_read("disk.write.bytes").missing()]);
+    let mut t = telemetry((0..14).map(|n| d(n, 0.95, 4, 120.0)).collect());
+    t.drive_writes[0].latest_fill = latest(0.5);
+    t.not_read.push(not_read("disk.fill"));
+    assert_eq!(run(&ssd(), &t).state, State::Ok);
+    let mut t = telemetry(filling(480.0, 450.0));
+    t.not_read.push(crate::advice::inputs::NotRead {
+        entity: "Another SSD".to_owned(),
+        ..not_read("disk.fill")
+    });
+    assert_eq!(run(&ssd(), &t).state, State::Ok);
+}

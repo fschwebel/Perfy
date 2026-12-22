@@ -443,7 +443,7 @@ fn drive_free_takes_the_median_of_the_latest_quarter_hour() {
     let view = s.view(&dir);
     let entries = view.series().expect("catalogue");
     let now = Timestamp::from_secs(base + 30);
-    let free = drive_free(&view, &entries, now).expect("read");
+    let free = drive_free(&view, &entries, now).expect("read").0;
     let [d] = free.as_slice() else {
         panic!("one drive with a recent reading: {free:?}");
     };
@@ -465,13 +465,13 @@ fn drive_free_takes_the_median_of_the_latest_quarter_hour() {
     s.put(MINUTE, base - 60, &[(id, 20_000.0 * MIB, none)]);
     let view = s.view(&dir);
     let entries = view.series().expect("catalogue");
-    let free = drive_free(&view, &entries, now).expect("read");
+    let free = drive_free(&view, &entries, now).expect("read").0;
     assert_eq!(free.first().map(|d| d.bytes), Some(20_000.0 * MIB));
     // A store without the series: no drive.
     let empty = TestDir::new("advice-419-free-none");
     let view = Store::new(&empty).view(&empty);
     let entries = view.series().expect("catalogue");
-    assert!(drive_free(&view, &entries, now).expect("read").is_empty());
+    assert!(drive_free(&view, &entries, now).expect("read").0.is_empty());
 }
 
 /// Item 419: D17 through `evaluate` on a store with the Windows disk in the inventory: below 3 GB advised (Warning),

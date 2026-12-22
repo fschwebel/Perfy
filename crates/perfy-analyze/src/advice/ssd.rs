@@ -16,7 +16,7 @@
 
 use super::inputs::{
     DiskProtocol, DriveDay, DriveWrites, FILL_LEVEL_MINUTES, LONG_WRITE_MIN_BPS,
-    LONG_WRITE_RUN_MINUTES, Telemetry,
+    LONG_WRITE_RUN_MINUTES, NotRead, Telemetry,
 };
 use super::rules::Inv;
 use super::words;
@@ -504,11 +504,58 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         } else {
             FILL_THRESHOLD
         };
+        // Item 557 (BC-977, BC-3443): the drive's fill level or write readings that could not be read (a stored rollup
+        // row or block that does not decode): what they may hold is not known, so no absence is stated from them.
+        let unread: Vec<&NotRead> = telemetry
+            .not_read
+            .iter()
+            .filter(|n| {
+                !n.oldest
+                    && n.entity == w.model
+                    && matches!(n.metric.as_str(), "disk.fill" | "disk.write.bytes")
+            })
+            .collect();
+        for n in &unread {
+            let missing = n.missing();
+            if !item.missing.contains(&missing) {
+                item.missing.push(missing);
+            }
+        }
+        let not_read = format!(
+            "some of the fill level or write readings of {name} could not be read (the stored data is damaged)"
+        );
         if filled_days(&w.days).is_empty() {
-            no_fill = no_fill.saturating_add(1);
+            if unread.is_empty() {
+                no_fill = no_fill.saturating_add(1);
+            } else {
+                unknown.push(not_read);
+            }
             continue;
         }
-        match judge(&name, w, threshold, &mut item) {
+        let verdict = judge(&name, w, threshold, &mut item);
+        let verdict = match verdict {
+            _ if unread.is_empty() => verdict,
+            // A slowdown the readings read show stays: the readings not read may change the speeds, not that the
+            // drive was full and wrote slower.
+            Verdict::Slower(s, n, fast_at) => {
+                item.notes.push(format!(
+                    "{}: the speeds compared come from the readings read.",
+                    capitalise(&not_read)
+                ));
+                Verdict::Slower(s, n, fast_at)
+            }
+            // A drive below the threshold at its latest reading read (passed only when no reading after it may be in
+            // the data not read) is not slowed by its fill level, whatever its history holds.
+            Verdict::Fine(s)
+                if w.latest_fill
+                    .and_then(|l| usable_fill(Some(l.fill)))
+                    .is_some_and(|f| f < threshold) =>
+            {
+                Verdict::Fine(s)
+            }
+            _ => Verdict::Unknown(not_read),
+        };
+        match verdict {
             Verdict::Slower(s, name, fast_at) => slower.push((s, name, fast_at)),
             Verdict::Uncompared(s, name) => uncompared.push((s, name)),
             Verdict::Unknown(s) => unknown.push(s),

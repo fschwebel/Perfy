@@ -712,6 +712,7 @@ fn the_self_cost_budget_is_a_problem_when_exceeded() {
             not_read: Default::default(),
         }),
         gaps: (Vec::new(), 0),
+        gaps_not_read: (Vec::new(), 0),
         last_sample: None,
         events: Vec::new(),
         events_refused: None,
@@ -1187,5 +1188,41 @@ fn a_migrate_exit_is_not_reported_for_another_open_failure() {
         ),
         (0, 1),
         "{p:?}"
+    );
+}
+
+/// Item 557 (BC-977): the spans of stored rows that do not decode leave the gap parts that no record explains, split
+/// around them, and keep those a record explains (a sleep held no data either way).
+#[test]
+fn gap_parts_leave_out_only_the_unexplained_time_of_rows_that_do_not_decode() {
+    let s = |x: i64| Timestamp::from_secs(x);
+    let part = |from: i64, to: i64, cause: GapCause| GapPart {
+        from: s(from),
+        to: s(to),
+        cause,
+    };
+    let unread = crate::advice_reads::UnreadSpan {
+        from: 100_000_000,
+        to: 200_000_000,
+        cause: "self.cpu.time: the block of ... does not decode (bad checksum)".to_owned(),
+    };
+    let parts = vec![
+        part(50, 250, GapCause::Unknown),
+        part(300, 400, GapCause::Unknown),
+        part(120, 150, GapCause::Suspend),
+        part(150, 180, GapCause::Unknown),
+    ];
+    assert_eq!(
+        without_unread(parts, std::slice::from_ref(&unread)),
+        [
+            part(50, 100, GapCause::Unknown),
+            part(200, 250, GapCause::Unknown),
+            part(300, 400, GapCause::Unknown),
+            part(120, 150, GapCause::Suspend),
+        ]
+    );
+    assert_eq!(
+        without_unread(vec![part(1, 2, GapCause::Unknown)], &[]),
+        [part(1, 2, GapCause::Unknown)]
     );
 }

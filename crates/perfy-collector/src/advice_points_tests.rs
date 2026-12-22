@@ -873,7 +873,7 @@ fn d16_judges_no_drive_whose_newest_warning_does_not_decode() {
         let entries = view.series().expect("catalogue");
         crate::advice_cmd::drive_health(&view, &entries, ts(END)).expect("read")
     };
-    let (drives, not_read) = store.spoiled(("disk.critical_warning", &nvme, LAST), read);
+    let (drives, not_read, _) = store.spoiled(("disk.critical_warning", &nvme, LAST), read);
     let d = drives
         .iter()
         .find(|d| d.model == NVME.0)
@@ -2083,4 +2083,269 @@ fn query_now_names_a_series_whose_newest_chunk_was_moved_to_quarantine() {
     };
     let reads = store.quarantined_reads(("mem.total", &EntityKey::memory(), LAST), now);
     assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+// Item 557 (ROLLUP-READERS, BC-977): the readers of envelopes (`StoreView::query_series`) take the stored rows the query
+// could not decode (`QueryResult::corrupt`: a rollup row, or a block read for a day without one) as data not read.
+
+/// The stored rollup rows of `metric` of `entity` for the UTC day that starts at `day` (s), every level: their last
+/// byte flipped, checked to read as rows that do not decode. Returns what [`restore_rollups`] puts back.
+fn spoil_rollups(db: &std::path::Path, e: &SeriesEntry, day: i64) -> Vec<(i64, Vec<u8>)> {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut st = conn
+            .prepare("SELECT id, data FROM rollup WHERE series = ?1 AND day = ?2 ORDER BY level")
+            .expect("query");
+        st.query_map((i64::from(e.id.0), day * 1_000_000), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("rows")
+        .map(|r| r.expect("row"))
+        .collect()
+    };
+    assert_eq!(
+        rows.len(),
+        2,
+        "{} has a minute and an hour rollup of the day",
+        e.metric
+    );
+    for (id, data) in &rows {
+        let mut spoiled = data.clone();
+        if let Some(last) = spoiled.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute("UPDATE rollup SET data = ?1 WHERE id = ?2", (spoiled, id))
+            .expect("spoil");
+    }
+    drop(conn);
+    let r = StoreView::open(db)
+        .expect("view")
+        .query_series(e.id, ts(day), ts(day + DAY), 24)
+        .expect("query");
+    assert!(
+        r.corrupt.iter().any(|c| c.ts == ts(day)),
+        "the rollup of {} does not decode",
+        e.metric
+    );
+    rows
+}
+
+/// Puts back the rows [`spoil_rollups`] spoiled.
+fn restore_rollups(db: &std::path::Path, rows: Vec<(i64, Vec<u8>)>) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    for (id, data) in rows {
+        let changed = conn
+            .execute("UPDATE rollup SET data = ?1 WHERE id = ?2", (data, id))
+            .expect("restore");
+        assert_eq!(changed, 1, "restored");
+    }
+}
+
+impl Store {
+    /// `read` of the store with the rollups of `metric` of `entity` of the day `day` (s) spoiled, then put back.
+    fn rollups_spoiled<T>(
+        &self,
+        (metric, entity, day): (&str, &EntityKey, i64),
+        read: impl Fn(&Store) -> T,
+    ) -> T {
+        let saved = spoil_rollups(&self.db, &self.entry(metric, entity), day);
+        let out = read(self);
+        restore_rollups(&self.db, saved);
+        out
+    }
+}
+
+/// The start of the cause a reader names for the rollup of `metric` of the day that starts at `day` (s).
+fn rollup_cause(metric: &str, day: i64) -> String {
+    format!(
+        "{metric}: the rollup of the day of {} does not decode",
+        crate::format::utc(ts(day))
+    )
+}
+
+/// H1-01 (item 557): with the first day's `mem.commit` rollups spoiled, that day's memory peak is not known, so the
+/// peaks of the other days would understate the need: no peaks are passed (X.memory names the daily peaks as missing),
+/// and the line of samples not read names the day, the reply keeping its lines. Before, the day read as a day without
+/// memory data, and the peaks of the other two days sized the need.
+#[test]
+fn h1_01_sizes_no_ram_need_from_a_day_whose_memory_rollup_does_not_decode() {
+    let store = Store::build("rollups-h1-01");
+    let read = |s: &Store| {
+        crate::workload_cmd::telemetry_read(
+            &s.view(),
+            ts(END),
+            &crate::advice_cmd::StressHours::default(),
+        )
+        .expect("telemetry")
+    };
+    let (intact, notes) = read(&store);
+    assert_eq!(intact.memory_need.map(|p| p.n), Some(3));
+    assert!(notes.minutes.not_read.cause.is_none());
+    let mem = EntityKey::memory();
+    let (spoiled, notes) = store.rollups_spoiled(("mem.commit", &mem, T0), read);
+    assert_eq!(spoiled.memory_need, None);
+    assert_eq!(notes.minutes.not_read.seconds, 86_400);
+    assert!(
+        notes
+            .minutes
+            .not_read
+            .cause
+            .as_deref()
+            .is_some_and(|c| c.starts_with(&rollup_cause("mem.commit", T0))),
+        "{:?}",
+        notes.minutes.not_read
+    );
+    // The reply's Inputs lines: the part joins the line of samples not read, and the last line stays.
+    let reply = |s: &Store| {
+        let shared = std::sync::Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+        crate::ipc::advice_wire::advice(&s.db, &shared, ts(END), None, None).expect("reply")
+    };
+    let intact = reply(&store);
+    let spoiled = store.rollups_spoiled(("mem.commit", &mem, T0), reply);
+    let lines: Vec<&str> = spoiled.inputs.iter().map(|l| l.as_str()).collect();
+    assert!(
+        lines.len() <= intact.inputs.len().saturating_add(1)
+            && lines.len() <= perfy_wire::advice::MAX_INPUTS
+            && !lines.iter().any(|l| l.starts_with("... and ")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("samples not read, left out:")
+            && l.contains("daily memory peaks over the last 30 days: 86400 s, so the RAM need is not sized")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| l.starts_with(RuleId::D16.title())),
+        "{lines:#?}"
+    );
+}
+
+/// The doctor (item 557): with the second day's `self.cpu.time` rollups spoiled, the part of that day in the report's
+/// 24 h is named as not read, not as a gap ("no data"), and the store's damage is a problem. The report is taken at
+/// the third day's 04:30: its 24 h read the second day's minute rollups.
+#[test]
+fn the_doctor_names_a_rollup_that_does_not_decode_as_not_read_not_as_a_gap() {
+    let store = Store::build("rollups-doctor");
+    let at = ts(LAST + 1800);
+    let gather = |s: &Store| crate::doctor::gather(&s.db, Vec::new(), at);
+    let intact = gather(&store);
+    assert_eq!(intact.gaps.1, 0, "{:?}", intact.gaps);
+    assert_eq!(intact.gaps_not_read.1, 0);
+    let sys = EntityKey::system();
+    let report = store.rollups_spoiled(("self.cpu.time", &sys, DAY1), gather);
+    assert_eq!(report.gaps.1, 0, "{:?}", report.gaps);
+    let [u] = report.gaps_not_read.0.as_slice() else {
+        panic!("one span not read: {:?}", report.gaps_not_read);
+    };
+    assert_eq!(
+        (u.from, u.to),
+        ((LAST + 1800 - DAY) * 1_000_000, (DAY1 + DAY) * 1_000_000)
+    );
+    let text = crate::doctor::render(&report);
+    assert!(
+        text.contains("  not read in the 1 s timeline (stored data that does not decode): 1\n")
+            && text.contains(&rollup_cause("self.cpu.time", DAY1)),
+        "{text}"
+    );
+    assert!(
+        crate::doctor::problems(&report)
+            .iter()
+            .any(|p| p.starts_with(
+                "store: 1 stored row(s) of the 1 s timeline in the last 24 h do not decode"
+            )),
+        "{:?}",
+        crate::doctor::problems(&report)
+    );
+}
+
+/// A store with one SATA disk's `disk.reallocated` read every hour over 40 days (from [`HISTORY_T0`] to
+/// [`HISTORY_NOW`]): 5 on the first day, 8 from the second on; the daily job ran, so the days are rolled up.
+fn reallocated_history(name: &str) -> Store {
+    let dir = TestDir::new(name);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data directory");
+    let db = data.join(crate::datadir::DB_FILE);
+    let mut w = Writer::new(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    );
+    w.register_group(FAST, "1s", 1_000_000).expect("group");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let mut d = metrics::desc("disk.reallocated", hdd, "ata").expect("series");
+    if d.kind == SeriesKind::Delta {
+        d.counter_bits = Some(64);
+    }
+    let id = w
+        .register_series(&d, FAST, ts(HISTORY_T0))
+        .expect("register");
+    let mut t = HISTORY_T0;
+    while t < HISTORY_NOW {
+        w.accept(&GroupFrame {
+            group: FAST,
+            tick: ts(t),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(if t < HISTORY_T0 + DAY { 5.0 } else { 8.0 }),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+        t += H;
+    }
+    w.stage().expect("stage");
+    w.run_daily(ts(HISTORY_NOW), &JobPolicy::default())
+        .expect("daily job");
+    w.seal_due(ts(HISTORY_NOW)).expect("seal");
+    w.stage().expect("stage");
+    drop(w);
+    Store { db, _dir: dir }
+}
+
+/// D16 (item 557): the count's readings before its 30 days are one envelope column. With the first day's rollups
+/// spoiled, the oldest kept reading (5) is not read, and the first reading read (8) equals the newest: D16 does not
+/// say that the count is unchanged since the oldest reading Perfy keeps, names the series as not read and the drive as
+/// not judged. Before, it said "is 8, unchanged since the oldest reading Perfy keeps", while the oldest was 5. A day
+/// between readings read changes nothing D16 reads: it is named in the Inputs line only.
+#[test]
+fn d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_decode() {
+    let store = reallocated_history("rollups-d16");
+    let d16 = |s: &Store| {
+        let e = evaluate(&s.view(), ts(HISTORY_NOW)).expect("evaluate");
+        let line = inputs_line(&e, RuleId::D16.title()).to_owned();
+        (line, day0(&e, RuleId::D16).clone())
+    };
+    let (_, intact) = d16(&store);
+    assert!(
+        intact.summary.contains("is 8 and has not risen"),
+        "{}",
+        intact.summary
+    );
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let (line, item) = store.rollups_spoiled(("disk.reallocated", &hdd, HISTORY_T0), d16);
+    assert!(!item.summary.contains("unchanged"), "{}", item.summary);
+    assert!(!item.summary.contains("has not risen"), "{}", item.summary);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains(&rollup_cause("disk.reallocated", HISTORY_T0))),
+        "{:?}",
+        item.missing
+    );
+    assert!(
+        line.contains("86400 s not read, left out")
+            && line.contains(&rollup_cause("disk.reallocated", HISTORY_T0)),
+        "{line}"
+    );
+    // A day between readings read, before the window: named only.
+    let (line, item) = store.rollups_spoiled(("disk.reallocated", &hdd, HISTORY_T0 + 5 * DAY), d16);
+    assert_eq!(item.summary, intact.summary);
+    assert!(item.missing.is_empty(), "{:?}", item.missing);
+    assert!(
+        line.contains(&rollup_cause("disk.reallocated", HISTORY_T0 + 5 * DAY)),
+        "{line}"
+    );
 }

@@ -1923,6 +1923,7 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             unreadable: 0,
             error: None,
             days_not_checked: 7,
+            not_read: Default::default(),
         },
         memory_need_error: None,
         scan: ScanRead {
@@ -2174,6 +2175,7 @@ fn the_stress_minute_check_reads_at_most_the_bound_of_hours() {
             unreadable: 0,
             error: None,
             days_not_checked: 0,
+            not_read: Default::default(),
         }
     );
 }
