@@ -20,7 +20,8 @@
 //! Item 514 (LABEL-UNDECODABLE, BC-977): each reader with the second day's chunk of each series it reads spoiled, one
 //! at a time, against the same store intact. A block that does not decode is unknown: the cross scan counts its hours
 //! as unreadable (a clock, temperature or limit block leaves its blocks without clocks or limits), the GAME seconds
-//! become a read error while the headroom leaves its seconds out, the slice readers and the VRAM history leave its
+//! leave its day out (a read error of the whole window until item 529) while the headroom leaves its seconds out, the
+//! slice readers and the VRAM history leave its
 //! seconds out and count them (a `label.tags` block only the AI placement's offload medians), the cool-start clock
 //! leaves out the runs it holds, and the timeline, the pipe's `Timeline` and Explain's stored record leave out the
 //! labels of a block of a series they show, with a note. Before, its seconds read as seconds without the series: a day
@@ -779,10 +780,20 @@ fn one_pass(
     view: &StoreView,
     entries: &[SeriesEntry],
 ) -> Result<crate::workload_cmd::HeadroomAndGame, String> {
+    one_pass_on(store, view, entries, &game_days())
+}
+
+/// [`one_pass`] counting the GAME seconds of `days` only.
+fn one_pass_on(
+    store: &Seeded,
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    days: &BTreeSet<perfy_analyze::advice::date::Date>,
+) -> Result<crate::workload_cmd::HeadroomAndGame, String> {
     crate::workload_cmd::headroom_and_game_seconds(
         view,
         entries,
-        (&store.sessions, &game_days()),
+        (&store.sessions, days),
         ts(WINDOW.0),
         ts(WINDOW.1),
     )
@@ -819,9 +830,9 @@ fn headroom_alone(
 }
 
 /// Item 504: the headroom and the GAME seconds read in one pass give what the two reads gave. Item 514 (review
-/// 514-correctness-4, BC-3405): the stores hold no spoiled label chunk (a `label.tags` chunk is a read error of the
-/// GAME seconds since item 514, so that both sides gave the same error and their GAME values went uncompared), only the
-/// GPU holder's, and the GAME seconds must read.
+/// 514-correctness-4, BC-3405): the stores hold no spoiled label chunk (a `label.tags` chunk was a read error of the
+/// GAME seconds from item 514 to item 529, and leaves its day out since, so that both sides gave the same result and
+/// their GAME values went uncompared), only the GPU holder's, and the GAME seconds must read.
 #[test]
 fn the_one_pass_of_headroom_and_game_seconds_equals_the_two_reads() {
     check("advice-reads-one-pass", 2, |rng, case| {
@@ -1130,13 +1141,15 @@ fn the_cross_scan_names_a_clock_block_that_does_not_decode_as_a_read_error() {
 /// The series the headroom reads: their spoiled block leaves its seconds out of the headroom.
 const HEADROOM_SERIES: [&str; 3] = ["label.headroom", "label.state", "label.workload"];
 
-/// Item 514: with the second day's chunk of each series the headroom and the GAME seconds read spoiled, one at a time,
-/// the GAME seconds are a read error naming the block, and the headroom is no error: a block of its own series leaves
+/// Item 514, item 529 (review 529-robustness-1): with the second day's chunk of each series the headroom and the GAME
+/// seconds read spoiled, one at a time, the GAME seconds leave that day out, name the block, and count the other days as
+/// a read of the store intact without the second day does; the headroom is no error: a block of its own series leaves
 /// that day's CAPPED seconds out (the day has no headroom row; the other days' rows are those of the store intact), one
-/// of a series only the GAME seconds read leaves it as intact. Before, the GAME seconds read those seconds as seconds
-/// without the series (no tag, not GAME or CAPPED, no refresh rate, display or power reading).
+/// of a series only the GAME seconds read leaves it as intact. Before item 514, the GAME seconds read those seconds as
+/// seconds without the series (no tag, not GAME or CAPPED, no refresh rate, display or power reading); until item 529,
+/// such a block was a read error that left the GAME seconds of every day out.
 #[test]
-fn a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_its_seconds_out_of_the_headroom()
+fn a_block_that_does_not_decode_leaves_its_day_out_of_the_game_seconds_and_its_seconds_out_of_the_headroom()
  {
     let store = Seeded::build_with("advice-reads-514-one-pass", &mut Rng::new(5143), &[]);
     let entries = store.view().series().expect("catalogue");
@@ -1148,6 +1161,19 @@ fn a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_i
         .filter(|d| d.day != second)
         .copied()
         .collect();
+    // The GAME seconds of the days but those of `left_out` (s) on the store intact.
+    let without = |left_out: &[i64]| {
+        let mut days = game_days();
+        for d in left_out {
+            days.remove(&perfy_analyze::advice::date::Date::of(ts(*d)));
+        }
+        one_pass_on(&store, &store.view(), &entries, &days)
+            .expect("one pass")
+            .1
+            .expect("the GAME seconds of the other days")
+            .0
+    };
+    let other_game = without(&[DAY2]);
     let series = [
         "label.headroom",
         "label.state",
@@ -1174,13 +1200,24 @@ fn a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_i
         got.push((
             metric,
             expected_rows,
-            game.is_err_and(|e| names_block(&e, metric)),
+            // The power sample of the third day's first GAME seconds is the second day's last one (within its hold):
+            // the block leaves both days out.
+            game.is_ok_and(|(g, d)| {
+                let left_out: &[i64] = if metric == "power.ac" {
+                    &[DAY2, DAY2 + DAY]
+                } else {
+                    &[DAY2]
+                };
+                g == without(left_out)
+                    && d.days_left_out == left_out.len()
+                    && d.left_out_cause.is_some_and(|e| names_block(&e, metric))
+            }),
         ));
     }
     let expected: Vec<(&str, bool, bool)> = series.iter().map(|m| (*m, true, true)).collect();
     assert_eq!(
         (
-            intact_game.is_ok(),
+            intact_game.is_ok_and(|(g, d)| g != other_game && d.days_left_out == 0),
             intact.1.len() > without_day2.len(),
             got
         ),
@@ -1188,12 +1225,12 @@ fn a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_i
     );
 }
 
-/// Item 514 (review 514-tests-6): the GAME seconds of a day read the power source from 10 s before its midnight (the
-/// hold of a power sample), so that a `power.ac` block of the day before that does not decode is a read error of the
-/// GAME seconds of a day read alone when its first GAME second lies within the hold after that block's end: the third
-/// day's, whose GAME session goes on from the second day. The same read of the store intact reads.
+/// Item 514 (review 514-tests-6), item 529: the GAME seconds of a day read the power source from 10 s before its
+/// midnight (the hold of a power sample), so that a `power.ac` block of the day before that does not decode leaves out
+/// the GAME seconds of a day read alone when its first GAME second lies within the hold after that block's end: the
+/// third day's, whose GAME session goes on from the second day. The same read of the store intact counts them.
 #[test]
-fn a_power_block_that_does_not_decode_within_the_hold_before_a_game_second_is_a_read_error() {
+fn a_power_block_that_does_not_decode_within_the_hold_before_a_game_second_leaves_the_day_out() {
     let store = Seeded::build_with("advice-reads-514-power-hold", &mut Rng::new(5151), &[]);
     let third = T0 + 2 * DAY;
     let game_seconds = |store: &Seeded| {
@@ -1210,13 +1247,20 @@ fn a_power_block_that_does_not_decode_within_the_hold_before_a_game_second_is_a_
         )
         .expect("one pass")
         .1
-        .map(|_| ())
+        .map(|(g, d)| {
+            (
+                g == perfy_analyze::advice::workload_rules::GameSeconds::default(),
+                d.days_left_out,
+                d.left_out_cause
+                    .is_some_and(|e| names_block(&e, "power.ac")),
+            )
+        })
     };
     let intact = game_seconds(&store);
     let spoiled = with_spoiled(&store, &["power.ac"], game_seconds);
     assert_eq!(
-        (intact, spoiled.is_err_and(|e| names_block(&e, "power.ac"))),
-        (Ok(()), true)
+        (intact, spoiled),
+        (Ok((false, 0, false)), Ok((true, 1, true)))
     );
 }
 
@@ -1916,12 +1960,12 @@ fn the_cross_scan_takes_a_quarantined_clock_chunk_as_a_read_error() {
     );
 }
 
-/// Item 529: the GAME seconds take a quarantined chunk of their series as a read error, and the headroom leaves its
-/// seconds out.
+/// Item 529: the GAME seconds leave out the day of a quarantined chunk of their series, as for one that does not decode
+/// in place, and the headroom leaves its seconds out.
 #[test]
-fn the_game_seconds_take_a_quarantined_chunk_as_a_read_error() {
+fn the_game_seconds_leave_out_the_day_of_a_quarantined_chunk() {
     let store = Seeded::build_with("advice-reads-529-one-pass", &mut Rng::new(5293), &[]);
-    let metrics = ["label.state", "label.tags", "power.ac"];
+    let metrics = ["label.state", "label.workload", "label.tags", "power.ac"];
     let read = |s: &Seeded| {
         let view = s.view();
         let entries = view.series().expect("catalogue");
@@ -1930,6 +1974,52 @@ fn the_game_seconds_take_a_quarantined_chunk_as_a_read_error() {
     assert_eq!(
         read_as_spoiled(&store, &metrics, read),
         as_spoiled(&metrics)
+    );
+}
+
+/// Item 529 (review 529-robustness-1, AGENTS.md section 15): a quarantined `label.workload` block of one day leaves that
+/// day out of the GAME seconds and counts the other days as the store intact does, the block named in the Inputs
+/// paragraph's line. Before, the GAME seconds of the whole window were a read error for as long as the block's
+/// quarantine row stayed in the window (30 days), where a block that does not decode in place is moved by the next
+/// daily job.
+#[test]
+fn a_quarantined_workload_block_leaves_the_other_days_game_seconds_as_intact() {
+    let store = Seeded::build_with("advice-reads-529-game-days", &mut Rng::new(5306), &[]);
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    let second = perfy_analyze::advice::date::Date::of(ts(DAY2));
+    let mut other_days = game_days();
+    other_days.remove(&second);
+    let intact = one_pass_on(&store, &view, &entries, &other_days)
+        .expect("one pass")
+        .1
+        .expect("the GAME seconds")
+        .0;
+    drop(view);
+    store.spoil("label.workload");
+    store.quarantine("label.workload");
+    let view = store.view();
+    let (game, read) = one_pass(&store, &view, &entries)
+        .expect("one pass")
+        .1
+        .expect("the GAME seconds of the other days");
+    let notes = crate::workload_cmd::ReadNotes {
+        game_displays: read.clone(),
+        ..crate::workload_cmd::ReadNotes::default()
+    };
+    let line = crate::workload_cmd::notes_lines(&notes);
+    assert_eq!(
+        (
+            game == intact,
+            read.days_left_out,
+            line.starts_with(
+                "  GAME seconds (refresh rate Windows ran, power source, headroom per game): 1 day left out, a \
+                 block of their labels or readings did not read (label.workload: the block of 2026-10-04T00:00:00Z \
+                 does not decode and was moved to quarantine ("
+            )
+        ),
+        (true, 1, true),
+        "{line}"
     );
 }
 
@@ -2091,6 +2181,28 @@ fn rollup_seconds(store: &Seeded, (from, to): (i64, i64)) -> (u64, u64) {
         })
 }
 
+/// The stored L1 label rollups of `store` in `[from, to)` (s), whole: each day's resources and its buckets there (review
+/// 529-tests-7: the seconds and thermal-limit seconds alone did not show the rest of a bucket).
+fn rollup_buckets(store: &Seeded, (from, to): (i64, i64)) -> String {
+    let read = store
+        .view()
+        .label_rollups(Level::L1, ts(from), ts(to))
+        .expect("label rollups");
+    let days: Vec<_> = read
+        .days
+        .iter()
+        .map(|r| {
+            let buckets: Vec<_> = r
+                .buckets
+                .iter()
+                .filter(|b| r.bucket_start(b) >= ts(from) && r.bucket_start(b) < ts(to))
+                .collect();
+            format!("{:?} {buckets:?}", r.resources)
+        })
+        .collect();
+    format!("{days:?}")
+}
+
 /// The thermal-limit seconds the cross scan read on the second day (every workload).
 fn day2_thermal(days: &[perfy_analyze::advice::workload_rules::CrossDay]) -> u64 {
     second_day(days).iter().map(|d| d.thermal_read).sum()
@@ -2100,7 +2212,8 @@ fn day2_thermal(days: &[perfy_analyze::advice::workload_rules::CrossDay]) -> u64
 /// moves it to quarantine with its series and block end (the label group's next block starts at 12:00), and writes
 /// that day's label rollups without the block's seconds, as unknown, where it wrote them as seconds without a tag; the
 /// cross scan counts the block's two hours with data (00 and 01) as unreadable and names the moved block, and reads the
-/// rest of the day and the other days as on the store intact. Before, the moved chunk read as seconds without a tag:
+/// other days as on the store intact; the rest of the day's stored rollups are those of the store intact, bucket for
+/// bucket. Before, the moved chunk read as seconds without a tag:
 /// no hour unreadable, no error, and those hours' GAME seconds without a thermal-limit second.
 #[test]
 fn a_label_chunk_the_daily_job_moved_to_quarantine_is_unread_and_left_out_of_the_rollups() {
@@ -2144,7 +2257,7 @@ fn a_label_chunk_the_daily_job_moved_to_quarantine_is_unread_and_left_out_of_the
             )),
             other_days(&days) == other_days(&intact_days),
             rollup_seconds(&moved, block),
-            rollup_seconds(&moved, rest) == rollup_seconds(&intact, rest),
+            rollup_buckets(&moved, rest) == rollup_buckets(&intact, rest),
         ),
         (
             vec![(
@@ -2167,5 +2280,171 @@ fn a_label_chunk_the_daily_job_moved_to_quarantine_is_unread_and_left_out_of_the
         rollup_seconds(&intact, block).1,
         day2_thermal(&days),
         day2_thermal(&intact_days),
+    );
+}
+
+/// Item 529 (review 529-correctness-1, BC-3491, BC-3492): a chunk of a label series the cross scan does not read, moved
+/// to quarantine by a real daily job, leaves the scan as on the store intact. A `label.confidence` block leaves its
+/// seconds in the label rollups (only the confidence is unknown); a `label.role.gpu` block leaves them out (the GPU may
+/// have been the dominant resource), and the scan reads its two hours with data from the labels, which it reads whole.
+/// Before, any input's block left its seconds out of the rollups, and the scan, which adds only the hours of the series
+/// it reads, dropped those hours unnamed: 20 hours of 22, none unreadable, 1 467 thermal-limit seconds lost.
+#[test]
+fn label_chunks_the_scan_does_not_read_moved_by_the_daily_job_leave_the_cross_scan_as_intact() {
+    let intact = Seeded::build_with(
+        "advice-reads-529-unscanned-intact",
+        &mut Rng::new(5302),
+        &[],
+    );
+    let intact_scan = format!("{:?}", scan_parts(&intact, &StressHours::default()));
+    let block = (DAY2, DAY2 + 12 * H);
+    let mut got = Vec::new();
+    for metric in ["label.confidence", "label.role.gpu"] {
+        let moved = Seeded::build_full(
+            &format!("advice-reads-529-unscanned-{metric}"),
+            &mut Rng::new(5302),
+            &[],
+            Some(metric),
+        );
+        let rows: i64 = open(&moved.db, Access::ReadOnly)
+            .expect("open")
+            .query_row("SELECT count(*) FROM quarantine", [], |r| r.get(0))
+            .expect("quarantine rows");
+        got.push((
+            metric,
+            rows,
+            format!("{:?}", scan_parts(&moved, &StressHours::default())) == intact_scan,
+            rollup_seconds(&moved, block) == rollup_seconds(&intact, block),
+        ));
+    }
+    assert_eq!(
+        got,
+        [
+            ("label.confidence", 1, true, true),
+            ("label.role.gpu", 1, true, false)
+        ]
+    );
+}
+
+/// Item 529 (review 529-correctness-2): a label chunk moved to quarantine after its day's label rollups were written
+/// (as an upgrade's blob rewrite moves one of an old day) adds no hour to the cross scan: the rollups hold the block's
+/// seconds, so the scan finds its hours there, and an hour it does not rank holds nothing it looks for. Before, every
+/// hour with ticks of the block was added, counted a second time when it was ranked beyond the scan's bound, and taken
+/// as unreadable.
+#[test]
+fn a_label_chunk_moved_after_its_days_rollups_adds_no_hour_to_the_cross_scan() {
+    let store = Seeded::build_with("advice-reads-529-moved-later", &mut Rng::new(5303), &[]);
+    store.spoil("label.tags");
+    store.quarantine("label.tags");
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    let rollups = view
+        .label_rollups(Level::L1, ts(WINDOW.0), ts(WINDOW.1))
+        .expect("label rollups");
+    let rows: i64 = open(&store.db, Access::ReadOnly)
+        .expect("open")
+        .query_row("SELECT count(*) FROM quarantine", [], |r| r.get(0))
+        .expect("quarantine rows");
+    let left =
+        crate::workload_cmd::quarantined_label_hours(&view, &entries, &rollups.days, |_| true)
+            .expect("hours");
+    assert_eq!((rows, left.len()), (1, 0));
+}
+
+/// Spoils the label group's ticks row of the second day's compacted block in place: its last byte (in its checksum)
+/// flipped. Returns the row as a read of `label.state` reports it.
+fn spoil_label_ticks(store: &Seeded) -> perfy_store::quarantine::CorruptRow {
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let (id, mut data): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT id, data FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+            (i64::from(LABEL_GROUP.id.0), DAY2 * 1_000_000),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("ticks row");
+    if let Some(last) = data.last_mut() {
+        *last ^= 0xFF;
+    }
+    conn.execute("UPDATE raw_ticks SET data = ?1 WHERE id = ?2", (data, id))
+        .expect("spoil");
+    drop(conn);
+    let view = store.view();
+    let state = view
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "label.state")
+        .expect("series");
+    view.read_series(state.id, ts(DAY2), ts(DAY2 + DAY))
+        .expect("read")
+        .corrupt
+        .into_iter()
+        .find(|c| c.origin == perfy_store::quarantine::Origin::RawTicks)
+        .expect("the spoiled ticks row")
+}
+
+/// Item 529 (review 529-tests-2): the cross scan reads the label group's ticks row moved to quarantine as a ticks row
+/// that does not decode in place: every label series it reads loses the block's ticks, and the quarantine row of the
+/// group names the block for each of them (`advice_reads::unread_spans`, the ticks rows of `raw_blocks_of`). Without
+/// them, the block's hours read as hours without a label.
+#[test]
+fn the_cross_scan_reads_a_quarantined_label_ticks_row_as_one_that_does_not_decode() {
+    let store = Seeded::build_with("advice-reads-529-ticks", &mut Rng::new(5304), &[]);
+    let intact = format!("{:?}", scan_parts(&store, &StressHours::default()));
+    let row = spoil_label_ticks(&store);
+    let spoiled = format!("{:?}", scan_parts(&store, &StressHours::default()));
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let moved = perfy_store::quarantine::move_row(&conn, &row).expect("move");
+    drop(conn);
+    let quarantined = format!("{:?}", scan_parts(&store, &StressHours::default()))
+        .replace(" and was moved to quarantine", "");
+    assert_eq!(
+        (moved.is_some(), spoiled != intact, quarantined == spoiled),
+        (true, true, true)
+    );
+}
+
+/// Item 529 (review 529-tests-2): a block whose chunk of a series and whose ticks row were both moved to quarantine is
+/// one span of that series' unknown samples, not two (`advice_reads::unread_spans`), and so is a block whose newest tick
+/// a reader of the newest sample meets (`advice_reads::quarantined_at`, through the ticks row alone).
+#[test]
+fn a_block_whose_chunk_and_ticks_row_were_moved_is_one_unknown_span() {
+    let store = Seeded::build_with("advice-reads-529-one-span", &mut Rng::new(5305), &[]);
+    store.spoil("label.tags");
+    store.quarantine("label.tags");
+    let row = spoil_label_ticks(&store);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    perfy_store::quarantine::move_row(&conn, &row)
+        .expect("move")
+        .expect("moved");
+    drop(conn);
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    let of = |metric: &str| {
+        entries
+            .iter()
+            .find(|e| e.metric == metric)
+            .expect("series")
+            .clone()
+    };
+    let range = (ts(DAY2), ts(DAY2 + DAY));
+    let spans = |e: &SeriesEntry| {
+        crate::advice_reads::unread_spans(&view, e, &[], range)
+            .expect("spans")
+            .into_iter()
+            .map(|u| (u.from, u.to))
+            .collect::<Vec<_>>()
+    };
+    let day = (DAY2 * 1_000_000, (DAY2 + DAY) * 1_000_000);
+    let state_at = crate::advice_reads::quarantined_at(&view, &of("label.state"), ts(DAY2 + H))
+        .expect("quarantined block")
+        .map(|q| (q.ts.micros(), q.end.micros()));
+    assert_eq!(
+        (
+            spans(&of("label.tags")),
+            spans(&of("label.state")),
+            state_at
+        ),
+        (vec![day], vec![day], Some(day))
     );
 }

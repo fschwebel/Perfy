@@ -139,9 +139,11 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   start, the end of its UTC day or the group's sealed-until mark), read while the row is still stored, since a later
   compaction merges the blocks around it into one day block. `quarantine::raw_blocks_of` lists the quarantined raw
   rows of a series (its chunks and its group's ticks rows) whose block meets a range, for the readers that take them
-  as blocks that do not decode ([advisor.md](advisor.md) §12.5a); a row moved before v3 is not among them, and
-  `quarantine::rows_in` still lists every row by its start (item 513's rule). Tests: `migrate_tests.rs`
-  `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
+  as blocks that do not decode ([advisor.md](advisor.md) §12.5a), and `quarantine::raw_rows_in` those of every
+  series in one query (the label rollups). A raw row moved before v3 keeps no series and is not among them: the
+  readers of a raw series read its block as samples without a value, and no reader names it
+  (`quarantine::rows_in` lists every row by its start, and only the readers of process blocks use it). Tests:
+  `migrate_tests.rs` `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
   `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`.
 - Golden: `crates/perfy-store/tests/golden/schema-v0.sql` holds the schema objects `check` compares (test
   `the_schema_matches_its_golden`). M1b.20 added the `proc_*` tables, their indexes and the `proc_block` origin
@@ -726,15 +728,23 @@ Resolution = max(sensor LSB, analysis step):
   rollup reads only the label series it counts (state, workload, confidence, tags, version and the roles; not the
   scores, the reason, the headroom or the reference clock), so a row of another label series that does not decode
   no longer keeps a day's rollups from being written again by the relabel. The daily job's rollups of a day leave out
-  the seconds of a block whose samples of an input are unknown (item 529, BC-977, `label_rollup::write_day`): a block
-  of an input that does not decode (the job moves it to quarantine after its steps) and an input's raw row already
-  in quarantine (an upgrade's blob rewrite); before, those seconds were written as seconds without that input (a
-  `label.tags` block: seconds without a tag). Such a day's rollups are written once and kept; the relabel never
-  writes them again (`write_day_if_whole`). The rollups computed on the fly for the current day still count such
-  seconds without the input and report the row (`LabelRead::corrupt`). Tested: L2 buckets are the sums of their
-  L1 buckets, the blob round-trips and survives 10^5 arbitrary inputs, the stored rollup equals the live one, the
-  overlaps equal a per-second count, the version 1 golden decodes without overlaps, and the rollups equal those of
-  the implementation before item 507 on random records and random stores (`label_rollup_reference.rs`).
+  the seconds of a block whose samples of an input that places a second in them are unknown (item 529, BC-977,
+  BC-3491, `label_rollup::write_day`, `label_rollup::leaves_seconds_out`: the state, the workload, the tags and every
+  role): a block of such an input that does not decode (the job moves it to quarantine after its steps) and such an
+  input's raw row already in quarantine (an upgrade's blob rewrite, or a job whose label step failed after another
+  step met the row); before, those seconds were written as seconds without that input (a `label.tags` block: seconds
+  without a tag). A block of `label.confidence` or `label.version` leaves only that value out of its seconds, as for
+  a second without it: leaving its seconds out lost the tags and roles of a block whose confidence alone was unknown,
+  and the cross scan, which picks its hours from the rollups, lost those hours unnamed. Such a day's rollups are
+  written once and kept; the relabel never writes them again (`write_day_if_whole`). The rollups computed on the fly
+  (a day after the mark, or one whose stored rollup does not decode) leave out the quarantined rows' seconds the same
+  way, so that they read as the rollups the job will store; a block that does not decode in place keeps its seconds
+  there, without the input, and is reported (`LabelRead::corrupt`) until the job moves it. Tested: L2 buckets are
+  the sums of their L1 buckets, the blob round-trips and survives 10^5 arbitrary inputs, the stored rollup equals the
+  live one, the overlaps equal a per-second count, the version 1 golden decodes without overlaps, the rollups equal
+  those of the implementation before item 507 on random records and random stores (`label_rollup_reference.rs`), and
+  a chunk already in quarantine when the job writes its day leaves its block out (`label.tags`) or only its value
+  (`label.confidence`, `label.version`), the rollup computed before the job alike (`label_rollup_tests.rs`, item 529).
 - Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, one of
   the rewrites of sealed raw rows besides compaction and the blob migration (the other is the repair below). Per
   sealed block of the `labels` group, one transaction replaces its `label.*` chunks (same keys; the ticks row is

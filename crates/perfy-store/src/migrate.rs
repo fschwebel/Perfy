@@ -94,7 +94,9 @@ fn v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// v2 to v3 (item 529): the `quarantine` columns of a raw row's group, series and block end, NULL in every row moved
-/// before, which keeps no attribution (its readers keep item 513's rule, `quarantine::rows_in`). The same statements
+/// before, which keeps no attribution: the readers of a raw series read such a block as samples without a value, and
+/// no reader names it (`quarantine::rows_in` lists the row by its start, and only the process blocks' readers use
+/// it). The same statements
 /// as in a new database ([`db::V3_COLUMNS`]), so the migrated file has exactly the v3 objects; ALTER TABLE ADD COLUMN
 /// writes no row.
 fn v2_to_v3(conn: &Connection) -> rusqlite::Result<()> {

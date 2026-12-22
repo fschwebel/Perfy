@@ -2717,11 +2717,14 @@ request).
   no power source) and the Inputs paragraph names it; an interrupted read ends the evaluation. No stored or wire
   change: the series are the raw data of the window. Item 504: read in one pass with the headroom
   (`workload_cmd::headroom_and_game_seconds`), which reads a day's `label.headroom`, `label.state` and
-  `label.workload` once for both. Item 514 (BC-977): a stored block of one of these series that does not decode is
-  such a read error when it is a `label.workload` block (its seconds may be GAME seconds) or holds a GAME second
-  (a `power.ac` block: within the 10 s hold before one); before, its seconds read as GAME seconds without that series
-  (no tag, no refresh rate) or as seconds that were not GAME or CAPPED. It is no read error of the headroom, whose
-  seconds count only with their three label values: the block's seconds are left out of it.
+  `label.workload` once for both. Item 514 (BC-977): a stored block of one of these series that does not decode, or
+  (item 529) that was moved to quarantine, leaves its UTC day's GAME seconds out when it is a `label.workload` block
+  (its seconds may be GAME seconds) or holds a GAME second (a `power.ac` block: within the 10 s hold before one); the
+  other days' GAME seconds count, and the Inputs paragraph names the days left out and the first block (§12.5a).
+  Before item 514, its seconds read as GAME seconds without that series (no tag, no refresh rate) or as seconds that
+  were not GAME or CAPPED; until item 529, it was a read error that left the GAME seconds of the whole window out. It
+  is no read error of the headroom, whose seconds count only with their three label values: the block's seconds are
+  left out of it.
 - D7 now gets the stored NET episodes tagged `wifi_degraded` and `wan_bound`, but only when the window has labels:
   a store without labels keeps D7 at insufficient evidence.
 - Test (`workload_cmd_tests.rs`, about 12 s): fixture seconds over 8 UTC days (ten F2 builds, three 120 s F14
@@ -3136,24 +3139,43 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   its steps meet (`Writer::quarantine`; its rollup, compaction and label-rollup steps read each series' chunks of
   each completed day), and so does an upgrade's blob rewrite; a moved chunk reads as samples without a value and no
   read reports it, so that from the next night on its seconds read as seconds without the series again. Since schema
-  v3 ([storage.md](storage.md) §13) the quarantine row of a raw chunk or ticks row keeps its sample group, its series
+  v3 ([storage.md](storage.md) §4) the quarantine row of a raw chunk or ticks row keeps its sample group, its series
   (a chunk) and its block's end at the move, and `advice_reads::unread_spans` adds the span of each such row of the
   series a reader reads (its chunks and its group's ticks rows, `StoreView::quarantined_blocks`): every reader of
   item 514 and item 530 takes it as a block that does not decode, and its cause says "does not decode and was moved
-  to quarantine (...)". A reader of a series' newest sample (`view.latest`: D16, D18, D19, the doctor's self-cost,
-  `query now`) takes a quarantined block at the series' last tick as such a block too
-  (`advice_reads::quarantined_at`). The label rollups the daily job writes leave out the seconds of a label block
-  that does not decode or was moved to quarantine (`label_rollup::write_day`), where they wrote them as seconds
-  without its series (a `label.tags` block: seconds without a tag), and the cross scan, which finds its hours in those
-  rollups, also scans the hours that hold ticks of a quarantined block of a label series it reads
-  (`workload_cmd::quarantined_label_hours`), so that it still counts them as unreadable and names the block. Measured
-  on the seeded store of `advice_reads_tests` with the second day's 00:00 `label.tags` chunk spoiled before a real
-  daily job: before, no hour unreadable, no error, and that block's 7,130 rolled-up seconds held 0 thermal-limit
-  seconds (1,467 intact); after, its 2 hours unreadable with the block named, and its seconds left out of the
-  rollups (the day's thermal-limit seconds read 4,974 against 6,441 intact: the block's 1,467 are unknown). A row
-  moved before schema v3 keeps no series: it still reads as samples without a value. The recompute (the relabel's
-  replay, Explain) does not read the quarantined chunks yet (item 528's second part).
-  A block damaged after its day was processed stays stored and is read as unknown.
+  to quarantine (...)". A reader of a series' newest sample (`view.latest`: D16, D18, D19, `query now`) takes a
+  quarantined block at the series' last tick as such a block too (`advice_reads::quarantined_at`); the doctor's
+  self-cost reads a range, whose spans `unread_spans` gives.
+  - Label rollups: the daily job's rollups leave out the seconds of a block of `label.state`, `label.workload`,
+    `label.tags` or a `label.role.*` that does not decode or was moved to quarantine (`label_rollup::write_day`,
+    `leaves_seconds_out`; BC-3491), where they wrote them as seconds without its series (a `label.tags` block: seconds
+    without a tag); a block of `label.confidence` or `label.version` leaves only its value out. The rollups computed
+    before the job leave out the quarantined rows' seconds the same way ([storage.md](storage.md) §10).
+  - Cross scan (BC-3492): it finds its hours in those rollups, so it also takes the hours whose seconds the rollups
+    left out for a quarantined block (`workload_cmd::quarantined_label_hours`: the hours holding ticks of such a
+    block whose part of the hour holds no second in the rollups; a block moved after its day's rollups were written
+    left them whole, and the scan finds its hours there). An hour of a series the scan reads is counted as unreadable
+    and names the block without a read; an hour left out for a role the scan does not read (a GPU's, a disk's) is
+    read from the labels, within the scan's bound of 48 hours in all, the newest first, and counted as unreadable
+    beyond it (`workload_cmd::left_out_hours`; their seconds are in no rollup, so the minute buckets cannot stand in).
+  - GAME seconds (review 529-robustness-1): a block of their series whose samples are unknown, where it decides a
+    GAME second (any block of `label.workload`; a block of the state, tags, headroom, refresh rate, display index or
+    power source that holds a GAME second), leaves that UTC day's GAME seconds out, and the other days' count; the
+    Inputs paragraph names the days and the first block ("GAME seconds (...): N days left out, a block of their labels
+    or readings did not read (...)"). From item 514 to item 529 such a block made the GAME seconds of the whole window
+    a read error, which lasted for as long as a quarantined block stayed in the 30-day window.
+  - Measured on the seeded store of `advice_reads_tests`, the second day's 00:00 chunk of one label series spoiled
+    before a real daily job (test profile): `label.tags`: before item 529, no hour unreadable, no error, and that
+    block's 7,130 rolled-up seconds held 0 thermal-limit seconds (1,467 intact); after, the scan's 22 hours with its 2
+    hours unreadable and the block named, its seconds left out of the rollups (the day's thermal-limit seconds read
+    4,974 against 6,441 intact: the block's 1,467 are unknown). `label.confidence`: the rollups keep the block's 7,130
+    seconds and 1,467 thermal-limit seconds, and the scan equals the intact store's (it lost 2 of the 22 hours,
+    unnamed, while every input left the block out). `label.role.gpu`: the rollups leave the block out, and the scan,
+    reading its 2 hours from the labels, equals the intact store's.
+  - Limits: a row moved before schema v3 keeps no series, and its block still reads as samples without a value. The
+    recompute (the relabel's replay, Explain's recomputed labels) does not read the quarantined chunks yet (item 528's
+    second part); Explain's stored record does. A block damaged after its day was processed stays stored and is read
+    as unknown.
 - The other readers of a raw series (item 530, 2026-12-21, BC-977, BC-3404): each takes the seconds of a block that
   does not decode as unknown, leaves out what they would decide and names them, in the Inputs line of its input
   ("; N s not read, left out (series: the block of ... does not decode (...))") or its own output, and the day-0 rules

@@ -1964,6 +1964,12 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             skipped: 2,
             skipped_reason: Some("invalid data: inventory snapshot version".to_owned()),
             cut_before: Some(Timestamp::from_secs(1_790_000_000)),
+            days_left_out: 2,
+            left_out_cause: Some(
+                "label.workload: the block of 2026-10-04T00:00:00Z does not decode and was moved to quarantine \
+                 (bad checksum)"
+                    .to_owned(),
+            ),
         },
         ai_vram_not_read: UnreadSeconds {
             seconds: 600,
@@ -2029,6 +2035,10 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
         // Item 519 (BC-3329): with why the newest of them was refused.
         "monitors of the games' displays: 2 inventory snapshots that did not decode left out (the newest: invalid \
          data: inventory snapshot version)",
+        // Item 529 (review 529-robustness-1): the days a block whose samples are unknown left out of the GAME seconds.
+        "GAME seconds (refresh rate Windows ran, power source, headroom per game): 2 days left out, a block of their \
+         labels or readings did not read (label.workload: the block of 2026-10-04T00:00:00Z does not decode and was \
+         moved to quarantine (bad checksum))",
     ] {
         assert!(text.contains(line), "{line}\n{text}");
     }
@@ -4105,4 +4115,61 @@ fn an_episodes_throttle_window_stops_at_the_next_one_and_bounds_its_count() {
     // At most the window's length and the 30 s the first read may cover before it.
     assert_eq!(throttle_bound(T0 * s, (T0 + 90) * s), 120);
     assert_eq!(throttle_bound(5, 1), 30);
+}
+
+/// The hours [`left_out_hours`] is given: `scanned` hours of a series the scan reads, then `others` hours of a role
+/// series it does not read, one hour apart from `first` (h), each with a cause naming its hour.
+fn left_hours(first: i64, scanned: i64, others: i64) -> BTreeMap<i64, LeftOutHour> {
+    (0..scanned + others)
+        .map(|k| {
+            let hour = (first + k) * HOUR_US;
+            (
+                hour,
+                LeftOutHour {
+                    cause: format!("hour {}", first + k),
+                    scanned: k < scanned,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Item 529 (review 529-robustness-2, BC-975): the hours the label rollups left out are read only within the scan's
+/// bound of [`MAX_SCAN_HOURS`] hours in all, the newest first: with 40 ranked hours, 8 of 60 hours of a series the scan
+/// does not read are read, and the other 52 are unknown without a read, as the 2 hours of a series it reads. With the
+/// bound spent by the ranked hours, none is read. Before, every such hour was read, up to the 720 hours of the window.
+#[test]
+fn the_hours_left_out_of_the_rollups_are_read_within_the_scans_bound() {
+    let ranked = |n: i64| -> (Vec<i64>, BTreeSet<i64>) {
+        let hours: Vec<i64> = (0..n).map(|h| h * HOUR_US).collect();
+        let set = hours.iter().copied().collect();
+        (hours, set)
+    };
+    let (some, some_set) = ranked(40);
+    let (full, full_set) = ranked(48);
+    let newest: Vec<i64> = (0..8).map(|k| (1000 + 61 - k) * HOUR_US).collect();
+    assert_eq!(
+        (
+            left_out_hours(left_hours(1000, 2, 60), &some, &some_set),
+            left_out_hours(left_hours(1000, 2, 60), &full, &full_set)
+        ),
+        (
+            (newest, 54, Some("hour 1000".to_owned()), 62),
+            (Vec::new(), 62, Some("hour 1000".to_owned()), 62)
+        )
+    );
+}
+
+/// Item 529 (review 529-correctness-2): an hour the label rollups left out that the scan already counted (ranked beyond
+/// its bound of [`MAX_SCAN_HOURS`], so not among the hours it reads) is not counted a second time, nor read: its
+/// rollups hold seconds beyond the block, and the scan counts it as an hour beyond its bound. Before, the check ran
+/// against the hours read only, and such an hour was added to the total again.
+#[test]
+fn an_hour_left_out_that_the_scan_ranked_beyond_its_bound_is_counted_once() {
+    let hours: Vec<i64> = (0..48).map(|h| h * HOUR_US).collect();
+    let ranked: BTreeSet<i64> = (0..50).map(|h| h * HOUR_US).collect();
+    assert_eq!(
+        left_out_hours(left_hours(48, 0, 3), &hours, &ranked),
+        (Vec::new(), 1, Some("hour 50".to_owned()), 1)
+    );
 }

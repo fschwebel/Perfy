@@ -26,7 +26,8 @@
 //! read (`RawRead::corrupt` names it), so its seconds would read as seconds without a sample of the series: "no tag",
 //! "no GAME second", "no GPU memory". [`SeriesReads::read_known`] gives the spans of the read's range whose samples are
 //! unknown ([`UnreadSpan`]), and each reader treats them through its existing path for what it could not read: the
-//! cross scan counts their hours as unreadable, the GAME seconds become a read error, the slice readers and the VRAM
+//! cross scan counts their hours as unreadable, the GAME seconds leave their day out (a read error of the whole window
+//! until item 529, `workload_cmd::GameFold::read_day`), the slice readers and the VRAM
 //! history leave their seconds out and count them ([`UnreadSeconds`], named in the Inputs paragraph; the AI
 //! placement's `label.tags` only from its offload medians, BC-3404), the cross scan's clock reads fail as a read
 //! error does, the cool-start clock leaves out the runs they hold (BC-2509); the headroom leaves their seconds out, as

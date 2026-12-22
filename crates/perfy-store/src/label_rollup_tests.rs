@@ -1396,3 +1396,127 @@ fn shared_reads_from_several_threads_answer_as_fresh_reads() {
         shared.sealed_label_day_stats()
     );
 }
+
+/// A store of [`label_series`] with a record every 10 s over the first 8 hours of `BASE`'s day, sealed, and the chunk
+/// of `metric` in the day's 00:00 block moved to quarantine when `metric` is given (as an upgrade's blob rewrite, or a
+/// daily job whose label step failed after another step met the chunk, moves it before the day's label rollups are
+/// written). Returns the day's L1 rollup computed before the daily job, and the one the job stored.
+fn day_with_a_moved_chunk(name: &str, metric: Option<&str>) -> (LabelRollup, LabelRollup) {
+    let dir = TestDir::new(name);
+    let (mut w, _) = fixture(dir.path(), staged_on_demand());
+    let series = label_series(&mut w);
+    let mut t = BASE;
+    while t < BASE + 8 * HOUR {
+        assert!(w.accept(&label_frame(&series, t)).expect("frame"));
+        t += 10 * SECOND;
+    }
+    w.stage().expect("stage");
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    if let Some(metric) = metric {
+        let id = series
+            .iter()
+            .find(|(m, _)| m == metric)
+            .map(|(_, id)| *id)
+            .expect("series");
+        let (row, _) = chunk_row(&w, id, BASE);
+        let moved = w
+            .quarantine(&[CorruptRow {
+                origin: crate::quarantine::Origin::RawChunk,
+                id: row,
+                ts: ts(BASE),
+                reason: "test".to_owned(),
+            }])
+            .expect("quarantine");
+        assert_eq!(moved, 1, "{metric} moved");
+    }
+    let day = |w: &Writer| {
+        let read = load(
+            w.connection(),
+            Some(w.block()),
+            Level::L1,
+            ts(BASE),
+            ts(BASE + DAY),
+        )
+        .expect("rollups");
+        assert!(read.corrupt.is_empty(), "{:?}", read.corrupt);
+        read.days.into_iter().next().expect("the day")
+    };
+    let live = day(&w);
+    let report = w
+        .run_daily(ts(BASE + DAY + HOUR), &crate::jobs::JobPolicy::default())
+        .expect("daily");
+    assert_eq!(report.labels.days, [ts(BASE)]);
+    (live, day(&w))
+}
+
+/// The buckets of `r` that start at or after `from` (µs), and the others.
+fn buckets_from(r: &LabelRollup, from: i64) -> (Vec<LabelBucket>, Vec<LabelBucket>) {
+    r.buckets
+        .iter()
+        .cloned()
+        .partition(|b| r.bucket_start(b).micros() >= from)
+}
+
+/// Item 529 (review 529-tests-1, BC-3491): a `label.tags` chunk moved to quarantine before the daily job writes its
+/// day's label rollups leaves the seconds of its block (00:00-04:00) out of them, the stored rollup and the one computed
+/// before the job alike, and the rest of the day is that of the store intact. Without the quarantined rows among the
+/// blocks left out, the job wrote them as seconds without a tag: it finds only the rows that do not decode in place.
+#[test]
+fn a_tags_chunk_already_in_quarantine_leaves_its_block_out_of_the_days_rollups() {
+    let (intact, _) = day_with_a_moved_chunk("label-rollup-529-intact", None);
+    let (live, stored) = day_with_a_moved_chunk("label-rollup-529-tags", Some("label.tags"));
+    let block_end = BASE + 4 * HOUR;
+    let (rest, block) = buckets_from(&stored, block_end);
+    assert_eq!(
+        (
+            block.len(),
+            rest == buckets_from(&intact, block_end).0,
+            live == stored,
+            buckets_from(&intact, block_end).1.len()
+        ),
+        (0, true, true, 240)
+    );
+}
+
+/// Item 529 (review 529-correctness-1): a `label.confidence` or `label.version` chunk moved to quarantine leaves only its
+/// value out of its block's seconds, which keep their state, combination, tags and roles, so that the cross scan, which
+/// picks its hours from these rollups, still finds them. Before, any input's block left its seconds out (the day held
+/// 240 of its 480 minutes).
+#[test]
+fn a_confidence_or_version_chunk_in_quarantine_leaves_only_its_value_out() {
+    let (intact, _) = day_with_a_moved_chunk("label-rollup-529-intact-2", None);
+    let without = |r: &LabelRollup, confidence: bool| -> Vec<LabelBucket> {
+        r.buckets
+            .iter()
+            .cloned()
+            .map(|mut b| {
+                if r.bucket_start(&b).micros() < BASE + 4 * HOUR {
+                    if confidence {
+                        (b.confidence_n, b.confidence_sum) = (0, 0);
+                    } else {
+                        b.versions.clear();
+                    }
+                }
+                b
+            })
+            .collect()
+    };
+    let mut got = Vec::new();
+    for (metric, confidence) in [("label.confidence", true), ("label.version", false)] {
+        let (live, stored) =
+            day_with_a_moved_chunk(&format!("label-rollup-529-{metric}"), Some(metric));
+        got.push((
+            metric,
+            stored.buckets.len(),
+            stored.buckets == without(&intact, confidence),
+            live == stored,
+        ));
+    }
+    assert_eq!(
+        got,
+        [
+            ("label.confidence", 480, true, true),
+            ("label.version", 480, true, true)
+        ]
+    );
+}

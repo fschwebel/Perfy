@@ -321,7 +321,12 @@ fn bucket_power(r: &LabelRollup, b: &LabelBucket) -> u64 {
 /// not push a short stress-tool hour of MEM or COMMIT seconds out, review R472), then by their power-limit seconds,
 /// so long power-limited builds take only the reads the other hours leave.
 fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
-    // Per hour: the stress-relevant seconds, the `clock_deficit` seconds, then the power-limit seconds.
+    ranked_hours(hour_seconds(rollups))
+}
+
+/// Per hour (index since the epoch) whose L1 buckets hold some: the stress-relevant seconds (MEM ON, COMMIT ON and
+/// `thermal_limit`), the `clock_deficit` seconds, then the power-limit seconds ([`scan_hours`]).
+fn hour_seconds(rollups: &[LabelRollup]) -> BTreeMap<i64, (u64, u64, u64)> {
     let mut by_hour: BTreeMap<i64, (u64, u64, u64)> = BTreeMap::new();
     for r in rollups {
         let wanted: BTreeSet<usize> = r
@@ -353,6 +358,12 @@ fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
             }
         }
     }
+    by_hour
+}
+
+/// The hours of `by_hour` ([`hour_seconds`]) in [`scan_hours`]'s rank (start, µs), at most [`MAX_SCAN_HOURS`], and how
+/// many there are in all.
+fn ranked_hours(by_hour: BTreeMap<i64, (u64, u64, u64)>) -> (Vec<i64>, usize) {
     let mut hours: Vec<(i64, (u64, u64, u64))> = by_hour.into_iter().collect();
     let all = hours.len();
     hours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -364,46 +375,144 @@ fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
     (hours, all)
 }
 
-/// Item 529 (BC-977): the hours (start, µs) of the days of `rollups` that hold ticks of a block of a label series the
-/// scan reads (every label series with `every`) that was moved to quarantine. The daily job leaves the seconds of such a
-/// block out of the label rollups (`label_rollup::write_day`), so [`scan_hours`] does not find them; the scan adds them,
-/// and names them unreadable as it names the hours of a block that does not decode. A quarantined chunk keeps its
-/// block's ticks (the reader gives them without a value); a quarantined ticks row keeps none, and neither do the
-/// rollups (no hour to name). BOUND: the hours of the quarantined blocks of the window, each read once.
-fn quarantined_label_hours(
+/// Item 529 (BC-977, BC-3492): an hour whose seconds the label rollups leave out for a block moved to quarantine
+/// ([`quarantined_label_hours`]): the block's cause, and whether the scan reads its series (the hour is then unknown to
+/// the scan as well, without a read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeftOutHour {
+    cause: String,
+    scanned: bool,
+}
+
+/// Item 529 (BC-977, BC-3492): the hours (start, µs) of the days of `rollups` whose seconds the label rollups left out
+/// for a block moved to quarantine, which [`scan_hours`] cannot find. The daily job leaves out the seconds of a block of
+/// a series that places a second in the rollups (`label_rollup::leaves_seconds_out`: the state, the workload, the tags
+/// and every role, whether the scan reads it or not) whose samples are unknown (`label_rollup::write_day`), and so does
+/// the rollup of a day computed before the job. An hour counts when it holds ticks of such a block (a quarantined chunk
+/// keeps its block's ticks, which the reader gives without a value; a quarantined ticks row keeps none, and neither do
+/// the rollups) and the rollups hold no second of the block's part of it: a block moved after its day's rollups were
+/// written (an upgrade's blob rewrite, a later night's compaction of an older day) left them whole, and the scan finds
+/// its hours there. `scanned` says whether a series the scan reads (`reads`) has such a block in the hour.
+///
+/// BOUND: one read of the ticks of each quarantined block of these series in the window (blocks of several series with
+/// the same span are read once), and the rollups' minutes of the window once.
+pub(crate) fn quarantined_label_hours(
     view: &StoreView,
     entries: &[SeriesEntry],
     rollups: &[LabelRollup],
-    every: bool,
-) -> Result<BTreeSet<i64>, String> {
-    let mut out = BTreeSet::new();
+    reads: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<i64, LeftOutHour>, String> {
+    let mut out: BTreeMap<i64, LeftOutHour> = BTreeMap::new();
     let days = rollups.iter().map(|r| r.day.micros());
     let (Some(from), Some(last)) = (days.clone().min(), days.max()) else {
         return Ok(out);
     };
-    let (from, to) = (
+    let range = (
         Timestamp::from_micros(from),
         Timestamp::from_micros(last.saturating_add(DAY_US)),
     );
+    // The seconds of each minute bucket of the window (start, µs).
+    let minutes: BTreeMap<i64, u64> = rollups
+        .iter()
+        .flat_map(|r| {
+            r.buckets
+                .iter()
+                .map(move |b| (r.bucket_start(b).micros(), u64::from(b.seconds)))
+        })
+        .collect();
+    let holds_seconds = |a: i64, b: i64| a < b && minutes.range(a..b).any(|(_, n)| *n > 0);
+    // The hours with ticks of each span read (group, from, to).
+    let mut ticks: BTreeMap<(u16, i64, i64), BTreeSet<i64>> = BTreeMap::new();
     let labels = entries.iter().filter(|e| {
-        e.group == perfy_collect::groups::LABEL_GROUP.id && (every || scan_metric(&e.metric))
+        e.metric.starts_with("label.") && perfy_store::label_rollup::leaves_seconds_out(&e.metric)
     });
     for e in labels {
-        for q in view
-            .quarantined_blocks(e.group, e.id, from, to)
-            .map_err(ctx("labels"))?
-        {
-            let read = view
-                .read_series(e.id, q.ts.max(from), q.end.min(to))
-                .map_err(ctx("labels"))?;
-            out.extend(
-                read.points
-                    .iter()
-                    .map(|p| p.ts.micros().div_euclid(HOUR_US).saturating_mul(HOUR_US)),
-            );
+        let scanned = reads(&e.metric);
+        for u in crate::advice_reads::unread_spans(view, e, &[], range).map_err(ctx("labels"))? {
+            let hours = match ticks.entry((e.group.0, u.from, u.to)) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let read = view
+                        .read_series(
+                            e.id,
+                            Timestamp::from_micros(u.from),
+                            Timestamp::from_micros(u.to),
+                        )
+                        .map_err(ctx("labels"))?;
+                    v.insert(
+                        read.points
+                            .iter()
+                            .map(|p| p.ts.micros().div_euclid(HOUR_US).saturating_mul(HOUR_US))
+                            .collect(),
+                    )
+                }
+            };
+            for &hour in hours.iter() {
+                let (a, b) = (hour.max(u.from), hour.saturating_add(HOUR_US).min(u.to));
+                if holds_seconds(a, b) {
+                    continue;
+                }
+                let left = LeftOutHour {
+                    cause: u.cause.clone(),
+                    scanned,
+                };
+                match out.entry(hour) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(left);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if scanned && !o.get().scanned {
+                            o.insert(left);
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(out)
+}
+
+/// Item 529 (BC-3492, review 529-correctness-2 and 529-robustness-2): which of the hours `left` the label rollups left
+/// out ([`quarantined_label_hours`]) the cross scan reads, given the hours it ranked (`hours`, at most
+/// [`MAX_SCAN_HOURS`]) and every hour it counted (`ranked`, start µs). An hour already counted is left to the ranked
+/// read: it has seconds in the rollups beyond the block. An hour of a series the scan reads is unknown without a read.
+/// The others (a block of a role the scan does not read, such as a GPU's) are read, the newest first, while the scan's
+/// bound leaves room ([`MAX_SCAN_HOURS`] hours in all, BC-975), and taken as unknown beyond it: their seconds are in no
+/// rollup, so they cannot be counted from the minute buckets as an hour beyond the bound is. Returns the hours to read,
+/// the hours taken as unknown, the cause of the first of them, and the hours counted.
+fn left_out_hours(
+    left: BTreeMap<i64, LeftOutHour>,
+    hours: &[i64],
+    ranked: &BTreeSet<i64>,
+) -> (Vec<i64>, usize, Option<String>, usize) {
+    let mut unknown = 0usize;
+    let mut cause: Option<String> = None;
+    let mut counted = 0usize;
+    let mut readable: Vec<(i64, String)> = Vec::new();
+    for (hour, l) in left {
+        if ranked.contains(&hour) {
+            continue;
+        }
+        counted += 1;
+        if l.scanned {
+            unknown += 1;
+            cause.get_or_insert(l.cause);
+        } else {
+            readable.push((hour, l.cause));
+        }
+    }
+    let room = MAX_SCAN_HOURS.saturating_sub(hours.len());
+    readable.sort_by_key(|(hour, _)| std::cmp::Reverse(*hour));
+    let mut read = Vec::new();
+    for (k, (hour, c)) in readable.into_iter().enumerate() {
+        if k < room {
+            read.push(hour);
+        } else {
+            unknown += 1;
+            cause.get_or_insert(c);
+        }
+    }
+    (read, unknown, cause, counted)
 }
 
 /// What H1-04's scan covered, for the Inputs paragraph.
@@ -538,15 +647,18 @@ pub(crate) fn cross_scan_with(
     };
     let clock_ids = ClockSeries::of(entries);
     let since = reference_since(entries);
-    let (mut hours, mut all) = scan_hours(rollups);
-    for hour in quarantined_label_hours(view, entries, rollups, every)? {
-        if !hours.contains(&hour) {
-            hours.push(hour);
-            all = all.saturating_add(1);
-        }
-    }
+    let (mut hours, all) = scan_hours(rollups);
+    // Every hour counted in `all`, the ranked ones beyond the bound included (a second pass over the minute buckets).
+    let ranked: BTreeSet<i64> = hour_seconds(rollups)
+        .into_keys()
+        .map(|h| h.saturating_mul(HOUR_US))
+        .collect();
+    // Item 529 (BC-3492): the hours the label rollups left out for a quarantined block.
+    let left = quarantined_label_hours(view, entries, rollups, |m| every || scan_metric(m))?;
+    let (left_read, left_unknown, left_cause, left_counted) = left_out_hours(left, &hours, &ranked);
+    hours.extend(left_read);
     let mut read = ScanRead {
-        hours: all,
+        hours: all.saturating_add(left_counted),
         ..ScanRead::default()
     };
     // The hours (index, UTC) whose labels and process rows were read.
@@ -664,6 +776,15 @@ pub(crate) fn cross_scan_with(
             let hi = labels.partition_point(|l| l.t.micros() < end);
             count.hour(labels.get(lo..hi).unwrap_or_default(), &stress);
             read_hours.insert(start.div_euclid(HOUR_US));
+        }
+    }
+    // Item 529 (BC-3492): the hours left out of the rollups that the scan takes as unknown without reading them, named
+    // after the hours it read, as an unknown hour it read would be.
+    if left_unknown > 0 {
+        read.read += left_unknown;
+        read.unreadable += left_unknown;
+        if let Some(cause) = left_cause {
+            read.error.get_or_insert_with(|| format!("labels: {cause}"));
         }
     }
     // N3A-F01, N3A-F07: the hours not read (beyond the bound, or unreadable) count their power-limit seconds, and the
@@ -2057,9 +2178,15 @@ fn snapshot_monitors(s: &perfy_model::inventory::Snapshot) -> Vec<Option<String>
 }
 
 /// Item 483 (review R483-F3): what the scan of the GAME seconds read of the inventory's display lists, named in the
-/// Advice Inputs paragraph ([`notes_lines`]) when it leaves the displays of some GAME seconds unidentified.
+/// Advice Inputs paragraph ([`notes_lines`]) when it leaves the displays of some GAME seconds unidentified; and (item
+/// 529) the days whose GAME seconds it left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DisplaysRead {
+    /// Item 529 (review 529-robustness-1, BC-977): the UTC days whose GAME seconds were left out because a block of a
+    /// series they read is unknown where it decides a GAME second (it does not decode, or was moved to quarantine;
+    /// [`GameFold::read_day`]), and the cause of the first. The other days' GAME seconds count.
+    pub days_left_out: usize,
+    pub left_out_cause: Option<String>,
     /// The inventory's history did not read (an interrupted read ends the scan instead): every display index is
     /// unidentified, so the GAME items read no display's EDID facts.
     pub error: Option<String>,
@@ -2110,6 +2237,7 @@ impl ListedMonitors {
                         .map_or(to, |(at, _)| Timestamp::from_micros(*at))
                 }),
                 error: None,
+                ..DisplaysRead::default()
             },
             ..ListedMonitors::default()
         };
@@ -2213,8 +2341,9 @@ pub(crate) type HeadroomAndGame = (Headroom, Result<(GameSeconds, DisplaysRead),
 /// A read error of the GAME seconds' own reads (and of a label series the headroom did not read that day) leaves the
 /// GAME seconds out with its error, an optional input, and the pass goes on for the headroom; an interrupted read ends
 /// the evaluation. Item 514 (BC-977): a block that does not decode is no read error of the headroom, whose seconds count
-/// only with their three label values, so that the block's seconds are left out; it is one of the GAME seconds when
-/// it holds GAME seconds or their workload ([`GameFold::read_day`]).
+/// only with their three label values, so that the block's seconds are left out; when it holds GAME seconds or their
+/// workload, it leaves that day's GAME seconds out (item 529, [`GameFold::read_day`], [`DisplaysRead::days_left_out`]),
+/// and the other days' count.
 pub(crate) fn headroom_and_game_seconds(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -2350,6 +2479,9 @@ struct GameFold<'a> {
     mi: usize,
     out: GameSeconds,
     heads: BTreeMap<Option<String>, Vec<f64>>,
+    /// Item 529: the days left out, and the cause of the first ([`DisplaysRead::days_left_out`]).
+    days_left_out: usize,
+    left_out_cause: Option<String>,
 }
 
 impl<'a> GameFold<'a> {
@@ -2392,6 +2524,8 @@ impl<'a> GameFold<'a> {
             mi: 0,
             out: GameSeconds::default(),
             heads: BTreeMap::new(),
+            days_left_out: 0,
+            left_out_cause: None,
         })
     }
 
@@ -2399,11 +2533,14 @@ impl<'a> GameFold<'a> {
     /// second reads nothing more), then the day's other series, each once; the label series the headroom read that day
     /// (`shared`) are taken from `days` instead of read again.
     ///
-    /// Item 514 (BC-977): a block that does not decode is a read error of the GAME seconds, which the pass then leaves
-    /// out with their error (the Inputs paragraph names it), when it is a block of the workload labels (its seconds
-    /// may be GAME seconds) or when it holds a GAME second (its power sample: within [`POWER_HOLD_US`] before one).
-    /// Before, the seconds of a `label.tags` block counted as GAME seconds without a tag, and those of a
-    /// `label.workload` or `label.state` block as seconds that were not GAME or CAPPED.
+    /// Item 514 (BC-977), item 529 (review 529-robustness-1): a block that does not decode, or that was moved to
+    /// quarantine, leaves the day's GAME seconds out ([`GameFold::leave_out`]; the Inputs paragraph names the days and
+    /// the first block) when it is a block of the workload labels (its seconds may be GAME seconds) or when it holds a
+    /// GAME second (its power sample: within [`POWER_HOLD_US`] before one); the other days' GAME seconds count. Before
+    /// item 514, the seconds of a `label.tags` block counted as GAME seconds without a tag, and those of a
+    /// `label.workload` or `label.state` block as seconds that were not GAME or CAPPED. Until item 529, such a block
+    /// left the GAME seconds of the whole window out as a read error, for as long as a quarantined block stayed in the
+    /// window (30 days) where a block that does not decode in place lasted until the next daily job.
     fn read_day(
         &mut self,
         view: &StoreView,
@@ -2424,7 +2561,8 @@ impl<'a> GameFold<'a> {
             day_values(view, series.workload, a, b, &mut days.workload)?;
         }
         if let Some(u) = days.workload.unread(view, series.workload)?.first() {
-            return Err(u.cause.clone());
+            self.leave_out(&u.cause);
+            return Ok(());
         }
         if !days.workload.values.iter().any(|(_, w)| *w == game) {
             return Ok(());
@@ -2465,11 +2603,21 @@ impl<'a> GameFold<'a> {
                 continue;
             };
             if let Some(u) = s.unread(view, e)?.iter().find(|u| holds_game(u, hold)) {
-                return Err(u.cause.clone());
+                self.leave_out(&u.cause);
+                return Ok(());
             }
         }
         self.day(days);
         Ok(())
+    }
+
+    /// Item 529 (review 529-robustness-1): leaves a day's GAME seconds out for a block whose samples are unknown
+    /// (`cause` names it), counted for the Inputs paragraph ([`DisplaysRead::days_left_out`]).
+    fn leave_out(&mut self, cause: &str) {
+        self.days_left_out = self.days_left_out.saturating_add(1);
+        if self.left_out_cause.is_none() {
+            self.left_out_cause = Some(cause.to_owned());
+        }
     }
 
     /// Counts the GAME seconds of one day's values.
@@ -2541,6 +2689,8 @@ impl<'a> GameFold<'a> {
             monitors,
             mut out,
             heads,
+            days_left_out,
+            left_out_cause,
             ..
         } = self;
         out.sessions = games
@@ -2575,7 +2725,12 @@ impl<'a> GameFold<'a> {
                 })
             })
             .collect();
-        (out, monitors.read)
+        let read = DisplaysRead {
+            days_left_out,
+            left_out_cause,
+            ..monitors.read
+        };
+        (out, read)
     }
 }
 
@@ -3459,8 +3614,16 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
             "  GAME seconds (refresh rate Windows ran, power source, headroom per game): read error ({e})\n"
         ));
     }
-    // Item 483 (R483-F3): why the monitor of a game's display is not known, so its EDID facts are not read.
     let d = &n.game_displays;
+    // Item 529 (review 529-robustness-1): the days whose GAME seconds a block whose samples are unknown left out.
+    if let Some(e) = &d.left_out_cause {
+        out.push_str(&format!(
+            "  GAME seconds (refresh rate Windows ran, power source, headroom per game): {} left out, a block of their \
+             labels or readings did not read ({e})\n",
+            perfy_analyze::advice::words::count(d.days_left_out, "day", "days")
+        ));
+    }
+    // Item 483 (R483-F3): why the monitor of a game's display is not known, so its EDID facts are not read.
     if let Some(e) = &d.error {
         out.push_str(&format!(
             "  monitors of the games' displays (inventory history): read error ({e}); no display's EDID facts are read \

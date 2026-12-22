@@ -296,6 +296,13 @@ impl Inputs {
             .collect()
     }
 
+    /// Whether `series` is an input whose unknown samples leave their seconds out ([`Field::places_seconds`]).
+    fn places_seconds(&self, series: SeriesId) -> bool {
+        self.series
+            .iter()
+            .any(|i| i.id == series && i.field.places_seconds())
+    }
+
     /// Inputs that name `resources` and read no series (tests of the kept days).
     #[cfg(test)]
     pub(crate) fn naming(resources: &[(&str, &str)]) -> Inputs {
@@ -1379,12 +1386,15 @@ pub struct LabelJobReport {
 /// Writes (or writes again) both levels of the label rollups of `day` from its sealed per-second records, in the
 /// caller's transaction (the daily job). Returns the corrupt sealed rows met.
 ///
-/// Item 529 (BC-977): the seconds of a block whose samples of an input are unknown are left out of the rollups
+/// Item 529 (BC-977, BC-3491): the seconds of a block whose samples of an input that places a second in the rollups
+/// are unknown ([`leaves_seconds_out`]: the state, the workload, the tags or a role) are left out of the rollups
 /// ([`unread_blocks`], [`Records::leave_out`]): a block that does not decode, which the job moves to quarantine after
-/// its steps, and an input's raw row moved to quarantine before (an upgrade's blob rewrite, or an earlier pass). Before,
-/// its seconds were written as seconds without that input (a chunk of `label.tags`: seconds without a tag), and the
-/// cross scan fills the hours it could not read from these rollups (`workload_cmd::unread_buckets`). The rollups are
-/// written once per day and kept forever, so its seconds stay left out; the relabel never writes such a day again
+/// its steps, and an input's raw row moved to quarantine before (an upgrade's blob rewrite, or an earlier pass whose
+/// label step failed). Before, its seconds were written as seconds without that input (a chunk of `label.tags`: seconds
+/// without a tag), and the cross scan fills the hours it could not read from these rollups
+/// (`workload_cmd::unread_buckets`). An unknown block of `label.confidence` or `label.version` leaves only that value
+/// out: the mean confidence and the versions count the seconds that have one, as for a second without it. The rollups
+/// are written once per day and kept forever, so its seconds stay left out; the relabel never writes such a day again
 /// ([`write_day_if_whole`]).
 pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, JobError> {
     let inputs = read_inputs(conn)?;
@@ -1395,28 +1405,66 @@ pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, J
     Ok(corrupt)
 }
 
-/// The spans (µs, `[start, end)`) of the blocks of `[from, to)` whose samples of an input of the rollups are unknown
-/// (item 529): those of `corrupt`, the rows a read of the range could not decode (each block from its start to its end,
-/// `relabel::block_end`), and those of the inputs' raw rows moved to quarantine ([`crate::quarantine::raw_blocks_of`];
-/// a row moved before schema v3 keeps no series and is not among them).
+/// Item 529 (BC-3491): whether a block of the label series `metric` whose samples are unknown leaves its seconds out of
+/// the label rollups: the series that place a second in them (`label.state`, `label.workload`, `label.tags` and every
+/// `label.role.*`, which give the state, the combination, the tags, the ON-seconds and the overlaps). A block of
+/// `label.confidence` or `label.version` leaves only its value out, and the other `label.*` series are not read by the
+/// rollups ([`Inputs`]). The cross scan names the hours such a block leaves out (`workload_cmd`).
+pub fn leaves_seconds_out(metric: &str) -> bool {
+    matches!(metric, "label.state" | "label.workload" | "label.tags")
+        || metric.starts_with("label.role.")
+}
+
+impl Field {
+    /// Whether an unknown block of a series of this field leaves its seconds out ([`leaves_seconds_out`]).
+    fn places_seconds(self) -> bool {
+        !matches!(self, Field::Confidence | Field::Version)
+    }
+}
+
+/// The spans (µs, `[start, end)`) of the blocks of `[from, to)` whose samples of an input that places a second in the
+/// rollups are unknown (item 529): those of `corrupt`, the rows a read of the range could not decode (each block from
+/// its start to its end, `relabel::block_end`), and those of the raw rows moved to quarantine ([`quarantined_spans`]).
+/// A ticks row counts for every input of its group; a chunk of `label.confidence` or `label.version` for none
+/// ([`Field::places_seconds`]).
 fn unread_blocks(
     conn: &Connection,
     inputs: &Inputs,
     corrupt: &[CorruptRow],
-    (from, to): (Timestamp, Timestamp),
+    range: (Timestamp, Timestamp),
 ) -> Result<Vec<(i64, i64)>, JobError> {
     let mut out = Vec::new();
     for c in corrupt {
-        if let (_, _, Some(end)) = crate::quarantine::raw_place(conn, c.origin, c.id)? {
+        let (_, series, end) = crate::quarantine::raw_place(conn, c.origin, c.id)?;
+        let places = match series.and_then(|s| u32::try_from(s).ok()) {
+            Some(s) => inputs.places_seconds(SeriesId(s)),
+            None => true,
+        };
+        if let (true, Some(end)) = (places, end) {
             out.push((c.ts.micros(), end));
         }
     }
-    for input in &inputs.series {
-        for q in crate::quarantine::raw_blocks_of(conn, input.group, input.id, from, to)? {
-            out.push((q.ts.micros(), q.end.micros()));
-        }
-    }
+    out.extend(quarantined_spans(conn, inputs, range)?);
     Ok(out)
+}
+
+/// The spans (µs, `[start, end)`) of the raw rows moved to quarantine since schema v3 whose block meets `[from, to)`
+/// and held samples of an input that places a second in the rollups (item 529): the ticks rows of an input's group and
+/// the chunks of such an input ([`crate::quarantine::raw_rows_in`], one query). A row moved before v3 keeps no series
+/// and is not among them: its seconds read as seconds without the series.
+fn quarantined_spans(
+    conn: &Connection,
+    inputs: &Inputs,
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<(i64, i64)>, JobError> {
+    Ok(crate::quarantine::raw_rows_in(conn, from, to)?
+        .into_iter()
+        .filter(|q| match q.series {
+            Some(s) => inputs.places_seconds(s),
+            None => inputs.groups.contains(&q.group),
+        })
+        .map(|q| (q.block.ts.micros(), q.block.end.micros()))
+        .collect())
 }
 
 /// [`write_day`] only when every sealed row the rollups read of the day decodes and none of the day's sealed rows is
@@ -1533,6 +1581,11 @@ struct DayRollup {
 /// The rollup of the UTC day `day` at `level` from raw data and `block`, with the sealed rows that fail to decode.
 /// With `kept` and inputs of one group, the part that comes from sealed rows is taken from `kept` when it was computed
 /// from the same inputs and rows, and kept there otherwise ([`kept_day`]).
+///
+/// Item 529 (BC-3491): the seconds of the inputs' raw rows moved to quarantine are left out, as [`write_day`] leaves
+/// them out when it writes the day ([`quarantined_spans`]), so that a day computed before the daily job reads as the
+/// rollups the job will store (a label step stopped at its deadline, or failed, leaves a day after the mark whose rows
+/// the job moved). A block that does not decode in place is reported in `corrupt` and keeps its seconds until then.
 fn live_day(
     conn: &Connection,
     block: Option<&OpenBlock>,
@@ -1545,7 +1598,9 @@ fn live_day(
     {
         return Ok(r);
     }
-    let (records, corrupt) = day_records(conn, block, inputs, day)?;
+    let (mut records, corrupt) = day_records(conn, block, inputs, day)?;
+    let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
+    records.leave_out(&quarantined_spans(conn, inputs, (day, end))?);
     Ok(DayRollup {
         rollup: rollup_of(level, day, &records, &inputs.resources),
         corrupt,
@@ -1584,7 +1639,8 @@ fn kept_day(
                 blocks: &rows,
                 open: None,
             };
-            let (records, corrupt) = records(inputs, &[part], range)?;
+            let (mut records, corrupt) = records(inputs, &[part], range)?;
+            records.leave_out(&quarantined_spans(conn, inputs, range)?);
             let last = records.ticks.last().copied();
             let buckets: Arc<[LabelBucket]> = rollup_of(level, day, &records, &inputs.resources)
                 .buckets

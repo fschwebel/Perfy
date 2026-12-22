@@ -118,8 +118,9 @@ pub struct QuarantinedBlock {
 /// The raw rows moved to quarantine since schema v3 (item 529) whose block meets `[from, to)` and held samples of
 /// `series`, of the sample group `group`: the series' chunks and the group's ticks rows, in time order. Their samples
 /// are unknown, where a reader of the series would read the chunk's ticks as samples without a value and the ticks
-/// row's seconds as seconds without a tick. A row moved before v3 keeps no group or series and is not listed: its
-/// readers keep item 513's rule ([`rows_in`], BC-3401). BOUND: one row per stored row moved (a row moves once).
+/// row's seconds as seconds without a tick. A row moved before v3 keeps no group or series and is not listed: its block
+/// still reads as samples without a value, and no reader of a raw series names it. BOUND: one row per stored row moved
+/// (a row moves once).
 pub fn raw_blocks_of(
     conn: &Connection,
     group: GroupId,
@@ -152,6 +153,63 @@ pub fn raw_blocks_of(
         },
     )?;
     rows.collect()
+}
+
+/// A raw row moved to quarantine since schema v3 (item 529), with where its data lay: its sample group, its series (a
+/// chunk; `None` for a ticks row, which held the ticks of every series of the group) and its block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuarantinedRaw {
+    pub group: GroupId,
+    pub series: Option<SeriesId>,
+    pub block: QuarantinedBlock,
+}
+
+/// The raw rows moved to quarantine since schema v3 whose block meets `[from, to)`, of every group and series, in time
+/// order (one query for the readers of many series, the label rollups). A row moved before v3, or whose group or series
+/// is out of range, is not listed. BOUND: one row per stored row moved.
+pub(crate) fn raw_rows_in(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Vec<QuarantinedRaw>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    crate::interrupt::check()?;
+    let mut st = conn.prepare(
+        "SELECT sample_group, series, ts, block_end, reason FROM quarantine \
+         WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IS NOT NULL AND block_end IS NOT NULL \
+         AND ts < ?2 AND block_end > ?1 ORDER BY ts, id",
+    )?;
+    let rows = st.query_map((from.micros(), to.micros()), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            QuarantinedBlock {
+                ts: Timestamp::from_micros(r.get(2)?),
+                end: Timestamp::from_micros(r.get(3)?),
+                reason: r.get(4)?,
+            },
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (group, series, block) = row?;
+        let Ok(group) = u16::try_from(group) else {
+            continue;
+        };
+        let series = match series.map(u32::try_from) {
+            None => None,
+            Some(Ok(s)) => Some(SeriesId(s)),
+            Some(Err(_)) => continue,
+        };
+        out.push(QuarantinedRaw {
+            group: GroupId(group),
+            series,
+            block,
+        });
+    }
+    Ok(out)
 }
 
 /// Where the data of a raw row of `origin` (`raw_chunk` or `raw_ticks`) lies, for its quarantine row (item 529): its
