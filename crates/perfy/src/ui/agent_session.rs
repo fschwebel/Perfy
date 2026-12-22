@@ -85,6 +85,30 @@ impl AgentSession {
             AgentSession::Other => Some(OTHER_START_REFUSAL),
         }
     }
+
+    /// A source's status as a line of a report writes it ("unavailable: <reason> (<detail>)", as `SourceStatus`'s
+    /// `Display`), with the reason `NoAgentInSession` worded for this session ([`AgentSession::no_agent_short`]); the
+    /// console session gives `Display`'s text byte for byte (item 576).
+    pub fn status_text(self, status: &perfy_model::status::SourceStatus) -> String {
+        use perfy_model::status::{ReasonCode, SourceStatus};
+        let (word, reason, detail) = match status {
+            SourceStatus::Degraded { reason, detail } => ("degraded", reason, detail.as_str()),
+            SourceStatus::Unavailable { reason, detail } => {
+                ("unavailable", reason, detail.as_str())
+            }
+            SourceStatus::Disabled { reason } => ("disabled", reason, ""),
+            SourceStatus::Ok => return status.to_string(),
+        };
+        if *reason != ReasonCode::NoAgentInSession {
+            return status.to_string();
+        }
+        let short = self.no_agent_short();
+        if detail.is_empty() {
+            format!("{word}: {short}")
+        } else {
+            format!("{word}: {short} ({detail})")
+        }
+    }
 }
 
 /// Explain's words for the cause (`perfy_analyze::explain`, item 546), then what this session adds and the step.
@@ -175,6 +199,52 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Item 576: the console session's status line is `Display`'s, byte for byte, for every status; another session
+    /// words `NoAgentInSession` alone, keeping the detail.
+    #[test]
+    fn the_status_line_of_a_report_is_worded_for_the_session() {
+        use perfy_model::status::{ReasonCode, SourceStatus};
+        let mut all = vec![SourceStatus::Ok];
+        for &reason in ReasonCode::all() {
+            all.push(SourceStatus::Disabled { reason });
+            for detail in ["", "adlx: x"] {
+                all.push(SourceStatus::Degraded {
+                    reason,
+                    detail: detail.to_owned(),
+                });
+                all.push(SourceStatus::Unavailable {
+                    reason,
+                    detail: detail.to_owned(),
+                });
+            }
+        }
+        for status in &all {
+            assert_eq!(
+                AgentSession::Console.status_text(status),
+                status.to_string()
+            );
+            let other = AgentSession::Other.status_text(status);
+            match status {
+                SourceStatus::Unavailable { reason, .. }
+                | SourceStatus::Degraded { reason, .. }
+                | SourceStatus::Disabled { reason }
+                    if *reason == ReasonCode::NoAgentInSession =>
+                {
+                    assert!(other.contains(OTHER_NO_AGENT_SHORT), "{other}");
+                }
+                _ => assert_eq!(other, status.to_string()),
+            }
+        }
+        let with_detail = SourceStatus::Unavailable {
+            reason: ReasonCode::NoAgentInSession,
+            detail: "d".to_owned(),
+        };
+        assert_eq!(
+            AgentSession::Other.status_text(&with_detail),
+            format!("unavailable: {OTHER_NO_AGENT_SHORT} (d)")
+        );
     }
 
     #[test]

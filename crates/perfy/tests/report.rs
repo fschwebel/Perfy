@@ -54,6 +54,7 @@ fn fake_redactor() -> Redactor {
 
 fn report(advice: &AdviceReply, redactor: Option<&Redactor>) -> String {
     render(&ReportInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         advice,
         status: None,
         inventory: None,
@@ -145,6 +146,7 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
         sources: vec![entry("pdh"), entry("emi"), entry("pdh")],
     };
     let text = render(&ReportInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         advice: &docs::advice(),
         status: Some(&status),
         inventory: Some(&inventory),
@@ -167,6 +169,86 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
         "{text}"
     );
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
+}
+
+/// The advice report of a status that says no agent runs, for a command in `session` (item 576).
+fn report_without_agent(session: perfy::ui::agent_session::AgentSession) -> String {
+    use perfy_model::identity::SourceName;
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: true,
+        sources: vec![SourceEntry {
+            source: SourceName::new("agent").expect("source"),
+            status: SourceStatus::Unavailable {
+                reason: ReasonCode::NoAgentInSession,
+                detail: String::new(),
+            },
+        }],
+    };
+    render(&ReportInput {
+        agent_session: session,
+        advice: &docs::advice(),
+        status: Some(&status),
+        inventory: None,
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor: None,
+        declines: &Declines::new(),
+    })
+}
+
+/// Item 576: the console session keeps its line, byte for byte.
+#[test]
+fn the_report_in_the_console_session_keeps_the_no_agent_line() {
+    let text = report_without_agent(perfy::ui::agent_session::AgentSession::Console);
+    assert!(
+        text.contains(&format!("\n- {}\n", perfy::ui::pages::now::NO_AGENT)),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  - agent: unavailable: the Perfy agent is not running in this session\n"),
+        "{text}"
+    );
+    assert!(!text.contains("computer's own screen"), "{text}");
+}
+
+/// Item 576 (BC-3513's open instance): the collector counts only the agent of the active console session, so a
+/// report made in another session words the line as the window does there, with the window's constant.
+#[test]
+fn the_report_in_another_session_says_which_agent_counts() {
+    let text = report_without_agent(perfy::ui::agent_session::AgentSession::Other);
+    assert!(
+        text.contains(&format!(
+            "\n- {}\n",
+            perfy::ui::agent_session::OTHER_NO_AGENT_BANNER
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "\n  - agent: unavailable: {}\n",
+            perfy::ui::agent_session::OTHER_NO_AGENT_SHORT
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("not running in this session")
+            && !text.contains("No Perfy agent in this session"),
+        "{text}"
+    );
+}
+
+/// Item 576: a failed query of the command's own session keeps the console line.
+#[test]
+fn a_failed_session_query_keeps_the_console_line_in_the_report() {
+    use perfy::ui::agent_session::AgentSession;
+    assert_eq!(
+        report_without_agent(AgentSession::of(Err("denied".to_owned()), Some(1))),
+        report_without_agent(AgentSession::Console)
+    );
 }
 
 /// Item 338: the collector gives the agent's one merged GPU status to `adlx`, `adl` and `nvml`; the report's sources
@@ -196,6 +278,7 @@ fn the_report_says_each_gpu_source_by_its_own_state() {
             .collect(),
     };
     let text = render(&ReportInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         advice: &docs::advice(),
         status: Some(&status),
         inventory: None,
@@ -242,6 +325,7 @@ fn a_network_limiter_is_named_without_its_alias_in_the_report() {
         a.workloads[0].limiters[0].name = Line(code.to_owned());
         for redactor in [Some(&r), None] {
             let text = render(&ReportInput {
+                agent_session: perfy::ui::agent_session::AgentSession::Console,
                 advice: &a,
                 status: None,
                 inventory: Some(&inventory),
@@ -268,6 +352,7 @@ fn declined_items_are_listed_under_declined() {
     let mut declines = Declines::new();
     decline::decline(&mut declines, &vram, "2026-10-03");
     let text = render(&ReportInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         advice: &a,
         status: None,
         inventory: None,
@@ -292,6 +377,7 @@ fn declined_items_are_listed_under_declined() {
             value: Line("Another GPU".to_owned()),
         });
     let text = render(&ReportInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         advice: &moved,
         status: None,
         inventory: None,
@@ -730,6 +816,7 @@ fn a_gpu_library_without_a_gpu_of_its_vendor_is_not_used_in_the_report() {
     let sources = |status: &StatusReply, devices: Option<&[&str]>| {
         let inventory = devices.map(inventory);
         render(&ReportInput {
+            agent_session: perfy::ui::agent_session::AgentSession::Console,
             advice: &advice,
             status: Some(status),
             inventory: inventory.as_ref(),

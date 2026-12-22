@@ -414,10 +414,7 @@ impl Local for SystemLocal {
     }
 
     fn agent_session(&self) -> AgentSession {
-        AgentSession::of(
-            perfy_win::session::current_session().map_err(|e| e.to_string()),
-            perfy_win::session::active_console_session(),
-        )
+        agent_session_now()
     }
 
     /// Three registry reads (`KEY_QUERY_VALUE` only): the HKLM Run value and the two Startup apps records.
@@ -553,6 +550,16 @@ fn amd_window(audited: &[[u8; 32]]) -> perfy_win::vendor::SignerWindow<'_> {
         ends_unix_s: trust::WINDOW_ENDS,
         audited,
     }
+}
+
+/// The session of this process as the agent is concerned (item 565, 576): two cheap session queries. The window asks
+/// at the moments [`AgentSession`] lists; `perfy report` and `perfy report --hardware` ask once per command and hand
+/// the answer to their renderers. A failed query of this process's session keeps the console words.
+pub fn agent_session_now() -> AgentSession {
+    AgentSession::of(
+        perfy_win::session::current_session().map_err(|e| e.to_string()),
+        perfy_win::session::active_console_session(),
+    )
 }
 
 /// The System32 AMD runtimes against their window: link rule, folder rights, version window and audited markers,

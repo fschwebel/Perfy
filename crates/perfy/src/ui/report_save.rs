@@ -236,6 +236,7 @@ pub fn answers(app: &App) -> Answers {
         readings: window_readings(model),
         files: app.local_facts.as_ref().and_then(|f| f.hw.files.clone()),
         chips: app.local_facts.as_ref().and_then(|f| f.hw.chips.clone()),
+        agent_session: model.agent_session,
     }
 }
 

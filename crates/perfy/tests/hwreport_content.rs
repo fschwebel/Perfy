@@ -470,6 +470,7 @@ fn report_of(
     )];
     let redactor = fake_redactor();
     render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Ok(status),
         diagnostics: Ok(&diagnostics),
         series: Ok(series.iter().collect()),
@@ -1161,6 +1162,7 @@ fn the_whole_report_holds_no_user_unit_or_program_identifier() {
         let (diagnostics, inventory) = (diagnostics(), snapshot(&FACTS));
         let series: Vec<SeriesDesc> = catalogue().into_iter().map(|e| e.desc).collect();
         render(&HardwareInput {
+            agent_session: perfy::ui::agent_session::AgentSession::Console,
             status: Ok(&status()),
             diagnostics: Ok(&diagnostics),
             series: Ok(series.iter().collect()),

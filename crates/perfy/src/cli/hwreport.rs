@@ -194,6 +194,10 @@ pub struct HardwareInput<'a> {
     pub redactor: Option<&'a Redactor>,
     /// The readings, the vendor files' versions and the chip IDs.
     pub extras: Extras<'a>,
+    /// The session this command (or window) runs in, as the agent is concerned (item 576, [`crate::ui::agent_session`]):
+    /// worded in the Sources section and in the support lines. `perfy report --hardware` reads it once
+    /// ([`crate::ui::local::agent_session_now`]); tests inject it.
+    pub agent_session: crate::ui::agent_session::AgentSession,
 }
 
 /// Redacts (when on) and escapes data for the report.
@@ -240,6 +244,7 @@ pub fn assessment_input(
     series: Option<&[&SeriesDesc]>,
     inventory: Option<&InventorySnapshot>,
     redactor: Option<&Redactor>,
+    agent_session: crate::ui::agent_session::AgentSession,
 ) -> support::Input {
     let pairs = series.unwrap_or_default().iter().map(|d| {
         (
@@ -247,7 +252,9 @@ pub fn assessment_input(
             d.key.source.as_str().to_owned(),
         )
     });
-    let input = support::Input::from_replies(status.filter(|_| series.is_some()), pairs, inventory);
+    let mut input =
+        support::Input::from_replies(status.filter(|_| series.is_some()), pairs, inventory);
+    input.agent_session = agent_session;
     match redactor {
         Some(r) => input.map_facts(|k, v| r.inventory_value(k, v)),
         None => input,
@@ -310,6 +317,8 @@ pub struct Answers {
     /// not checked yet.
     pub files: Option<VendorFiles>,
     pub chips: Option<ChipRead>,
+    /// The window's session, as the agent is concerned (item 565, 576).
+    pub agent_session: crate::ui::agent_session::AgentSession,
 }
 
 impl Answers {
@@ -349,6 +358,7 @@ impl Answers {
                 files: self.files.as_ref(),
                 chips: self.chips.as_ref(),
             },
+            agent_session: self.agent_session,
         })
     }
 }
@@ -473,6 +483,7 @@ pub fn render(input: &HardwareInput<'_>) -> String {
         input.series.as_ref().ok().map(Vec::as_slice),
         inventory,
         input.redactor,
+        input.agent_session,
     ));
     let rows = source_rows(input);
     let mut o = Out { lines: Vec::new() };
@@ -662,7 +673,12 @@ fn metrics_text(metrics: &BTreeMap<String, BTreeSet<String>>) -> String {
 /// (`source_names::own_words`, item 338), as About, Components and Now show them: a frozen ADLX sample is "degraded:
 /// the driver repeats the same GPU sample (...)" on `adlx` only, a timestamp the driver does not keep "ok, with a
 /// note: ...", a refused vendor "unavailable: <reason> (<detail>)"; another vendor's part is left to its own row.
-fn status_cell(id: &str, s: &SourceStatus, md: Md<'_>) -> String {
+fn status_cell(
+    id: &str,
+    s: &SourceStatus,
+    session: crate::ui::agent_session::AgentSession,
+    md: Md<'_>,
+) -> String {
     if let Some(own) = crate::ui::source_names::own_words(id, s) {
         return own.text(&|text, reason| format!("{} (code {})", md.text(text), reason.code()));
     }
@@ -682,7 +698,11 @@ fn status_cell(id: &str, s: &SourceStatus, md: Md<'_>) -> String {
         SourceStatus::Degraded { reason, .. }
         | SourceStatus::Unavailable { reason, .. }
         | SourceStatus::Disabled { reason } => {
-            format!("{} (code {})", md.text(&s.to_string()), reason.code())
+            format!(
+                "{} (code {})",
+                md.text(&session.status_text(s)),
+                reason.code()
+            )
         }
     }
 }
@@ -705,7 +725,7 @@ fn sources_section(
             }
             o.line(service);
             if s.no_agent_in_session {
-                o.line(format!("- {}", crate::ui::pages::now::NO_AGENT));
+                o.line(format!("- {}", input.agent_session.no_agent_banner()));
             }
         }
         Err(why) => o.line(format!("- Status: not read: {}", md.text(why))),
@@ -812,7 +832,7 @@ fn source_status(
             let shown = crate::ui::pages::sensors::shown_status(id, s);
             match support::unused_gpu_library(id, &shown, inventory) {
                 Some(why) => format!("not used: {why}"),
-                None => status_cell(id, s, md),
+                None => status_cell(id, s, input.agent_session, md),
             }
         }
     }
@@ -1119,6 +1139,7 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
             files: Some(&files),
             chips: Some(&chips),
         },
+        agent_session: crate::ui::local::agent_session_now(),
     });
     let code = super::report::emit(&text, args.out.as_deref(), args.redact);
     if code == ExitCode::SUCCESS && args.out.is_some() {
@@ -1370,6 +1391,7 @@ mod tests {
             let redactor = Redactor::new(Some("Jdoe"), Some("DESKTOP-ABC123"), &[]);
             let item_count = status.sources.len() * 2 + series.len() + snapshot.items.len() + 1;
             let text = render(&HardwareInput {
+                agent_session: crate::ui::agent_session::AgentSession::Console,
                 status: Ok(&status),
                 diagnostics: Ok(&diagnostics),
                 series: Ok(series.iter().collect()),
@@ -1410,6 +1432,7 @@ mod tests {
     #[test]
     fn every_fixed_sentence_is_plain_words() {
         let none = HardwareInput {
+            agent_session: crate::ui::agent_session::AgentSession::Console,
             status: Err("why".to_owned()),
             diagnostics: Err("why".to_owned()),
             series: Err("why".to_owned()),
@@ -1451,6 +1474,7 @@ mod tests {
             .collect(),
         };
         let full = HardwareInput {
+            agent_session: crate::ui::agent_session::AgentSession::Console,
             status: Ok(&status),
             diagnostics: Err("why".to_owned()),
             series: Ok(series.iter().collect()),
@@ -1505,6 +1529,7 @@ mod tests {
             .collect(),
         };
         let text = render(&HardwareInput {
+            agent_session: crate::ui::agent_session::AgentSession::Console,
             status: Err("why".to_owned()),
             diagnostics: Err("why".to_owned()),
             series: Err("why".to_owned()),

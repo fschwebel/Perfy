@@ -1092,6 +1092,7 @@ fn cli_hardware_report(
     let redactor = perfy::cli::redact::Redactor::from_env();
     let readings = perfy::ui::report_save::window_readings(model);
     perfy::cli::hwreport::render(&perfy::cli::hwreport::HardwareInput {
+        agent_session: model.agent_session,
         status: model
             .status
             .as_ref()
@@ -1144,6 +1145,22 @@ fn copy_the_report_copies_what_the_command_writes_in_both_themes() {
             "{text}"
         );
     }
+}
+
+/// Item 576: a window in another session copies the report worded for that session, as the command does there
+/// (the text of the same renderer, with the window's session pair).
+#[test]
+fn copy_the_report_in_another_session_says_which_agent_counts() {
+    use perfy::ui::agent_session::{AgentSession, OTHER_NO_AGENT_BANNER};
+    let local = perfy::ui::local::FixedLocal::default().in_session(AgentSession::Other);
+    let facts = local.facts.clone();
+    let mut h = on_components_with(cloud_t4(), local, DARK);
+    let text = copy_the_report(&mut h);
+    assert!(
+        text.contains(&format!("\n- {OTHER_NO_AGENT_BANNER}\n")),
+        "{text}"
+    );
+    assert_eq!(text, cli_hardware_report(&h, &facts));
 }
 
 /// DEC-248: what "Copy the report" copies for a PC whose advice, inventory and processes name programs, paths and

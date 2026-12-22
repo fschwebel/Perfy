@@ -274,6 +274,7 @@ fn report(redactor: Option<&Redactor>) -> String {
         runtimes(),
     );
     render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Ok(&status),
         diagnostics: Ok(&diagnostics),
         series: Ok(series.iter().collect()),
@@ -324,6 +325,7 @@ fn a_source_switched_off_reads_off_in_the_report() {
         (diagnostics(), catalogue(), inventory(), runtimes());
     let redactor = fake_redactor();
     let text = render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Ok(&status),
         diagnostics: Ok(&diagnostics),
         series: Ok(series.iter().collect()),
@@ -343,10 +345,16 @@ fn a_source_switched_off_reads_off_in_the_report() {
 
 /// The report of `status` with this machine's other answers, redacted.
 fn report_of(status: &StatusReply) -> String {
+    report_in(status, perfy::ui::agent_session::AgentSession::Console)
+}
+
+/// [`report_of`] for a command that runs in `session` (item 576): the session is injected, never read.
+fn report_in(status: &StatusReply, session: perfy::ui::agent_session::AgentSession) -> String {
     let (diagnostics, series, inventory, runtimes) =
         (diagnostics(), catalogue(), inventory(), runtimes());
     let redactor = fake_redactor();
     render(&HardwareInput {
+        agent_session: session,
         status: Ok(status),
         diagnostics: Ok(&diagnostics),
         series: Ok(series.iter().collect()),
@@ -360,6 +368,74 @@ fn report_of(status: &StatusReply) -> String {
         redactor: Some(&redactor),
         extras: perfy::cli::hwreport::Extras::none(),
     })
+}
+
+/// The status of a session without an agent: the agent's sources report `NoAgentInSession`, as the collector does
+/// when no agent of the active console session is listed.
+fn status_without_agent() -> StatusReply {
+    let mut status = status();
+    for id in ["agent", "adlx", "adl", "kraken"] {
+        set(&mut status, id, unavailable(ReasonCode::NoAgentInSession));
+    }
+    status.no_agent_in_session = true;
+    status
+}
+
+/// The Markdown form of a fixed sentence, as the support lines are written.
+fn escaped(sentence: &str) -> String {
+    perfy_model::sanitize::markdown(sentence, 2048)
+}
+
+/// Item 576: the report of a command in the console session keeps its words: the Sources line of `NO_AGENT` and the
+/// support lines' "not running in this session".
+#[test]
+fn the_report_in_the_console_session_keeps_the_no_agent_words() {
+    use perfy::ui::agent_session::AgentSession;
+    let text = report_in(&status_without_agent(), AgentSession::Console);
+    assert!(
+        text.contains(&format!("\n- {}\n", perfy::ui::pages::now::NO_AGENT)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&escaped("The Perfy agent is not running in this session.")),
+        "{text}"
+    );
+    assert!(
+        text.contains("| unavailable: the Perfy agent is not running in this session (code 6) |"),
+        "{text}"
+    );
+    assert!(!text.contains("computer's own screen"), "{text}");
+}
+
+/// Item 576 (BC-3513's open instance): the collector counts only the agent of the active console session, so the
+/// report of a command in another session words the missing agent as the window does there, in its Sources section
+/// and in its support lines, with the window's constants.
+#[test]
+fn the_report_in_another_session_says_which_agent_counts() {
+    use perfy::ui::agent_session::{AgentSession, OTHER_NO_AGENT_BANNER, OTHER_NO_AGENT_SENTENCE};
+    let text = report_in(&status_without_agent(), AgentSession::Other);
+    assert!(
+        text.contains(&format!("\n- {OTHER_NO_AGENT_BANNER}\n")),
+        "{text}"
+    );
+    assert!(text.contains(&escaped(OTHER_NO_AGENT_SENTENCE)), "{text}");
+    assert!(
+        !text.contains("not running in this session")
+            && !text.contains("No Perfy agent in this session"),
+        "{text}"
+    );
+}
+
+/// Item 576: a failed query of the command's own session keeps the console words, as the window does.
+#[test]
+fn a_failed_session_query_keeps_the_console_words_in_the_report() {
+    use perfy::ui::agent_session::AgentSession;
+    let status = status_without_agent();
+    let unknown = AgentSession::of(Err("denied".to_owned()), Some(1));
+    assert_eq!(
+        report_in(&status, unknown),
+        report_in(&status, AgentSession::Console)
+    );
 }
 
 /// The report's summary line (its third line).
@@ -639,6 +715,7 @@ fn the_inventory_lists_hardware_families_and_counts_the_others() {
 #[test]
 fn every_part_that_is_not_read_says_so() {
     let text = render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Err("the service did not answer".to_owned()),
         diagnostics: Err("the service did not answer".to_owned()),
         series: Err("the service did not answer".to_owned()),
@@ -676,6 +753,7 @@ fn every_part_that_is_not_read_says_so() {
     }
     assert!(text.contains(NO_STATUS), "{text}");
     let empty = render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Ok(&status()),
         diagnostics: Ok(&diagnostics()),
         series: Ok(Vec::new()),
@@ -706,6 +784,7 @@ fn every_part_that_is_not_read_says_so() {
 fn without_any_status_the_report_does_not_claim_a_last_one() {
     use perfy::ui::pages::support::{DISCONNECTED, DISCONNECTED_NO_STATUS};
     let text = render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Err("the service did not answer".to_owned()),
         diagnostics: Err("the service did not answer".to_owned()),
         series: Err("the service did not answer".to_owned()),
@@ -728,6 +807,7 @@ fn without_any_status_the_report_does_not_claim_a_last_one() {
 fn without_the_series_list_no_component_is_called_partial() {
     let (status, diagnostics, inventory) = (status(), diagnostics(), inventory());
     let text = render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
         status: Ok(&status),
         diagnostics: Ok(&diagnostics),
         series: Err("the request timed out".to_owned()),

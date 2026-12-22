@@ -3038,6 +3038,15 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   the window adds; the installer's HKLM Run value starts the agent at each sign-in). The banner of Now gives the
   sign-in step too, and the "Agent start" line of the Agent card both steps; a missing `perfy-agent.exe` keeps its
   Repair advice there first, as no session can start it.
+  `perfy report` and `perfy report --hardware` word it the same way for the session the command runs in (item 576):
+  each reads the session pair once (`ui::local::agent_session_now`) and hands the choice to its renderer
+  (`ReportInput::agent_session`, `HardwareInput::agent_session`; tests inject it, so that no golden reads the PC's
+  sessions). In the console session the Sources line "No Perfy agent in this session: ..." (`pages::now::NO_AGENT`),
+  the support lines and the Sources table's "unavailable: the Perfy agent is not running in this session (code 6)"
+  stay as they are; in another session the line is the banner of Now (`AgentSession::no_agent_banner`), the support
+  lines Explain's sentence above, and the table cells "unavailable: no Perfy agent is running in the session shown on
+  the computer's own screen (code 6)" (`AgentSession::status_text`). The window's "Copy the report" and "Save the
+  report" use the window's own session. A failed query of the command's session keeps the console words.
   The session pair (`perfy_win::session::current_session`, `active_console_session`, `Local::agent_session`) is
   read at start, at each connection, at each status reply (every 5 to 6 s while connected) and in `App::start_agent`
   just before each start of the agent (buttons, start after recording is on), never per frame: a Remote Desktop

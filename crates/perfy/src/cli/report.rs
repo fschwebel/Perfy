@@ -46,6 +46,11 @@ pub struct ReportInput<'a> {
     pub redactor: Option<&'a Redactor>,
     /// The items declined in the window (DEC-208): listed under "Declined", not under "To act on".
     pub declines: &'a Declines,
+    /// The session this command runs in, as the agent is concerned (item 576): the collector counts only the agent of
+    /// the active console session, so a command in another session words a missing agent as the window does
+    /// ([`crate::ui::agent_session`]). Read once per command by [`crate::ui::local::agent_session_now`] and injected,
+    /// so that a test never reads this PC's sessions.
+    pub agent_session: crate::ui::agent_session::AgentSession,
 }
 
 struct Writer<'a> {
@@ -499,13 +504,13 @@ pub fn render(input: &ReportInput<'_>) -> String {
             let st = match (unused, crate::ui::source_names::own_words(id, &e.status)) {
                 (Some(why), _) => format!("not used: {why}"),
                 (None, Some(own)) => own.text(&|text, _| w.md(text)),
-                (None, None) => w.md(&e.status.to_string()),
+                (None, None) => w.md(&input.agent_session.status_text(&e.status)),
             };
             let n = w.md(id);
             w.line(&format!("  - {n}: {st}"));
         }
         if s.no_agent_in_session {
-            w.line(&format!("- {}", crate::ui::pages::now::NO_AGENT));
+            w.line(&format!("- {}", input.agent_session.no_agent_banner()));
         }
     } else {
         w.line("- Sources: not read");
@@ -647,6 +652,7 @@ pub fn main(args: &[String]) -> ExitCode {
         version: &perfy_model::build::version_text(),
         redactor: redactor.as_ref(),
         declines: &declines,
+        agent_session: crate::ui::local::agent_session_now(),
     });
     emit(&text, args.out.as_deref(), args.redact)
 }
