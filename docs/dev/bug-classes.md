@@ -7032,6 +7032,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-01 N4-COL-01: the shared bound starved D4 and H1-01 (fixed: D4, H1-01, then the scan; BC-2686).
 - 2026-12-06 (R476-B1, B2): `compare_cmd::complete` read a unit in one read with no interrupt in `stored_in`'s
   conversion (fixed: 4 h pieces); inventory history reads carried every blob through scan and sort (fixed).
+  - review of item 529 (529-robustness-2), fixed in 6c4403ce, 2026-12-22: the hours the cross scan added back for
+    quarantined label blocks (`workload_cmd::quarantined_label_hours`) were read past `MAX_SCAN_HOURS`, up to the 720
+    hours of the 30-day window; `left_out_hours` now counts those of a series the scan reads as unreadable without a
+    read and reads the others within the 48 hours in all, newest first (BC-3492).
 
 ### BC-976 A per-second fact counted over a workload's seconds without checking which process it describes
 
@@ -7074,6 +7078,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   Since item 528: the replay's label reads (the step rule's versions, the thinning labels, the stored references) and
   the analysed group's ticks rows. An undecodable block takes each read's own unknown path, never the absence of the
   label or of the second.
+  Since item 529: the chunks and ticks rows moved to quarantine are such blocks too (`StoreView::quarantined_blocks`,
+  taken by `advice_reads::unread_spans` and `quarantined_at`; BC-3401), and a summary written from them leaves out what
+  they decide (BC-3491).
 - **Prevention**: a cache keeps `Result` per key and every consumer has an "unknown" branch.
 - **Regression test**: `crates/perfy-collector/src/advice_cmd.rs`
   `a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate`.
@@ -7102,7 +7109,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `relabel::tests::another_groups_undecodable_process_block_changes_no_relabelled_label`,
     `timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read`. Left as decided in
     49fc753e: D4's peak holder (`recompute::proc_seconds`), which gives no holder either way, quarantined block
-    included. Fixed by item 528 (20ab652d, below) for stored chunks, open for chunks moved to quarantine (next step 529)
+    included. Fixed by item 528 (20ab652d, below) for stored chunks, open for chunks moved to quarantine (next step 528)
     (older than the item, review 513-tests-2): `InputStream::next` kept `RawRead::points` and dropped
     `RawRead::corrupt`. A sample chunk of an analysed-group series that does not decode, stored or moved to quarantine,
     therefore read as a missing series over its block, and the relabel rewrites those seconds from the other inputs.
@@ -7116,12 +7123,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `fill_slice` (the game VRAM, the AI placement), `advice_cmd::values_with` (the game list), `vram_peaks_with`,
     `ClockSeries::read_kept`, `limit_seconds` and the cool-start clock's reads. Tests: `advice_reads_tests` (item 514
     block), `timeline::tests::explain_names_a_stored_record_whose_label_block_does_not_decode_as_not_read`,
-    `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`. Open (next step 529): a
-    raw chunk moved to quarantine reads as samples without a value, with no corrupt row (BC-3401's case, for raw
-    chunks). The daily job moves the undecodable rows that its rollup, compaction and label-rollup steps meet, so a
-    block that does not decode when its day is processed reads as before item 514 from the next night on; the quarantine
-    table keeps no series to attribute the row to (review 514-correctness-1; stated in advisor.md §12.5a). The daily job
-    also writes the label rollups of a day with such a chunk from records without its values
+    `compare_cmd_tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named`. Fixed by item 529
+    (below): a raw chunk moved to quarantine read as samples without a value, with no corrupt row (BC-3401's case, for
+    raw chunks). The daily job moves the undecodable rows that its rollup, compaction and label-rollup steps meet, so a
+    block that did not decode when its day was processed read as before item 514 from the next night on; the quarantine
+    table kept no series to attribute the row to (review 514-correctness-1; stated in advisor.md §12.5a). The daily job
+    also wrote the label rollups of a day with such a chunk from records without its values
     (`label_rollup::roll_up_days_within` calls `write_day`). The other reads that keep `points` only, as listed by the
     search above: `advice_cmd::values` and its readers, the throttle seconds and Compare's means, fixed by item 530
     (below); the reads of `recompute` and the relabel, fixed by item 528 (below). Checked and left: the X3D placement,
@@ -7151,13 +7158,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `an_undecodable_sample_chunk_keeps_the_labels_of_its_block`,
     `an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled`; recompute
     `the_seconds_of_a_block_whose_samples_do_not_decode_are_left_out_once_per_block`; timeline
-    `explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read`,
+    `explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode` (renamed by item 571),
     `explain_steps_the_seconds_whose_label_version_does_not_decode`,
     `explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read`,
     `explain_rebuilds_a_reference_whose_stored_block_does_not_decode`,
     `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. Open: a chunk moved to quarantine
-    (next step 529); a slower group's undecodable block and the day-wide span of a compacted day (BC-3454), both
+    (its second part); a slower group's undecodable block and the day-wide span of a compacted day (BC-3454), both
     decisions.
+  - item 529 (059e92e7, review fixes 6c4403ce), 2026-12-22: a raw chunk moved to quarantine read as samples without a
+    value from the next night on (the open instance from item 514). Fixed in `advice_reads::unread_spans` (every reader
+    of items 514 and 530), `newest_where` and `query::render_now`; the label rollups leave its seconds out
+    (`label_rollup::write_day`, BC-3491) and the cross scan adds back the hours they left out (BC-3492). Review fix
+    6c4403ce: in the GAME seconds, such a block (and a block that does not decode in place) made the whole 30-day window
+    a read error for as long as its quarantine row stayed. It now leaves out only its UTC day, named in the Inputs
+    paragraph (`GameFold::leave_out`, `DisplaysRead::days_left_out`; BC-3494). The recompute stays open (item 528's
+    second part). A row moved before schema v3 keeps no series and still reads as samples without a value.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -7702,6 +7717,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (stored fields: their ranges are the store's, checked on 1 073 065 stored records; limits: ten times the highest
     setting found). Tests: `perfy-model` `a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped`;
     `perfy-broker` `a_field_not_stored_out_of_its_range_on_every_record_keeps_the_readings_for_hours`.
+  - item 548 (21420c2c), 2026-12-22, checked: the raw-tier gaps on each side of a lone tick now reach
+    `handlers::merge_gaps` apart (BC-3499); above `MAX_GAPS` it joins them first, as it joins the parts of one gap, so
+    the lone tick lies inside the joined gap there, as the rule's short stretches of data do (comment updated, code
+    unchanged).
 
 ### BC-1055 A capped list read as complete by the page and by another page
 
@@ -18595,6 +18614,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     cursor's last id is an `Option` and a table not started is read without a bound; the saved positions keep their
     values, `i64::MIN` a table not started and `i64::MAX` a table done; a row numbered `i64::MIN` scanned last is
     saved as the table's start, so a restart reads that one row again and writes nothing).
+  - item 541 (9ef9ac2e), 2026-12-22: `Writer::replay_stage`, whose keyset paging reads each next stage row with `WHERE
+    id > ?1`, reads its first row with a statement without a bound, so a stage row numbered `i64::MIN` is replayed
+    (prevented; `writer::full_tests::a_stage_row_numbered_i64_min_is_replayed_first` fails with `id > i64::MIN` as the
+    first bound).
 
 ### BC-3321 A computation that reads every series of a family, though it counts some of them
 
@@ -18860,13 +18883,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - the copy into quarantine, `quarantine::move_row` (BC-3425).
     - Not affected: `stats.rs` reads lengths only (its blob read is in a test); the stage reads of `seal.rs` are in
       tests.
-  - Open (TM-91 residual, item 518): the stage rows (`Writer::resume`, which holds every stage blob at once,
-    `reader::open_block_from_stage`, `shared_open::extend`, the migration) and the process blocks
-    (`proc_query::for_each_sealed` with `proc_jobs::aggregate_day`, `format_stats`, the migration) are read whole. The
-    stage encoder's limits allow more than 10^9 bytes, and a process block reaches about 0.41 GB at version 3. Also a
-    TM-91 residual, though not this class: the caps bound each blob, not a read; `read_sealed` and
-    `label_rollup::sealed_rows` hold every capped blob of their range at once (about 115 MB for a day of 4 h blocks of
-    one series, about 0.95 GB for a day's label rows).
+  - Open (TM-91 residual, item 518): the stage rows (`Writer::resume`, `reader::open_block_from_stage`,
+    `shared_open::extend`, the migration) and the process blocks (`proc_query::for_each_sealed` with
+    `proc_jobs::aggregate_day`, `format_stats`, the migration) are read whole. The stage encoder's limits allow more
+    than 10^9 bytes, and a process block reaches about 0.41 GB at version 3; a cap needs a byte bound in their formats
+    (item 518's option (c), a decision). Since item 541 (9ef9ac2e) the writer's start reads the stage rows one at a time
+    and holds the largest instead of their sum (BC-3493). The other TM-91 residual, the caps bounding each blob and not
+    a read, is BC-3496, fixed by item 543 (0b44f3a8, 4f8dccbb).
 
 ### BC-3328 Two ranges of a request checked one by one while a read spans the gap between them
 
@@ -19670,12 +19693,19 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   a note.
 - **Search**: `rg -n "read_procs\(|for_each_sealed\(|proc_blocks\(" crates/perfy-collector/src`. For each reader, check
   whether a `quarantine` row of origin `proc_block` in its range (`ts` = the block start) is told apart from a span that
-  never had process rows. A raw chunk (of a sample or label series) moved to quarantine is BC-977's open instance
-  (next step 529).
+  never had process rows. Raw rows moved to quarantine (the chunks of a sample or label series, the ticks rows of a
+  group), since item 529: `rg -n "read_series\(|read_series_kept\(|\.latest\(" crates/perfy-collector/src`; each read of
+  a raw series takes the spans of the series' quarantined chunks and its group's quarantined ticks rows as unknown
+  (`advice_reads::read_known`, `unread_spans`), and each read of its newest sample checks
+  `advice_reads::quarantined_at`; the recompute's reads do not yet (item 528's second part). A raw row moved before
+  schema v3 keeps no series and is not found.
 - **Prevention**: a reader of process rows gets its blocks through `recompute::undecodable_blocks`, which returns the
-  stored blocks that do not decode and the quarantined ones (`quarantine::rows_in`, `StoreView::quarantined`). The
-  quarantine table keeps no group: a quarantined block at a start where the analysed group has a stored block is another
-  group's; one at any other start counts as the analysed group's, since process rows come from the 1 s group only.
+  stored blocks that do not decode and the quarantined ones (`quarantine::rows_in`, `StoreView::quarantined`). A
+  `proc_block` row in quarantine keeps no group (schema v3 fills `sample_group` for raw rows only): a quarantined block
+  at a start where the analysed group has a stored block is another group's; one at any other start counts as the
+  analysed group's, since process rows come from the 1 s group only. A reader of a raw series adds the spans of the
+  series' quarantined chunks and its group's quarantined ticks rows, each over its block as it was at the move
+  (`advice_reads::unread_spans` over `StoreView::quarantined_blocks`; item 529, BC-3490).
 - **Regression test**: perfy-collector
   `relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job`,
   `timeline::tests::explain_names_the_seconds_of_a_quarantined_process_block_as_not_read`,
@@ -19687,6 +19717,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `an_undecodable_process_block_leaves_the_game_list_unread` and
     `another_groups_undecodable_block_leaves_the_hours_readable` now cover the quarantine. Checked, not instances: D4's
     peak holder (no holder either way); `query top`, which counts the "tick(s) with process data" it read.
+  - item 529 (059e92e7, 6c4403ce), 2026-12-22: a raw chunk or ticks row moved to quarantine (by the daily job's rollup,
+    compaction or label-rollup step, or an upgrade's blob rewrite) read as samples without a value, or as seconds
+    without a tick, in every reader of a raw series, and the quarantine table kept no group or series to attribute it
+    to. Fixed: schema v3 keeps the row's group, series and block end (`quarantine::move_row`, BC-3490);
+    `advice_reads::unread_spans` and `quarantined_at` take its block as unknown; the label rollups leave its seconds out
+    (BC-3491). Open: the recompute (item 528's second part); rows moved before schema v3.
 
 ### BC-3402 A skipped element passed over the step that drains the state carried to it
 
@@ -19791,6 +19827,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     cause leaves out only off-grid seconds without stored rows, and for label.confidence only IDLE ones (BC-3455's
     tests). Checked, still feeding the labels: `cpu.pl1.time` (CPU_ALL coverage), net errors (coverage), the session
     display index and rate, `frame.dropped`.
+  - review of item 529 (529-correctness-1), fixed in 6c4403ce, 2026-12-22, in a stored summary:
+    `label_rollup::write_day` left out the whole second for an unknown block of any label input, `label.confidence` and
+    `label.version` included, which feed only their own field, so their blocks dropped the tags and roles of their
+    seconds from the rollups (fixed: `label_rollup::leaves_seconds_out`; BC-3491).
 
 ### BC-3405 A differential test that passes when both sides return the same error
 
@@ -20257,14 +20297,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     series; from 300 s after the last game, Explain named it on every second while the capture ran without a target,
     against the documented rule (fixed: `InputStream::open` notes the series stored outside its range,
     `Layout::note_stored_outside`).
-  - item 547 (35a67270), 2026-12-21: `Layout::new` marked AMD's GPU library present by field whatever the provider, so
+  - item 547 (35a67270), 2026-12-22: `Layout::new` marked AMD's GPU library present by field whatever the provider, so
     the NVML series of an NVIDIA GPU hid an AMD GPU's library without series, and an AMD GPU whose ADLX declared none of
     those fields had it listed while it read (fixed: each source counts present from its own series, BC-3465;
     `Layout::has` is gone).
-  - Open (next step 567; found by item 547's class search): a source's series count present for the
-    whole recomputed range when their stored span meets it, [t - 300 s, t + 80 s), even with no sample up to the
-    explained second: ADLX refused for hours and then allowed again, or the agent signed out and back in, leaves the
-    seconds of the gap without the source's line once the source is back.
+  - item 567 (9547b718), 2026-12-22 (found by item 547's class search): a source's series counted present for the whole
+    recomputed range when their stored span met it, [t - 300 s, t + 80 s), even with no sample up to the explained
+    second, so ADLX refused for hours and then allowed again left the seconds of the gap without its line once it was
+    back (fixed: `Seen::present`, a sample with a value or a flag over the 300 s up to the second; BC-3470).
   - Checked and left:
     - D14's power limits: `advice_cpu::power_limits`; `PowerLimitSummary::has_data` needs a value.
     - The SoC voltage fold: `advice_cmd::soc_voltage` folds usable values.
@@ -21081,13 +21121,20 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Prevention**: a rule that leaves out a block states its unit for both layouts, and a test on the compacted layout
   pins it.
 - **Regression test**: perfy-collector
-  `timeline::tests::a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day`. It pins today's
-  day-wide span, which a decision may change.
+  `timeline::tests::a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_series_that_decode` and
+  `relabel::tests::an_undecodable_sample_chunk_of_a_compacted_day_keeps_the_labels_of_the_day` (item 571; the first
+  replaces `a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day`, which pinned the day-wide
+  span in Explain).
 - **Instances**:
-  - item 528 (20ab652d), 2026-12-22: `recompute::InputStream::sample_blocks`. Stated in analytics.md §11.3, open as a
-    decision: whether such a second is explained from the series that decode, with the unread series named. Not checked:
-    `advice_reads::unread_spans` (item 514, also `block_end`); advisor.md §12.5a states a damaged processed day as read
-    unknown.
+  - item 528 (20ab652d), 2026-12-22: `recompute::InputStream::sample_blocks`. Stated in analytics.md §11.3, left as a
+    decision: whether such a second is explained from the series that decode, with the unread series named (done for
+    Explain by item 571, below). Not checked: `advice_reads::unread_spans` (item 514, also `block_end`); advisor.md
+    §12.5a states a damaged processed day as read unknown.
+  - item 571 (2bd36ce4, dc00a76d), 2026-12-22: Explain reads such a block's seconds from the series that decode
+    (`InputStream::read_from_what_decodes`), and the relabel keeps the day. The explained-without line and the window's
+    note name no writer of the stored label (571-tests-1: the relabel writes labels too). Checked and left:
+    `advice_reads::unread_spans` (Advice's own rule, advisor.md §12.5a). Open (next step 571, its second part): a slower
+    group's undecodable block still reads as that series missing for the seconds that use its samples.
 
 ### BC-3455 A rule of several conditions tested only on cases that meet them all
 
@@ -21168,15 +21215,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted` (a refused row at 06:00,
   after both replays' last second at 04:23: each block named 2 rows with that row's reason without the bound),
   `recompute::facts_tests::a_replay_names_only_the_rows_left_out_before_the_last_second_it_stepped`; perfy-store
-  `inventory::tests::a_history_read_gives_each_row_it_left_out_and_the_first_row_it_did_not_read`.
+  `inventory::tests::a_history_read_gives_each_row_it_left_out_and_the_first_row_it_did_not_read`. Item 564:
+  perfy-collector `timeline::tests::explain_names_no_inventory_snapshot_taken_after_its_trace_settled` (fails without
+  the bound), `explain_names_an_inventory_snapshot_taken_before_the_second`,
+  `explain_names_an_inventory_snapshot_taken_before_its_trace_settled` (fails with the bound at the explained second),
+  `explain_of_the_last_stored_second_names_only_the_inventory_snapshots_taken_before_it` (the engine's flush; fails
+  without the bound) and
+  `explain_of_a_second_before_a_gap_names_only_the_inventory_snapshots_taken_before_its_trace_settled` (fails without
+  the bound and with the bound at the explained second).
 - **Instances**:
   - review of item 517 (be61161e), 2026-12-21: the relabel's read of the facts (`relabel::plan_block_with`; fixed before
     the commit).
-  - Open (next step 564; checked and left by item 517's review): Explain's note names the rows left out
-    over its recomputed range, which ends 80 s after the explained second (`LOOKAHEAD` + 1 + `RUN_END_SECONDS` + 1),
-    while the explained second's trace is settled 2 s after it when the seconds after it are consecutive: a row taken in
-    between is named although it changed nothing in that trace (the note speaks of the recomputed range). Bounding it
-    needs the second whose push settled the trace, inside `recompute::Stored::explain`.
+  - item 564 (cbc6f6b6, 08ff6f1d), 2026-12-22 (found by item 517's review): Explain's note named the rows left out over
+    its recomputed range, which ends 80 s after the explained second (`LOOKAHEAD` + 1 + `RUN_END_SECONDS` + 1), while
+    the explained second's trace is settled 2 s after it when the seconds after it are consecutive. Fixed:
+    `recompute::Stored::explain` bounds the note by the second whose push settled the trace, or at the end of the stored
+    seconds the last one before the engine's flush, through `FactsLeftOut::stepped_until`; the flush and gap paths got
+    their tests after the review (564-tests-1). A row taken in a gap after the second is still named, although its facts
+    would apply only after the old classifier settled the second: conservative, stated in analytics.md §12.
   - Checked, not affected: Compare (`compare_cmd::reached_read`) takes any row left out of its units' range as "cannot
     tell", and the Advice displays (`workload_cmd::ListedMonitors`) read the window they resolve.
 
@@ -21196,6 +21252,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   together|take turns|peaks" docs/design docs/security docs/dev/overhead.md`); then, for each side, what it keeps
   allocated across a yield point (`pace(`, `rest(`, `release(`, the waits of `read_turns`): its engine, kept decoded
   blocks (`keep_blocks`), slices, caches.
+  Since item 562: the texts that compare a measured figure with DEC-81's per-process budget (`rg -n "DEC-81" docs/design
+  docs/security docs/dev/overhead.md`): whether the figure is the process's peak or one component's increment, and
+  whether the component can run beside another workload without a read turn (Explain).
 - **Prevention**: a text that rules out a sum names what each side keeps between its turns, with its bound and its
   source (TM-93's N3R-F20 residual, analytics.md §14); a bound measured for one component is compared with that
   component's documented figure, not with the process's budget.
@@ -21211,6 +21270,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the N3R-F20 residual (2026-10-16) did not list; with the 7-day evaluation's 67.4 MiB, about 93 MiB (estimated),
     2 MiB below the budget before the per-slice state (documented in TM-93 and §14 by item 517; the sum is not measured:
     open, next step 563).
+  - review of item 562 (562-tests-1), 2026-12-22: TM-91 and analytics.md §12 compared Explain's facts increment (53.7 to
+    54.1 MB, slow test over a 20 s range) with DEC-81's budget for the whole process ("under DEC-81's 100 MB"). Explain
+    takes no read turn and one may run per caller, so beside the 7-day evaluation it reaches about 119 MiB (estimated by
+    adding measured figures). Fixed in 7038f44e: the figure is stated as an increment, and the residual is kept open in
+    TM-91 (item 562, open).
 
 ### BC-3459 A text that sends its reader to a page names the thing from its own list, not as that page shows it
 
@@ -21416,7 +21480,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `no_series_of_another_source_counts_a_source_present`. All four fail on the base. Mutants (each restored after) that
   read ADLX's presence from NVML's series, drop ADL from the condition, or never list the library are killed.
 - **Instances**:
-  - item 547 (35a67270), 2026-12-21: `Layout::new`'s inserts for AMD's GPU library and its ADL (fixed: `Source::Adlx`,
+  - item 547 (35a67270), 2026-12-22: `Layout::new`'s inserts for AMD's GPU library and its ADL (fixed: `Source::Adlx`,
     `Source::Adl` in `Layout::sources`).
   - The same function's inserts for the agent (session fields) and PresentMon (frame fields), and
     `note_stored_outside`'s frame check, gave the same result as a source check (only the agent writes `session.*`, only
@@ -21427,3 +21491,380 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
       value was read for a GPU or the CPU, whatever its source, not whether a source is present.
     - The mapper's NVMe disk set is keyed by source. Its Wi-Fi interface set is keyed by metric, which is a fact about
       the device, not a source's presence.
+
+### BC-3470 A source counted present at a second from a series bound for a whole range, samples there or not
+
+- **Class**: a per-second presence decision reads whether the source's series are bound for the range being replayed
+  (their stored span meets it), not whether they had a sample up to that second. The replayed range runs beyond the
+  second, so a source that comes back after a gap counts present at the seconds of the gap. The answer then depends on
+  when the question is asked.
+- **Seen in**: item 547's class search (BC-3419's open instance), 2026-12-22.
+  `perfy_analyze::mapper::Mapper::unavailable` read `Layout::sources`, and `perfy-collector`
+  `recompute::InputStream::open` binds every series whose stored span meets [t - 300 s, t + 80 s). So when ADLX was
+  refused for hours and then allowed again, Explain asked after the return gave no AMD GPU (ADLX) line for a second
+  inside the gap, while the same second explained during the gap named it.
+- **Search**: `rg -n "layout\.sources|\.reads\(|bound\(|last_ts|first_ts" crates/perfy-analyze/src
+  crates/perfy-collector/src --glob '!*tests*'`. For each hit, check whether it states that a source is present at one
+  second while the set it reads was built for a longer range. If so, it must read the source's samples up to that second
+  instead.
+- **Prevention**: a source listed without series has series at second t only through `Seen::present(t)`: a sample with a
+  value or a flag in [t - 300 s, t], or a sample there that does not decode. PresentMon keeps its store-wide rule on
+  purpose, because its provider writes nothing while its capture has no frame target. A slower group's sample with no
+  value and no flag is not a sample.
+- **Regression test**: default tier.
+  - perfy-analyze `mapper::tests::a_source_back_after_a_gap_is_named_for_a_second_inside_the_gap`,
+    `amd_gpu_library_back_after_a_gap_is_named_for_a_second_inside_the_gap` and
+    `a_sample_counts_for_presence_from_300_s_before_the_second_up_to_it` all fail on the base.
+  - perfy-collector `timeline::tests::explain_names_amd_gpu_library_for_a_second_of_a_gap_after_its_return` fails on the
+    base.
+  - Guard tests killing four mutants: `a_source_with_only_flagged_samples_in_the_window_has_series`,
+    `presentmon_without_a_sample_in_the_window_is_not_named`,
+    `a_source_whose_samples_in_the_window_were_not_read_is_not_named_as_without_series`,
+    `a_slow_period_without_a_sample_gives_its_source_no_series`.
+- **Instances**:
+  - item 567 (9547b718), 2026-12-22: `Mapper::unavailable` (fixed). The broker-series check that picks the limit
+    sources' wording follows the same rule.
+  - Checked and left: `workload_cmd::gpu_power_limit_read`, `cpu_temperature_read` and `advice_cmd`'s newest-reading
+    check compare `last_ts` with a window that ends at the newest stored data.
+  - Open (next step 528, its second part, which needs the group and series that next step 529 keeps in the quarantine
+    rows; review 567-correctness-1): a sample chunk moved to quarantine reads as no sample and leaves no unread note, so
+    a source whose every series over the window lost its chunks to quarantine is named as without series, with a reason
+    the stored data does not show. Fix: `InputStream` calls `Mapper::note_unread` for the quarantined sample chunks of
+    the series it reads.
+
+### BC-3471 A missing-source line worded for a wider span than the rule that names the source
+
+- **Class**: the words of a reason ("no reading of it is stored for this range") describe a wider span than the rule
+  that produces it (the 300 s up to the second). When the rule narrows, the words still claim the wider span, which the
+  stored data then contradicts.
+- **Seen in**: item 567's review (567-tests-1), 2026-12-22. `perfy_analyze::explain::missing_text` worded
+  `Missing::NotStored` "for this range" after 9547b718 counted presence over [t - 300 s, t] only. ADLX allowed again
+  40 s after the second was named "no reading of it is stored for this range" while its samples were in the recomputed
+  range [t - 300 s, t + 80 s).
+- **Search**: `rg -n "for this range|in this range|for the range" crates/perfy-analyze/src crates/perfy-collector/src
+  crates/perfy/src`. For each hit, check that the span the text names is the one the deciding rule reads.
+- **Prevention**: a reason's words name the rule's own window, built from its constant (`mapper::SOURCE_WINDOW_US`): "no
+  reading of it is stored for the last 300 s".
+- **Regression test**: default tier. perfy-collector
+  `timeline::tests::explain_words_amd_gpu_library_by_the_300_s_up_to_the_second_when_it_returns_after_it` fails on
+  9547b718.
+- **Instances**:
+  - item 567 (edabcf1d), 2026-12-22: `explain::missing_text` (fixed). PresentMon's store-wide case takes the same words,
+    which stay true for it.
+
+### BC-3476 A large value cloned into its consumer where a move would do, so a request holds two copies
+
+- **Class**: a large value that a request already holds is cloned into the component that consumes it, where a move
+  would do. The request then holds two copies until it ends.
+- **Seen in**: item 517's review (TM-91 residual), 2026-12-21, fixed by item 562 (a7d48a2e) on 2026-12-22:
+  `recompute::Stored::engine` built Explain's label engine with a clone of the facts and snapshots that `Stored` keeps.
+  At the caps of `MachineFacts::from_items` (1 001 snapshots) that was 107.7 to 107.9 MB measured, against 53.7 to
+  54.1 MB with one copy.
+- **Search**: `.clone()` of facts, snapshots, layouts or decoded blocks passed to an engine, a classifier or a builder
+  in perfy-collector and perfy-analyze (`rg -n "facts\.clone\(\)|snapshots\.clone\(\)|layout\.clone\(\)"
+  crates/perfy-collector/src crates/perfy-analyze/src`). For each, check whether the caller reads the value afterwards.
+- **Prevention**: `Stored::explain` moves the facts and snapshots into the engine (`engine_taking_facts`). It explains
+  once: a second call returns `None` rather than explaining from empty facts. A cloning `explain_kept` exists for tests
+  only.
+- **Regression test**: perfy-collector
+  `recompute::tests::explain_gives_the_same_trace_with_the_facts_moved_as_with_a_copy`,
+  `a_stored_range_explains_once_and_keeps_its_other_fields`. Slow tier:
+  `recompute::facts_tests::slow_explain_over_the_facts_of_1001_snapshots_at_the_caps_holds_one_copy` (bound 75 MB;
+  107.7 MB with the clone).
+- **Instances**:
+  - item 562 (a7d48a2e), 2026-12-22: `Stored::engine` (fixed).
+  - Checked and left: analytics.rs `pending_facts` and the rebind clones (online path, bounded by `PENDING_FACTS_MAX`,
+    one snapshot each); compare_cmd.rs `Names::from_facts` (one latest snapshot, at most 54 KB); relabel.rs already
+    moves its facts.
+  - review of item 562 (562-tests-1): the documents first compared the one-copy figure with the process budget. Recorded
+    under BC-3458.
+
+### BC-3482 One cause worded two ways in one Explain trace, from flags on one source and a derived state on another
+
+- **Class**: one cause is stored as flags on one source's samples and as a derived "unavailable" state on another
+  source's line. Two code paths word it, so one Explain trace names the same cause two ways.
+- **Seen in**: live window audit, 2026-12-22, on a console host without an agent. The agent's line read "no usable
+  reading in the last 300 s: it was not available or reported errors". Beside it, the AMD GPU (ADLX) line read "no Perfy
+  agent was running in the session shown on the computer's own screen".
+- **Search**: the other sources whose SOURCE_ERROR-only flags mean one known cause, compared with the reason a derived
+  line gives for the same cause (`rg -n "Missing::NoReading\(|Missing::Unavailable\(" crates/perfy-analyze/src --glob
+  '!*tests*'`).
+- **Prevention**: the cause is worded once, through `Missing::Unavailable(NoAgentInSession)`, for the agent's own line
+  too (`mapper::no_reading`). SOURCE_ERROR with STALE or IMPLAUSIBLE keeps the flags' words. The mapper's module
+  documentation and analytics.md §12 state the exception (7434a1ff, review 569-tests-1).
+- **Regression test**: default tier. perfy-analyze
+  `mapper::tests::an_agent_with_only_error_samples_is_worded_as_not_running` (fails without the fix),
+  `an_agent_that_ran_keeps_the_words_of_its_flags`. perfy-collector
+  `timeline::tests::explain_names_amd_gpu_library_for_the_agent_that_was_not_running` (fails without the fix),
+  `explain_keeps_the_flags_words_for_an_agent_that_ran_and_sent_nothing`.
+- **Instances**:
+  - item 569 (2e88f138), 2026-12-22: the agent's own line (fixed).
+  - Checked and left: AMD's GPU library is named as "no Perfy agent was running" whenever the agent has no usable value
+    over the 300 s, including an agent whose reports were all STALE (item 546's rule). The Ryzen Master SDK and PawnIO
+    stay worded from their flags, because the stored data cannot tell a stopped broker from one running without the
+    source.
+
+### BC-3490 A span recorded by its start alone, whose end a later rewrite changes
+
+- **Class**: a moved-aside row keeps only where its data starts. A reader finds the end later from the rows still stored
+  around it. A rewrite in between, such as a compaction merging blocks, moves that end, so the span the reader computes
+  covers data that was never lost.
+- **Seen in**: item 529 (059e92e7), 2026-12-22, design. After the day's compaction, `relabel::block_end(G1, 04:00)`
+  gives the next day's start instead of 08:00
+  (`quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`).
+- **Search**: `rg -n "block_end\(|quarantined\(|rows_in\(" crates --glob '!*tests*'`. For each, check whether the end is
+  derived at read time for a row that is no longer stored.
+- **Prevention**: `quarantine::move_row` stores `block_end`, read inside the move's transaction while the row is still
+  stored.
+- **Regression test**: perfy-store `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`.
+- **Instances**:
+  - item 529 (059e92e7), 2026-12-22: the quarantine rows of raw chunks and ticks rows (`quarantine::move_row`). The
+    column was added before any reader used it (prevented).
+  - Checked and left: `recompute::undecodable_blocks` (process blocks, which are not compacted); `unread_spans` for
+    stored corrupt rows (their own block is still there); `quarantine::raw_rows_in` and
+    `workload_cmd::quarantined_label_hours` (6c4403ce) read the stored end.
+
+### BC-3491 Derived data written from records with an unknown input as if the input were absent
+
+- **Class**: a job writes a summary that is kept forever from per-second records in which one input's block did not
+  read. It counts those seconds as seconds without that input, so readers take an unknown for an absence. The opposite
+  slip is also possible: leaving a whole record out for an input that decides none of the summary's counts. That loses
+  the record's known fields, and the readers that choose ranges from the summary lose those ranges as well (BC-3404's
+  second half, in a stored summary).
+- **Seen in**: item 529 (059e92e7), 2026-12-22. `label_rollup::write_day` wrote the seconds of a `label.tags` block that
+  did not decode (or was in quarantine) as seconds without a tag: 7,130 s with 0 thermal-limit seconds, against 1,467 on
+  the intact store. Review 529-correctness-1 (6c4403ce): the first fix left the seconds out for every input. A
+  `label.confidence` block then dropped the block's tags and roles from the rollups, and the cross scan dropped 2 of its
+  22 hours with nothing to name them.
+- **Search**: `rg -n "fn (write_day|live_day|kept_day|roll_up_series|aggregate_day)|store_day|store_series_day"
+  crates/perfy-store/src`. For each writer, check what it does with `corrupt` and with quarantined rows of its inputs,
+  and whether each input decides the fields it would leave out.
+- **Prevention**: `write_day` leaves out the seconds of `unread_blocks` (in-place corrupt rows, plus `quarantined_spans`
+  from `quarantine::raw_rows_in`) through `Records::leave_out`, only for inputs that place a second
+  (`Field::places_seconds`, `label_rollup::leaves_seconds_out`: state, workload, tags, roles). A confidence or version
+  block leaves only its value out. The rollups computed before the job (`live_day`, `kept_day`) leave out the
+  quarantined rows' seconds the same way.
+- **Regression test**: perfy-store
+  `label_rollup::tests::a_tags_chunk_already_in_quarantine_leaves_its_block_out_of_the_days_rollups`,
+  `a_confidence_or_version_chunk_in_quarantine_leaves_only_its_value_out`; perfy-collector
+  `advice_reads_tests::a_label_chunk_the_daily_job_moved_to_quarantine_is_unread_and_left_out_of_the_rollups`,
+  `label_chunks_the_scan_does_not_read_moved_by_the_daily_job_leave_the_cross_scan_as_intact`.
+- **Instances**:
+  - item 529 (059e92e7), 2026-12-22: `write_day` (fixed). Review fix 6c4403ce: limited to the inputs that place a
+    second. `live_day` and `kept_day` now leave out the quarantined rows too (fixed).
+  - Checked and left: the numeric rollups (`roll_up_series`) count valid samples, so a missing block is a gap, not
+    zeros; the relabel's `write_day_if_whole` already refuses such days.
+  - Open (next step 573): `proc_jobs::aggregate_day` writes `proc_day` from the readable blocks only. An
+    image whose rows were in an undecodable process block is undercounted, or missing, for that day, with nothing to say
+    so.
+  - Open: a label block that does not decode in place on a day still after the mark keeps its seconds, without the
+    input, in the rollups computed before the job, until the job moves it (reported in `LabelRead::corrupt`; the
+    item 514 behaviour).
+
+### BC-3492 A selection read from derived data loses what that data left out
+
+- **Class**: a reader picks the ranges to read in detail from a summary. Once the summary leaves out unknown data, the
+  reader no longer picks those ranges, so it never reads them or names them as unreadable. A repair that adds the
+  left-out ranges back can go wrong three ways: it takes only some of the sources the summary left out; it adds ranges
+  the summary still holds (counting them twice or as unreadable); or it reads the added ranges outside the reader's own
+  bound.
+- **Seen in**: item 529 (059e92e7), 2026-12-22, found by the daily-job test. `workload_cmd::scan_hours` takes the cross
+  scan's hours from the label rollups. After `write_day` left the block's seconds out, the scan read 0 unreadable hours
+  with no error. Review 529-correctness-2 and 529-robustness-2 (6c4403ce): `quarantined_label_hours` covered only the
+  label series the scan reads. It also added hours the rollups still held (a block moved after the rollups were
+  written), checked against the truncated hour list (an hour ranked past 48 was counted twice), and read every added
+  hour with no bound.
+- **Search**: `rg -n "label_rollups\(|scan_hours\(|quarantined_label_hours\(" crates/perfy-collector/src`. For each,
+  check whether the range it reads is chosen from the rollups, and whether ranges added back follow the same rule and
+  bound as the summary.
+- **Prevention**: `quarantined_label_hours` takes the quarantined blocks of every series that
+  `label_rollup::leaves_seconds_out` names, and only the hours whose part of the block holds no second in the rollups.
+  `left_out_hours` skips every ranked hour (the full set), counts the hours of series the scan reads as unknown without
+  a read, and reads the others within `MAX_SCAN_HOURS` in total, newest first, the rest as unknown (BC-975).
+- **Regression test**: perfy-collector
+  `advice_reads_tests::a_label_chunk_the_daily_job_moved_to_quarantine_is_unread_and_left_out_of_the_rollups`,
+  `label_chunks_the_scan_does_not_read_moved_by_the_daily_job_leave_the_cross_scan_as_intact`,
+  `a_label_chunk_moved_after_its_days_rollups_adds_no_hour_to_the_cross_scan`;
+  `workload_cmd::tests::the_hours_left_out_of_the_rollups_are_read_within_the_scans_bound`,
+  `an_hour_left_out_that_the_scan_ranked_beyond_its_bound_is_counted_once`.
+- **Instances**:
+  - item 529 (059e92e7), 2026-12-22: `scan_hours` (fixed). Review fix 6c4403ce: the three repair slips above (fixed).
+  - Checked and left: `unread_buckets`, telemetry_read's DayAggregates, timeline.rs and timeline_wire.rs per-minute
+    views. These show totals or buckets and choose no raw read.
+  - Open (next step 531): the per-minute timeline (CLI and pipe) shows a stored day's left-out seconds as a gap with no
+    note.
+
+### BC-3493 A read that collects every row of a table with uncapped blobs before it processes them
+
+- **Class**: a read collects all the rows of a table whose blobs have no size cap into one vector before it processes
+  them, so the memory held is the sum of the rows. The uncapped case of BC-3496.
+- **Seen in**: item 518's review, 2026-12-21 (TM-91 residual): `Writer::resume` collected `SELECT id, t0, data FROM
+  stage ORDER BY id` into one vector before it replayed the rows; the stage rows have no size cap, so a damaged or
+  tampered stage table made the writer's start hold the sum of its rows.
+- **Search**: `rg -n "collect::<Result" crates/perfy-store/src`, and the stage and process-block reads.
+- **Prevention**: read row by row with keyset paging (`WHERE id > ?1 ORDER BY id LIMIT 1`, after a first statement with
+  no bound so that a row numbered i64::MIN is read, BC-3320). Measure with `writer::held` in tests; testing.md section 6
+  states that this counts only declared bytes.
+- **Regression test**: default tier, perfy-store `writer::full_tests::the_start_holds_one_stage_blob_at_a_time`
+  (4,194,440 bytes before, 1,048,576 after) and `a_stage_row_numbered_i64_min_is_replayed_first`.
+- **Instances**:
+  - item 541 (9ef9ac2e), 2026-12-22, fixed: `Writer::resume` (`Writer::replay_stage`).
+  - Checked and left: the stage reads in reader.rs and shared_open.rs already stream one row at a time. The
+    process-block reads, the format statistics and the blob rewrite remain TM-91 residuals (BC-3327).
+
+### BC-3494 One unknown part that makes a whole optional window a read error, for as long as the part stays
+
+- **Class**: an optional read over a window of days turns the first unknown part it meets (a block that does not decode,
+  or one moved to quarantine) into a read error of the whole read, so the days it could read are lost with it. The error
+  lasts as long as the part stays in the window: a stored block that does not decode is moved by the next night's job,
+  but a quarantine row stays as long as the history, so one 4 h block can remove a month of results (AGENTS.md
+  section 15: one failure, one source). A form of BC-2509 over time instead of sources.
+- **Seen in**: review of item 529 (529-robustness-1), 2026-12-22. Once 059e92e7 read a quarantined block as unknown
+  (`DaySeries::unread` no longer returned early), `GameFold::read_day` turned the first such span of a `label.workload`
+  block, or of a block of the state, tags, headroom, refresh rate, display index or power source that holds a GAME
+  second, into an error, and `headroom_and_game_seconds` set the GAME seconds of the whole 30-day window to that error:
+  the GAME seconds of the other days and the advice built on them were lost for up to 30 days. Item 514 had accepted the
+  rule for a block that does not decode in place, which the next night's job moved away.
+- **Search**: `rg -n "Err\(u\.cause|\.unread\(" crates/perfy-collector/src --glob '!*tests*'` and the optional reads
+  over several days or units whose unknown path returns an error. For each, check what an unknown part of one unit does
+  to the others, and how long such a part can stay (a quarantine row stays as long as the history).
+- **Prevention**: an unknown part leaves out only its unit (for the GAME seconds, its UTC day), which the Inputs
+  paragraph counts and names (`GameFold::leave_out`, `DisplaysRead::days_left_out`, `left_out_cause`); a read error of
+  the read itself still fails it.
+- **Regression test**: perfy-collector
+  `advice_reads_tests::a_quarantined_workload_block_leaves_the_other_days_game_seconds_as_intact`,
+  `the_game_seconds_leave_out_the_day_of_a_quarantined_chunk`,
+  `a_block_that_does_not_decode_leaves_its_day_out_of_the_game_seconds_and_its_seconds_out_of_the_headroom`,
+  `a_power_block_that_does_not_decode_within_the_hold_before_a_game_second_leaves_the_day_out`; the Inputs-lines test
+  checks the new line.
+- **Instances**:
+  - review of item 529 (6c4403ce), 2026-12-22: the GAME seconds (`workload_cmd::GameFold::read_day`,
+    `headroom_and_game_seconds`), fixed: the day of such a block, in place or quarantined, is left out and named. This
+    also changes item 514's rule for a block that does not decode in place, so that a moved block and a block in place
+    read alike.
+  - Fixed before, same pattern: the cool-start clock, which failed whole on one block around one run's start for as long
+    as the run stayed among the runs it learns from (item 514's review, BC-2509); D6, whose verdict an undecodable block
+    before its 30 days withheld for as long as the block was kept (item 530's review, BC-3404).
+  - Open, found by this entry's search (read in the code, not run): D4's labels of the high-commit seconds
+    (`advice_cmd::memory_with`, item 530) take a `label.workload` block that holds a high second as a read error of the
+    labels of the whole window; since item 529 a quarantined block does so for as long as it stays in D4's window.
+
+### BC-3496 A read that holds every row of its range before it decodes them
+
+- **Class**: a read of stored blobs collects the rows of its whole range (a day of blocks, every input of a rollup) into
+  memory, then decodes them. Each blob's size cap bounds one row, but the read holds their sum. In a damaged or tampered
+  store with rows at or near their caps, the read goes far above DEC-81's 100 MB.
+- **Seen in**: item 518's review, 2026-12-21 (TM-91 residual): `reader::read_sealed` (about 115 MB for a day of 4 h
+  blocks of one series) and `label_rollup::sealed_rows` (about 0.95 GB at each request for today's label rollups).
+- **Search**: `rg -n "ticks_data!|chunk_data!|rollup_data!|top_data!|summary_data!" crates/perfy-store/src --glob
+  '!*tests*'` and `rg -n "collect::<Result" crates/perfy-store/src`. For each blob read, check that rows are decoded as
+  `rows.next()` steps rather than collected first. A collected read must hold one block by design, or a few small rows.
+- **Prevention**: decode each row as the statement steps. Keep copies only under a stated bound, counted as the cache
+  that keeps them counts (BC-3497). Measure with `capped::Held` and `capped::held::peak` in tests. These count only the
+  bytes the read declares, not allocations; a counting allocator would need `unsafe`, which perfy-store forbids
+  (testing.md section 6). The review therefore checks that every row or copy a read keeps is declared.
+- **Regression test**: default tier, perfy-store `sealed_read_memory_tests`:
+  - `the_raw_read_holds_one_block_of_rows_at_a_time`
+  - `the_label_rollup_read_holds_one_row_at_a_time`
+  - `the_kept_label_rollup_read_holds_at_most_the_kept_bound_and_one_row`
+  - `the_compaction_holds_one_ticks_row_at_a_time`
+  - `the_kept_label_rollup_hit_holds_one_row_at_a_time` (4f8dccbb: the hit path `rows_unchanged`)
+  - The first four fail on the base with the earlier reads' holdings counted.
+- **Instances**:
+  - item 543 (0b44f3a8), 2026-12-22, fixed: `reader::read_sealed`; `label_rollup::sealed_rows` (replaced by the reads
+    inside `records` and `rows_unchanged`, the kept copy bounded at 8 MiB); the ticks rows of
+    `compact::compact_group_day`.
+  - Checked and left: `relabel::read_label_block` and `rmsdk_repair::read_block` read one block by design.
+    `rollup::load`, `format_stats`, the migration's `count_blobs` and `rewrite_pass`, `labels::episodes`, `sessions` and
+    `longest_sessions` decode each row as they read it. The compaction already read its chunks one at a time. Stage rows
+    and process blocks are TM-91's separate uncapped residual.
+  - Open (next step 574), at one block's scale: the relabel's plan (perfy-collector
+    `relabel::plan_block_with`) reads every old label chunk of a block at once so that the read view is dropped before
+    pacing (N3R-F02): up to about 278 MB at the chunk cap for the 26 label series, above DEC-81's 100 MB.
+
+### BC-3497 A byte bound that counts the blobs but not the containers that hold them
+
+- **Class**: a copy or cache bounded in bytes counts only the payload it copies (blob bytes) and leaves out the
+  containers built for each payload: the list entry, a per-item vector of slots. Its count stays below the bound while
+  it holds many times that bound in many small items, and it disagrees with the cache it feeds, which counts those
+  containers.
+- **Seen in**: review of item 543, 2026-12-22 (543-robustness-1): `label_rollup::RowsCopy` counted `blob_len` only. Each
+  copied block also allocates a `BlockRows` and a 14-slot `chunks` vector, which `sealed_label_days::Entry` counts.
+  200 000 one-tick blocks of 40 bytes counted 8 000 000 bytes, under the 8 MiB bound, while holding far more (TM-91
+  stated "at most the kept days' 8 MiB").
+- **Search**: `rg -n "fn fits|MAX_BYTES|heap_bytes|held.add|\.saturating_add\(bytes\)" crates/perfy-store/src
+  crates/perfy/src crates/perfy-collector/src`. For each byte bound, check that every allocation made per counted item
+  (struct size times list capacity, vectors of slots, texts) is counted, the same way as by the cache the copy feeds.
+- **Prevention**: count with the same formula as the keeping cache (`list.capacity() * size_of::<T>() + T::heap_bytes`).
+  Check before allocating, and reserve the list's growth explicitly so it can be counted (`RowsCopy::ticks`). Add a test
+  that the copy's count equals the cache's for the same rows, and a test with many tiny items.
+- **Regression test**: default tier, perfy-store
+  `label_rollup::tests::a_rows_copy_of_many_small_blocks_counts_their_slots` and
+  `a_rows_copy_counts_its_rows_as_the_kept_days_do` (both fail on the base), and
+  `a_rows_copy_above_the_kept_bound_is_dropped` (fails with the bound check disabled).
+- **Instances**:
+  - item 543's review (4f8dccbb), 2026-12-22, fixed: `RowsCopy`.
+  - Checked and left: `sealed_label_days::Entry::new` and `timeline::cache::answer_bytes` already count capacities and
+    per-item containers (BC-3393).
+
+### BC-3499 Intervals merged when they touch at a point that holds data
+
+- **Class**: a list of intervals without data is built with a rule that merges an interval into the one before it when
+  they touch (`last.to >= a`). Where two such intervals can touch only at a point that holds a sample (raw-tier gaps
+  meet at a tick), the merge puts that sample inside one interval. Anything that reads the merged interval (gap parts,
+  the line breaks, the shading) then treats the sample's time as without data.
+- **Seen in**: item 524's investigation, 2026-12-21. perfy-store `query::push_gap` merged the raw tier's gaps. After a
+  resume, a 30 s series' tick 19.4 s after the Resume lay inside one gap that ended 109.4 s after it. `GapCauses::parts`
+  named that as the sleep up to the Resume and 109.4 s of no data over the sample.
+- **Search**: `rg -n "fn push_gap|fn add_gap|merge_touching|fn push_joined|fn merge\(" crates --glob '!*tests*'`. For
+  each merge, check whether the two pieces can meet at a point that holds data (a tick, a sample); if they can, the
+  merge must not join them. `rg -n "\.to(\.micros\(\))? >= " crates --glob '!*tests*'` finds the merge idiom itself.
+- **Prevention**: the raw tier adds its gaps with `push_raw_gap`, which merges only overlapping gaps. Only the rollup
+  tiers merge touching gaps; there they are runs of empty buckets with no sample between them. The oracle `naive_gaps`
+  keeps one gap per pair of ticks, and its random frames hold lone ticks between two holes.
+- **Regression test**: default tier.
+  - perfy-store `query::tests::a_lone_tick_between_two_raw_holes_keeps_two_gaps`,
+    `view::tests::a_lone_tick_after_a_resume_ends_the_sleep_and_starts_the_next_gap`,
+    `query::tests::raw_queries_equal_the_m4_oracle`.
+  - perfy-collector `ipc::tests::a_lone_tick_after_a_resume_is_sent_between_its_gaps`.
+  - perfy `chart::tests::a_lone_column_between_two_touching_gaps_breaks_the_line_on_both_sides` (2afce2d5).
+  - All fail on the base. `query::tests::rollup_runs_of_empty_buckets_stay_merged_around_a_lone_tick` keeps the rollup
+    rule.
+- **Instances**:
+  - item 548 (21420c2c), 2026-12-22, fixed: `query::tier_in`'s raw branch (`push_raw_gap`).
+  - Checked and left:
+    - `query::push_gap` on the rollup tiers: empty buckets that touch hold no sample.
+    - The window's `gaps::merge` and `push_joined` join touching intervals of one cause; this is drawing only and
+      changes no total.
+    - `context::merge_touching` joins lane segments for drawing.
+    - The pipe's `merge_gaps` joins touching gaps only above the wire's limit on gaps per series (BC-1054).
+    - trace.rs gaps start one step after a tick, so they never touch.
+  - The window's line breaks did not hold for a lone column, contrary to 21420c2c's statement; see BC-3500, fixed in
+    2afce2d5.
+
+### BC-3500 A column's middle compared with an exact time to decide whether a gap lies between two columns
+
+- **Class**: a chart drawn by columns decides whether a gap lies between two neighbouring columns by comparing the
+  middle of the earlier column with the gap's exact start, and the later column's middle with its exact end. A gap
+  starts and ends at sample times, which can lie anywhere in their columns. A column whose last sample lies in the left
+  half of it then keeps its line across the gap after it, and a gap inside the right half of one column breaks the line
+  after that column. With raw gaps that touch at a lone tick, the lone column always kept its line to one side.
+- **Seen in**: review of item 548, 2026-12-22 (548-correctness-2, 548-tests-1): perfy `chart::envelope_lines` (`previous
+  < x_of(g.from) && x >= x_of(g.to)`) and `cpu::spread_band` (same test). With a lone tick at 4.3 s in 1 s columns, the
+  line ran from it across 10.7 s without data to 15 s.
+- **Search**: `rg -n "x_of\(g(ap)?\.(from|to)\)|column_x" crates/perfy/src --glob '!*tests*'`. For each comparison of a
+  column's position with a time, check whether it decides membership or a break. If it does, compare the column the time
+  falls in (the store's `floor((t-from)*px/span)`), not the column's middle.
+- **Prevention**: `chart::gap_between` decides a break from the gap ends' columns: start in the earlier column or after
+  it, end in the later one or before it, ends in different columns. Every builder of lines or bands between gaps uses
+  it. Property-test oracles that encoded the middle-based rule now use columns.
+- **Regression test**: default tier, perfy
+  `chart::tests::a_lone_column_between_two_touching_gaps_breaks_the_line_on_both_sides`,
+  `a_gap_inside_one_column_does_not_break_the_line`, `band_parts_follow_the_line_segments_for_any_gaps`, and
+  `cpu::tests::the_band_is_the_range_of_the_logical_processors_envelopes`. Its gap used to lie inside one column and
+  never split the band; it now spans columns. All four fail with the old rule.
+- **Instances**:
+  - item 548's review (2afce2d5), 2026-12-22, fixed: `chart::envelope_lines`, `cpu::spread_band`.
+  - Checked and left: `chart::column_at` and `cpu::value_at` test whether a time lies inside a gap with exact times.
+    `cpu::column_touches_gap` uses the column's exact bounds. `live_tail` and the tile area break on time differences.
+    `power` reads a gap's cause at a column's middle, a lookup and not a break.
