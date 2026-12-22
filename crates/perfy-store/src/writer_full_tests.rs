@@ -267,6 +267,81 @@ fn undecodable_stage_rows_are_quarantined_and_startup_continues() {
     assert_eq!(stored(&w), expected, "the other rows are replayed");
 }
 
+/// Item 541 (BC-3327): the writer's start reads the stage rows one at a time. Six stage rows, four of them replaced by
+/// damaged blobs of 1 MiB each (a stage row has no size cap): the start holds 1 MiB of stage blobs at most (the
+/// largest row), not the 4 MiB and more of the sum; the damaged rows go to quarantine and the two good rows replay
+/// as before.
+#[test]
+fn the_start_holds_one_stage_blob_at_a_time() {
+    const DAMAGED: i64 = 1 << 20;
+    let dir = TestDir::new("stage-one-at-a-time");
+    let mut rng = Rng::new(41);
+    let mut oracle = Oracle::default();
+    let (rows, damaged) = {
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let mut clock = BASE + HOUR;
+        feed(&mut w, &mut rng, &mut oracle, &series[&G1], &mut clock, 36);
+        w.stage().expect("flush");
+        let rows = stage_ids(&w);
+        assert_eq!(rows.len(), 6);
+        let damaged: Vec<_> = [0, 2, 3, 4].map(|i| rows[i]).to_vec();
+        for (id, _, _) in &damaged {
+            w.connection()
+                .execute(
+                    "UPDATE stage SET data = zeroblob(?1) WHERE id = ?2",
+                    (DAMAGED, id),
+                )
+                .expect("damage");
+        }
+        (rows, damaged)
+    };
+    super::held::count::reset();
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let peak = super::held::count::peak();
+    assert_eq!(
+        peak, DAMAGED as usize,
+        "the largest stage blob, not their sum"
+    );
+    let moved: Vec<i64> = quarantined(&w).iter().map(|q| q.1).collect();
+    assert_eq!(moved, damaged.iter().map(|d| d.0).collect::<Vec<_>>());
+    let kept: Vec<_> = [1, 5].map(|i| rows[i]).to_vec();
+    assert_eq!(stage_ids(&w), kept);
+    let mut expected = oracle.data.clone();
+    if let Some(ticks) = expected.get_mut(&G1) {
+        ticks.retain(|(t, _)| {
+            kept.iter()
+                .any(|(_, t0, t1)| (*t0..=*t1).contains(&t.micros()))
+        });
+    }
+    assert_eq!(stored(&w), expected, "the good rows are replayed");
+}
+
+/// Item 541: the read of the next row after the last one replayed does not skip the first row when its id is the
+/// lowest possible (a tampered table can number a row so): that row is read, found damaged and moved to quarantine
+/// before the others.
+#[test]
+fn a_stage_row_numbered_i64_min_is_replayed_first() {
+    let dir = TestDir::new("stage-min-id");
+    let mut rng = Rng::new(42);
+    let mut oracle = Oracle::default();
+    {
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let mut clock = BASE + HOUR;
+        feed(&mut w, &mut rng, &mut oracle, &series[&G1], &mut clock, 10);
+        w.stage().expect("flush");
+        w.connection()
+            .execute(
+                "INSERT INTO stage (id, t0, t1, data) VALUES (?1, ?2, ?2, zeroblob(64))",
+                (i64::MIN, clock),
+            )
+            .expect("insert");
+    }
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let moved: Vec<(String, i64)> = quarantined(&w).into_iter().map(|q| (q.0, q.1)).collect();
+    assert_eq!(moved, vec![("stage".to_owned(), i64::MIN)]);
+    assert_eq!(stored(&w), oracle.data, "the other rows are replayed");
+}
+
 /// T4-F04: a vacuum left pending is not attempted while the disk is full (it would fail at every pass), and
 /// the first maintenance pass after commits succeed again finishes it.
 #[test]

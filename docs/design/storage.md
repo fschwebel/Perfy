@@ -207,7 +207,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   its cap of 50 000 marks 41.1 to 42.8 ms against 39.0 to 48.8 ms before (the length test costs 0.4 ms of the
   statement's 15.2 ms of steps over those rows), and `last_changes` over 100 000 rows 15.2 to 15.5 ms (15.7 to
   16.1 ms before). Item 518 caps the store's other blob reads the same way (§7, "Blob size caps"), except those of
-  the stage rows and the process blocks: a residual of [threat-model.md](../security/threat-model.md) TM-91.
+  the stage rows and the process blocks: a residual of [threat-model.md](../security/threat-model.md) TM-91 (the
+  writer's start reads the stage rows one at a time since item 541, §4).
   Refused rows (item 519, BC-3329): every read of the inventory and event tables counts the rows it refuses (a blob
   over the cap, one that does not decode, a value that is no blob) and keeps the reason of the newest of them
   (`capped::Refusals`: by the row's time and id, or its id, whatever order the read takes the rows in, so that a
@@ -376,7 +377,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
    mark (`compact`). Failpoint `compact.before_commit`. The raw reader looks up blocks from the UTC day of the
    range start, so day blocks and 4 h blocks read alike.
 5. **Startup**: stage rows are replayed into the open block, then any overdue block is sealed. Every committed sample is
-   present exactly once.
+   present exactly once. The replay reads one stage row at a time, each by the next id after the last one replayed
+   (`Writer::replay_stage`), so the start holds the largest stage blob and not their sum (item 541); a row that does
+   not replay is moved to quarantine and the replay goes on.
 
 - Process sections (M1b.20, `Writer::accept_with_processes`): the writer thread keeps a section queued with
   `FrameSender::send_processes` until the next frame, which must have the same group and tick. Its rows are bounded
@@ -585,7 +588,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   cap: their encoders' limits bound no blob usefully below SQLite's limit (a stage blob may hold 1 024 groups of
   65 536 ticks with their process ticks, more than 10^9 bytes; a process block of 2^20 ticks and 2^22 rows of 64-bit
   values reaches about 0.41 GB at version 3, and more in the per-instance columns of version 2). Both are residuals of
-  [threat-model.md](../security/threat-model.md) TM-91.
+  [threat-model.md](../security/threat-model.md) TM-91. The writer's start reads the stage rows one at a time (item
+  541), so it holds the largest row and not the sum of the rows; the readers' open blocks
+  (`reader::open_block_from_stage`, `shared_open::extend`) and the migration still read each row whole.
 
   Cost, measured on 2026-12-21 (release build; in-process A/B of the raw reader's statement against the bare columns,
   12 alternated rounds a run, three runs a measurement, each started once the processor load was below 20 % between

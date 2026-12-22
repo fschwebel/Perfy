@@ -1348,3 +1348,36 @@ fn slow_bench_export_requests_of_a_day() {
         );
     }
 }
+
+/// Item 541: the writer's start on an ordinary stage, to compare the row-by-row read with the earlier read of every
+/// row into one vector. 200 series at 1 Hz with 16 process rows per tick, three hours of the open block staged
+/// (about 1,800 stage rows, as many as a stage of a 4 h block holds late in its block), each start on a connection
+/// of its own after the store was closed.
+#[test]
+fn slow_bench_writer_start_on_a_full_stage() {
+    let dir = TestDir::new("bench-resume");
+    {
+        let (mut w, ids) = wide_writer(&dir, 200, StagePolicy::default());
+        let mut rng = Rng::new(541);
+        let mut values = vec![0i64; ids.len()];
+        for t in 0..3 * 3_600 {
+            desktop_tick(&mut w, &mut rng, &ids, &mut values, BASE + t * SECOND);
+        }
+        w.stage().expect("stage");
+    }
+    let path = dir.join("perfy.db");
+    let rows: i64 = {
+        let conn = crate::db::open(&path, crate::db::Access::ReadOnly).expect("reader");
+        conn.query_row("SELECT count(*) FROM stage", [], |r| r.get(0))
+            .expect("rows")
+    };
+    println!("BENCH writer start: {rows} stage rows");
+    bench(&format!("writer start over {rows} stage rows"), 15, || {
+        let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("open");
+        let start = Instant::now();
+        let w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        let took = start.elapsed();
+        drop(w);
+        took
+    });
+}

@@ -61,9 +61,67 @@ use perfy_model::identity::{SeriesDesc, SeriesId};
 use perfy_model::process::ProcessSection;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+
+/// A stage row's blob while the writer's start replays it (item 541). Tests count the bytes of such blobs alive at
+/// once on the thread, to show that the start holds one row at a time; a build without tests keeps the bytes only.
+mod held {
+    pub(super) struct Blob(Vec<u8>);
+
+    impl Blob {
+        pub(super) fn new(bytes: Vec<u8>) -> Self {
+            #[cfg(test)]
+            count::add(bytes.len());
+            Self(bytes)
+        }
+
+        pub(super) fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for Blob {
+        fn drop(&mut self) {
+            count::remove(self.0.len());
+        }
+    }
+
+    /// The bytes of the blobs alive on this thread now, and the most there were at once since [`reset`].
+    #[cfg(test)]
+    pub(crate) mod count {
+        use std::cell::Cell;
+
+        thread_local! {
+            static ALIVE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        pub(super) fn add(bytes: usize) {
+            ALIVE.with(|c| {
+                let (now, peak) = c.get();
+                let now = now.saturating_add(bytes);
+                c.set((now, peak.max(now)));
+            });
+        }
+
+        pub(super) fn remove(bytes: usize) {
+            ALIVE.with(|c| {
+                let (now, peak) = c.get();
+                c.set((now.saturating_sub(bytes), peak));
+            });
+        }
+
+        pub(crate) fn reset() {
+            ALIVE.with(|c| c.set((0, 0)));
+        }
+
+        pub(crate) fn peak() -> usize {
+            ALIVE.with(|c| c.get().1)
+        }
+    }
+}
 
 /// An analytics row waiting for the next stage commit.
 #[derive(Debug, Clone, PartialEq)]
@@ -1031,34 +1089,7 @@ impl Writer {
                 },
             );
         }
-        let rows: Vec<(i64, i64, Vec<u8>)> = {
-            let mut statement = w
-                .conn
-                .prepare("SELECT id, t0, data FROM stage ORDER BY id")?;
-            statement
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?
-        };
-        for (id, t0, blob) in rows {
-            let groups = &w.groups;
-            match w
-                .block
-                .replay_stage_row(&blob, |g| groups.get(&g).map(|m| m.sealed_until))
-            {
-                Ok(last) => {
-                    w.stage_rows.insert(id, last);
-                }
-                Err(reason) => {
-                    let row = CorruptRow {
-                        origin: Origin::Stage,
-                        id,
-                        ts: Timestamp::from_micros(t0),
-                        reason,
-                    };
-                    quarantine::move_row(&w.conn, &row)?;
-                }
-            }
-        }
+        w.replay_stage()?;
         w.seal_completed()?;
         // R2-F02: a store migrated at start keeps its older blobs (every version decodes); maintenance passes
         // rewrite them, unless the mark says this build's versions are reached.
@@ -1079,6 +1110,53 @@ impl Writer {
             w.repair = Some(crate::rmsdk_repair::Repair::new());
         }
         Ok(w)
+    }
+
+    /// Replays the stage rows into the open block in id order, one row at a time: each statement reads the next
+    /// row after the last one replayed, so that the start holds the largest stage blob and not their sum (item 541,
+    /// BC-3327: a stage row has no size cap, since its encoder's limits allow a blob above SQLite's value limit, so
+    /// a damaged or tampered table could make the start hold every row whole). A row that does not replay is moved
+    /// to quarantine and the replay goes on.
+    fn replay_stage(&mut self) -> Result<(), WriterError> {
+        // The first row has its own statement: `id > i64::MIN` would leave out a row numbered `i64::MIN`.
+        let mut first = self
+            .conn
+            .prepare("SELECT id, t0, data FROM stage ORDER BY id LIMIT 1")?;
+        let mut next = self
+            .conn
+            .prepare("SELECT id, t0, data FROM stage WHERE id > ?1 ORDER BY id LIMIT 1")?;
+        let read = |r: &rusqlite::Row| -> rusqlite::Result<(i64, i64, held::Blob)> {
+            Ok((r.get(0)?, r.get(1)?, held::Blob::new(r.get(2)?)))
+        };
+        let mut after: Option<i64> = None;
+        loop {
+            let row = match after {
+                None => first.query_row([], read),
+                Some(after) => next.query_row([after], read),
+            };
+            let Some((id, t0, blob)) = row.optional()? else {
+                return Ok(());
+            };
+            after = Some(id);
+            let groups = &self.groups;
+            match self
+                .block
+                .replay_stage_row(blob.bytes(), |g| groups.get(&g).map(|m| m.sealed_until))
+            {
+                Ok(last) => {
+                    self.stage_rows.insert(id, last);
+                }
+                Err(reason) => {
+                    let row = CorruptRow {
+                        origin: Origin::Stage,
+                        id,
+                        ts: Timestamp::from_micros(t0),
+                        reason,
+                    };
+                    quarantine::move_row(&self.conn, &row)?;
+                }
+            }
+        }
     }
 
     /// Moves rows that a reader found corrupt (sealed ticks or chunks) to the quarantine table; returns
