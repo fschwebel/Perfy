@@ -506,8 +506,10 @@ impl OwnWords {
 /// as About, Components and Now show it: its own state and each part of its own; another vendor's part is left to
 /// that vendor's line. `None` when [`own_status`] keeps the status (another source, a detail that is not the merged
 /// one, a part whose reason is not known), and for a state other than Ok without a part of its own: the report then
-/// says the status as received.
-pub fn own_words(id: &str, status: &SourceStatus) -> Option<OwnWords> {
+/// says the status as received. `session` words a part whose reason is `NoAgentInSession` for a window that is not
+/// in the session whose agent the collector counts (item 579); the console session gives the reason's description
+/// byte for byte.
+pub fn own_words(session: AgentSession, id: &str, status: &SourceStatus) -> Option<OwnWords> {
     use crate::ui::tone::{Standing, standing};
     let own = own_status(id, status)?;
     let (SourceStatus::Degraded { detail, .. } | SourceStatus::Unavailable { detail, .. }) = status
@@ -520,7 +522,7 @@ pub fn own_words(id: &str, status: &SourceStatus) -> Option<OwnWords> {
         .filter_map(|p| {
             let reason = p.reason?;
             let what = p.gpu_sample().map_or_else(
-                || reason.describe().to_owned(),
+                || part_reason_words(session, reason),
                 |(state, _)| gpu_sample_phrase(state, None),
             );
             Some(if p.text.is_empty() {
@@ -539,6 +541,15 @@ pub fn own_words(id: &str, status: &SourceStatus) -> Option<OwnWords> {
         _ => "unavailable",
     };
     Some(OwnWords { word, parts })
+}
+
+/// The description of `reason` for a part of a text report ([`ReasonCode::describe`]), with `NoAgentInSession` worded
+/// for `session` ([`AgentSession::no_agent_short`], the same text as the description in the console session).
+fn part_reason_words(session: AgentSession, reason: ReasonCode) -> String {
+    match reason {
+        ReasonCode::NoAgentInSession => session.no_agent_short().to_owned(),
+        r => r.describe().to_owned(),
+    }
 }
 
 /// The sentence of a GPU sample state, naming the GPU `gpu` (as the window names it) when it is known.
@@ -575,12 +586,16 @@ pub fn gpu_sample_phrase(state: GpuSample, gpu: Option<&str>) -> String {
 /// reason's sentence with the vendor's detail in brackets, never the reason's code name; `None` for a part whose
 /// reason is not known.
 fn part_sentence(
+    session: AgentSession,
     part: &VendorPart<'_>,
     gpu_words: &dyn Fn(u32) -> Option<String>,
 ) -> Option<String> {
     Some(match (part.gpu_sample(), part.reason?) {
         (Some((state, at)), _) => gpu_sample_sentence(state, at.and_then(gpu_words).as_deref()),
-        (None, r) => with_detail(&source_reason_sentence(part.vendor, r), part.text),
+        (None, r) => with_detail(
+            &source_reason_sentence_in(session, part.vendor, r),
+            part.text,
+        ),
     })
 }
 
@@ -602,8 +617,10 @@ pub fn with_detail(sentence: &str, detail: &str) -> String {
 /// `None` otherwise, and when a part's reason is not known (the caller then keeps the merged reason and detail). The
 /// parts of `id` ([`is_own_part`]) come first, each a sentence ([`part_sentence`]); the others follow, each headed
 /// by the name of the source it concerns ("AMD GPU (ADLX): The driver repeats the same sample of ..."), so that a
-/// row says what is its own and what is another's.
+/// row says what is its own and what is another's. `session` words `NoAgentInSession` for a window that is not in
+/// the session whose agent the collector counts (item 579).
 pub fn gpu_reason_line(
+    session: AgentSession,
     id: &str,
     detail: &str,
     gpu_words: &dyn Fn(u32) -> Option<String>,
@@ -613,7 +630,7 @@ pub fn gpu_reason_line(
     let mut own = Vec::new();
     let mut others = Vec::new();
     for part in &parts {
-        let sentence = part_sentence(part, gpu_words)?;
+        let sentence = part_sentence(session, part, gpu_words)?;
         if is_own_part(id, part) {
             own.push(sentence);
         } else {
@@ -870,6 +887,82 @@ mod tests {
         }
     }
 
+    /// Item 579 (BC-3594): a part of the agent's merged GPU status whose reason is `NoAgentInSession` is worded for
+    /// the window's session in a row's reason line and in a text report's own words; the console session gives the
+    /// same text as before, and the parts of other reasons do not depend on the session.
+    #[test]
+    fn a_merged_part_without_an_agent_is_worded_for_the_window_s_session() {
+        let detail = "adlx: NoAgentInSession; nvml: NoAgentInSession: late";
+        let none = |_: u32| None;
+        let line = |session| gpu_reason_line(session, "adlx", detail, &none).expect("a line");
+        assert_eq!(
+            line(AgentSession::Console),
+            format!(
+                "{} NVIDIA GPU (NVML): {} {TECHNICAL_DETAIL}: late",
+                AgentSession::Console.no_agent_sentence(),
+                AgentSession::Console.no_agent_sentence()
+            )
+        );
+        assert_eq!(
+            line(AgentSession::Other),
+            format!(
+                "{} NVIDIA GPU (NVML): {} {TECHNICAL_DETAIL}: late",
+                AgentSession::Other.no_agent_sentence(),
+                AgentSession::Other.no_agent_sentence()
+            )
+        );
+        let merged = SourceStatus::Unavailable {
+            reason: ReasonCode::NoAgentInSession,
+            detail: detail.to_owned(),
+        };
+        let words = |session, id| {
+            own_words(session, id, &merged)
+                .expect("words")
+                .text(&|t, r| format!("{t} (code {})", r.code()))
+        };
+        assert_eq!(
+            words(AgentSession::Console, "nvml"),
+            "unavailable: the Perfy agent is not running in this session (late) (code 6)"
+        );
+        assert_eq!(
+            words(AgentSession::Other, "nvml"),
+            format!(
+                "unavailable: {} (late) (code 6)",
+                AgentSession::Other.no_agent_short()
+            )
+        );
+        assert_eq!(
+            words(AgentSession::Other, "adlx"),
+            format!(
+                "unavailable: {} (code 6)",
+                AgentSession::Other.no_agent_short()
+            )
+        );
+        // Another reason reads the same in both sessions.
+        let refused = SourceStatus::Unavailable {
+            reason: ReasonCode::SignatureInvalid,
+            detail: "nvml: SignatureInvalid: signer".to_owned(),
+        };
+        assert_eq!(
+            own_words(AgentSession::Other, "nvml", &refused),
+            own_words(AgentSession::Console, "nvml", &refused)
+        );
+        assert_eq!(
+            gpu_reason_line(
+                AgentSession::Other,
+                "nvml",
+                "nvml: SignatureInvalid: signer",
+                &none
+            ),
+            gpu_reason_line(
+                AgentSession::Console,
+                "nvml",
+                "nvml: SignatureInvalid: signer",
+                &none
+            )
+        );
+    }
+
     /// Item 496 (W-06): every reason has a card phrase of its own, without the internal words of the logs' developer
     /// texts (`ReasonCode::describe`).
     #[test]
@@ -1054,7 +1147,9 @@ mod tests {
     #[test]
     fn the_gpu_reason_lines_say_what_happens() {
         let named = |n: u32| (n == 0).then(|| "AMD Radeon RX 9070".to_owned());
-        let line = |id: &str, detail: &str| gpu_reason_line(id, detail, &named).expect("a line");
+        let line = |id: &str, detail: &str| {
+            gpu_reason_line(AgentSession::Console, id, detail, &named).expect("a line")
+        };
         const NAMED: &str =
             "The driver repeats the same sample of AMD Radeon RX 9070; Perfy waits for new values.";
         assert_eq!(line("adlx", FROZEN), NAMED);
@@ -1089,13 +1184,24 @@ mod tests {
                 assert!(!text.contains(wrong), "{text}");
             }
         }
-        assert_eq!(gpu_reason_line("pawnio", FROZEN, &named), None);
         assert_eq!(
-            gpu_reason_line("adlx", "no agent in the console session", &named),
+            gpu_reason_line(AgentSession::Console, "pawnio", FROZEN, &named),
+            None
+        );
+        assert_eq!(
+            gpu_reason_line(
+                AgentSession::Console,
+                "adlx",
+                "no agent in the console session",
+                &named
+            ),
             None
         );
         // A part whose reason is not known: no line of parts, the caller keeps the merged reason and detail.
-        assert_eq!(gpu_reason_line("adlx", "adlx: Odd: text", &named), None);
+        assert_eq!(
+            gpu_reason_line(AgentSession::Console, "adlx", "adlx: Odd: text", &named),
+            None
+        );
     }
 
     /// Item 309: the collector gives the agent's one GPU status to `adlx`, `adl` and `nvml`; each source's share is
@@ -1193,14 +1299,14 @@ mod tests {
         );
         let none = |_: u32| None;
         assert!(
-            gpu_reason_line("nvml", &detail, &none)
+            gpu_reason_line(AgentSession::Console, "nvml", &detail, &none)
                 .expect("a line")
                 .starts_with(&format!(
                     "{} AMD GPU (ADLX): ",
                     source_reason_sentence("nvml", ReasonCode::DisabledByConfig)
                 ))
         );
-        let words = own_words("nvml", &merged).expect("words");
+        let words = own_words(AgentSession::Console, "nvml", &merged).expect("words");
         assert_eq!(
             words.text(&|t, r| format!("{t} (code {})", r.code())),
             "off: disabled in the configuration (code 15)"

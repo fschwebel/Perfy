@@ -856,3 +856,61 @@ fn a_gpu_library_without_a_gpu_of_its_vendor_is_not_used_in_the_report() {
         assert!(text.contains("  - adlx: ok\n"), "{text}");
     }
 }
+
+/// Item 579 (BC-3594): the agent's GPU sources whose status is a merged one with a missing agent in each vendor's
+/// part are worded for the command's session in `perfy report`'s sources, as the sources whose own status says it
+/// are (item 576); the console session keeps the reason's description.
+#[test]
+fn a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report() {
+    use perfy::ui::agent_session::{AgentSession, OTHER_NO_AGENT_SHORT};
+    use perfy_model::identity::SourceName;
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: ["adlx", "nvml"]
+            .iter()
+            .map(|id| SourceEntry {
+                source: SourceName::new(id).expect("source"),
+                status: SourceStatus::Unavailable {
+                    reason: ReasonCode::NoAgentInSession,
+                    detail: "adlx: NoAgentInSession; nvml: NoAgentInSession".to_owned(),
+                },
+            })
+            .collect(),
+    };
+    let report = |session| {
+        render(&ReportInput {
+            agent_session: session,
+            advice: &docs::advice(),
+            status: Some(&status),
+            inventory: None,
+            generated: Timestamp::from_secs(docs::AT + 60),
+            version: "0.1.0-test",
+            redactor: None,
+            declines: &Declines::new(),
+        })
+    };
+    let console = report(AgentSession::Console);
+    assert!(
+        console
+            .contains("\n  - nvml: unavailable: the Perfy agent is not running in this session\n"),
+        "{console}"
+    );
+    let other = report(AgentSession::Other);
+    assert!(
+        other.contains(&format!(
+            "\n  - nvml: unavailable: {OTHER_NO_AGENT_SHORT}\n"
+        )),
+        "{other}"
+    );
+    assert!(
+        other.contains(&format!(
+            "\n  - adlx: unavailable: {OTHER_NO_AGENT_SHORT}\n"
+        )),
+        "{other}"
+    );
+    assert!(!other.contains("not running in this session"), "{other}");
+}

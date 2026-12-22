@@ -3087,7 +3087,10 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   stay as they are; in another session the line is the banner of Now (`AgentSession::no_agent_banner`), the support
   lines Explain's sentence above, and the table cells "unavailable: no Perfy agent is running in the session shown on
   the computer's own screen (code 6)" (`AgentSession::status_text`). The window's "Copy the report" and "Save the
-  report" use the window's own session. A failed query of the command's session keeps the console words.
+  report" use the window's own session. A failed query of the command's session keeps the console words. A part of
+  the agent's merged GPU status whose reason is `NoAgentInSession` is worded the same way (item 579,
+  `source_names::gpu_reason_line` and `own_words` take the session): About's Sources rows and Components say Explain's
+  sentence, and the reports' status cells the phrase of `AgentSession::no_agent_short`.
   The session pair (`perfy_win::session::current_session`, `active_console_session`, `Local::agent_session`) is
   read at start, at each connection, at each status reply (every 5 to 6 s while connected) and in `App::start_agent`
   just before each start of the agent (buttons, start after recording is on), never per frame: a Remote Desktop

@@ -1045,3 +1045,46 @@ fn os_without_a_service_the_hardware_report_is_written_and_says_so() {
     }
     assert!(text.contains("the service is not reachable"), "{text}");
 }
+
+/// The merged GPU status of an agent build whose vendors both report a missing agent, on each of the agent's GPU
+/// sources, as the collector hands the agent's one status to all three.
+fn status_with_merged_no_agent_parts() -> StatusReply {
+    let mut status = status();
+    for id in ["adlx", "adl", "nvml"] {
+        set(
+            &mut status,
+            id,
+            SourceStatus::Unavailable {
+                reason: ReasonCode::NoAgentInSession,
+                detail: "adlx: NoAgentInSession; nvml: NoAgentInSession".to_owned(),
+            },
+        );
+    }
+    status
+}
+
+/// Item 579 (BC-3594): a part of the agent's merged GPU status whose reason is `NoAgentInSession` is worded for the
+/// command's session in the Sources table, like the sources whose own status says it (item 576); the console session
+/// keeps the reason's description.
+#[test]
+fn a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report() {
+    use perfy::ui::agent_session::{AgentSession, OTHER_NO_AGENT_SHORT};
+    let console = report_in(&status_with_merged_no_agent_parts(), AgentSession::Console);
+    assert!(
+        console
+            .contains("| unavailable: the Perfy agent is not running in this session (code 6) |"),
+        "{console}"
+    );
+    let other = report_in(&status_with_merged_no_agent_parts(), AgentSession::Other);
+    assert!(
+        other.contains(&format!(
+            "| unavailable: {} (code 6) |",
+            escaped(OTHER_NO_AGENT_SHORT)
+        )),
+        "{other}"
+    );
+    assert!(
+        !other.contains("the Perfy agent is not running in this session"),
+        "{other}"
+    );
+}

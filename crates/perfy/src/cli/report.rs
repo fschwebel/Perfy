@@ -501,7 +501,10 @@ pub fn render(input: &ReportInput<'_>) -> String {
                 &crate::ui::pages::sensors::shown_status(id, &e.status),
                 input.inventory,
             );
-            let st = match (unused, crate::ui::source_names::own_words(id, &e.status)) {
+            let st = match (
+                unused,
+                crate::ui::source_names::own_words(input.agent_session, id, &e.status),
+            ) {
                 (Some(why), _) => format!("not used: {why}"),
                 (None, Some(own)) => own.text(&|text, _| w.md(text)),
                 (None, None) => w.md(&input.agent_session.status_text(&e.status)),

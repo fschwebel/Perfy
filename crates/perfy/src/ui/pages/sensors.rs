@@ -1050,7 +1050,7 @@ pub fn reason_line(
         }
         _ => String::new(),
     };
-    if let Some(line) = source_names::gpu_reason_line(id, &detail, gpu_words) {
+    if let Some(line) = source_names::gpu_reason_line(session, id, &detail, gpu_words) {
         return Some(line);
     }
     // LA-13: the runtime's detail for a hung source names an internal function; the wait is said in words.

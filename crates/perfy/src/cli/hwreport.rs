@@ -679,7 +679,7 @@ fn status_cell(
     session: crate::ui::agent_session::AgentSession,
     md: Md<'_>,
 ) -> String {
-    if let Some(own) = crate::ui::source_names::own_words(id, s) {
+    if let Some(own) = crate::ui::source_names::own_words(session, id, s) {
         return own.text(&|text, reason| format!("{} (code {})", md.text(text), reason.code()));
     }
     match s {

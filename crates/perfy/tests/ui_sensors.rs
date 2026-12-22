@@ -1861,3 +1861,66 @@ fn a_restarting_collector_part_is_a_warning_notice() {
         );
     }
 }
+
+/// The fixture's status with the agent's merged detail, a missing agent in each vendor's part, on its GPU sources
+/// (item 579), on a computer with one discrete AMD GPU.
+fn merged_without_agent() -> impl DataSource + 'static {
+    let mut source = fixture_source();
+    source.connect().expect("connects");
+    let mut status = source.status().expect("a status");
+    status
+        .sources
+        .retain(|e| !["adlx", "adl", "nvml"].contains(&e.source.as_str()));
+    for id in ["adlx", "adl", "nvml"] {
+        status.sources.push(SourceEntry {
+            source: SourceName::new(id).expect("name"),
+            status: SourceStatus::Unavailable {
+                reason: ReasonCode::NoAgentInSession,
+                detail: "adlx: NoAgentInSession; nvml: NoAgentInSession".to_owned(),
+            },
+        });
+    }
+    let item = |k: &str, v: &str| perfy_wire::ui::InventoryItem {
+        key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+        value: v.to_owned(),
+    };
+    let inventory = perfy_wire::ui::InventorySnapshot {
+        taken_at: last_tick(&fixture_trace()),
+        items: vec![
+            item("gpu.0.device", "1002:7550"),
+            item("gpu.0.name", "AMD Radeon RX 9070"),
+            item("gpu.0.kind", "discrete"),
+        ],
+    };
+    source.with_status(status).with_inventory(inventory)
+}
+
+/// Item 579 (BC-3594): a part of the agent's merged GPU status whose reason is `NoAgentInSession` is worded for the
+/// window's session in About's Sources rows and under Components' GPU, as a source whose own status says it is
+/// (item 565); the console session keeps its words. In both themes.
+#[test]
+fn a_merged_gpu_part_without_an_agent_is_worded_for_the_window_s_session() {
+    for look in [DARK, LIGHT] {
+        for session in [AgentSession::Console, AgentSession::Other] {
+            let own = session.no_agent_sentence();
+            let local = || FixedLocal::new(facts(AgentOffer::Available)).in_session(session);
+            let about = sensors(merged_without_agent(), look, local());
+            let comps = components(merged_without_agent(), look, local());
+            assert_eq!(
+                value_of(&about, "adlx reason"),
+                format!("{own} NVIDIA GPU (NVML): {own}"),
+                "{session:?}"
+            );
+            assert_eq!(
+                value_of(&about, "nvml reason"),
+                format!("{own} AMD GPU (ADLX): {own}"),
+                "{session:?}"
+            );
+            assert_eq!(
+                value_of(&comps, "GPU: adlx reason"),
+                format!("{own} NVIDIA GPU (NVML): {own}"),
+                "{session:?}"
+            );
+        }
+    }
+}
