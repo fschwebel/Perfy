@@ -401,6 +401,104 @@ fn a_source_still_hung_is_reported_to_a_new_connection() {
     );
 }
 
+const HOUR: Duration = Duration::from_secs(3600);
+const S: fn(u64) -> Duration = Duration::from_secs;
+
+/// A faulty source blocked in its first `poll()`, and the start of that call (its beat). The test's looks are
+/// times after that start, on a clock the test moves (item 549): no real sleep.
+fn in_poll() -> (Runner, Arc<Mutex<Mode>>, Instant) {
+    let log = logger();
+    let mode = Arc::new(Mutex::new(Mode::Hang));
+    let builds = Arc::new(AtomicU32::new(0));
+    let faulty = Runner::start(faulty_spec(&mode, &builds), &log).expect("faulty");
+    faulty.connected(1);
+    let end = Instant::now() + WAIT;
+    let since = loop {
+        if let Some(("poll", since)) = *faulty.beat.lock().unwrap_or_else(PoisonError::into_inner) {
+            break since;
+        }
+        assert!(Instant::now() < end, "the source never entered poll()");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    (faulty, mode, since)
+}
+
+/// The first of `looks` (times after `since`) at which `runner` reports a hang of [`HANG_LIMIT`].
+fn first_report(runner: &mut Runner, since: Instant, looks: &[Duration]) -> Option<Duration> {
+    looks
+        .iter()
+        .copied()
+        .find(|at| runner.hang(since + *at, HANG_LIMIT, Some(1)).is_some())
+}
+
+/// Looks every second from `from` to `to`, both included.
+fn every_second(from: Duration, to: Duration) -> Vec<Duration> {
+    let mut looks = Vec::new();
+    let mut at = from;
+    while at <= to {
+        looks.push(at);
+        at += S(1);
+    }
+    looks
+}
+
+/// Item 549 (BC-2680): a `poll()` frozen across an 8-hour sleep, 2 s before it and 20 s after it, is not reported
+/// hung: the sleep counts one step. Before, the first look after the wake measured 8 hours on `Instant`.
+#[test]
+fn a_call_frozen_across_a_sleep_is_not_reported_hung() {
+    let (mut faulty, mode, since) = in_poll();
+    let mut looks = every_second(S(1), S(2));
+    looks.extend(every_second(8 * HOUR + S(2), 8 * HOUR + S(22)));
+    let reported = first_report(&mut faulty, since, &looks);
+    *mode.lock().unwrap_or_else(PoisonError::into_inner) = Mode::Healthy;
+    assert_eq!(reported, None);
+}
+
+/// Item 549: a call that hangs while the PC is awake is still reported at the first look past the limit.
+#[test]
+fn a_call_that_hangs_while_awake_is_reported_past_the_limit() {
+    let (mut faulty, mode, since) = in_poll();
+    let reported = first_report(&mut faulty, since, &every_second(S(1), S(40)));
+    *mode.lock().unwrap_or_else(PoisonError::into_inner) = Mode::Healthy;
+    assert_eq!(reported, Some(S(31)));
+}
+
+/// Item 549: a sleep counts [`AWAKE_STEP_MAX`] (6 s) toward the limit, no more and no less: 1 s before it, then 24 s
+/// after it make 31 s.
+#[test]
+fn a_sleep_counts_one_step_toward_the_limit() {
+    let (mut faulty, mode, since) = in_poll();
+    let mut looks = vec![S(1)];
+    looks.extend(every_second(8 * HOUR + S(1), 8 * HOUR + S(40)));
+    let reported = first_report(&mut faulty, since, &looks);
+    *mode.lock().unwrap_or_else(PoisonError::into_inner) = Mode::Healthy;
+    assert_eq!(reported, Some(8 * HOUR + S(25)));
+}
+
+/// Item 549: the connection thread's next look comes when the awake count would pass the limit, and no later than
+/// [`AWAKE_STEP_MAX`] after the last look, which counts at most that much: 7 s counted after a sleep leave 23 s
+/// (next look in 6 s); 28 s counted leave 2 s and 1 ms.
+#[test]
+fn the_next_look_for_a_hang_follows_the_awake_count() {
+    let (mut faulty, mode, since) = in_poll();
+    let _ = first_report(&mut faulty, since, &[S(1), 8 * HOUR + S(1)]);
+    let after_sleep = faulty.hang_check_at(since + 8 * HOUR + S(1), HANG_LIMIT);
+    let _ = first_report(
+        &mut faulty,
+        since,
+        &every_second(8 * HOUR + S(2), 8 * HOUR + S(22)),
+    );
+    let near_limit = faulty.hang_check_at(since + 8 * HOUR + S(22), HANG_LIMIT);
+    *mode.lock().unwrap_or_else(PoisonError::into_inner) = Mode::Healthy;
+    assert_eq!(
+        (after_sleep, near_limit),
+        (
+            Some(since + 8 * HOUR + S(7)),
+            Some(since + 8 * HOUR + S(24) + Duration::from_millis(1))
+        )
+    );
+}
+
 /// The waits after `n` panics in a row (no quiet run in between), in seconds.
 fn waits(thread: &mut SourceThread, n: u32) -> Vec<Option<u64>> {
     (0..n)

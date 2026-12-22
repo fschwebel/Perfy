@@ -13,9 +13,11 @@
 //! The source reports its state as `CoolerStatus`: `Unavailable{NotPresent}` without a listed Kraken (an NZXT
 //! product of any other ID is never opened), `Unavailable{Transient}` after a read error or 10 s without a status
 //! report once one arrived, `Degraded{NotSupported}` naming the model when the cooler has sent no status report in
-//! its first 10 s (not an error: Perfy does not ask for one), `Ok` while reports arrive. After the error and the
-//! silent states the interface is closed and opened again after a backoff of 1 s doubling to 60 s, reset by a
-//! report (BC-91). Every state is sent again after a reconnection.
+//! its first 10 s (not an error: Perfy does not ask for one), `Ok` while reports arrive. These 10 s are awake time,
+//! counted read by read with each step at most [`QUIET_STEP_MAX`] (item 549, BC-2680): `Instant` counts a sleep of
+//! the PC, and the first read after a wake, before the cooler's next report, took the sleep for a silent cooler.
+//! After the error and the silent states the interface is closed and opened again after a backoff of 1 s doubling
+//! to 60 s, reset by a report (BC-91). Every state is sent again after a reconnection.
 
 use crate::link::Source;
 use perfy_model::board::kraken;
@@ -33,8 +35,12 @@ pub const DRAIN_EVERY: Duration = Duration::from_millis(100);
 /// report waits for the next send while the cooler sends; an older one is a report of a cooler that stopped
 /// sending. It was 3 s, and the same report went out again at every send meanwhile.
 pub const MAX_AGE: Duration = Duration::from_millis(1100);
-/// Without a status report for this long, the interface is closed and opened again.
+/// Without a status report for this long, in awake time, the interface is closed and opened again.
 pub const SILENCE: Duration = Duration::from_secs(10);
+/// The longest step between two reads of an open interface that counts toward [`SILENCE`] (item 549, BC-2680): the
+/// reads come every [`DRAIN_EVERY`]; a longer step is a sleep of the PC, which `Instant` counts, or a source thread
+/// held up or not connected that long, and only this much of it counts.
+pub const QUIET_STEP_MAX: Duration = Duration::from_secs(1);
 /// Most reports read in one poll (the HID driver buffers 32 by default).
 pub const MAX_DRAIN: usize = 32;
 /// The first and the longest wait before opening the interface again.
@@ -131,7 +137,11 @@ pub struct CoolerSource {
     /// Whether `latest` was decoded since the last send (item 309, ING-12): each report is sent once.
     unsent: bool,
     next_send: Option<Instant>,
-    opened_at: Option<Instant>,
+    /// The previous read of the open interface (its open at first); `None` while it is closed.
+    read_at: Option<Instant>,
+    /// The awake time without a status report since the last one or the open, counted read by read, each step at
+    /// most [`QUIET_STEP_MAX`] (item 549).
+    quiet: Duration,
     status: SourceStatus,
     sent_status: Option<SourceStatus>,
 }
@@ -149,7 +159,8 @@ impl CoolerSource {
             latest: None,
             unsent: false,
             next_send: None,
-            opened_at: None,
+            read_at: None,
+            quiet: Duration::ZERO,
             status: SourceStatus::Unavailable {
                 reason: ReasonCode::Transient,
                 detail: "not opened yet".to_owned(),
@@ -166,7 +177,8 @@ impl CoolerSource {
     /// Closes the interface and waits before the next open (doubling, BC-91).
     fn close(&mut self, now: Instant) {
         self.device = None;
-        self.opened_at = None;
+        self.read_at = None;
+        self.quiet = Duration::ZERO;
         self.next_open = Some(now + self.backoff);
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
     }
@@ -207,13 +219,17 @@ impl CoolerSource {
             self.fail(now, ReasonCode::Transient, format!("read: {e}"));
             return;
         }
-        let last = self
-            .latest
-            .as_ref()
-            .map(|(t, _, _)| *t)
-            .max(self.opened_at)
-            .unwrap_or(now);
-        if now.saturating_duration_since(last) >= SILENCE {
+        let fresh = self.latest.as_ref().is_some_and(|(t, _, _)| *t == now);
+        let step = self.read_at.map_or(Duration::ZERO, |at| {
+            now.saturating_duration_since(at).min(QUIET_STEP_MAX)
+        });
+        self.read_at = Some(self.read_at.map_or(now, |at| at.max(now)));
+        self.quiet = if fresh {
+            Duration::ZERO
+        } else {
+            self.quiet.saturating_add(step)
+        };
+        if self.quiet >= SILENCE {
             if self.heard {
                 self.fail(
                     now,
@@ -229,7 +245,7 @@ impl CoolerSource {
                     detail,
                 };
             }
-        } else if self.latest.as_ref().is_some_and(|(t, _, _)| *t == now) {
+        } else if fresh {
             self.backoff = BACKOFF_FIRST;
             self.status = SourceStatus::Ok;
         }
@@ -243,7 +259,8 @@ impl Source for CoolerSource {
                 Ok(opened) => {
                     self.device = Some(opened.reports);
                     self.model = opened.model;
-                    self.opened_at = Some(now);
+                    self.read_at = Some(now);
+                    self.quiet = Duration::ZERO;
                     self.next_open = None;
                 }
                 Err((reason, detail)) => self.fail(now, reason, detail),
@@ -610,7 +627,10 @@ mod tests {
         s.poll(t + Duration::from_millis(1200), &mut out);
         assert_eq!(*opens.borrow(), 2);
         out.clear();
-        s.poll(t + Duration::from_secs(12), &mut out);
+        // Read every 100 ms, as the source is due while open: a longer step counts at most 1 s (item 549).
+        for ms in (1300..=12_000).step_by(100) {
+            s.poll(t + Duration::from_millis(ms), &mut out);
+        }
         assert!(
             out.iter().any(|m| matches!(
                 m,
@@ -618,6 +638,25 @@ mod tests {
             )),
             "{out:?}"
         );
+    }
+
+    /// Item 549 (BC-2680): an 8-hour sleep is not taken for a silent cooler. A report, 2 s of polls without one
+    /// before the sleep and 5 s after it make 8 s of awake silence (the sleep counts one second): the interface stays
+    /// open and the status Ok. Before, the first poll after the wake measured 8 hours on `Instant` and closed it.
+    #[test]
+    fn a_sleep_is_not_taken_for_a_silent_cooler() {
+        let (mut s, q, opens) = source(true);
+        let t = Instant::now();
+        q.borrow_mut().push_back(Ok(Some(report())));
+        let mut out = Vec::new();
+        let wake = t + Duration::from_secs(8 * 3600);
+        let looks = (0..=20)
+            .map(|n| t + Duration::from_millis(100 * n))
+            .chain((0..=50).map(|n| wake + Duration::from_millis(100 * n)));
+        for at in looks {
+            s.poll(at, &mut out);
+        }
+        assert_eq!((s.status.clone(), *opens.borrow()), (SourceStatus::Ok, 1));
     }
 
     /// BC-3049 (item 309): a read error of 300 bytes made a status detail the wire cannot carry; the link dropped

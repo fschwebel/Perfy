@@ -649,8 +649,14 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   raises after it hands its messages over through its channel (it read the pipe with a 100 ms deadline); its
   deadlines are the heartbeat and, while a source is in a call, the moment that call would count as hung (every
   100 ms while a call reported hung has not returned, as before; a call that starts after a wait began is seen at
-  the next turn, the heartbeat at the latest, so a hang is reported 30 to 35 s after it began). Without its
-  wake-up event the session reads with the 100 ms deadline of before. The supervisor waits for its worker's process handle or the stop event
+  the next turn, the heartbeat at the latest, so a hang is reported 30 to 35 s after it began). A call's length is
+  its awake time (item 549, BC-2680): each look of the session adds the step since its previous look at that call,
+  at most 6 s (`contain::AWAKE_STEP_MAX`, one second over the heartbeat that bounds the session's waits), and the
+  next look comes at most that long after the last one. `Instant` counts a sleep of the PC: before, a `poll()`
+  frozen across a sleep was reported `Unavailable{Hung}` and logged at every wake, before the call returned; a sleep,
+  and the time between two connections, now count one step. The cooler's 10 s without a status report are counted
+  the same way, read by read, each step at most 1 s (`cooler::QUIET_STEP_MAX`). Without its wake-up event the
+  session reads with the 100 ms deadline of before. The supervisor waits for its worker's process handle or the stop event
   (it looked every 100 ms), a restart delay ends on the stop event (it looked every 50 ms), and its window waits
   as the worker's does.
 - One-shot commands, outside supervision (no start check, no pipe, no log file): `--probe-nvml <new file>`, the

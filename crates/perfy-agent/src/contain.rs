@@ -28,13 +28,18 @@
 //!   the source is connected again (everything is sent again). Item 255: the runner's thread raises the
 //!   connection thread's wake-up event after each batch it hands over ([`Runner::start_waking`]), and the
 //!   connection thread's next look for a hang is a deadline of its wait ([`Runner::hang_check_at`]).
+//! - Item 549 (BC-2680): a call's length is its awake time, counted look by look: each look adds the step since the
+//!   previous look at that call, at most [`AWAKE_STEP_MAX`]. `Instant` counts a sleep of the PC, and a call frozen
+//!   across a sleep was reported hung at every wake, before the call returned and before the agent's own resume
+//!   notification; a sleep now counts at most one step. The connection thread looks at least every heartbeat while
+//!   connected, so a step while awake stays under the cap; the time between two connections counts one step.
 //! - A new connection learns the state of a source that is down (R28b-F02): a source waiting for its rebuild
 //!   after a panic sends its last `Unavailable{Panicked}` status again, and a source still in a hung call is
 //!   reported `Unavailable{Hung}` again, so the collector never shows such a source as merely silent.
 
 use perfy_model::log::Logger;
 use perfy_model::status::{ReasonCode, SourceStatus};
-use perfy_wire::agent::{AgentMessage, Configure};
+use perfy_wire::agent::{AgentMessage, Configure, HEARTBEAT_INTERVAL_S};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -63,8 +68,13 @@ pub const FORGET: Duration = Duration::from_secs(600);
 /// (T5-F04): the at most 6 builds per worker lifetime of the rule before R28b-F01. Panics with clean drops keep
 /// their slow retries.
 pub const MAX_LEAKS: u32 = 6;
-/// A call into a source longer than this is a hang.
+/// A call into a source longer than this, in awake time, is a hang.
 pub const HANG_LIMIT: Duration = Duration::from_secs(30);
+/// The longest step between two looks at a call that counts toward [`HANG_LIMIT`] (item 549, BC-2680): one second
+/// over the heartbeat, which bounds the connection thread's waits while connected. A longer step is a sleep of the
+/// PC, which `Instant` counts, or a connection thread held up or not connected that long; only this much of it
+/// counts.
+pub const AWAKE_STEP_MAX: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_S + 1);
 
 /// Builds a source on its runner's thread; `Err` says why it cannot run here (logged once, not retried). An `Err`
 /// from a rebuild after a panic is retried after [`FORGET`] and reported (T5-F03).
@@ -89,6 +99,17 @@ enum Command {
 /// The call in progress and when it started (read by the connection thread).
 type Beat = Arc<Mutex<Option<(&'static str, Instant)>>>;
 
+/// The awake time of the call in progress, counted at the connection thread's looks (item 549).
+#[derive(Clone, Copy)]
+struct Watch {
+    /// The start of the call counted (its beat).
+    since: Instant,
+    /// The last look at it.
+    last: Instant,
+    /// Its awake time up to that look.
+    awake: Duration,
+}
+
 /// A source on its own thread.
 pub struct Runner {
     name: &'static str,
@@ -101,6 +122,8 @@ pub struct Runner {
     /// The detail of that report, and the connection it was last sent to.
     hung_detail: String,
     hung_for: Option<u64>,
+    /// The awake time of the call in progress at the last look; `None` without a call then.
+    watch: Option<Watch>,
 }
 
 /// The most bytes of a panic message or a build error in a status detail ([`status_detail`]): the rest of the
@@ -173,6 +196,7 @@ impl Runner {
             hung: None,
             hung_detail: String::new(),
             hung_for: None,
+            watch: None,
         })
     }
 
@@ -200,23 +224,51 @@ impl Runner {
     }
 
     /// When the connection thread must next call [`Runner::hang`] if nothing wakes it before (item 255): just after
-    /// the call in progress passes `limit`, or [`POLL`] after `now` while a call reported hung has not returned (its
-    /// return wakes nothing), as often as before item 255. `None`: no call in progress. A call that starts after this
-    /// look is seen at the connection thread's next turn, its heartbeat at the latest.
+    /// the call in progress passes `limit` in awake time if no sleep comes first, and at most [`AWAKE_STEP_MAX`]
+    /// after the last look at it (item 549: a later look counts only that much of its step), or [`POLL`] after
+    /// `now` while a call reported hung has not returned (its return wakes nothing), as often as before item 255.
+    /// `None`: no call in progress. A call that starts after this look is seen at the connection thread's next
+    /// turn, its heartbeat at the latest.
     pub fn hang_check_at(&self, now: Instant, limit: Duration) -> Option<Instant> {
         let calling = *self.beat.lock().unwrap_or_else(PoisonError::into_inner);
         match (calling, self.hung) {
             (_, Some(_)) => now.checked_add(POLL),
-            (Some((_, since)), None) => since
-                .checked_add(limit)
-                .and_then(|at| at.checked_add(Duration::from_millis(1))),
+            (Some((_, since)), None) => {
+                let (last, awake) = self.watched(since);
+                let rest = limit
+                    .saturating_sub(awake)
+                    .saturating_add(Duration::from_millis(1));
+                last.checked_add(rest.min(AWAKE_STEP_MAX))
+            }
             (None, None) => None,
         }
     }
 
-    /// Checks for a call that has lasted longer than `limit` at `now`: returns the log line and the status
-    /// message to send, once per hang and connection (a new `generation` is told again, R28b-F02). When a hung
-    /// call returns, the source is connected again (`generation`).
+    /// The last look at the call that started at `since` and its awake time then; for a call not looked at yet,
+    /// its start and no time.
+    fn watched(&self, since: Instant) -> (Instant, Duration) {
+        match self.watch {
+            Some(w) if w.since == since => (w.last, w.awake),
+            _ => (since, Duration::ZERO),
+        }
+    }
+
+    /// A look at `now` at the call that started at `since`: adds the step since the last look at it, at most
+    /// [`AWAKE_STEP_MAX`], and returns the call's awake time (item 549).
+    fn look(&mut self, since: Instant, now: Instant) -> Duration {
+        let (last, awake) = self.watched(since);
+        let awake = awake.saturating_add(now.saturating_duration_since(last).min(AWAKE_STEP_MAX));
+        self.watch = Some(Watch {
+            since,
+            last: last.max(now),
+            awake,
+        });
+        awake
+    }
+
+    /// Checks for a call that has lasted longer than `limit` in awake time at `now` (a look, item 549): returns the
+    /// log line and the status message to send, once per hang and connection (a new `generation` is told again,
+    /// R28b-F02). When a hung call returns, the source is connected again (`generation`).
     pub fn hang(
         &mut self,
         now: Instant,
@@ -224,8 +276,15 @@ impl Runner {
         generation: Option<u64>,
     ) -> Option<(String, Option<AgentMessage>)> {
         let calling = *self.beat.lock().unwrap_or_else(PoisonError::into_inner);
+        let awake = match calling {
+            Some((_, since)) => self.look(since, now),
+            None => {
+                self.watch = None;
+                Duration::ZERO
+            }
+        };
         match (calling, self.hung) {
-            (Some((call, since)), None) if now.saturating_duration_since(since) > limit => {
+            (Some((call, _)), None) if awake > limit => {
                 self.hung = Some(call);
                 self.hung_for = generation;
                 let detail = format!("{call}() did not return within {} ms", limit.as_millis());
