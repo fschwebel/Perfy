@@ -78,17 +78,8 @@ fn the_rail_of_a_narrow_window_opens_every_page() {
                 assert!(nav.width() > look.rail_width, "{width}: {nav:?}");
             }
             for page in perfy::ui::app::Page::ALL {
-                // The entry's button (a page's heading may carry the same name); Advice is named with its count.
-                let button = h
-                    .query_all_by_role_and_label(egui::accesskit::Role::Button, page.title())
-                    .next()
-                    .map(|entry| entry.click())
-                    .is_some();
-                if button {
-                    h.run();
-                } else {
-                    open(&mut h, page.title());
-                }
+                // The entry's button, known by its place in the side bar (BC-3531); Advice is named with its count.
+                open(&mut h, page.title());
                 assert_eq!(h.state().page, page, "{width}: {}", page.title());
             }
         }

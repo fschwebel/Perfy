@@ -203,19 +203,36 @@ pub fn trace_harness(look: Look) -> Harness<'static, App> {
     source_harness(trace_source(), look)
 }
 
-/// Opens a page through its side-bar entry.
+/// The right edge of the side bar (the `perfy-nav` panel) as drawn, in the physical pixels of AccessKit's bounding
+/// boxes (the window's scale can change, from Settings): the rail of icons below the look's `rail_below`, else the
+/// full bar. The entries end within it; the page and its range bar lie to the right.
+pub fn side_bar_edge(h: &Harness<'static, App>) -> f64 {
+    let look = perfy::ui::look::current(&h.ctx);
+    let width = if h.ctx.content_rect().width() < look.rail_below {
+        look.rail_width
+    } else {
+        look.nav_width
+    };
+    f64::from(width * h.ctx.pixels_per_point()) + 0.5
+}
+
+/// Opens a page through its side-bar entry: the button of the side bar named like the page, or named "<page>, ..."
+/// (ADVICE-BADGE: Advice's is "Advice, 5 items to act on" while advice is to act on). A page's own widgets can carry
+/// a page's name (the range bar's "Now" button, the heading "About"): the entry is known by its place in the side bar
+/// (a widget whose right edge is within `side_bar_edge`), not by its name (BC-3531).
 pub fn open(h: &mut Harness<'static, App>, page: &str) {
-    // ADVICE-BADGE: the Advice entry is named "Advice, 5 items to act on" while advice is to act on.
-    if h.query_all_by_label(page).next().is_none() {
-        h.get_by_label_contains(&format!("{page}, ")).click();
-        h.run();
-        return;
-    }
-    // The side-bar entry is a button; the page's own heading, once shown, is a label of the same name ("About").
-    match h.query_by_role_and_label(egui::accesskit::Role::Button, page) {
-        Some(entry) => entry.click(),
-        None => h.get_by_label(page).click(),
-    }
+    let edge = side_bar_edge(h);
+    let with_count = format!("{page}, ");
+    let entry = h
+        .query_all_by(|n| {
+            n.role() == egui::accesskit::Role::Button
+                && n.bounding_box().is_some_and(|b| b.x1 <= edge)
+                && n.label()
+                    .is_some_and(|l| l == page || l.starts_with(&with_count))
+        })
+        .next()
+        .unwrap_or_else(|| panic!("the side bar has no entry named {page}"));
+    entry.click();
     h.run();
 }
 

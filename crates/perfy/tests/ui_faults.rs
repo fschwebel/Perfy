@@ -183,8 +183,34 @@ fn faults_now(h: &Harness<'static, App>) -> BTreeSet<String> {
         .collect()
 }
 
-/// The presses of a campaign, by the role of the widget pressed.
-type Pressed = BTreeMap<Role, u64>;
+/// The presses of a campaign: by the role of the widget pressed, and by its name when it has one.
+#[derive(Debug, Default)]
+struct Pressed {
+    roles: BTreeMap<Role, u64>,
+    names: BTreeMap<String, u64>,
+}
+
+impl Pressed {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn count(&mut self, role: Role, name: Option<&str>) {
+        *self.roles.entry(role).or_default() += 1;
+        if let Some(name) = name {
+            *self.names.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+
+    /// How many times a widget named `name` was pressed.
+    fn named(&self, name: &str) -> u64 {
+        self.names.get(name).copied().unwrap_or(0)
+    }
+}
+
+/// The range bar's button that returns to now (key End), which Measurements and Bottlenecks share. Named like the
+/// Now page, so that the campaign once took it for the side bar's entry (BC-3531).
+const NOW: &str = "Now";
 
 /// Presses the widgets of the current page that a user presses, once each, at most `budget` of them, each scrolled to
 /// first as a user does: the collapsed sections open (hostile values inside them are drawn), the check boxes toggle,
@@ -192,38 +218,47 @@ type Pressed = BTreeMap<Role, u64>;
 /// those a user reaches to click, toggle, pick from, drag or type into (`egui::accessibility::is_input`): the campaign
 /// pressed the `Button` role alone (BC-3428), which left out the radio buttons and the check boxes, and since egui
 /// 0.37 the collapsing headers (`DisclosureTriangle`). The next widget is the first in tree order of the role pressed
-/// least often on the page, so that a small budget reaches each kind of widget the page has. The side bar's page
-/// entries and a failure notice's "Try again now" are left alone, and nothing here reaches outside the window (the
-/// local facts are fixed, the feed is in memory, no preferences are stored). Counts the presses in `pressed`. Returns
-/// the faults the guard holds after the scroll or the press that raised them, the first ones met: the next draw of a
-/// page without a panic forgets its fault, so a fault that one press raises is read before any other frame (BC-3430:
-/// read once after every press, it was gone, and "Try again now" was pressed as any other button).
+/// least often on the page, so that a small budget reaches each kind of widget the page has. The side bar's widgets
+/// (the page entries, known by their place in the `perfy-nav` panel and not by their names: a page's own widget can
+/// carry a page's name, as the range bar's "Now" does, BC-3531) and a failure notice's "Try again now" are left alone,
+/// and nothing here reaches outside the window (the local facts are fixed, the feed is in memory, no preferences are
+/// stored). Counts the presses in `pressed`. Returns the faults the guard holds after the scroll or the press that
+/// raised them, the first ones met: the next draw of a page without a panic forgets its fault, so a fault that one
+/// press raises is read before any other frame (BC-3430: read once after every press, it was gone, and "Try again
+/// now" was pressed as any other button).
 fn press_widgets(
     h: &mut Harness<'static, App>,
     budget: usize,
     pressed: &mut Pressed,
 ) -> BTreeSet<String> {
-    let titles: Vec<&str> = Page::ALL.iter().map(|p| p.title()).collect();
     let mut done = BTreeSet::new();
-    let mut here = Pressed::new();
+    let mut here: BTreeMap<Role, u64> = BTreeMap::new();
     for _ in 0..budget {
         // A widget is known by its role and name; a combo box has no name, only its value, and is known by its node.
-        // `min_by_key` keeps the first of the widgets whose role is pressed least often: tree order within a role.
+        // `min_by_key` keeps the first of the widgets whose role is pressed least often on this page, then whose name
+        // the campaign has pressed least often so far (a name no case pressed yet comes first, so that the widgets
+        // that every page shares, like the range bar's "Now", are reached under a small budget): tree order after that.
+        // The window's scale can change under a press (Settings), and the side bar's width with it.
+        let edge = side_bar_edge(h);
         let next = h
-            .query_all_by(|n| egui::accessibility::is_input(n.role()))
+            .query_all_by(|n| {
+                egui::accessibility::is_input(n.role())
+                    && n.bounding_box().is_none_or(|b| b.x1 > edge)
+            })
             .map(|n| {
                 let node = n.accesskit_node();
                 (node.role(), node.label(), node.id())
             })
             .filter(|(role, name, id)| match name {
-                Some(l) => {
-                    !titles.contains(&l.as_str())
-                        && l != TRY_AGAIN
-                        && !done.contains(&(*role, l.clone()))
-                }
+                Some(l) => l != TRY_AGAIN && !done.contains(&(*role, l.clone())),
                 None => !done.contains(&(*role, format!("{id:?}"))),
             })
-            .min_by_key(|(role, ..)| here.get(role).copied().unwrap_or(0));
+            .min_by_key(|(role, name, _)| {
+                (
+                    here.get(role).copied().unwrap_or(0),
+                    name.as_deref().map_or(0, |l| pressed.named(l)),
+                )
+            });
         let Some((role, name, id)) = next else { break };
         done.insert((role, name.clone().unwrap_or_else(|| format!("{id:?}"))));
         *here.entry(role).or_default() += 1;
@@ -250,7 +285,7 @@ fn press_widgets(
             return scrolled;
         }
         if act(h, |n| n.click()) {
-            *pressed.entry(role).or_default() += 1;
+            pressed.count(role, name.as_deref());
         }
         h.run();
         let faults = faults_now(h);
@@ -259,6 +294,64 @@ fn press_widgets(
         }
     }
     BTreeSet::new()
+}
+
+/// BC-3531: the campaign presses the range bar's "Now" on both pages that share it, and leaves the side bar's entries
+/// alone, in the full side bar and in the rail of a narrow window. Before, every widget named like a page title was
+/// skipped, which took "Now" for the Now page's entry.
+#[test]
+fn the_campaign_presses_the_range_bars_now_and_not_the_side_bars_entries() {
+    for (page, width) in [
+        (Page::History, 1280.0),
+        (Page::Timeline, 1280.0),
+        (Page::History, 700.0),
+        (Page::Timeline, 700.0),
+    ] {
+        let mut h = source_harness(TraceSource::new(fixture_trace()), DARK);
+        h.set_size(egui::vec2(width, 900.0));
+        h.state_mut().page = page;
+        h.run();
+        pass(&mut h, 0.2);
+        let mut pressed = Pressed::new();
+        let faults = press_widgets(&mut h, 60, &mut pressed);
+        assert!(faults.is_empty(), "{page:?} at {width}: {faults:?}");
+        assert!(
+            pressed.named(NOW) > 0,
+            "{page:?} at {width}: Now never pressed ({pressed:?})"
+        );
+        // The Now page's entry is named like the range bar's button: it is the one name the sweep leaves out.
+        for title in Page::ALL
+            .map(|p| p.title())
+            .into_iter()
+            .filter(|t| *t != NOW)
+        {
+            assert_eq!(
+                pressed.named(title),
+                0,
+                "{page:?} at {width}: pressed the side bar's {title}"
+            );
+        }
+    }
+}
+
+/// BC-3531: `common::open` finds the side bar's entry by its place, so "Now" opens the Now page while Measurements
+/// shows its own "Now" button. It panicked with "two or more nodes".
+#[test]
+fn open_finds_the_side_bars_entry_while_a_page_has_a_widget_of_the_same_name() {
+    for width in [1280.0, 700.0] {
+        let mut h = source_harness(TraceSource::new(fixture_trace()), DARK);
+        h.set_size(egui::vec2(width, 900.0));
+        h.run();
+        open(&mut h, "Measurements");
+        pass(&mut h, 0.2);
+        assert_eq!(h.state().page, Page::History, "{width}");
+        assert!(
+            h.query_all_by_role_and_label(Role::Button, NOW).count() >= 2,
+            "{width}: the page shows its own Now button next to the side bar's"
+        );
+        open(&mut h, "Now");
+        assert_eq!(h.state().page, Page::Now, "{width}");
+    }
 }
 
 /// Every page of `h`, in a window `width` points wide, drawn and then pressed (at most `presses` presses, counted in
@@ -375,20 +468,27 @@ fn every_page_draws_hostile_data() {
     if perfy_testkit::prop::whole_campaigns() {
         let missing: Vec<Role> = PRESSED_ROLES
             .into_iter()
-            .filter(|role| !pressed.contains_key(role))
+            .filter(|role| !pressed.roles.contains_key(role))
             .collect();
         assert!(
             missing.is_empty(),
             "never pressed: {missing:?} ({pressed:?})"
         );
+        // BC-3531: the range bar's "Now" (Measurements and Bottlenecks) was left alone, taken for a side-bar entry.
+        assert!(pressed.named(NOW) > 0, "Now never pressed ({pressed:?})");
     }
 }
 
 #[test]
 fn slow_every_page_draws_hostile_data_campaign() {
+    let mut pressed = Pressed::new();
     perfy_testkit::check("window-hostile-data-campaign", 100, |rng, case| {
-        hostile_case(rng, case, 40, &mut Pressed::new())
+        hostile_case(rng, case, 40, &mut pressed)
     });
+    // BC-3412, BC-3531: one replayed case need not reach the range bar's "Now".
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(pressed.named(NOW) > 0, "Now never pressed ({pressed:?})");
+    }
 }
 
 /// Item 526 (BC-3428): the settings generator draws every choice without a pending change, and with one each choice
