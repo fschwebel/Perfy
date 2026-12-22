@@ -203,13 +203,18 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   Only that error proves the cause: a vendor driver or the policy that gives a Remote Desktop session the graphics
   card serves the session's OpenGL itself, so another graphics failure there keeps the driver advice.
   Where a panic happened (`ui::start::Origin`): `perfy.exe` installs a panic hook (`ui::start::record_panics`, called
-  by `ui::start::run_window` before eframe's run, once per process) that records the source file of each panic on the panicking thread, then calls the default hook (the line
-  on standard error stays). winit catches a panic of a window message's handler and raises it again with
+  by `ui::start::run_window` before eframe's run, once per process) that records the source file and line of each panic on the panicking thread (`ui::start::PanicSite`), then
+  calls the default hook (the line on standard error stays). winit catches a panic of a window message's handler and raises it again with
   `resume_unwind`, which calls no hook and carries no location, so the hook is the one place that sees it.
   `ui::start::origin` reads the crate from the file: a registry folder `<name>-<version>` for eframe, egui_glow,
   glow, glutin, glutin-winit and glutin_wgl_sys (the graphics) or winit and egui-winit (the window), `crates\perfy`
-  or `crates\perfy-*` for Perfy's own crates, anything else (or no file) another crate. The record holds one path per
-  thread and is read once.
+  or `crates\perfy-*` for Perfy's own crates, anything else (or no file) another crate. The record holds one place per
+  thread and is read once. The technical detail of a panic reads `panic: <message> (at <file name>:<line>)`
+  (`ui::start::panic_text`, item 578): the place keeps only the last component of the recorded path, since the build
+  records the account's profile folder in a debug build and Cargo's registry folder in a dependency's path, and a
+  release build's `--remap-path-prefix` (`xtask/src/remap.rs`) leaves roots such as `%USERPROFILE%`, `%CARGO_HOME%`
+  or `%PERFY%` that tell a reader nothing; the message is redacted and cut to 200 bytes before the place is added, so
+  that the 300-byte cut of the detail never takes the place off. Without a record (no hook), the detail has no place.
 
   The box then says what Perfy's service does meanwhile, from the Service Control Manager's answer for the service
   `Perfy` (`ui::start::Service::query`, `SERVICE_QUERY_STATUS` only): with a process, "Perfy's service does not need

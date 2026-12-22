@@ -128,8 +128,13 @@ pub enum End {
     Closed,
     /// eframe returned an error ([`reason`]).
     Error(Failure),
-    /// A panic unwound out of eframe: its message and where it happened.
-    Panic { message: String, origin: Origin },
+    /// A panic unwound out of eframe: its message, the crate where it happened and the place in the source
+    /// ([`PanicSite::shown`]: the file's name and the line; none without the hook).
+    Panic {
+        message: String,
+        origin: Origin,
+        at: Option<String>,
+    },
 }
 
 /// What the box of a window that stopped while it ran advises if it stops again.
@@ -193,12 +198,36 @@ fn is_crate_folder(folder: &str, name: &str) -> bool {
         .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-thread_local! {
-    /// The source file of the last panic on this thread, recorded by the hook of [`record_panics`]: one path at most.
-    static PANIC_FILE: Cell<Option<String>> = const { Cell::new(None) };
+/// The most bytes of the file name that [`PanicSite::shown`] keeps.
+const MAX_SITE_FILE: usize = 64;
+
+/// Where a panic happened in the source, as the hook of [`record_panics`] sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanicSite {
+    /// The source file as the build recorded it: relative to the workspace for Perfy's crates, under Cargo's registry
+    /// for a dependency's (`%CARGO_HOME%\registry\src\...` after the release build's path remapping, the build
+    /// account's profile folder in a debug build).
+    pub file: String,
+    pub line: u32,
 }
 
-/// Installs, once per process, a panic hook that records the source file of each panic on the thread that panics
+impl PanicSite {
+    /// The place as the technical detail shows it, `<file name>:<line>`: only the last component of the path, so that
+    /// no folder of the build account (a profile folder, the registry's) reaches the box or a report, and the name
+    /// escaped and bounded by [`MAX_SITE_FILE`] bytes.
+    pub fn shown(&self) -> String {
+        let name = self.file.rsplit(['\\', '/']).next().unwrap_or_default();
+        format!("{}:{}", sanitize::text(name, MAX_SITE_FILE), self.line)
+    }
+}
+
+thread_local! {
+    /// The place of the last panic on this thread, recorded by the hook of [`record_panics`]: one at most.
+    static PANIC_SITE: Cell<Option<PanicSite>> = const { Cell::new(None) };
+}
+
+/// Installs, once per process, a panic hook that records the source file and line of each panic on the thread that
+/// panics
 /// and then calls the hook it replaced (the default one writes the panic on standard error). The file is read where
 /// the panic ends the window's run ([`run_guarded`]): winit catches a panic of a window message's handler and raises
 /// it again after the message with `resume_unwind`, which calls no hook and keeps the payload alone, so the hook is
@@ -209,16 +238,19 @@ pub fn record_panics() {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // `try_with`: a panic while the thread's locals are destroyed records nothing.
-            let file = info.location().map(|at| at.file().to_owned());
-            let _ = PANIC_FILE.try_with(|last| last.set(file));
+            let site = info.location().map(|at| PanicSite {
+                file: at.file().to_owned(),
+                line: at.line(),
+            });
+            let _ = PANIC_SITE.try_with(|last| last.set(site));
             previous(info);
         }));
     });
 }
 
-/// The source file of the last panic on this thread that the hook of [`record_panics`] recorded, which it forgets.
-pub fn last_panic_file() -> Option<String> {
-    PANIC_FILE.try_with(Cell::take).ok().flatten()
+/// The place of the last panic on this thread that the hook of [`record_panics`] recorded, which it forgets.
+pub fn last_panic_site() -> Option<PanicSite> {
+    PANIC_SITE.try_with(Cell::take).ok().flatten()
 }
 
 /// Perfy's service (the collector) when the box is made: whether the box may say that it keeps recording.
@@ -420,16 +452,35 @@ pub fn creating<T, E>(stage: &Cell<Stage>, create: impl FnOnce() -> Result<T, E>
 
 /// Runs `run` (eframe's run) and says how it ended: a panic that unwinds out of it is caught here, so that the
 /// window's failure gets its box instead of ending the process with the panic message on standard error alone. A
-/// panic's origin comes from the file that the hook of [`record_panics`] recorded on this thread ([`Origin::Other`]
-/// without the hook).
+/// panic's origin and place come from the file and line that the hook of [`record_panics`] recorded on this thread
+/// ([`Origin::Other`] and no place without the hook).
 pub fn run_guarded(run: impl FnOnce() -> Result<(), eframe::Error>) -> End {
     match catch_unwind(AssertUnwindSafe(run)) {
         Ok(Ok(())) => End::Closed,
         Ok(Err(e)) => End::Error(reason(&e)),
-        Err(payload) => End::Panic {
-            message: panic_message(payload.as_ref()),
-            origin: origin(last_panic_file().as_deref()),
-        },
+        Err(payload) => {
+            let site = last_panic_site();
+            End::Panic {
+                message: panic_message(payload.as_ref()),
+                origin: origin(site.as_ref().map(|site| site.file.as_str())),
+                at: site.as_ref().map(PanicSite::shown),
+            }
+        }
+    }
+}
+
+/// The most bytes of a panic's message in the failure's text: the rest of [`MAX_DETAIL`] keeps the place of the
+/// panic, which the detail's cut would otherwise take off the end.
+const MAX_PANIC_MESSAGE: usize = 200;
+
+/// The failure's text of a panic: `panic: <message> (at <file name>:<line>)`, the message redacted and bounded by
+/// [`MAX_PANIC_MESSAGE`] (redacted first, so that the cut leaves no part of a profile folder's name), the place left
+/// out when the hook did not record it.
+fn panic_text(message: &str, at: Option<&str>, redaction: &Redaction) -> String {
+    let message = sanitize::redacted(message, redaction, MAX_PANIC_MESSAGE);
+    match at {
+        Some(at) => format!("panic: {message} (at {at})"),
+        None => format!("panic: {message}"),
     }
 }
 
@@ -475,10 +526,14 @@ pub fn outcome(
     let failure = match end {
         End::Closed => return Ok(()),
         End::Error(failure) => failure,
-        End::Panic { message, origin } => Failure {
+        End::Panic {
+            message,
+            origin,
+            at,
+        } => Failure {
             part: panic_part(&message),
             origin: Some(origin),
-            text: format!("panic: {message}"),
+            text: panic_text(&message, at.as_deref(), redaction),
         },
     };
     Err(RunError {
@@ -812,6 +867,7 @@ mod tests {
                 message: "failed to find a matching configuration for creating glutin config"
                     .to_owned(),
                 origin: Origin::Graphics,
+                at: None,
             },
             local,
             &redaction(),
@@ -822,6 +878,7 @@ mod tests {
             End::Panic {
                 message: "Failed to get window handle".to_owned(),
                 origin: Origin::Graphics,
+                at: None,
             },
         );
         let shown = pixel_format.notice.expect("a box").text;
@@ -884,10 +941,28 @@ mod tests {
         text.split("\n\n").nth(1).unwrap_or_default().to_owned()
     }
 
+    /// `end` without the place of a panic, which must be a line of this file (the tests that compare the ends of
+    /// `run_guarded` leave the place to their own tests, as a line number moves with every edit).
+    fn unlocated(end: End) -> End {
+        match end {
+            End::Panic {
+                message,
+                origin,
+                at: Some(at),
+            } if at.starts_with("start.rs:") => End::Panic {
+                message,
+                origin,
+                at: None,
+            },
+            other => other,
+        }
+    }
+
     fn panicked(origin: Origin) -> End {
         End::Panic {
             message: "attempt to subtract with overflow".to_owned(),
             origin,
+            at: None,
         }
     }
 
@@ -1011,22 +1086,115 @@ mod tests {
     #[test]
     fn the_panic_hook_locates_the_panic_that_ended_the_run() {
         record_panics();
-        let end = run_guarded(|| panic!("in App::ui"));
+        let end = unlocated(run_guarded(|| panic!("in App::ui")));
         let other_thread = std::thread::spawn(|| {
-            catch_unwind(|| panic!("in the data thread")).is_err() && last_panic_file().is_some()
+            catch_unwind(|| panic!("in the data thread")).is_err() && last_panic_site().is_some()
         })
         .join();
-        let here = last_panic_file();
+        let here = last_panic_site();
         assert_eq!(
             (end, other_thread.ok(), here),
             (
                 End::Panic {
                     message: "in App::ui".to_owned(),
-                    origin: Origin::Perfy
+                    origin: Origin::Perfy,
+                    at: None
                 },
                 Some(true),
                 None
             )
+        );
+    }
+
+    /// Item 578: a window stopped by a panic puts the panic's file and line in the technical detail, as the hook saw
+    /// them, and in the line for standard error: a report carries the place and not the message alone.
+    #[test]
+    fn the_detail_of_a_window_stopped_by_a_panic_names_its_file_and_line() {
+        record_panics();
+        let line = Cell::new(0);
+        let result = run_window(
+            |creator| {
+                let _app = call(creator)?;
+                line.set(line!() + 1);
+                panic!("attempt to subtract with overflow")
+            },
+            blank,
+            local,
+            &redaction(),
+        )
+        .unwrap_err();
+        let shown = result.notice.expect("a box").text;
+        let expected = format!(
+            "panic: attempt to subtract with overflow (at start.rs:{})",
+            line.get()
+        );
+        assert_eq!(
+            (
+                shown.ends_with(&format!("Technical detail: {expected}")),
+                result.message
+            ),
+            (true, expected)
+        );
+    }
+
+    /// The place is the file's name: a panic in a dependency under a user profile's registry folder, a path of a
+    /// release build (remapped) and a workspace-relative path show no folder, and a message that holds a profile
+    /// folder is redacted.
+    #[test]
+    fn the_place_of_a_panic_shows_no_folder_and_the_message_is_redacted() {
+        let sites = [
+            r"C:\Users\jdoe\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.30.0\src\ui.rs",
+            r"%USERPROFILE%\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.30.0\src\ui.rs",
+            r"%CARGO_HOME%/registry/src/x/egui-0.30.0/src/ui.rs",
+            r"crates\perfy\src\ui\pages\mod.rs",
+            "main.rs",
+        ]
+        .map(|file| {
+            PanicSite {
+                file: file.to_owned(),
+                line: 12,
+            }
+            .shown()
+        });
+        let shown = text(
+            Stage::Running,
+            End::Panic {
+                message: r"cannot read C:\Users\jdoe\AppData\x.toml".to_owned(),
+                origin: Origin::Other,
+                at: Some(sites[0].clone()),
+            },
+        );
+        assert_eq!(
+            (sites, shown.ends_with(
+                r"Technical detail: panic: cannot read %USERPROFILE%\AppData\x.toml (at ui.rs:12)"
+            )),
+            (
+                ["ui.rs:12", "ui.rs:12", "ui.rs:12", "mod.rs:12", "main.rs:12"].map(str::to_owned),
+                true
+            )
+        );
+    }
+
+    /// A long panic message (a failed assertion that prints its operands) is cut before the place, so that the
+    /// 300-byte detail still ends with the place.
+    #[test]
+    fn a_long_panic_message_keeps_the_place_in_the_detail() {
+        let shown = text(
+            Stage::Running,
+            End::Panic {
+                message: "x".repeat(2_000),
+                origin: Origin::Perfy,
+                at: Some("start.rs:7".to_owned()),
+            },
+        );
+        let detail = shown
+            .rsplit("Technical detail: ")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            detail.len() <= MAX_DETAIL
+                && detail.ends_with(&format!("{} (at start.rs:7)", sanitize::ELLIPSIS)),
+            "{detail}"
         );
     }
 
@@ -1235,7 +1403,9 @@ mod tests {
             creating(&created, || Ok(())),
         ];
         record_panics();
-        let end = run_guarded(|| creating(&panicked, || panic!("in App::new")));
+        let end = unlocated(run_guarded(|| {
+            creating(&panicked, || panic!("in App::new"))
+        }));
         assert_eq!(
             ([failed.get(), panicked.get(), created.get()], results, end),
             (
@@ -1243,7 +1413,8 @@ mod tests {
                 [Err("cannot start the data thread".to_owned()), Ok(())],
                 End::Panic {
                     message: "in App::new".to_owned(),
-                    origin: Origin::Perfy
+                    origin: Origin::Perfy,
+                    at: None
                 }
             )
         );
@@ -1260,8 +1431,8 @@ mod tests {
                     "cannot start the data thread: denied".into(),
                 ))
             }),
-            run_guarded(|| panic!("swap failed")),
-            run_guarded(|| std::panic::panic_any(7_u8)),
+            unlocated(run_guarded(|| panic!("swap failed"))),
+            unlocated(run_guarded(|| std::panic::panic_any(7_u8))),
         ];
         assert_eq!(
             ends,
@@ -1270,11 +1441,13 @@ mod tests {
                 failure(Part::Application, "cannot start the data thread: denied"),
                 End::Panic {
                     message: "swap failed".to_owned(),
-                    origin: Origin::Perfy
+                    origin: Origin::Perfy,
+                    at: None
                 },
                 End::Panic {
                     message: "no message".to_owned(),
-                    origin: Origin::Perfy
+                    origin: Origin::Perfy,
+                    at: None
                 },
             ]
         );
@@ -1366,14 +1539,15 @@ mod tests {
             local,
             &redaction(),
         );
-        let end = run_guarded(|| panic!("in App::ui"));
+        let end = unlocated(run_guarded(|| panic!("in App::ui")));
         assert_eq!(
             (closed, end),
             (
                 Ok(()),
                 End::Panic {
                     message: "in App::ui".to_owned(),
-                    origin: Origin::Perfy
+                    origin: Origin::Perfy,
+                    at: None
                 }
             )
         );
