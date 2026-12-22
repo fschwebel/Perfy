@@ -48,9 +48,13 @@ fn gallery_app() -> App {
     ))))
 }
 
-/// [`gallery_app`] on `clock`.
+/// [`gallery_app`] on `clock`. The source replays the 15 minutes the window keeps of each series
+/// (`TraceSource::with_live_span`, item 510: the same rings, latest values and periods as the whole hour), all of it
+/// in the window's first pass.
 fn gallery_app_on(clock: Arc<ManualClock>) -> App {
-    let source = TraceSource::new(machine::live_hour()).with_inventory(machine::inventory());
+    let source = TraceSource::new(machine::live_hour())
+        .with_live_span()
+        .with_inventory(machine::inventory());
     App::new(AppConfig {
         feed: Box::new(InlineFeed::new(source)),
         clock,
@@ -358,7 +362,7 @@ impl Window {
             size,
             time: 0.0,
         };
-        // The fonts and the look apply from the pass after the first.
+        // The fonts and the look apply in the first pass (`App::draw`); the cards of Now settle over the first two.
         w.passes(6, Vec::new());
         w
     }
@@ -571,10 +575,11 @@ fn a_tile_click_scrolls_to_its_card_after_a_card_above_changed_while_placed() {
     );
 }
 
-/// Item 509: every card is laid out again in the first pass after what shapes the cards changed (here the catalogue,
-/// the status, the inventory and the first data arriving after the first passes): cards first laid out before the data
-/// arrived (a few rows) take their full height, so that the page's height and its scroll bar are those of every card
-/// laid out.
+/// Items 509 and 536: every card is laid out again, in two passes in a row, after what shapes the cards changed (here
+/// the catalogue, the status, the inventory and the first data, all of it in the window's first pass): the heights of
+/// the second pass, whose egui grids are sized from the first, are the places kept, so that the page's height and its
+/// scroll bar are those of every card laid out (BC-3516: 3,747 points against 3,751 while the places of the first
+/// pass stayed, the board's card 4 points short).
 #[test]
 fn the_places_of_the_cards_follow_the_data() {
     let mut w = Window::new(egui::vec2(1280.0, 900.0));

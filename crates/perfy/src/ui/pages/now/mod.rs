@@ -250,11 +250,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // every card out again shapes them all anew (1.3 ms on the gallery's desktop). The page's last card is always laid
     // out: with no focus, Shift+Tab gives the focus to the last widget laid out in the pass before (egui 0.37), Open
     // Task Manager as without placing.
+    // Item 536 (BC-3516): each time, the cards are laid out in two passes in a row before they are placed. A pass
+    // sizes an egui grid's rows and columns from the grid's previous pass (egui 0.37) and draws a new grid invisible,
+    // so a card laid out once after a change of shape or a time without layout (its grids last drawn with other
+    // contents, or never) can be a few points from its height; the second pass gives the height it keeps.
     let shape = CardsShape::of(model);
     let now: i64 = model.now().map_or(0, perfy_model::time::Timestamp::micros);
-    let laid_out: Option<(CardsShape, i64)> = ui.ctx().data(|d| d.get_temp(cards_laid_out_id()));
-    let recent = laid_out.is_some_and(|(s, at)| {
-        s == shape && (0..CARDS_LAID_OUT_EVERY_US).contains(&now.saturating_sub(at))
+    let pass = ui.ctx().cumulative_pass_nr();
+    let laid_out: Option<CardsLaidOut> = ui.ctx().data(|d| d.get_temp(cards_laid_out_id()));
+    let recent = laid_out.is_some_and(|l| {
+        l.settled
+            && l.shape == shape
+            && (0..CARDS_LAID_OUT_EVERY_US).contains(&now.saturating_sub(l.at))
     });
     let place = widgets::may_place_hidden_cards(ui) && !strip::scroll_pending(ui.ctx()) && recent;
     widgets::begin_cards(ui);
@@ -298,10 +305,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(8.0);
     }
     // Every card was laid out in this pass: their places are those of this shape and this time (not in a pass egui
-    // discards, whose heights are not kept).
+    // discards, whose heights are not kept), settled when the pass before laid them out at the same shape.
     if !place && !ui.ctx().will_discard() {
+        let settled =
+            laid_out.is_some_and(|l| l.shape == shape && l.pass.checked_add(1) == Some(pass));
+        let record = CardsLaidOut {
+            shape,
+            at: now,
+            pass,
+            settled,
+        };
         ui.ctx()
-            .data_mut(|d| d.insert_temp(cards_laid_out_id(), (shape, now)));
+            .data_mut(|d| d.insert_temp(cards_laid_out_id(), record));
     }
     if processes && processes_section(ui, model, profile, app.task_manager_note.as_deref()) {
         app.open_task_manager();
@@ -337,7 +352,19 @@ impl CardsShape {
     }
 }
 
-/// Where Now keeps the shape and the time (µs) for which every card was last laid out (item 509).
+/// The last pass that laid every card of Now out (items 509 and 536).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardsLaidOut {
+    shape: CardsShape,
+    /// The model's time, µs.
+    at: i64,
+    /// egui's pass number (`Context::cumulative_pass_nr`).
+    pass: u64,
+    /// The pass before also laid every card out, at the same shape: the heights are those the cards keep.
+    settled: bool,
+}
+
+/// Where Now keeps [`CardsLaidOut`] (item 509).
 fn cards_laid_out_id() -> egui::Id {
     egui::Id::unique("perfy-now-cards-laid-out")
 }

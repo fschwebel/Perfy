@@ -1366,7 +1366,8 @@ impl App {
             ui.ctx().options_mut(|o| o.zoom_with_keyboard = false);
         }
         // The look's tokens, text styles, spacing and visuals for both themes, once the fonts set above are in effect
-        // (they apply from the next frame, and the look's text styles name the embedded families).
+        // (egui 0.37 applies them at once in a pass that has laid out no text yet, as the window's first, else from the
+        // next pass; the look's text styles name the embedded families).
         // DEC-175: the accent follows Windows unless the user chose Perfy's own, read again every
         // `ACCENT_PERIOD` seconds, so that a change in Windows Settings shows without a restart.
         let now = ui.input(|i| i.time);

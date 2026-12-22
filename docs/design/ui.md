@@ -2715,6 +2715,10 @@ repeated local hour visible.
     data, a capture that stops, a drive that goes idle) within 5 s; a card whose contents changed since takes its new
     height when it comes into view. Not at every second of data: egui drops the shaped texts of a card not laid out in
     a pass, and laying every card out again shapes them all anew (1.3 ms for the gallery's desktop);
+  - each time, every card is laid out in two passes in a row before any is placed (item 536): egui 0.37 sizes a
+    grid's rows and columns from the grid's previous pass and draws a new grid invisible, so the first pass after a
+    change, or after 5 s of places, can leave a card a few points from its height (the gallery's board card 4 points
+    short when the whole replay arrived in the window's first pass); the second pass gives the height kept;
   - every card is laid out in the pass in which a tile asks to scroll to its card: egui computes the scroll's target
     once, from the card's place as laid out in that pass;
   - the page's last card (Processes, with Open Task Manager) is always laid out: with nothing focused, Shift+Tab gives
