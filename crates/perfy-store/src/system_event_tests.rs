@@ -198,3 +198,38 @@ fn the_window_counts_per_day_inside_the_coverage() {
     assert_eq!(w.from, at(D0 + 24 * HOUR));
     assert_eq!(w.days.len(), 1);
 }
+
+/// Item 583 (BC-3570): a row the window read skips, here a kind out of range that only a damaged file holds, counts
+/// against [`MAX_WINDOW_EVENTS`] like a row it counts. The damaged row comes first and is followed by
+/// `MAX_WINDOW_EVENTS` rows: the read is cut before the last of them, and the window ends at that row's time. Skipped
+/// uncounted, the read would count the last row too and report the whole coverage, while a row past its limit was
+/// never read.
+#[test]
+fn a_row_the_window_skips_counts_against_its_limit() {
+    let (_dir, mut conn) = store("sysev-window-skipped");
+    record(&mut conn, &batch(Vec::new(), D0, D0 + 40 * HOUR)).expect("coverage");
+    let n = i64::try_from(MAX_WINDOW_EVENTS).expect("limit");
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .expect("pragma");
+    conn.execute(
+        "INSERT INTO system_event (ts, kind, record) VALUES (?1, 300, 0)",
+        [D0 + 1],
+    )
+    .expect("damaged row");
+    conn.execute(
+        concat!(
+            "WITH RECURSIVE i(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM i WHERE k + 1 < ?2) ",
+            "INSERT INTO system_event (ts, kind, record) SELECT ?1 + k, 4, k FROM i"
+        ),
+        (D0 + 2, n),
+    )
+    .expect("rows");
+    let w = window(&conn, at(D0), at(D0 + 48 * HOUR))
+        .expect("window")
+        .expect("read");
+    let counted: u32 = w.days.iter().map(|d| d.count).sum();
+    assert_eq!(
+        (w.cut, w.to, counted),
+        (true, at(D0 + 1 + n), u32::try_from(n - 1).expect("count"))
+    );
+}

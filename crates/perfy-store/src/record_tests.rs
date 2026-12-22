@@ -375,6 +375,28 @@ fn a_scan_at_its_cap_dates_the_parts_it_did_not_find_at_the_oldest_row_read() {
     );
 }
 
+/// Item 583 (BC-3570): a row the scan skips, here an inventory change that does not decode, counts against its cap like
+/// a row it uses. The newest of three rows is such a change and the drive's change is the fourth: the cap of three
+/// rows dates the drive at the oldest row read. Skipped uncounted, the scan would end below its cap and say that no
+/// drive change exists in the 366 days, while the change past the cap was never read.
+#[test]
+fn a_row_the_change_scan_skips_counts_against_its_cap() {
+    let dir = TestDir::new("record-cap-skipped");
+    let (w, _) = fixture(dir.path(), policy());
+    change(&w, BASE, "disk.0.model");
+    rows(w.connection(), MARK, (BASE + HOUR, HOUR), 2, b"\x00");
+    rows(
+        w.connection(),
+        EventKind::InventoryChange as i64,
+        (BASE + 3 * HOUR, HOUR),
+        1,
+        b"\xff",
+    );
+    let sets: [&[&str]; 1] = [&DRIVE_FIELDS];
+    let read = last_changes_read_within(w.connection(), &sets, ts(BASE + DAY), 3).expect("changes");
+    assert_eq!((read.found, read.refused), (vec![Some(ts(BASE + HOUR))], 1));
+}
+
 /// R479-F4: a scan whose caller gave up stops with the interrupt error.
 #[test]
 fn an_interrupted_change_scan_stops() {
