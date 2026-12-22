@@ -1257,12 +1257,16 @@ before it runs as a service (AGENTS.md §6).
   are consecutive, and a snapshot applies from the first second stepped after it. When none of the 16 newest rows
   before the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are read), so the recompute
   started without machine facts" (§11.3). Explain moves the facts it read into its label engine instead of cloning
-  them (item 562, `recompute::Stored::explain`, which explains once), so that it holds one copy: building the facts
-  of 1 001 snapshots at the caps and explaining a second took 53.7 to 54.1 MB of private bytes, against 107.7 to
-  107.9 MB with the clone (`recompute::facts_tests::slow_explain_over_the_facts_of_1001_snapshots_at_the_caps_holds_one_copy`,
-  test profile, three interleaved runs of each build on 2026-12-22). The stored record is read from the label series of the fields the line
-  prints (the state, the roles, the
-  workload, the confidence, the tags and the version; item 514, BC-3321). A stored record whose block of one of them
+  them (item 562, `recompute::Stored::explain`, which explains once), so that one Explain holds one copy: building
+  the facts of 1 001 snapshots at the caps and explaining a second of a 20 s range added 53.7 to 54.1 MB of private
+  bytes, against 107.7 to 107.9 MB with the clone
+  (`recompute::facts_tests::slow_explain_over_the_facts_of_1001_snapshots_at_the_caps_holds_one_copy`, test profile,
+  three interleaved runs of each build on 2026-12-22). These figures are the increment, without the collector's own
+  memory: Explain takes no read turn (§11.3, Pacing) and each caller may run one, so beside a 7-day Advice evaluation
+  (67.4 MiB, §14) an Explain over a store written to those caps reaches about 119 MiB, estimated by adding the
+  figures as §14 does for the relabel, above DEC-81's 95.4 MiB (TM-91, open). The stored record is read from the
+  label series of the fields the line prints (the state, the roles, the workload, the confidence, the tags and the
+  version; item 514, BC-3321). A stored record whose block of one of them
   does not decode (a sealed chunk of the series, or the group's ticks) is unknown (item 514, BC-977): Explain prints
   "stored record: not read (<series>: the block of <start> does not decode (<reason>))", where it printed a record
   without that series (a `label.tags` block read as a record without tags) or "none" (a `label.state` block); a
