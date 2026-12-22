@@ -818,7 +818,8 @@ fn d4_leaves_out_the_labels_of_the_day_of_a_quarantined_label_block() {
 }
 
 /// Item 575: with the labels of every day that holds high-commit seconds left out, no label is read for them, and D4
-/// names the missing input as after a read error of the labels (I3).
+/// names the missing input (I3) in words that hold for both causes, a read error or days left out (review
+/// 575-correctness-1: "a read error" named a cause the Inputs line did not show).
 #[test]
 fn d4_names_the_labels_missing_when_every_day_of_high_seconds_is_left_out() {
     let store = Store::build("points-d4-labels-all");
@@ -832,7 +833,7 @@ fn d4_names_the_labels_missing_when_every_day_of_high_seconds_is_left_out() {
         let missing = day0(&s.evaluate(), RuleId::D4)
             .missing
             .iter()
-            .any(|m| m.starts_with("telemetry label.workload of the high-commit seconds"));
+            .any(|m| m == perfy_analyze::advice::rules::D4_LABELS_MISSING);
         (d4_labels(s), missing)
     });
     assert_eq!(
@@ -840,6 +841,7 @@ fn d4_names_the_labels_missing_when_every_day_of_high_seconds_is_left_out() {
         (
             D4Labels {
                 labels: Vec::new(),
+                not_read: 720,
                 unread: true,
                 line: Some(format!(
                     "{D4_LABELS_LINE}: 3 days left out, a block of the labels did not read ({}",
@@ -858,6 +860,8 @@ const D4_LABELS_LINE: &str = "workload labels of the high-commit seconds";
 #[derive(Debug, PartialEq)]
 struct D4Labels {
     labels: Vec<(Option<Workload>, u64)>,
+    /// `CommitDetail::labels_not_read`: the high seconds of the days left out (review 575-tests-1).
+    not_read: u64,
     unread: bool,
     line: Option<String>,
 }
@@ -868,15 +872,17 @@ impl D4Labels {
     fn intact() -> D4Labels {
         D4Labels {
             labels: vec![(Some(Workload::Ai), 120), (Some(Workload::Other), 600)],
+            not_read: 0,
             unread: false,
             line: None,
         }
     }
 
-    /// The first day's labels left out, named by the cause of its block.
+    /// The first day's labels left out, its 240 high seconds counted as not read, named by the cause of its block.
     fn first_day_left_out() -> D4Labels {
         D4Labels {
             labels: vec![(Some(Workload::Ai), 120), (Some(Workload::Other), 360)],
+            not_read: 240,
             unread: false,
             line: Some(format!(
                 "{D4_LABELS_LINE}: 1 day left out, a block of the labels did not read ({}",
@@ -906,6 +912,7 @@ fn d4_labels(s: &Store) -> D4Labels {
         });
     D4Labels {
         labels: summary.detail.labels,
+        not_read: summary.detail.labels_not_read,
         unread: summary.detail.labels_unread,
         line,
     }

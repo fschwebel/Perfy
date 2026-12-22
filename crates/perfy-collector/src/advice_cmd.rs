@@ -1887,10 +1887,14 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
                             .filter(|p| wanted.contains(p.0.div_euclid(1_000_000))),
                     );
                 }
+                // A read error fails the labels of the whole window and wins over the days left out (review
+                // 575-tests-4): the Inputs line names the error only.
                 Err(e) => {
                     labels.clear();
                     labelled = false;
                     labels_error = Some(e);
+                    labels_left_out.clear();
+                    labels_left_out_cause = None;
                     break;
                 }
             }
@@ -1940,6 +1944,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     let (mut high, mut stress_high, mut high_not_checked) = (0u64, 0u64, 0u64);
     let mut fold = DetailFold::default();
     let mut label_at = 0usize;
+    let mut labels_not_read = 0u64;
     for &(t, c, l) in &seconds_in {
         if c / l < HIGH_RATIO {
             continue;
@@ -1967,8 +1972,12 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         }
         high += 1;
         // The label of the second, when the label series was read (both in time order) and its day was not left out
-        // (item 575).
-        let label = (labelled && !labels_left_out.contains(&t.div_euclid(DAY_US))).then(|| {
+        // (item 575). Review 575-tests-1: a second of a day left out counts in the labels' shares, as not read.
+        let left_out = labels_left_out.contains(&t.div_euclid(DAY_US));
+        if left_out {
+            labels_not_read = labels_not_read.saturating_add(1);
+        }
+        let label = (labelled && !left_out).then(|| {
             while labels.get(label_at).is_some_and(|p| p.0 < t) {
                 label_at = label_at.saturating_add(1);
             }
@@ -1997,6 +2006,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         holders: held.images.into_values().collect(),
         holder_seconds: held.seconds,
         labels: fold.labels.into_iter().collect(),
+        labels_not_read,
         labels_unread,
         fallback: Vec::new(),
         limit_growths: limit_growths(&seconds_in),
@@ -2047,6 +2057,22 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         labels_left_out_cause,
         not_read,
     })
+}
+
+/// The Inputs line of D4's workload labels, empty when they all read. Item 575 (BC-3494, BC-820): the days left out
+/// share the line of the read error, which leaves them out with the rest, so that the reply's 16 Inputs lines hold no
+/// new one; a read error wins (review 575-tests-4).
+fn labels_line(error: Option<&str>, left_out_cause: Option<&str>, days_left_out: usize) -> String {
+    if let Some(e) = error {
+        format!("  workload labels of the high-commit seconds: read error ({e})\n")
+    } else if let Some(e) = left_out_cause {
+        format!(
+            "  workload labels of the high-commit seconds: {} left out, a block of the labels did not read ({e})\n",
+            perfy_analyze::advice::words::count(days_left_out, "day", "days")
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// Item 530 (BC-977): whether the span `u` holds a second of `set`.
@@ -3377,18 +3403,11 @@ pub(crate) fn evaluate_bounded(
             memory_read.unreadable
         ));
     }
-    // Item 575 (BC-3494, BC-820): the days left out share the line of the read error, which leaves them out with the
-    // rest, so that the reply's 16 Inputs lines hold no new one.
-    if let Some(e) = &memory_read.labels_error {
-        out.push_str(&format!(
-            "  workload labels of the high-commit seconds: read error ({e})\n"
-        ));
-    } else if let Some(e) = &memory_read.labels_left_out_cause {
-        out.push_str(&format!(
-            "  workload labels of the high-commit seconds: {} left out, a block of the labels did not read ({e})\n",
-            perfy_analyze::advice::words::count(memory_read.labels_days_left_out, "day", "days")
-        ));
-    }
+    out.push_str(&labels_line(
+        memory_read.labels_error.as_deref(),
+        memory_read.labels_left_out_cause.as_deref(),
+        memory_read.labels_days_left_out,
+    ));
     if memory_read.not_checked > 0 {
         out.push_str(&format!(
             "  stress tools: {} high-commit seconds not checked (process rows read for {} h, at most \
@@ -3673,6 +3692,20 @@ mod tests {
         assert_eq!(
             perfy_collect::inventory::OTHER_ACCOUNT,
             perfy_analyze::advice::rules::OTHER_ACCOUNT
+        );
+    }
+
+    /// Review 575-tests-4: a read error of D4's labels wins over days left out before it: the Inputs line names the
+    /// error only, as the labels of the whole window are not read.
+    #[test]
+    fn a_read_error_of_the_labels_wins_over_their_days_left_out() {
+        assert_eq!(
+            labels_line(
+                Some("labels: disk I/O error"),
+                Some("label.workload: the block of ... does not decode"),
+                1
+            ),
+            "  workload labels of the high-commit seconds: read error (labels: disk I/O error)\n"
         );
     }
 
@@ -5111,6 +5144,7 @@ mod tests {
             holders: held.images.into_values().collect(),
             holder_seconds: held.seconds,
             labels: fold.labels.into_iter().collect(),
+            labels_not_read: 0,
             labels_unread: labels_error.is_some(),
             fallback: Vec::new(),
             limit_growths: limit_growths(&seconds_in),

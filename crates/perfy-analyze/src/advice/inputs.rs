@@ -100,7 +100,12 @@ pub struct CommitDetail {
     /// The workload labels (`label.workload`) of the high seconds, `None` for a second without one; empty when the
     /// label series was not read or holds none of them.
     pub labels: Vec<(Option<Workload>, u64)>,
-    /// The label series did not read (I3): the cause line has no labels, and D4 names the missing input.
+    /// Item 575 (review 575-tests-1): the high seconds whose labels were left out, their UTC day's `label.workload`
+    /// block being unknown. They count in the labels' shares ("labels not read" on the cause line), so that the labels
+    /// of the other days are not shares of fewer seconds than the line describes.
+    pub labels_not_read: u64,
+    /// No label of the high seconds is known (I3): the label series did not read, or every day of high seconds was
+    /// left out (item 575). The cause line has no labels, and D4 names the missing input.
     pub labels_unread: bool,
     /// The stored COMMIT episodes of the window with their top lists: the cause when no process row was read.
     pub fallback: Vec<EpisodeSummary>,

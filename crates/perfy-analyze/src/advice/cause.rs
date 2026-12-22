@@ -95,6 +95,9 @@ pub struct Attribution {
     unattributed: f64,
     /// Seconds per workload label; `None`: no label.
     labels: BTreeMap<Option<Workload>, f64>,
+    /// Seconds whose label is not known (item 575: D4's high seconds of a day whose label block did not read). They
+    /// count in the labels' total, so that the labels read are not shares of fewer seconds than the line describes.
+    labels_not_read: f64,
 }
 
 /// A share clamped to 0-1 and rounded to 1e-9, so that a remainder such as 1 − 0.9 reads "10 %", not "10.0 %" (its
@@ -152,6 +155,12 @@ impl Attribution {
         }
     }
 
+    /// `seconds` whose workload label is not known (review 575-tests-1): the labels' shares count them, and the cause
+    /// line names their share ("labels not read") when some label was read.
+    pub fn add_labels_not_read(&mut self, seconds: f64) {
+        self.labels_not_read += clean_seconds(seconds);
+    }
+
     /// [`Attribution::add_images`] and [`Attribution::add_label`] for the same seconds.
     pub fn add(&mut self, seconds: f64, top: &[(String, f64)], workload: Option<Workload>) {
         self.add_images(seconds, top);
@@ -206,9 +215,10 @@ impl Attribution {
         }
     }
 
-    /// The workload labels, most seconds first, ties by name, with their share of the labelled seconds (0-1).
+    /// The workload labels, most seconds first, ties by name, with their share (0-1) of the labelled seconds and the
+    /// seconds whose label is not known ([`Attribution::add_labels_not_read`]).
     pub fn labels(&self) -> Vec<(Option<Workload>, f64)> {
-        let total: f64 = self.labels.values().sum();
+        let total = self.labels_total();
         let mut v: Vec<(Option<Workload>, f64)> = self
             .labels
             .iter()
@@ -255,16 +265,29 @@ impl Attribution {
         format!("{}{labels}", parts.join(", "))
     }
 
-    /// "; Gaming 80 %, Local AI 20 %"; empty without a labelled second.
+    /// The labelled seconds and those whose label is not known.
+    fn labels_total(&self) -> f64 {
+        self.labels.values().sum::<f64>() + self.labels_not_read
+    }
+
+    /// "; Gaming 80 %, Local AI 20 %", then "labels not read 10 %" when the labels of some seconds are not known;
+    /// empty without a labelled second.
     fn labels_text(&self) -> String {
         let labels = self.labels();
         if labels.is_empty() {
             return String::new();
         }
-        let parts: Vec<String> = labels
+        let mut parts: Vec<String> = labels
             .iter()
             .map(|(w, s)| format!("{} {}", label_text(*w), words::pct(*s)))
             .collect();
+        let total = self.labels_total();
+        if self.labels_not_read > 0.0 && total > 0.0 {
+            parts.push(format!(
+                "labels not read {}",
+                words::pct(tidy(self.labels_not_read / total))
+            ));
+        }
         format!("; {}", parts.join(", "))
     }
 }

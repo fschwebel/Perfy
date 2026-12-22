@@ -3348,6 +3348,34 @@ fn d4_names_local_models_only_when_its_cause_does() {
     assert_eq!(unload(&game), None, "{:?}", game.actions);
 }
 
+/// Review 575-tests-1: high seconds whose labels were left out (item 575) count in the labels' shares. 1000 s labelled
+/// AI on one day and 3000 s of a day whose label block did not read: AI is 25 % of the high seconds, below
+/// `D4_AI_LABEL_SHARE`, so no "unload the models" step, and the cause line names the share not read. Before, the AI
+/// day read as 100 % of the seconds and gave the step.
+#[test]
+fn d4_counts_the_high_seconds_whose_labels_were_left_out_in_the_label_shares() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| {
+        m.commit_high_seconds = 4_000;
+        m.detail.holders = vec![("game.exe".to_owned(), 2_000.0)];
+        m.detail.holder_seconds = 4_000;
+        m.detail.labels = vec![(Some(Workload::Ai), 1_000)];
+        m.detail.labels_not_read = 3_000;
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    let cause = item.evidence.first().map(|e| e.value.clone());
+    let unload = item.actions.iter().any(|a| a.contains("unload"));
+    assert_eq!(
+        (cause.as_deref(), unload),
+        (
+            Some(
+                "game.exe 50 % of the commit charge, other 50 %; Local AI 25 %, labels not read 75 %"
+            ),
+            false
+        )
+    );
+}
+
 /// DEC-206 on a week shaped like the advice review's section 3a: 80 episodes on 6 days, the three largest on 11-08,
 /// 11-09 and 11-12, all while gaming, the game holding most private bytes, Windows enlarging the page file: the
 /// cause and when lines come first, the item is information and names no model.
@@ -3473,9 +3501,7 @@ fn d4_names_unread_labels_and_cuts_fallback_episodes_to_its_window() {
         "early.exe 50 % of the commit charge, late.exe 50 %; no workload 100 %"
     );
     assert!(
-        item.missing
-            .iter()
-            .any(|m| m.starts_with("telemetry label.workload of the high-commit seconds")),
+        item.missing.iter().any(|m| m == D4_LABELS_MISSING),
         "{:?}",
         item.missing
     );

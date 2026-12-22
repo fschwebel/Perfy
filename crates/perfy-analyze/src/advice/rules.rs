@@ -2435,6 +2435,12 @@ fn gib_of_mib(mib: u64) -> String {
     }
 }
 
+/// D4's missing input when no label of the high-commit seconds is known (I3): the Inputs paragraph names why, a read
+/// error of the labels or the days a block of them left out (item 575; review 575-correctness-1: "a read error"
+/// named a cause the Inputs line did not show when days were left out).
+pub const D4_LABELS_MISSING: &str =
+    "telemetry label.workload of the high-commit seconds (not read, named in the inputs)";
+
 /// D4 commit pressure, its cause and its episodes first among the evidence (DEC-206), and Windows' own low virtual
 /// memory warnings of the System log (G-01).
 pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
@@ -2447,10 +2453,7 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             .as_ref()
             .is_some_and(|m| m.detail.labels_unread)
         {
-            item.missing.push(
-                "telemetry label.workload of the high-commit seconds (a read error, named in the inputs)"
-                    .to_owned(),
-            );
+            item.missing.push(D4_LABELS_MISSING.to_owned());
         }
     }
     // G-01 (REL-F10, item 409): what the System log says, as evidence and as a sentence of every concluded item that
@@ -3287,6 +3290,7 @@ fn d4_attribution(m: &MemorySummary) -> (Attribution, &'static str) {
         for (w, n) in &d.labels {
             a.add_label(*w, *n as f64);
         }
+        a.add_labels_not_read(d.labels_not_read as f64);
         return (a, "");
     }
     if !d.fallback.is_empty() {
@@ -3304,6 +3308,7 @@ fn d4_attribution(m: &MemorySummary) -> (Attribution, &'static str) {
     for (w, n) in &d.labels {
         a.add_label(*w, *n as f64);
     }
+    a.add_labels_not_read(d.labels_not_read as f64);
     (
         a,
         "the process rows of these seconds were not read, and no commit episode is stored",

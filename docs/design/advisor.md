@@ -455,9 +455,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   in place or moved to quarantine, leaves out the labels of that UTC day's high seconds; the other days' labels make
   the cause's labels, and the Inputs paragraph names the days and the first block ("workload labels of the
   high-commit seconds: 1 day left out, a block of the labels did not read (label.workload: the block of ... does not
-  decode (...))", in the line a read error of the labels takes, BC-820). When every day of high seconds is left out,
-  the labels are a missing input of D4, as after a read error (I3). One without a high-commit second leaves out
-  nothing. Item 575 (BC-3494): from item 530 to item 575 such a block was a read error of the labels of the whole
+  decode (...))", in the line a read error of the labels takes, BC-820; a read error of the labels wins and the line
+  names it only). The high seconds of a day left out count in the labels' shares as "labels not read" (review
+  575-tests-1): 1 000 s labelled Local AI next to a day of 3 000 s left out is 25 % of the seconds, not 100 %, so it
+  gives no "unload the models" step. When every day of high seconds is left out, the labels are a missing input of
+  D4, "telemetry label.workload of the high-commit seconds (not read, named in the inputs)", the words D4 uses after a
+  read error too (I3). One without a high-commit second leaves out nothing. Item 575 (BC-3494): from item 530 to item 575 such a block was a read error of the labels of the whole
   window, for as long as a quarantined block stayed in it.
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
@@ -2454,8 +2457,9 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   memory", CPU time, the busiest thread, disk I/O, GPU time, graphics memory; analytics.md §10), each with its share
   of the seconds, then "other" (the images below 5 % or past the third, and the "other" bucket) and "unattributed"
   (seconds without a top list), then the workload labels of the same seconds: `ollama.exe 62 % of the commit charge,
-  firefox.exe 11 %, other 27 %; Local AI 100 %`. Names are merged without regard to case, sanitised and cut at 64 bytes; shares
-  outside 0-1 are left out and a list above 1 in all is scaled to 1; ties are ordered by name; an attribution keeps
+  firefox.exe 11 %, other 27 %; Local AI 100 %`. Seconds whose label is not known (D4's high seconds of a day left
+  out, item 575) count in the labels' shares and are named last ("labels not read 75 %"). Names are merged without
+  regard to case, sanitised and cut at 64 bytes; shares outside 0-1 are left out and a list above 1 in all is scaled to 1; ties are ordered by name; an attribution keeps
   at most 4 096 images, D4's holders at most 64 per hour (the rest count as "other"). A name with a character other
   than letters, digits, `.`, `_` and `-`, or one of the line's words, is shown in double quotes with a quote or
   backslash escaped, so a crafted image name cannot read as another entry. Each episode is cut to the window it is
@@ -3263,8 +3267,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     known: D4 judges nothing against the RAM and sizes nothing, and keeps what the RAM does not decide (§3 D4). A
     block of `mem.available` leaves the RAM's shortage not known ("whether the RAM was short too is not known"), and
     one of `label.workload` over a high-commit second, in place or moved to quarantine, leaves out the labels of that
-    UTC day's high seconds, named in the Inputs paragraph (item 575, BC-3494; until then a read error of the labels of
-    the whole window, I3). `mem.pagefile.usage` is named only.
+    UTC day's high seconds, named in the Inputs paragraph and counted in the labels' shares as "labels not read"
+    (item 575, BC-3494; until then a read error of the labels of the whole window, I3). `mem.pagefile.usage` is named
+    only.
   - D2 (`soc_voltage`): the samples are left out; a block in the last 24 h leaves the recent peak not known, so a
     peak above the limit is never "back within" it. The SoC voltage item and D2's note and speed step read the entry
     (review 530-correctness-1, §3 D2): a sustained excess read stays the Warning, and otherwise the item concludes
