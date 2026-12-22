@@ -71,6 +71,81 @@ pub(crate) fn capped<'a>(
 /// or a value that is no blob; item 518).
 pub(crate) type CappedBlob = Result<Vec<u8>, DecodeError>;
 
+/// The bytes of raw rows that a sealed read holds (item 543): a read holds a [`Held`] for the blobs of the rows it is
+/// decoding, and for the copies it keeps while it reads. In a test build the bytes held on the thread are counted and
+/// their peak kept ([`held::peak`]); in a shipped build a [`Held`] is empty and counts nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    #[cfg(test)]
+    bytes: usize,
+}
+
+impl Held {
+    /// Holds `bytes` bytes.
+    pub(crate) fn new(bytes: usize) -> Held {
+        let mut held = Held::default();
+        held.add(bytes);
+        held
+    }
+
+    /// Holds `bytes` bytes more.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    pub(crate) fn add(&mut self, bytes: usize) {
+        #[cfg(test)]
+        {
+            self.bytes = self.bytes.saturating_add(bytes);
+            held::add(bytes);
+        }
+        #[cfg(not(test))]
+        let _ = bytes;
+    }
+}
+
+#[cfg(test)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        held::remove(self.bytes);
+    }
+}
+
+/// The bytes of [`Held`] alive on this thread now, and the most there were at once since [`held::reset`].
+#[cfg(test)]
+pub(crate) mod held {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALIVE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn add(bytes: usize) {
+        ALIVE.with(|c| {
+            let (now, peak) = c.get();
+            let now = now.saturating_add(bytes);
+            c.set((now, peak.max(now)));
+        });
+    }
+
+    pub(super) fn remove(bytes: usize) {
+        ALIVE.with(|c| {
+            let (now, peak) = c.get();
+            c.set((now.saturating_sub(bytes), peak));
+        });
+    }
+
+    /// Starts a new peak from the bytes alive now.
+    pub(crate) fn reset() {
+        ALIVE.with(|c| {
+            let (now, _) = c.get();
+            c.set((now, now));
+        });
+    }
+
+    /// The most bytes alive at once since [`reset`].
+    pub(crate) fn peak() -> usize {
+        ALIVE.with(|c| c.get().1)
+    }
+}
+
 /// The rows a read refused (item 519, BC-3329): how many, and why the newest of them was refused, the newest by the
 /// order key the read gives each row (its id, or its time and id), whatever order the read takes the rows in. A read
 /// counts each row it skips once, where it refuses it, so that the caller can say that rows were left out and why.

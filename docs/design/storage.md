@@ -581,13 +581,27 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   copy into quarantine (`quarantine::move_row`) copies a blob only up to its origin's cap, and no value that is no
   blob (NULL, or a value of another type in a damaged file), which the quarantine's `data BLOB NOT NULL` refuses: the
   quarantine row keeps an empty blob in their place, and the reason. The rollup reads decode each blob as they read
-  it, one at a time. The caps bound each blob, not a read: the raw reader holds every block row of its range before it
-  decodes them (at most 19.2 MB per block, about 115 MB for a day of 4 h blocks of one series), and the label rollups
-  every ticks row and input chunk of their range, again at each request for today (about 0.95 GB for six 4 h blocks
-  with the 14 inputs of a PC with one GPU, one disk and one network interface). Stage rows and process blocks have no
-  cap: their encoders' limits bound no blob usefully below SQLite's limit (a stage blob may hold 1 024 groups of
-  65 536 ticks with their process ticks, more than 10^9 bytes; a process block of 2^20 ticks and 2^22 rows of 64-bit
-  values reaches about 0.41 GB at version 3, and more in the per-instance columns of version 2). Both are residuals of
+  it, one at a time. The caps bound each blob, not a read, so the reads of raw rows decode each block as they read it
+  (item 543, BC-3496): the raw reader (`reader::read_sealed`) holds one block's ticks row and chunk at a time (at
+  most 19.2 MB) besides the samples it returns, where it held every block row of its range before decoding them
+  (about 115 MB for a day of 4 h blocks of one series at the caps); the label rollups computed from raw data
+  (`label_rollup::records`) read the ticks rows of their range one at a time, then each input's chunks one at a time,
+  so they hold one row (at most 10.7 MB) besides the decoded ticks and records, where they held every ticks row and
+  input chunk of the range, again at each request for today (about 0.95 GB for six 4 h blocks with the 14 inputs of a
+  PC with one GPU, one disk and one network interface). A read through the readers' kept days
+  ([§11](#11-queries)) also copies the rows it computes from, to keep them with its result, at most the kept
+  days' bound of 8 MiB (the copy is dropped beyond it, or at a row that does not decode, and the result is then not
+  kept), and compares a kept day's rows with the snapshot's one row at a time, stopping at the first difference. The
+  compaction (`compact::compact_group_day`) decodes each ticks row of a group-day as it reads it (it held the day's
+  ticks rows, about 51 MB at the cap) and its chunks one at a time, as before. Measured on 2026-12-22
+  (`slow_bench_sealed_reads_of_a_day`; the test binaries before and after the change run in turn, 20 rounds,
+  release profile, other builds running; after the change against before, medians of the rounds): a day of six
+  4 h blocks of one 1 Hz series read in 3.12 ms against 3.06 (paired ratio +2.7 %, from -10 % to +34 % across
+  rounds), today's label rollups computed in 17.1 ms against 17.1 (paired -1.0 %) and taken from the kept days in
+  3.33 ms against 3.54 (paired -6.0 %). Stage rows and process blocks have no cap: their encoders' limits bound no
+  blob usefully below SQLite's limit (a stage blob may hold 1 024 groups of 65 536 ticks with their process ticks,
+  more than 10^9 bytes; a process block of 2^20 ticks and 2^22 rows of 64-bit values reaches about 0.41 GB at version
+  3, and more in the per-instance columns of version 2). Both are residuals of
   [threat-model.md](../security/threat-model.md) TM-91. The writer's start reads the stage rows one at a time (item
   541), so it holds the largest row and not the sum of the rows; the readers' open blocks
   (`reader::open_block_from_stage`, `shared_open::extend`) and the migration still read each row whole.
@@ -1167,7 +1181,8 @@ Resolution = max(sensor LSB, analysis step):
   level, with what they were computed from: the series read (id, group, resolution and field of each) with the
   resources the roles name, and, per sealed block of the day, its start, its tick count, the bytes of its ticks row
   and the bytes of the chunk of each series read. A read uses an entry only when its snapshot holds the same series
-  and the same rows byte for byte, the row ids aside. Bytes, not row ids and lengths: the relabel's rewrite can keep a
+  and the same rows byte for byte, the row ids aside (it reads the snapshot's rows one at a time and stops at the
+  first difference, item 543). Bytes, not row ids and lengths: the relabel's rewrite can keep a
   chunk's id, its length and the day's row counts (above; BC-2986, BC-3300), and a chunk written again with the same
   bytes changes nothing. A seal, a relabel, a row moved to quarantine, a compaction or a retention pass changes the
   rows; a new label series changes the series. The open block's part of the day is computed at each read and its

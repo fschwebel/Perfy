@@ -371,6 +371,10 @@ pub(crate) fn read_samples_with(
 /// The sealed blocks of `series` (of `group`) that can overlap `[from, to)`, appended to `read`; with `kept`, a
 /// block whose rows hold the bytes of a kept one (its ticks, or the column in `taken`) is not copied out of the
 /// row and not decoded, and the blocks this read keeps are added to `columns` (`touched`: the blocks fetched).
+///
+/// BOUND (item 543, BC-3496): each block is decoded as it is fetched, so the read holds the rows of one block at a
+/// time (at most `ticks::MAX_BLOB` and `chunk::MAX_BLOB`, 19.2 MB) besides its decoded samples, where it held every
+/// row of its range before decoding them (about 115 MB for a day of 4 h blocks at the caps).
 fn read_sealed(
     conn: &Connection,
     (series, group): (SeriesId, GroupId),
@@ -385,73 +389,28 @@ fn read_sealed(
     // another one starting at or before `from` ends before the range and is not decoded (a one-hour read of a
     // 1 Hz series decoded up to six 4 h blocks); this holds for 4 h and compacted day blocks alike.
     let lowest = block_start(from, BLOCK_DAY_US);
-    let blocks: Vec<BlockRows> = {
-        let known = kept.as_deref();
-        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
-        let mut st = conn.prepare(concat!(
-            "SELECT t.block_start, t.id, ",
-            ticks_data!("t.data"),
-            ", c.id, ",
-            chunk_data!("c.data"),
-            ", t.tick_count FROM raw_ticks t \
-             LEFT JOIN raw_chunk c ON c.series = ?1 AND c.block_start = t.block_start \
-             WHERE t.sample_group = ?2 AND t.block_start >= ?3 AND t.block_start < ?4 \
-             AND NOT EXISTS (SELECT 1 FROM raw_ticks n WHERE n.sample_group = t.sample_group \
-             AND n.block_start > t.block_start AND n.block_start <= ?5) \
-             ORDER BY t.block_start"
-        ))?;
-        st.query_map(
-            (
-                i64::from(series.0),
-                i64::from(group.0),
-                lowest.micros(),
-                to.micros(),
-                from.micros(),
-            ),
-            |r| {
-                let start: i64 = r.get(0)?;
-                let tick_count: i64 = r.get(5)?;
-                let ticks_blob = crate::ticks::stored(r.get_ref(2)?);
-                let same_ticks = ticks_blob
-                    .as_ref()
-                    .ok()
-                    .and_then(|b| known.and_then(|k| k.same_ticks(group, start, b, tick_count)))
-                    .map(Arc::clone);
-                let chunk_id: Option<i64> = r.get(3)?;
-                let chunk = match chunk_id {
-                    None => ChunkRow::Missing,
-                    Some(id) => match crate::chunk::stored(r.get_ref(4)?) {
-                        Err(e) => ChunkRow::Refused(id, e),
-                        Ok(bytes) => {
-                            // The kept column is used only with the kept ticks it was checked against.
-                            let same = same_ticks.as_ref().and_then(|t| {
-                                taken.iter().position(|c| {
-                                    c.start == start && Arc::ptr_eq(&c.ticks, t) && c.chunk == bytes
-                                })
-                            });
-                            match same {
-                                Some(i) => ChunkRow::Kept(taken.swap_remove(i)),
-                                None => ChunkRow::Bytes(id, bytes.to_vec()),
-                            }
-                        }
-                    },
-                };
-                Ok(BlockRows {
-                    start,
-                    ticks_id: r.get(1)?,
-                    tick_count,
-                    ticks: match (same_ticks, ticks_blob) {
-                        (Some(t), _) => TicksRow::Kept(t),
-                        (None, Ok(bytes)) => TicksRow::Bytes(bytes.to_vec()),
-                        (None, Err(e)) => TicksRow::Refused(e),
-                    },
-                    chunk,
-                })
-            },
-        )?
-        .collect::<Result<_, _>>()?
-    };
-    for block in blocks {
+    // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
+    let mut st = conn.prepare(concat!(
+        "SELECT t.block_start, t.id, ",
+        ticks_data!("t.data"),
+        ", c.id, ",
+        chunk_data!("c.data"),
+        ", t.tick_count FROM raw_ticks t \
+         LEFT JOIN raw_chunk c ON c.series = ?1 AND c.block_start = t.block_start \
+         WHERE t.sample_group = ?2 AND t.block_start >= ?3 AND t.block_start < ?4 \
+         AND NOT EXISTS (SELECT 1 FROM raw_ticks n WHERE n.sample_group = t.sample_group \
+         AND n.block_start > t.block_start AND n.block_start <= ?5) \
+         ORDER BY t.block_start"
+    ))?;
+    let mut rows = st.query((
+        i64::from(series.0),
+        i64::from(group.0),
+        lowest.micros(),
+        to.micros(),
+        from.micros(),
+    ))?;
+    while let Some(r) = rows.next()? {
+        let (block, _held) = block_rows(r, group, kept.as_deref(), taken)?;
         crate::interrupt::check()?;
         touched.push((group, block.start));
         if let Err(row) = decode_block(
@@ -466,6 +425,66 @@ fn read_sealed(
         }
     }
     Ok(())
+}
+
+/// The rows of one block as [`read_sealed`]'s statement returns them, copied out of the row unless they hold the
+/// bytes of a kept block (`known`; a kept column is taken out of `taken`), with the bytes copied
+/// ([`crate::capped::Held`]).
+fn block_rows(
+    r: &rusqlite::Row<'_>,
+    group: GroupId,
+    known: Option<&DecodedBlocks>,
+    taken: &mut Vec<KeptColumn>,
+) -> rusqlite::Result<(BlockRows, crate::capped::Held)> {
+    let mut held = crate::capped::Held::default();
+    let start: i64 = r.get(0)?;
+    let tick_count: i64 = r.get(5)?;
+    let ticks_blob = crate::ticks::stored(r.get_ref(2)?);
+    let same_ticks = ticks_blob
+        .as_ref()
+        .ok()
+        .and_then(|b| known.and_then(|k| k.same_ticks(group, start, b, tick_count)))
+        .map(Arc::clone);
+    let chunk_id: Option<i64> = r.get(3)?;
+    let chunk = match chunk_id {
+        None => ChunkRow::Missing,
+        Some(id) => match crate::chunk::stored(r.get_ref(4)?) {
+            Err(e) => ChunkRow::Refused(id, e),
+            Ok(bytes) => {
+                // The kept column is used only with the kept ticks it was checked against.
+                let same = same_ticks.as_ref().and_then(|t| {
+                    taken.iter().position(|c| {
+                        c.start == start && Arc::ptr_eq(&c.ticks, t) && c.chunk == bytes
+                    })
+                });
+                match same {
+                    Some(i) => ChunkRow::Kept(taken.swap_remove(i)),
+                    None => {
+                        held.add(bytes.len());
+                        ChunkRow::Bytes(id, bytes.to_vec())
+                    }
+                }
+            }
+        },
+    };
+    let ticks = match (same_ticks, ticks_blob) {
+        (Some(t), _) => TicksRow::Kept(t),
+        (None, Ok(bytes)) => {
+            held.add(bytes.len());
+            TicksRow::Bytes(bytes.to_vec())
+        }
+        (None, Err(e)) => TicksRow::Refused(e),
+    };
+    Ok((
+        BlockRows {
+            start,
+            ticks_id: r.get(1)?,
+            tick_count,
+            ticks,
+            chunk,
+        },
+        held,
+    ))
 }
 
 /// Appends the open block's samples of `series` over `[from, to)`: one per tick of its group there.

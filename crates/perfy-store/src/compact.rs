@@ -17,7 +17,7 @@
 //! its own transaction, at most once per `every_days` days (every night by default; mark `vacuum`: the UTC
 //! day of the last complete vacuum).
 
-use crate::capped::CappedBlob;
+use crate::capped::{CappedBlob, Held};
 use crate::chunk::{ChunkSample, chunk_data, decode_chunk};
 use crate::failpoint;
 use crate::quarantine::{CorruptRow, Origin};
@@ -62,13 +62,6 @@ const INVALID: ChunkSample = ChunkSample {
 /// `chunk::MAX_BLOB`, or no blob).
 type ChunkRow = (i64, SeriesId, i64, CappedBlob);
 
-/// One stored 4 h block of a group: its ticks blob, or why it was refused unread (item 518).
-struct Block {
-    start: i64,
-    ticks_id: i64,
-    ticks: CappedBlob,
-}
-
 /// The groups sealed in 4 h blocks.
 fn compactable_groups(conn: &Connection) -> rusqlite::Result<Vec<GroupId>> {
     let mut st = conn.prepare("SELECT id, period_us FROM sample_group ORDER BY id")?;
@@ -112,55 +105,58 @@ fn compact_group_day(
     corrupt: &mut Vec<CorruptRow>,
 ) -> rusqlite::Result<Outcome> {
     let (from, to) = (day.micros(), day.micros() + DAY_US);
-    let blocks: Vec<Block> = {
-        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
+    let (rows, first): (i64, Option<i64>) = conn.query_row(
+        "SELECT count(*), min(block_start) FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 \
+         AND block_start < ?3",
+        (i64::from(group.0), from, to),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // Compacted already: one block that starts at midnight (its rows are not read).
+    if rows == 0 || (rows == 1 && first == Some(from)) {
+        return Ok(Outcome::Nothing);
+    }
+    let mut bytes_before = 0u64;
+    let mut ticks: Vec<Timestamp> = Vec::new();
+    let mut bounds = Vec::new();
+    let mut blocks = 0u64;
+    {
+        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread. BOUND (item 543,
+        // BC-3496): each ticks row is decoded as it is read, so the read holds one at a time (at most
+        // `ticks::MAX_BLOB`), where it held the day's rows before decoding them (about 51 MB for six 4 h blocks at
+        // the cap).
         let mut st = conn.prepare(concat!(
             "SELECT block_start, id, ",
             ticks_data!("data"),
             " FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 \
              AND block_start < ?3 ORDER BY block_start"
         ))?;
-        st.query_map((i64::from(group.0), from, to), |r| {
-            Ok(Block {
-                start: r.get(0)?,
-                ticks_id: r.get(1)?,
-                ticks: crate::ticks::stored(r.get_ref(2)?).map(<[u8]>::to_vec),
-            })
-        })?
-        .collect::<Result<_, _>>()?
-    };
-    let done = match blocks.as_slice() {
-        [] => true,
-        [only] => only.start == from,
-        _ => false,
-    };
-    if done {
-        return Ok(Outcome::Nothing);
-    }
-    let mut bytes_before = 0u64;
-    let mut ticks: Vec<Timestamp> = Vec::new();
-    let mut bounds = Vec::with_capacity(blocks.len());
-    for b in &blocks {
-        let decoded = match &b.ticks {
-            Ok(blob) => {
-                bytes_before += blob.len() as u64;
-                decode_ticks(blob).map_err(|e| e.to_string())
-            }
-            Err(refused) => Err(refused.to_string()),
-        };
-        match decoded {
-            Ok(t) => {
-                bounds.push((b.start, ticks.len(), t.len()));
-                ticks.extend(t);
-            }
-            Err(reason) => {
-                corrupt.push(CorruptRow {
-                    origin: Origin::RawTicks,
-                    id: b.ticks_id,
-                    ts: Timestamp::from_micros(b.start),
-                    reason,
-                });
-                return Ok(Outcome::Nothing);
+        let mut read = st.query((i64::from(group.0), from, to))?;
+        while let Some(r) = read.next()? {
+            blocks += 1;
+            let (start, ticks_id): (i64, i64) = (r.get(0)?, r.get(1)?);
+            let blob = crate::ticks::stored(r.get_ref(2)?);
+            let _held = Held::new(blob.as_ref().map_or(0, |b| b.len()));
+            let decoded = match blob {
+                Ok(blob) => {
+                    bytes_before += blob.len() as u64;
+                    decode_ticks(blob).map_err(|e| e.to_string())
+                }
+                Err(refused) => Err(refused.to_string()),
+            };
+            match decoded {
+                Ok(t) => {
+                    bounds.push((start, ticks.len(), t.len()));
+                    ticks.extend(t);
+                }
+                Err(reason) => {
+                    corrupt.push(CorruptRow {
+                        origin: Origin::RawTicks,
+                        id: ticks_id,
+                        ts: Timestamp::from_micros(start),
+                        reason,
+                    });
+                    return Ok(Outcome::Nothing);
+                }
             }
         }
     }
@@ -260,7 +256,7 @@ fn compact_group_day(
             .iter()
             .map(|c| c.blob.len() as u64)
             .sum::<u64>();
-    let rows_before = blocks.len() as u64 + chunk_rows;
+    let rows_before = blocks + chunk_rows;
     let rows_after = 1 + block.chunks.len() as u64;
     if bytes_after + rows_after * ROW_OVERHEAD_BYTES
         >= bytes_before + rows_before * ROW_OVERHEAD_BYTES

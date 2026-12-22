@@ -68,3 +68,5 @@ mod bench_tests;
 mod fault_tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod sealed_read_memory_tests;

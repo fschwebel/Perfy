@@ -1381,3 +1381,59 @@ fn slow_bench_writer_start_on_a_full_stage() {
         took
     });
 }
+
+/// Item 543: the sealed reads that hold a block's rows at a time since then. The raw read of one 1 Hz series over a
+/// day of six sealed 4 h blocks (`reader::read_samples`, no open block, nothing kept between reads), and the label
+/// rollups of today from raw data at 23:30 UTC ([`label_store`] without days before today), on views without the
+/// readers' shared state (today's sealed part computed at each request) and on views on it (the sealed rows read and
+/// compared with the kept part at each request).
+#[test]
+fn slow_bench_sealed_reads_of_a_day() {
+    use crate::shared_open::SharedOpenBlock;
+    use crate::view::StoreView;
+    let dir = TestDir::new("bench-sealed-reads");
+    let (w, ids) = wide_writer(&dir, 1, StagePolicy::default());
+    sealed_days(&w, &ids, BASE, 1, &mut Rng::new(543));
+    let read = || {
+        crate::reader::read_samples(w.connection(), None, ids[0], ts(BASE), ts(BASE + DAY))
+            .expect("read")
+            .1
+    };
+    assert_eq!(read().points.len(), 86_400);
+    bench(
+        "raw read of a day of six 4 h blocks, one series",
+        200,
+        || {
+            timed(|| {
+                std::hint::black_box(read());
+            })
+        },
+    );
+    let dir = TestDir::new("bench-sealed-reads-labels");
+    let (_w, end) = label_store(&dir, 0);
+    let path = dir.join("perfy.db");
+    let today = rollup::day_start(ts(end));
+    let shared = std::sync::Arc::new(SharedOpenBlock::new());
+    for (views, kept) in [
+        ("views without the shared state", false),
+        ("views on the shared state", true),
+    ] {
+        let request = || {
+            let view = if kept {
+                StoreView::open_shared(&path, &shared)
+            } else {
+                StoreView::open(&path)
+            }
+            .expect("view");
+            view.skipped_stage_rows().expect("replay");
+            timed(|| {
+                std::hint::black_box(
+                    view.label_rollups(Level::L1, today, ts(end))
+                        .expect("rollups"),
+                );
+            })
+        };
+        request();
+        bench(&format!("label rollups of today, {views}"), 40, request);
+    }
+}

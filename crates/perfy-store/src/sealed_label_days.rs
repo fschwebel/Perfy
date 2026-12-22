@@ -14,7 +14,11 @@
 //! the bytes of the chunk of each of those series (`label_rollup::BlockRows`). A read uses an entry only when its
 //! snapshot holds the same series and the same rows byte for byte, so a chunk written again under the same row id
 //! and with the same length is not mistaken for the one the entry read (BC-2986; BC-3300: every input of a kept
-//! result is in its key). The open block's part of the day is computed at each read.
+//! result is in its key). The open block's part of the day is computed at each read. Item 543 (BC-3496): a read
+//! compares an entry's rows with its snapshot's one row at a time and stops at the first difference
+//! (`label_rollup::rows_unchanged`), and a read that computes a day copies the rows as it reads them, at most
+//! [`MAX_BYTES`] of blobs (the copy is dropped beyond it, as such an entry is not kept), so that no read holds every
+//! row of its day at once.
 //!
 //! A read that met a corrupt row is not kept, so every read reports the row until the writer moves it aside.
 //!
@@ -73,13 +77,6 @@ impl Entry {
             bytes,
         }
     }
-
-    /// Whether the entry was computed from `inputs` and `rows`, byte for byte (row ids aside).
-    fn computed_from(&self, inputs: &Inputs, rows: &[BlockRows]) -> bool {
-        self.inputs == *inputs
-            && self.rows.len() == rows.len()
-            && self.rows.iter().zip(rows).all(|(a, b)| a.same_bytes(b))
-    }
 }
 
 #[derive(Debug, Default)]
@@ -116,27 +113,33 @@ impl SealedLabelDays {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The entry of `(day, level)` if it was computed from `inputs` and `rows`.
-    pub(crate) fn get(
+    /// The entry of `(day, level)` if it was computed from `inputs` and from rows that `unchanged` finds the same as
+    /// the snapshot's, byte for byte (`label_rollup::rows_unchanged`, which reads the snapshot's rows one at a time
+    /// and compares them with the entry's, item 543). The comparison runs outside the lock; its error is returned.
+    pub(crate) fn get<E>(
         &self,
         key: (Timestamp, Level),
         inputs: &Inputs,
-        rows: &[BlockRows],
-    ) -> Option<Arc<Entry>> {
+        unchanged: impl FnOnce(&[BlockRows]) -> Result<bool, E>,
+    ) -> Result<Option<Arc<Entry>>, E> {
         let entry = self
             .lock()
             .entries
             .iter()
             .find(|(k, _)| *k == key)
-            .map(|(_, e)| Arc::clone(e));
-        let found = entry.filter(|e| e.computed_from(inputs, rows));
+            .map(|(_, e)| Arc::clone(e))
+            .filter(|e| e.inputs == *inputs);
+        let found = match entry {
+            Some(e) if unchanged(&e.rows)? => Some(e),
+            _ => None,
+        };
         let counter = if found.is_some() {
             &self.hits
         } else {
             &self.misses
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        found
+        Ok(found)
     }
 
     /// Keeps `entry` for `(day, level)`, in place of the one there. While the bytes held would exceed [`MAX_BYTES`],
@@ -216,6 +219,25 @@ mod tests {
         )
     }
 
+    /// The entry of `key` if it was computed from `inputs` and `rows`, compared as `label_rollup::rows_unchanged`
+    /// compares the rows of a snapshot (byte for byte, row ids aside), here over rows in memory.
+    fn found(
+        kept: &SealedLabelDays,
+        key: (Timestamp, Level),
+        inputs: &Inputs,
+        rows: &[BlockRows],
+    ) -> Option<Arc<Entry>> {
+        let same = |e: &[BlockRows]| {
+            Ok::<_, std::convert::Infallible>(
+                e.len() == rows.len() && e.iter().zip(rows).all(|(a, b)| a.same_bytes(b)),
+            )
+        };
+        match kept.get(key, inputs, same) {
+            Ok(e) => e,
+            Err(never) => match never {},
+        }
+    }
+
     fn held(kept: &SealedLabelDays) -> Vec<i64> {
         kept.lock()
             .entries
@@ -236,7 +258,7 @@ mod tests {
             (1..=31)
                 .filter(|d| {
                     let key = (day(*d), Level::L1);
-                    let hit = kept.get(key, &Inputs::default(), &rows).is_some();
+                    let hit = found(&kept, key, &Inputs::default(), &rows).is_some();
                     if !hit {
                         kept.put(key, entry(1));
                     }
@@ -295,16 +317,14 @@ mod tests {
             Entry::new(Inputs::default(), rows.clone(), Vec::new().into(), None),
         );
         let get = |rows: &[BlockRows]| {
-            kept.get((day(1), Level::L1), &Inputs::default(), rows)
-                .is_some()
+            found(&kept, (day(1), Level::L1), &Inputs::default(), rows).is_some()
         };
         assert!(get(&rows));
         assert!(!get(&[BlockRows::of_size(0, 17)]), "other bytes");
         assert!(!get(&[BlockRows::of_size(1, 16)]), "another block");
         assert!(!get(&[]), "a block less");
         assert!(
-            kept.get((day(1), Level::L2), &Inputs::default(), &rows)
-                .is_none(),
+            found(&kept, (day(1), Level::L2), &Inputs::default(), &rows).is_none(),
             "another level"
         );
         assert_eq!((kept.stats().hits, kept.stats().misses), (1, 4));
@@ -324,8 +344,8 @@ mod tests {
         let other = Inputs::naming(&[("disk", "disk/a"), ("disk", "disk/b")]);
         assert_eq!(
             (
-                kept.get((day(1), Level::L1), &other, &rows).is_some(),
-                kept.get((day(1), Level::L1), &inputs, &rows).is_some()
+                found(&kept, (day(1), Level::L1), &other, &rows).is_some(),
+                found(&kept, (day(1), Level::L1), &inputs, &rows).is_some()
             ),
             (false, true)
         );

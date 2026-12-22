@@ -44,7 +44,7 @@
 //! the tests check them against `perfy_analyze`.
 
 use crate::bytes::{DecodeError, Reader, Writer, varint_len};
-use crate::capped::CappedBlob;
+use crate::capped::{CappedBlob, Held};
 use crate::chunk::chunk_data;
 use crate::failpoint;
 use crate::jobs::{JobError, mark, set_mark};
@@ -398,36 +398,28 @@ pub(crate) fn read_inputs(conn: &Connection) -> Result<Inputs, JobError> {
     Ok(out)
 }
 
-/// The rows of a sealed block that a label rollup reads: the ticks row, and the chunk row of each input of the
-/// block's group (`None`: no chunk, every sample invalid). A blob longer than its kind's cap is not read: it is the
-/// reason it was refused (item 518, BC-3327), and the row reads as one that does not decode.
+/// The rows of a sealed block that a label rollup computed from, as the readers' kept days keep them
+/// ([`RowsCopy`]): the ticks row, and the chunk row of each input of the block's group (`None`: no chunk, every sample
+/// invalid). A blob longer than its kind's cap is not read: it is the reason it was refused (item 518, BC-3327), and
+/// the row reads as one that does not decode.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BlockRows {
     start: i64,
-    ticks_id: i64,
     tick_count: i64,
     ticks: CappedBlob,
-    /// Per input of the group, in the order of [`Inputs::of_group`]: the chunk row's id and bytes.
-    chunks: Vec<Option<(i64, CappedBlob)>>,
+    /// Per input of the group, in the order of [`Inputs::of_group`]: the chunk row's bytes.
+    chunks: Vec<Option<CappedBlob>>,
 }
 
 impl BlockRows {
-    /// Whether `other` holds the same rows byte for byte, their ids aside: a rollup computes the same from both. A row
-    /// written again under the same id and with the same length differs in its bytes (BC-2986).
+    /// Whether `other` holds the same rows byte for byte: a rollup computes the same from both. A row written again
+    /// under the same id and with the same length differs in its bytes (BC-2986).
+    #[cfg(test)]
     pub(crate) fn same_bytes(&self, other: &BlockRows) -> bool {
         self.start == other.start
             && self.tick_count == other.tick_count
             && self.ticks == other.ticks
-            && self.chunks.len() == other.chunks.len()
-            && self
-                .chunks
-                .iter()
-                .zip(&other.chunks)
-                .all(|(a, b)| match (a, b) {
-                    (None, None) => true,
-                    (Some((_, a)), Some((_, b))) => a == b,
-                    _ => false,
-                })
+            && self.chunks == other.chunks
     }
 
     /// Rows of the block at `start` whose ticks row holds `bytes` bytes, without chunks (tests of the kept days).
@@ -435,7 +427,6 @@ impl BlockRows {
     pub(crate) fn of_size(start: i64, bytes: usize) -> BlockRows {
         BlockRows {
             start,
-            ticks_id: 0,
             tick_count: 0,
             ticks: Ok(vec![0; bytes]),
             chunks: Vec::new(),
@@ -445,77 +436,195 @@ impl BlockRows {
     /// The bytes held on the heap (for the bound of the kept days).
     pub(crate) fn heap_bytes(&self) -> usize {
         self.ticks.as_ref().map_or(0, Vec::capacity)
-            + self.chunks.capacity() * std::mem::size_of::<Option<(i64, CappedBlob)>>()
+            + self.chunks.capacity() * std::mem::size_of::<Option<CappedBlob>>()
             + self
                 .chunks
                 .iter()
                 .flatten()
-                .map(|(_, b)| b.as_ref().map_or(0, Vec::capacity))
+                .map(|b| b.as_ref().map_or(0, Vec::capacity))
                 .sum::<usize>()
     }
 }
 
-/// The sealed blocks of `group` that start in `[from, to)`, with the chunk rows of `series` (the inputs of the
-/// group). For a range that starts at a UTC midnight these are the blocks the reader reads for it
-/// (`reader::read_sealed`: every block from the start of the day on, as none of them is followed by a block that
-/// starts at or before `from`).
-fn sealed_rows(
+/// The ticks rows of the group `?1` whose blocks start in `[?2, ?3)`, by start. Item 518 (BC-3327): each blob through
+/// its size cap, so a longer one is refused unread.
+const TICKS_ROWS: &str = concat!(
+    "SELECT block_start, id, tick_count, ",
+    ticks_data!("data"),
+    " FROM raw_ticks \
+     WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start"
+);
+
+/// The chunk rows of the series `?1` whose blocks start in `[?2, ?3)`, by start, each blob through its size cap.
+const CHUNK_ROWS: &str = concat!(
+    "SELECT block_start, id, ",
+    chunk_data!("data"),
+    " FROM raw_chunk \
+     WHERE series = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start"
+);
+
+/// A blob as a capped read takes it from a row: its bytes, or why the read refused it unread.
+type RowBlob<'a> = Result<&'a [u8], DecodeError>;
+
+/// The bytes of a blob as the read takes them (0 for one refused unread).
+fn blob_len(blob: &RowBlob<'_>) -> usize {
+    blob.as_ref().map_or(0, |b| b.len())
+}
+
+/// Whether a kept blob holds the bytes of a row's blob, or was refused for the same reason.
+fn same_blob(kept: &CappedBlob, now: &RowBlob<'_>) -> bool {
+    match (kept, now) {
+        (Ok(a), Ok(b)) => a.as_slice() == *b,
+        (Err(a), Err(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The copy of the sealed rows of one group that a read computes from, which the readers' kept days keep with its
+/// result to tell whether a later read's rows are the same ([`kept_day`]). BOUND (item 543, BC-3496): at most
+/// [`crate::sealed_label_days::MAX_BYTES`] of blobs, the bound of the kept days, which keep no entry above it; the copy
+/// is dropped once its blobs would exceed it, and when a row fails to decode (a read that met a corrupt row is not
+/// kept), so that the read holds that bound at most besides the row it decodes.
+struct RowsCopy {
+    /// `None`: dropped.
+    rows: Option<Vec<BlockRows>>,
+    /// The chunks per block: the inputs of the group.
+    inputs: usize,
+    bytes: usize,
+    held: Held,
+}
+
+impl RowsCopy {
+    fn new(inputs: usize) -> RowsCopy {
+        RowsCopy {
+            rows: Some(Vec::new()),
+            inputs,
+            bytes: 0,
+            held: Held::default(),
+        }
+    }
+
+    /// Counts `bytes` more bytes of blobs; drops the copy and returns false when they exceed the bound.
+    fn fits(&mut self, bytes: usize) -> bool {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > crate::sealed_label_days::MAX_BYTES {
+            self.drop_rows();
+        }
+        self.rows.is_some()
+    }
+
+    fn drop_rows(&mut self) {
+        self.rows = None;
+        self.held = Held::default();
+    }
+
+    /// Copies the ticks row of the next block.
+    fn ticks(&mut self, start: i64, tick_count: i64, blob: &RowBlob<'_>) {
+        if !self.fits(blob_len(blob)) {
+            return;
+        }
+        self.held.add(blob_len(blob));
+        let inputs = self.inputs;
+        if let Some(rows) = &mut self.rows {
+            rows.push(BlockRows {
+                start,
+                tick_count,
+                ticks: blob.clone().map(<[u8]>::to_vec),
+                chunks: vec![None; inputs],
+            });
+        }
+    }
+
+    /// Copies the chunk row of the input `input` (its index among the group's) in the block `block` (its index among
+    /// the blocks copied).
+    fn chunk(&mut self, block: usize, input: usize, blob: &RowBlob<'_>) {
+        if !self.fits(blob_len(blob)) {
+            return;
+        }
+        self.held.add(blob_len(blob));
+        if let Some(slot) = self
+            .rows
+            .as_mut()
+            .and_then(|rows| rows.get_mut(block))
+            .and_then(|b| b.chunks.get_mut(input))
+        {
+            *slot = Some(blob.clone().map(<[u8]>::to_vec));
+        }
+    }
+
+    fn into_rows(self) -> Option<Vec<BlockRows>> {
+        self.rows
+    }
+}
+
+/// Drops the copy, if any: a read that met a corrupt row is not kept.
+fn drop_copy(copy: Option<&mut RowsCopy>) {
+    if let Some(c) = copy {
+        c.drop_rows();
+    }
+}
+
+/// Whether the sealed rows of `group` in `[from, to)`, with the chunk rows of `series` (the inputs of the group, in
+/// the order of [`Inputs::of_group`]), are `rows` byte for byte, row ids aside: a rollup computes the same from both.
+/// The rows are read and compared one at a time, and the read stops at the first difference (item 543).
+fn rows_unchanged(
     conn: &Connection,
     group: GroupId,
     series: &[SeriesId],
     (from, to): (Timestamp, Timestamp),
-) -> Result<Vec<BlockRows>, JobError> {
-    let mut blocks: Vec<BlockRows> = {
-        // Item 518 (BC-3327): each blob through its size cap, so a longer one is refused unread.
-        let mut st = conn.prepare(concat!(
-            "SELECT block_start, id, tick_count, ",
-            ticks_data!("data"),
-            " FROM raw_ticks \
-             WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start"
-        ))?;
-        st.query_map((i64::from(group.0), from.micros(), to.micros()), |r| {
-            Ok(BlockRows {
-                start: r.get(0)?,
-                ticks_id: r.get(1)?,
-                tick_count: r.get(2)?,
-                ticks: crate::ticks::stored(r.get_ref(3)?).map(<[u8]>::to_vec),
-                chunks: vec![None; series.len()],
-            })
-        })?
-        .collect::<Result<_, _>>()?
-    };
-    if blocks.is_empty() {
-        return Ok(blocks);
+    rows: &[BlockRows],
+) -> Result<bool, JobError> {
+    let mut st = conn.prepare(TICKS_ROWS)?;
+    let mut read = st.query((i64::from(group.0), from.micros(), to.micros()))?;
+    let mut n = 0;
+    while let Some(r) = read.next()? {
+        let blob = crate::ticks::stored(r.get_ref(3)?);
+        let _held = Held::new(blob_len(&blob));
+        let (start, tick_count): (i64, i64) = (r.get(0)?, r.get(2)?);
+        if !rows.get(n).is_some_and(|b| {
+            b.start == start && b.tick_count == tick_count && same_blob(&b.ticks, &blob)
+        }) {
+            return Ok(false);
+        }
+        n += 1;
     }
-    let mut st = conn.prepare(concat!(
-        "SELECT block_start, id, ",
-        chunk_data!("data"),
-        " FROM raw_chunk \
-         WHERE series = ?1 AND block_start >= ?2 AND block_start < ?3 ORDER BY block_start"
-    ))?;
+    if n != rows.len() {
+        return Ok(false);
+    }
+    if rows.is_empty() {
+        return Ok(true);
+    }
+    let mut st = conn.prepare(CHUNK_ROWS)?;
     for (j, id) in series.iter().enumerate() {
         // R2-F03: the read stops at the next series once its job's caller gave up.
         crate::interrupt::check()?;
-        let mut rows = st.query((i64::from(id.0), from.micros(), to.micros()))?;
+        let has_chunk = |b: &BlockRows| b.chunks.get(j).is_some_and(Option::is_some);
+        let mut read = st.query((i64::from(id.0), from.micros(), to.micros()))?;
+        // The next block whose chunk of the series is not compared yet.
         let mut b = 0;
-        while let Some(r) = rows.next()? {
+        while let Some(r) = read.next()? {
             let start: i64 = r.get(0)?;
-            while blocks.get(b).is_some_and(|x| x.start < start) {
+            while let Some(x) = rows.get(b).filter(|x| x.start < start) {
+                if has_chunk(x) {
+                    return Ok(false);
+                }
                 b += 1;
             }
-            if let Some(slot) = blocks
-                .get_mut(b)
-                .filter(|x| x.start == start)
-                .and_then(|x| x.chunks.get_mut(j))
-            {
-                *slot = Some((
-                    r.get(1)?,
-                    crate::chunk::stored(r.get_ref(2)?).map(<[u8]>::to_vec),
-                ));
+            let Some(x) = rows.get(b).filter(|x| x.start == start) else {
+                continue;
+            };
+            let blob = crate::chunk::stored(r.get_ref(2)?);
+            let _held = Held::new(blob_len(&blob));
+            match x.chunks.get(j) {
+                Some(Some(kept)) if same_blob(kept, &blob) => b += 1,
+                _ => return Ok(false),
             }
         }
+        if rows.get(b..).unwrap_or_default().iter().any(has_chunk) {
+            return Ok(false);
+        }
     }
-    Ok(blocks)
+    Ok(true)
 }
 
 /// The ticks of a group in the open block inside a range, and the group's columns.
@@ -552,10 +661,11 @@ fn in_open_block(block: Option<&OpenBlock>, group: GroupId, from: Timestamp) -> 
         .is_some_and(|(ticks, _)| ticks.first().is_some_and(|t| *t <= from))
 }
 
-/// One group's part of a range: its sealed blocks and its part of the open block.
+/// One group's part of a range: whether its sealed blocks that start in the range are read, and its part of the open
+/// block.
 struct GroupPart<'a> {
     group: GroupId,
-    blocks: &'a [BlockRows],
+    sealed: bool,
     open: Option<OpenPart<'a>>,
 }
 
@@ -695,6 +805,9 @@ struct BlockRun {
     at: usize,
 }
 
+/// The sealed blocks of a group read for a range, by start: each one's start and run (`None`: its ticks row failed).
+type Runs = Vec<(i64, Option<BlockRun>)>;
+
 /// Whether `ticks` strictly increase.
 fn increasing(ticks: &[Timestamp]) -> bool {
     ticks.windows(2).all(|w| match w {
@@ -707,37 +820,63 @@ fn increasing(ticks: &[Timestamp]) -> bool {
 /// (each once). As in the reader, a block whose ticks row fails gives no tick, and a chunk that fails gives its
 /// series no value in its block. A tick is one slot, as it was one key of the per-second map, also when two groups
 /// have it or one group has it twice (sealed rows over the open block, or sealed blocks over one another, which the
-/// writer never writes); the slots are then the merged ticks, else one group's ticks as they are.
+/// writer never writes); the slots are then the merged ticks, else one group's ticks as they are. With `copy` (one
+/// part), the sealed rows read are copied into it.
+///
+/// BOUND (item 543, BC-3496): each sealed row is decoded as it is read, the ticks rows of every part first, then the
+/// chunks of each input, so the read holds one row at a time (at most `chunk::MAX_BLOB`, 10.7 MB) besides the
+/// decoded ticks, the records and `copy`, where it held every ticks row and input chunk of the range before decoding
+/// them (about 0.95 GB for six 4 h blocks of the 14 inputs of a PC with one GPU, one disk and one network interface,
+/// at the caps).
 fn records(
+    conn: &Connection,
     inputs: &Inputs,
     parts: &[GroupPart<'_>],
     (from, to): (Timestamp, Timestamp),
+    mut copy: Option<&mut RowsCopy>,
 ) -> Result<(Records, Vec<CorruptRow>), JobError> {
     let mut corrupt = Vec::new();
-    // Per part: the group's ticks of the range, the run of each sealed block (`None`: its ticks row failed) and the
-    // index at which the open block's ticks begin.
-    let mut layouts: Vec<(Vec<Timestamp>, Vec<Option<BlockRun>>, usize)> =
-        Vec::with_capacity(parts.len());
+    let mut ticks_rows = None;
+    // Per part: the group's ticks of the range, the start and run of each sealed block (`None`: its ticks row failed)
+    // and the index at which the open block's ticks begin.
+    let mut layouts: Vec<(Vec<Timestamp>, Runs, usize)> = Vec::with_capacity(parts.len());
     for part in parts {
         let mut ticks = Vec::new();
-        let mut runs = Vec::with_capacity(part.blocks.len());
-        for b in part.blocks {
-            crate::interrupt::check()?;
-            match decode_ticks_row(b.start, b.ticks_id, b.tick_count, b.ticks.as_deref()) {
-                Ok(decoded) => {
-                    let first = decoded.partition_point(|t| *t < from);
-                    let end = decoded.partition_point(|t| *t < to).max(first);
-                    runs.push(Some(BlockRun {
-                        len: decoded.len(),
-                        first,
-                        end,
-                        at: ticks.len(),
-                    }));
-                    ticks.extend_from_slice(decoded.get(first..end).unwrap_or_default());
+        let mut runs = Vec::new();
+        if part.sealed {
+            let st = match &mut ticks_rows {
+                Some(st) => st,
+                None => ticks_rows.insert(conn.prepare(TICKS_ROWS)?),
+            };
+            let mut rows = st.query((i64::from(part.group.0), from.micros(), to.micros()))?;
+            while let Some(r) = rows.next()? {
+                crate::interrupt::check()?;
+                let (start, id, tick_count): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                let blob = crate::ticks::stored(r.get_ref(3)?);
+                let _held = Held::new(blob_len(&blob));
+                if let Some(c) = copy.as_deref_mut() {
+                    c.ticks(start, tick_count, &blob);
                 }
-                Err(row) => {
-                    corrupt.push(row);
-                    runs.push(None);
+                match decode_ticks_row(start, id, tick_count, blob.as_deref()) {
+                    Ok(decoded) => {
+                        let first = decoded.partition_point(|t| *t < from);
+                        let end = decoded.partition_point(|t| *t < to).max(first);
+                        runs.push((
+                            start,
+                            Some(BlockRun {
+                                len: decoded.len(),
+                                first,
+                                end,
+                                at: ticks.len(),
+                            }),
+                        ));
+                        ticks.extend_from_slice(decoded.get(first..end).unwrap_or_default());
+                    }
+                    Err(row) => {
+                        corrupt.push(row);
+                        runs.push((start, None));
+                        drop_copy(copy.as_deref_mut());
+                    }
                 }
             }
         }
@@ -771,6 +910,7 @@ fn records(
         }
     };
     let mut records = Records::new(slots, inputs);
+    let mut chunk_rows = None;
     for input in &inputs.series {
         crate::interrupt::check()?;
         let Some(p) = parts.iter().position(|p| p.group == input.group) else {
@@ -785,21 +925,45 @@ fn records(
             Some(m) => m.get(i).copied(),
             None => Some(i),
         };
-        for (b, run) in part.blocks.iter().zip(runs) {
-            let (Some(run), Some(Some((id, bytes)))) = (run, b.chunks.get(input.in_group)) else {
-                continue;
+        if !runs.is_empty() {
+            let st = match &mut chunk_rows {
+                Some(st) => st,
+                None => chunk_rows.insert(conn.prepare(CHUNK_ROWS)?),
             };
-            crate::interrupt::check()?;
-            match decode_chunk_row(b.start, *id, bytes.as_deref(), run.len) {
-                Ok(samples) => {
-                    let inside = samples.get(run.first..run.end).unwrap_or_default();
-                    for (k, s) in inside.iter().enumerate() {
-                        if let (Some(q), Some(i)) = (s.value, slot(run.at + k)) {
-                            records.set(input.field, i, input.resolution.dequantize(q));
+            let mut rows = st.query((i64::from(input.id.0), from.micros(), to.micros()))?;
+            // The block of the next chunk row: the first block that does not start before it.
+            let mut b = 0;
+            while let Some(r) = rows.next()? {
+                let start: i64 = r.get(0)?;
+                while runs.get(b).is_some_and(|(s, _)| *s < start) {
+                    b += 1;
+                }
+                let Some((_, run)) = runs.get(b).filter(|(s, _)| *s == start) else {
+                    continue;
+                };
+                let blob = crate::chunk::stored(r.get_ref(2)?);
+                if let Some(c) = copy.as_deref_mut() {
+                    c.chunk(b, input.in_group, &blob);
+                }
+                let Some(run) = run else {
+                    continue;
+                };
+                crate::interrupt::check()?;
+                let _held = Held::new(blob_len(&blob));
+                match decode_chunk_row(start, r.get(1)?, blob.as_deref(), run.len) {
+                    Ok(samples) => {
+                        let inside = samples.get(run.first..run.end).unwrap_or_default();
+                        for (k, s) in inside.iter().enumerate() {
+                            if let (Some(q), Some(i)) = (s.value, slot(run.at + k)) {
+                                records.set(input.field, i, input.resolution.dequantize(q));
+                            }
                         }
                     }
+                    Err(row) => {
+                        corrupt.push(row);
+                        drop_copy(copy.as_deref_mut());
+                    }
                 }
-                Err(row) => corrupt.push(row),
             }
         }
         if let Some(open) = &part.open
@@ -831,28 +995,16 @@ fn day_records(
         day,
         Timestamp::from_micros(day.micros().saturating_add(DAY_US)),
     );
-    let rows: Vec<Vec<BlockRows>> = inputs
-        .groups
-        .iter()
-        .map(|g| {
-            if in_open_block(block, *g, day) {
-                Ok(Vec::new())
-            } else {
-                sealed_rows(conn, *g, &inputs.of_group(*g), range)
-            }
-        })
-        .collect::<Result<_, JobError>>()?;
     let parts: Vec<GroupPart<'_>> = inputs
         .groups
         .iter()
-        .zip(&rows)
-        .map(|(g, blocks)| GroupPart {
+        .map(|g| GroupPart {
             group: *g,
-            blocks,
+            sealed: !in_open_block(block, *g, day),
             open: open_part(block, *g, range),
         })
         .collect();
-    records(inputs, &parts, range)
+    records(conn, inputs, &parts, range, None)
 }
 
 /// Adds `n` to the count of `key` in `list`, sorted by key.
@@ -1630,24 +1782,30 @@ fn kept_day(
         day,
         Timestamp::from_micros(day.micros().saturating_add(DAY_US)),
     );
-    let rows = sealed_rows(conn, group, &inputs.of_group(group), range)?;
-    let (sealed, last, corrupt) = match kept.get((day, level), inputs, &rows) {
+    let series = inputs.of_group(group);
+    let found = kept.get((day, level), inputs, |rows| {
+        rows_unchanged(conn, group, &series, range, rows)
+    })?;
+    let (sealed, last, corrupt) = match found {
         Some(entry) => (Arc::clone(&entry.buckets), entry.last_tick, Vec::new()),
         None => {
             let part = GroupPart {
                 group,
-                blocks: &rows,
+                sealed: true,
                 open: None,
             };
-            let (mut records, corrupt) = records(inputs, &[part], range)?;
+            let mut copy = RowsCopy::new(series.len());
+            let (mut records, corrupt) = records(conn, inputs, &[part], range, Some(&mut copy))?;
             records.leave_out(&quarantined_spans(conn, inputs, range)?);
             let last = records.ticks.last().copied();
             let buckets: Arc<[LabelBucket]> = rollup_of(level, day, &records, &inputs.resources)
                 .buckets
                 .into();
             // A read that met a corrupt row is not kept: every request reports the row until the writer moves it
-            // aside.
-            if corrupt.is_empty() {
+            // aside (the copy is dropped then), nor one whose rows exceed the bound of the kept days.
+            if corrupt.is_empty()
+                && let Some(rows) = copy.into_rows()
+            {
                 kept.put(
                     (day, level),
                     crate::sealed_label_days::Entry::new(
@@ -1669,10 +1827,10 @@ fn kept_day(
     }
     let part = GroupPart {
         group,
-        blocks: &[],
+        sealed: false,
         open,
     };
-    let (records, _) = records(inputs, &[part], range)?;
+    let (records, _) = records(conn, inputs, &[part], range, None)?;
     let open_buckets = rollup_of(level, day, &records, &inputs.resources).buckets;
     Ok(Some(DayRollup {
         rollup: LabelRollup {
