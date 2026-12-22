@@ -179,3 +179,45 @@ fn the_kept_label_rollup_read_holds_at_most_the_kept_bound_and_one_row() {
         read.corrupt.len() * DAMAGED
     );
 }
+
+/// A valid day of six sealed blocks of the classifier's labels (one second a minute); returns the store's connection.
+fn label_day(dir: &TestDir) -> Connection {
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    let defs = classifier_labels();
+    let ids = register_labels(&mut w, LABEL_GROUP, &defs);
+    seal_labels(
+        w.connection(),
+        LABEL_GROUP,
+        (&ids, &defs),
+        &mut LabelGen::new(543),
+        (BASE, BASE + DAY),
+        |t| t % (60 * SECOND) == 0,
+    );
+    drop(w);
+    crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open")
+}
+
+/// The longest ticks or chunk row of the store.
+fn longest_row(conn: &Connection) -> usize {
+    let sql = "SELECT max((SELECT max(length(data)) FROM raw_ticks), (SELECT max(length(data)) FROM raw_chunk))";
+    let bytes: i64 = conn.query_row(sql, [], |r| r.get(0)).expect("rows");
+    usize::try_from(bytes).expect("length")
+}
+
+/// A read answered from the readers' kept days compares the kept rows with the snapshot's one row at a time
+/// (`label_rollup::rows_unchanged`): it holds one row at most, not the day's rows.
+#[test]
+fn the_kept_label_rollup_hit_holds_one_row_at_a_time() {
+    let dir = TestDir::new("sealed-read-memory-labels-hit");
+    let conn = label_day(&dir);
+    let kept = SealedLabelDays::default();
+    let _ = label_read(&conn, Some(&kept));
+    let (read, peak) = label_read(&conn, Some(&kept));
+    assert!(read.corrupt.is_empty(), "{:?}", read.corrupt);
+    assert_eq!(
+        kept.stats().hits,
+        1,
+        "the second read is answered from the kept day"
+    );
+    assert_eq!(peak, longest_row(&conn), "one row at a time");
+}

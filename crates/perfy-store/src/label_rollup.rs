@@ -482,14 +482,18 @@ fn same_blob(kept: &CappedBlob, now: &RowBlob<'_>) -> bool {
 
 /// The copy of the sealed rows of one group that a read computes from, which the readers' kept days keep with its
 /// result to tell whether a later read's rows are the same ([`kept_day`]). BOUND (item 543, BC-3496): at most
-/// [`crate::sealed_label_days::MAX_BYTES`] of blobs, the bound of the kept days, which keep no entry above it; the copy
-/// is dropped once its blobs would exceed it, and when a row fails to decode (a read that met a corrupt row is not
-/// kept), so that the read holds that bound at most besides the row it decodes.
+/// [`crate::sealed_label_days::MAX_BYTES`], the bound of the kept days, which keep no entry above it, counted as they
+/// count an entry's rows (the list's capacity of [`BlockRows`] and [`BlockRows::heap_bytes`]: the blobs, and the
+/// chunk slots of every input of each block, so that a day of many small blocks counts what it holds; BC-3497). Each
+/// addition is counted before it is allocated; the copy is dropped once the count would exceed the bound, and when a
+/// row fails to decode (a read that met a corrupt row is not kept), so that the read holds that bound at most besides
+/// the row it decodes.
 struct RowsCopy {
     /// `None`: dropped.
     rows: Option<Vec<BlockRows>>,
     /// The chunks per block: the inputs of the group.
     inputs: usize,
+    /// The bytes counted, as `sealed_label_days::Entry` counts `rows`.
     bytes: usize,
     held: Held,
 }
@@ -504,13 +508,20 @@ impl RowsCopy {
         }
     }
 
-    /// Counts `bytes` more bytes of blobs; drops the copy and returns false when they exceed the bound.
+    /// Counts `bytes` more bytes, before they are allocated; drops the copy and returns false when the count would
+    /// exceed the bound, or when the copy was dropped.
     fn fits(&mut self, bytes: usize) -> bool {
-        self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes > crate::sealed_label_days::MAX_BYTES {
-            self.drop_rows();
+        if self.rows.is_none() {
+            return false;
         }
-        self.rows.is_some()
+        let total = self.bytes.saturating_add(bytes);
+        if total > crate::sealed_label_days::MAX_BYTES {
+            self.drop_rows();
+            return false;
+        }
+        self.bytes = total;
+        self.held.add(bytes);
+        true
     }
 
     fn drop_rows(&mut self) {
@@ -520,12 +531,27 @@ impl RowsCopy {
 
     /// Copies the ticks row of the next block.
     fn ticks(&mut self, start: i64, tick_count: i64, blob: &RowBlob<'_>) {
-        if !self.fits(blob_len(blob)) {
+        let Some(rows) = &self.rows else {
+            return;
+        };
+        // The list grows as `Vec` does (twice its capacity, at least 4), reserved here so that the growth is counted
+        // before it is allocated.
+        let (len, capacity) = (rows.len(), rows.capacity());
+        let grown = if len < capacity {
+            capacity
+        } else {
+            capacity.saturating_mul(2).max(4)
+        };
+        let slots = self.inputs.saturating_mul(size_of::<Option<CappedBlob>>());
+        let list = grown
+            .saturating_sub(capacity)
+            .saturating_mul(size_of::<BlockRows>());
+        if !self.fits(list.saturating_add(slots).saturating_add(blob_len(blob))) {
             return;
         }
-        self.held.add(blob_len(blob));
         let inputs = self.inputs;
         if let Some(rows) = &mut self.rows {
+            rows.reserve_exact(grown.saturating_sub(len));
             rows.push(BlockRows {
                 start,
                 tick_count,
@@ -538,10 +564,14 @@ impl RowsCopy {
     /// Copies the chunk row of the input `input` (its index among the group's) in the block `block` (its index among
     /// the blocks copied).
     fn chunk(&mut self, block: usize, input: usize, blob: &RowBlob<'_>) {
-        if !self.fits(blob_len(blob)) {
+        let has_slot = self
+            .rows
+            .as_ref()
+            .and_then(|rows| rows.get(block))
+            .is_some_and(|b| b.chunks.get(input).is_some());
+        if !has_slot || !self.fits(blob_len(blob)) {
             return;
         }
-        self.held.add(blob_len(blob));
         if let Some(slot) = self
             .rows
             .as_mut()

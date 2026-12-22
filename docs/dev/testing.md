@@ -462,6 +462,14 @@ Rules per tier:
   here.
 - **Migrations**: `migrate` (v0 → v1) is tested against committed synthetic fixture databases; golden v1 decode
   fixtures.
+- **Rows held by a read** (items 541 and 543, BC-3496): the bound tests of the store's reads
+  (`sealed_read_memory_tests`, `writer::full_tests::the_start_holds_one_stage_blob_at_a_time`) read the peak of the
+  bytes that the read's own code declares as held (`capped::Held`, `writer::held`, counted per thread in test builds
+  only), not what is allocated: a read that keeps rows without declaring them passes. A counting global allocator
+  is not used, as it needs `unsafe` (`GlobalAlloc`), which perfy-store forbids (AGENTS.md section 7). So a change to
+  a read of stored blobs declares what it keeps through `Held` (a copy as it is made, before it is allocated where
+  the copy is bounded, as `label_rollup::RowsCopy` does), and the review of such a change checks that every row or
+  copy the read keeps is declared.
 
 ## 7. Console host and end-to-end tests
 

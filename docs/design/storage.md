@@ -590,7 +590,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   input chunk of the range, again at each request for today (about 0.95 GB for six 4 h blocks with the 14 inputs of a
   PC with one GPU, one disk and one network interface). A read through the readers' kept days
   ([§11](#11-queries)) also copies the rows it computes from, to keep them with its result, at most the kept
-  days' bound of 8 MiB (the copy is dropped beyond it, or at a row that does not decode, and the result is then not
+  days' bound of 8 MiB, counted as the kept days count rows: the blobs, the list of blocks and the chunk slot of
+  every input of each block, each counted before it is allocated, so that a day of many small blocks cannot hold
+  more (BC-3497; the copy is dropped beyond it, or at a row that does not decode, and the result is then not
   kept), and compares a kept day's rows with the snapshot's one row at a time, stopping at the first difference. The
   compaction (`compact::compact_group_day`) decodes each ticks row of a group-day as it reads it (it held the day's
   ticks rows, about 51 MB at the cap) and its chunks one at a time, as before. Measured on 2026-12-22

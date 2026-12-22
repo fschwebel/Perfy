@@ -1520,3 +1520,51 @@ fn a_confidence_or_version_chunk_in_quarantine_leaves_only_its_value_out() {
         ]
     );
 }
+
+/// The inputs of a group of the classifier's labels on a PC with one GPU, one disk and one network interface.
+const COPY_INPUTS: usize = 14;
+
+/// Copies `blocks` ticks rows of `bytes` zero bytes each, and a chunk of `bytes` bytes for each of their inputs when
+/// `chunks`.
+fn copy_of(blocks: usize, bytes: usize, chunks: bool) -> RowsCopy {
+    let blob = vec![0u8; bytes];
+    let mut copy = RowsCopy::new(COPY_INPUTS);
+    for b in 0..blocks {
+        let start = i64::try_from(b).expect("block") * crate::seal::BLOCK_4H_US;
+        copy.ticks(start, 1, &Ok(blob.as_slice()));
+        if chunks {
+            for input in 0..COPY_INPUTS {
+                copy.chunk(b, input, &Ok(blob.as_slice()));
+            }
+        }
+    }
+    copy
+}
+
+/// Item 543 (BC-3496): the copy of the rows a read computes from is dropped once it would exceed the kept days' bound,
+/// here at the ninth ticks row of 1 MiB.
+#[test]
+fn a_rows_copy_above_the_kept_bound_is_dropped() {
+    let copy = copy_of(9, 1 << 20, false);
+    assert!(copy.into_rows().is_none());
+}
+
+/// BC-3497: the copy counts the chunk slots of each block with its blobs, as the kept days do. 200 000 blocks of a
+/// 40-byte ticks row hold 8 000 000 bytes of blobs, under the bound, and with their 14 slots each several times the
+/// bound: the copy is dropped.
+#[test]
+fn a_rows_copy_of_many_small_blocks_counts_their_slots() {
+    let copy = copy_of(200_000, 40, false);
+    assert!(copy.into_rows().is_none());
+}
+
+/// BC-3497: what the copy counts is what the kept days count for the same rows (`sealed_label_days::Entry`).
+#[test]
+fn a_rows_copy_counts_its_rows_as_the_kept_days_do() {
+    let copy = copy_of(7, 1000, true);
+    let counted = copy.bytes;
+    let rows = copy.into_rows().expect("under the bound");
+    let kept = rows.capacity() * std::mem::size_of::<BlockRows>()
+        + rows.iter().map(BlockRows::heap_bytes).sum::<usize>();
+    assert_eq!(counted, kept);
+}

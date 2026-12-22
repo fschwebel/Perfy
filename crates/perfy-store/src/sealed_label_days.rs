@@ -17,8 +17,9 @@
 //! result is in its key). The open block's part of the day is computed at each read. Item 543 (BC-3496): a read
 //! compares an entry's rows with its snapshot's one row at a time and stops at the first difference
 //! (`label_rollup::rows_unchanged`), and a read that computes a day copies the rows as it reads them, at most
-//! [`MAX_BYTES`] of blobs (the copy is dropped beyond it, as such an entry is not kept), so that no read holds every
-//! row of its day at once.
+//! [`MAX_BYTES`] counted as `Entry` counts its rows (the copy is dropped beyond it, as such an entry is not kept;
+//! BC-3497: the list and the chunk slots are counted with the blobs), so that no read holds every row of its day at
+//! once.
 //!
 //! A read that met a corrupt row is not kept, so every read reports the row until the writer moves it aside.
 //!
