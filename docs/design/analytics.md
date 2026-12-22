@@ -1353,8 +1353,8 @@ before it runs as a service (AGENTS.md §6).
   pipe's per-second `Timeline` does the same for the fields of its runs (no version) and carries the note. Per
   minute, `query timeline` and the pipe name with the same note the minutes the label rollups left out for such a
   block (item 531, BC-3492: moved to quarantine, or not decoding in place on a day computed from raw data; only the
-  minutes that hold a tick of the block and no second in the rollups). Since protocol 10 (item 531) the pipe's
-  `TimelineNotRead` carries those seconds and minutes as not-read spans ([ipc.md](ipc.md) §6.3), which the window
+  minutes that hold a tick of the block, read over its whole extent, and no second in the rollups; BC-3577). Since
+  protocol 10 (item 531) the pipe's `TimelineNotRead` carries those seconds and minutes as not-read spans ([ipc.md](ipc.md) §6.3), which the window
   words "Not read: the stored labels of this block do not decode" instead of a gap ([ui.md](ui.md) §3.3); with a
   service of protocol 9 it draws them as a gap, as before. Compare ([advisor.md](advisor.md) §12.4) leaves such
   seconds out of a unit's coverage, limiters, mix and versions. Since item 529 a chunk the daily job moved to

@@ -47,6 +47,8 @@ pub struct TraceSource {
     timeline: Option<perfy_wire::timeline::TimelineReply>,
     /// The not-read spans of every `Timeline` answer (item 531; none: as from a service of protocol 9 or older).
     not_read: Vec<perfy_wire::timeline::NotReadSpan>,
+    /// The count of not-read spans left out of every `Timeline` answer (review 531-window-2).
+    not_read_left_out: u32,
     /// The answer to every `Sessions` request, if set (without it: `Unsupported`, as over an older service).
     sessions: Option<perfy_wire::sessions::SessionsReply>,
     /// The answer to `Health`, if set (without it: `Unsupported`).
@@ -103,6 +105,7 @@ impl TraceSource {
             no_process_message: false,
             timeline: None,
             not_read: Vec::new(),
+            not_read_left_out: 0,
             sessions: None,
             health: None,
             protocol: perfy_wire::ui::PROTO_VERSION,
@@ -142,6 +145,13 @@ impl TraceSource {
     /// service of protocol 10 sends them; any spans, the window's checks are those of a reply off the pipe.
     pub fn with_not_read(mut self, spans: Vec<perfy_wire::timeline::NotReadSpan>) -> TraceSource {
         self.not_read = spans;
+        self
+    }
+
+    /// Gives every `Timeline` answer `count` not-read spans left out (review 531-window-2), as a service of protocol
+    /// 10 counts those past its cap.
+    pub fn with_not_read_left_out(mut self, count: u32) -> TraceSource {
+        self.not_read_left_out = count;
         self
     }
 
@@ -848,7 +858,7 @@ impl DataSource for TraceSource {
         Ok(perfy_wire::timeline::TimelineNotRead {
             reply,
             not_read: self.not_read.clone(),
-            not_read_left_out: 0,
+            not_read_left_out: self.not_read_left_out,
         })
     }
 

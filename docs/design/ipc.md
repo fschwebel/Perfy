@@ -480,16 +480,26 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
   of the connection; a separate request for the spans alone would have read the store twice. The window asks
   `TimelineNotRead` over protocol 10 and `Timeline` over protocol 3 to 9 (an older service would close the connection
   on the new tag): there it gets no span and words those seconds as a gap, as before, with no error (UIR-06, BC-870).
-- The spans come from the reads that leave those seconds out, so they cost no other read of the labels: per second,
-  the blocks of the runs' label series that do not decode, in place or moved to quarantine (item 514, item 529), cut
-  to their skipped ticks (`timeline::StoredRead::left_out`: each stretch of ticks less than 2 s apart, to the second
-  after its last tick; a block whose ticks no series gives stays whole); per minute, the minutes the label rollups
-  left out for a block of a series that places a second in them (`timeline::minute_unread`: moved to quarantine, or
-  not decoding in place on a day computed from raw data), only those that hold a tick of the block (read from the
-  first such series that gives one) and no second in the rollups, so that a block moved after its day's rollups were
-  written and the time without ticks inside a block stay as they were. Spans that overlap or touch are merged, cut to
-  the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The per-minute
-  `Timeline` and `query timeline` carry the note that names the first such block, as the per-second ones do.
+- The spans are the seconds those reads leave out, each cut to the ticks of its block (BC-3577): per second, the
+  blocks of the runs' label series that do not decode, in place or moved to quarantine (item 514, item 529), cut to
+  their skipped ticks (`timeline::StoredRead::left_out`: each stretch of ticks less than 2 s apart, to the second
+  after its last tick); per minute, the minutes the label rollups left out for a block of a series that places a
+  second in them (`timeline::minute_unread`: moved to quarantine, or not decoding in place on a day computed from raw
+  data), only those that hold a tick of the block and no second in the rollups, so that a block moved after its day's
+  rollups were written and the time without ticks inside a block stay as they were. The ticks of a block are read
+  over its whole extent, not the range asked (`timeline::block_ticks`, from the first label series that gives a point
+  there), so a range that lies in a block's tail without a tick (the service stopped before the block's end) gives
+  no span. When no series gives a point, the block is not read whole if its ticks row does not decode or was moved to
+  quarantine (its ticks are unknown), and gives no span otherwise: once the raw retention has deleted the block's day
+  (30 days by default), its ticks are no longer known and its seconds read as a gap again, while the quarantine row
+  and the rollups remain. Cost: per second, a span with skipped ticks costs no other read; a block whose span holds
+  none costs one read of a label series over the block (at most one UTC day). Per minute, one quarantine query per
+  label series and one read of a label series over each block left out (at most one UTC day each), on the query pool
+  under its 5 s time-out; this cost was not measured on a release build. Spans that overlap or touch are merged, cut
+  to the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The
+  per-minute `Timeline` and `query timeline` carry the note that names the first such block, as the per-second ones
+  do; a note names a block's seconds left out (from its first span to its last) and counts the other blocks, not the
+  spans a block is cut into.
 - Each span: `from` < `to` (timestamps, within the reply's range) and a cause (u8: 1 a block that does not decode
   where it is stored, 2 one moved to quarantine; a merged span is 2 only when each of its parts is). The decoder
   refuses a span that does not end after it starts, one outside the range, spans that overlap or are out of order,
@@ -679,7 +689,7 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   the pool. `Timeline`, `Explain`, `Health` and `QuerySeriesMeans` run on the query pool; `Explain` holds a per-SID
   slot (`Context::begin_explain`) that the pool job releases when it ends. Costly store reads (`QuerySeries`,
   `QuerySeriesMeans`, `QuerySeriesCoverage`, `Timeline`, `Sessions`, `Compare`, `Advice`, `Explain`, `HistorySpan`,
-  `QueryRecords`) also take one of 2 job slots per caller SID
+  `QueryRecords`, `TimelineNotRead`) also take one of 2 job slots per caller SID
   (`Limits::jobs_per_caller`, `Context::begin_job`), released when the pool job ends, also after its request timed
   out; a third gets `Unavailable` ("2 store queries of this account are still running; retry later") without
   reaching the pool, so one caller that re-sends a slow request on its 4 connections holds at most 2 of the 4

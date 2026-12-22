@@ -570,16 +570,39 @@ pub fn strips(reply: &TimelineReply, bin_s: i64, zone: &crate::ui::tz::TimeZone)
 
 /// Item 531: the share (0-1) of the seconds of `strip` that lie in a not-read span of `reply` and that no run covers.
 fn not_read_share(reply: &Answered, strip: &Strip) -> f64 {
-    let (from, to) = (strip.from.micros(), strip.to.micros());
-    if reply.not_read.is_empty() || to <= from {
+    if reply.not_read.is_empty() {
         return 0.0;
     }
-    let inside: i64 = gap_parts(reply)
-        .iter()
+    share_in(&not_read_parts(reply), strip)
+}
+
+/// Item 531: the parts of the reply's range that no run covers and that lie in a not-read span (µs, in time order,
+/// without overlap; [`gap_parts`]).
+fn not_read_parts(reply: &Answered) -> Vec<(i64, i64)> {
+    gap_parts(reply)
+        .into_iter()
         .filter(|(_, _, not_read)| *not_read)
-        .map(|(a, b, _)| (*b).min(to).saturating_sub((*a).max(from)).max(0))
+        .map(|(a, b, _)| (a, b))
+        .collect()
+}
+
+/// Item 531: the share (0-1) of `strip` that `parts` (µs, in time order, without overlap) cover. Review
+/// 531-robustness-1: the parts that meet the strip are found by bisection, so that the strips of a range cost
+/// O(strips × log parts + parts) together, not strips × gaps × spans.
+fn share_in(parts: &[(i64, i64)], strip: &Strip) -> f64 {
+    let (from, to) = (strip.from.micros(), strip.to.micros());
+    if to <= from {
+        return 0.0;
+    }
+    let a = parts.partition_point(|p| p.1 <= from);
+    let b = parts.partition_point(|p| p.0 < to);
+    let inside: i64 = parts
+        .get(a..b.max(a))
+        .unwrap_or_default()
+        .iter()
+        .map(|(x, y)| (*y).min(to).saturating_sub((*x).max(from)).max(0))
         .fold(0, i64::saturating_add);
-    (inside as f64 / (to - from) as f64).clamp(0.0, 1.0)
+    (inside as f64 / to.saturating_sub(from) as f64).clamp(0.0, 1.0)
 }
 
 /// The strip holding `t` (µs).
@@ -1869,8 +1892,29 @@ pub fn uncovered_line(
     let gap = gap_at(reply, at)?;
     Some(match reply.not_read_at(at) {
         Some((a, b)) => not_read_text(p, (a.max(gap.0), b.min(gap.1)), dated),
-        None => uncovered_text(reply, p, gap, dated, stopped),
+        None => uncovered_text(reply, p, recorded_gap(reply, gap, at), dated, stopped),
     })
+}
+
+/// Review 531-tests-1: the part of `gap` that holds the second `at` outside every not-read span: from the end of the
+/// span before `at` to the start of the span after it, within the gap, as the lane draws it ([`gap_parts`]) and the
+/// visible period counts it, so that the gap's line names neither the not-read seconds nor their length.
+fn recorded_gap(
+    reply: &Answered,
+    (from, to): (Timestamp, Timestamp),
+    at: Timestamp,
+) -> (Timestamp, Timestamp) {
+    let i = reply.not_read.partition_point(|s| s.1 <= at);
+    let before = i
+        .checked_sub(1)
+        .and_then(|j| reply.not_read.get(j))
+        .map_or(from, |s| s.1.max(from));
+    let after = reply
+        .not_read
+        .get(i)
+        .map_or(to, |s| s.0.min(to))
+        .max(before);
+    (before, after)
 }
 
 /// The cursor's text, also the accessible value of the lanes: "13:41:07: Game \· Limited by: GPU, high confidence (86 %)".
@@ -2382,7 +2426,9 @@ fn ai_phase_lane(reply: &TimelineReply, c: &Colours) -> Option<Lane> {
 pub const NOT_READ_LANE: &str = "Not read";
 
 /// The parts of the reply's range that no run covers, in time order, `true` for a part inside a not-read span (item
-/// 531): a gap split where such a span starts and ends.
+/// 531): a gap split where such a span starts and ends. The spans are in time order without overlap
+/// ([`Answered`]), so each gap is split by the spans that meet it, found by bisection (review 531-robustness-1: each gap
+/// covered with every span made a 31-day reply of 4 096 runs and 256 spans cost about 1 ms a call).
 fn gap_parts(reply: &Answered) -> Vec<(i64, i64, bool)> {
     let spans: Vec<(i64, i64)> = reply
         .not_read
@@ -2393,11 +2439,22 @@ fn gap_parts(reply: &Answered) -> Vec<(i64, i64, bool)> {
         .iter()
         .filter(|g| g.span.is_none())
         .flat_map(|g| {
-            lanes::cover((g.from, g.to), &spans)
+            let a = spans.partition_point(|s| s.1 <= g.from);
+            let b = spans.partition_point(|s| s.0 < g.to);
+            lanes::cover((g.from, g.to), spans.get(a..b.max(a)).unwrap_or_default())
                 .into_iter()
                 .map(|p| (p.from, p.to, p.span.is_some()))
         })
         .collect()
+}
+
+/// The name of the last lane, the seconds no run covers: "Not recorded", or "Filtered out" under a workload filter
+/// (H3-01).
+fn uncovered_lane_name(reply: &TimelineReply) -> &'static str {
+    match reply.workload {
+        Some(_) => "Filtered out",
+        None => "Not recorded",
+    }
 }
 
 /// The "Not recorded" lane: the seconds no run covers. H3-01 (BC-1056): under a workload filter those seconds are
@@ -2405,9 +2462,9 @@ fn gap_parts(reply: &Answered) -> Vec<(i64, i64, bool)> {
 /// stored labels were not read are drawn apart, a solid grey fainter than a gap's hatch, named "Not read" in the lane;
 /// a strip of the aggregated sizes keeps its share of seconds without a run.
 fn not_recorded_lane(reply: &Answered, c: &Colours, strips: &[Strip]) -> Lane {
-    let (name, hover, fill) = match reply.workload {
+    let name = uncovered_lane_name(reply);
+    let (mut hover, fill) = match reply.workload {
         Some(w) => (
-            "Filtered out",
             format!(
                 "Time of other workloads, idle time or no data: left out while only {} is shown",
                 workload_text(Some(w))
@@ -2415,11 +2472,16 @@ fn not_recorded_lane(reply: &Answered, c: &Colours, strips: &[Strip]) -> Lane {
             Fill::Solid(c.filtered),
         ),
         None => (
-            "Not recorded",
             "Seconds without a label: the service was stopped or the computer asleep".to_owned(),
             Fill::Hatched(c.gap),
         ),
     };
+    // Review 531-tests-6: the lane also holds the seconds whose labels were recorded but do not read.
+    if !reply.not_read.is_empty() {
+        hover.push_str(&format!(
+            "; its \"{NOT_READ_LANE}\" parts hold stored labels that do not decode"
+        ));
+    }
     let segments = if strips.is_empty() {
         gap_parts(reply)
             .into_iter()
@@ -2436,11 +2498,17 @@ fn not_recorded_lane(reply: &Answered, c: &Colours, strips: &[Strip]) -> Lane {
             .collect()
     } else {
         // TL-AGG: a bin is not recorded when most of its seconds are; touching bins of one fill are drawn as one span.
-        // Item 531: a bin whose seconds without a run are mostly not read is drawn as not read.
+        // Item 531: a bin whose seconds without a run are mostly not read is drawn as not read. The not-read parts are
+        // worked out once for every strip (review 531-robustness-1).
+        let read_parts = if reply.not_read.is_empty() {
+            Vec::new()
+        } else {
+            not_read_parts(reply)
+        };
         let mut segments: Vec<Segment> = Vec::new();
         for s in strips.iter().filter(|s| s.mostly_unrecorded()) {
             let (from, to) = (s.from.micros(), s.to.micros());
-            let read = not_read_share(reply, s);
+            let read = share_in(&read_parts, s);
             let (fill, text) = if read * 2.0 > s.unrecorded_share() {
                 (Fill::Solid(c.not_read), Some(NOT_READ_LANE.to_owned()))
             } else {
@@ -3155,7 +3223,11 @@ fn legend(
                 ui,
                 Fill::Solid(c.not_read),
                 NOT_READ_LANE,
-                "faint grey, named in the Not recorded lane",
+                // Review 531-tests-6: the lane by the name it shows ("Filtered out" under a workload filter).
+                &format!(
+                    "faint grey, named in the {} lane",
+                    uncovered_lane_name(reply)
+                ),
             );
         }
         // Item 318: the resource lanes' roles while the lanes are drawn, the lowest by Explain's word.
@@ -3956,7 +4028,7 @@ fn event_texts(reply: &TimelineReply, p: &FormatProfile) -> EventTexts {
     }
 }
 
-fn events_part(ui: &mut egui::Ui, app: &App, reply: &TimelineReply, events: Option<&EventTexts>) {
+fn events_part(ui: &mut egui::Ui, app: &App, reply: &Answered, events: Option<&EventTexts>) {
     let fresh;
     let events = match events {
         Some(events) => events,
@@ -4013,6 +4085,24 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &TimelineReply, events: Opti
             );
         }
     }
+    if let Some(text) = not_read_left_out_text(reply.not_read_left_out) {
+        widgets::named_value(ui, "Not-read spans left out", &text, false);
+    }
+}
+
+/// Review 531-window-2: what a page says when the answer left out not-read spans (the oldest, past the wire's cap):
+/// their seconds are drawn and worded as gaps. `None` when none was left out.
+pub fn not_read_left_out_text(count: u32) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{} of stored labels that do not decode {} not shown: {} seconds are drawn as gaps. Choose a shorter range \
+             to see {}.",
+            crate::ui::glossary::counted(count, "older span", "older spans"),
+            if count == 1 { "is" } else { "are" },
+            if count == 1 { "its" } else { "their" },
+            if count == 1 { "it" } else { "them" },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -5450,6 +5540,103 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// `reply` over `[0, to)` s with the not-read spans `spans` (s), as the cache keeps an answer.
+    fn answered(runs: Vec<TimelineRun>, to: i64, spans: &[(i64, i64)]) -> Answered {
+        let mut r = reply(runs);
+        r.to = t(to);
+        Answered {
+            reply: r,
+            not_read: spans.iter().map(|(a, b)| (t(*a), t(*b))).collect(),
+            not_read_left_out: 0,
+        }
+    }
+
+    /// Review 531-tests-3 (item 531, TL-AGG): at 5 min strips, a bin whose seconds without a run are mostly not read is
+    /// drawn solid in the not-read grey and named "Not read", one mostly a gap keeps the hatch, and touching bins are
+    /// joined only when their fills are the same: 0-300 s not read (240 s without a run, all not read), 300-600 s a
+    /// gap, 600-1200 s not read (two bins joined).
+    #[test]
+    fn the_not_recorded_lane_draws_mostly_not_read_bins_apart_from_gaps() {
+        let r = answered(
+            vec![run(0, 60, LabelState::Limited, Some("GPU"))],
+            1200,
+            &[(0, 300), (600, 1200)],
+        );
+        let c = Colours::from_visuals(&egui::Visuals::dark());
+        let s = strips(&r, 300, &zone(0));
+        let lane = not_recorded_lane(&r, &c, &s);
+        let got: Vec<(i64, i64, Fill, Option<String>)> = lane
+            .segments
+            .iter()
+            .map(|g| (g.from, g.to, g.fill, g.text.clone()))
+            .collect();
+        let read = || Some(NOT_READ_LANE.to_owned());
+        assert_eq!(
+            got,
+            vec![
+                (
+                    t(0).micros(),
+                    t(300).micros(),
+                    Fill::Solid(c.not_read),
+                    read()
+                ),
+                (t(300).micros(), t(600).micros(), Fill::Hatched(c.gap), None),
+                (
+                    t(600).micros(),
+                    t(1200).micros(),
+                    Fill::Solid(c.not_read),
+                    read()
+                ),
+            ]
+        );
+    }
+
+    /// Item 531: a strip's not-read share counts only the seconds of a span that no run covers: a span over 0-300 s
+    /// with a run over 0-60 s is 80 % of the 0-300 s strip.
+    #[test]
+    fn a_strip_counts_only_the_not_read_seconds_no_run_covers() {
+        let r = answered(
+            vec![run(0, 60, LabelState::Limited, Some("GPU"))],
+            300,
+            &[(0, 300)],
+        );
+        let s = strips(&r, 300, &zone(0));
+        let shares: Vec<f64> = s.iter().map(|s| not_read_share(&r, s)).collect();
+        assert_eq!(shares, vec![0.8]);
+    }
+
+    /// Review 531-robustness-1: the Not recorded lane of a 31-day answer at the wire's caps (4 096 one-minute runs, one
+    /// every 10 minutes, and 256 not-read spans) in 5 min strips is built within its bound. Before, each mostly
+    /// unrecorded strip covered every gap with every span again: about 9.5 s on a release build, 15.4 s in the test
+    /// profile. BOUND: one split of the gaps by the spans (bisection per gap) and one bisection per strip; asserted
+    /// under 250 ms in the test profile, where it took 0.05 s (2026-12-22, with other builds running).
+    #[test]
+    fn the_lane_of_a_month_with_many_not_read_spans_is_built_within_its_bound() {
+        const DAY_S: i64 = 86_400;
+        let runs: Vec<TimelineRun> = (0..4096)
+            .map(|i| run(i * 600, i * 600 + 60, LabelState::Limited, Some("GPU")))
+            .collect();
+        let spans: Vec<(i64, i64)> = (0..256)
+            .map(|i| (i * 10_000 + 70, i * 10_000 + 590))
+            .collect();
+        let mut r = answered(runs, 31 * DAY_S, &spans);
+        r.reply.per = TimelinePer::Minute;
+        let c = Colours::from_visuals(&egui::Visuals::dark());
+        let s = strips(&r, 300, &zone(0));
+        let started = std::time::Instant::now();
+        let lane = not_recorded_lane(&r, &c, &s);
+        let took = started.elapsed();
+        assert_eq!(
+            (
+                s.len(),
+                lane.segments.is_empty(),
+                took < std::time::Duration::from_millis(250)
+            ),
+            (8928, false, true),
+            "{took:?}"
+        );
     }
 }
 

@@ -1701,6 +1701,7 @@ fn the_rules_entries_keep_the_disk_model_whole() {
         cause: "disk.crc_errors: the block of 1970-01-01T00:00:00Z does not decode (bad checksum)"
             .to_owned(),
         quarantined: false,
+        block: (0, 3_600_000_000),
     };
     series.add("disk.crc_errors", model, std::slice::from_ref(&span));
     series.add("disk.critical_warning", "SSD\u{ad}MODEL", &[span]);

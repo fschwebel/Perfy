@@ -55,50 +55,192 @@ pub(crate) struct StoredRead {
 }
 
 impl StoredRead {
-    /// Item 531 (BC-977): the seconds this read leaves out, as spans of [`StoredRead::unread`] cut to its skipped
-    /// ticks: each stretch of skipped ticks ([`TICK_JOIN_US`]), to its last tick's second, within its
-    /// span; a span without a skipped tick whole (no series read gave a tick there: the block's ticks are unknown).
-    /// Each keeps its span's cause. BOUND: one span per stretch, at most one per skipped tick.
-    pub(crate) fn left_out(&self) -> Vec<UnreadSpan> {
+    /// Item 531 (BC-977, BC-3577): the seconds this read leaves out, as spans of [`StoredRead::unread`] cut to the
+    /// block's ticks: each stretch of skipped ticks ([`stretches`]) within its span; for a span that holds no skipped
+    /// tick, the stretches of the block's ticks read over its whole extent ([`block_ticks`]: none when the block holds
+    /// ticks only outside the span or holds no known tick, the span whole only when the block's ticks row does not
+    /// decode or was moved to quarantine). Each keeps its span's cause and block.
+    ///
+    /// BOUND: one span per stretch, at most one per tick; for each block whose span holds no skipped tick, one read of
+    /// a label series over the block (at most one UTC day), more only while a series gives no point there.
+    pub(crate) fn left_out(&self, view: &StoreView) -> Result<Vec<UnreadSpan>, String> {
+        let mut ticks = BlockTickReads::new(view);
+        self.left_out_with(|block| ticks.of(block))
+    }
+
+    /// [`StoredRead::left_out`] with the ticks of a block from `ticks_of` (the tests give them).
+    pub(crate) fn left_out_with(
+        &self,
+        mut ticks_of: impl FnMut((i64, i64)) -> Result<BlockTicks, String>,
+    ) -> Result<Vec<UnreadSpan>, String> {
         let mut out = Vec::new();
         for u in &self.unread {
-            let first = self.skipped.partition_point(|t| *t < u.from);
-            let ticks = self
-                .skipped
-                .get(first..)
-                .unwrap_or_default()
-                .iter()
-                .take_while(|t| **t < u.to);
-            let mut piece: Option<(i64, i64)> = None;
-            let mut any = false;
-            for &t in ticks {
-                any = true;
-                let end = t.saturating_add(1_000_000).min(u.to);
-                piece = match piece {
-                    Some((a, b)) if t.saturating_sub(b) < TICK_JOIN_US => Some((a, end.max(b))),
-                    Some((a, b)) => {
-                        out.push(UnreadSpan {
-                            from: a,
-                            to: b,
-                            ..u.clone()
-                        });
-                        Some((t, end))
-                    }
-                    None => Some((t, end)),
-                };
-            }
-            match piece {
-                Some((a, b)) if a < b => out.push(UnreadSpan {
-                    from: a,
-                    to: b,
-                    ..u.clone()
-                }),
-                _ if !any => out.push(u.clone()),
-                _ => {}
-            }
+            let skipped = ticks_in(&self.skipped, u.from, u.to);
+            let pieces = if skipped.is_empty() {
+                match ticks_of(u.block)? {
+                    BlockTicks::Known(t) => stretches(ticks_in(&t, u.from, u.to), u.to),
+                    BlockTicks::Unreadable => vec![(u.from, u.to)],
+                    BlockTicks::None => Vec::new(),
+                }
+            } else {
+                stretches(skipped, u.to)
+            };
+            out.extend(pieces.into_iter().map(|(a, b)| UnreadSpan {
+                from: a,
+                to: b,
+                ..u.clone()
+            }));
         }
         out.sort_by_key(|u| (u.from, u.to));
-        out
+        Ok(out)
+    }
+}
+
+/// The ticks of `ticks` (in time order) in `[from, to)`.
+fn ticks_in(ticks: &[i64], from: i64, to: i64) -> &[i64] {
+    let a = ticks.partition_point(|t| *t < from);
+    let b = ticks.partition_point(|t| *t < to);
+    ticks.get(a..b.max(a)).unwrap_or_default()
+}
+
+/// Item 531: the stretches of `ticks` (in time order), each to its last tick's second and at most to `end`: a tick that
+/// comes less than [`TICK_JOIN_US`] after the end of the stretch before joins it. BOUND: at most one per tick.
+fn stretches(ticks: &[i64], end: i64) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for &t in ticks {
+        let to = t.saturating_add(1_000_000).min(end);
+        match out.last_mut() {
+            Some((_, b)) if t.saturating_sub(*b) < TICK_JOIN_US => *b = to.max(*b),
+            _ => out.push((t, to)),
+        }
+    }
+    out.retain(|(a, b)| a < b);
+    out
+}
+
+/// Item 531 (BC-3577): what a reader knows of the ticks of a label block, read over the block's whole extent
+/// ([`block_ticks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockTicks {
+    /// Its ticks (µs, in time order), from the first label series whose read gives a point in the block.
+    Known(Vec<i64>),
+    /// No series gives a point and the label group's ticks row of the block does not decode or was moved to
+    /// quarantine: its ticks are unknown, so every second of the block may have held one.
+    Unreadable,
+    /// No series gives a point and no ticks row of the block is known to be unread: the block holds no known tick (the
+    /// raw retention deleted its day's rows, or it held none).
+    None,
+}
+
+/// Item 531 (BC-3577): the ticks of the label block `[from, to)` (µs, its whole extent): those of the first of `series`
+/// (the label group's, the state first) whose read gives a point there; a chunk moved to quarantine reads as samples
+/// without a value at its ticks, a chunk that does not decode gives none and the next series is read. When none gives
+/// one, [`BlockTicks::Unreadable`] if a read met the group's ticks row not decoding, or the ticks row of a block
+/// starting in the range was moved to quarantine ([`ticks_row_moved`]), else [`BlockTicks::None`].
+///
+/// BOUND: one read of a series over the block while the reads give no point, at most one per label series.
+pub(crate) fn block_ticks(
+    view: &StoreView,
+    series: &[&perfy_store::catalogue::SeriesEntry],
+    (from, to): (i64, i64),
+) -> Result<BlockTicks, String> {
+    let (a, b) = (Timestamp::from_micros(from), Timestamp::from_micros(to));
+    for e in series {
+        crate::advice_cmd::checkpoint()?;
+        let read = view.read_series(e.id, a, b).map_err(ctx("labels"))?;
+        if !read.points.is_empty() {
+            let mut t: Vec<i64> = read.points.iter().map(|p| p.ts.micros()).collect();
+            t.sort_unstable();
+            t.dedup();
+            return Ok(BlockTicks::Known(t));
+        }
+        if read
+            .corrupt
+            .iter()
+            .any(|c| c.origin == perfy_store::quarantine::Origin::RawTicks)
+        {
+            return Ok(BlockTicks::Unreadable);
+        }
+    }
+    Ok(if ticks_row_moved(view, series, (a, b))? {
+        BlockTicks::Unreadable
+    } else {
+        BlockTicks::None
+    })
+}
+
+/// Whether the label group's ticks row of a block that starts in `[from, to)` was moved to quarantine: a `raw_ticks`
+/// row moved that starts there, which every label series of `series` lists among its quarantined blocks (a chunk is
+/// listed only by its own series; the quarantine table names no group for [`StoreView::quarantined`]). False without a
+/// series.
+fn ticks_row_moved(
+    view: &StoreView,
+    series: &[&perfy_store::catalogue::SeriesEntry],
+    (from, to): (Timestamp, Timestamp),
+) -> Result<bool, String> {
+    let moved = view
+        .quarantined(perfy_store::quarantine::Origin::RawTicks, from, to)
+        .map_err(ctx("quarantine"))?;
+    if moved.is_empty() || series.is_empty() {
+        return Ok(false);
+    }
+    let mut starts: std::collections::BTreeSet<i64> = moved.iter().map(|q| q.ts.micros()).collect();
+    for e in series {
+        let listed: std::collections::BTreeSet<i64> = view
+            .quarantined_blocks(LABEL_GROUP.id, e.id, from, to)
+            .map_err(ctx("quarantine"))?
+            .iter()
+            .map(|q| q.ts.micros())
+            .collect();
+        starts.retain(|s| listed.contains(s));
+        if starts.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The label group's series of `entries`, the state first ([`block_ticks`] reads the first that gives a point).
+fn label_series(
+    entries: &[perfy_store::catalogue::SeriesEntry],
+) -> Vec<&perfy_store::catalogue::SeriesEntry> {
+    let mut out: Vec<&perfy_store::catalogue::SeriesEntry> = entries
+        .iter()
+        .filter(|e| e.group == LABEL_GROUP.id)
+        .collect();
+    out.sort_by_key(|e| e.metric != "label.state");
+    out
+}
+
+/// Item 531: the ticks of the blocks of a per-second read ([`block_ticks`]), each block read once. BOUND: one entry per
+/// block of an unread span of the read (a per-second range covers at most 6 h, so a few blocks, each holding at most one
+/// tick per second of its extent).
+struct BlockTickReads<'v> {
+    view: &'v StoreView,
+    entries: Option<Vec<perfy_store::catalogue::SeriesEntry>>,
+    known: BTreeMap<(i64, i64), BlockTicks>,
+}
+
+impl<'v> BlockTickReads<'v> {
+    fn new(view: &'v StoreView) -> Self {
+        BlockTickReads {
+            view,
+            entries: None,
+            known: BTreeMap::new(),
+        }
+    }
+
+    fn of(&mut self, block: (i64, i64)) -> Result<BlockTicks, String> {
+        if let Some(k) = self.known.get(&block) {
+            return Ok(k.clone());
+        }
+        if self.entries.is_none() {
+            self.entries = Some(self.view.series().map_err(ctx("catalogue"))?);
+        }
+        let series = label_series(self.entries.as_deref().unwrap_or_default());
+        let k = block_ticks(self.view, &series, block)?;
+        self.known.insert(block, k.clone());
+        Ok(k)
     }
 }
 
@@ -221,12 +363,21 @@ pub(crate) fn stored_labels(
 }
 
 /// Item 514 (BC-977): what a timeline or an Explain says of labels left out because their stored block does not decode:
-/// the earliest such span and its cause, and how many other blocks; `None` without one.
+/// the earliest block's seconds left out (from its first span's start to its last span's end) and its cause, and how
+/// many other blocks; `None` without one. Item 531 (BC-3577): a block cut into several spans (the stretches of its
+/// ticks) is one block, counted by its whole extent ([`UnreadSpan::block`]).
 pub(crate) fn unread_text(unread: &[UnreadSpan]) -> Option<String> {
     let mut spans: Vec<&UnreadSpan> = unread.iter().collect();
     spans.sort_by_key(|u| (u.from, u.to));
     let first = *spans.first()?;
-    let mut blocks: Vec<(i64, i64)> = spans.iter().map(|u| (u.from, u.to)).collect();
+    let to = spans
+        .iter()
+        .filter(|u| u.block == first.block)
+        .map(|u| u.to)
+        .max()
+        .unwrap_or(first.to);
+    let mut blocks: Vec<(i64, i64)> = spans.iter().map(|u| u.block).collect();
+    blocks.sort_unstable();
     blocks.dedup();
     let more = match blocks.len().saturating_sub(1) {
         0 => String::new(),
@@ -237,7 +388,7 @@ pub(crate) fn unread_text(unread: &[UnreadSpan]) -> Option<String> {
         &format!(
             "labels from {} to {} not read, left out ({}){more}",
             format::utc(Timestamp::from_micros(first.from)),
-            format::utc(Timestamp::from_micros(first.to)),
+            format::utc(Timestamp::from_micros(to)),
             first.cause,
         ),
         sanitize::MAX_LINE,
@@ -253,12 +404,14 @@ const MINUTE_US: i64 = 60_000_000;
 /// computed from raw data has no second where a block it read does not decode in place and the seconds hold no state
 /// (`read.corrupt`). A span is one of those blocks cut to the minutes of the rollups that hold no second (a block moved
 /// after its day's rollups were written left them whole, and its minutes are read) and that hold a tick of the block
-/// ([`tick_minutes`]; all of them when its ticks are unknown), so that the time without ticks inside a block (the
-/// service stopped) stays a gap. The cause names the block (an in-place row by its group's labels, as
-/// `LabelRead::corrupt` does not name the series). In time order, without overlap.
+/// read over its whole extent ([`block_ticks`], BC-3577): all of them when the block's ticks row does not decode or was
+/// moved to quarantine, none when the block holds no known tick (the raw retention deleted its day's rows), so that the
+/// time without ticks inside a block (the service stopped) stays a gap whatever the range asked. The cause names the
+/// block (an in-place row by its group's labels, as `LabelRead::corrupt` does not name the series). In time order,
+/// without overlap.
 ///
-/// BOUND: one quarantine query per label series, a read of each block's span for its ticks (one series, or more while
-/// a series gives no point), and each minute of the range visited at most once.
+/// BOUND: one quarantine query per label series; for each block, one read of a label series over its whole extent (at
+/// most one UTC day), more only while a series gives no point there; each minute of the range visited at most once.
 pub(crate) fn minute_unread(
     view: &StoreView,
     read: &perfy_store::label_rollup::LabelRead,
@@ -293,18 +446,17 @@ pub(crate) fn minute_unread(
                     c.reason
                 ),
                 quarantined: false,
+                block: (c.ts.micros(), end.micros()),
             });
         }
     }
     let entries = view.series().map_err(ctx("catalogue"))?;
-    let mut inputs: Vec<&perfy_store::catalogue::SeriesEntry> = entries
+    let inputs: Vec<&perfy_store::catalogue::SeriesEntry> = entries
         .iter()
         .filter(|e| {
             e.group == LABEL_GROUP.id && perfy_store::label_rollup::leaves_seconds_out(&e.metric)
         })
         .collect();
-    // The state first: the series whose ticks [`tick_minutes`] reads first.
-    inputs.sort_by_key(|e| e.metric != "label.state");
     for e in &inputs {
         crate::advice_cmd::checkpoint()?;
         blocks.extend(
@@ -312,6 +464,7 @@ pub(crate) fn minute_unread(
         );
     }
     blocks.sort_by_key(|u| (u.from, u.to));
+    let series = label_series(&entries);
     let mut out: Vec<UnreadSpan> = Vec::new();
     let mut done = i64::MIN;
     let mut visited = 0usize;
@@ -320,15 +473,26 @@ pub(crate) fn minute_unread(
         if start >= u.to {
             continue;
         }
-        let ticks = tick_minutes(view, &inputs, (start, u.to))?;
+        done = done.max(u.to);
+        // The minutes of the block's ticks; `None`: its ticks are unknown, every minute may hold one.
+        let ticks: Option<std::collections::BTreeSet<i64>> =
+            match block_ticks(view, &series, u.block)? {
+                BlockTicks::Known(t) => Some(
+                    ticks_in(&t, start, u.to)
+                        .iter()
+                        .map(|p| p.div_euclid(MINUTE_US).saturating_mul(MINUTE_US))
+                        .collect(),
+                ),
+                BlockTicks::Unreadable => None,
+                BlockTicks::None => continue,
+            };
         let mut piece: Option<(i64, i64)> = None;
         let flush = |piece: &mut Option<(i64, i64)>, out: &mut Vec<UnreadSpan>| {
             if let Some((a, b)) = piece.take() {
                 out.push(UnreadSpan {
                     from: a,
                     to: b,
-                    cause: u.cause.clone(),
-                    quarantined: u.quarantined,
+                    ..u.clone()
                 });
             }
         };
@@ -355,41 +519,8 @@ pub(crate) fn minute_unread(
             m = next;
         }
         flush(&mut piece, &mut out);
-        done = done.max(u.to);
     }
     Ok(out)
-}
-
-/// Item 531: the minutes (start, µs) of `[from, to)` that hold a tick of the label group, from the first of `series`
-/// whose read gives a point there (a moved chunk reads as samples without a value at its ticks; a chunk that does not
-/// decode gives none, and the next series is read); `None` when none gives one (the ticks row of the block is unknown).
-fn tick_minutes(
-    view: &StoreView,
-    series: &[&perfy_store::catalogue::SeriesEntry],
-    (from, to): (i64, i64),
-) -> Result<Option<std::collections::BTreeSet<i64>>, String> {
-    for e in series {
-        let read = view
-            .read_series(
-                e.id,
-                Timestamp::from_micros(from),
-                Timestamp::from_micros(to),
-            )
-            .map_err(ctx("labels"))?;
-        if !read.points.is_empty() {
-            return Ok(Some(
-                read.points
-                    .iter()
-                    .map(|p| {
-                        p.ts.micros()
-                            .div_euclid(MINUTE_US)
-                            .saturating_mul(MINUTE_US)
-                    })
-                    .collect(),
-            ));
-        }
-    }
-    Ok(None)
 }
 
 /// Seconds converted by [`stored_labels`] between two checks of the job's interrupt.
@@ -844,10 +975,12 @@ pub fn render_timeline(
         Per::Second => {
             // Item 514 (BC-3321): the runs' fields and the version of the count line, not every label series.
             let read = stored_fields(view, (from, end), |m| run_field(m) || m == "label.version")?;
+            // Item 531 (BC-3577): the seconds left out, cut to the ticks of their blocks.
+            let left = read.left_out(view)?;
             let labels = read.labels;
             if labels.is_empty() {
                 // Item 514 (BC-132): labels stored but not read say nothing of the classifier's source.
-                out.push_str(if read.unread.is_empty() {
+                out.push_str(if left.is_empty() {
                     "no label in the range (the online classifier runs with the native source)\n"
                 } else {
                     "no label read in the range\n"
@@ -870,8 +1003,9 @@ pub fn render_timeline(
                 ));
                 out.push_str(&per_second(&labels));
             }
-            // Item 514 (BC-977): seconds whose stored label block does not decode are unknown, not unlabelled.
-            if let Some(text) = unread_text(&read.unread) {
+            // Item 514 (BC-977): seconds whose stored label block does not decode are unknown, not unlabelled; item 531:
+            // the note names the seconds left out (the ticks of the block), not the block's extent.
+            if let Some(text) = unread_text(&left) {
                 out.push_str(&format!("note: {text}\n"));
             }
         }

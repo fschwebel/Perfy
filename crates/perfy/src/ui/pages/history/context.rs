@@ -1018,6 +1018,10 @@ pub(super) fn body(ui: &mut egui::Ui, app: &mut App, collapsed: bool, page: &Pag
             false,
         );
     }
+    // Review 531-window-2: the oldest not-read spans left out past the wire's cap read as gaps.
+    if let Some(text) = timeline::not_read_left_out_text(reply.not_read_left_out) {
+        widgets::named_value(ui, &node("not read left out"), &text, false);
+    }
     out
 }
 

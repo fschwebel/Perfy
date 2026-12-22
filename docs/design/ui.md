@@ -1551,18 +1551,32 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Not read (item 531, BC-132): a second no run covers that lies in a span whose stored labels the service could not
   read (a block that does not decode, in place or moved to quarantine; [ipc.md](ipc.md) §6.3 v10) is not a gap: the
   cursor, the hover and Explain show one line, "Not read: the stored labels of this block do not decode · span
-  (length)" (the span's part within the gap), with or without a workload filter. In the Not recorded lane (Filtered
-  out under a filter) its part is a solid grey fainter than a gap's hatch (the gap's grey at 45 %), named "Not read"
-  in the segment, and the legend's State row has the entry "Not read" while the answer holds such a span; a strip of
-  the aggregated sizes is drawn so when most of its seconds without a run are not read, and its hover gives "Not
-  recorded: n %" and "Not read: n %" apart. The visible period closes with "· Not read: <length>" after the gaps,
-  which no longer count those seconds. Measurements' lanes item (§3.2) words and draws them the same. A service of
-  protocol 9 or older sends no span: those seconds keep the gap's line, with no error. Tests: `ui_timeline`
-  `a_second_not_read_is_worded_not_read_in_both_themes`,
+  (length)" (the span's part within the gap), with or without a workload filter. A second of the same gap outside
+  the span keeps the gap's line, naming only the gap's part between the spans that holds it (from the end of the span
+  before it to the start of the span after it), as the lane draws it and the visible period counts it. In the Not
+  recorded lane (Filtered out under a filter) its part is a solid grey fainter than a gap's hatch (the gap's grey at
+  45 %), named "Not read" in the segment; the lane's hover adds that its "Not read" parts hold stored labels that do
+  not decode, and the legend's State row has the entry "Not read" (its accessible text names the lane as shown,
+  "Not recorded" or "Filtered out") while the answer holds such a span. A strip of the aggregated sizes is drawn so
+  when most of its seconds without a run are not read, touching strips joined only when drawn alike, and its hover
+  gives "Not recorded: n %" and "Not read: n %" apart; the shares of every strip are worked out from one split of the
+  gaps by the spans (a 31-day answer at the wire's caps, 4 096 runs and 256 spans in 5 min strips: 0.05 s in the test
+  profile, against 15 s before). The visible period closes with "· Not read: <length>" after the gaps, which no
+  longer count those seconds. When the service left out older spans past its cap of 256, a row under the lanes
+  ("Not-read spans left out") says "N older spans of stored labels that do not decode are not shown: their seconds
+  are drawn as gaps. Choose a shorter range to see them." Measurements' lanes item (§3.2) words and draws them the
+  same and says the same under its lanes. A service of protocol 9 or older sends no span: those seconds keep the
+  gap's line, with no error. Tests: `ui_timeline` `a_second_not_read_is_worded_not_read_in_both_themes`,
+  `a_second_beside_a_not_read_span_names_only_the_gap_part_in_both_themes`,
+  `a_not_read_span_under_a_workload_filter_is_worded_not_read_in_both_themes`,
+  `a_bin_hovers_its_not_recorded_and_not_read_shares_apart_in_both_themes`,
+  `not_read_spans_left_out_are_named_in_both_themes`,
   `an_older_service_keeps_the_gap_words_without_an_error_in_both_themes`,
   `hostile_not_read_spans_keep_bottlenecks_drawing`; `ui_history_lanes`
   `a_second_not_read_is_worded_not_read_on_the_lanes_in_both_themes`,
-  `hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing`.
+  `hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing`; `timeline::tests`
+  `the_not_recorded_lane_draws_mostly_not_read_bins_apart_from_gaps`,
+  `the_lane_of_a_month_with_many_not_read_spans_is_built_within_its_bound`.
 - Visible period (DEC-128): a block under the lanes, each line its own node: the heading "Visible period (<length>)",
   one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
   share ("Limited by GPU · 93 %", "Not limited", "Not limited (idle)", "Capped by vsync") with a small bar, and the

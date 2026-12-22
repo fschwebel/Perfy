@@ -2617,3 +2617,208 @@ fn the_per_minute_view_names_the_minutes_the_rollups_left_out_as_not_read() {
         reply.reply.notes
     );
 }
+
+/// The second day's 03:00-06:00: inside the tail of its 00:00 label block (ticks 00:00-02:00, none until 13:00).
+const TAIL: (i64, i64) = (DAY2 + 3 * H, DAY2 + 6 * H);
+
+/// Review 531-correctness-1 (BC-3577): a per-second range that lies in the tail of a label block without a tick gives
+/// no not-read span, with the block's `label.tags` chunk spoiled in place or moved to quarantine, as on the store
+/// intact: its seconds were not recorded. Before, the span cut to the range went out whole as "Not read".
+#[test]
+fn a_per_second_range_in_a_block_tail_without_a_tick_has_no_not_read_span() {
+    use perfy_wire::timeline::TimelinePer;
+    let store = Seeded::build_with("advice-reads-531-tail", &mut Rng::new(5312), &[]);
+    let intact = timeline_not_read(&store, TAIL, TimelinePer::Second);
+    let data = store.spoil("label.tags");
+    let spoiled = timeline_not_read(&store, TAIL, TimelinePer::Second);
+    let moved = store.quarantine("label.tags");
+    let quarantined = timeline_not_read(&store, TAIL, TimelinePer::Second);
+    store.unquarantine(moved, data);
+    let none = || (Vec::new(), 0);
+    assert_eq!(
+        (
+            not_read_of(&intact),
+            not_read_of(&spoiled),
+            spoiled.reply.notes.clone(),
+            not_read_of(&quarantined),
+        ),
+        (none(), none(), intact.reply.notes.clone(), none())
+    );
+}
+
+/// Review 531-wording-4: the per-second note names the seconds left out, as the spans do: over the night with the
+/// `label.tags` chunk spoiled, from 00:00 to the end of the last span (the block's ticks end at 02:00), not to the
+/// range's end at 06:00, and one block.
+#[test]
+fn the_per_second_note_names_the_seconds_left_out() {
+    use perfy_wire::timeline::TimelinePer;
+    let store = Seeded::build_with("advice-reads-531-note", &mut Rng::new(5313), &[]);
+    let spoiled = with_spoiled(&store, &["label.tags"], |s| {
+        timeline_not_read(s, NIGHT, TimelinePer::Second)
+    });
+    let last = spoiled.not_read.last().map(|s| s.to);
+    let note = format!(
+        "labels from 2026-10-04T00:00:00Z to {} not read, left out (label.tags: the block of 2026-10-04T00:00:00Z does \
+         not decode (",
+        last.map(crate::format::utc).unwrap_or_default()
+    );
+    assert_eq!(
+        (
+            last.is_some_and(|t| t.micros() <= (DAY2 + 2 * H) * 1_000_000),
+            spoiled
+                .reply
+                .notes
+                .iter()
+                .filter(|n| n.0.starts_with(&note))
+                .count(),
+            spoiled
+                .reply
+                .notes
+                .iter()
+                .any(|n| n.0.contains("more stored label block")),
+        ),
+        (true, 1, false),
+        "{:?}",
+        spoiled.reply.notes
+    );
+}
+
+/// Review 531-correctness-2 (BC-3577): per minute, with the `label.tags` chunk of the second day's 00:00 block moved by
+/// the daily job before its rollups, a range that starts after the block's last tick gives no span (before: the whole
+/// range, "moved to quarantine"), while the whole day gives the block's minutes with a tick.
+#[test]
+fn a_per_minute_range_in_a_block_tail_without_a_tick_has_no_not_read_span() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let moved = Seeded::build_full(
+        "advice-reads-531-minute-tail",
+        &mut Rng::new(5302),
+        &[],
+        Some("label.tags"),
+    );
+    assert_eq!(
+        (
+            not_read_of(&timeline_not_read(&moved, TAIL, TimelinePer::Minute)),
+            not_read_of(&timeline_not_read(
+                &moved,
+                (DAY2, DAY2 + DAY),
+                TimelinePer::Minute
+            )),
+        ),
+        (
+            (Vec::new(), 0),
+            (vec![(DAY2, DAY2 + 2 * H, NotReadCause::Quarantined)], 0)
+        )
+    );
+}
+
+/// Deletes the raw rows of the day that starts at `day` (s), chunks and ticks rows, with the statements of the daily
+/// job's raw retention (`perfy_store::jobs`, one day at a time); the quarantine rows and the rollups stay, as they do
+/// there (the history and L1 tiers outlive the raw one).
+fn delete_raw_day(store: &Seeded, day: i64) {
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let range = (day * 1_000_000, (day + DAY) * 1_000_000);
+    let chunks = conn
+        .execute(
+            "DELETE FROM raw_chunk WHERE series IN (SELECT id FROM series) AND block_start >= ?1 AND block_start < ?2",
+            range,
+        )
+        .expect("chunks");
+    let ticks = conn
+        .execute(
+            "DELETE FROM raw_ticks WHERE block_start >= ?1 AND block_start < ?2",
+            range,
+        )
+        .expect("ticks");
+    assert!(chunks > 0 && ticks > 0, "raw rows deleted");
+}
+
+/// Review 531-correctness-2 and 531-robustness-2 (BC-3577): once the raw retention has deleted the second day's raw
+/// rows, the quarantine row of its moved `label.tags` chunk and the day's label rollups staying, the block's ticks are
+/// unknown: the per-minute view over the day and the per-second view over the night give no span (before: the
+/// block's whole 12 h, "moved to quarantine", where the service did not run after 02:00).
+#[test]
+fn a_moved_label_block_whose_raw_day_was_deleted_has_no_not_read_span() {
+    use perfy_wire::timeline::TimelinePer;
+    let moved = Seeded::build_full(
+        "advice-reads-531-retention",
+        &mut Rng::new(5302),
+        &[],
+        Some("label.tags"),
+    );
+    delete_raw_day(&moved, DAY2);
+    let quarantine_rows: i64 = open(&moved.db, Access::ReadOnly)
+        .expect("open")
+        .query_row("SELECT count(*) FROM quarantine", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(
+        (
+            quarantine_rows > 0,
+            not_read_of(&timeline_not_read(
+                &moved,
+                (DAY2, DAY2 + DAY),
+                TimelinePer::Minute
+            )),
+            not_read_of(&timeline_not_read(&moved, NIGHT, TimelinePer::Second)),
+        ),
+        (true, (Vec::new(), 0), (Vec::new(), 0))
+    );
+}
+
+/// Item 531 (BC-3577): a block whose label ticks row does not decode, in place or moved to quarantine, has unknown
+/// ticks: its span cut to the range goes out whole (the night, "does not decode", then "moved to quarantine").
+#[test]
+fn a_label_block_whose_ticks_row_is_unread_is_not_read_whole() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let store = Seeded::build_with("advice-reads-531-ticks", &mut Rng::new(5314), &[]);
+    let row = spoil_label_ticks(&store);
+    let in_place = timeline_not_read(&store, NIGHT, TimelinePer::Second);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    perfy_store::quarantine::move_row(&conn, &row)
+        .expect("move")
+        .expect("moved");
+    drop(conn);
+    let moved = timeline_not_read(&store, NIGHT, TimelinePer::Second);
+    assert_eq!(
+        (not_read_of(&in_place), not_read_of(&moved)),
+        (
+            (vec![(NIGHT.0, NIGHT.1, NotReadCause::Undecodable)], 0),
+            (vec![(NIGHT.0, NIGHT.1, NotReadCause::Quarantined)], 0)
+        )
+    );
+}
+
+/// Review 531-tests-4: per minute over the third day's first 12 h, whose label rollups are computed from raw data
+/// (after the daily job's mark), a `label.state` chunk of its 00:00 block spoiled in place gives the block's minutes
+/// with a tick (00:00-02:00) as not read, "does not decode", with the note that names the block; a `label.tags` chunk
+/// spoiled there gives none, as its seconds keep their state.
+#[test]
+fn the_per_minute_view_names_a_label_block_that_does_not_decode_in_place() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let day3 = T0 + 2 * DAY;
+    let range = (day3, day3 + 12 * H);
+    let store = Seeded::build_with("advice-reads-531-minute-in-place", &mut Rng::new(5315), &[]);
+    let at = |metric: &str| {
+        let data = spoil_chunk(&store.db, metric, day3);
+        let reply = timeline_not_read(&store, range, TimelinePer::Minute);
+        store.restore_at(metric, day3, data);
+        reply
+    };
+    let state = at("label.state");
+    let tags = at("label.tags");
+    let note = "labels from 2026-10-05T00:00:00Z to 2026-10-05T02:00:00Z not read, left out (labels: the block of \
+                2026-10-05T00:00:00Z does not decode (";
+    assert_eq!(
+        (
+            not_read_of(&state),
+            state.reply.notes.iter().any(|n| n.0.starts_with(note)),
+            not_read_of(&tags),
+        ),
+        (
+            (vec![(day3, day3 + 2 * H, NotReadCause::Undecodable)], 0),
+            true,
+            (Vec::new(), 0),
+        ),
+        "{:?}",
+        state.reply.notes
+    );
+}

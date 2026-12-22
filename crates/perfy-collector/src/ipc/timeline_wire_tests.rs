@@ -458,6 +458,7 @@ fn unread(from: i64, to: i64, quarantined: bool) -> UnreadSpan {
         cause: "label.tags: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
             .to_owned(),
         quarantined,
+        block: (at(from).micros(), at(to).micros()),
     }
 }
 
@@ -528,27 +529,86 @@ fn not_read_spans_are_merged_clipped_and_capped_for_the_wire() {
 }
 
 /// Item 531: the seconds a per-second read leaves out are its spans cut to the stretches of skipped ticks (a whole
-/// second without a tick ends one); a span without a skipped tick stays whole.
+/// second without a tick ends one); a span without a skipped tick takes the stretches of its block's ticks in the
+/// span (review 531-correctness-1, BC-3577): none when the block's ticks lie outside it or none is known, the whole
+/// span only when the block's ticks row is unread.
 #[test]
-fn the_seconds_left_out_are_the_stretches_of_skipped_ticks() {
+fn the_seconds_left_out_are_the_stretches_of_the_block_ticks() {
+    use crate::timeline::BlockTicks;
     let tick = |s: i64| at(s).micros();
+    let span = |from: i64, to: i64, block: (i64, i64)| UnreadSpan {
+        block: (tick(block.0), tick(block.1)),
+        ..unread(from, to, false)
+    };
     let read = crate::timeline::StoredRead {
         labels: Vec::new(),
-        unread: vec![unread(0, 100, false), unread(200, 300, true)],
+        unread: vec![
+            span(0, 100, (0, 100)),
+            span(300, 400, (200, 400)),
+            span(400, 500, (400, 600)),
+            span(600, 700, (600, 900)),
+            span(1000, 1100, (1000, 1200)),
+        ],
         skipped: [10, 11, 12, 14, 15, 99].into_iter().map(tick).collect(),
     };
-    let got: Vec<(i64, i64, bool)> = read
-        .left_out()
+    let got: Vec<(i64, i64)> = read
+        .left_out_with(|block| {
+            Ok(match block.0 / 1_000_000 - at(0).micros() / 1_000_000 {
+                // Ticks only before the span (the range starts in the block's tail without a tick).
+                200 => BlockTicks::Known(vec![tick(210), tick(299)]),
+                // Ticks in the span, none read by the read's series.
+                400 => BlockTicks::Known(vec![tick(420), tick(421), tick(480)]),
+                600 => BlockTicks::None,
+                _ => BlockTicks::Unreadable,
+            })
+        })
+        .expect("left out")
         .iter()
-        .map(|u| (u.from, u.to, u.quarantined))
+        .map(|u| (u.from, u.to))
         .collect();
     assert_eq!(
         got,
         vec![
-            (tick(10), tick(13), false),
-            (tick(14), tick(16), false),
-            (tick(99), tick(100), false),
-            (tick(200), tick(300), true),
+            (tick(10), tick(13)),
+            (tick(14), tick(16)),
+            (tick(99), tick(100)),
+            (tick(420), tick(422)),
+            (tick(480), tick(481)),
+            (tick(1000), tick(1100)),
         ]
+    );
+}
+
+/// Review 531-tests-2 and 531-wording-3: the note counts blocks, not the pieces a block is cut into (the stretches or
+/// minutes of its ticks): two pieces of one block are one block, named from the first piece's start to the last
+/// piece's end; a piece of another block is "1 more".
+#[test]
+fn the_note_counts_the_pieces_of_one_block_as_one_block() {
+    let block = (at(0).micros(), at(7200).micros());
+    let piece = |from: i64, to: i64| UnreadSpan {
+        block,
+        ..unread(from, to, true)
+    };
+    let one = crate::timeline::unread_text(&[piece(0, 600), piece(3000, 3600)]);
+    let two = crate::timeline::unread_text(&[
+        piece(0, 600),
+        piece(3000, 3600),
+        UnreadSpan {
+            block: (at(7200).micros(), at(9000).micros()),
+            ..unread(7200, 7800, true)
+        },
+    ]);
+    let from = crate::format::utc(at(0));
+    let to = crate::format::utc(at(3600));
+    let head = format!("labels from {from} to {to} not read, left out (label.tags: ");
+    assert_eq!(
+        (
+            one.as_deref()
+                .is_some_and(|t| t.starts_with(&head) && t.ends_with("(bad checksum))")),
+            two.as_deref().is_some_and(|t| t.starts_with(&head)
+                && t.ends_with("(bad checksum)); 1 more stored label block not read")),
+        ),
+        (true, true),
+        "{one:?} {two:?}"
     );
 }

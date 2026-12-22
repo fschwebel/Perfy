@@ -84,6 +84,9 @@ pub type Answer = Result<Arc<Answered>, SourceError>;
 pub struct Answered {
     pub reply: TimelineReply,
     pub not_read: Vec<(Timestamp, Timestamp)>,
+    /// Review 531-window-2: the not-read spans left out, older than those kept: the service's count and those this
+    /// window left out past its own cap. Their seconds read as gaps, so the pages say that some were left out.
+    pub not_read_left_out: u32,
 }
 
 impl Answered {
@@ -107,6 +110,7 @@ impl From<TimelineReply> for Answered {
         Answered {
             reply,
             not_read: Vec::new(),
+            not_read_left_out: 0,
         }
     }
 }
@@ -128,12 +132,14 @@ impl From<TimelineNotRead> for Answered {
                 _ => not_read.push((a, b)),
             }
         }
-        if not_read.len() > MAX_NOT_READ {
-            not_read.drain(..not_read.len() - MAX_NOT_READ);
-        }
+        let over = not_read.len().saturating_sub(MAX_NOT_READ);
+        not_read.drain(..over);
         Answered {
             reply: t.reply,
             not_read,
+            not_read_left_out: t
+                .not_read_left_out
+                .saturating_add(u32::try_from(over).unwrap_or(u32::MAX)),
         }
     }
 }
@@ -143,7 +149,11 @@ impl From<TimelineNotRead> for Answered {
 pub fn answer_bytes(answer: &Answer) -> usize {
     match answer {
         Ok(a) => {
-            let Answered { reply, not_read } = &**a;
+            let Answered {
+                reply,
+                not_read,
+                not_read_left_out: _,
+            } = &**a;
             reply_bytes(reply)
                 .saturating_add(list_bytes(not_read, |_| 0))
                 .saturating_add(size_of::<Answered>() - size_of::<TimelineReply>())
@@ -634,7 +644,8 @@ mod tests {
 
     /// Item 531 (AGENTS.md section 15): spans as no service sends them are made safe to draw when the answer is taken:
     /// cut to the reply's range, the reversed, empty and outside ones left out, sorted, overlapping or touching ones
-    /// merged, at most `MAX_NOT_READ` (the newest); a second is looked up in them, the end exclusive.
+    /// merged, at most `MAX_NOT_READ` (the newest), those left out added to the count the service sent (saturated); a
+    /// second is looked up in them, the end exclusive.
     #[test]
     fn not_read_spans_are_cut_sorted_merged_and_bounded() {
         let answered = Answered::from(TimelineNotRead {
@@ -679,11 +690,15 @@ mod tests {
         let many = Answered::from(TimelineNotRead {
             reply: reply(0),
             not_read: (0..450).map(|i| span(t(i * 2), t(i * 2 + 1))).collect(),
-            not_read_left_out: 0,
+            not_read_left_out: u32::MAX - 100,
         });
         assert_eq!(
-            (many.not_read.len(), many.not_read.first().copied()),
-            (MAX_NOT_READ, Some((t(388), t(389))))
+            (
+                many.not_read.len(),
+                many.not_read.first().copied(),
+                many.not_read_left_out
+            ),
+            (MAX_NOT_READ, Some((t(388), t(389))), u32::MAX)
         );
     }
 

@@ -371,6 +371,8 @@ struct Labelled {
     timeline: TimelineReply,
     /// The not-read spans of every Timeline answer over protocol 10 (item 531).
     not_read: Vec<perfy_wire::timeline::NotReadSpan>,
+    /// The count of not-read spans left out of every Timeline answer over protocol 10 (review 531-window-2).
+    not_read_left_out: u32,
     /// The Explain error, if any (otherwise the fixture lines).
     explain_error: Option<SourceError>,
     /// The Timeline error, if any (otherwise the fixture reply).
@@ -430,6 +432,7 @@ impl Labelled {
                 proto: perfy_wire::ui::PROTO_VERSION,
                 timeline,
                 not_read: Vec::new(),
+                not_read_left_out: 0,
                 explain_error: None,
                 timeline_error: None,
                 extra_lines: 0,
@@ -694,7 +697,11 @@ impl DataSource for Labelled {
         Ok(perfy_wire::timeline::TimelineNotRead {
             reply,
             not_read,
-            not_read_left_out: 0,
+            not_read_left_out: if self.proto >= 10 {
+                self.not_read_left_out
+            } else {
+                0
+            },
         })
     }
     fn explain(&mut self, at: Timestamp) -> Result<ExplainReply, SourceError> {
@@ -6328,4 +6335,140 @@ fn hostile_not_read_spans_keep_bottlenecks_drawing() {
         }
         Ok(())
     });
+}
+
+/// Review 531-tests-1 (BC-132): a gap only partly not read (64 to 180 s, not read 64 to 100 s): the selected second
+/// outside the span (the lanes' centre, 120 s) names only the recorded gap's part, 100 to 180 s, whose length the
+/// visible period gives too, not the whole gap with the not-read seconds. In both themes.
+#[test]
+fn a_second_beside_a_not_read_span_names_only_the_gap_part_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2);
+        let (mut source, _) = Labelled::new(reply);
+        source.not_read = vec![perfy_wire::timeline::NotReadSpan {
+            from: t(64),
+            to: t(100),
+            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+        }];
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let line = format!(
+            "Not recorded: no data from the Perfy service (not running, asleep, recording stopped or without sensors) \
+             \u{b7} {}\u{2013}{} (1\u{a0}min\u{a0}20\u{a0}s)",
+            local(look, 100),
+            local(look, 179)
+        );
+        let cursor = value_of(&h, "Bottlenecks cursor");
+        assert_eq!(
+            (
+                value_of(&h, "Explain verdict"),
+                cursor.ends_with(&line),
+                value_of(&h, "Visible period summary"),
+            ),
+            (
+                line.clone(),
+                true,
+                "1 episode \u{b7} Not recorded: 1 gap (1\u{a0}min\u{a0}20\u{a0}s) \u{b7} Not read: 36\u{a0}s"
+                    .to_owned()
+            ),
+            "{cursor}"
+        );
+    }
+}
+
+/// Review 531-window-2: an answer whose older not-read spans the service left out says so under the lanes (their
+/// seconds read as gaps); an answer without any says nothing. In both themes.
+#[test]
+fn not_read_spans_left_out_are_named_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2);
+        let (mut source, _) = Labelled::new(reply.clone());
+        source.not_read = not_read_gap();
+        source.not_read_left_out = 3;
+        let h = timeline_harness(source, look);
+        let (mut none, _) = Labelled::new(reply);
+        none.not_read = not_read_gap();
+        let without = timeline_harness(none, look);
+        assert_eq!(
+            (
+                value_of(&h, "Not-read spans left out"),
+                has_value(&without, "Not-read spans left out"),
+            ),
+            (
+                "3 older spans of stored labels that do not decode are not shown: their seconds are drawn as gaps. \
+                 Choose a shorter range to see them."
+                    .to_owned(),
+                false
+            )
+        );
+    }
+}
+
+/// Review 531-tests-3 (TL-AGG, item 531): at 5 min, a bin whose seconds without a run are mostly not read (600 to
+/// 900 s: 240 s without a run, 200 s of them not read) and one where they are mostly a gap (300 to 600 s: 120 s
+/// without a run, 20 s of them not read) hover the Not recorded and Not read shares apart. In both themes.
+#[test]
+fn a_bin_hovers_its_not_recorded_and_not_read_shares_apart_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(mixed_workloads());
+        source.not_read = vec![
+            perfy_wire::timeline::NotReadSpan {
+                from: t(480),
+                to: t(500),
+                cause: perfy_wire::timeline::NotReadCause::Undecodable,
+            },
+            perfy_wire::timeline::NotReadSpan {
+                from: t(660),
+                to: t(860),
+                cause: perfy_wire::timeline::NotReadCause::Quarantined,
+            },
+        ];
+        let mut h = timeline_harness(source, look);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "5 min")
+            .click();
+        h.run();
+        for (secs, recorded, read) in [(750.0, "13", "67"), (450.0, "33", "7")] {
+            let p = lane_point(&h, 2, secs);
+            hover_at(&mut h, p);
+            let lines = (
+                shows(&h, &format!("Not recorded: {recorded}\u{a0}%")),
+                shows(&h, &format!("Not read: {read}\u{a0}%")),
+            );
+            assert_eq!(lines, (true, true), "the bin at {secs} s");
+            hover_at(&mut h, egui::pos2(1.0, 1.0));
+        }
+    }
+}
+
+/// Review 531-wording-6 and 531-tests-6 (H3-01): under a workload filter a second inside a not-read span still reads
+/// "Not read", the visible period counts the not-read time apart from the time filtered out, and the legend names the
+/// lane it is drawn in, "Filtered out". In both themes.
+#[test]
+fn a_not_read_span_under_a_workload_filter_is_worded_not_read_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2);
+        reply.workload = Some(3);
+        let (mut source, _) = Labelled::new(reply);
+        source.not_read = not_read_gap();
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let summary = value_of(&h, "Visible period summary");
+        assert_eq!(
+            (
+                value_of(&h, "Explain verdict")
+                    .starts_with("Not read: the stored labels of this block do not decode \u{b7} "),
+                summary.contains("Filtered out: ")
+                    && summary.ends_with("Not read: 1\u{a0}min\u{a0}56\u{a0}s"),
+                shows(
+                    &h,
+                    "Legend: Not read, faint grey, named in the Filtered out lane"
+                ),
+            ),
+            (true, true, true),
+            "{summary}"
+        );
+    }
 }

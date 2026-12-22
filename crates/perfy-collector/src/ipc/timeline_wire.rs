@@ -482,7 +482,7 @@ fn checked_range(req: &TimelineRequest) -> Result<(Timestamp, Timestamp), Refusa
 
 /// The reply of `req` over `[from, to)` (whole units) and the spans of the range whose stored labels were not read
 /// (item 531): per second, the blocks of the runs' label series that do not decode, in place or moved to quarantine
-/// (item 514); per minute, the minutes the label rollups leave out for such a block
+/// (item 514), cut to their ticks ([`crate::timeline::StoredRead::left_out`]); per minute, the minutes the label rollups leave out for such a block
 /// ([`crate::timeline::minute_unread`], item 529).
 fn reply(
     view: &StoreView,
@@ -501,8 +501,9 @@ fn reply(
             let read = crate::timeline::stored_fields(view, (from, to), crate::timeline::run_field)
                 .map_err(internal)?;
             // Item 514 (BC-977): the seconds of a stored label block that does not decode are unknown, not unlabelled.
-            notes.extend(crate::timeline::unread_text(&read.unread));
-            unread = read.left_out();
+            // Item 531 (BC-3577): those of its ticks, which the note names as the spans do.
+            unread = read.left_out(view).map_err(internal)?;
+            notes.extend(crate::timeline::unread_text(&unread));
             (second_runs(&read.labels, None), SECOND_US)
         }
         TimelinePer::Minute => {

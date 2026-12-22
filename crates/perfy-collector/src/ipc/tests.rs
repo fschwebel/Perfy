@@ -3275,3 +3275,39 @@ fn os_the_stop_ends_idle_connection_threads() {
     settled(|| session_turns(&server));
     assert_eq!(server.stop_within(Duration::from_secs(20)), 0);
 }
+
+/// Review 531-tests-7 (CR-R10-F02): `TimelineNotRead` is one of the caller's costly store reads: while two store jobs of
+/// the caller still run, it is answered `Unavailable` without reaching the pool, and served once they end.
+#[test]
+fn os_a_timeline_not_read_takes_one_of_the_callers_job_slots() {
+    use perfy_wire::timeline::{TimelinePer, TimelineRequest};
+    let dir = TestDir::new("ipc-job-slots-not-read");
+    drop(
+        perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+            .expect("an empty store"),
+    );
+    let (server, name) = start(Limits::default(), LiveRing::default(), dir.join("perfy.db"));
+    let me = perfy_win::token::process_user_sid().expect("sid");
+    let ask = || {
+        Request::TimelineNotRead(TimelineRequest {
+            from: Timestamp::from_secs(1_790_000_000),
+            to: Timestamp::from_secs(1_790_000_000 + 3600),
+            per: TimelinePer::Second,
+            workload: None,
+        })
+    };
+    let held = [
+        server.ctx.begin_job(&me).expect("first"),
+        server.ctx.begin_job(&me).expect("second"),
+    ];
+    let mut c = client(&name);
+    let capped = match c.request(ask(), WAIT) {
+        Err(ClientError::Server(r)) => (r.code, r.detail.contains("still running")),
+        other => panic!("not a refusal: {other:?}"),
+    };
+    drop(held);
+    let served = matches!(c.request(ask(), WAIT), Ok(Reply::TimelineNotRead(_)));
+    drop(c);
+    server.stop();
+    assert_eq!((capped, served), ((ErrorCode::Unavailable, true), true));
+}

@@ -1879,3 +1879,31 @@ fn hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing() {
         Ok(())
     });
 }
+
+/// Review 531-window-2: Measurements' lanes item says when the service left out older not-read spans (their seconds
+/// read as gaps). In both themes.
+#[test]
+fn not_read_spans_left_out_are_named_under_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let source = fixture_source()
+            .with_timeline(reply())
+            .with_not_read(vec![perfy_wire::timeline::NotReadSpan {
+                from: at(200),
+                to: at(180),
+                cause: perfy_wire::timeline::NotReadCause::Undecodable,
+            }])
+            .with_not_read_left_out(1);
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        show_custom(&mut h, 600);
+        tall(&mut h);
+        assert_eq!(
+            h.get_by_label(&lanes_node("not read left out"))
+                .value()
+                .unwrap_or_default(),
+            "1 older span of stored labels that do not decode is not shown: its seconds are drawn as gaps. Choose a \
+             shorter range to see it."
+        );
+    }
+}

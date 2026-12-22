@@ -76,6 +76,9 @@ pub(crate) struct UnreadSpan {
     pub cause: String,
     /// Item 531: the block was moved to quarantine (item 529), not met in place by the read.
     pub quarantined: bool,
+    /// Item 531 (BC-3577): the block's whole extent, µs, `[start, end)`, not cut to the read's range: a reader learns
+    /// whether the block holds ticks from it (`timeline::block_ticks`), and a note counts blocks by it.
+    pub block: (i64, i64),
 }
 
 impl UnreadSpan {
@@ -134,6 +137,7 @@ fn spans(
                     crate::format::utc(start),
                 ),
                 quarantined: how != IN_PLACE,
+                block: (start.micros(), end.micros()),
             });
         }
     };
