@@ -2669,7 +2669,12 @@ fn readme_scenes() -> Result<Vec<Scene>, String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    perfy::ui::check_environment()?;
+    // The gallery is a developer tool run from a terminal: its refusal is a line, never a box.
+    perfy::ui::check_environment(
+        std::env::var_os(perfy::ui::GL_LIBRARY_OVERRIDE).is_some(),
+        true,
+    )
+    .map_err(|e| e.message)?;
     std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
     let live = machine::live_hour();
     let (week, week_gaps) = machine::week();

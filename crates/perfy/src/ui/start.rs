@@ -38,6 +38,13 @@ pub const MAX_DETAIL: usize = 300;
 /// one panic of the renderer's start that names the graphics.
 pub const PIXEL_FORMAT_PANIC: &str = "failed to find a matching configuration";
 
+/// egui_glow's error when the OpenGL it gets is older than 2.0 (egui_glow 0.37 `Painter::new`): what Windows' own
+/// OpenGL 1.1 gives, in a Remote Desktop session without the graphics card. Only this error proves that cause.
+pub const OPENGL_VERSION_ERROR: &str = "egui_glow requires opengl 2.0+";
+
+/// Perfy's issue page, where the box of a window stopped by a panic in Perfy's code asks the user to report it.
+pub const ISSUE_PAGE: &str = "https://github.com/fschwebel/Perfy/issues";
+
 /// How far the window got before its run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -195,7 +202,7 @@ thread_local! {
 /// and then calls the hook it replaced (the default one writes the panic on standard error). The file is read where
 /// the panic ends the window's run ([`run_guarded`]): winit catches a panic of a window message's handler and raises
 /// it again after the message with `resume_unwind`, which calls no hook and keeps the payload alone, so the hook is
-/// the one place that sees where the panic happened.
+/// the one place that sees where the panic happened. [`run_window`] calls it before eframe's run.
 pub fn record_panics() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
@@ -326,14 +333,14 @@ pub fn override_notice() -> Notice {
         ),
         format!(
             "To remove it, search the Start menu for \"Edit environment variables for your account\" and open it, \
-             select {GL_LIBRARY_OVERRIDE} under \"User variables\", click Delete, then OK. Then open {SHORTCUT} again \
-             from the Start menu."
+             select {GL_LIBRARY_OVERRIDE} under \"User variables\", click Delete, then OK."
         ),
         format!(
             "If {GL_LIBRARY_OVERRIDE} is listed under \"System variables\" instead, delete it there with an \
              administrator account: search the Start menu for \"Edit the system environment variables\", click \
              \"Environment Variables\", select it under \"System variables\", click Delete, then OK."
         ),
+        format!("Then open {SHORTCUT} again from the Start menu."),
     ];
     Notice {
         caption: CAPTION,
@@ -445,6 +452,8 @@ pub fn run_window(
     situation: impl FnOnce() -> Situation,
     redaction: &Redaction,
 ) -> Result<(), RunError> {
+    // Item 266: the box of a window that stopped advises by where a panic happened, which only the hook sees.
+    record_panics();
     let stage = Cell::new(Stage::Renderer);
     let reached = &stage;
     let end = run_guarded(move || {
@@ -480,8 +489,9 @@ pub fn outcome(
 
 /// The box for a run that ended at `stage` on `failure`: what happened, what the user can do, what Perfy's service
 /// does meanwhile, and the failure's text as a technical detail ([`detail`]). Only a failure of the graphics while the
-/// renderer starts is put down to the graphics, and in a Remote Desktop session to the session; a window that stopped
-/// while it ran gets the advice of [`again`]; the service is said to keep recording only while it has a process.
+/// renderer starts is put down to the graphics, and egui_glow's version error in a Remote Desktop session to the
+/// session ([`OPENGL_VERSION_ERROR`]); a window that stopped while it ran gets the advice of [`again`]; the service
+/// is said to keep recording only while it has a process.
 pub fn notice(
     stage: Stage,
     failure: &Failure,
@@ -492,10 +502,24 @@ pub fn notice(
                   or graphics card's maker";
     let open = format!("Open {SHORTCUT} again from the Start menu.");
     let (what, todo) = match (stage, failure.part) {
+        // Only egui_glow's version error proves the cause; another graphics failure in a Remote Desktop session can
+        // come from a driver that serves the session, so its box keeps the driver advice after the session's step.
+        (Stage::Renderer, Part::Graphics)
+            if situation.remote && failure.text.contains(OPENGL_VERSION_ERROR) =>
+        {
+            (
+                "The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 \
+                 graphics here.",
+                format!("Open {SHORTCUT} on the PC's own screen."),
+            )
+        }
         (Stage::Renderer, Part::Graphics) if situation.remote => (
-            "The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 \
-             graphics here.",
-            format!("Open {SHORTCUT} on the PC's own screen."),
+            "The Perfy window could not start, because its graphics (OpenGL) did not start.",
+            format!(
+                "In a Remote Desktop session, Windows can give it no OpenGL 2 graphics: open {SHORTCUT} on the PC's \
+                 own screen. If the window does not start there either, install {driver}, then open {SHORTCUT} \
+                 again from the Start menu."
+            ),
         ),
         (Stage::Renderer, Part::Graphics) => (
             "The Perfy window could not start, because its graphics (OpenGL) did not start.",
@@ -510,8 +534,8 @@ pub fn notice(
             match again(part, failure.origin) {
                 Again::Driver => format!("{open} If the window stops again, install {driver}."),
                 Again::Report => format!(
-                    "{open} If the window stops again, report the problem on Perfy's issue page on GitHub, with \
-                     the technical detail below (Ctrl+C copies the text of this box)."
+                    "{open} If the window stops again, report the problem on Perfy's issue page on GitHub, \
+                     {ISSUE_PAGE}, with the technical detail below (Ctrl+C copies the text of this box)."
                 ),
                 Again::Nothing => open,
             },
@@ -711,6 +735,54 @@ mod tests {
         assert_eq!(differs, [false; 4]);
     }
 
+    /// Review of item 266: in a Remote Desktop session, a graphics failure other than egui_glow's version error (a
+    /// context, surface or pixel-format failure, which a driver that serves the session can cause) keeps the
+    /// session's step but states no cause, and keeps the driver advice.
+    #[test]
+    fn a_remote_graphics_failure_other_than_the_opengl_version_keeps_the_driver_advice() {
+        let remote = Situation {
+            service: Service::Unknown,
+            remote: true,
+        };
+        let shown = notice(
+            Stage::Renderer,
+            &failed(
+                Part::Graphics,
+                "OpenGL: the context could not be made current",
+            ),
+            remote,
+            &redaction(),
+        );
+        assert_eq!(
+            shown.text,
+            "The Perfy window could not start, because its graphics (OpenGL) did not start.\n\n\
+             In a Remote Desktop session, Windows can give it no OpenGL 2 graphics: open Perfy on the PC's own \
+             screen. If the window does not start there either, install the latest driver for your graphics card, \
+             from Windows Update or from the website of your PC's or graphics card's maker, then open Perfy again \
+             from the Start menu.\n\n\
+             Technical detail: OpenGL: the context could not be made current"
+        );
+    }
+
+    /// The version error of the box above is egui_glow's own text (egui_glow 0.37 writes it with a trailing space).
+    #[test]
+    fn the_opengl_version_error_is_egui_glows() {
+        let failure = reason(&eframe::Error::OpenGL(
+            eframe::egui_glow::PainterError::from("egui_glow requires opengl 2.0+. ".to_owned()),
+        ));
+        assert!(
+            failure.text.contains(OPENGL_VERSION_ERROR),
+            "{}",
+            failure.text
+        );
+    }
+
+    /// The issue page of the report advice is the one of the hardware-support form that the window opens.
+    #[test]
+    fn the_issue_page_is_perfys() {
+        assert!(perfy_win::helper::HARDWARE_SUPPORT_FORM.starts_with(&format!("{ISSUE_PAGE}/")));
+    }
+
     /// A window that Windows did not create (glutin-winit creates it before OpenGL, `Kind::NoGlutinConfigsWindow`)
     /// or an event loop that did not start says nothing about the graphics or their driver.
     #[test]
@@ -824,8 +896,8 @@ mod tests {
     #[test]
     fn a_window_stopped_by_a_panic_in_perfys_code_asks_for_a_report() {
         let report = "Open Perfy again from the Start menu. If the window stops again, report the problem on \
-                      Perfy's issue page on GitHub, with the technical detail below (Ctrl+C copies the text of this \
-                      box).";
+                      Perfy's issue page on GitHub, https://github.com/fschwebel/Perfy/issues, with the technical \
+                      detail below (Ctrl+C copies the text of this box).";
         assert_eq!(
             [
                 stopped_advice(panicked(Origin::Perfy)),
@@ -1283,6 +1355,30 @@ mod tests {
         );
     }
 
+    /// Review of item 266: `run_window` installs the panic hook itself (`perfy.exe`'s `main` no longer has to), so
+    /// a panic after a window's run is located without any other call of `record_panics` in the process (nextest
+    /// runs each test in a process of its own); without the hook it would be `Origin::Other`.
+    #[test]
+    fn a_window_run_installs_the_panic_hook() {
+        let closed = run_window(
+            |creator| call(creator).map(drop),
+            blank,
+            local,
+            &redaction(),
+        );
+        let end = run_guarded(|| panic!("in App::ui"));
+        assert_eq!(
+            (closed, end),
+            (
+                Ok(()),
+                End::Panic {
+                    message: "in App::ui".to_owned(),
+                    origin: Origin::Perfy
+                }
+            )
+        );
+    }
+
     /// A window that ran and was closed ends without a box, and the service is not asked.
     #[test]
     fn a_window_closed_after_its_run_asks_nothing() {
@@ -1379,13 +1475,36 @@ mod tests {
                        set. It would choose the graphics (OpenGL) library that the window loads, so Perfy does not \
                        open the window while it is set.\n\n\
                        To remove it, search the Start menu for \"Edit environment variables for your account\" and \
-                       open it, select GLUTIN_WGL_OPENGL_DLL under \"User variables\", click Delete, then OK. Then \
-                       open Perfy again from the Start menu.\n\n\
+                       open it, select GLUTIN_WGL_OPENGL_DLL under \"User variables\", click Delete, then OK.\n\n\
                        If GLUTIN_WGL_OPENGL_DLL is listed under \"System variables\" instead, delete it there with an \
                        administrator account: search the Start menu for \"Edit the system environment variables\", \
-                       click \"Environment Variables\", select it under \"System variables\", click Delete, then OK."
+                       click \"Environment Variables\", select it under \"System variables\", click Delete, then OK.\n\n\
+                       Then open Perfy again from the Start menu."
                     .to_owned()
             }
+        );
+    }
+
+    /// Review of item 266: `ui::run`'s check of the environment gives the override's box only without standard
+    /// error, and passes when the variable is not set.
+    #[test]
+    fn the_environment_check_shows_the_override_box_only_without_standard_error() {
+        let notice = |set, std_error| {
+            crate::ui::check_environment(set, std_error)
+                .err()
+                .map(|e| (e.message, e.notice.is_some()))
+        };
+        assert_eq!(
+            [
+                notice(true, false),
+                notice(true, true),
+                notice(false, false)
+            ],
+            [
+                Some((OVERRIDE_REFUSAL.to_owned(), true)),
+                Some((OVERRIDE_REFUSAL.to_owned(), false)),
+                None
+            ]
         );
     }
 

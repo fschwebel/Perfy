@@ -218,12 +218,14 @@ pub fn startup_placement(stored: Option<prefs::WindowRect>) -> Option<window_pla
 /// System32 `opengl32.dll` (glutin 0.32.3 audit, M5.0.2, condition C1).
 pub const GL_LIBRARY_OVERRIDE: &str = "GLUTIN_WGL_OPENGL_DLL";
 
-/// Refuses to open a window while the OpenGL library override is set, so that no environment variable can choose
-/// the library the window loads.
-pub fn check_environment() -> Result<(), String> {
-    if std::env::var_os(GL_LIBRARY_OVERRIDE).is_some() {
-        return Err(format!(
-            "{GL_LIBRARY_OVERRIDE} is set; remove it to open the window"
+/// Refuses to open a window while the OpenGL library override is set (`override_set`), so that no environment
+/// variable can choose the library the window loads. The refusal carries its box only when the process has no
+/// standard error (`std_error` false, [`start::override_refusal`]).
+pub fn check_environment(override_set: bool, std_error: bool) -> Result<(), start::RunError> {
+    if override_set {
+        return Err(start::override_refusal(
+            format!("{GL_LIBRARY_OVERRIDE} is set; remove it to open the window"),
+            std_error,
         ));
     }
     Ok(())
@@ -282,7 +284,10 @@ fn pipe_feed(
 /// ([`start`], S-F13). The refusal of the OpenGL library override carries a box only when the process has no standard
 /// error ([`start::override_refusal`]); the other refusals before eframe starts carry none.
 pub fn run(options: UiOptions) -> Result<(), start::RunError> {
-    check_environment().map_err(|m| start::override_refusal(m, start::has_std_error()))?;
+    check_environment(
+        std::env::var_os(GL_LIBRARY_OVERRIDE).is_some(),
+        start::has_std_error(),
+    )?;
     let endpoint = endpoint(&options)?;
     let instance = match &options.test_instance {
         Some(name) => Ok(single::Instance::test(&single::test_instance_name(name)?)),
