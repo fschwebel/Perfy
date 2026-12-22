@@ -702,13 +702,38 @@ impl Pipe {
     /// the pipe. Afterwards the write slot keeps at most [`WRITE_KEPT`] bytes of buffer (R476-B7): it kept the
     /// size of the largest message written, up to a 16 MiB reply, for as long as the connection lasted.
     pub fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
-        let written = self.write_all_slot(data, timeout);
+        let h = self.raw();
+        // A write left pending (none should be) is cancelled and waited for before its buffer is reused
+        // (SG1A-F10).
+        self.write.cancel(h);
+        self.write.buf.clear();
+        self.write.buf.extend_from_slice(data);
+        let written = self.write_slot(deadline_after(timeout));
+        self.trim_write_slot();
+        written
+    }
+
+    /// [`Pipe::write_all`] of a buffer the pipe takes over instead of copying it (item 539): `data` becomes the write
+    /// slot's buffer, so a reply of several MB is held once while it is written, not twice. Afterwards the slot
+    /// keeps at most [`WRITE_KEPT`] bytes of buffer, as after `write_all`.
+    pub fn write_owned(&mut self, data: Vec<u8>, timeout: Duration) -> Result<()> {
+        let h = self.raw();
+        // A write left pending (none should be) is cancelled and waited for before its buffer is replaced
+        // (SG1A-F10).
+        self.write.cancel(h);
+        self.write.buf = data;
+        let written = self.write_slot(deadline_after(timeout));
+        self.trim_write_slot();
+        written
+    }
+
+    /// Frees the write slot's buffer beyond [`WRITE_KEPT`] bytes (R476-B7).
+    fn trim_write_slot(&mut self) {
         // No operation is pending here (completed, or cancelled and waited for), so the buffer may move.
         if !self.write.pending && self.write.buf.capacity() > WRITE_KEPT {
             self.write.buf.clear();
             self.write.buf.shrink_to(WRITE_KEPT);
         }
-        written
     }
 
     /// The capacity of the write slot's buffer, for tests.
@@ -717,15 +742,9 @@ impl Pipe {
         self.write.buf.capacity()
     }
 
-    /// [`Pipe::write_all`] through the write slot's buffer.
-    fn write_all_slot(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+    /// Writes the write slot's whole buffer by `deadline` ([`Pipe::write_all`], [`Pipe::write_owned`]).
+    fn write_slot(&mut self, deadline: Instant) -> Result<()> {
         let h = self.raw();
-        let deadline = deadline_after(timeout);
-        // A write left pending (none should be) is cancelled and waited for before its buffer is reused
-        // (SG1A-F10).
-        self.write.cancel(h);
-        self.write.buf.clear();
-        self.write.buf.extend_from_slice(data);
         let mut done = 0usize;
         while done < self.write.buf.len() {
             let rest = self.write.buf.get(done..).unwrap_or(&[]);
@@ -1080,6 +1099,39 @@ mod tests {
                 srv.write_capacity() <= WRITE_KEPT
             ),
             (true, (4 << 20) + 5, true, true, true)
+        );
+    }
+
+    /// Item 539: a buffer handed over is written whole, in order with a copied write after it, and the slot keeps at
+    /// most `WRITE_KEPT` bytes of it afterwards, also after a handed-over write that timed out.
+    #[test]
+    fn os_a_handed_over_buffer_is_written_whole_and_not_kept() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        let large: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+        let expected = [large.as_slice(), b"small"].concat();
+        let reader = std::thread::spawn(move || {
+            let got = read_exact(&mut client, (4 << 20) + 5);
+            (got, client)
+        });
+        srv.write_owned(large, Duration::from_secs(20)).unwrap();
+        let after_large = srv.write_capacity();
+        srv.write_all(b"small", Duration::from_secs(5)).unwrap();
+        let (got, _client) = reader.join().unwrap();
+        // The client no longer reads: this one times out.
+        let timed_out = srv
+            .write_owned(vec![1u8; 4 << 20], Duration::from_millis(100))
+            .is_err();
+        assert_eq!(
+            (
+                after_large <= WRITE_KEPT,
+                got == expected,
+                timed_out,
+                srv.write_capacity() <= WRITE_KEPT
+            ),
+            (true, true, true, true)
         );
     }
 

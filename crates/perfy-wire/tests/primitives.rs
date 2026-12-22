@@ -5,7 +5,7 @@
 use perfy_testkit::check;
 use perfy_wire::codec::{
     DecodeError, EncodeError, Reader, Wire, Writer, decode_list, decode_text, encode_list,
-    from_bytes, to_bytes, unzigzag, zigzag,
+    from_bytes, to_bytes, unzigzag, varint_len, zigzag,
 };
 use perfy_wire::frame::{
     MAX_REQUEST_PAYLOAD, PREFIX_LEN, frame, payload_len, read_frame, unframe, write_frame,
@@ -27,6 +27,26 @@ fn varints_have_the_documented_encodings() {
         varint_bytes(u64::MAX),
         [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
     );
+}
+
+/// Item 539: `varint_len` is the length `Writer::varint` writes, at every boundary of 7 bits and for random values.
+#[test]
+fn varint_len_is_the_written_length() {
+    let boundaries = (0..64).flat_map(|b| {
+        let p = 1u64 << b;
+        [p - 1, p, p + 1]
+    });
+    let wrong: Vec<u64> = boundaries
+        .chain([u64::MAX])
+        .filter(|&v| varint_len(v) != varint_bytes(v).len())
+        .collect();
+    assert_eq!(wrong, Vec::<u64>::new());
+    check("wire-varint-len", 10_000, |rng, _| {
+        let v = rng.edgy_i64() as u64;
+        (varint_len(v) == varint_bytes(v).len())
+            .then_some(())
+            .ok_or_else(|| format!("{v}: {} bytes counted", varint_len(v)))
+    });
 }
 
 #[test]

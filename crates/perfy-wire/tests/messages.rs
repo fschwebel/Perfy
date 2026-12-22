@@ -48,6 +48,91 @@ fn server_messages_round_trip_canonically() {
     });
 }
 
+/// Item 539: `to_frame` builds the payload after its prefix in one buffer: the same bytes as the payload framed.
+#[test]
+fn a_server_frame_is_the_framed_payload() {
+    check("wire-server-frame", 20_000, |rng, _| {
+        let msg = fixtures::server_message(rng);
+        let payload = msg.to_payload().map_err(|e| format!("{msg:?}: {e}"))?;
+        let framed =
+            perfy_wire::frame::frame(&payload, MAX_RESPONSE_PAYLOAD).map_err(|e| e.to_string())?;
+        let frame = msg.to_frame().map_err(|e| format!("{msg:?}: {e}"))?;
+        (frame == framed)
+            .then_some(())
+            .ok_or_else(|| format!("the frame of {msg:?} differs"))
+    });
+}
+
+/// Item 539: a `SeriesData` reply's `encoded_len` is its encoded length, and its frame is built in a buffer of exactly
+/// its size (the buffer doubling as it grew held up to twice a reply of 8 MB).
+#[test]
+fn a_series_data_frame_is_built_at_its_size() {
+    check("wire-series-data-frame-size", 5_000, |rng, _| {
+        let data = SeriesData {
+            tier: fixtures::pick(rng, Tier::ALL),
+            series: (0..fixtures::size(rng, MAX_QUERY_IDS))
+                .map(|_| fixtures::envelope(rng))
+                .collect(),
+        };
+        let len = to_bytes(&data).map_err(|e| e.to_string())?.len();
+        let msg = ServerMessage::Reply {
+            req_id: fixtures::u64v(rng),
+            reply: Reply::SeriesData(data.clone()),
+        };
+        let frame = msg.to_frame().map_err(|e| e.to_string())?;
+        (data.encoded_len() == len && frame.capacity() == frame.len())
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "{} bytes counted for {len}; frame of {} in {}",
+                    data.encoded_len(),
+                    frame.len(),
+                    frame.capacity()
+                )
+            })
+    });
+}
+
+/// Item 539: the largest `SeriesData` reply of `perfy export` (64 series of 7,200 columns, each with 1,024 gaps) is
+/// framed in a buffer of its size. Per series: the id (1 byte), the column count (2), 128 columns of 17 bytes and
+/// 7,072 of 18 (indexes from 128 take two bytes), the gap count (2) and 1,024 gaps of 17 bytes: 146,885 bytes; with
+/// the prefix (4), the tag (1), `u64::MAX` as req_id (10), the tier (1) and the series count (1): 9,400,657.
+#[test]
+fn the_largest_export_reply_is_framed_at_its_size() {
+    let envelope = |id| SeriesEnvelope {
+        id: SeriesId(id),
+        columns: (0..7_200)
+            .map(|index| Column {
+                index,
+                first: 1.0,
+                min: 0.5,
+                max: 2.0,
+                last: 1.5,
+            })
+            .collect(),
+        gaps: (0..MAX_GAPS as i64)
+            .map(|k| Gap {
+                from: Timestamp::from_micros(1_800_000_000_000_000 + k * 2_000_000),
+                to: Timestamp::from_micros(1_800_000_000_000_000 + k * 2_000_000 + 1_000_000),
+                reason: GapReason::Suspend,
+            })
+            .collect(),
+    };
+    let msg = ServerMessage::Reply {
+        req_id: u64::MAX,
+        reply: Reply::SeriesData(SeriesData {
+            tier: Tier::Raw,
+            series: (0..64).map(envelope).collect(),
+        }),
+    };
+    let frame = msg.to_frame().expect("fits");
+    assert_eq!(
+        (frame.len(), frame.capacity()),
+        (9_400_657, 9_400_657),
+        "the frame's length and its buffer's capacity"
+    );
+}
+
 #[test]
 fn every_strict_prefix_of_a_message_is_refused() {
     // Every cut point of messages up to 256 bytes, and 256 random cut points of longer ones.

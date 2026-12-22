@@ -24,8 +24,8 @@ use perfy_wire::ui::{
     CatalogEntry, CatalogReply, Column, CountColumn, CountEnvelope, DiagnosticsReply, ErrorCode,
     Gap, GapReason, InventoryItem, InventoryKey, InventorySnapshot, MAX_GAPS, MAX_INVENTORY_ITEMS,
     MAX_PERIOD_US, MAX_SOURCES, MeanColumn, PROTO_VERSION, ProviderDiag, QuickCheck,
-    SeriesCoverage, SeriesData, SeriesMeans, SeriesQuery, ServiceState, SourceEntry, StatusReply,
-    Tier,
+    SeriesCoverage, SeriesData, SeriesEnvelope, SeriesMeans, SeriesQuery, ServiceState,
+    SourceEntry, StatusReply, Tier,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1050,14 +1050,21 @@ pub fn check_query(q: &SeriesQuery) -> Result<(), Refusal> {
 
 /// The `QuerySeries` reply: one envelope per id, in request order. The wire has one tier per reply: the
 /// coarsest tier among the series. With `kept`, the raw tier reads the sealed blocks through it and keeps them there
-/// for the connection's next request (item 506, [`super::kept_reads`]): the same reply.
+/// for the connection's next request (item 506, [`super::kept_reads`]): the same reply. Item 539: the envelopes are
+/// built at their final size, without the means and counts of [`query_coverage`] (a `perfy export` request of 64
+/// series of 7,200 columns held 14 MiB of them, the columns' lists grown by doubling, against 8.8 MiB).
 pub fn query_series(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
     kept: Option<&mut DecodedBlocks>,
 ) -> Result<SeriesData, Refusal> {
-    query_coverage_kept(db, shared, q, kept).map(|c| c.into_means().split().0)
+    query_envelopes(db, shared, q, kept, |id, _, columns, gaps| SeriesEnvelope {
+        id,
+        columns: exact(columns, |c| Some(count_column(c)?.mean.column)),
+        gaps,
+    })
+    .map(|(tier, series)| SeriesData { tier, series })
 }
 
 /// The `QuerySeriesMeans` reply (v3, UIR-D16): the `QuerySeries` envelopes with each column's mean (an f32 within
@@ -1077,16 +1084,57 @@ pub fn query_coverage(
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
 ) -> Result<SeriesCoverage, Refusal> {
-    query_coverage_kept(db, shared, q, None)
+    query_envelopes(db, shared, q, None, |id, period_us, columns, gaps| {
+        CountEnvelope {
+            id,
+            period_us,
+            columns: exact(columns, count_column),
+            gaps,
+        }
+    })
+    .map(|(tier, series)| SeriesCoverage { tier, series })
 }
 
-/// [`query_coverage`]; with `kept`, the raw tier reads the sealed blocks through it ([`query_series`]).
-fn query_coverage_kept(
+/// The wire columns of `columns` in a list of their count's capacity (item 539: `collect` on a `filter_map` grows the
+/// list by doubling, 8,192 places for 7,200 columns). A column left out leaves its place unused.
+fn exact<T>(
+    columns: &[perfy_store::m4::Column],
+    wire: impl FnMut(&perfy_store::m4::Column) -> Option<T>,
+) -> Vec<T> {
+    let mut v = Vec::with_capacity(columns.len());
+    v.extend(columns.iter().filter_map(wire));
+    v
+}
+
+/// A stored column on the wire: its f32 extremes, first and last values, its mean within the extremes and its sample
+/// count (saturated to u32, at least one); `None` for an index beyond u16, which the store never gives.
+fn count_column(c: &perfy_store::m4::Column) -> Option<CountColumn> {
+    let (min, max) = (f32_of(c.min), f32_of(c.max));
+    Some(CountColumn {
+        mean: MeanColumn {
+            column: Column {
+                index: u16::try_from(c.index).ok()?,
+                first: f32_of(c.first),
+                min,
+                max,
+                last: f32_of(c.last),
+            },
+            mean: f32_of(c.mean).clamp(min, max),
+        },
+        samples: u32::try_from(c.count).unwrap_or(u32::MAX).max(1),
+    })
+}
+
+/// One envelope per id of `q`, in request order, each from `envelope` (the id, the sampling period clamped to 1 µs
+/// to 1 h, the stored columns and the wire gaps), and the coarsest tier among the series. With `kept`, the raw tier
+/// reads the sealed blocks through it ([`query_series`]).
+fn query_envelopes<E>(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
     mut kept: Option<&mut DecodedBlocks>,
-) -> Result<SeriesCoverage, Refusal> {
+    mut envelope: impl FnMut(SeriesId, u64, &[perfy_store::m4::Column], Vec<Gap>) -> E,
+) -> Result<(Tier, Vec<E>), Refusal> {
     check_query(q)?;
     let view = open_shared(db, shared)?;
     let known: Vec<SeriesId> = view
@@ -1117,44 +1165,20 @@ fn query_coverage_kept(
         // S6 (#88), item 311: each gap in parts, each with its cause from the stored events (recording stopped,
         // suspend, disk full, clock step); H3-06 (BC-1054): a series with more parts than the wire carries gets them
         // merged, never a refusal of the chart.
-        let gaps = merge_gaps(&gap_parts(&view, &r), MAX_GAPS);
+        let gaps = merge_gaps(&gap_parts(&view, &r), MAX_GAPS)
+            .iter()
+            .map(|g| Gap {
+                from: g.from,
+                to: g.to,
+                reason: gap_reason(g.cause),
+            })
+            .collect();
         let period_us = u64::try_from(r.period_us)
             .unwrap_or(1)
             .clamp(1, MAX_PERIOD_US);
-        series.push(CountEnvelope {
-            id,
-            period_us,
-            columns: r
-                .columns
-                .iter()
-                .filter_map(|c| {
-                    let (min, max) = (f32_of(c.min), f32_of(c.max));
-                    Some(CountColumn {
-                        mean: MeanColumn {
-                            column: Column {
-                                index: u16::try_from(c.index).ok()?,
-                                first: f32_of(c.first),
-                                min,
-                                max,
-                                last: f32_of(c.last),
-                            },
-                            mean: f32_of(c.mean).clamp(min, max),
-                        },
-                        samples: u32::try_from(c.count).unwrap_or(u32::MAX).max(1),
-                    })
-                })
-                .collect(),
-            gaps: gaps
-                .iter()
-                .map(|g| Gap {
-                    from: g.from,
-                    to: g.to,
-                    reason: gap_reason(g.cause),
-                })
-                .collect(),
-        });
+        series.push(envelope(id, period_us, &r.columns, gaps));
     }
-    Ok(SeriesCoverage { tier, series })
+    Ok((tier, series))
 }
 
 /// The wire reason of a stored gap cause (`ServiceStopped` and `Crash` are not told apart from `Unknown` by the

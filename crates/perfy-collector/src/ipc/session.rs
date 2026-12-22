@@ -90,34 +90,41 @@ pub(super) struct Out<'a> {
 impl Out<'_> {
     /// Sends one message; an error means the connection is unusable.
     fn send(&mut self, m: &ServerMessage) -> Result<(), ()> {
-        let payload = match m.to_payload() {
-            Ok(p) => p,
-            Err(e) => {
-                // An answer that does not encode (a cap exceeded) becomes an Internal error.
-                let req_id = match m {
-                    ServerMessage::Reply { req_id, .. } => Some(*req_id),
-                    _ => None,
-                };
-                let fallback = ServerMessage::Error(ErrorReply {
-                    req_id,
-                    code: ErrorCode::Internal,
-                    detail: sanitize::redacted(
-                        &format!("the answer could not be encoded: {e}"),
-                        self.redaction,
-                        MAX_DETAIL,
-                    ),
-                });
-                fallback.to_payload().map_err(|_| ())?
-            }
-        };
-        let mib = u32::try_from(payload.len() >> 20).unwrap_or(u32::MAX);
+        let frame = self.encode(m)?;
+        self.write(frame)
+    }
+
+    /// One message as a frame; one that does not encode (a cap exceeded) becomes an `Internal` error.
+    fn encode(&self, m: &ServerMessage) -> Result<Vec<u8>, ()> {
+        m.to_frame().or_else(|e| {
+            let req_id = match m {
+                ServerMessage::Reply { req_id, .. } => Some(*req_id),
+                _ => None,
+            };
+            let fallback = ServerMessage::Error(ErrorReply {
+                req_id,
+                code: ErrorCode::Internal,
+                detail: sanitize::redacted(
+                    &format!("the answer could not be encoded: {e}"),
+                    self.redaction,
+                    MAX_DETAIL,
+                ),
+            });
+            fallback.to_frame().map_err(|_| ())
+        })
+    }
+
+    /// Writes one frame from [`Out::encode`], handing its buffer to the pipe (item 539: not copied into the pipe's
+    /// write slot).
+    fn write(&mut self, frame: Vec<u8>) -> Result<(), ()> {
+        let mib = u32::try_from(frame.len() >> 20).unwrap_or(u32::MAX);
         let mut timeout = self.timeout + Duration::from_secs(1) * mib;
         if self.c.stopping() {
             timeout = timeout.min(super::STOP_WRITE);
         }
         self.c
             .conn
-            .write_payload(&payload, MAX_RESPONSE_PAYLOAD, timeout)
+            .write_frame(frame, MAX_RESPONSE_PAYLOAD, timeout)
             .map_err(|_| ())
     }
 
@@ -140,8 +147,13 @@ impl Out<'_> {
         }))
     }
 
+    /// Sends a reply; the reply is dropped once encoded, before its frame is written (item 539: a `QuerySeries`
+    /// reply of 8 MB is not held while its frame of 8 MB waits for the client).
     fn reply(&mut self, req_id: u64, reply: Reply) -> Result<(), ()> {
-        self.send(&ServerMessage::Reply { req_id, reply })
+        let m = ServerMessage::Reply { req_id, reply };
+        let frame = self.encode(&m)?;
+        drop(m);
+        self.write(frame)
     }
 }
 

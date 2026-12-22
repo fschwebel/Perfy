@@ -4,9 +4,9 @@ Measured CPU and memory cost of Perfy's processes against the V5 budget of [test
 mean at most 15 ms of CPU per second of wall time (1.5 % of one core, DEC-81), p95 at most 20 ms/s, private bytes
 below 100 MB per process. The section numbers below are cited by code comments and by other documents.
 
-Status: v1, revised 2026-12-21. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
+Status: v1, revised 2026-12-22. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
 service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 and 2026-12-21 (items 505, 507 and 506), the Advice evaluation's of
+section 4.5, benched again on 2026-12-20 to 2026-12-22 (items 505, 507, 506 and 539), the Advice evaluation's of
 §8.5 to §8.8 (2026-11-15 to 2026-12-21) and one reading of the installed service's private bytes (section 4.7,
 2026-12-21); no later overhead run is recorded.
 
@@ -16,7 +16,7 @@ section 4.5, benched again on 2026-12-20 and 2026-12-21 (items 505, 507 and 506)
 | Private bytes over a 4 h block | under 35 MB outside the daily job; daily job peak 51 MB (partial day) | 4.3, 4.4 |
 | Pipe store requests | bringing the shared copy of the open block up to date: a median of 0.05-1.0 ms for one request at a time, 1.0-1.8 ms each for four at once after a stage commit, measured up to 19:55 UTC; the first request after a start is a rebuild, 0.2-0.3 s and 0.9-2.5 s at 14,340 stage rows (before item 505, 11-57 ms per request at 19:55 UTC; before V5.11, 233 ms and 9 MB each) | 4.5 |
 | Label rollups of a per-minute Timeline at 23:30 UTC | today 2.2-2.8 ms, 31 days 9.1-12.5 ms per request with today's sealed part kept (before item 507, 117-138 and 124-148 ms) | 4.5 |
-| `perfy export` of a compacted day of 488 series from a console host | 6.5-7.9 s and 3.7-4.7 s of the host's CPU with at most 16 MiB of decoded blocks kept for its connection (7.5-9.7 s and 4.8-6.5 s before item 506's collector part), release; the host's peak private bytes 76.9-78.7 MiB (60.3-60.6 MiB before): under V5's 100 MB | 4.5 |
+| `perfy export` of a compacted day of 488 series from a console host | 6.5-7.9 s and 3.7-4.7 s of the host's CPU with at most 16 MiB of decoded blocks kept for its connection (7.5-9.7 s and 4.8-6.5 s before item 506's collector part), release; the host's peak private bytes 76.9-78.7 MiB (60.3-60.6 MiB before) on a store written up to 03:15 UTC; on one written up to 18:34 UTC, 75.1-79.0 MiB since item 539 (99.9-102.9 MiB before): under V5's 100 MB | 4.5 |
 | Frame capture at 60-500 fps | 0.9-1.7 ms/s (7.1-11.5 ms/s before) | 5 |
 | GPU process memory counters | +0.35 ms/s | 6 |
 | Installed service with the window open | 13.6 ms/s on 0.1.313 (23.6 ms/s on 0.1.302, before the fix) | 7 |
@@ -346,6 +346,44 @@ console host to a peak of 134-138 MiB of private bytes (69-71 MiB before).
   134-138 MiB after. What the host still does per request (from the code, not timed apart): the raw tier's envelopes
   of 7,200 columns per series, the rows fetched and compared with the kept bytes, and the reply of about 8 MB.
 
+Item 539 (2026-12-22): the memory of each `QuerySeries` reply. Store: the bench's store above written with
+`PERFY_EXPORT_MEASURE_DIR` up to 18:34 UTC (116.3 MB: three compacted days and 18.5 h in the open block); release
+console hosts with `--source none`, a full-day `perfy export` of 2026-12-21 (96 requests), the client and the
+counters as above.
+
+- Where the memory went, per request (temporary probes in an uncommitted build, reading the host's `PrivateUsage`
+  and `PeakPagefileUsage` at each step of every reply; two exports; the median of the requests whose buffers passed
+  7.5 MiB, above the private bytes at the request's start, which include the kept blocks):
+
+| Step | Before: buffer | Before: above the start | After: buffer | After: above the start |
+|---|---:|---:|---:|---:|
+| store read, envelopes built | 12.3-14.0 MiB | 15.4 MiB | 7.7-8.8 MiB | 10.4 MiB |
+| encoded payload | 8.0 MiB | 24.1 MiB | (with the frame) | |
+| frame | 6.9-7.9 MiB | 31.6 MiB | 6.9-7.9 MiB | 17.8 MiB |
+| copy into the pipe's write slot | 6.9-7.9 MiB | 38.5 MiB | none | |
+| reply dropped | | | | 7.8 MiB |
+| written | | 24.2 MiB | | 0.0 MiB |
+
+- Before: the coverage reply's lists (28 bytes per column in a list grown by doubling, 8,192 places for 7,200
+  columns), kept by the in-place conversions of `into_means` and `split`; the payload's buffer grown by doubling
+  (while it doubled from 4 to 8 MiB, both at once: the first full request raised the peak by 9.8 MiB during the
+  encoding); a frame copied from it; a copy in the pipe's write slot; and the reply and the payload held until the
+  write ended. After: the envelopes built at their size (20 bytes per column), encoded after the frame prefix in a
+  buffer of the reply's encoded length (`SeriesData::encoded_len`), the reply dropped, and the buffer handed to the
+  write slot (`Pipe::write_owned`). The wire is unchanged (the golden frames, `a_server_frame_is_the_framed_payload`).
+- End to end, five exports per build in turns from 18:50 UTC, the first included:
+
+| Host | Wall time | Host CPU time | Host private bytes, peak |
+|---|---:|---:|---:|
+| before (48421ce1) | 8.50-10.41 s | 4.84-5.83 s | 99.9-102.9 MiB |
+| after | 9.77-10.65 s | 5.52-5.73 s | 75.1-79.0 MiB |
+
+- Every export wrote the same 29,732,822 rows, 1,666,092,666 bytes, with the same SHA-256 for both builds. The
+  times overlap (means 9.62 s and 10.11 s of wall time, 5.50 s and 5.60 s of host CPU) on a PC running other builds;
+  the counting pass of `encoded_len` is not timed apart. Between exports both hosts held 40-44 MiB, against 16-26 MiB
+  on the store of 03:15 UTC (inferred: the shared copy of an open block of 18.5 h instead of 3.25 h); the before
+  host's peak, above V5's 100 MB on this store, is under it after the change.
+
 ### 4.6 CPU (V5, DEC-81)
 
 `slow_v5_overhead_of_the_console_host` (no pipe, 600 s after 60 s), 2026-10-06, one after the other on an idle
@@ -379,9 +417,13 @@ each. A query costs its rebuild time (section 4.5) on a query thread.
 - A full-day `perfy export` of every series (section 4.5, 2026-12-21) took a console host without sources, at
   16-26 MiB between exports, to a peak of 60.6 MiB with the replies of its requests alone (64 series of 7,200
   columns each, since item 506's client part), and the decoded blocks its connection keeps add at most 16 MiB (item
-  506's collector part, `ipc::kept_reads::KEPT_BYTES`: 78.7 MiB at the peak, 82.5 MB, under the target). Not
-  measured on the installed service: on the estimate above, an export at the end of a block (about 45-50 MB held
-  with the shared copy) would reach about 82-96 MB with its replies and about 99-113 MB with the kept blocks. The
+  506's collector part, `ipc::kept_reads::KEPT_BYTES`: 78.7 MiB at the peak, 82.5 MB, under the target). Each reply
+  held a median of 38.5 MiB above its request's start (item 539, section 4.5, measured on 2026-12-22 on a store with
+  18.5 h in the open block, where the peak reached 99.9-102.9 MiB); since item 539 a median of 17.8 MiB at its largest
+  step (the reply's envelopes and its frame; the frame alone while it is written), and that export's peak is
+  75.1-79.0 MiB. Not measured on the installed service: on the estimate above, an export at the end of a block (about
+  45-50 MB held with the shared copy) would reach about 64-70 MB with its replies and about 81-87 MB with the kept
+  blocks (82-96 MB and 99-113 MB before item 539). The
   decoded blocks of the Advice readers count toward the evaluation's memory, at most 16 MiB (item 504, §8.7), and
   the first evaluation of a process gained about 81 MiB in a test process (§8.6, §8.7); neither is in the estimate
   above.

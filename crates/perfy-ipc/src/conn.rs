@@ -156,7 +156,20 @@ impl FrameConn {
                 max: max_out as u64,
             })
         })?;
-        self.write_raw(&bytes, timeout)
+        Ok(self.pipe.write_owned(bytes, timeout)?)
+    }
+
+    /// Writes one complete frame (prefix and payload, cap `max_out`) within `timeout`, handing its buffer to the pipe
+    /// without a copy (item 539: `ServerMessage::to_frame`). A buffer that is not exactly one frame is refused
+    /// before anything is written.
+    pub fn write_frame(
+        &mut self,
+        bytes: Vec<u8>,
+        max_out: usize,
+        timeout: Duration,
+    ) -> Result<(), ConnError> {
+        frame::unframe(&bytes, max_out).map_err(ConnError::BadPrefix)?;
+        Ok(self.pipe.write_owned(bytes, timeout)?)
     }
 
     /// Writes bytes as they are (tests use it for malformed and oversize frames).
@@ -284,5 +297,46 @@ mod tests {
             srv.read_frame_or_wake(soon(), &stop, Some(&wake)),
             Err(ConnError::BadPrefix(_))
         ));
+    }
+
+    /// Item 539: a complete frame handed over arrives as its payload.
+    #[test]
+    fn os_a_handed_over_frame_arrives_as_its_payload() {
+        let (mut srv, mut client) = pair();
+        let bytes = frame::frame(b"reply", MAX_REQUEST_PAYLOAD).unwrap();
+        srv.write_frame(bytes, MAX_REQUEST_PAYLOAD, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            client.read_frame(Instant::now() + SOON).unwrap(),
+            Incoming::Frame(b"reply".to_vec())
+        );
+    }
+
+    /// Item 539: a buffer that is not exactly one frame within the cap is refused before anything is written: the
+    /// frame after it arrives alone.
+    #[test]
+    fn os_a_handed_over_buffer_that_is_not_one_frame_is_refused_unwritten() {
+        let (mut srv, mut client) = pair();
+        let mut longer = frame::frame(b"reply", MAX_REQUEST_PAYLOAD).unwrap();
+        longer.push(0);
+        let too_big = [
+            &u32::try_from(MAX_REQUEST_PAYLOAD + 1)
+                .unwrap()
+                .to_le_bytes()[..],
+            &[1u8; 8],
+        ]
+        .concat();
+        let refused = [longer, too_big, Vec::new()].map(|b| {
+            matches!(
+                srv.write_frame(b, MAX_REQUEST_PAYLOAD, Duration::from_secs(5)),
+                Err(ConnError::BadPrefix(_))
+            )
+        });
+        srv.write_payload(b"next", MAX_REQUEST_PAYLOAD, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            (refused, client.read_frame(Instant::now() + SOON).unwrap()),
+            ([true; 3], Incoming::Frame(b"next".to_vec()))
+        );
     }
 }

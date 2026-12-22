@@ -13,9 +13,11 @@
 
 use crate::codec::{
     DecodeError, EncodeError, Reader, Wire, Writer, decode_list, decode_text, encode_list,
-    encode_text, from_bytes, to_bytes, wire_enum, wire_struct,
+    encode_text, from_bytes, to_bytes, varint_len, wire_enum, wire_struct, zigzag,
 };
-use crate::frame::{MAX_REQUEST_PAYLOAD, MAX_RESPONSE_PAYLOAD, frame, unframe};
+use crate::frame::{
+    MAX_REQUEST_PAYLOAD, MAX_RESPONSE_PAYLOAD, PREFIX_LEN, frame, prefix_for, unframe,
+};
 use crate::model::MAX_DETAIL;
 use perfy_model::frame::GroupFrame;
 use perfy_model::identity::{SeriesDesc, SeriesId, SourceName};
@@ -1205,6 +1207,44 @@ wire_struct!(SeriesData {
     series: (list "series envelopes", MAX_QUERY_IDS),
 });
 
+impl SeriesEnvelope {
+    /// The bytes this envelope encodes to, when it encodes (item 539: the reply's buffer is allocated at this size).
+    pub fn encoded_len(&self) -> usize {
+        let columns: usize = self
+            .columns
+            .iter()
+            // The index as a varint, then first, min, max and last as four f32.
+            .map(|c| varint_len(u64::from(c.index)).saturating_add(16))
+            .fold(0, usize::saturating_add);
+        let gaps: usize = self
+            .gaps
+            .iter()
+            // Two timestamps as zigzag varints, then the reason's byte.
+            .map(|g| {
+                varint_len(zigzag(g.from.micros()))
+                    .saturating_add(varint_len(zigzag(g.to.micros())))
+                    .saturating_add(1)
+            })
+            .fold(0, usize::saturating_add);
+        varint_len(u64::from(self.id.0))
+            .saturating_add(varint_len(self.columns.len() as u64))
+            .saturating_add(columns)
+            .saturating_add(varint_len(self.gaps.len() as u64))
+            .saturating_add(gaps)
+    }
+}
+
+impl SeriesData {
+    /// The bytes this reply encodes to, when it encodes: the tier's byte, the envelope count and the envelopes.
+    pub fn encoded_len(&self) -> usize {
+        self.series
+            .iter()
+            .map(SeriesEnvelope::encoded_len)
+            .fold(1, usize::saturating_add)
+            .saturating_add(varint_len(self.series.len() as u64))
+    }
+}
+
 /// A pixel column with the mean of its samples (v3, UIR-D16 option (i)): `min <= mean <= max`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeanColumn {
@@ -1799,9 +1839,43 @@ impl ServerMessage {
         from_bytes(payload)
     }
 
-    /// Encodes a complete frame (prefix and payload).
+    /// Encodes a complete frame (prefix and payload); refuses a payload of more than 16 MiB as
+    /// [`ServerMessage::to_payload`] does. Item 539: the payload is encoded after the prefix in one buffer, which a
+    /// `SeriesData` reply allocates at its final size ([`SeriesData::encoded_len`]); a frame copied from the payload
+    /// and the doubling of the encoder's buffer held about three times a reply of 8 MB.
     pub fn to_frame(&self) -> Result<Vec<u8>, EncodeError> {
-        frame(&self.to_payload()?, MAX_RESPONSE_PAYLOAD)
+        let hint = self.frame_len_hint().min(MAX_RESPONSE_PAYLOAD);
+        let mut w = Writer::with_capacity(PREFIX_LEN.saturating_add(hint));
+        w.bytes(&[0; PREFIX_LEN]);
+        self.encode(&mut w)?;
+        let mut bytes = w.into_vec();
+        let payload = bytes.get(PREFIX_LEN..).unwrap_or_default();
+        if payload.len() > MAX_RESPONSE_PAYLOAD {
+            return Err(EncodeError::TooLarge {
+                what: "response",
+                max: MAX_RESPONSE_PAYLOAD as u64,
+            });
+        }
+        let prefix = prefix_for(payload, MAX_RESPONSE_PAYLOAD)?;
+        if let Some(head) = bytes.get_mut(..PREFIX_LEN) {
+            head.copy_from_slice(&prefix);
+        }
+        Ok(bytes)
+    }
+
+    /// The payload's length where it is worth computing before the encoding: a `SeriesData` reply (up to 9.4 MB
+    /// for a `perfy export` request); 0 for the others, whose buffer grows as they are encoded. A reply beyond the
+    /// cap is refused once encoded; the hint never asks more than the cap.
+    fn frame_len_hint(&self) -> usize {
+        match self {
+            ServerMessage::Reply {
+                req_id,
+                reply: Reply::SeriesData(data),
+            } => varint_len(*req_id)
+                .saturating_add(1)
+                .saturating_add(data.encoded_len()),
+            _ => 0,
+        }
     }
 
     /// Decodes a buffer holding exactly one frame.

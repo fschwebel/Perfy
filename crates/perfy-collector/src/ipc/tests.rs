@@ -1027,6 +1027,91 @@ fn a_lone_tick_after_a_resume_is_sent_between_its_gaps() {
     );
 }
 
+/// Item 539: the `QuerySeries` reply, built without the means and counts, is the coverage reply less them (values,
+/// invalid samples, a hole, a sleep), and each envelope's columns are held in a list of their own count, on a range
+/// with one column per second and on one with several seconds per column.
+#[test]
+fn the_series_reply_is_the_coverage_reply_less_its_means_and_counts() {
+    let dir = TestDir::new("ipc-series-reply");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    w.register_group(GroupId(1), "1s", 1_000_000)
+        .expect("group");
+    let desc = |metric: &str| SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new(metric).expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::Count,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(0.5).expect("lsb"),
+        counter_bits: None,
+    };
+    let [holed, whole] = ["test.holed", "test.whole"].map(|m| {
+        w.register_series(&desc(m), GroupId(1), Timestamp::from_secs(0))
+            .expect("series")
+    });
+    let t0 = 1_791_100_800i64;
+    let at = |s: i64| Timestamp::from_secs(t0 + s);
+    for s in (0..=890).chain(970..1_800) {
+        let value = |k: i64| Some(((s * 37 + k * 11) % 200) as f64 / 2.0);
+        let mut samples = vec![(
+            whole,
+            Sample {
+                value: if s % 13 == 0 { None } else { value(1) },
+                flags: SampleFlags::NONE,
+            },
+        )];
+        if !(300..1_500).contains(&s) {
+            samples.push((
+                holed,
+                Sample {
+                    value: value(2),
+                    flags: SampleFlags::NONE,
+                },
+            ));
+        }
+        w.accept(&GroupFrame {
+            group: GroupId(1),
+            tick: at(s),
+            samples,
+        })
+        .expect("accept");
+    }
+    w.record(perfy_store::event::Event::Suspend { ts: at(895) });
+    w.record(perfy_store::event::Event::Resume {
+        ts: at(962),
+        suspended_at: Some(at(895)),
+        assumed: false,
+    });
+    w.stage().expect("stage");
+    let shared = Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+    let answers: Vec<(bool, bool)> = [1_800u16, 97]
+        .into_iter()
+        .map(|px| {
+            let q = perfy_wire::ui::SeriesQuery {
+                ids: vec![whole, holed],
+                from: at(0),
+                to: at(1_800),
+                px,
+            };
+            let data = handlers::query_series(&db, &shared, &q, None).expect("series");
+            let coverage = handlers::query_coverage(&db, &shared, &q).expect("coverage");
+            let exact = data
+                .series
+                .iter()
+                .all(|e| e.columns.capacity() == e.columns.len());
+            (data == coverage.into_means().split().0, exact)
+        })
+        .collect();
+    assert_eq!(answers, vec![(true, true); 2]);
+}
+
 /// Records an inventory snapshot taken at `secs` with `items` in the store at `db`.
 fn record_inventory(db: &std::path::Path, secs: i64, items: &[(&str, &str)]) {
     let mut conn = open(db, Access::ReadWrite).expect("open");

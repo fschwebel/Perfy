@@ -79,6 +79,14 @@ impl Writer {
         Writer::default()
     }
 
+    /// A writer whose buffer holds `capacity` bytes before it grows (item 539: a message whose length is known
+    /// is encoded without the buffer doubling, which held up to twice its size).
+    pub fn with_capacity(capacity: usize) -> Writer {
+        Writer {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.buf.len()
     }
@@ -107,6 +115,13 @@ impl Writer {
     pub fn into_vec(self) -> Vec<u8> {
         self.buf
     }
+}
+
+/// The bytes [`Writer::varint`] writes for `v`: 1 to 10.
+pub const fn varint_len(v: u64) -> usize {
+    // 64 bits less the leading zeros, in groups of 7, and at least one byte for 0.
+    let bits = 64usize.saturating_sub(v.leading_zeros() as usize);
+    if bits == 0 { 1 } else { bits.div_ceil(7) }
 }
 
 /// The low 7 bits of `v`.
