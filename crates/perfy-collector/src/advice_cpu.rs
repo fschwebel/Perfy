@@ -111,6 +111,20 @@ pub(crate) struct CpuRead {
     pub limits_not_read: NotReadSeries,
     /// D13: `power.ac`.
     pub ac_not_read: NotReadSeries,
+    /// Review 558-correctness-1: the error of each reader whose read failed whole (its part of `telemetry` is then
+    /// empty); the others are read whatever it is.
+    pub errors: CpuReadErrors,
+}
+
+/// The read errors of the readers of [`cpu_telemetry`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CpuReadErrors {
+    /// D12's [`igpu_use`].
+    pub igpu: Option<String>,
+    /// D14's [`power_limits`].
+    pub limits: Option<String>,
+    /// D13's [`ac_power`].
+    pub ac: Option<String>,
 }
 
 /// The first and last time of what was read.
@@ -380,16 +394,44 @@ pub(crate) fn ac_power(
     Ok(((ac != AcPower::default()).then_some(ac), not_read))
 }
 
-/// D12, D13's power source and D14 together, with what each could not read (item 530).
+/// D12, D13's power source and D14 together, with what each could not read (item 530). Review 558-correctness-1: each
+/// reader is optional on its own (`advice_cmd::optional`): one that fails gives its part nothing and its error
+/// ([`CpuRead::errors`]), and the others keep what they read. Before, the first error failed all three, and the error
+/// entries of D12 and D14 were passed whichever reader failed: D14 then said that the power-limit registers could not
+/// be read on a PC that stores none. Only an interrupted read ends the read (and the evaluation).
 pub(crate) fn cpu_telemetry(
     view: &StoreView,
     entries: &[SeriesEntry],
     inventory: Option<&Snapshot>,
     now: Timestamp,
 ) -> Result<CpuRead, String> {
-    let (igpu_use, igpu_not_read) = igpu_use(view, entries, inventory, now)?;
-    let (power_limits, limits_not_read) = power_limits(view, entries, now)?;
-    let (ac, ac_not_read) = ac_power(view, entries, now)?;
+    use crate::advice_cmd::{injected, optional};
+    let mut errors = CpuReadErrors::default();
+    let (igpu_use, igpu_not_read) = match optional(injected(
+        "igpu_use",
+        igpu_use(view, entries, inventory, now),
+    ))? {
+        Ok(r) => r,
+        Err(e) => {
+            errors.igpu = Some(e);
+            Default::default()
+        }
+    };
+    let (power_limits, limits_not_read) =
+        match optional(injected("power_limits", power_limits(view, entries, now)))? {
+            Ok(r) => r,
+            Err(e) => {
+                errors.limits = Some(e);
+                Default::default()
+            }
+        };
+    let (ac, ac_not_read) = match optional(injected("ac_power", ac_power(view, entries, now)))? {
+        Ok(r) => r,
+        Err(e) => {
+            errors.ac = Some(e);
+            Default::default()
+        }
+    };
     Ok(CpuRead {
         telemetry: CpuTelemetry {
             igpu_use,
@@ -399,6 +441,7 @@ pub(crate) fn cpu_telemetry(
         igpu_not_read,
         limits_not_read,
         ac_not_read,
+        errors,
     })
 }
 

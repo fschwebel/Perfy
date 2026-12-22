@@ -56,9 +56,7 @@ use perfy_analyze::advice::workload_rules::{
     self, DayAggregate, EpisodeSummary, SessionSummary, WorkloadAdvice, WorkloadInputs,
     WorkloadTelemetry,
 };
-use perfy_analyze::advice::{
-    self, Advice, ChangeEvent, CpuTelemetry, Inputs, PlatformFacts, Telemetry,
-};
+use perfy_analyze::advice::{self, Advice, ChangeEvent, Inputs, PlatformFacts, Telemetry};
 use perfy_analyze::label::Tag;
 use perfy_analyze::mapper::{MachineFacts, ProcSecond, gpu_device};
 use perfy_analyze::score::ResourceKind;
@@ -1249,6 +1247,37 @@ pub(crate) fn slot(t: i64, from: i64) -> Option<usize> {
 /// Ends the read when the caller gave up (the query time-out interrupts the job, BC-975).
 pub(crate) fn checkpoint() -> Result<(), String> {
     perfy_store::interrupt::check().map_err(ctx("interrupted"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fault battery (review 558-tests-1): the optional reads named here fail with an injected read error, on this
+    /// thread ([`injected`]).
+    pub(crate) static FAILING_READS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The fault battery's error for the read named `name`, when [`FAILING_READS`] names it.
+#[cfg(test)]
+fn injected_error(name: &str) -> Option<String> {
+    FAILING_READS
+        .with_borrow(|f| f.contains(&name))
+        .then(|| format!("{name}: injected read error"))
+}
+
+/// No fault battery outside the tests.
+#[cfg(not(test))]
+fn injected_error(_: &str) -> Option<String> {
+    None
+}
+
+/// `read`, or in the tests the fault battery's read error for the optional read named `name` (review 558-tests-1: the
+/// evaluation's handling of each optional read that fails whole is tested through `evaluate`).
+pub(crate) fn injected<T>(name: &str, read: Result<T, String>) -> Result<T, String> {
+    match injected_error(name) {
+        Some(e) => Err(e),
+        None => read,
+    }
 }
 
 /// An optional input: its read error is kept for the Inputs paragraph instead of reading as "no data", except an
@@ -2700,8 +2729,12 @@ pub(crate) struct ReadErrors<'a> {
     pub free: Option<&'a String>,
     /// D11's fill levels and long writes ([`crate::advice_drive::drive_writes`]).
     pub drives: Option<&'a String>,
-    /// D12's and D14's CPU telemetry ([`crate::advice_cpu::cpu_telemetry`]).
-    pub cpu: Option<&'a String>,
+    /// D12's integrated GPU use ([`crate::advice_cpu::igpu_use`]; review 558-correctness-1: apart from D14's).
+    pub igpu: Option<&'a String>,
+    /// D14's power limits ([`crate::advice_cpu::power_limits`]).
+    pub limits: Option<&'a String>,
+    /// D15's System log ([`system_log`]; review 558-tests-2).
+    pub log: Option<&'a String>,
 }
 
 /// Item 558 (BC-3443): the entries of `Telemetry::not_read` for the reads that failed whole (`errors`), so that a rule
@@ -2709,6 +2742,7 @@ pub(crate) struct ReadErrors<'a> {
 /// a read error passes would say. D19's links are [`links_read_error`].
 pub(crate) fn read_errors(errors: ReadErrors<'_>) -> Vec<perfy_analyze::advice::inputs::NotRead> {
     use perfy_analyze::advice::cpu_rules::D14_SERIES;
+    use perfy_analyze::advice::crashes::SYSTEM_LOG_READ;
     use perfy_analyze::advice::health::HEALTH_READ;
     use perfy_analyze::advice::inputs::NotRead;
     use perfy_analyze::advice::power_settings::POWER_READ;
@@ -2727,9 +2761,11 @@ pub(crate) fn read_errors(errors: ReadErrors<'_>) -> Vec<perfy_analyze::advice::
     add(errors.power, &[POWER_READ]);
     add(errors.free, &["disk.free"]);
     add(errors.drives, &["disk.fill", "disk.write.bytes"]);
-    // D12's graphics use and D14's limits. D13's power source keeps the rule's own text for a source not known.
-    add(errors.cpu, &["gpu.util.3d"]);
-    add(errors.cpu, &D14_SERIES);
+    // D12's graphics use and D14's limits, each for its own reader only (review 558-correctness-1). D13's power source
+    // keeps the rule's own text for a source not known.
+    add(errors.igpu, &["gpu.util.3d"]);
+    add(errors.limits, &D14_SERIES);
+    add(errors.log, &[SYSTEM_LOG_READ]);
     out
 }
 
@@ -3095,11 +3131,9 @@ pub(crate) fn evaluate_bounded(
     }
     mark("network");
     // D11's history is optional: a read that fails passes the drives without days and names the error.
-    let drive_read = optional(crate::advice_drive::drive_writes(
-        view,
-        &entries,
-        inventory.as_ref(),
-        now,
+    let drive_read = optional(injected(
+        "drive_writes",
+        crate::advice_drive::drive_writes(view, &entries, inventory.as_ref(), now),
     ))?;
     mark("drive fill and long writes (D11)");
     let drive_writes: Vec<DriveWrites> = match &drive_read {
@@ -3115,11 +3149,11 @@ pub(crate) fn evaluate_bounded(
             .collect(),
     };
     // Item 410: D16, D18 and D19 are optional: a read that fails passes nothing and is named below.
-    let health_read = optional(drive_health(view, &entries, now))?;
-    let power_read = optional(power_state(view, &entries, now))?;
+    let health_read = optional(injected("drive_health", drive_health(view, &entries, now)))?;
+    let power_read = optional(injected("power_state", power_state(view, &entries, now)))?;
     let links_read = optional(wired_links(view, &entries, inventory.as_ref(), now))?;
     // Item 419: D17's free space, optional in the same way.
-    let free_read = optional(drive_free(view, &entries, now))?;
+    let free_read = optional(injected("drive_free", drive_free(view, &entries, now)))?;
     mark("drive health, power settings, wired links and free space (D16 to D19)");
     // Item 530 (BC-977): each line names the samples its read could not read (a stored block that does not decode).
     let health_line = match &health_read {
@@ -3182,7 +3216,7 @@ pub(crate) fn evaluate_bounded(
     };
     // G-01: the System log as the collector's reader stored it; a read that fails passes none and is named below.
     // Item 504: read in the part that names it (BC-3301).
-    let log_read = optional(system_log(view, now))?;
+    let log_read = optional(injected("system_log", system_log(view, now)))?;
     let soc_read = soc_voltage(view, &entries, now)?;
     let (disks, disks_not_read) = disks(view, &entries, now)?;
     // Item 530 (BC-977): the series of these inputs whose samples did not all read, for the rules.
@@ -3212,7 +3246,8 @@ pub(crate) fn evaluate_bounded(
         power: power_read.as_ref().err(),
         free: free_read.as_ref().err(),
         drives: drive_read.as_ref().err(),
-        cpu: None,
+        log: log_read.as_ref().err(),
+        ..ReadErrors::default()
     }));
     if let Ok(r) = &drive_read {
         not_read.extend(r.error_entries.iter().cloned());
@@ -3232,27 +3267,22 @@ pub(crate) fn evaluate_bounded(
         not_read,
     };
     mark("SoC voltage, disks and the System log");
-    // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
-    let cpu_read = optional(crate::advice_cpu::cpu_telemetry(
-        view,
-        &entries,
-        inventory.as_ref(),
-        now,
-    ))?;
+    // D12, D13's power source and D14 (CPU-TELEMETRY) are optional, each reader on its own: one that fails passes
+    // nothing and is named below (review 558-correctness-1).
+    let cpu_read = crate::advice_cpu::cpu_telemetry(view, &entries, inventory.as_ref(), now)?;
     // Item 530: D12, D13 and D14 read the CPU telemetry's samples that could not read from the day-0 telemetry's list
     // (review 530-correctness-2, 530-robustness-2: D13's power source and D14's limits too).
-    match &cpu_read {
-        Ok(c) => {
-            telemetry.not_read.extend(c.igpu_not_read.entries());
-            telemetry.not_read.extend(c.limits_not_read.entries());
-            telemetry.not_read.extend(c.ac_not_read.entries());
-        }
-        // Item 558 (BC-3443): a read that failed whole is no graphics use or power limit that was not stored.
-        Err(e) => telemetry.not_read.extend(read_errors(ReadErrors {
-            cpu: Some(e),
-            ..ReadErrors::default()
-        })),
-    }
+    telemetry.not_read.extend(cpu_read.igpu_not_read.entries());
+    telemetry
+        .not_read
+        .extend(cpu_read.limits_not_read.entries());
+    telemetry.not_read.extend(cpu_read.ac_not_read.entries());
+    // Item 558 (BC-3443): a read that failed whole is no graphics use or power limit that was not stored.
+    telemetry.not_read.extend(read_errors(ReadErrors {
+        igpu: cpu_read.errors.igpu.as_ref(),
+        limits: cpu_read.errors.limits.as_ref(),
+        ..ReadErrors::default()
+    }));
     mark("CPU telemetry (D12, D14)");
     let facts = PlatformFacts::builtin();
     let advice = advice::evaluate_with(
@@ -3263,9 +3293,7 @@ pub(crate) fn evaluate_bounded(
             telemetry: &telemetry,
             facts: &facts,
         },
-        cpu_read
-            .as_ref()
-            .map_or(&CpuTelemetry::default(), |c| &c.telemetry),
+        &cpu_read.telemetry,
     );
     mark("day-0 rules");
     let mut out = String::from("Inputs (read-only):\n");
@@ -3410,53 +3438,60 @@ pub(crate) fn evaluate_bounded(
     // Item 530 (BC-977): the samples left out of an input that has no line of its own, in one line (review
     // 530-tests-5: one line each pushed the last of the reply's 16 Inputs lines out).
     let mut not_read_parts: Vec<String> = Vec::new();
-    match &cpu_read {
-        Err(e) => out.push_str(&format!(
-            "  integrated GPU use and Intel power limits ({}, {}): read error ({e})\n",
-            advice::RuleId::D12.title(),
-            advice::RuleId::D14.title()
-        )),
-        Ok(read) => {
-            // Item 530 (BC-977): each line names the samples its reader could not read, left out.
-            let c = &read.telemetry;
-            let several = c.igpu_use.len() > 1;
-            let igpu_unread = read.igpu_not_read.seconds().suffix();
-            for (n, u) in c.igpu_use.iter().enumerate() {
-                let which = if several {
-                    format!(" {}", n.saturating_add(1))
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "  integrated GPU{which} over the last {cpu_days} days: {} s in use{igpu_unread}\n",
-                    u.active_seconds
-                ));
-            }
-            if c.igpu_use.is_empty() {
-                not_read_parts.extend(not_read_part(
-                    &format!("integrated GPU use over the last {cpu_days} days"),
-                    &read.igpu_not_read.seconds(),
-                ));
-            }
-            // N3F-F05: the seconds with a mask read, 0 (no reason) included, as D14's evidence counts them.
-            if let Some(p) = &c.power_limits {
-                out.push_str(&format!(
-                    "  Intel power limits over the last {cpu_days} days (hardware sensors service): {} s with the package registers \
-                     read{}\n",
-                    p.throttle_seconds,
-                    read.limits_not_read.seconds().suffix()
-                ));
-            }
-            not_read_parts.extend(not_read_part(
-                &format!(
-                    "power source over the last {cpu_days} days{}",
-                    c.ac.map_or_else(String::new, |a| format!(
-                        " ({} s on AC power and {} s on battery read)",
-                        a.on_ac_seconds, a.on_battery_seconds
-                    ))
-                ),
-                &read.ac_not_read.seconds(),
+    // Review 558-correctness-1: each reader of the CPU telemetry is optional on its own; one whose read failed is named
+    // in the line of samples not read, with its error, and the others keep their lines.
+    {
+        let read = &cpu_read;
+        // Item 530 (BC-977): each line names the samples its reader could not read, left out.
+        let c = &read.telemetry;
+        let several = c.igpu_use.len() > 1;
+        let igpu_unread = read.igpu_not_read.seconds().suffix();
+        for (n, u) in c.igpu_use.iter().enumerate() {
+            let which = if several {
+                format!(" {}", n.saturating_add(1))
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "  integrated GPU{which} over the last {cpu_days} days: {} s in use{igpu_unread}\n",
+                u.active_seconds
             ));
+        }
+        if c.igpu_use.is_empty() {
+            not_read_parts.extend(not_read_part(
+                &format!("integrated GPU use over the last {cpu_days} days"),
+                &read.igpu_not_read.seconds(),
+            ));
+        }
+        // N3F-F05: the seconds with a mask read, 0 (no reason) included, as D14's evidence counts them.
+        if let Some(p) = &c.power_limits {
+            out.push_str(&format!(
+                "  Intel power limits over the last {cpu_days} days (hardware sensors service): {} s with the package registers \
+                 read{}\n",
+                p.throttle_seconds,
+                read.limits_not_read.seconds().suffix()
+            ));
+        }
+        not_read_parts.extend(not_read_part(
+            &format!(
+                "power source over the last {cpu_days} days{}",
+                c.ac.map_or_else(String::new, |a| format!(
+                    " ({} s on AC power and {} s on battery read)",
+                    a.on_ac_seconds, a.on_battery_seconds
+                ))
+            ),
+            &read.ac_not_read.seconds(),
+        ));
+        for (what, error) in [
+            ("integrated GPU use", &read.errors.igpu),
+            ("Intel power limits", &read.errors.limits),
+            ("power source", &read.errors.ac),
+        ] {
+            if let Some(e) = error {
+                not_read_parts.push(format!(
+                    "{what} over the last {cpu_days} days: read error ({e})"
+                ));
+            }
         }
     }
     not_read_parts.extend(crate::workload_cmd::not_read_parts(&notes));
@@ -3569,10 +3604,7 @@ pub(crate) fn evaluate_bounded(
         facts: &facts,
         history: Some(&history),
         // N3A-F08: X.power compares the measured limits with Intel's figure for the model.
-        power_limits: cpu_read
-            .as_ref()
-            .ok()
-            .and_then(|c| c.telemetry.power_limits.as_ref()),
+        power_limits: cpu_read.telemetry.power_limits.as_ref(),
     });
     mark("workload rules");
     Ok(Evaluation {

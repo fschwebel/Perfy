@@ -2453,19 +2453,70 @@ fn a_read_that_failed_whole_is_named_to_the_rules() {
         }),
         ["disk.fill", "disk.write.bytes"]
     );
+    // Review 558-correctness-1: D12's entry for its own reader, D14's for its own.
     assert_eq!(
         one(ReadErrors {
-            cpu: with,
+            igpu: with,
+            ..ReadErrors::default()
+        }),
+        ["gpu.util.3d"]
+    );
+    assert_eq!(
+        one(ReadErrors {
+            limits: with,
             ..ReadErrors::default()
         }),
         [
-            "gpu.util.3d",
             "cpu.pl1.limit",
             "cpu.pl2.limit",
             "cpu.pl1.time",
             "cpu.throttle"
         ]
     );
+    assert_eq!(
+        one(ReadErrors {
+            log: with,
+            ..ReadErrors::default()
+        }),
+        ["system.log"]
+    );
+}
+
+/// Review 558-tests-1 (BC-3443, BC-3549): each optional read of the evaluation that fails whole (the fault battery's
+/// injected error, `advice_cmd::FAILING_READS`) reaches its rule through `evaluate`: the rule names the error among
+/// its missing inputs and says that the readings could not be read, never that they are not stored or not recorded,
+/// and the Inputs paragraph names the error. Before, only `read_errors` and the rules were tested apart, so deleting
+/// the evaluation's wiring of an error failed no test.
+#[test]
+fn each_optional_read_that_fails_reaches_its_rule_through_the_evaluation() {
+    let store = Store::build_as("points-read-errors", Profile::Intel);
+    // Each read, its rule, and what the rule said of the empty input a read error left before item 558 (D11 and D17,
+    // which need the drives in the inventory: `advice_drive_tests`).
+    let cases = [
+        ("drive_health", RuleId::D16, "are stored"),
+        ("power_state", RuleId::D18, "Energy saver are not recorded"),
+        ("igpu_use", RuleId::D12, "not recorded yet"),
+        ("power_limits", RuleId::D14, "recorded none"),
+        ("system_log", RuleId::D15, "has not been read yet"),
+    ];
+    for (read, rule, never) in cases {
+        crate::advice_cmd::FAILING_READS.set(vec![read]);
+        let e = store.evaluate();
+        crate::advice_cmd::FAILING_READS.set(Vec::new());
+        let item = day0(&e, rule);
+        let error = format!("{read}: injected read error");
+        assert!(
+            item.missing.iter().any(|m| m.contains(&error)),
+            "{read}: {:?}",
+            item.missing
+        );
+        assert!(
+            item.summary.contains("could not be read") && !item.summary.contains(never),
+            "{read}: {}",
+            item.summary
+        );
+        assert!(e.inputs.contains(&error), "{read}: {}", e.inputs);
+    }
 }
 
 /// Item 558: the reads that failed whole and the rules' texts together: with D16's, D18's and D17's entries from the
@@ -2481,7 +2532,9 @@ fn the_rules_say_that_the_readings_of_a_failed_read_could_not_be_read() {
             power: Some(&e),
             free: Some(&e),
             drives: Some(&e),
-            cpu: Some(&e),
+            igpu: Some(&e),
+            limits: Some(&e),
+            log: Some(&e),
         }),
         ..Telemetry::default()
     };

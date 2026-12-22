@@ -137,6 +137,14 @@ struct Finding {
     elsewhere: Option<&'static str>,
 }
 
+/// Review 558-correctness-2: adds the missing input `m` once. A read of the power state that failed whole is the one
+/// entry of the power mode, Energy saver and the power source, which each name it.
+fn push_once(missing: &mut Vec<String>, m: String) {
+    if !missing.contains(&m) {
+        missing.push(m);
+    }
+}
+
 /// D18 over the inventory's plan and the power readings; `items` are the setup checks evaluated before it (D5, D13),
 /// whose steps it does not repeat.
 pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
@@ -198,7 +206,7 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
         .into_iter()
         .filter_map(|(what, n)| n.map(|n| (what, n)))
         .map(|(what, n)| {
-            g.missing.push(n.missing());
+            push_once(&mut g.missing, n.missing());
             what.to_owned()
         })
         .collect();
@@ -241,14 +249,14 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
     }
     match (saver, saver_unread) {
         (Some(_), _) => {}
-        (None, Some(n)) => g.missing.push(n.missing()),
+        (None, Some(n)) => push_once(&mut g.missing, n.missing()),
         (None, None) => g
             .missing
             .push(format!("telemetry power.saver of the last {POWER_HOURS} h")),
     }
     match (mode, mode_unread) {
         (Some(_), _) => {}
-        (None, Some(n)) => g.missing.push(n.missing()),
+        (None, Some(n)) => push_once(&mut g.missing, n.missing()),
         (None, None) => g.missing.push(format!(
             "telemetry power.effective_mode of the last {POWER_HOURS} h with a power mode"
         )),
@@ -395,7 +403,7 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
         None => {
             // Review 530-tests-6: a newest reading of the power source that could not be read is named so.
             match ac_unread {
-                Some(n) => g.missing.push(n.missing()),
+                Some(n) => push_once(&mut g.missing, n.missing()),
                 None => g
                     .missing
                     .push("telemetry power.ac (whether the laptop was plugged in)".to_owned()),

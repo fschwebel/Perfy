@@ -27,7 +27,7 @@ fn log(events: &[(i64, SystemEvent)]) -> SystemLog {
 }
 
 fn d15_of(events: &[(i64, SystemEvent)]) -> Item {
-    d15(Some(&log(events)), now())
+    d15(Some(&log(events)), None, now())
 }
 
 /// Every text the user reads passes the wording check (advisor.md §12.7).
@@ -39,7 +39,7 @@ fn assert_plain(item: &Item) {
 
 #[test]
 fn without_the_system_log_nothing_is_concluded() {
-    let item = d15(None, now());
+    let item = d15(None, None, now());
     assert_eq!(item.state, State::InsufficientEvidence);
     assert_eq!(item.confidence, None);
     assert!(
@@ -48,6 +48,28 @@ fn without_the_system_log_nothing_is_concluded() {
             .any(|m| m.contains("BugCheck 1001") && m.contains("Display 4101")),
         "{:?}",
         item.missing
+    );
+    assert_plain(&item);
+}
+
+/// Review 558-tests-2 (BC-3443): a read of the stored System log that failed whole passes no log; D15 says that the
+/// events could not be read, never that the log has not been read yet (its missing input names the error). Before, it
+/// said "The System log has not been read yet", while the Inputs paragraph named the read error.
+#[test]
+fn a_read_error_of_the_system_log_is_no_log_that_was_not_read_yet() {
+    let failed = NotRead::read_error(SYSTEM_LOG_READ, "", "System log: disk I/O error");
+    let item = d15(None, Some(&failed), now());
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.summary,
+        "The System log events Perfy stored could not be read, so crashes and restarts are not known."
+    );
+    assert_eq!(
+        item.missing,
+        [
+            "System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (could not be read: \
+             System log: disk I/O error)"
+        ]
     );
     assert_plain(&item);
 }
@@ -163,14 +185,14 @@ fn only_d15s_events_of_the_last_30_days_count() {
         (2, SystemEvent::LowVirtualMemory),
     ]);
     l.from = at(NOW - 45 * DAY);
-    let item = d15(Some(&l), now());
+    let item = d15(Some(&l), None, now());
     assert_eq!(item.state, State::Ok);
     assert!(item.evidence.is_empty(), "{:?}", item.evidence);
     let late = SystemLog {
         from: at(NOW - 2 * DAY),
         ..log(&[(5, SystemEvent::StopError)])
     };
-    let item = d15(Some(&late), now());
+    let item = d15(Some(&late), None, now());
     assert_eq!(
         item.state,
         State::Ok,
@@ -199,7 +221,7 @@ fn a_day_at_the_cap_reads_as_at_least() {
             last: at(day + 3_600),
         }],
     };
-    let item = d15(Some(&l), now());
+    let item = d15(Some(&l), None, now());
     assert!(
         item.summary
             .contains("at least 100 graphics driver resets (the last on 2026-11-21)"),
@@ -252,7 +274,7 @@ fn absurd_entries_never_fire() {
             ..good
         },
     ] {
-        let item = d15(Some(&window(vec![bad])), now());
+        let item = d15(Some(&window(vec![bad])), None, now());
         assert_eq!(item.state, State::Ok, "{bad:?}");
         assert!(item.actions.is_empty(), "{bad:?}");
     }
@@ -262,7 +284,7 @@ fn absurd_entries_never_fire() {
         days: vec![good],
     };
     assert_eq!(
-        d15(Some(&backwards), now()).state,
+        d15(Some(&backwards), None, now()).state,
         State::InsufficientEvidence
     );
     let huge = window(vec![LogDay {
@@ -270,7 +292,7 @@ fn absurd_entries_never_fire() {
         capped: true,
         ..good
     }]);
-    let item = d15(Some(&huge), now());
+    let item = d15(Some(&huge), None, now());
     assert_eq!(item.state, State::Advised);
     assert!(
         item.summary.contains("at least 4294967295 stop errors"),

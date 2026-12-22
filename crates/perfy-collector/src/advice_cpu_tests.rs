@@ -375,3 +375,52 @@ fn without_the_series_nothing_is_passed() {
         .telemetry;
     assert_eq!(t, CpuTelemetry::default());
 }
+
+/// Review 558-correctness-1 (BC-3549): the readers of the CPU telemetry are optional each on its own. With the
+/// integrated GPU's read failing, D14's limits are still read and D14 says what it says on the store intact; with the
+/// limits' read failing, D12 says what it says intact. On a PC that stores no limit (no broker series), a failing
+/// integrated GPU read passes D12's entry only, so D14 stays not applicable. Before, the first error failed the three
+/// readers and the entries of both rules were passed.
+#[test]
+fn one_cpu_reader_that_fails_leaves_the_others_what_they_read() {
+    let dir = TestDir::new("advice-cpu-one-fails");
+    let view = Fixture::new(&dir, true)
+        .broker(NOW - 600, 600, [125.0, 253.0, 56.0, 0.0])
+        .view(&dir);
+    let failing = |read: &'static str, rule: RuleId| {
+        crate::advice_cmd::FAILING_READS.set(vec![read]);
+        let i = item(&view, rule);
+        crate::advice_cmd::FAILING_READS.set(Vec::new());
+        i
+    };
+    let d14 = item(&view, RuleId::D14);
+    assert_eq!(failing("igpu_use", RuleId::D14), d14);
+    let d12 = item(&view, RuleId::D12);
+    assert_eq!(failing("power_limits", RuleId::D12), d12);
+    let entries: Vec<SeriesEntry> = view
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .filter(|e| e.source != "pawnio")
+        .collect();
+    crate::advice_cmd::FAILING_READS.set(vec!["igpu_use"]);
+    let read = cpu_telemetry(&view, &entries, None, now()).expect("read");
+    crate::advice_cmd::FAILING_READS.set(Vec::new());
+    assert_eq!(
+        (
+            read.errors.igpu.as_deref(),
+            read.errors.limits.as_deref(),
+            read.telemetry.power_limits
+        ),
+        (Some("igpu_use: injected read error"), None, None)
+    );
+    let metrics: Vec<String> = crate::advice_cmd::read_errors(crate::advice_cmd::ReadErrors {
+        igpu: read.errors.igpu.as_ref(),
+        limits: read.errors.limits.as_ref(),
+        ..crate::advice_cmd::ReadErrors::default()
+    })
+    .into_iter()
+    .map(|n| n.metric)
+    .collect();
+    assert_eq!(metrics, ["gpu.util.3d"]);
+}

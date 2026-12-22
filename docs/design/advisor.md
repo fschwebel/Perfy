@@ -1012,9 +1012,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   they are not checked." instead of "its power-limit register gave no value", and with no reading read in the window
   at all "Readings of the processor's power-limit registers could not be read, so the power limits are not checked."
   instead of "PawnIO ... recorded none" (not applicable). Before, a PL1 of 4095 W in the block not read read as a
-  limit not given, and PL2 within the figure gave "nothing to change". Item 558 (BC-3443): a CPU telemetry read that
-  failed whole is passed as an entry of each of the four series, with no seconds, and gives the same last text
-  (§12.5a); D12 reads such an entry of `gpu.util.3d` as readings of its use that could not be read.
+  limit not given, and PL2 within the figure gave "nothing to change". Item 558 (BC-3443): a read of the power limits
+  that failed whole is passed as an entry of each of the four series, with no seconds, and gives the same last text
+  (§12.5a); D12 reads such an entry of `gpu.util.3d`, passed when the integrated GPU's read failed, as readings of its
+  use that could not be read. Review 558-correctness-1: the readers of the integrated GPU's use, the power limits and
+  the power source are optional each on its own (`advice_cpu::cpu_telemetry`), so a failure of one passes only its own
+  rule's entries and leaves the others what they read; before, any of the three failing failed all of them, and D14
+  said that the power-limit registers could not be read on a PC that stores none.
 - The collector does not pass `power_limits` yet (the broker series are planned, track B).
 
 ### D15 Crashes and restarts
@@ -1042,7 +1046,10 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
     none.
 - States: insufficient evidence without the System log or with a window that runs backwards ("The System log has not
   been read yet, so crashes and restarts are not known."; missing input "System log: BugCheck 1001, WHEA-Logger 18,
-  Kernel-Power 41 and Display 4101 events (not read yet)"). Information (ok, Info, confidence high "read from the
+  Kernel-Power 41 and Display 4101 events (not read yet)"). Review 558-tests-2 (BC-3443): when the read of the stored
+  System log failed whole (an entry of `Telemetry::not_read` with the metric `system.log`), "The System log events
+  Perfy stored could not be read, so crashes and restarts are not known.", the missing input ending "(could not be
+  read: <error>)"; before, the log read "not read yet" while the Inputs paragraph named the read error. Information (ok, Info, confidence high "read from the
   Windows System log") with no event ("The System log records no stop error, fatal hardware error, unexpected restart
   or graphics driver reset from 2026-10-23 to 2026-11-22."). Advised (Warning, free) with a stop error or a fatal
   hardware error: the steps of the hardware page first (overclock off, cooling, memory test), then those of the stop
@@ -1257,7 +1264,7 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   read)" on a laptop; the block is the missing input. Before, such a reading read as no recent reading, or an older
   one was taken for the newest. Item 558 (BC-3443): a read of the power state that failed whole is named the same way
   (`Telemetry::not_read`, metric `power.state`, no seconds), in each of the three paths, with the error as the missing
-  input; §12.5a.
+  input, named once however many of the three settings it leaves unread (review 558-correctness-2); §12.5a.
 
 ### D19 Wired network speed
 
@@ -3290,19 +3297,23 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   `health_tests` and `wired_link_tests`). The quarantined blocks above are read the same way by these readers (item
   529).
 - Reads that fail whole (item 558, BC-3443): an optional read of D11's fill levels and long writes (`advice_drive`),
-  D12's and D14's CPU telemetry (`advice_cpu`), D16's drive health, D17's free space and D18's power state that ends
-  in a read error passes the rules an empty input and names the error in the Inputs paragraph ("read error (...)").
+  D12's and D14's CPU telemetry (`advice_cpu`), D15's System log, D16's drive health, D17's free space and D18's power
+  state that ends in a read error passes the rules an empty input and names the error in the Inputs paragraph ("read
+  error (...)"; review 558-correctness-1: a reader of the CPU telemetry that fails is named in the line of samples not
+  read).
   The collector now passes the rules an entry of `Telemetry::not_read` for it as well
   (`advice_cmd::read_errors`, `NotRead::read_error`: no seconds, no entity, the error as its cause; D19's links did
   from item 530 on, `links_read_error`; a drive whose own history read failed gets an entry with its model,
   `DriveRead::error_entries`), with the metric `disk.health` (D16), `power.state` (D18), `disk.free` (D17),
-  `disk.fill` and `disk.write.bytes` (D11), `gpu.util.3d` (D12) and D14's four series. The rules then say that the
+  `disk.fill` and `disk.write.bytes` (D11), `gpu.util.3d` (D12), D14's four series and `system.log` (D15; review
+  558-tests-2). The readers of the CPU telemetry fail each on its own: D12's entry is passed when the integrated GPU's
+  read failed, D14's when the power limits' read failed (review 558-correctness-1). The rules then say that the
   readings could not be read, never that they are not stored, not recorded or that no recent reading exists: D16 "The
   drive health readings of the last 30 days could not be read, so the drives are not judged."; D18 as for a newest
-  reading that could not be read (below); D11 and D17 as for readings that could not be read, with "(the read of the
+  reading that could not be read (§3 D18); D11 and D17 as for readings that could not be read, with "(the read of the
   stored data failed)" in place of "(the stored data is damaged)"; D12 "some readings of their use could not be read";
-  D14 "Readings of the processor's power-limit registers could not be read". D13's text for a power source not known
-  stays as it was. Before, D16 said "No drive health readings of the last 30 days are stored.", D18 "The power plan,
+  D14 "Readings of the processor's power-limit registers could not be read"; D15 "The System log events Perfy stored
+  could not be read". D13's text for a power source not known stays as it was. Before, D16 said "No drive health readings of the last 30 days are stored.", D18 "The power plan,
   the power mode and Energy saver are not recorded.", D17 "was not recorded in the last 24 hours", D12 "their use is
   not recorded yet" and D14 "PawnIO ... recorded none, so this check is skipped" (not applicable). Tests:
   `a_read_error_of_the_drive_health_is_no_reading_that_is_not_stored` (`health_tests`),
@@ -3312,7 +3323,12 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   `d12_and_d14_say_a_failed_read_could_not_be_read_not_that_nothing_is_recorded` (`cpu_rules_tests`),
   `a_read_that_failed_whole_is_named_to_the_rules` and
   `the_rules_say_that_the_readings_of_a_failed_read_could_not_be_read` (`advice_points_tests`),
-  `a_store_error_on_one_drive_leaves_the_other_drives_their_days` (`advice_drive_tests`).
+  `a_store_error_on_one_drive_leaves_the_other_drives_their_days` (`advice_drive_tests`). Review 558-tests-1: the
+  evaluation's wiring is tested through `evaluate`, each optional read failing in turn under the fault battery
+  (`advice_cmd::injected`, test builds only): `each_optional_read_that_fails_reaches_its_rule_through_the_evaluation`
+  (D12, D14, D15, D16, D18), `d11_and_d17_read_errors_reach_their_rules_through_the_evaluation` and
+  `one_cpu_reader_that_fails_leaves_the_others_what_they_read`; `a_read_error_of_the_system_log_is_no_log_that_was_not_read_yet`
+  (`crashes_tests`).
 - The readers of envelopes (item 557, 2026-12-22, BC-977, BC-3443): `StoreView::query_series` returns the data of a
   stored row it could not decode as a gap and names the row in `QueryResult::corrupt` (a rollup row, whose span is its
   UTC day, or a sealed block read for a day without a rollup). Each reader takes those spans as not read

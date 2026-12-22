@@ -334,6 +334,19 @@ fn a_read_error_of_the_power_state_is_no_reading_that_is_not_recorded() {
         )],
         ..t
     };
+    // Review 558-correctness-2: the one entry of the failed read is one missing input, whichever settings it leaves
+    // unread (before: once per setting).
+    let once = |item: &Item| {
+        assert_eq!(
+            item.missing
+                .iter()
+                .filter(|m| m.starts_with("telemetry power.state"))
+                .count(),
+            1,
+            "{:?}",
+            item.missing
+        );
+    };
     // Nothing read, the plan not recorded.
     let item = eval(&snap(&[]), &failed(Telemetry::default()));
     assert_eq!(item.state, State::InsufficientEvidence);
@@ -349,9 +362,11 @@ fn a_read_error_of_the_power_state_is_no_reading_that_is_not_recorded() {
         "{:?}",
         item.missing
     );
+    once(&item);
     plain(&item);
     // The plan read, no power reading.
     let item = eval(&desktop("Balanced"), &failed(Telemetry::default()));
+    once(&item);
     assert_eq!(item.state, State::Ok, "{}", item.summary);
     assert!(
         item.summary.ends_with(
@@ -364,6 +379,9 @@ fn a_read_error_of_the_power_state_is_no_reading_that_is_not_recorded() {
     // A laptop whose power source could not be read.
     let laptop = snap(&[("power.plan", "Power saver"), ("system.chassis", "laptop")]);
     let item = eval(&laptop, &failed(power(1.0, 0.0, None)));
+    once(&item);
+    // A laptop with nothing read: the mode, Energy saver and the power source name the one failed read once.
+    once(&eval(&laptop, &failed(Telemetry::default())));
     assert_eq!(item.state, State::InsufficientEvidence);
     assert!(
         item.summary

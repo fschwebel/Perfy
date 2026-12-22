@@ -973,3 +973,41 @@ fn d11_takes_write_rollups_that_do_not_decode_as_not_read() {
         d11.missing
     );
 }
+
+/// Review 558-tests-1 (BC-3443, BC-3549): D11's and D17's optional reads that fail whole (the fault battery's injected
+/// error, `advice_cmd::FAILING_READS`) reach their rules through `evaluate`: each rule names the error among its
+/// missing inputs and says that the readings could not be read ("the read of the stored data failed"), never that no fill level is
+/// stored or that the free space was not recorded; the Inputs paragraph names the error.
+#[test]
+fn d11_and_d17_read_errors_reach_their_rules_through_the_evaluation() {
+    let dir = TestDir::new("advice-drive-read-errors");
+    let (db, now) = rolled_up(&dir);
+    for (read, rule, never) in [
+        ("drive_writes", RuleId::D11, "is stored"),
+        (
+            "drive_free",
+            RuleId::D17,
+            "not recorded in the last 24 hours",
+        ),
+    ] {
+        crate::advice_cmd::FAILING_READS.set(vec![read]);
+        let view = StoreView::open(&db).expect("view");
+        let e = crate::advice_cmd::evaluate(&view, now).expect("evaluate");
+        crate::advice_cmd::FAILING_READS.set(Vec::new());
+        let item = e.day0.item(rule, Check::DayZero).expect("item");
+        let error = format!("{read}: injected read error");
+        assert!(
+            item.missing.iter().any(|m| m.contains(&error)),
+            "{read}: {:?}",
+            item.missing
+        );
+        assert!(
+            item.summary
+                .contains("(the read of the stored data failed)")
+                && !item.summary.contains(never),
+            "{read}: {}",
+            item.summary
+        );
+        assert!(e.inputs.contains(&error), "{read}: {}", e.inputs);
+    }
+}

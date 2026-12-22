@@ -726,7 +726,13 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         cpu_rules::d12(inv, inputs.telemetry, &cpu.igpu_use),
         cpu_rules::d13(inv, inputs.telemetry, cpu.ac.as_ref()),
         cpu_rules::d14(inv, inputs.telemetry, cpu.power_limits.as_ref()),
-        crashes::d15(inputs.telemetry.system_log.as_ref(), inputs.now),
+        crashes::d15(
+            inputs.telemetry.system_log.as_ref(),
+            inputs
+                .telemetry
+                .not_read_of(&[crashes::SYSTEM_LOG_READ], None),
+            inputs.now,
+        ),
     ];
     // Item 410: D17 and D18 read the setup checks above whose steps they do not repeat (D11; D5 and D13).
     let checks = [

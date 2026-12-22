@@ -20,7 +20,7 @@
 //! cannot be a reading (no event, times outside their day) are left out ([`super::inputs::LogDay::usable`]).
 
 use super::date::Date;
-use super::inputs::{SystemEvent, SystemLog, Tally};
+use super::inputs::{NotRead, SystemEvent, SystemLog, Tally};
 use super::lookback::SYSTEM_LOG_DAYS;
 use super::{Check, Evidence, Item, RuleId, Severity, Source, State};
 use crate::label::ConfidenceClass;
@@ -71,9 +71,24 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
-/// D15 over the System log `log` at `now` (module documentation).
-pub fn d15(log: Option<&SystemLog>, now: Timestamp) -> Item {
+/// Review 558-tests-2 (BC-3443): the metric of the [`NotRead`] entry of a read of the stored System log that failed
+/// whole.
+pub const SYSTEM_LOG_READ: &str = "system.log";
+
+/// D15 over the System log `log` at `now` (module documentation). `unread`: the read of the stored System log failed
+/// whole ([`SYSTEM_LOG_READ`]): the events are not known, and D15 says that they could not be read, never that the log
+/// has not been read yet.
+pub fn d15(log: Option<&SystemLog>, unread: Option<&NotRead>, now: Timestamp) -> Item {
     let mut item = Item::new(RuleId::D15, Check::DayZero, State::InsufficientEvidence, "");
+    if let (None, Some(n)) = (log, unread) {
+        item.missing.push(format!(
+            "System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (could not be read: {})",
+            n.cause
+        ));
+        item.summary = "The System log events Perfy stored could not be read, so crashes and restarts are not known."
+            .to_owned();
+        return item;
+    }
     let Some(log) = log.filter(|l| l.usable()) else {
         item.missing.push(
             "System log: BugCheck 1001, WHEA-Logger 18, Kernel-Power 41 and Display 4101 events (not read yet)"
