@@ -935,15 +935,23 @@ before it runs as a service (AGENTS.md §6).
     a newer sample is due) the series has no value and none held from an older sample, and its source is not named
     missing. For a series that can change the labels, the relabel leaves such a second out and keeps its label, and
     Explain reads it from the series that decode with the same lines as above; every group above 1.4 s seals daily
-    blocks, so one such block keeps about a day of labels, as one chunk of a compacted day of the analysed group does
-    (test `the_seconds_that_use_an_undecodable_slow_block_keep_their_labels`: a 10 s `cpu.ppt.limit` series, 230 of
-    240 s kept). A series no label depends on is read without and relabelled, and Explain names it with the
-    "measurements not read" line (BC-3404, tests
-    `an_undecodable_slow_block_of_a_series_no_label_depends_on_is_relabelled`,
+    blocks, so one such block can keep up to a day of labels (the stored seconds that use its samples), as one chunk of
+    a compacted day of the analysed group does (test `the_seconds_that_use_an_undecodable_slow_block_keep_their_labels`:
+    a 10 s `cpu.ppt.limit` series over a 240 s run, whose 230 s after its first sample keep their labels). A series no
+    label depends on is read without and relabelled, and Explain names it with the "measurements not read" line
+    (BC-3404, tests `an_undecodable_slow_block_of_a_series_no_label_depends_on_is_relabelled`,
     `explain_names_an_undecodable_slow_block_of_a_series_no_label_depends_on`). The block's ticks come from the group's
     ticks row; when that row does not decode or was moved, every time of the group's tick grid in the block counts as
-    one. Before, such a block read as the series missing for those seconds: the relabel rewrote their labels without
-    it, and Explain named its source missing where the store holds samples it could not read.
+    one (`recompute::grid_ticks`, test `the_tick_grid_of_a_block_lies_within_its_range`; the relabel of a moved chunk,
+    of a ticks row in place and of a moved one:
+    `the_seconds_that_use_a_moved_or_unplaced_slow_block_keep_their_labels`).
+    The stream keeps such a block until three periods after its end, as its last sample is used that long, and its
+    first slice reads the rows moved to quarantine over the three periods before it: the seconds left out are the same
+    whether the range is read whole or in slices (tests
+    `the_seconds_that_use_an_undecodable_slow_block_are_the_same_read_whole_or_in_slices`, across midnight in 25 s
+    slices, and `a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it`). Before, such a block read as the
+    series missing for those seconds: the relabel rewrote their labels without it, and Explain named its source missing
+    where the store holds samples it could not read.
   - A raw row moved to quarantine is such a block (item 528's second part, BC-977): the recompute (the relabel's
     replay and Explain) takes a quarantined chunk of a series it reads, and a quarantined ticks row of a group it
     reads, exactly as the same row that does not decode in place: a chunk of a series that can change the labels
@@ -959,10 +967,11 @@ before it runs as a service (AGENTS.md §6).
     cut at the end of the block's UTC day, past which no block reaches (`quarantine::raw_rows_of_groups`: a damaged end
     far in the future made every later second unknown, so the relabel kept every later label). The slower groups' rows
     moved to quarantine are read in a third read of their own under the same bound, over the slice and, for its first
-    slice, the three periods before it (item 571). A tick of a moved chunk at which the store holds a sample again is
-    read (528-correctness-1): a moved `label.version` chunk makes its block pending, and the relabel writes each label
-    series of the block again, so the moved row no longer stands for those seconds; the seconds the relabel kept hold
-    no sample and stay unread. The daily job's
+    slice, the three periods before it (item 571; test
+    `explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound`). A tick of a moved chunk at which the
+    store holds a sample again is read (528-correctness-1): a moved `label.version` chunk makes its block pending, and
+    the relabel writes each label series of the block again, so the moved row no longer stands for those seconds; the
+    seconds the relabel kept hold no sample and stay unread. The daily job's
     rollup and compaction steps move such a chunk to quarantine, and its compaction makes the kept label block
     pending again; until item 528's second part the next pass rewrote the seconds the first one kept (measured on
     2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s;

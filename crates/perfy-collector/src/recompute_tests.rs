@@ -865,3 +865,143 @@ fn the_seconds_of_a_block_whose_samples_do_not_decode_are_left_out_once_per_bloc
         )
     );
 }
+
+/// 571-tests-1: the grid of a slower group's block whose ticks are unknown starts at the first multiple of the period
+/// at or after the range's start and ends before its end, empty for an empty range or a period of 0 or less, and
+/// never before the range at the ends of the time scale (rounded up through a saturating sum, a start within a
+/// period of `i64::MAX` gave a tick before it).
+#[test]
+fn the_tick_grid_of_a_block_lies_within_its_range() {
+    const MAX: i64 = i64::MAX;
+    let cases = [
+        grid_ticks(10, 0, 30),
+        grid_ticks(10, 5, 35),
+        grid_ticks(10, 0, 31),
+        grid_ticks(10, -25, 0),
+        grid_ticks(10, 30, 30),
+        grid_ticks(10, 40, 30),
+        grid_ticks(0, 0, 30),
+        grid_ticks(-10, 0, 30),
+        grid_ticks(10, MAX - 5, MAX),
+        grid_ticks(10, i64::MIN, i64::MIN + 20),
+    ];
+    assert_eq!(
+        cases,
+        [
+            vec![0, 10, 20],
+            vec![10, 20, 30],
+            vec![0, 10, 20, 30],
+            vec![-20, -10],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![i64::MIN + 8, i64::MIN + 18],
+        ]
+    );
+}
+
+/// The live store of the compile scenario moved 120 s back, across midnight (from 23:58:00 to 00:01:59), with a 10 s
+/// `cpu.ppt.limit` series of the Ryzen Master SDK (its 1 s series left out), whose block of the day before, up to
+/// midnight, does not decode, and is then moved to quarantine when `moved`; returns its harness (the store is its
+/// `perfy.db`) and the scenario's first second and end.
+fn slow_across_midnight(name: &str, moved: bool) -> (Harness, Timestamp, Timestamp) {
+    use crate::relabel::tests::{compile_with_dpc, move_spoiled, slow_live_of, spoil_chunks};
+    let inputs: Vec<SecondInput> = compile_with_dpc()
+        .into_iter()
+        .map(|mut i| {
+            i.t = Timestamp::from_micros(i.t.micros() - 120 * 1_000_000);
+            i
+        })
+        .collect();
+    let (first, last) = (inputs[0].t, inputs[inputs.len() - 1].t);
+    let h = slow_live_of(
+        name,
+        &["rmsdk"],
+        ("cpu.ppt.limit", "rmsdk", EntityKey::cpu_package(0)),
+        142.0,
+        &inputs,
+    );
+    let db = h.dir.join("perfy.db");
+    let day_before = Timestamp::from_secs(T0 - 86_400);
+    assert_eq!(spoil_chunks(&db, "cpu.ppt.limit", day_before), 1);
+    if moved {
+        assert_eq!(move_spoiled(&db, day_before), 1);
+    }
+    (h, first, Timestamp::from_micros(last.micros() + 1_000_000))
+}
+
+/// The records of the seconds an [`InputStream`] over `[from, to)` of `db` left out, read in slices of `slice_s`
+/// seconds from `from`.
+fn left_out_in_slices(
+    db: &std::path::Path,
+    from: Timestamp,
+    to: Timestamp,
+    slice_s: i64,
+) -> Vec<NotRead> {
+    let view = StoreView::open(db).expect("view");
+    let (mut stream, _) =
+        InputStream::open(&view, from, to, to, References::Ignore).expect("stream");
+    let mut at = from;
+    while at < to {
+        let next = Timestamp::from_micros(at.micros() + slice_s * 1_000_000).min(to);
+        stream.next(&view, next).expect("inputs");
+        at = next;
+    }
+    stream.not_read
+}
+
+/// Item 571 (571-tests-1, BC-3454): the seconds that use the samples of a slower group's block that does not decode are
+/// the same whether the stream reads its range whole or in slices whose boundaries fall between a sample's tick and the
+/// seconds that use it. The 10 s series' day block up to midnight does not decode: its last sample, of 23:59:50, is
+/// used up to 00:00:09, after which the sample of midnight, which decodes, is the newest; the 120 s from 23:58:10 to
+/// 00:00:09 are left out. Read in 25 s slices, a slice starts at 00:00:05, after the block's end: the stream keeps the
+/// block until three periods after its end, so 00:00:05 to 00:00:09 are left out as in the whole read; dropped at its
+/// end, they were read without the series.
+#[test]
+fn the_seconds_that_use_an_undecodable_slow_block_are_the_same_read_whole_or_in_slices() {
+    let (h, first, to) = slow_across_midnight("recompute-slow-slices", false);
+    let db = h.dir.join("perfy.db");
+    let whole = left_out_in_slices(&db, first, to, 3600);
+    let sliced = left_out_in_slices(&db, first, to, 25);
+    let spans: Vec<(Timestamp, Timestamp, u64)> =
+        whole.iter().map(|n| (n.first, n.last, n.seconds)).collect();
+    assert_eq!(
+        (&sliced, spans),
+        (
+            &whole,
+            vec![(
+                Timestamp::from_secs(T0 - 110),
+                Timestamp::from_secs(T0 + 9),
+                120
+            )]
+        )
+    );
+}
+
+/// Item 571 (571-tests-1, BC-3454): a stream's first slice reads the slower groups' rows moved to quarantine over the
+/// three periods before it, whose samples its seconds use, as it reads their stored rows. The store of
+/// [`the_seconds_that_use_an_undecodable_slow_block_are_the_same_read_whole_or_in_slices`] read from 00:00:05, after
+/// the end of the block that does not decode, in place and moved: both leave out 00:00:05 to 00:00:09, which use its
+/// last sample. Without the look-back the moved block, which ends before the range, was not read, and those seconds
+/// were read without the series.
+#[test]
+fn a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it() {
+    let from = Timestamp::from_secs(T0 + 5);
+    let left_out = |name: &str, moved: bool| {
+        let (h, _, to) = slow_across_midnight(name, moved);
+        left_out_in_slices(&h.dir.join("perfy.db"), from, to, 3600)
+            .iter()
+            .map(|n| (n.first, n.last, n.seconds))
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![(from, Timestamp::from_secs(T0 + 9), 5)];
+    assert_eq!(
+        (
+            left_out("recompute-slow-look-back-in-place", false),
+            left_out("recompute-slow-look-back-moved", true)
+        ),
+        (expected.clone(), expected)
+    );
+}

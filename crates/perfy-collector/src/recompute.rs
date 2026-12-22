@@ -821,16 +821,23 @@ impl SlowUnread {
 
 /// The ticks (µs) of the grid of `period` (µs) within `[from, to)`: those of a slower group's block whose ticks are
 /// unknown (its ticks row does not decode), each a time at which a sample may be stored. At most
-/// `(to - from) / period + 1`.
+/// `(to - from) / period + 1`. The first is the first multiple of `period` at or after `from` (571-tests-1: rounded up
+/// through a saturating sum, a `from` within a period of `i64::MAX` gave a tick before it).
 fn grid_ticks(period: i64, from: i64, to: i64) -> Vec<i64> {
     let mut out = Vec::new();
     if period <= 0 {
         return out;
     }
-    let mut t = from
-        .saturating_add(period.saturating_sub(1))
-        .div_euclid(period)
-        .saturating_mul(period);
+    // `rem_euclid` lies in [0, period), so `period - offset` lies in (0, period].
+    let offset = from.rem_euclid(period);
+    let first = if offset == 0 {
+        Some(from)
+    } else {
+        from.checked_add(period - offset)
+    };
+    let Some(mut t) = first else {
+        return out;
+    };
     while t < to {
         out.push(t);
         let Some(next) = t.checked_add(period) else {

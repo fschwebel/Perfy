@@ -798,6 +798,55 @@ fn explain_refuses_a_range_with_more_quarantined_rows_than_its_bound() {
     );
 }
 
+/// Item 571 (571-tests-1, BC-3454): the slower groups' rows moved to quarantine are read under the same bound, in a
+/// read of their own. The store of [`explain_reads_a_second_of_an_undecodable_slow_block_from_the_series_that_decode`]
+/// with rows of its 10 s group's day block, of series no store holds: Explain of 150 s fails with 8193 of them, and
+/// explains with 8192. The analysed and label groups' read does not meet these rows.
+#[test]
+fn explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound() {
+    use crate::relabel::tests::{SLOW_GROUP, slow_live};
+    let h = slow_live(
+        "timeline-explain-slow-quarantine-bound",
+        &["rmsdk", "pawnio"],
+        ("cpu.ppt.limit", "rmsdk", EntityKey::cpu_package(0)),
+        142.0,
+    );
+    let db = h.dir.join("perfy.db");
+    let insert = |count: usize| {
+        let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+        conn.execute("DELETE FROM quarantine", []).expect("empty");
+        conn.execute(
+            "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?1) \
+             INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+             SELECT ?2, 'raw_chunk', k, 'spoiled', x'', ?3, 1000000 + k, ?4 FROM n",
+            (
+                i64::try_from(count).expect("count"),
+                at(0).micros(),
+                i64::from(SLOW_GROUP.0),
+                at(86_400).micros(),
+            ),
+        )
+        .expect("insert");
+    };
+    let explain = || {
+        let view = StoreView::open(&db).expect("view");
+        render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+    };
+    insert(recompute::MAX_QUARANTINED_READ + 1);
+    let over = explain();
+    insert(recompute::MAX_QUARANTINED_READ);
+    let at_bound = explain();
+    assert_eq!(
+        (
+            over.as_ref()
+                .map_err(|e| e.contains("more than 8192 rows moved to quarantine meet")),
+            at_bound.as_ref().map(|t| t.contains("\nstate "))
+        ),
+        (Err(true), Ok(true)),
+        "{over:?}"
+    );
+}
+
 /// Item 528 (BC-977, BC-3421): the seconds whose samples of a series do not decode keep their other readings. As in
 /// [`explain_counts_the_readings_of_the_seconds_it_did_not_read`], the IntelMSR reads gave values up to 200 s before
 /// the 00:00 block's end and errors after, here with the block's `cpu.busy` chunks undecodable: Explain counts the

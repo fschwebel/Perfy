@@ -1798,13 +1798,23 @@ pub(crate) const SLOW_GROUP: GroupId = GroupId(3);
 pub(crate) fn slow_live(
     name: &str,
     without: &[&str],
-    (metric, source, entity): (&str, &str, EntityKey),
+    series: (&str, &str, EntityKey),
     value: f64,
 ) -> Harness {
+    slow_live_of(name, without, series, value, &compile_with_dpc())
+}
+
+/// [`slow_live`] of `inputs` in place of [`compile_with_dpc`].
+pub(crate) fn slow_live_of(
+    name: &str,
+    without: &[&str],
+    (metric, source, entity): (&str, &str, EntityKey),
+    value: f64,
+    inputs: &[SecondInput],
+) -> Harness {
     use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
-    let inputs = compile_with_dpc();
     let (first, last) = (inputs[0].t, inputs[inputs.len() - 1].t);
-    sealed_live(Harness::without(name, without), &inputs, false, |w, _| {
+    sealed_live(Harness::without(name, without), inputs, false, |w, _| {
         w.register_group(SLOW_GROUP, "10s", 10 * SECOND_US)
             .expect("group");
         let desc = perfy_model::metrics::desc(metric, entity, source).expect("desc");
@@ -1862,6 +1872,56 @@ fn the_seconds_that_use_an_undecodable_slow_block_keep_their_labels() {
         (stats.relabelled, stats.kept, kept_equal),
         (10, 230, 230),
         "the seconds from T0 + 10 s keep their labels of version 4"
+    );
+}
+
+/// Item 571 (571-tests-1, BC-3454, BC-977): the case of
+/// [`the_seconds_that_use_an_undecodable_slow_block_keep_their_labels`] with the `cpu.ppt.limit` chunk moved to
+/// quarantine, with the slower group's ticks row of the day spoiled in its place, and with that ticks row moved: each
+/// keeps the labels of the same 230 s and relabels the first 10. A ticks row that does not decode or was moved leaves
+/// the block's ticks unknown, so every time of the group's 10 s grid in the block counts as an unread sample
+/// (`recompute::grid_ticks`); the series' samples lie on that grid. Without the slower groups' quarantine read the moved
+/// rows read as the series missing (240 s relabelled), and a grid one second off the samples' ticks gives other counts.
+#[test]
+fn the_seconds_that_use_a_moved_or_unplaced_slow_block_keep_their_labels() {
+    let inputs = compile_with_dpc();
+    let h = slow_live(
+        "relabel-slow-moved",
+        &["rmsdk"],
+        ("cpu.ppt.limit", "rmsdk", EntityKey::cpu_package(0)),
+        142.0,
+    );
+    let (from, to) = span(&inputs);
+    let relabel = |name: &str, ticks: bool, moved: bool| {
+        let dir = TestDir::new(name);
+        let db = copy(&h.dir.join("perfy.db"), &dir);
+        age(&db);
+        if ticks {
+            spoil_ticks(&db, SLOW_GROUP, at(0));
+        } else {
+            assert_eq!(spoil_chunks(&db, "cpu.ppt.limit", at(0)), 1);
+        }
+        if moved {
+            assert!(move_spoiled(&db, at(0)) > 0, "rows moved");
+        }
+        let aged = labels(&db, from, to);
+        let stats = relabel_one(&db, at(0));
+        let after = labels(&db, from, to);
+        let kept_equal = aged
+            .iter()
+            .zip(&after)
+            .skip(10)
+            .filter(|(a, b)| a == b)
+            .count();
+        (stats.relabelled, stats.kept, kept_equal)
+    };
+    assert_eq!(
+        (
+            relabel("relabel-slow-chunk-moved", false, true),
+            relabel("relabel-slow-ticks-unread", true, false),
+            relabel("relabel-slow-ticks-moved", true, true),
+        ),
+        ((10, 230, 230), (10, 230, 230), (10, 230, 230))
     );
 }
 
