@@ -123,6 +123,10 @@ mod tests {
     use perfy_store::writer::StagePolicy;
     use perfy_testkit::TestDir;
 
+    /// How long a test waits for the real writer thread to answer a barrier: far above the service's
+    /// [`STATUS_TIMEOUT`], which bounds a stalled thread, so that a loaded PC cannot exceed it.
+    const TEST_STATUS_WAIT: Duration = Duration::from_secs(30);
+
     /// 2026-10-05T01:00:00Z: the daily job of 2026-10-05 is due.
     fn after_midnight() -> Timestamp {
         Timestamp::from_secs(1_791_162_000)
@@ -183,7 +187,7 @@ mod tests {
         )
         .expect("spawn");
         store.sender().send(frame(id, today)).expect("send");
-        let status = store.status(STATUS_TIMEOUT).expect("status");
+        let status = store.status(TEST_STATUS_WAIT).expect("status");
         assert_eq!(status.blocks_sealed, 1, "{status:?}");
         assert_eq!(
             status.daily_done.map(format::utc_date).as_deref(),

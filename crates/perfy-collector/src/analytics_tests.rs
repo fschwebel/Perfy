@@ -1351,13 +1351,58 @@ fn a_named_end_waits_for_room_in_the_classifiers_queue() {
 }
 
 /// Holds recording at second `at` through the collector's sink, as the runtime's supervisor does at a `Hold` once the
-/// frames before it are in the sink: the `Held` record, then the flush.
+/// frames before it are in the sink: the `Held` record, then the flush, which the service bounds by 1.2 s
+/// (`runtime::SUSPEND_FLUSH_TIMEOUT`, for the runtime's acknowledgement window) and which these tests wait out
+/// ([`flush_until_answered`]): they test the labels the hold stores, not that bound (BC-3653).
 fn hold(h: &mut Harness, at: i64) {
     use perfy_collect::runtime::{FrameSink, HoldRecord};
     h.sink.hold(&HoldRecord::Held {
         at: Timestamp::from_secs(T0 + at),
     });
-    h.sink.flush().expect("flush");
+    flush_until_answered(|| h.sink.flush()).expect("flush");
+}
+
+/// How long a test keeps asking a real writer thread to commit before it gives up.
+const FLUSH_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Calls `flush` (the sink's, which waits at most the service's own bound for the writer) again each time the writer
+/// thread did not answer within that bound, up to [`FLUSH_DEADLINE`]; any other error ends it. A loaded PC can
+/// delay the real writer past the service's 1.2 s, as it delays any thread (item 588).
+fn flush_until_answered(
+    mut flush: impl FnMut() -> Result<(), perfy_collect::register::SinkError>,
+) -> Result<(), perfy_collect::register::SinkError> {
+    let deadline = std::time::Instant::now() + FLUSH_DEADLINE;
+    loop {
+        match flush() {
+            Err(e)
+                if e.0.contains("did not answer in time")
+                    && std::time::Instant::now() < deadline => {}
+            done => return done,
+        }
+    }
+}
+
+/// Item 588 (BC-3653): a flush that the writer thread did not answer in time is asked again; any other error, and a
+/// flush that succeeds, end the wait at once.
+#[test]
+fn a_flush_the_writer_did_not_answer_in_time_is_asked_again_and_another_error_is_not() {
+    use perfy_collect::register::SinkError;
+    let late = || SinkError("the writer thread did not answer in time".to_owned());
+    let mut calls = 0;
+    let slow = flush_until_answered(|| {
+        calls += 1;
+        if calls < 3 { Err(late()) } else { Ok(()) }
+    });
+    let mut refused_calls = 0;
+    let refused = flush_until_answered(|| {
+        refused_calls += 1;
+        Err(SinkError("the writer thread has stopped".to_owned()))
+    });
+    assert_eq!(
+        (slow, calls, refused.is_err(), refused_calls),
+        (Ok(()), 3, true, 1),
+        "asked again until answered, and a refusal is returned at the first call"
+    );
 }
 
 /// Ends the hold of second `held_at` at second `at` through the collector's sink, as the supervisor does at a

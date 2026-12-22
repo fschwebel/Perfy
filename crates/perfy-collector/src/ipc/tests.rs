@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::runtime::Sink;
-use crate::store_thread::{self, STATUS_TIMEOUT};
+use crate::store_thread;
 use perfy_collect::runtime::FrameSink;
 use perfy_ipc::client::{Client, ClientError, ServerCheck};
 use perfy_ipc::name::test_name;
@@ -21,6 +21,9 @@ use perfy_testkit::TestDir;
 use perfy_wire::ui::{ClientKind, ErrorCode, Push, Reply, Request, SeriesSelection, ServerMessage};
 
 const WAIT: Duration = Duration::from_secs(5);
+/// How long a test waits for the real writer thread to answer a barrier: far above the service's
+/// `store_thread::STATUS_TIMEOUT`, which bounds a stalled thread, so that a loaded PC cannot exceed it.
+const STORE_BARRIER_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) fn start(limits: Limits, ring: LiveRing, db: PathBuf) -> (IpcServer, String) {
     let name = test_name();
@@ -334,7 +337,7 @@ fn the_ring_and_the_store_meet_without_hole_or_duplicate() {
         sink.frame(f).expect("frame");
     }
     // The writer thread has applied every frame once a status request comes back.
-    store.status(STATUS_TIMEOUT).expect("status");
+    store.status(STORE_BARRIER_WAIT).expect("status");
     // A client: the ring from its oldest frame, the store before that frame's tick.
     let live = ring.read_from(ring.oldest(), usize::MAX);
     assert_eq!(live.dropped, 0);
