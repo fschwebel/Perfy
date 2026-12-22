@@ -1,5 +1,6 @@
-//! Tests of the read turns between the Advice evaluation and the relabel: each waits for the other, the Advice
-//! wait is bounded, a stop ends a waiting relabel, and under contention the two never hold their turns together.
+//! Tests of the read turns between the Advice evaluation, the Explains and the relabel: each waits for the others, the
+//! Advice wait is bounded, an Explain does not read past its deadline, a stop ends a waiting relabel, and under
+//! contention no two of them hold their turns together.
 
 use super::*;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ fn each_waits_for_the_other_to_end() {
             waited
         })
     };
-    while !turns.advice_waits() {
+    while !turns.evaluation_waits() {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(Duration::from_millis(200));
@@ -149,4 +150,171 @@ fn blocks_parked_while_an_evaluation_runs_are_freed_at_once() {
     turns.park(Some(DecodedBlocks::new(1 << 20)));
     drop(turn);
     assert!(turns.unpark().is_none());
+}
+
+/// Item 572: an Explain that asks while an Advice evaluation reads waits until the evaluation ends, and an evaluation
+/// that asks while an Explain reads waits until the Explain ends; neither reads late.
+#[test]
+fn an_explain_and_an_evaluation_wait_for_each_other() {
+    let turns = Arc::new(ReadTurns::default());
+    let evaluation = turns.advice(ADVICE_WAIT);
+    let explain = {
+        let turns = Arc::clone(&turns);
+        std::thread::spawn(move || {
+            let asked = Instant::now();
+            let turn = turns.explain(asked + Duration::from_secs(30));
+            (turn.is_some(), asked.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    drop(evaluation);
+    let (explained, explain_waited) = explain.join().expect("explain thread");
+    let held = turns.explain(Instant::now() + Duration::from_secs(30));
+    let advice = {
+        let turns = Arc::clone(&turns);
+        std::thread::spawn(move || {
+            let turn = turns.advice(ADVICE_WAIT);
+            (turn.waited, turn.after_explain, turn.late_explain)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    let (advice_waited, after_explain, late_explain) = advice.join().expect("advice thread");
+    assert!(
+        explained
+            && explain_waited >= Duration::from_millis(150)
+            && advice_waited >= Duration::from_millis(150)
+            && after_explain
+            && !late_explain,
+        "explain {explained} after {explain_waited:?}; advice after {advice_waited:?} ({after_explain}, \
+         late {late_explain})"
+    );
+}
+
+/// Item 572: an Explain still waiting at its deadline does not read, and once it gives up the relabel takes its turn.
+#[test]
+fn an_explain_waiting_at_its_deadline_does_not_read_and_leaves_the_relabel_its_turn() {
+    let turns = ReadTurns::default();
+    let stop = AtomicBool::new(false);
+    assert!(turns.take_relabel(&stop));
+    let asked = Instant::now();
+    let turn = turns.explain(asked + Duration::from_millis(100));
+    let waited = asked.elapsed();
+    let refused = turn.is_none();
+    drop(turn);
+    turns.release_relabel();
+    assert_eq!(
+        (
+            refused,
+            waited >= Duration::from_millis(100),
+            turns.evaluation_waits(),
+            turns.take_relabel(&stop)
+        ),
+        (true, true, false, true),
+        "after {waited:?}"
+    );
+}
+
+/// Item 572: the Advice evaluation waits at most its bound for an Explain that does not end, then reads anyway.
+#[test]
+fn an_evaluation_waits_at_most_its_bound_for_an_explain() {
+    let turns = ReadTurns::default();
+    let _explain = turns.explain(Instant::now() + Duration::from_secs(5));
+    let turn = turns.advice(Duration::from_millis(100));
+    assert!(
+        turn.late_explain && !turn.late && turn.waited >= Duration::from_millis(100),
+        "{turn:?}"
+    );
+}
+
+/// Item 572: no relabel step starts while an Explain holds its turn.
+#[test]
+fn a_relabel_waits_while_an_explain_reads() {
+    let turns = Arc::new(ReadTurns::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let _explain = turns.explain(Instant::now() + Duration::from_secs(5));
+    let setter = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+        })
+    };
+    let took = turns.take_relabel(&stop);
+    setter.join().expect("setter");
+    assert!(!took);
+}
+
+/// Item 572: under contention (four callers' Explains, the Advice evaluation and the relabel, 40 turns each), no two
+/// of them read at the same time, so the machine facts of one Explain's range are never held twice; every Explain
+/// gets its turn within its deadline and no evaluation reads late.
+#[test]
+fn explains_of_several_callers_never_read_together() {
+    let turns = Arc::new(ReadTurns::default());
+    let readers = Arc::new(AtomicU32::new(0));
+    let overlaps = Arc::new(AtomicU32::new(0));
+    let work = |readers: &AtomicU32, overlaps: &AtomicU32| {
+        if readers.fetch_add(1, Ordering::SeqCst) != 0 {
+            overlaps.fetch_add(1, Ordering::Relaxed);
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_micros(200) {
+            std::hint::spin_loop();
+        }
+        readers.fetch_sub(1, Ordering::SeqCst);
+    };
+    let callers: Vec<_> = (0..4)
+        .map(|_| {
+            let (turns, readers, overlaps) = (
+                Arc::clone(&turns),
+                Arc::clone(&readers),
+                Arc::clone(&overlaps),
+            );
+            std::thread::spawn(move || {
+                let mut refused = 0u32;
+                for _ in 0..40 {
+                    match turns.explain(Instant::now() + Duration::from_secs(30)) {
+                        Some(turn) => {
+                            work(&readers, &overlaps);
+                            drop(turn);
+                        }
+                        None => refused += 1,
+                    }
+                    std::thread::yield_now();
+                }
+                refused
+            })
+        })
+        .collect();
+    let advice = {
+        let (turns, readers, overlaps) = (
+            Arc::clone(&turns),
+            Arc::clone(&readers),
+            Arc::clone(&overlaps),
+        );
+        std::thread::spawn(move || {
+            let mut late = 0u32;
+            for _ in 0..40 {
+                let turn = turns.advice(Duration::from_secs(30));
+                late += u32::from(turn.late || turn.late_explain);
+                work(&readers, &overlaps);
+                drop(turn);
+                std::thread::yield_now();
+            }
+            late
+        })
+    };
+    let stop = AtomicBool::new(false);
+    for _ in 0..40 {
+        assert!(turns.take_relabel(&stop));
+        work(&readers, &overlaps);
+        turns.release_relabel();
+        std::thread::yield_now();
+    }
+    let refused: u32 = callers
+        .into_iter()
+        .map(|c| c.join().expect("caller thread"))
+        .sum();
+    let late = advice.join().expect("advice thread");
+    assert_eq!((overlaps.load(Ordering::Relaxed), refused, late), (0, 0, 0));
 }

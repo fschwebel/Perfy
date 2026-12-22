@@ -1923,6 +1923,106 @@ fn os_an_explain_without_data_is_refused_and_frees_its_slot() {
     server.stop();
 }
 
+/// The store of the `Explain` tests: an idle minute, two minutes of an all-core compile, an idle minute (as
+/// `timeline_wire_tests`), and the second explained.
+fn explain_store(name: &str) -> (crate::analytics::tests::Harness, Timestamp) {
+    use crate::analytics::tests::{Harness, T0, second};
+    let mut h = Harness::new(name, true);
+    for t in 0..240 {
+        h.feed(&second(t, if t < 180 { 60 } else { i64::MAX }));
+    }
+    h.stop();
+    (h, Timestamp::from_secs(T0 + 150))
+}
+
+/// Item 572 (BC-3625): an `Explain` that arrives while an Advice evaluation reads waits for its read turn, so the
+/// machine facts of its range are never held beside the evaluation's peak, and once the evaluation ends it gives the
+/// reply it gives alone. Before the item it read at once.
+#[test]
+fn os_an_explain_during_an_evaluation_waits_for_its_turn_and_gives_the_reply_it_gives_alone() {
+    let (h, at) = explain_store("ipc-explain-turn");
+    let (server, name) = start(
+        Limits::default(),
+        LiveRing::default(),
+        h.dir.join("perfy.db"),
+    );
+    let alone = client(&name)
+        .request(Request::Explain { at }, WAIT)
+        .expect("alone");
+    let evaluation = server.ctx.turns.advice(crate::read_turns::ADVICE_WAIT);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asker = {
+        let name = name.clone();
+        std::thread::spawn(move || {
+            let answer = client(&name).request(Request::Explain { at }, WAIT);
+            let _ = tx.send(answer.map(|r| format!("{r:?}")).map_err(|e| e.to_string()));
+        })
+    };
+    let before_the_end = rx.recv_timeout(Duration::from_millis(500)).is_ok();
+    drop(evaluation);
+    let during = rx.recv_timeout(WAIT).expect("an answer");
+    asker.join().expect("asker");
+    server.stop();
+    assert_eq!((before_the_end, during), (false, Ok(format!("{alone:?}"))));
+}
+
+/// Item 572 (BC-3625): an `Explain` still waiting for its turn at its request's deadline is answered `Timeout`, as a
+/// request that runs past the query timeout is, and leaves the turns free.
+#[test]
+fn os_an_explain_still_waiting_at_its_deadline_times_out_and_leaves_the_turns_free() {
+    let (h, at) = explain_store("ipc-explain-deadline");
+    let limits = Limits {
+        query_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (server, name) = start(limits, LiveRing::default(), h.dir.join("perfy.db"));
+    let evaluation = server.ctx.turns.advice(crate::read_turns::ADVICE_WAIT);
+    let e = client(&name)
+        .request(Request::Explain { at }, WAIT)
+        .expect_err("the turn is held");
+    drop(evaluation);
+    // The job ends within its deadline once it gives up; its slot and its turn are then free.
+    let t = Instant::now();
+    while server.ctx.turns.evaluation_waits() && t.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let free = !server.ctx.turns.evaluation_waits();
+    server.stop();
+    assert_eq!((code(e), free), (ErrorCode::Timeout, true));
+}
+
+/// Item 572 (BC-3625): two callers' `Explain`s asked while an Advice evaluation reads both wait for it, take their
+/// turns one after the other (`read_turns::tests::explains_of_several_callers_never_read_together` proves that two
+/// turns are never held at once), and give the reply each gives alone.
+#[test]
+fn two_callers_explains_during_an_evaluation_each_give_the_reply_given_alone() {
+    let (h, at) = explain_store("ipc-explain-two-callers");
+    let (server, _name) = start(
+        Limits::default(),
+        LiveRing::default(),
+        h.dir.join("perfy.db"),
+    );
+    let ask = |sid: &str| session::explain(&server.ctx, sid, at).map(|r| format!("{r:?}"));
+    let alone = ask("S-1-5-21-1").expect("alone");
+    let evaluation = server.ctx.turns.advice(crate::read_turns::ADVICE_WAIT);
+    let answers = std::thread::scope(|scope| {
+        let callers: Vec<_> = ["S-1-5-21-1", "S-1-5-21-2"]
+            .into_iter()
+            .map(|sid| scope.spawn(move || ask(sid)))
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let waiting = callers.iter().all(|c| !c.is_finished());
+        drop(evaluation);
+        let answers: Vec<_> = callers
+            .into_iter()
+            .map(|c| c.join().expect("caller").map_err(|e| e.1))
+            .collect();
+        (waiting, answers)
+    });
+    server.stop();
+    assert_eq!(answers, (true, vec![Ok(alone.clone()), Ok(alone)]));
+}
+
 #[test]
 fn notes_are_limited_per_minute_and_per_utc_day() {
     let mut notes = Notes::default();

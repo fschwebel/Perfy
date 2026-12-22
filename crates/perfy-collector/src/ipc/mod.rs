@@ -347,7 +347,8 @@ pub struct Context {
     /// Reads the volatile inventory facts again for each evaluation of the advice as of now (LC-06); set by the
     /// host with the writer thread, absent in replays and tests.
     pub refresh: std::sync::OnceLock<Arc<dyn crate::advice_cmd::Refresh>>,
-    /// The read turns the Advice worker's evaluations share with the relabel (RELABEL, `crate::read_turns`).
+    /// The read turns the Advice worker's evaluations and the `Explain` requests share with the relabel (RELABEL, item
+    /// 572, `crate::read_turns`).
     pub turns: Arc<crate::read_turns::ReadTurns>,
     /// Loop turns of the connection threads after their `Hello` (item 255, a test seam): a turn is a request, a
     /// wake-up, the stop or a deadline, never a timer.
@@ -934,8 +935,8 @@ impl IpcServer {
         self.ctx.worker.get().map(advice_bg::Worker::trigger)
     }
 
-    /// The read turns of the Advice worker's evaluations, for the relabel (RELABEL): the two never read the store at
-    /// the same time.
+    /// The read turns of the Advice worker's evaluations and the `Explain` requests, for the relabel (RELABEL, item
+    /// 572): none of them reads the store while another does.
     pub fn read_turns(&self) -> Arc<crate::read_turns::ReadTurns> {
         Arc::clone(&self.ctx.turns)
     }

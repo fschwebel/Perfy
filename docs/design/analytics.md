@@ -1047,13 +1047,15 @@ before it runs as a service (AGENTS.md §6).
   the orchestrator from the reviewer's recommendation, 2026-10-16; only the relabelling in the
   background was decided; with any LIMITED second, a machine that builds most of the day relabels only in idle periods). The
   latest such second is noted on the monotonic clock (`LiveLoad`: the second, then 60 s of calm), so
-  a step of the system clock does not change the pause. It takes turns with the Advice evaluation (ADVICE-BG;
-  `read_turns`): the relabel reads the store (the listing, the block before its plan, each step of the plan) only
+  a step of the system clock does not change the pause. It takes turns with the Advice evaluation (ADVICE-BG) and,
+  since item 572, the `Explain` requests (`read_turns`): the relabel reads the store (the listing, the block before its plan, each step of the plan) only
   while it holds its turn, which it gives back whenever it sleeps, pauses, waits for a commit or idles; it takes none
   while an evaluation runs or waits, and when an evaluation asks, the running step ends at its next pacing point,
   where no read view is open. The evaluation waits for that step, at most 10 s (a step reads at most one slice),
   then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do not add up
-  (§14). What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
+  (§14). An Explain counts as an evaluation here; it reads only when no relabel step, Advice evaluation or other
+  Explain reads, and gives up at its request's deadline, the 5 s query timeout; the Advice evaluation waits for a
+  running Explain at most 10 s, then reads anyway (item 572, §12). What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
   gives its turn back during the replay, it leaves its kept blocks (Replay, below) with the turns, and an
   evaluation that takes its turn frees them before it reads; when the evaluation asked during a step, the relabel
   frees them itself as it ends that step, before the evaluation reads. The evaluation's timing line shows the part
@@ -1332,9 +1334,14 @@ before it runs as a service (AGENTS.md §6).
   bytes, against 107.7 to 107.9 MB with the clone
   (`recompute::facts_tests::slow_explain_over_the_facts_of_1001_snapshots_at_the_caps_holds_one_copy`, test profile,
   three interleaved runs of each build on 2026-12-22). These figures are the increment, without the collector's own
-  memory: Explain takes no read turn (§11.3, Pacing) and each caller may run one, so beside a 7-day Advice evaluation
-  (67.4 MiB, §14) an Explain over a store written to those caps reaches about 119 MiB, estimated by adding the
-  figures as §14 does for the relabel, above DEC-81's 95.4 MiB (TM-91, open). The stored record is read from the
+  memory. Up to item 572 Explain took no read turn and each caller could run one, so two callers' Explains, or one
+  beside an Advice evaluation, each held their own peak at once. Since item 572 an `Explain` request reads in its read
+  turn (§11.3, Pacing; `read_turns`): it waits while the Advice evaluation, another caller's Explain or a relabel step
+  reads, so the process holds the facts of one Explain's range at a time and never beside an evaluation's reads; a
+  request still waiting at its deadline (the 5 s query timeout) does not read and is answered `Timeout` (ipc.md
+  §6.5). Measured on a release console host (§14, item 572): the store at the caps took the process to 70.6 to
+  72.2 MB with one Explain, two callers' Explains at once and an Explain beside a 7-day evaluation, against 136.9 to
+  138.4 MB for two Explains and up to 110.7 MB for an Explain beside the evaluation before the item. The stored record is read from the
   label series of the fields the line prints (the state, the roles, the workload, the confidence, the tags and the
   version; item 514, BC-3321). A stored record whose block of one of them
   does not decode (a sealed chunk of the series, or the group's ticks) is unknown (item 514, BC-977): Explain prints
@@ -1527,6 +1534,33 @@ Verification:
   of an ordinary store and the rewrite waiting for its commit stay allocated; heap memory freed and allocated again
   at each evaluation may stay committed), open (TM-93, N3R-F20). With the facts of a store written to their caps
   (write access to `data\`, TM-91), their 51.7 MiB add to an evaluation during the replay (estimated, not measured).
+- Explain beside an Advice evaluation and two callers' Explains (item 572, 2026-12-22): release console hosts of the
+  commit before the item and of the item, on copies of the 7-day live store of `slow_relabel_measure_store` (no
+  relabel work) with 1 001 inventory snapshots at the caps of `MachineFacts::from_items` added in the 300 s before
+  2026-10-10T12:00:00Z, with `--pipe` and the idle trace replayed at its recorded speed. A temporary client (an
+  uncommitted change, removed) asked over the pipe for the Explain of that second and for the Advice of the 7 days
+  before 2026-10-11T00:00:00Z (an evaluation of the worker in its read turn), 20 s after the start; for "two callers"
+  the same temporary change gave each request its own caller. The kernel's peak private bytes
+  (`PeakPagefileUsage`) were read before the first request and at the end; other builds loaded the PC (processor at
+  100 %), so the evaluation took 0.59 to 16.6 s (0.62 s alone on a calmer PC) and the order of the two requests
+  varied:
+
+  | Requests | Peak before item 572 | Peak with item 572 |
+  |---|---|---|
+  | none (before the first request) | 10.8 to 11.8 MB | 10.8 to 11.7 MB |
+  | one Explain | 70.9 to 71.3 MB (4 runs) | 70.6 to 71.0 MB (3 runs) |
+  | one Advice evaluation | 50.5 to 51.2 MB (5 runs) | 51.0 to 51.3 MB (3 runs) |
+  | two callers' Explains at once | 136.9, 137.3, 138.4 MB | 71.5, 71.9, 72.1 MB |
+  | Advice and Explain asked 0.1 to 3 s apart, either first (9 runs each) | 70.9 to 110.7 MB | 50.3 to 72.2 MB |
+
+  An Explain over the store at the caps adds about 60 MB to the process (the facts, 54 MB, and the recompute), an
+  Advice evaluation about 40 MB. Before the item the two callers' Explains added up every time, and an Explain beside
+  an evaluation reached 77.1 to 110.7 MB in the 5 of 9 runs where the two overlapped (105.6 MiB, above DEC-81's
+  95.4 MiB). With the item no run exceeded 72.2 MB (68.9 MiB): the second Explain waited for the first (answered in
+  1.19 to 1.36 s against 0.64 to 0.79 s), an evaluation asked during an Explain waited for it (the part "Explain",
+  0.51 s), and in one run an Explain asked 3 s after the Advice, while the evaluation read (it had not ended 35 s
+  later on the loaded PC), was answered `Timeout` after 5.0 s without reading (peak 50.3 MB); that is the cost of the turn when the evaluation runs longer than the query
+  timeout. The Explain's reply was the same 17 lines in every run.
 - Acceptance (V4, M10): scenarios S1-S7 are recorded by scripts that write the UTC window and expected labels; the
   exported trace is scored offline. Run A calibrates the [P] thresholds; run B must match within ±10 points and then
   becomes a regression trace. Expected: S1 idle → IDLE ≥ 90 %; S2 `cargo build --release -j32` → CPU_ALL ≥ 60 % of

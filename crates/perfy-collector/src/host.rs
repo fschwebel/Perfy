@@ -762,7 +762,7 @@ pub fn run_with(
                 .clone()
                 .map(|t| Box::new(move || t.changed("relabel")) as Box<dyn Fn() + Send>),
             idle_wait: crate::relabel_worker::IDLE_WAIT,
-            // The relabel does not read while an Advice evaluation runs: their memory peaks do not add up.
+            // The relabel does not read while an Advice evaluation or an Explain runs: their memory peaks do not add up.
             turns: ipc.as_ref().map(IpcServer::read_turns),
         });
         match spawned {

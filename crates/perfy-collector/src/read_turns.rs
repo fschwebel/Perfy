@@ -1,19 +1,25 @@
 //! Turns between the collector's background read phases (RELABEL, after N3R-F08; analytics.md §11.3): the Advice
-//! evaluation (ADVICE-BG) and the relabel's steps never read the store at the same time, so their memory peaks do
-//! not add up.
+//! evaluation (ADVICE-BG), the `Explain` requests (item 572) and the relabel's steps never read the store at the same
+//! time, so their memory peaks do not add up.
 //!
-//! - The Advice evaluation has priority. Once it asks for its turn ([`ReadTurns::advice`]), the relabel ends its step
-//!   at its next pacing point, where no read view is open (N3R-F02), and starts no step until the evaluation ends.
-//!   The evaluation waits for that step, at most [`ADVICE_WAIT`] (a step reads at most one 30 min slice), then reads
-//!   anyway: a relabel thread that hangs does not stop Advice.
+//! - The Advice evaluation and Explain have priority over the relabel. Once one asks for its turn
+//!   ([`ReadTurns::advice`], [`ReadTurns::explain`]), the relabel ends its step at its next pacing point, where no
+//!   read view is open (N3R-F02), and starts no step until no evaluation runs or waits. The Advice evaluation waits
+//!   for that step, at most [`ADVICE_WAIT`] (a step reads at most one 30 min slice), then reads anyway: a relabel
+//!   thread that hangs does not stop Advice.
+//! - The Advice evaluation and the Explains take turns among themselves (item 572): one reads at a time, so the
+//!   machine facts of an Explain's range (up to 54 MB at the caps of `MachineFacts::from_items`, analytics.md §12)
+//!   are held once and never beside an evaluation's own peak. An Explain waits for its turn until its request's
+//!   deadline (the query timeout) and does not read once it has passed: its caller has had the timeout's answer. The
+//!   Advice evaluation waits for an Explain at most [`ADVICE_WAIT`], then reads anyway, as for a relabel step.
 //! - The relabel takes its turn ([`ReadTurns::take_relabel`]) before every read phase: the listing of the pending
 //!   blocks, the read of a block before its plan and each step of the plan. It gives it back while it sleeps for its
 //!   budget, pauses, waits for a commit (the writer thread's work) or idles.
 //! - The decoded blocks a relabel plan keeps from one slice to the next (`relabel::KEPT_BLOCKS`, at most 32 MiB) are
-//!   left with the turns while the relabel gives its turn back ([`ReadTurns::park`]); an evaluation that takes its
-//!   turn frees them before it reads (item 563), and the relabel decodes them again at its next read. When the
-//!   evaluation asked during a step, the relabel frees them itself as it ends that step, before the evaluation
-//!   reads. Either way their bytes count for the evaluation ([`AdviceTurn::freed`]). Without an evaluation
+//!   left with the turns while the relabel gives its turn back ([`ReadTurns::park`]); an evaluation or an Explain that
+//!   takes its turn frees them before it reads (item 563), and the relabel decodes them again at its next read. When
+//!   the evaluation asked during a step, the relabel frees them itself as it ends that step, before the evaluation
+//!   reads. Either way their bytes count for the Advice evaluation ([`AdviceTurn::freed`]). Without an evaluation
 //!   meanwhile, the relabel takes them back ([`ReadTurns::unpark`]).
 
 use perfy_store::kept_blocks::DecodedBlocks;
@@ -21,12 +27,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The longest an Advice evaluation waits for the relabel's step to end.
+/// The longest an Advice evaluation waits for the relabel's step, or for an Explain, to end.
 pub const ADVICE_WAIT: Duration = Duration::from_secs(10);
 /// How often a waiting relabel looks at its stop flag.
 const POLL: Duration = Duration::from_millis(100);
 
-/// The turns, shared by the Advice worker and the relabel worker of one process.
+/// The turns, shared by the Advice worker, the `Explain` requests and the relabel worker of one process.
 #[derive(Debug, Default)]
 pub struct ReadTurns {
     state: Mutex<State>,
@@ -35,8 +41,13 @@ pub struct ReadTurns {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Advice evaluations that run or wait for their turn.
-    advice: u32,
+    /// Advice evaluations and Explains that run or wait for their turn: the relabel starts no step meanwhile.
+    evaluations: u32,
+    /// Advice evaluations and Explains that hold their turn (read). More than one only when an Advice evaluation read
+    /// anyway after its wait ([`AdviceTurn::late`], [`AdviceTurn::late_explain`]).
+    reading: u32,
+    /// The Explains among `reading`: what a waiting Advice evaluation waits for, besides a relabel step.
+    explaining: u32,
     /// A relabel step holds its turn.
     relabel: bool,
     /// The relabel plan's kept blocks, left here while the relabel gives its turn back ([`ReadTurns::park`]).
@@ -46,17 +57,34 @@ struct State {
     freed: usize,
 }
 
+impl State {
+    /// Whether a relabel step or an evaluation reads now.
+    fn busy(&self) -> bool {
+        self.relabel || self.reading > 0
+    }
+}
+
 /// An Advice evaluation's turn, held until it is dropped.
 #[derive(Debug)]
 pub struct AdviceTurn<'a> {
     turns: &'a ReadTurns,
-    /// How long the evaluation waited for the relabel's step.
+    /// How long the evaluation waited for the relabel's step or for an Explain.
     pub waited: Duration,
-    /// The step did not end within the wait: the evaluation reads anyway.
+    /// The relabel's step did not end within the wait: the evaluation reads anyway.
     pub late: bool,
+    /// An Explain held its turn while the evaluation waited (item 572).
+    pub after_explain: bool,
+    /// An Explain did not end within the wait: the evaluation reads anyway (item 572).
+    pub late_explain: bool,
     /// The bytes of the relabel plan's kept blocks freed for the evaluation before it reads (item 563): those it
     /// freed when it took its turn, and those the relabel freed as it ended its step for the waiting evaluation.
     pub freed: usize,
+}
+
+/// An `Explain`'s turn (item 572), held until it is dropped.
+#[derive(Debug)]
+pub struct ExplainTurn<'a> {
+    turns: &'a ReadTurns,
 }
 
 impl ReadTurns {
@@ -64,15 +92,17 @@ impl ReadTurns {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// An Advice evaluation's turn: from now on no relabel step starts; waits until the running one ends, at most
-    /// `wait`.
-    pub fn advice(&self, wait: Duration) -> AdviceTurn<'_> {
-        let asked = Instant::now();
-        let deadline = asked.checked_add(wait);
-        let mut s = self.lock();
-        s.advice = s.advice.saturating_add(1);
-        while s.relabel {
-            let Some(left) = deadline.and_then(|d| d.checked_duration_since(Instant::now())) else {
+    /// Waits on `s` while a relabel step or an evaluation reads, until `deadline`; returns the guard and whether an
+    /// Explain held its turn meanwhile.
+    fn wait_turn<'s>(
+        &'s self,
+        mut s: MutexGuard<'s, State>,
+        deadline: Instant,
+    ) -> (MutexGuard<'s, State>, bool) {
+        let mut after_explain = false;
+        while s.busy() {
+            after_explain |= s.explaining > 0;
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             if left.is_zero() {
@@ -84,7 +114,16 @@ impl ReadTurns {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        let late = s.relabel;
+        (s, after_explain)
+    }
+
+    /// Takes the turn held in `s` and frees the relabel plan's kept blocks parked meanwhile (item 563); returns the
+    /// bytes freed, those [`ReadTurns::park`] freed while the evaluation waited included.
+    fn take_turn(&self, mut s: MutexGuard<'_, State>, explain: bool) -> usize {
+        s.reading = s.reading.saturating_add(1);
+        if explain {
+            s.explaining = s.explaining.saturating_add(1);
+        }
         let parked = s.parked.take();
         let freed_at_park = std::mem::take(&mut s.freed);
         drop(s);
@@ -94,20 +133,58 @@ impl ReadTurns {
             .map_or(0, DecodedBlocks::bytes)
             .saturating_add(freed_at_park);
         drop(parked);
+        freed
+    }
+
+    /// An Advice evaluation's turn: from now on no relabel step starts; waits until the running step, or a running
+    /// Explain, ends, at most `wait`.
+    pub fn advice(&self, wait: Duration) -> AdviceTurn<'_> {
+        let asked = Instant::now();
+        let deadline = asked.checked_add(wait).unwrap_or(asked);
+        let mut s = self.lock();
+        s.evaluations = s.evaluations.saturating_add(1);
+        let (s, after_explain) = self.wait_turn(s, deadline);
+        let late = s.relabel;
+        let late_explain = s.explaining > 0;
+        let freed = self.take_turn(s, false);
         AdviceTurn {
             turns: self,
             waited: asked.elapsed(),
             late,
+            after_explain,
+            late_explain,
             freed,
         }
     }
 
-    /// Whether an Advice evaluation runs or waits for its turn: the relabel ends its step at its next pacing point.
-    pub fn advice_waits(&self) -> bool {
-        self.lock().advice > 0
+    /// An `Explain`'s turn (item 572): from now on no relabel step starts; waits until the running relabel step,
+    /// Advice evaluation or other Explain ends. `None` when one still reads at `deadline`: the Explain does not read.
+    pub fn explain(&self, deadline: Instant) -> Option<ExplainTurn<'_>> {
+        let mut s = self.lock();
+        s.evaluations = s.evaluations.saturating_add(1);
+        let (mut s, _) = self.wait_turn(s, deadline);
+        if s.busy() {
+            s.evaluations = s.evaluations.saturating_sub(1);
+            if s.evaluations == 0 {
+                s.freed = 0;
+            }
+            drop(s);
+            // A relabel that waits for its turn may take it now.
+            self.changed.notify_all();
+            return None;
+        }
+        // The bytes freed count for the Advice evaluation's timing line only.
+        self.take_turn(s, true);
+        Some(ExplainTurn { turns: self })
     }
 
-    /// The relabel's turn: waits while an Advice evaluation runs or waits, then holds it until
+    /// Whether an Advice evaluation or an Explain runs or waits for its turn: the relabel ends its step at its next
+    /// pacing point.
+    pub fn evaluation_waits(&self) -> bool {
+        self.lock().evaluations > 0
+    }
+
+    /// The relabel's turn: waits while an Advice evaluation or an Explain runs or waits, then holds it until
     /// [`ReadTurns::release_relabel`]. False, without the turn, once `stop` is set.
     pub fn take_relabel(&self, stop: &AtomicBool) -> bool {
         let mut s = self.lock();
@@ -115,7 +192,7 @@ impl ReadTurns {
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            if s.advice == 0 {
+            if s.evaluations == 0 {
                 s.relabel = true;
                 return true;
             }
@@ -132,7 +209,7 @@ impl ReadTurns {
     /// bytes count for the evaluation that waits ([`AdviceTurn::freed`]).
     pub fn park(&self, kept: Option<DecodedBlocks>) {
         let mut s = self.lock();
-        let freed = if s.advice > 0 {
+        let freed = if s.evaluations > 0 {
             let bytes = kept.as_ref().map_or(0, DecodedBlocks::bytes);
             s.freed = s.freed.saturating_add(bytes);
             kept
@@ -157,18 +234,33 @@ impl ReadTurns {
             self.changed.notify_all();
         }
     }
-}
 
-impl Drop for AdviceTurn<'_> {
-    fn drop(&mut self) {
-        let mut s = self.turns.lock();
-        s.advice = s.advice.saturating_sub(1);
-        if s.advice == 0 {
+    /// Ends the turn of an Advice evaluation or an Explain.
+    fn end_turn(&self, explain: bool) {
+        let mut s = self.lock();
+        s.reading = s.reading.saturating_sub(1);
+        if explain {
+            s.explaining = s.explaining.saturating_sub(1);
+        }
+        s.evaluations = s.evaluations.saturating_sub(1);
+        if s.evaluations == 0 {
             // Freed for an evaluation that read without waiting (late): no later one counts them.
             s.freed = 0;
         }
         drop(s);
-        self.turns.changed.notify_all();
+        self.changed.notify_all();
+    }
+}
+
+impl Drop for AdviceTurn<'_> {
+    fn drop(&mut self) {
+        self.turns.end_turn(false);
+    }
+}
+
+impl Drop for ExplainTurn<'_> {
+    fn drop(&mut self) {
+        self.turns.end_turn(true);
     }
 }
 

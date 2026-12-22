@@ -43,6 +43,7 @@ use perfy_model::frame::GroupFrame;
 use perfy_model::identity::SeriesId;
 use perfy_model::log::{Level, Logger};
 use perfy_model::sanitize::{self, Redaction};
+use perfy_model::time::Timestamp;
 use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_win::pipe::WakeEvent;
 use perfy_wire::codec::DecodeError;
@@ -519,7 +520,11 @@ fn handle(
             let for_time = at.is_some();
             let at = at.unwrap_or(started);
             let refresh = super::advice_bg::live_refresh(ctx.refresh.get(), at, started);
+            let turns = Arc::clone(&ctx.turns);
             on_pool_capped(ctx, sid, move || {
+                // Item 572 (BC-3625): without the worker the evaluation still reads in its turn, so it does not add
+                // its peak to an Explain's or a relabel step's.
+                let _turn = turns.advice(crate::read_turns::ADVICE_WAIT);
                 super::advice_bg::evaluate_timed(
                     (&db, &shared),
                     at,
@@ -664,25 +669,38 @@ fn handle(
                 })
             }
         },
-        Request::Explain { at } => match ctx.begin_explain(sid) {
-            None => Err((
-                ErrorCode::QuotaExceeded,
-                format!("one Explain at a time per account; {RETRY_LATER}"),
-            )),
-            Some(slot) => {
-                let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
-                on_pool_capped(ctx, sid, move || {
-                    let _slot = slot;
-                    super::timeline_wire::explain(&db, &shared, at)
-                        .map(|r| Reply::Explain(Box::new(r)))
-                })
-            }
-        },
+        Request::Explain { at } => explain(ctx, sid, at),
     };
     match answer {
         Ok(reply) => out.reply(req_id, reply),
         Err((code, detail)) => out.error(Some(req_id), code, &detail),
     }
+}
+
+/// `Explain` of the second of `at` for caller `sid`: one at a time per caller (its slot), on the query pool in its read
+/// turn (item 572, [`crate::read_turns`]): after the Advice evaluation, another caller's Explain or the relabel's step
+/// that reads now, so that the machine facts of its range (up to 54 MB at the caps of `MachineFacts::from_items`) are
+/// held once in the process. Past the request's deadline (the query timeout) its caller has had the timeout's answer,
+/// and the job does not read.
+pub(super) fn explain(ctx: &Arc<Context>, sid: &str, at: Timestamp) -> Result<Reply, Refusal> {
+    let Some(slot) = ctx.begin_explain(sid) else {
+        return Err((
+            ErrorCode::QuotaExceeded,
+            format!("one Explain at a time per account; {RETRY_LATER}"),
+        ));
+    };
+    let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
+    let turns = Arc::clone(&ctx.turns);
+    let deadline = Instant::now()
+        .checked_add(ctx.limits.query_timeout)
+        .unwrap_or_else(Instant::now);
+    on_pool_capped(ctx, sid, move || {
+        let _slot = slot;
+        let Some(_turn) = turns.explain(deadline) else {
+            return Err((ErrorCode::Timeout, "the query timed out".to_owned()));
+        };
+        super::timeline_wire::explain(&db, &shared, at).map(|r| Reply::Explain(Box::new(r)))
+    })
 }
 
 /// Runs a store read on the query pool with the query timeout.

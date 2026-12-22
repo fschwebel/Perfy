@@ -11,9 +11,9 @@
 //!   ([`LiveLoad`], for [`LOAD_WINDOW`] after it), and while the PC runs on battery; a host stop ends it between two
 //!   steps.
 //! - Read turns ([`Turn`], [`crate::read_turns`]): the relabel reads the store only while it holds its turn, which it
-//!   gives back whenever it sleeps, pauses, waits for a commit or idles; while an Advice evaluation runs or waits it
-//!   takes none, and a step ends at its next pacing point when an evaluation asks. So the two never read at the
-//!   same time and their memory peaks do not add up.
+//!   gives back whenever it sleeps, pauses, waits for a commit or idles; while an Advice evaluation or an Explain (item
+//!   572) runs or waits it takes none, and a step ends at its next pacing point when one asks. So they never read at
+//!   the same time and their memory peaks do not add up.
 //! - Progress ([`Progress`], RELABEL-PROGRESS, DEC-170): the stored label seconds done and left over the whole
 //!   store, from each listing, the blocks settled since and the ticks the current plan has replayed, and why it does
 //!   not progress ([`Status::pause`]); every change is published to the self-cost series `self.relabel.*`.
@@ -252,7 +252,7 @@ pub fn pause_text(pause: RelabelPause) -> &'static str {
 }
 
 /// The relabel thread's read turn ([`ReadTurns`]): taken before every read phase, given back while the thread
-/// sleeps, pauses, waits for a commit or idles. Without turns (no Advice worker in the process) it is always free.
+/// sleeps, pauses, waits for a commit or idles. Without turns (no pipe server in the process) it is always free.
 pub struct Turn {
     turns: Option<Arc<ReadTurns>>,
     held: bool,
@@ -286,9 +286,9 @@ impl Turn {
         }
     }
 
-    /// Whether an Advice evaluation waits for the turn: the step ends at the next pacing point.
+    /// Whether an Advice evaluation or an Explain waits for the turn: the step ends at the next pacing point.
     fn wanted(&self) -> bool {
-        self.turns.as_ref().is_some_and(|t| t.advice_waits())
+        self.turns.as_ref().is_some_and(|t| t.evaluation_waits())
     }
 
     /// Leaves the plan's kept blocks with the turns before the turn is given back ([`ReadTurns::park`]): an
@@ -621,8 +621,8 @@ pub struct Options {
     pub on_pass_end: Option<Box<dyn Fn() + Send>>,
     /// How long the worker waits before it looks for older blocks again.
     pub idle_wait: Duration,
-    /// The read turns shared with the Advice worker (`IpcServer::read_turns`): the relabel does not read while an
-    /// Advice evaluation runs. `None` without an Advice worker.
+    /// The read turns shared with the Advice worker and the `Explain` requests (`IpcServer::read_turns`): the relabel
+    /// does not read while an Advice evaluation or an Explain runs. `None` without a pipe server.
     pub turns: Option<Arc<ReadTurns>>,
 }
 
