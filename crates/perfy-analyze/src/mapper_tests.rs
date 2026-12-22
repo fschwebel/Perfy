@@ -1881,6 +1881,197 @@ fn without_agent_series_the_agent_and_adlx_are_listed_as_unavailable() {
     )));
 }
 
+/// An AMD GPU (PCI vendor 1002).
+const AMD_GPU: &str = r"PCI\VEN_1002&DEV_7550\4&1&0&0";
+/// An NVIDIA GPU (PCI vendor 10DE).
+const NVIDIA_GPU: &str = r"PCI\VEN_10DE&DEV_2684\4&2&0&0";
+
+fn gpu(id: &str) -> EntityKey {
+    EntityKey::gpu(id).expect("a GPU")
+}
+
+/// AMD's GPU library entry of Explain's missing sources in `i`.
+fn adlx_entry(i: &SecondInput) -> Option<(Source, Missing)> {
+    i.unavailable
+        .iter()
+        .copied()
+        .find(|(s, _)| *s == Source::Adlx)
+}
+
+/// A usable sample of each series of `keys`: 60 for the first (a refresh rate where it is the agent's), 0.5 for the
+/// others.
+fn usable(keys: &[SeriesKey]) -> Vec<(SeriesId, Option<f64>, SampleFlags)> {
+    (0..keys.len())
+        .map(|i| {
+            let value = if i == 0 { 60.0 } else { 0.5 };
+            (SeriesId(i as u32), Some(value), SampleFlags::NONE)
+        })
+        .collect()
+}
+
+/// AMD's GPU library entry at second 1 of a PC whose agent reads (a usable session value) and whose AMD GPU has PDH's
+/// `gpu.util`, beside the series `more`, each with a usable value.
+fn adlx_beside(more: &[SeriesKey]) -> Option<(Source, Missing)> {
+    let mut keys = vec![
+        key("session.display.refresh", EntityKey::system()),
+        key_from("gpu.util", gpu(AMD_GPU), "pdh"),
+    ];
+    keys.extend_from_slice(more);
+    let samples = usable(&keys);
+    adlx_entry(
+        &Mapper::new(layout(&keys))
+            .map_flagged(Timestamp::from_secs(1), &samples)
+            .with(None),
+    )
+}
+
+/// Item 547 (116adlx-2, BC-3465): on a PC with an AMD GPU beside an NVIDIA GPU, NVML's series of the NVIDIA GPU leave
+/// AMD's GPU library without series named while the agent reads. Its presence was read from the hotspot temperature,
+/// board power, VRAM use and memory controller load of any provider, and NVML writes the last three: each of them hid
+/// the library.
+#[test]
+fn amd_gpu_library_without_series_is_named_beside_nvidia_gpu_series() {
+    let nvidia = |metric: &str| adlx_beside(&[key_from(metric, gpu(NVIDIA_GPU), "nvml")]);
+    let named = Some((Source::Adlx, Missing::NotStored));
+    assert_eq!(
+        [
+            nvidia("gpu.power.board"),
+            nvidia("gpu.vram.used"),
+            nvidia("gpu.util.memory")
+        ],
+        [named; 3]
+    );
+}
+
+/// Item 547 (116adlx-7, BC-3465): the agent declares for each GPU only the ADLX metrics that GPU supports. An AMD GPU
+/// whose ADLX reads its edge temperature and load, and none of the hotspot temperature, board power, VRAM use and
+/// memory controller load, has the library present; it was named "no reading of it is stored for this range" while it
+/// read. One whose ADL alone reads (its memory controller load) has it present too: the agent reads ADL only for the
+/// GPUs that ADLX declared.
+#[test]
+fn amd_gpu_library_reading_other_metrics_is_not_named() {
+    let amd = gpu(AMD_GPU);
+    assert_eq!(
+        (
+            adlx_beside(&[
+                key_from("gpu.temp", amd.clone(), "adlx"),
+                key_from("gpu.util", amd.clone(), "adlx"),
+            ]),
+            adlx_beside(&[key_from("gpu.util.memory", amd, "adl")])
+        ),
+        (None, None)
+    );
+}
+
+/// An entity of the form `form`, a GPU being the one of PnP instance id `gpu_id`.
+fn entity_of(form: EntityForm, gpu_id: &str) -> EntityKey {
+    match form {
+        CpuLogical => EntityKey::cpu_logical(0, 0, 0, 0),
+        CpuCcd => EntityKey::cpu_ccd(0, 0),
+        CpuPackage => EntityKey::cpu_package(0),
+        Mem => EntityKey::memory(),
+        Gpu => gpu(gpu_id),
+        Disk => synth::disk_entities()[0].clone(),
+        Net => synth::net_entities()[0].clone(),
+        _ => EntityKey::system(),
+    }
+}
+
+/// The sources the missing-source list names without series: those of a layout without any series.
+fn listed_without_series() -> Vec<Source> {
+    Mapper::new(layout(&[]))
+        .second(Timestamp::from_secs(1), &[], None)
+        .unavailable
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect()
+}
+
+/// Item 547 (BC-3465): each source that the missing-source list names without series (those of a layout without any)
+/// is present from one series of its own, of any metric it writes, with a usable value, on a PC that has an AMD GPU.
+/// AMD's GPU library counted present only from the hotspot temperature, board power, VRAM use and memory controller
+/// load, so its edge temperature, load, limits and fan readings left it named while it read.
+#[test]
+fn a_source_listed_without_series_is_present_from_any_series_of_its_own() {
+    let mut cases = Vec::new();
+    let mut wrong = Vec::new();
+    for source in listed_without_series() {
+        for (metric, form) in READS {
+            let f = field(metric, *form).expect("a field");
+            for row in metrics::rows(metric)
+                .filter(|r| r.entities.contains(form) && source_of(r.source, f) == Some(source))
+            {
+                let keys = vec![
+                    key("cpu.queue.ready", EntityKey::system()),
+                    key_from(metric, entity_of(*form, AMD_GPU), row.source),
+                ];
+                let samples = usable(&keys);
+                let i = Mapper::new(layout(&keys))
+                    .map_flagged(Timestamp::from_secs(1), &samples)
+                    .with(None);
+                cases.push(format!("{source:?} from {metric}"));
+                if i.unavailable.iter().any(|(s, _)| *s == source) {
+                    wrong.push(format!("{source:?} named beside its own {metric}"));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (wrong, cases.iter().any(|c| c.starts_with("Adlx"))),
+        (Vec::<String>::new(), true),
+        "{cases:?}"
+    );
+}
+
+/// Item 547 (BC-3465): each source that the missing-source list names without series (those of a layout without any)
+/// stays named beside a series, with a usable value, of a metric it writes from any other source of the catalogue, on
+/// a PC that has an AMD GPU and whose agent reads. AMD's GPU library counted present from NVML's board power, VRAM use
+/// and memory controller load. ADL counts for ADLX: the agent reads it only for the GPUs ADLX declared.
+#[test]
+fn no_series_of_another_source_counts_a_source_present() {
+    let mut cases = Vec::new();
+    let mut wrong = Vec::new();
+    for source in listed_without_series() {
+        let own = |s: Option<Source>| {
+            s.is_some_and(|s| s == source || (source == Source::Adlx && s == Source::Adl))
+        };
+        for (metric, form) in READS {
+            let f = field(metric, *form).expect("a field");
+            let rows: Vec<&str> = metrics::rows(metric)
+                .filter(|r| r.entities.contains(form))
+                .map(|r| r.source)
+                .collect();
+            if !rows.iter().any(|r| own(source_of(r, f))) {
+                continue;
+            }
+            for other in rows.into_iter().filter(|r| !own(source_of(r, f))) {
+                let mut keys = vec![key_from("gpu.vram.dedicated", gpu(AMD_GPU), "pdh")];
+                if source != Source::Agent {
+                    keys.insert(0, key("session.display.refresh", EntityKey::system()));
+                }
+                keys.push(key_from(metric, entity_of(*form, NVIDIA_GPU), other));
+                let samples = usable(&keys);
+                let i = Mapper::new(layout(&keys))
+                    .map_flagged(Timestamp::from_secs(1), &samples)
+                    .with(None);
+                cases.push(format!("{source:?} beside {metric} from {other}"));
+                if !i
+                    .unavailable
+                    .iter()
+                    .any(|(s, m)| *s == source && !matches!(m, Missing::NoReading(_)))
+                {
+                    wrong.push(format!("{source:?} present from {metric} of {other}"));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (wrong, cases.iter().any(|c| c.starts_with("Adlx"))),
+        (Vec::<String>::new(), true),
+        "{cases:?}"
+    );
+}
+
 /// The series of `metric` on `entity` written by `source` (a catalogue row).
 fn key_from(metric: &str, entity: EntityKey, source: &str) -> SeriesKey {
     assert!(
@@ -2029,6 +2220,35 @@ fn a_limit_source_without_series_gets_no_reason_the_stored_data_cannot_tell() {
             Missing::NotStored,
             Missing::Unavailable(ReasonCode::BuiltWithoutFeature),
         ]
+    );
+}
+
+/// Item 547: the Ryzen Master SDK without series is worded from the series of the broker's sources. Beside PawnIO's
+/// Tctl, which the broker writes while it is installed, the stored data does not tell why the SDK has none; without any
+/// series of the broker's sources, the service was not installed or the collector could not reach it. Only
+/// [`absent_limit_source`] was tested, not which series count as the broker's.
+#[test]
+fn a_limit_source_without_series_is_worded_from_the_broker_sources_series() {
+    let sdk = |keys: &[SeriesKey]| {
+        Mapper::new(layout(keys))
+            .map(Timestamp::from_secs(1), &[])
+            .with(None)
+            .unavailable
+            .into_iter()
+            .find(|(s, _)| *s == Source::RyzenMasterSdk)
+    };
+    assert_eq!(
+        (
+            sdk(&[key_from("cpu.tctl", EntityKey::cpu_package(0), "pawnio")]),
+            sdk(&[key("cpu.queue.ready", EntityKey::system())])
+        ),
+        (
+            Some((Source::RyzenMasterSdk, Missing::NotStored)),
+            Some((
+                Source::RyzenMasterSdk,
+                Missing::Unavailable(ReasonCode::BrokerNotRunning)
+            ))
+        )
     );
 }
 

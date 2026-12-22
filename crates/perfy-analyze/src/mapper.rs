@@ -75,20 +75,20 @@
 //!
 //! Missing inputs follow §3: a signal without a series is `None` (never zero load). [`SecondInput::unavailable`]
 //! lists the sources the second lacks (Explain's missing sources). The agent, the CPU's limit sources (the Ryzen Master
-//! SDK and the IntelMSR reads; Explain keeps the CPU vendor's, N3C-F10), AMD's GPU library on a PC with an AMD GPU and
-//! PresentMon are listed when no series of theirs is bound, with a reason ([`Missing::Unavailable`]), or as
-//! [`Missing::NotStored`] when the stored series do not tell why: AMD's GPU library when no series of its fields is
-//! bound (the hotspot temperature, board power, VRAM use and memory controller load, whatever their provider), and
-//! PresentMon only when the store holds none of its series ([`Layout::note_stored_outside`]: its provider writes
-//! nothing while it has no frame target). From their samples' flags (item 116, BC-3419), each source of a bound series
-//! ([`Source`]) is listed when the samples of it that the classifier used over the [`SOURCE_WINDOW_US`] up to the
-//! second had no usable value and at least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those flags
-//! ([`Missing::NoReading`]): a 1 s sample counts at its second, a slower group's at each second it is used. Such a
-//! source was counted present because its series exist: PawnIO turned off wrote SOURCE_ERROR every second, and Explain
-//! said "missing sources: none". The online path and the recompute give the flags with the values
-//! ([`Mapper::map_flagged`], [`Mapper::slow_flagged`]; [`Mapper::note_flagged`] for a second the recompute does not
-//! map); a source whose series have no sample at all (left out of the frames: PresentMon without a target, a reading
-//! carried) is not named.
+//! SDK and the IntelMSR reads; Explain keeps the CPU vendor's, N3C-F10) and AMD's GPU library (ADLX or its ADL) on a PC
+//! with an AMD GPU are listed when none of their own series is bound (item 547, BC-3465: a series counts for its own
+//! source only, never for another source of its metric), with a reason ([`Missing::Unavailable`]), or as
+//! [`Missing::NotStored`] when the stored series do not tell why (a limit source beside series of the broker's other
+//! sources, AMD's GPU library while the agent reads). PresentMon is listed as [`Missing::NotStored`] only when the
+//! store holds none of its series ([`Layout::note_stored_outside`]: its provider writes nothing while it has no frame
+//! target). From their samples' flags (item 116, BC-3419), each source of a bound series ([`Source`]) is listed when
+//! the samples of it that the classifier used over the [`SOURCE_WINDOW_US`] up to the second had no usable value and at
+//! least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those flags ([`Missing::NoReading`]): a 1 s sample counts
+//! at its second, a slower group's at each second it is used. Such a source was counted present because its series
+//! exist: PawnIO turned off wrote SOURCE_ERROR every second, and Explain said "missing sources: none". The online path
+//! and the recompute give the flags with the values ([`Mapper::map_flagged`], [`Mapper::slow_flagged`];
+//! [`Mapper::note_flagged`] for a second the recompute does not map); a source whose series have no sample at all (left
+//! out of the frames: PresentMon without a target, a reading carried) is not named.
 
 use crate::advice::cpus::{self, CpuVendor};
 use crate::inventory::{
@@ -562,26 +562,6 @@ fn source_of(name: &str, field: Field) -> Option<Source> {
     })
 }
 
-/// Whether `f` is one of PresentMon's frame fields, whose series count PresentMon present for the missing-source list
-/// ([`Layout::new`], [`Layout::note_stored_outside`]).
-const fn is_frame(f: Field) -> bool {
-    matches!(
-        f,
-        Field::Cpu(
-            CpuField::FrameP50
-                | CpuField::FrameP99
-                | CpuField::FrameFps
-                | CpuField::FrameCpuBusy
-                | CpuField::FrameCpuWait
-                | CpuField::FrameGpuBusy
-                | CpuField::FrameSync
-                | CpuField::FrameMode
-                | CpuField::FrameDropped
-                | CpuField::FramePid
-        )
-    )
-}
-
 /// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`), canonical decimals only as the keys are
 /// written (#193: `+1` or `01` is no number).
 fn cpu_numbers(key: &EntityKey) -> Option<Vec<u32>> {
@@ -627,11 +607,13 @@ pub struct Layout {
     nvme: BTreeSet<usize>,
     /// Interfaces with a Wi-Fi signal series.
     wifi: BTreeSet<usize>,
-    /// Sources seen, for the missing-source list.
-    has: BTreeSet<&'static str>,
     /// The sources of the bound series ([`source_of`]), each once, in [`Source`] order: [`Slot::source`] indexes it,
     /// and the mapper keeps what each one's samples gave (item 116, [`Seen`]).
     sources: Vec<Source>,
+    /// The sources of the series the mapper reads that are stored outside the range the layout binds
+    /// ([`Layout::note_stored_outside`]), at most one entry per [`Source`]: PresentMon's entry of the missing-source
+    /// list reads them (item 546).
+    stored_outside: BTreeSet<Source>,
 }
 
 impl Layout {
@@ -737,24 +719,16 @@ impl Layout {
                 _ => Some(0),
             };
             let Some(index) = index else { continue };
+            // Item 547 (BC-3465): a source is present for the missing-source list from its own series ([`Source`],
+            // `Layout::sources`), never from a field that other sources write too. The hotspot temperature, board power
+            // and VRAM use counted AMD's GPU library present, and the memory controller load its ADL, whatever their
+            // provider: NVIDIA's NVML writes three of them, so an NVIDIA GPU hid an AMD GPU's library without series.
             match f {
                 Field::Disk(_) if key.source.as_str() == NVME_SOURCE => {
                     layout.nvme.insert(index);
                 }
                 Field::Net(NetField::Rssi) => {
                     layout.wifi.insert(index);
-                }
-                Field::Cpu(_) if is_frame(f) => {
-                    layout.has.insert("presentmon");
-                }
-                Field::Gpu(GpuField::Hotspot | GpuField::BoardPower | GpuField::VramUsed) => {
-                    layout.has.insert("adlx");
-                }
-                Field::Gpu(GpuField::MemActivity) => {
-                    layout.has.insert("adl");
-                }
-                Field::Session(_) => {
-                    layout.has.insert("agent");
                 }
                 _ => {}
             }
@@ -784,21 +758,23 @@ impl Layout {
         layout
     }
 
-    /// Counts PresentMon present for the missing-source list when `series`, stored outside the range the layout binds,
-    /// hold any of its frame series (item 546, BC-3419). Its provider describes them when the capture starts and writes
-    /// them only while it has a frame target, so a replay that binds only the series with a sample in or after its
-    /// range (`perfy-collector` `recompute::InputStream::open`) left them out from 300 s after the last game on, and
-    /// Explain named PresentMon on every such second while the capture ran without a target. With none of its series
-    /// in the store, its capture never started. PresentMon only: of the sources listed without series, it is the one
-    /// whose provider writes nothing for long spans while it works.
+    /// Notes the sources of `series`, stored outside the range the layout binds, for PresentMon's entry of the
+    /// missing-source list (item 546, BC-3419): PresentMon counts present when any of its series is stored. Its
+    /// provider describes them when the capture starts and writes them only while it has a frame target, so a replay
+    /// that binds only the series with a sample in or after its range (`perfy-collector`
+    /// `recompute::InputStream::open`) left them out from 300 s after the last game on, and Explain named PresentMon on
+    /// every such second while the capture ran without a target. With none of its series in the store, its capture
+    /// never started. PresentMon only: of the sources listed without series, it is the one whose provider writes
+    /// nothing for long spans while it works. Each series counts for its own source ([`source_of`]; item 547, BC-3465),
+    /// and a series the mapper does not read for none.
     pub fn note_stored_outside<'a>(&mut self, series: impl IntoIterator<Item = &'a SeriesKey>) {
-        let frames = series.into_iter().any(|key| {
-            EntityForm::of(&key.entity)
+        for key in series {
+            if let Some(source) = EntityForm::of(&key.entity)
                 .and_then(|form| field(key.metric.as_str(), form))
-                .is_some_and(is_frame)
-        });
-        if frames {
-            self.has.insert("presentmon");
+                .and_then(|f| source_of(key.source.as_str(), f))
+            {
+                self.stored_outside.insert(source);
+            }
         }
     }
 
@@ -2147,10 +2123,13 @@ impl Mapper {
     }
 
     /// The sources second `t` lacks ([`SecondInput::unavailable`]): those without series, then those whose bound series
-    /// gave no usable value over the [`SOURCE_WINDOW_US`] up to `t` ([`Seen::missing`]), in [`Source`] order.
+    /// gave no usable value over the [`SOURCE_WINDOW_US`] up to `t` ([`Seen::missing`]), in [`Source`] order. A source
+    /// has series when one of the bound series is its own ([`Layout::sources`]), or for PresentMon one stored outside
+    /// the range; never from a metric that other sources write too (item 547, BC-3465).
     fn unavailable(&self, t: Timestamp) -> Vec<(Source, Missing)> {
+        let bound = |source: &Source| self.layout.sources.contains(source);
         let mut out = Vec::new();
-        if !self.layout.has.contains("agent") {
+        if !bound(&Source::Agent) {
             out.push((
                 Source::Agent,
                 Missing::Unavailable(ReasonCode::NoAgentInSession),
@@ -2163,9 +2142,9 @@ impl Mapper {
         // limit source.
         let broker_series = [Source::RyzenMasterSdk, Source::IntelMsr, Source::AmdSmn]
             .iter()
-            .any(|s| self.layout.sources.contains(s));
+            .any(bound);
         for source in [Source::RyzenMasterSdk, Source::IntelMsr] {
-            if !self.layout.sources.contains(&source) {
+            if !bound(&source) {
                 out.push((
                     source,
                     absent_limit_source(
@@ -2186,14 +2165,19 @@ impl Mapper {
         // declares none for ADLX refused, turned off or failing to open alike; it read "not present", also for the
         // 300 s after the agent stopped. The agent is the one of the session shown on the computer's own screen (the
         // active console session): the collector stores no other agent's values, so an agent running in a Remote
-        // Desktop session counts as not running (546-tests-3, `explain::unavailable_text`).
+        // Desktop session counts as not running (546-tests-3, `explain::unavailable_text`). Item 547 (BC-3465): the
+        // library is present from its own series, ADLX's or ADL's (the agent reads ADL only for the GPUs ADLX
+        // declared), whatever metrics they hold. Its presence was read from the hotspot temperature, board power, VRAM
+        // use and memory controller load of any provider: NVIDIA's NVML writes the last three, so an NVIDIA GPU beside
+        // an AMD one hid the library's absence, and an AMD GPU whose ADLX declared none of the four named it while it
+        // read. One source for every AMD GPU: ADLX with series of one of them is not missing.
         let amd_gpu = self.layout.gpus.is_empty()
             || self
                 .layout
                 .gpus
                 .iter()
                 .any(|g| gpu_device(g).is_some_and(|d| d.starts_with("1002:")));
-        if amd_gpu && !self.layout.has.contains("adlx") && !self.layout.has.contains("adl") {
+        if amd_gpu && !bound(&Source::Adlx) && !bound(&Source::Adl) {
             let agent_reads = self
                 .layout
                 .sources
@@ -2216,7 +2200,8 @@ impl Mapper {
         // does not tell apart, so no reason is guessed (item 546, BC-3419: it read "not present"). A capture that runs
         // without a target since a game played more than 300 s before has its series outside the recomputed range,
         // which the recompute notes ([`Layout::note_stored_outside`], 546-correctness-1): it is not named.
-        if !self.layout.has.contains("presentmon") {
+        if !bound(&Source::PresentMon) && !self.layout.stored_outside.contains(&Source::PresentMon)
+        {
             out.push((Source::PresentMon, Missing::NotStored));
         }
         // Item 116 (BC-3419): a source with bound series was counted present from its series alone, so PawnIO

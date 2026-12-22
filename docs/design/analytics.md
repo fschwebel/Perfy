@@ -1077,13 +1077,16 @@ before it runs as a service (AGENTS.md §6).
       does not include it" (their module has no pin, `intel_msr::MODULE_PINNED`), whatever the broker's state; once
       pinned, the broker service's words above without any series of the broker, and "no reading of it is stored"
       with them, as a stopped broker and one that runs without the reads store the same samples.
-    - AMD's GPU library, on a PC with an AMD GPU (item 467), is listed when no series of its fields is bound (the
-      hotspot temperature, board power, VRAM use and memory controller load, whatever their provider, so an NVIDIA
-      GPU's NVML series of these fields count too, item 547): "no reading of it is stored for this range" when the
-      agent's session series gave a usable value over the window, as the agent declares no series for ADLX refused,
-      turned off or failing to open alike (item 546; it read "not present", also for the 300 s after the agent
-      stopped); otherwise the no-agent words above. The collector describes those series from its start, an agent in
-      the session or not, so their existence does not tell that the agent runs.
+    - AMD's GPU library, on a PC with an AMD GPU (item 467), is listed when none of its own series is bound, ADLX's or
+      its ADL's, whatever metrics they hold (item 547, BC-3465; the agent reads ADL only for the GPUs that ADLX
+      declared). Its presence was read from the hotspot temperature, board power, VRAM use and memory controller load
+      of any provider: an NVIDIA GPU's NVML series of the last three hid the library's absence, and an AMD GPU whose
+      ADLX declared none of the four had it listed while it read. It is "no reading of it is stored for this range"
+      when the agent's session series gave a usable value over the window, as the agent declares no series for ADLX
+      refused, turned off or failing to open alike (item 546; it read "not present", also for the 300 s after the agent
+      stopped); otherwise the no-agent words above. The collector describes the agent's session series from its start,
+      an agent in the session or not, so their existence does not tell that the agent runs. Each source listed without
+      series counts its own series only, never a series of the same metric from another source.
     - PresentMon is listed only when the store holds none of its series: its capture never started (the FrameTiming
       feature not installed, the launcher's refusal, a start that failed, a console host without a frame target),
       which the stored data does not tell apart, so "no reading of it is stored for this range" (item 546; it read
