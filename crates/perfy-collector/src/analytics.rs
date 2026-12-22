@@ -378,6 +378,9 @@ enum Msg {
     Layout(Box<Layout>),
     /// The input ends with the second at this tick ([`EndTap`], item 332).
     EndAfter(Timestamp),
+    /// Recording is held (#88): the seconds waiting for their look-ahead are labelled now ([`Online::flush_labels`],
+    /// item 544).
+    FlushLabels,
     Stop,
     /// The fault battery: the worker panics while handling it.
     #[cfg(test)]
@@ -1215,6 +1218,30 @@ impl Online {
         }
     }
 
+    /// Recording is held (#88, item 544): no second follows until the release, so the analytics thread labels the
+    /// seconds waiting for their look-ahead (the last 2 s), after the seconds queued before, writes those labels and
+    /// has the writer commit them; without it they would wait for the first second after the release or for the
+    /// stop. The open episodes and session go on. Live sampling never waits for the worker: when its queue is full
+    /// (the classifier more than [`QUEUE`] seconds behind) those labels wait for the release, as before; a replay
+    /// waits for room. A suspend does not call it: the first second after the resume settles them, and nothing
+    /// reads the store during the sleep (BC-3416, checked and left).
+    pub fn flush_labels(&mut self) {
+        let sent = if self.lossless {
+            self.tx
+                .send(Msg::FlushLabels)
+                .map_err(|e| TrySendError::Disconnected(e.0))
+        } else {
+            self.tx.try_send(Msg::FlushLabels)
+        };
+        if let Err(TrySendError::Full(_)) = sent {
+            self.log.warn(
+                "analytics",
+                "the analytics queue is full at the hold: the labels of the last seconds before it are written \
+                 after the release",
+            );
+        }
+    }
+
     /// Stops the analytics thread after it has classified the queued seconds and sent their records; the
     /// PresentMon capture loses its target.
     pub fn stop(&mut self) {
@@ -1449,6 +1476,10 @@ impl Worker {
                 }
                 Msg::Layout(layout) => self.rebind(*layout),
                 Msg::EndAfter(last) => self.end_after = Some(last),
+                Msg::FlushLabels => {
+                    self.flush_labels();
+                    self.commit_end();
+                }
                 Msg::Stop => {}
                 #[cfg(test)]
                 Msg::Panic => std::panic::panic_any("injected fault: analytics"),
@@ -1495,8 +1526,9 @@ impl Worker {
         due
     }
 
-    /// After the end that the host named (item 332): the writer commits what it holds, so that the store has the
-    /// end's labels, episodes and session while the host serves its pipe. The writer commits a stage row once 5 s
+    /// After the end that the host named (item 332) and after the labels of a hold (item 544): the writer commits what
+    /// it holds, so that the store has the end's labels, episodes and session while the host serves its pipe (or
+    /// while recording is held, when no tick follows either). The writer commits a stage row once 5 s
     /// of ticks are pending (`StagePolicy::interval_us`) and no tick follows the end of a replay, so at maximum
     /// speed, which runs no maintenance after its start (BC-2890), they would otherwise wait for the stop. Waits for
     /// room in the writer's queue, as a label frame does, not for the commit. (At the stop, the host's shutdown of
@@ -1521,6 +1553,15 @@ impl Worker {
         for e in episodes {
             self.send_episode(&e, &layout);
         }
+    }
+
+    /// A hold of recording (item 544): the seconds waiting for their look-ahead are labelled with the samples that
+    /// exist and written, with the sessions and episodes those labels end; the open episodes and the open session go
+    /// on (a short hold continues them, as a gap of that length does; the first second after a long one ends them).
+    fn flush_labels(&mut self) {
+        self.engine.flush(&mut self.settled);
+        let mut settled = std::mem::take(&mut self.settled);
+        self.emit(&mut settled);
     }
 
     /// Settles the engine's waiting seconds, writes them and ends its open episodes, and starts it again: the

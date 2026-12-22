@@ -408,7 +408,8 @@ two configuration changes of §6.2, all answered with `Settings`. Layouts in §6
 - The collector serves them since plan step S6 (history-and-recording-plan §2, review §3.3). `Unavailable` comes
   only before the host has read its settings at start, and for a change whose write failed (§6.2).
 - Stop recording (`SetRecording{on: false}`, DEC-184), in this order: the file is written, the stop event is queued,
-  the runtime is held (its pending frames stored and flushed, no provider called, [sensors.md](sensors.md) §14),
+  the runtime is held (its pending frames stored and flushed, the labels of their last 2 s written at once, item
+  544, [analytics.md](analytics.md) §8 c; no provider called, [sensors.md](sensors.md) §14),
   the store is flushed, the broker client drops its connection (the broker then idles its helpers, RS-3, §8), the
   agents are sent `Shutdown{RecordingStopped}` (§7.2) and PresentMon gets no target (its child and ETW session
   stop). While stopped: `Status` lists every source as `Disabled{RecordingStopped}`; the inventory thread and the

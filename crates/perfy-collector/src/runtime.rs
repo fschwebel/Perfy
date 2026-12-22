@@ -325,10 +325,16 @@ impl FrameSink for Sink {
     }
 
     /// A hold of recording (#88) is logged; its store event, with the caller's SID, comes from the settings
-    /// ([`crate::settings_control`]).
+    /// ([`crate::settings_control`]). At `Held` the held frames are in the sink and no frame follows until the
+    /// release, so the online classifier labels the seconds waiting for their look-ahead now (item 544,
+    /// [`Online::flush_labels`]): the store has a label for every second recorded before the hold while recording is
+    /// held, and the open episodes and session go on.
     fn hold(&mut self, record: &rt::HoldRecord) {
         self.log
             .log(Level::Info, "lifecycle", &format!("{record:?}"), &[]);
+        if let (rt::HoldRecord::Held { .. }, Some(online)) = (record, &mut self.online) {
+            online.flush_labels();
+        }
     }
 
     /// Suspend, resume and clock-step records become store events (committed with the next stage row or

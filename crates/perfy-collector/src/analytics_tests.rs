@@ -1332,6 +1332,144 @@ fn a_named_end_waits_for_room_in_the_classifiers_queue() {
     );
 }
 
+/// Holds recording at second `at` through the collector's sink, as the runtime's supervisor does at a `Hold` once the
+/// frames before it are in the sink: the `Held` record, then the flush.
+fn hold(h: &mut Harness, at: i64) {
+    use perfy_collect::runtime::{FrameSink, HoldRecord};
+    h.sink.hold(&HoldRecord::Held {
+        at: Timestamp::from_secs(T0 + at),
+    });
+    h.sink.flush().expect("flush");
+}
+
+/// Ends the hold of second `held_at` at second `at` through the collector's sink, as the supervisor does at a
+/// `Release`.
+fn release(h: &mut Harness, held_at: i64, at: i64) {
+    use perfy_collect::runtime::{FrameSink, HoldRecord};
+    h.sink.hold(&HoldRecord::Released {
+        at: Timestamp::from_secs(T0 + at),
+        held_at: Timestamp::from_secs(T0 + held_at),
+    });
+}
+
+/// The seconds of the labels the store has committed in `[0, n)`, as offsets from `T0`, once they reach `expected`
+/// or after 30 s.
+fn committed_label_seconds(h: &Harness, n: i64, expected: &[i64]) -> Vec<i64> {
+    let read = || {
+        stored_run(h, n)
+            .0
+            .iter()
+            .map(|l| l.t.micros() / 1_000_000 - T0)
+            .collect::<Vec<i64>>()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut seen = read();
+    while seen != expected && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        seen = read();
+    }
+    seen
+}
+
+/// Item 544 (BC-3416): a hold of recording stores the labels of every second before it while recording is held: the
+/// last two seconds waited for their look-ahead, which no second brings until the release, and the writer committed
+/// none of the last seconds' labels until then (it commits a stage row once 5 s of ticks are pending). Before the
+/// fix, the store had the labels of seconds 0 to 26 of 30.
+#[test]
+fn the_labels_of_the_seconds_before_a_hold_are_stored_at_the_hold() {
+    let mut h = Harness::new("analytics-hold-labels", true);
+    let n = 30;
+    for t in 0..n {
+        h.feed(&second(t, 10));
+    }
+    hold(&mut h, n);
+    let expected: Vec<i64> = (0..n).collect();
+    assert_eq!(committed_label_seconds(&h, n, &expected), expected);
+    h.stop();
+}
+
+/// The labels, episodes and sessions stored by a run of a build from second 10: seconds `0..80`, then `gap` seconds
+/// without a frame, held from Settings (`held`) or not (a gap the classifier sees alone, as before item 544), then 90
+/// seconds more, and the stop.
+fn run_across(
+    name: &str,
+    gap: i64,
+    held: bool,
+) -> (
+    Vec<StoredLabel>,
+    Vec<perfy_store::labels::EpisodeRow>,
+    Vec<perfy_store::labels::SessionRow>,
+) {
+    let mut h = Harness::new(name, true);
+    for t in 0..80 {
+        h.feed(&second(t, 10));
+    }
+    if held {
+        hold(&mut h, 80);
+        release(&mut h, 80, 80 + gap);
+    }
+    for t in 80..170 {
+        h.feed(&second(t + gap, 10));
+    }
+    h.stop();
+    stored_run(&h, 170 + gap)
+}
+
+/// Item 544 (BC-3416): a hold shorter than the merge gaps (15 s for episodes, 60 s for sessions) continues the open
+/// CPU_ALL episode and the BUILD session, and stores what the same gap stores without a hold (the first second after
+/// it settled the waiting seconds then, with the same samples).
+#[test]
+fn a_short_hold_continues_the_episode_and_the_session() {
+    let held = run_across("analytics-hold-short", 5, true);
+    let gap = run_across("analytics-hold-short-gap", 5, false);
+    assert_eq!(
+        (held.1.len(), held.2.len(), held == gap),
+        (1, 1, true),
+        "one episode, one session, the stored records of the same gap"
+    );
+}
+
+/// Item 544 (BC-3416): after a hold longer than the merge gaps, the first second after the release ends the episode
+/// and the session as the same gap does.
+#[test]
+fn a_release_after_a_long_hold_stores_what_the_same_gap_stores() {
+    let held = run_across("analytics-hold-long", 120, true);
+    let gap = run_across("analytics-hold-long-gap", 120, false);
+    assert_eq!(
+        (held.1.len(), held.2.len(), held == gap),
+        (2, 2, true),
+        "two episodes, two sessions, the stored records of the same gap"
+    );
+}
+
+/// Item 544: a hold with nothing waiting for its look-ahead (a runtime started held, a second hold in a row) writes
+/// nothing and counts no error; every second keeps one label.
+#[test]
+fn a_hold_with_nothing_waiting_is_harmless() {
+    let mut h = Harness::new("analytics-hold-empty", true);
+    hold(&mut h, 0);
+    release(&mut h, 0, 0);
+    let n = 30;
+    for t in 0..n {
+        h.feed(&second(t, 10));
+    }
+    hold(&mut h, n);
+    hold(&mut h, n);
+    let expected: Vec<i64> = (0..n).collect();
+    let stored = committed_label_seconds(&h, n, &expected);
+    h.stop();
+    let counters = h.counters();
+    assert_eq!(
+        (
+            stored,
+            counters.written.load(Ordering::Relaxed),
+            counters.errors.load(Ordering::Relaxed)
+        ),
+        (expected, 30, 0),
+        "one label per second, no error"
+    );
+}
+
 /// The fact keys the inventory writes are the keys the mapper reads.
 #[test]
 fn the_inventory_writes_the_facts_the_mapper_reads() {

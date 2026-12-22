@@ -148,6 +148,15 @@ impl LabelEngine {
         self.classifier.push_explained(input, out);
     }
 
+    /// Settles the seconds waiting for their look-ahead into `out`, with the samples that exist
+    /// ([`Classifier::flush`]), and nothing else: the open episode runs, the smoothing and the hysteresis go on, so
+    /// a next second that follows the last one continues them and one after a gap closes the runs as usual (item
+    /// 544: a hold of recording). Their binding is [`LabelEngine::bound`].
+    pub fn flush(&mut self, out: &mut Vec<Settled>) {
+        self.settled_bound = None;
+        self.classifier.flush(out);
+    }
+
     /// Settles the seconds waiting for their look-ahead, with the samples that exist, and their traces.
     pub fn flush_explained(&mut self, out: &mut Vec<Explanation>) {
         self.settled_bound = None;
@@ -270,6 +279,44 @@ mod tests {
             assert_eq!(e.labels_bound().len(), 11);
         }
         assert!(out[0].label.is_on(ResourceId::CPU_ALL));
+    }
+
+    /// Item 544: a flush settles the seconds waiting for their look-ahead and nothing else, so that the input after it
+    /// gives the labels and episodes the engine gives without the flush: the next second continues the run, a gap
+    /// shorter than the merge gap (15 s) continues the episode, a longer one ends it.
+    #[test]
+    fn a_flush_settles_the_waiting_seconds_and_keeps_the_runs_open() {
+        let run = |gap: i64, flush: bool| {
+            let mut e = engine(MachineFacts::from_items(&synth::reference_facts()));
+            let mut out = Vec::new();
+            for t in 0..30 {
+                e.push(busy(t), &mut out);
+            }
+            let mut flushed = Vec::new();
+            if flush {
+                e.flush(&mut flushed);
+            }
+            let open = e.open_starts().count();
+            out.extend(flushed.iter().cloned());
+            for t in 30..60 {
+                e.push(busy(t + gap), &mut out);
+            }
+            let episodes = e.finish(&mut out);
+            let flushed: Vec<i64> = flushed
+                .iter()
+                .map(|s| s.label.t.micros() / 1_000_000)
+                .collect();
+            (flushed, open, out, episodes)
+        };
+        for gap in [0, 5, 70] {
+            let (flushed, open, labels, episodes) = run(gap, true);
+            let (_, _, today_labels, today_episodes) = run(gap, false);
+            assert_eq!(
+                (flushed, open > 0, labels, episodes),
+                (vec![28, 29], true, today_labels, today_episodes),
+                "a gap of {gap} s"
+            );
+        }
     }
 
     #[test]

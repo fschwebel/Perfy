@@ -610,7 +610,13 @@ c) **Smoothing and hysteresis** (DEC-224, item 322). S̃(t) = median of the raw 
    median of t − 2 … the last second): a gap, an unjudged second that is not a short stall, a restart of the
    classifier (new facts, a new configuration or layout), the collector's stop and, when the console host serves its
    pipe after a replay, the trace's last second of the 1 s group (`Classifier::flush`, `LabelEngine::finish`;
-   item 332, `analytics::EndTap`). The online classifier therefore writes each label about 2 s after its second,
+   item 332, `analytics::EndTap`). A hold of recording (#88, Settings' Stop recording) settles them too, once
+   the frames before it are in the sink, and the writer commits those labels (item 544, `LabelEngine::flush`,
+   `Online::flush_labels`): no second follows until the release, so they would otherwise wait for it. That flush
+   settles the labels only: the open episode runs and the open session go on, and the first second after the release
+   continues them or ends them by the merge gaps (§8 d, a session's 60 s), as the same gap without the hold does. A
+   live collector whose analytics queue is full at the hold leaves them to the release, as before. A suspend leaves
+   them to the first second after the resume (nothing reads the store during the sleep). The online classifier therefore writes each label about 2 s after its second,
    which shows the same moment as the trailing median did; the window's live label is stale only after 5 s
    (`LABEL_STALE_US`).
 
