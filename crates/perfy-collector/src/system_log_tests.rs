@@ -499,6 +499,9 @@ fn a_batch_the_store_refused_is_sent_again_first() {
     drop(queue);
     let (dir, store) = store("eventlog-refused");
     link.attach(store.sender(), ReaderState::default());
+    // The short wait only serves the full queue above. The batch that must reach a real writer thread waits as the
+    // service does, so that a loaded PC delaying that thread past 50 ms does not fail the test (BC-87).
+    p = p.with_store_wait(STORE_WAIT);
     sample(&mut p, NOW + 300 * S).expect("sent again, then read");
     let (rows, _) = stored(&dir, &store);
     assert_eq!(rows, [(-HOUR, 4, 1)]);
