@@ -450,6 +450,20 @@ pub trait DataSource: Send {
     ) -> Result<perfy_wire::timeline::TimelineReply, SourceError> {
         unsupported("The Bottlenecks page")
     }
+    /// [`DataSource::timeline`] with the spans of the range whose stored labels were not read (v10, item 531). A source
+    /// that cannot tell them, a service of protocol 9 or older among them, answers the reply of
+    /// [`DataSource::timeline`] without a span: the window then words those seconds as a gap, as before, with no error.
+    fn timeline_not_read(
+        &mut self,
+        request: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineNotRead, SourceError> {
+        self.timeline(request)
+            .map(|reply| perfy_wire::timeline::TimelineNotRead {
+                reply,
+                not_read: Vec::new(),
+                not_read_left_out: 0,
+            })
+    }
     /// The Explain trace of one second (v3, UIR-40).
     fn explain(
         &mut self,
@@ -703,10 +717,11 @@ pub enum Event {
         request: u64,
         result: Result<perfy_wire::advice::CompareReply, SourceError>,
     },
-    /// The answer to [`Command::Timeline`] (v3, UIR-40).
+    /// The answer to [`Command::Timeline`] (v3, UIR-40), with the spans whose stored labels were not read from a service
+    /// of protocol 10 and none from an older one (item 531, [`DataSource::timeline_not_read`]).
     Timeline {
         request: u64,
-        result: Result<perfy_wire::timeline::TimelineReply, SourceError>,
+        result: Result<perfy_wire::timeline::TimelineNotRead, SourceError>,
     },
     /// The answer to [`Command::Explain`] (v3, UIR-40).
     Explain {

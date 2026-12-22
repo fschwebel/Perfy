@@ -1350,11 +1350,15 @@ before it runs as a service (AGENTS.md §6).
   first such span and its block and counting the other blocks ("note: labels from ... to ... not read, left out
   (<series>: the block of <start> does not decode (<reason>)); 1 more stored label block not read"), and a range
   left with no label says "no label read in the range" instead of the line for a classifier that did not run. The
-  pipe's per-second `Timeline` does the same for the fields of its runs (no version) and carries the note; the
-  window draws those seconds as a gap, the wire carrying no span (a decision is open on how to word it). Compare
-  ([advisor.md](advisor.md) §12.4) leaves such seconds out of a unit's coverage, limiters, mix and versions. A
-  chunk the daily job moved to quarantine reads as samples without a value, as before item 514 (advisor.md §12.5a,
-  "Blocks that do not decode"). Goldens: `tests/golden/timeline-seconds.txt`,
+  pipe's per-second `Timeline` does the same for the fields of its runs (no version) and carries the note. Per
+  minute, `query timeline` and the pipe name with the same note the minutes the label rollups left out for such a
+  block (item 531, BC-3492: moved to quarantine, or not decoding in place on a day computed from raw data; only the
+  minutes that hold a tick of the block and no second in the rollups). Since protocol 10 (item 531) the pipe's
+  `TimelineNotRead` carries those seconds and minutes as not-read spans ([ipc.md](ipc.md) §6.3), which the window
+  words "Not read: the stored labels of this block do not decode" instead of a gap ([ui.md](ui.md) §3.3); with a
+  service of protocol 9 it draws them as a gap, as before. Compare ([advisor.md](advisor.md) §12.4) leaves such
+  seconds out of a unit's coverage, limiters, mix and versions. Since item 529 a chunk the daily job moved to
+  quarantine reads as one that does not decode (advisor.md §12.5a, "Blocks that do not decode"). Goldens: `tests/golden/timeline-seconds.txt`,
   `timeline-minutes.txt`, `explain-compile.txt`. Over the pipe, Timeline and Explain need wire messages that
   wire v1 does not have (the frozen wire: listed for the M6b wire review).
 

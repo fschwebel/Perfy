@@ -2,6 +2,7 @@
 //! zoom to a session, what the lanes are built from and the migration of a stored Overview.
 
 use super::*;
+use crate::ui::pages::timeline::cache::Answered;
 use perfy_wire::timeline::{LabelState, Name, TimelinePer, TimelineRun};
 
 /// A second `s` after a fixed instant.
@@ -103,7 +104,7 @@ fn the_legend_lists_every_share_or_an_other_share() {
         (10, Unconstrained, None, Some(2)),
     ]);
     let devices = Arc::new(DeviceNames::default());
-    let built = build(&few, &devices, &visuals());
+    let built = build(&Answered::from(few.clone()), &devices, &visuals());
     let (rows, total) = shares(&few, &built, (at(0), at(700)), grey());
     let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
     assert_eq!(
@@ -125,7 +126,7 @@ fn the_legend_lists_every_share_or_an_other_share() {
         (4, Limited, Some("MEMBW"), None),
         (2, Unconstrained, None, None),
     ]);
-    let built = build(&many, &devices, &visuals());
+    let built = build(&Answered::from(many.clone()), &devices, &visuals());
     let (rows, _) = shares(&many, &built, (at(0), at(100)), grey());
     assert_eq!(rows.len(), MAX_SHARES);
     let last = rows.last().expect("rows");
@@ -144,7 +145,7 @@ fn the_shares_count_the_range_shown() {
         (100, Limited, Some("CPU_ALL"), None),
         (100, Limited, Some("GPU"), None),
     ]);
-    let built = build(&reply, &Arc::default(), &visuals());
+    let built = build(&Answered::from(reply.clone()), &Arc::default(), &visuals());
     let (rows, total) = shares(&reply, &built, (at(50), at(200)), grey());
     assert_eq!(total, 150.0);
     let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
@@ -164,7 +165,7 @@ fn the_lanes_are_workload_limited_by_and_not_recorded() {
         (10, Unconstrained, None, Some(2)),
     ]);
     let v = visuals();
-    let built = build(&reply, &Arc::default(), &v);
+    let built = build(&Answered::from(reply.clone()), &Arc::default(), &v);
     let names: Vec<&str> = built.lanes.iter().map(|l| l.name.as_str()).collect();
     assert_eq!(names, NAMES);
     let limiter = &built.lanes[1];
@@ -475,7 +476,7 @@ fn a_short_limited_run_or_gap_keeps_its_column() {
         ..reply_of(&[(400, Idle, None, None)])
     };
     let v = visuals();
-    let built = build(&reply, &Arc::default(), &v);
+    let built = build(&Answered::from(reply.clone()), &Arc::default(), &v);
     let lanes = in_columns(&built.lanes, &built.ranks, 100_000_000);
     let fill_over = |lane: usize, (a, b): (i64, i64)| {
         lanes[lane]
@@ -718,7 +719,7 @@ fn the_kept_lanes_follow_each_of_their_inputs() {
     let range = (other.from, other.to);
     h.state_mut()
         .history
-        .hold_timeline_answer(range, Ok(Arc::new(other)));
+        .hold_timeline_answer(range, Ok(Arc::new(other.into())));
     let mut before = check_lanes(&mut h, "another answer", &first);
     let app = h.state_mut();
     let prefs = crate::ui::prefs::Prefs {
@@ -776,7 +777,7 @@ fn kept_lanes_that_differ_from_fresh_ones_fail_in_a_debug_build() {
         visuals: v.clone(),
     };
     let stale = build(
-        &reply_of(&[(5, Unconstrained, None, None)]),
+        &reply_of(&[(5, Unconstrained, None, None)]).into(),
         &Arc::default(),
         &v,
     );

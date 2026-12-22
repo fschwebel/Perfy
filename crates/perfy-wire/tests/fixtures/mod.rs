@@ -679,6 +679,48 @@ pub fn advice_status(rng: &mut Rng) -> perfy_wire::advice::AdviceStatusReply {
     }
 }
 
+/// A valid `TimelineNotRead` reply (v10, item 531): a Timeline reply and not-read spans in time order without overlap,
+/// each within its range; a count of spans left out only with a full list (now and then a full one, so that the
+/// bound is reached).
+pub fn timeline_not_read(rng: &mut Rng) -> perfy_wire::timeline::TimelineNotRead {
+    use perfy_wire::timeline::{MAX_NOT_READ, NotReadCause, NotReadSpan, TimelineNotRead};
+    let reply = timeline_reply(rng);
+    let (from, to) = (reply.from.micros(), reply.to.micros());
+    let n = if rng.chance(0.02) {
+        MAX_NOT_READ
+    } else {
+        size(rng, MAX_NOT_READ)
+    };
+    // Bounds in time order, at least 2 per span: n spans fit when the range holds 2n + 1 µs.
+    let room = to.saturating_sub(from);
+    let n = n.min(usize::try_from(room / 2).unwrap_or(usize::MAX));
+    let mut at = from;
+    let mut not_read = Vec::with_capacity(n);
+    for k in 0..n {
+        let left = i64::try_from(n - k).unwrap_or(i64::MAX);
+        // Leave 2 µs for each span after this one.
+        let last = to - 2 * (left - 1);
+        let a = rng.range_i64(at, last - 1);
+        let b = rng.range_i64(a + 1, last);
+        not_read.push(NotReadSpan {
+            from: Timestamp::from_micros(a),
+            to: Timestamp::from_micros(b),
+            cause: pick(rng, NotReadCause::ALL),
+        });
+        at = b;
+    }
+    let not_read_left_out = if not_read.len() == MAX_NOT_READ && rng.chance(0.5) {
+        u32v(rng)
+    } else {
+        0
+    };
+    TimelineNotRead {
+        reply,
+        not_read,
+        not_read_left_out,
+    }
+}
+
 pub fn explain_reply(rng: &mut Rng) -> perfy_wire::timeline::ExplainReply {
     let (from, at) = ordered(rng);
     perfy_wire::timeline::ExplainReply {
@@ -890,7 +932,8 @@ pub fn records(rng: &mut Rng) -> perfy_wire::records::Records {
 }
 
 pub fn request(rng: &mut Rng) -> Request {
-    match rng.below(26) {
+    match rng.below(27) {
+        26 => Request::TimelineNotRead(timeline_request(rng)),
         25 => Request::QueryRecords(records_query(rng)),
         24 => Request::HistorySpan,
         23 => Request::SetRecording {
@@ -1102,7 +1145,8 @@ pub fn envelope(rng: &mut Rng) -> SeriesEnvelope {
 }
 
 pub fn reply(rng: &mut Rng) -> Reply {
-    match rng.below(21) {
+    match rng.below(22) {
+        21 => Reply::TimelineNotRead(Box::new(timeline_not_read(rng))),
         20 => Reply::Records(records(rng)),
         19 => Reply::HistorySpan(history_span(rng)),
         18 => Reply::Settings(Box::new(settings_reply(rng))),

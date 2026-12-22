@@ -10,10 +10,15 @@
 //!   [`MAX_EPISODES`], the newest episodes and sessions are kept. Resources are named by
 //!   [`crate::timeline::resource_label`] (no serial number); image names are cut to the wire's caps and escaped by
 //!   the client.
+//! - `TimelineNotRead` (protocol 10, item 531) is the same reply with the spans of the range whose stored labels were
+//!   not read, from the same reads: per second those the runs leave out (item 514), per minute the minutes the label
+//!   rollups leave out (item 529); each span merged with those it overlaps or touches, the newest [`MAX_NOT_READ`]
+//!   kept and the others counted ([`not_read_spans`]). The per-minute reply also gets the note the per-second one has.
 //! - `Explain` is [`crate::timeline::render_explain`] (lines already escaped through `sanitize`) with the
 //!   classifier configuration of [`crate::query::explain_config`].
 
 use super::handlers::{Refusal, open_shared};
+use crate::advice_reads::UnreadSpan;
 use perfy_analyze::label::{State, Tags};
 use perfy_analyze::record::{self, StoredLabel};
 use perfy_analyze::workload::Workload;
@@ -25,9 +30,10 @@ use perfy_store::shared_open::SharedOpenBlock;
 use perfy_store::view::StoreView;
 use perfy_wire::advice::{Line, Share, capped};
 use perfy_wire::timeline::{
-    EpisodeLine, ExplainReply, LabelState, MAX_ALSO_ON, MAX_EPISODES, MAX_EXPLAIN_LINES, MAX_RUNS,
-    MAX_SESSION_LIMITERS, MAX_TAGS, MAX_TIMELINE_NOTES, MAX_TOP, Name, NameSeconds, SessionLine,
-    TimelinePer, TimelineReply, TimelineRequest, TimelineRun,
+    EpisodeLine, ExplainReply, LabelState, MAX_ALSO_ON, MAX_EPISODES, MAX_EXPLAIN_LINES,
+    MAX_NOT_READ, MAX_RUNS, MAX_SESSION_LIMITERS, MAX_TAGS, MAX_TIMELINE_NOTES, MAX_TOP, Name,
+    NameSeconds, NotReadCause, NotReadSpan, SessionLine, TimelineNotRead, TimelinePer,
+    TimelineReply, TimelineRequest, TimelineRun,
 };
 use perfy_wire::ui::ErrorCode;
 use std::collections::BTreeMap;
@@ -383,6 +389,78 @@ pub fn timeline(
     shared: &Arc<SharedOpenBlock>,
     req: &TimelineRequest,
 ) -> Result<TimelineReply, Refusal> {
+    let (from, to) = checked_range(req)?;
+    let view = open_shared(db, shared)?;
+    reply(&view, req, from, to).map(|(r, _)| r)
+}
+
+/// The `TimelineNotRead` reply (protocol 10, item 531): the `Timeline` reply and the spans of its range whose stored
+/// labels were not read, from the same reads ([`not_read_spans`]).
+pub fn timeline_not_read(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    req: &TimelineRequest,
+) -> Result<TimelineNotRead, Refusal> {
+    let (from, to) = checked_range(req)?;
+    let view = open_shared(db, shared)?;
+    let (reply, unread) = reply(&view, req, from, to)?;
+    let (not_read, not_read_left_out) = not_read_spans(&unread, (reply.from, reply.to));
+    Ok(TimelineNotRead {
+        reply,
+        not_read,
+        not_read_left_out,
+    })
+}
+
+/// Item 531 (BC-977): `unread` as a reply's not-read spans: within `range`, merged where they overlap or touch (a
+/// merged span is quarantined only when each of its parts is), in time order; the newest [`MAX_NOT_READ`] (the range's
+/// live end, as for runs), with the count of the others.
+pub(crate) fn not_read_spans(
+    unread: &[UnreadSpan],
+    (from, to): (Timestamp, Timestamp),
+) -> (Vec<NotReadSpan>, u32) {
+    let mut parts: Vec<(i64, i64, bool)> = unread
+        .iter()
+        .map(|u| {
+            (
+                u.from.max(from.micros()),
+                u.to.min(to.micros()),
+                u.quarantined,
+            )
+        })
+        .filter(|(a, b, _)| a < b)
+        .collect();
+    parts.sort_by_key(|p| (p.0, p.1));
+    let mut merged: Vec<(i64, i64, bool)> = Vec::new();
+    for (a, b, q) in parts {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => {
+                last.1 = last.1.max(b);
+                last.2 = last.2 && q;
+            }
+            _ => merged.push((a, b, q)),
+        }
+    }
+    let total = merged.len();
+    keep_newest(&mut merged, MAX_NOT_READ);
+    let spans: Vec<NotReadSpan> = merged
+        .into_iter()
+        .map(|(a, b, q)| NotReadSpan {
+            from: Timestamp::from_micros(a),
+            to: Timestamp::from_micros(b),
+            cause: if q {
+                NotReadCause::Quarantined
+            } else {
+                NotReadCause::Undecodable
+            },
+        })
+        .collect();
+    let left = left_out(total, spans.len());
+    (spans, left)
+}
+
+/// The range of `req` widened to whole seconds or minutes, within 2000-2200 UTC and the length its resolution allows.
+fn checked_range(req: &TimelineRequest) -> Result<(Timestamp, Timestamp), Refusal> {
     let (unit, max_s) = match req.per {
         TimelinePer::Second => (SECOND_US, MAX_SECOND_RANGE_S),
         TimelinePer::Minute => (MINUTE_US, MAX_MINUTE_RANGE_S),
@@ -399,17 +477,21 @@ pub fn timeline(
             TimelinePer::Minute => "a timeline per minute covers at most 31 days",
         }));
     }
-    let view = open_shared(db, shared)?;
-    reply(&view, req, from, to)
+    Ok((from, to))
 }
 
+/// The reply of `req` over `[from, to)` (whole units) and the spans of the range whose stored labels were not read
+/// (item 531): per second, the blocks of the runs' label series that do not decode, in place or moved to quarantine
+/// (item 514); per minute, the minutes the label rollups leave out for such a block
+/// ([`crate::timeline::minute_unread`], item 529).
 fn reply(
     view: &StoreView,
     req: &TimelineRequest,
     from: Timestamp,
     to: Timestamp,
-) -> Result<TimelineReply, Refusal> {
+) -> Result<(TimelineReply, Vec<UnreadSpan>), Refusal> {
     let mut notes = Vec::new();
+    let unread: Vec<UnreadSpan>;
     // H3-02 (BC-1056): the runs of every workload are built, then filtered, so that the time of the other
     // workloads is known and named (it is recorded, not a gap).
     let (all_runs, unit) = match req.per {
@@ -420,6 +502,7 @@ fn reply(
                 .map_err(internal)?;
             // Item 514 (BC-977): the seconds of a stored label block that does not decode are unknown, not unlabelled.
             notes.extend(crate::timeline::unread_text(&read.unread));
+            unread = read.left_out();
             (second_runs(&read.labels, None), SECOND_US)
         }
         TimelinePer::Minute => {
@@ -430,6 +513,9 @@ fn reply(
                     read.corrupt_days.len()
                 ));
             }
+            // Item 531 (BC-3492): the minutes the rollups leave out for a label block whose samples are unknown.
+            unread = crate::timeline::minute_unread(view, &read, (from, to)).map_err(internal)?;
+            notes.extend(crate::timeline::unread_text(&unread));
             (minute_runs(&read.days, from, to, None), MINUTE_US)
         }
     };
@@ -520,7 +606,7 @@ fn reply(
     keep_newest(&mut session_lines, MAX_EPISODES);
     let (events, events_note) = super::advice_wire::events(view, from, to)?;
     notes.extend(events_note);
-    Ok(TimelineReply {
+    let reply = TimelineReply {
         from,
         to,
         per: req.per,
@@ -533,7 +619,8 @@ fn reply(
         sessions: session_lines,
         events,
         notes: capped(notes, MAX_TIMELINE_NOTES),
-    })
+    };
+    Ok((reply, unread))
 }
 
 /// The `Explain` reply for the second of `at`.

@@ -72,7 +72,8 @@ per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sens
   a peer that meets an unknown value refuses it with `DecodeError::UnknownTag` and does not panic (N2 review I-1).
 - Messages are added by the milestone that needs them (§6.3).
 - v1: `proto_version` = 1 (v2 M7b, v3 track W, v4 the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE, v7 history
-  size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479). `build_id` is 1
+  size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479, v10
+  `TimelineNotRead`, item 531). `build_id` is 1
   to 64 printable ASCII characters without spaces (product version and revision). `client_kind`: 1 UI, 2 CLI, 3
   agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4) are frozen across protocol versions, so that a
   mismatch can always be decoded and reported.
@@ -311,8 +312,10 @@ mean confidence 0-1, reason and tags; over 4096, neighbouring runs are merged un
 2^k seconds or minutes so that the whole range stays covered, with a note, H3-01), the newest 256 episodes and 256
 sessions with the counts of those left out, 256 events (as `AdviceReply`) and 8 notes (with a workload filter, one
 names the time of the other workloads and idle time left out, H3-02; per second, one names the first span of labels
-left out because their stored block of a series of the runs' fields does not decode, item 514: the reply has no run
-there, so the window draws those seconds as a gap); names of resources, reasons and tags
+left out because their stored block of a series of the runs' fields does not decode, item 514, and per minute one
+names the minutes the label rollups left out for such a block, item 531: the reply has no run there; the v10
+`TimelineNotRead` below carries those seconds as spans, and a window that asks `Timeline` draws them as a gap); names
+of resources, reasons and tags
 are 1 to 64 B; image names and Explain lines are external text that clients escape. An Explain trace has at most 512
 lines of at most 1024 B (the last kept says how many were left out). A reply filled to every cap fits the 16 MiB
 frame (`v3_replies_filled_to_every_cap_fit_in_a_response_frame`, the largest about 13 MB).
@@ -465,6 +468,35 @@ filled by `perfy-collector` `ipc::records_wire`). Layout in §6.4.
   stepped top of its tiles ([ui.md](ui.md), TILE-TOP); the window asks it only while Now is shown, at most every
   30 s and otherwise every 5 minutes, and a time-out is not asked again.
 
+v10 (`proto_version` 10, item 531): one read-only request, answered with `TimelineNotRead` (`perfy_wire::timeline`,
+filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in §6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `TimelineNotRead` | as `Timeline` | the rules of `Timeline` (the same range checks and refusals); on the query pool, one of the caller's costly store reads; reply `TimelineNotRead` |
+
+- Choice: a new request and a new reply, the reply being the `Timeline` reply's body byte for byte followed by the
+  spans. A new reply to the existing `Timeline` request would have made the reply to one tag depend on the protocol
+  of the connection; a separate request for the spans alone would have read the store twice. The window asks
+  `TimelineNotRead` over protocol 10 and `Timeline` over protocol 3 to 9 (an older service would close the connection
+  on the new tag): there it gets no span and words those seconds as a gap, as before, with no error (UIR-06, BC-870).
+- The spans come from the reads that leave those seconds out, so they cost no other read of the labels: per second,
+  the blocks of the runs' label series that do not decode, in place or moved to quarantine (item 514, item 529), cut
+  to their skipped ticks (`timeline::StoredRead::left_out`: each stretch of ticks less than 2 s apart, to the second
+  after its last tick; a block whose ticks no series gives stays whole); per minute, the minutes the label rollups
+  left out for a block of a series that places a second in them (`timeline::minute_unread`: moved to quarantine, or
+  not decoding in place on a day computed from raw data), only those that hold a tick of the block (read from the
+  first such series that gives one) and no second in the rollups, so that a block moved after its day's rollups were
+  written and the time without ticks inside a block stay as they were. Spans that overlap or touch are merged, cut to
+  the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The per-minute
+  `Timeline` and `query timeline` carry the note that names the first such block, as the per-second ones do.
+- Each span: `from` < `to` (timestamps, within the reply's range) and a cause (u8: 1 a block that does not decode
+  where it is stored, 2 one moved to quarantine; a merged span is 2 only when each of its parts is). The decoder
+  refuses a span that does not end after it starts, one outside the range, spans that overlap or are out of order,
+  an unknown cause, more than 256 spans, and a count left out with fewer than 256, each with its own error
+  (`tests/v10.rs`). The window takes any spans without failing (AGENTS.md §15): it cuts them to the range, leaves out
+  the empty and reversed ones, merges the overlapping ones and keeps the newest 256 (`cache::Answered`).
+
 - Subscriptions use a bounded queue per subscriber. A slow subscriber receives `Lagged` and never blocks the
   assembler. Results have no hole or duplicate at the seam between the live ring and the store.
 - `Explain` re-runs the classifier with tracing over raw data, which is kept 30 days ([analytics.md](analytics.md)
@@ -519,6 +551,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   | `0x90` | `Sessions` reply (v4) | `from` < `to`, `workload` (option; every session is of it), sessions (≤ 1024, by start) of start ≤ end, workload (1-8), seconds (u32), states (≤ 4 of state u8 and seconds, each state once), limiters (≤ 8 of name and seconds), peaks (≤ 8 of name and score f32 0-1), top images (≤ 3), fps p50 and p1 (options of f32 ≥ 0); sessions left out (u32); events (≤ 512, by time, as `AdviceReply`'s with kinds 1-9, and 10-11 since v7); events left out (u32); notes (≤ 8 texts) |
   | `0x1A` | `QueryRecords` (v9) | groups (list of 1 to 4) of `component` (u8, 1-3; any other code refused) and `ids` (list of 1 to 16 u32, strictly increasing); at most 32 ids in all |
   | `0x95` | `Records` reply (v9) | groups (list of at most 4) of `since` (option of timestamp) and `record` (option of `at` (timestamp, at or after `since`) and `mean` (finite f32)). A request at every cap is a payload of at most 180 B, a reply of at most 116 B |
+  | `0x1B` | `TimelineNotRead` (v10) | as `Timeline` (`0x0F`) |
+  | `0x96` | `TimelineNotRead` reply (v10) | the body of the `Timeline` reply (`0x8C`) byte for byte, then not-read spans (list ≤ 256, in time order without overlap, each within the reply's range) of `from` < `to` (timestamps) and `cause` (u8: 1 does not decode, 2 moved to quarantine; any other code refused), then `not_read_left_out` (u32, above 0 only with 256 spans). 256 spans add at most 5 383 B to the `Timeline` reply, so a reply filled to every cap still fits the 16 MiB frame (`the_timeline_not_read_reply_filled_to_every_cap_fits_in_a_response_frame`) |
   | `0x81` | `HelloAck` | the server's `proto_version` and `build_id` |
   | `0x82` | `Status` reply | service state (u8: 1 starting, 2 running, 3 stopping), `config_error`, `no_agent_in_session` (bools), sources (list ≤ 256 of source name, `SourceStatus`) |
   | `0x83` | `Diagnostics` reply | `proto_version`, `build_id`, `uptime_us`, `last_stage_commit` (option), `db_bytes`, `wal_bytes`, `quick_check` (1 not run, 2 ok, 3 failed + detail), providers (list ≤ 256 of source, status, samples, CPU µs), process CPU µs, working set, private bytes, stored samples, stored sample bytes (read from the store at most every 10 minutes, N3-CPU-DIAG, by a below-normal thread of its own off the request path, N4-F01-04: a request answers at once with the last totals, and before the first totals of a service start waits for that read instead of answering 0, next step 45, for at most 1 s, then answers 0 with the rest of the reply, N4-COL-05; the read is interrupted after 30 s, N4-DSR-F-03, and one cut short or failed stores no totals, is logged once per run of failures, N4-F01-03, and is retried 1, 2, 4 and 8 minutes later, then every 10 minutes; the service stop interrupts it and starts no other, N4-F01R-02) |

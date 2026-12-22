@@ -16,6 +16,9 @@
 //!   leaves, never the key just answered, the key asked last nor a key in flight. The entry bound alone let 16
 //!   answers filled to the wire's caps hold about 233 MiB.
 //!
+//! - Item 531: an answer holds the reply and the spans whose stored labels were not read ([`Answered`]), made safe
+//!   to draw when the answer is taken.
+//!
 //! The replies are shared (`Arc`), so that a page keeps the one it shows without copying its runs at every frame.
 //! Each answer taken has a revision of its own ([`TimelineCache::revised`]): Bottlenecks keeps what it builds from
 //! the answer it shows under that revision (P-F21 of the 0.2.4 audit).
@@ -26,8 +29,8 @@ use crate::ui::source::{Command, SourceError};
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{EventLine, Line, Share};
 use perfy_wire::timeline::{
-    EpisodeLine, Name, NameSeconds, SessionLine, TimelinePer, TimelineReply, TimelineRequest,
-    TimelineRun,
+    EpisodeLine, MAX_NOT_READ, Name, NameSeconds, SessionLine, TimelineNotRead, TimelinePer,
+    TimelineReply, TimelineRequest, TimelineRun,
 };
 use std::mem::size_of;
 use std::sync::Arc;
@@ -70,13 +73,82 @@ impl Key {
 }
 
 /// An answer: the reply, shared, or why there is none.
-pub type Answer = Result<Arc<TimelineReply>, SourceError>;
+pub type Answer = Result<Arc<Answered>, SourceError>;
+
+/// A Timeline reply as the window keeps it (item 531): the reply, which it derefs to, and the spans of its range whose
+/// stored labels were not read (none from a service of protocol 9 or older). The spans are those the service sent made
+/// safe to draw whatever it sent (AGENTS.md section 15): cut to the reply's range, the empty and reversed ones left
+/// out, sorted, those that overlap or touch merged, at most [`MAX_NOT_READ`] (the newest), so that a page looks one up
+/// and draws it without checking it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answered {
+    pub reply: TimelineReply,
+    pub not_read: Vec<(Timestamp, Timestamp)>,
+}
+
+impl Answered {
+    /// The not-read span that holds the second `t`, if any.
+    pub fn not_read_at(&self, t: Timestamp) -> Option<(Timestamp, Timestamp)> {
+        let i = self.not_read.partition_point(|s| s.1 <= t);
+        self.not_read.get(i).copied().filter(|s| s.0 <= t)
+    }
+}
+
+impl std::ops::Deref for Answered {
+    type Target = TimelineReply;
+
+    fn deref(&self) -> &TimelineReply {
+        &self.reply
+    }
+}
+
+impl From<TimelineReply> for Answered {
+    fn from(reply: TimelineReply) -> Answered {
+        Answered {
+            reply,
+            not_read: Vec::new(),
+        }
+    }
+}
+
+impl From<TimelineNotRead> for Answered {
+    fn from(t: TimelineNotRead) -> Answered {
+        let (from, to) = (t.reply.from, t.reply.to);
+        let mut spans: Vec<(Timestamp, Timestamp)> = t
+            .not_read
+            .iter()
+            .map(|s| (s.from.max(from), s.to.min(to)))
+            .filter(|(a, b)| a < b)
+            .collect();
+        spans.sort_unstable();
+        let mut not_read: Vec<(Timestamp, Timestamp)> = Vec::with_capacity(spans.len());
+        for (a, b) in spans {
+            match not_read.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => not_read.push((a, b)),
+            }
+        }
+        if not_read.len() > MAX_NOT_READ {
+            not_read.drain(..not_read.len() - MAX_NOT_READ);
+        }
+        Answered {
+            reply: t.reply,
+            not_read,
+        }
+    }
+}
 
 /// The bytes `answer` holds on the heap (item 310): the reply with the two counters of its `Arc`, and the capacity of
 /// each of its lists and texts; an error's text. The allocator's own overhead is left out.
 pub fn answer_bytes(answer: &Answer) -> usize {
     match answer {
-        Ok(reply) => reply_bytes(reply).saturating_add(2 * size_of::<usize>()),
+        Ok(a) => {
+            let Answered { reply, not_read } = &**a;
+            reply_bytes(reply)
+                .saturating_add(list_bytes(not_read, |_| 0))
+                .saturating_add(size_of::<Answered>() - size_of::<TimelineReply>())
+                .saturating_add(2 * size_of::<usize>())
+        }
         Err(e) => e.detail.capacity(),
     }
 }
@@ -279,13 +351,13 @@ impl TimelineCache {
     pub fn accept(
         &mut self,
         request: u64,
-        result: Result<TimelineReply, SourceError>,
+        result: Result<impl Into<Answered>, SourceError>,
         connection: Option<Timestamp>,
     ) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|e| e.request == Some(request)) else {
             return false;
         };
-        let answer = result.map(Arc::new);
+        let answer = result.map(|r| Arc::new(r.into()));
         entry.bytes = answer_bytes(&answer);
         entry.request = None;
         *entry.answer = Some(answer);
@@ -477,7 +549,7 @@ mod tests {
         let on = Some(t(-5));
         ask_all(&mut c, &[key(0)], on, 1);
         let refused = SourceError::new(ErrorKind::Server, "refused");
-        assert!(c.accept(1, Err(refused), on));
+        assert!(c.accept(1, Err::<TimelineReply, _>(refused), on));
         for i in 0..10 {
             assert!(ask_all(&mut c, &[key(0)], on, 10 + i).is_empty());
         }
@@ -549,6 +621,69 @@ mod tests {
             revision(&c, key(0)),
             Some(first),
             "an equal answer taken again"
+        );
+    }
+
+    fn span(from: Timestamp, to: Timestamp) -> perfy_wire::timeline::NotReadSpan {
+        perfy_wire::timeline::NotReadSpan {
+            from,
+            to,
+            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+        }
+    }
+
+    /// Item 531 (AGENTS.md section 15): spans as no service sends them are made safe to draw when the answer is taken:
+    /// cut to the reply's range, the reversed, empty and outside ones left out, sorted, overlapping or touching ones
+    /// merged, at most `MAX_NOT_READ` (the newest); a second is looked up in them, the end exclusive.
+    #[test]
+    fn not_read_spans_are_cut_sorted_merged_and_bounded() {
+        let answered = Answered::from(TimelineNotRead {
+            reply: reply(0),
+            not_read: vec![
+                span(t(800), t(2_000)),
+                span(t(150), t(300)),
+                span(t(-10), t(10)),
+                span(t(50), t(40)),
+                span(t(60), t(60)),
+                span(t(100), t(200)),
+                span(t(1_000), t(1_100)),
+                span(t(300), t(310)),
+            ],
+            not_read_left_out: 0,
+        });
+        assert_eq!(
+            answered.not_read,
+            vec![(t(0), t(10)), (t(100), t(310)), (t(800), t(900))]
+        );
+        let at = |s| answered.not_read_at(t(s));
+        assert_eq!(
+            (at(0), at(10), at(309), at(310), at(899), at(-1)),
+            (
+                Some((t(0), t(10))),
+                None,
+                Some((t(100), t(310))),
+                None,
+                Some((t(800), t(900))),
+                None
+            )
+        );
+        let absurd = Answered::from(TimelineNotRead {
+            reply: reply(0),
+            not_read: vec![span(
+                Timestamp::from_micros(i64::MIN),
+                Timestamp::from_micros(i64::MAX),
+            )],
+            not_read_left_out: 0,
+        });
+        assert_eq!(absurd.not_read, vec![(t(0), t(900))]);
+        let many = Answered::from(TimelineNotRead {
+            reply: reply(0),
+            not_read: (0..450).map(|i| span(t(i * 2), t(i * 2 + 1))).collect(),
+            not_read_left_out: 0,
+        });
+        assert_eq!(
+            (many.not_read.len(), many.not_read.first().copied()),
+            (MAX_NOT_READ, Some((t(388), t(389))))
         );
     }
 

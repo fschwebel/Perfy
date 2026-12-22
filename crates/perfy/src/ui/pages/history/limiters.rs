@@ -22,7 +22,6 @@ use crate::ui::kept::Tracked;
 use crate::ui::pages::timeline::{self, cache};
 use crate::ui::source::SourceError;
 use perfy_model::time::Timestamp;
-use perfy_wire::timeline::TimelineReply;
 
 type Range = (Timestamp, Timestamp);
 
@@ -40,7 +39,7 @@ impl HistoryState {
     /// The Timeline runs of the page range (the seam of item 298's lanes item): the range the latest answer was asked
     /// for (the page range's last 31 days at most) and the answer, kept while a newer range is asked; `None` before an
     /// answer and after an error ([`HistoryState::timeline_error`]).
-    pub(crate) fn timeline_runs(&self) -> Option<((Timestamp, Timestamp), &TimelineReply)> {
+    pub(crate) fn timeline_runs(&self) -> Option<((Timestamp, Timestamp), &cache::Answered)> {
         match &*self.limiters.answer {
             Some((range, Ok(reply))) => Some((*range, reply)),
             _ => None,

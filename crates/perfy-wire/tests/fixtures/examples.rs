@@ -29,6 +29,80 @@ fn t0() -> Timestamp {
     Timestamp::from_secs(1_791_028_800)
 }
 
+/// The `Timeline` reply of the golden frames, also the reply part of the `TimelineNotRead` golden (item 531).
+fn timeline_example() -> perfy_wire::timeline::TimelineReply {
+    perfy_wire::timeline::TimelineReply {
+        from: at(-240),
+        to: t0(),
+        per: perfy_wire::timeline::TimelinePer::Second,
+        workload: None,
+        runs: vec![
+            perfy_wire::timeline::TimelineRun {
+                from: at(-240),
+                to: at(-180),
+                seconds: 60,
+                state: perfy_wire::timeline::LabelState::Idle,
+                limiter: None,
+                also_on: Vec::new(),
+                workload: None,
+                confidence: Some(0.75),
+                reason: None,
+                tags: Vec::new(),
+            },
+            perfy_wire::timeline::TimelineRun {
+                from: at(-176),
+                to: at(-60),
+                seconds: 116,
+                state: perfy_wire::timeline::LabelState::Limited,
+                limiter: perfy_wire::timeline::Name::cut("CPU_ALL"),
+                also_on: Vec::new(),
+                workload: Some(3),
+                confidence: Some(0.8),
+                reason: perfy_wire::timeline::Name::cut("DOMINANT_MAX"),
+                tags: vec![perfy_wire::timeline::Name::cut("thermal_limit").expect("name")],
+            },
+        ],
+        runs_left_out: 0,
+        episodes: vec![perfy_wire::timeline::EpisodeLine {
+            start: at(-180),
+            end: at(-60),
+            resource: perfy_wire::timeline::Name::cut("CPU_ALL").expect("name"),
+            sustained: true,
+            confidence: 0.75,
+            workload: Some(3),
+            tags: Vec::new(),
+            top: vec![Share {
+                name: Line("cl.exe".to_owned()),
+                share: 0.25,
+            }],
+        }],
+        episodes_left_out: 0,
+        sessions: vec![perfy_wire::timeline::SessionLine {
+            start: at(-180),
+            end: at(-60),
+            workload: 3,
+            seconds: 120,
+            limiters: vec![perfy_wire::timeline::NameSeconds {
+                name: perfy_wire::timeline::Name::cut("CPU_ALL").expect("name"),
+                seconds: 116,
+            }],
+            top: vec![Share {
+                name: Line("cl.exe".to_owned()),
+                share: 0.25,
+            }],
+            fps_p50: None,
+            fps_p1: None,
+        }],
+        sessions_left_out: 0,
+        events: vec![EventLine {
+            at: at(-200),
+            kind: EventKind::Annotation,
+            text: Line("note: build start".to_owned()),
+        }],
+        notes: Vec::new(),
+    }
+}
+
 fn at(offset_s: i64) -> Timestamp {
     t0().checked_add_micros(offset_s * 1_000_000)
         .expect("in range")
@@ -167,6 +241,18 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
             ),
         ),
         ("explain", msg(19, Request::Explain { at: at(-90) })),
+        (
+            "timeline-not-read",
+            msg(
+                31,
+                Request::TimelineNotRead(perfy_wire::timeline::TimelineRequest {
+                    from: at(-240),
+                    to: t0(),
+                    per: perfy_wire::timeline::TimelinePer::Second,
+                    workload: None,
+                }),
+            ),
+        ),
         (
             "sessions",
             msg(
@@ -489,81 +575,7 @@ pub fn server() -> Vec<(&'static str, ServerMessage)> {
         ),
         (
             "timeline-reply",
-            reply(
-                18,
-                Reply::Timeline(Box::new(perfy_wire::timeline::TimelineReply {
-                    from: at(-240),
-                    to: t0(),
-                    per: perfy_wire::timeline::TimelinePer::Second,
-                    workload: None,
-                    runs: vec![
-                        perfy_wire::timeline::TimelineRun {
-                            from: at(-240),
-                            to: at(-180),
-                            seconds: 60,
-                            state: perfy_wire::timeline::LabelState::Idle,
-                            limiter: None,
-                            also_on: Vec::new(),
-                            workload: None,
-                            confidence: Some(0.75),
-                            reason: None,
-                            tags: Vec::new(),
-                        },
-                        perfy_wire::timeline::TimelineRun {
-                            from: at(-176),
-                            to: at(-60),
-                            seconds: 116,
-                            state: perfy_wire::timeline::LabelState::Limited,
-                            limiter: perfy_wire::timeline::Name::cut("CPU_ALL"),
-                            also_on: Vec::new(),
-                            workload: Some(3),
-                            confidence: Some(0.8),
-                            reason: perfy_wire::timeline::Name::cut("DOMINANT_MAX"),
-                            tags: vec![
-                                perfy_wire::timeline::Name::cut("thermal_limit").expect("name"),
-                            ],
-                        },
-                    ],
-                    runs_left_out: 0,
-                    episodes: vec![perfy_wire::timeline::EpisodeLine {
-                        start: at(-180),
-                        end: at(-60),
-                        resource: perfy_wire::timeline::Name::cut("CPU_ALL").expect("name"),
-                        sustained: true,
-                        confidence: 0.75,
-                        workload: Some(3),
-                        tags: Vec::new(),
-                        top: vec![Share {
-                            name: Line("cl.exe".to_owned()),
-                            share: 0.25,
-                        }],
-                    }],
-                    episodes_left_out: 0,
-                    sessions: vec![perfy_wire::timeline::SessionLine {
-                        start: at(-180),
-                        end: at(-60),
-                        workload: 3,
-                        seconds: 120,
-                        limiters: vec![perfy_wire::timeline::NameSeconds {
-                            name: perfy_wire::timeline::Name::cut("CPU_ALL").expect("name"),
-                            seconds: 116,
-                        }],
-                        top: vec![Share {
-                            name: Line("cl.exe".to_owned()),
-                            share: 0.25,
-                        }],
-                        fps_p50: None,
-                        fps_p1: None,
-                    }],
-                    sessions_left_out: 0,
-                    events: vec![EventLine {
-                        at: at(-200),
-                        kind: EventKind::Annotation,
-                        text: Line("note: build start".to_owned()),
-                    }],
-                    notes: Vec::new(),
-                })),
-            ),
+            reply(18, Reply::Timeline(Box::new(timeline_example()))),
         ),
         (
             "advice-status-reply",
@@ -769,6 +781,28 @@ pub fn server() -> Vec<(&'static str, ServerMessage)> {
                         recording_permille: Some(412),
                         observed_days: 41,
                     },
+                })),
+            ),
+        ),
+        (
+            "timeline-not-read-reply",
+            reply(
+                31,
+                Reply::TimelineNotRead(Box::new(perfy_wire::timeline::TimelineNotRead {
+                    reply: timeline_example(),
+                    not_read: vec![
+                        perfy_wire::timeline::NotReadSpan {
+                            from: at(-180),
+                            to: at(-176),
+                            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+                        },
+                        perfy_wire::timeline::NotReadSpan {
+                            from: at(-60),
+                            to: t0(),
+                            cause: perfy_wire::timeline::NotReadCause::Quarantined,
+                        },
+                    ],
+                    not_read_left_out: 0,
                 })),
             ),
         ),

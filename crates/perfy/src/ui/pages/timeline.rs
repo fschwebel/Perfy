@@ -66,6 +66,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub mod cache;
+
+use cache::Answered;
 pub mod score_lanes;
 pub mod scores;
 
@@ -564,6 +566,20 @@ pub fn strips(reply: &TimelineReply, bin_s: i64, zone: &crate::ui::tz::TimeZone)
             })
         })
         .collect()
+}
+
+/// Item 531: the share (0-1) of the seconds of `strip` that lie in a not-read span of `reply` and that no run covers.
+fn not_read_share(reply: &Answered, strip: &Strip) -> f64 {
+    let (from, to) = (strip.from.micros(), strip.to.micros());
+    if reply.not_read.is_empty() || to <= from {
+        return 0.0;
+    }
+    let inside: i64 = gap_parts(reply)
+        .iter()
+        .filter(|(_, _, not_read)| *not_read)
+        .map(|(a, b, _)| (*b).min(to).saturating_sub((*a).max(from)).max(0))
+        .fold(0, i64::saturating_add);
+    (inside as f64 / (to - from) as f64).clamp(0.0, 1.0)
 }
 
 /// The strip holding `t` (µs).
@@ -1519,29 +1535,41 @@ pub struct PeriodBlock {
     pub footer: String,
 }
 
-pub fn period_block(
-    reply: &TimelineReply,
-    p: &FormatProfile,
-    devices: &DeviceNames,
-) -> PeriodBlock {
+pub fn period_block(reply: &Answered, p: &FormatProfile, devices: &DeviceNames) -> PeriodBlock {
     let total: u64 = reply.runs.iter().map(|r| u64::from(r.seconds)).sum();
     let length = reply.to.micros_since(reply.from) as f64 / 1e6;
-    let gaps: Vec<lanes::Piece> = pieces(reply)
-        .into_iter()
-        .filter(|g| g.span.is_none())
+    // Item 531: the seconds whose stored labels were not read are not gaps; the line counts them apart.
+    let parts = gap_parts(reply);
+    let gaps: Vec<(i64, i64)> = parts
+        .iter()
+        .filter(|(_, _, not_read)| !not_read)
+        .map(|(a, b, _)| (*a, *b))
         .collect();
-    let gap_seconds: i64 = gaps.iter().map(|g| (g.to - g.from) / SECOND_US).sum();
+    let gap_seconds: i64 = gaps.iter().map(|(a, b)| (b - a) / SECOND_US).sum();
+    let not_read_seconds: i64 = parts
+        .iter()
+        .filter(|(_, _, not_read)| *not_read)
+        .map(|(a, b, _)| (b - a) / SECOND_US)
+        .sum();
+    let not_read = if not_read_seconds > 0 {
+        format!(
+            "{FIELD_SEP}{NOT_READ_LANE}: {}",
+            p.duration(not_read_seconds as f64)
+        )
+    } else {
+        String::new()
+    };
     let episodes = reply.episodes.len() + reply.episodes_left_out as usize;
     let s = if episodes == 1 { "" } else { "s" };
     let footer = if reply.workload.is_some() {
         // H3-01 (BC-1056): under a workload filter the uncovered time is the filter's, not missing data.
         format!(
-            "{episodes} episode{s}{FIELD_SEP}Filtered out: {}",
+            "{episodes} episode{s}{FIELD_SEP}Filtered out: {}{not_read}",
             p.duration(gap_seconds as f64)
         )
     } else {
         format!(
-            "{episodes} episode{s}{FIELD_SEP}Not recorded: {} gap{} ({})",
+            "{episodes} episode{s}{FIELD_SEP}Not recorded: {} gap{} ({}){not_read}",
             gaps.len(),
             if gaps.len() == 1 { "" } else { "s" },
             p.duration(gap_seconds as f64)
@@ -1814,9 +1842,40 @@ pub fn uncovered_text(
     }
 }
 
+/// Item 531: the words of a second whose stored labels the service could not read (a block that does not decode, in
+/// place or moved to quarantine): its labels were recorded, so it is not a gap.
+pub const BLOCK_NOT_READ_TEXT: &str = "Not read: the stored labels of this block do not decode";
+
+/// Item 531: the one line of a second inside a not-read span `(from, to)`: "Not read: the stored labels of this block do
+/// not decode · 17:00:00–17:09:59 (10 min 00 s)".
+pub fn not_read_text(p: &FormatProfile, (from, to): (Timestamp, Timestamp), dated: bool) -> String {
+    format!(
+        "{BLOCK_NOT_READ_TEXT}{FIELD_SEP}{} ({})",
+        span_text(p, from, to, dated),
+        p.duration(to.micros_since(from) as f64 / 1e6)
+    )
+}
+
+/// The line of the second `at` when no run covers it: inside a not-read span (item 531, BC-132), [`not_read_text`] of
+/// the span's part within the gap, whatever the workload filter; else [`uncovered_text`] of its gap. `None` outside the
+/// reply's range or on a run.
+pub fn uncovered_line(
+    reply: &Answered,
+    p: &FormatProfile,
+    at: Timestamp,
+    dated: bool,
+    stopped: Option<Timestamp>,
+) -> Option<String> {
+    let gap = gap_at(reply, at)?;
+    Some(match reply.not_read_at(at) {
+        Some((a, b)) => not_read_text(p, (a.max(gap.0), b.min(gap.1)), dated),
+        None => uncovered_text(reply, p, gap, dated, stopped),
+    })
+}
+
 /// The cursor's text, also the accessible value of the lanes: "13:41:07: Game \· Limited by: GPU, high confidence (86 %)".
 pub fn cursor_text(
-    reply: &TimelineReply,
+    reply: &Answered,
     cursor: Option<Timestamp>,
     p: &FormatProfile,
     devices: &DeviceNames,
@@ -1828,11 +1887,8 @@ pub fn cursor_text(
     let at = when(p, t, dated(p, reply.from, reply.to));
     match label_at(reply, t, p, devices) {
         Some(l) => format!("{at}: {l}"),
-        None => match gap_at(reply, t) {
-            Some(g) => format!(
-                "{at}: {}",
-                uncovered_text(reply, p, g, dated(p, reply.from, reply.to), stopped)
-            ),
+        None => match uncovered_line(reply, p, t, dated(p, reply.from, reply.to), stopped) {
+            Some(line) => format!("{at}: {line}"),
             None => format!("{at}: not recorded"),
         },
     }
@@ -1886,6 +1942,8 @@ struct Colours {
     idle: Color32,
     unconstrained: Color32,
     gap: Color32,
+    /// Item 531: the seconds whose stored labels were not read, a solid grey in the gap's colour, fainter.
+    not_read: Color32,
     /// The time a workload filter leaves out (H3-01): neutral, fainter than idle.
     filtered: Color32,
     /// A workload without a colour of its own ("Other").
@@ -1906,6 +1964,7 @@ impl Colours {
             idle: v.weak_text_color().gamma_multiply(0.2),
             unconstrained: v.text_color().gamma_multiply(0.4),
             gap: v.weak_text_color(),
+            not_read: v.weak_text_color().gamma_multiply(0.45),
             filtered: v.weak_text_color().gamma_multiply(0.1),
             other: v.weak_text_color().gamma_multiply(0.7),
             tag: v.weak_text_color(),
@@ -2033,7 +2092,7 @@ pub fn tag_codes(reply: &TimelineReply) -> Vec<String> {
 
 /// The lanes of a reply.
 fn build_lanes(
-    reply: &TimelineReply,
+    reply: &Answered,
     state: &TimelineState,
     c: &Colours,
     strips: &[Strip],
@@ -2253,7 +2312,7 @@ pub(crate) fn limiter_fill(state: State, limiter: Option<&str>, visuals: &egui::
 /// without the AI phase lane; `devices` name the GPUs, drives and adapters (the model's, `Model::device_names`, as this
 /// page's), `visuals` give the theme's colours.
 pub(crate) fn context_lanes(
-    reply: &TimelineReply,
+    reply: &Answered,
     devices: &std::sync::Arc<DeviceNames>,
     visuals: &egui::Visuals,
 ) -> Vec<Lane> {
@@ -2319,9 +2378,33 @@ fn ai_phase_lane(reply: &TimelineReply, c: &Colours) -> Option<Lane> {
     })
 }
 
+/// Item 531: the words of a not-read span in the Not recorded lane and in the legend.
+pub const NOT_READ_LANE: &str = "Not read";
+
+/// The parts of the reply's range that no run covers, in time order, `true` for a part inside a not-read span (item
+/// 531): a gap split where such a span starts and ends.
+fn gap_parts(reply: &Answered) -> Vec<(i64, i64, bool)> {
+    let spans: Vec<(i64, i64)> = reply
+        .not_read
+        .iter()
+        .map(|(a, b)| (a.micros(), b.micros()))
+        .collect();
+    pieces(reply)
+        .iter()
+        .filter(|g| g.span.is_none())
+        .flat_map(|g| {
+            lanes::cover((g.from, g.to), &spans)
+                .into_iter()
+                .map(|p| (p.from, p.to, p.span.is_some()))
+        })
+        .collect()
+}
+
 /// The "Not recorded" lane: the seconds no run covers. H3-01 (BC-1056): under a workload filter those seconds are
-/// recorded time the filter leaves out, so the lane is "Filtered out", neutral, not hatched.
-fn not_recorded_lane(reply: &TimelineReply, c: &Colours, strips: &[Strip]) -> Lane {
+/// recorded time the filter leaves out, so the lane is "Filtered out", neutral, not hatched. Item 531: the seconds whose
+/// stored labels were not read are drawn apart, a solid grey fainter than a gap's hatch, named "Not read" in the lane;
+/// a strip of the aggregated sizes keeps its share of seconds without a run.
+fn not_recorded_lane(reply: &Answered, c: &Colours, strips: &[Strip]) -> Lane {
     let (name, hover, fill) = match reply.workload {
         Some(w) => (
             "Filtered out",
@@ -2338,28 +2421,38 @@ fn not_recorded_lane(reply: &TimelineReply, c: &Colours, strips: &[Strip]) -> La
         ),
     };
     let segments = if strips.is_empty() {
-        pieces(reply)
-            .iter()
-            .filter(|p| p.span.is_none())
-            .map(|p| Segment {
-                from: p.from,
-                to: p.to,
-                fill,
-                text: None,
+        gap_parts(reply)
+            .into_iter()
+            .map(|(from, to, not_read)| Segment {
+                from,
+                to,
+                fill: if not_read {
+                    Fill::Solid(c.not_read)
+                } else {
+                    fill
+                },
+                text: not_read.then(|| NOT_READ_LANE.to_owned()),
             })
             .collect()
     } else {
-        // TL-AGG: a bin is not recorded when most of its seconds are; touching bins are drawn as one span.
+        // TL-AGG: a bin is not recorded when most of its seconds are; touching bins of one fill are drawn as one span.
+        // Item 531: a bin whose seconds without a run are mostly not read is drawn as not read.
         let mut segments: Vec<Segment> = Vec::new();
         for s in strips.iter().filter(|s| s.mostly_unrecorded()) {
             let (from, to) = (s.from.micros(), s.to.micros());
+            let read = not_read_share(reply, s);
+            let (fill, text) = if read * 2.0 > s.unrecorded_share() {
+                (Fill::Solid(c.not_read), Some(NOT_READ_LANE.to_owned()))
+            } else {
+                (fill, None)
+            };
             match segments.last_mut() {
-                Some(last) if last.to == from => last.to = to,
+                Some(last) if last.to == from && last.fill == fill => last.to = to,
                 _ => segments.push(Segment {
                     from,
                     to,
                     fill,
-                    text: None,
+                    text,
                 }),
             }
         }
@@ -2381,7 +2474,7 @@ pub fn ticks(p: &FormatProfile, range: (Timestamp, Timestamp), width: f32) -> Ve
 
 /// The hover text of the lanes at a lane and a time.
 fn hover_text(
-    reply: &TimelineReply,
+    reply: &Answered,
     lanes: &[Lane],
     strips: &[Strip],
     (lane, t): (usize, i64),
@@ -2409,10 +2502,16 @@ fn hover_text(
             workload_lines(s, p)
         } else if lane + 1 == lanes.len() {
             let name = lanes.get(lane).map_or("Not recorded", |l| l.name.as_str());
-            vec![format!(
+            // Item 531: the seconds whose stored labels were not read are counted apart.
+            let read = not_read_share(reply, s);
+            let mut lines = vec![format!(
                 "{name}: {}",
-                percent(p, 100.0 * s.unrecorded_share())
-            )]
+                percent(p, 100.0 * (s.unrecorded_share() - read).max(0.0))
+            )];
+            if read > 0.0 {
+                lines.push(format!("{NOT_READ_LANE}: {}", percent(p, 100.0 * read)));
+            }
+            lines
         } else {
             Vec::new()
         }
@@ -2428,10 +2527,10 @@ fn hover_text(
     let mut lines = match (bin, run_at(reply, at)) {
         (Some(lines), _) => lines,
         (None, Some(r)) => run_lines(r, p, dated, devices),
-        (None, None) => vec![match gap_at(reply, at) {
-            Some(g) => uncovered_text(reply, p, g, dated, stopped),
-            None => format!("{}: not recorded", when(p, at, dated)),
-        }],
+        (None, None) => vec![
+            uncovered_line(reply, p, at, dated, stopped)
+                .unwrap_or_else(|| format!("{}: not recorded", when(p, at, dated))),
+        ],
     };
     // Marks within 1 % of the range of the pointer.
     let near = reply.to.micros_since(reply.from) / 100;
@@ -2738,7 +2837,7 @@ struct Built {
 /// Builds what a pass draws from `reply` with the page's options in `state`, the catalogue `series` (the score
 /// lanes' series), the profile `p`, the colours `c` and the strip size `size`.
 fn build(
-    reply: &TimelineReply,
+    reply: &Answered,
     state: &TimelineState,
     series: &BTreeMap<SeriesId, SeriesInfo>,
     (p, c, size): (&FormatProfile, &Colours, StripSize),
@@ -2812,7 +2911,7 @@ fn kept_build(app: &App, c: &Colours, size: StripSize) -> Option<Arc<Built>> {
 fn lanes_part(
     ui: &mut egui::Ui,
     app: &mut App,
-    (reply, current): (&TimelineReply, bool),
+    (reply, current): (&Answered, bool),
     size: StripSize,
 ) -> Option<Arc<Built>> {
     let colours = Colours::of(ui);
@@ -2995,7 +3094,7 @@ fn legend_entry(ui: &mut egui::Ui, fill: Fill, name: &str, colour: &str) {
 /// `scores`: whether score lanes are drawn.
 fn legend(
     ui: &mut egui::Ui,
-    reply: &TimelineReply,
+    reply: &Answered,
     c: &Colours,
     (workloads, details, scores): (&[u8], bool, bool),
 ) {
@@ -3048,6 +3147,15 @@ fn legend(
                 Fill::Solid(c.filtered),
                 "Filtered out",
                 "very faint grey",
+            );
+        }
+        // Item 531: only while the answer holds seconds whose stored labels were not read.
+        if !reply.not_read.is_empty() {
+            legend_entry(
+                ui,
+                Fill::Solid(c.not_read),
+                NOT_READ_LANE,
+                "faint grey, named in the Not recorded lane",
             );
         }
         // Item 318: the resource lanes' roles while the lanes are drawn, the lowest by Explain's word.
@@ -3532,7 +3640,7 @@ fn short_button(ui: &mut egui::Ui, short: &str, name: &'static str, hover: &str)
 /// wraps), the workload, the verdict, the tags and a reason other than the highest score, one "how long" row (the
 /// limiter's episode, else the run's span) with the programs under the row they come from, the session with its
 /// frame rates, the status and the fold "How Perfy decided".
-fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes: Option<f32>) {
+fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &Answered, lanes: Option<f32>) {
     let p = app.profile.clone();
     widgets::card(ui, "Explain", |ui| {
         let Some(view) = app.timeline.explain.clone() else {
@@ -3578,13 +3686,10 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
             }
         });
         // A second in a gap has nothing to explain: one line, no per-field absences.
-        if let Some(g) = gap {
-            widgets::named_value(
-                ui,
-                "Explain verdict",
-                &uncovered_text(reply, &p, g, dated, app.model.recording_stopped()),
-                false,
-            );
+        if gap.is_some() {
+            let stopped = app.model.recording_stopped();
+            let line = uncovered_line(reply, &p, at, dated, stopped).unwrap_or_default();
+            widgets::named_value(ui, "Explain verdict", &line, false);
             return;
         }
         let devices = app.timeline.devices.clone();
@@ -4317,7 +4422,7 @@ mod tests {
         } else {
             Vec::new()
         };
-        build_lanes(r, &TimelineState::default(), &c, &strips)
+        build_lanes(&r.clone().into(), &TimelineState::default(), &c, &strips)
     }
 
     fn spans(lane: &Lane) -> Vec<(i64, i64)> {
@@ -4715,7 +4820,12 @@ mod tests {
         let r = reply(vec![a, b, run(20, 30, LabelState::Idle, None)]);
         assert_eq!(tag_codes(&r), ["bg_spinner", "paging"]);
         let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
-        let lanes = build_lanes(&r, &TimelineState::with_details(true), &c, &[]);
+        let lanes = build_lanes(
+            &r.clone().into(),
+            &TimelineState::with_details(true),
+            &c,
+            &[],
+        );
         let paging = lanes
             .iter()
             .find(|l| l.name == "Hard page faults")
@@ -4779,7 +4889,11 @@ mod tests {
             run(60, 64, LabelState::Unconstrained, None),
             run(64, 180, LabelState::Limited, Some("CPU_ALL")),
         ]);
-        let lines = period_lines(&period_block(&r, &p, &DeviceNames::default()));
+        let lines = period_lines(&period_block(
+            &r.clone().into(),
+            &p,
+            &DeviceNames::default(),
+        ));
         assert_eq!(
             lines[1..],
             [
@@ -4796,7 +4910,11 @@ mod tests {
         long.workload = Some(2);
         let mut short = run(299, 300, LabelState::Unconstrained, None);
         short.workload = Some(2);
-        let block = period_block(&reply(vec![long, short]), &p, &DeviceNames::default());
+        let block = period_block(
+            &reply(vec![long, short]).into(),
+            &p,
+            &DeviceNames::default(),
+        );
         assert_eq!(block.workloads[0].rows.len(), 1, "{block:?}");
         assert_eq!(gap_count(&reply(Vec::new())), 1);
     }
@@ -4812,7 +4930,7 @@ mod tests {
             run(70, 90, LabelState::Limited, Some("MEMORY")),
             run(90, 100, LabelState::Unconstrained, None),
         ]);
-        let block = period_block(&r, &p, &DeviceNames::default());
+        let block = period_block(&r.clone().into(), &p, &DeviceNames::default());
         assert_eq!(block.workloads[0].rows.len(), 4, "{block:?}");
     }
 
@@ -4884,7 +5002,7 @@ mod tests {
                 details,
                 ..TimelineState::default()
             };
-            let lanes = build_lanes(&r, &state, &c, &[]);
+            let lanes = build_lanes(&r.clone().into(), &state, &c, &[]);
             let names: Vec<&str> = lanes.iter().map(|l| l.name.as_str()).collect();
             assert_eq!(
                 &names[..3],
@@ -4914,7 +5032,7 @@ mod tests {
             );
         }
         let plain = reply(vec![run(0, 10, LabelState::Idle, None)]);
-        let lanes = build_lanes(&plain, &TimelineState::default(), &c, &[]);
+        let lanes = build_lanes(&plain.clone().into(), &TimelineState::default(), &c, &[]);
         assert!(lanes.iter().all(|l| l.name != "AI phase"));
     }
 
@@ -4993,7 +5111,7 @@ mod tests {
             ..TimelineState::default()
         };
         let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
-        let lanes = build_lanes(&r, &state, &c, &[]);
+        let lanes = build_lanes(&r.clone().into(), &state, &c, &[]);
         let segments = |lane: &str| {
             lanes
                 .iter()
@@ -5063,7 +5181,7 @@ mod tests {
                 ..TimelineState::default()
             };
             let c = Colours::from_visuals(&crate::ui::visuals(theme));
-            let lanes = build_lanes(&r, &state, &c, &[]);
+            let lanes = build_lanes(&r.clone().into(), &state, &c, &[]);
             let fills = |lane: &str| -> Vec<Fill> {
                 lanes
                     .iter()

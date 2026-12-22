@@ -32,6 +32,8 @@
 //! - Protocol 8 (item 219): `HistorySpan` reads the oldest data per retention tier on the query pool. Protocol 9 (item
 //!   479, DEC-251, [`records_wire`]): `QueryRecords` reads, for each group of series, the highest 1-minute mean of
 //!   their sum since their component last changed, on the query pool as one of the caller's costly store reads.
+//!   Protocol 10 (item 531, [`timeline_wire::timeline_not_read`]): `TimelineNotRead` is `Timeline` with the spans of
+//!   the range whose stored labels were not read, from the same reads, one of the caller's costly store reads.
 //! - Agents (M4a.1, ipc.md §7): the installed service also serves `\\.\pipe\Perfy.Agent.v1` (same descriptor and
 //!   readers, agent client kind only; the UI pipe refuses that kind); a console-host pipe serves both message sets
 //!   (ipc.md §1), the agent set when the host has an [`AgentHub`]. Agent connections run
@@ -194,7 +196,7 @@ pub struct Limits {
     /// A store request not answered within this time gets `Error{Timeout}`.
     pub query_timeout: Duration,
     /// Costly store reads (`QuerySeries`, `QuerySeriesMeans`, `QuerySeriesCoverage`, `Timeline`, `Compare`, `Advice`, `Explain`,
-    /// `Sessions`, `HistorySpan`, `QueryRecords`) of one caller SID running on the query pool at a time, counted until each job ends, also after
+    /// `Sessions`, `HistorySpan`, `QueryRecords`, `TimelineNotRead`) of one caller SID running on the query pool at a time, counted until each job ends, also after
     /// its request timed out (CR-R10-F02); one more gets `Unavailable`.
     pub jobs_per_caller: usize,
     /// Subscriptions per connection.

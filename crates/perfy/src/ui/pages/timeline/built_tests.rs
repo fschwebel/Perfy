@@ -148,7 +148,7 @@ fn the_kept_build_follows_each_of_its_inputs() {
     // An answer written to the page, as one read from the cache.
     let mut other = answer();
     other.runs[1].limiter = Name::cut("MEM");
-    *h.state_mut().timeline.data = Some(Ok(Arc::new(other)));
+    *h.state_mut().timeline.data = Some(Ok(Arc::new(other.into())));
     before = check(&mut h, "another answer", &before);
     h.state_mut().timeline.details = true;
     before = check(&mut h, "Details", &before);

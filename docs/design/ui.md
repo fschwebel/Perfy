@@ -965,7 +965,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     zooms the page to the session with a tenth of its length either side, not after the clock
     (`context::session_zoom`), where the lanes show it; Enter or Space on the focused lanes selects the cursor's
     second, or holds it for the readout as a click does. The charts and the heat strip keep their clicks. The hover text gives the run under the pointer field by field, or the time not
-    recorded, and what a click does there. The lanes' hover goes through the page's one rule (`history::Pointer`,
+    recorded (or not read, item 531, §3.3), and what a click does there. The lanes' hover goes through the page's one rule (`history::Pointer`,
     `Pointer::lanes`): while a cursor placed from Bottlenecks holds, a pointer at rest on the lanes moves nothing and
     gets no hover text, and a move or a press on them ends the placed cursor, as on a chart (SD10, BC-2968; see the
     cursor readout).
@@ -1548,6 +1548,21 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "Filtered out (Compiling only): ..." and the period closes with "Filtered out: <length>" (H3-01, BC-1056). Test:
   `ui_timeline` `no_label_runs_the_limit_and_the_confidence_together_in_both_themes`,
   `a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes`.
+- Not read (item 531, BC-132): a second no run covers that lies in a span whose stored labels the service could not
+  read (a block that does not decode, in place or moved to quarantine; [ipc.md](ipc.md) §6.3 v10) is not a gap: the
+  cursor, the hover and Explain show one line, "Not read: the stored labels of this block do not decode · span
+  (length)" (the span's part within the gap), with or without a workload filter. In the Not recorded lane (Filtered
+  out under a filter) its part is a solid grey fainter than a gap's hatch (the gap's grey at 45 %), named "Not read"
+  in the segment, and the legend's State row has the entry "Not read" while the answer holds such a span; a strip of
+  the aggregated sizes is drawn so when most of its seconds without a run are not read, and its hover gives "Not
+  recorded: n %" and "Not read: n %" apart. The visible period closes with "· Not read: <length>" after the gaps,
+  which no longer count those seconds. Measurements' lanes item (§3.2) words and draws them the same. A service of
+  protocol 9 or older sends no span: those seconds keep the gap's line, with no error. Tests: `ui_timeline`
+  `a_second_not_read_is_worded_not_read_in_both_themes`,
+  `an_older_service_keeps_the_gap_words_without_an_error_in_both_themes`,
+  `hostile_not_read_spans_keep_bottlenecks_drawing`; `ui_history_lanes`
+  `a_second_not_read_is_worded_not_read_on_the_lanes_in_both_themes`,
+  `hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing`.
 - Visible period (DEC-128): a block under the lanes, each line its own node: the heading "Visible period (<length>)",
   one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
   share ("Limited by GPU · 93 %", "Not limited", "Not limited (idle)", "Capped by vsync") with a small bar, and the

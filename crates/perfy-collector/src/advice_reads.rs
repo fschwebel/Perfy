@@ -74,6 +74,8 @@ pub(crate) struct UnreadSpan {
     pub to: i64,
     /// The series, the block and why: "label.tags: the block of 2026-10-04T00:00:00Z does not decode (...)".
     pub cause: String,
+    /// Item 531: the block was moved to quarantine (item 529), not met in place by the read.
+    pub quarantined: bool,
 }
 
 impl UnreadSpan {
@@ -87,6 +89,9 @@ impl UnreadSpan {
         self.from < to && from < self.to
     }
 }
+
+/// How [`unread_spans`] words a block that does not decode where it is stored.
+const IN_PLACE: &str = "does not decode";
 
 /// The spans of `[from, to)` whose samples of `e` are unknown: those of the blocks of `corrupt`, the rows a read of that
 /// range could not decode, and (item 529) those of the raw rows of `e` moved to quarantine, its chunks and its group's
@@ -128,6 +133,7 @@ fn spans(
                     e.metric,
                     crate::format::utc(start),
                 ),
+                quarantined: how != IN_PLACE,
             });
         }
     };
@@ -139,7 +145,7 @@ fn spans(
             ),
             _ => (view.block_end(e.group, c.ts)?, "the block"),
         };
-        add(c.ts, end, what, "does not decode", &c.reason);
+        add(c.ts, end, what, IN_PLACE, &c.reason);
     }
     // Item 529 (BC-977): a row the daily job or an upgrade's blob rewrite moved to quarantine is no longer read: its
     // chunk's ticks read as samples without a value, its ticks row's seconds as seconds without a tick.

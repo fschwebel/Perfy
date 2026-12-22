@@ -784,7 +784,11 @@ impl Feed for AskedRangeFeed {
     fn send(&mut self, command: Command) {
         match command {
             Command::Timeline { request, query } => {
-                let result = Ok(within(&self.reply, (query.from, query.to)));
+                let result = Ok(perfy_wire::timeline::TimelineNotRead {
+                    reply: within(&self.reply, (query.from, query.to)),
+                    not_read: Vec::new(),
+                    not_read_left_out: 0,
+                });
                 self.answers.push(Event::Timeline { request, result });
             }
             other => {
@@ -1802,4 +1806,76 @@ fn slow_the_overview_at_6_h_reports_its_frame_times_with_and_without_the_lanes()
             "{name}: {median:?}"
         );
     }
+}
+
+/// Item 531: Measurements over the fixture, [`reply`] and a not-read span over its 20 s without a run (200 to 180 s
+/// before the end), showing the 10 minutes before the minute of the trace's end, and that range.
+fn page_not_read(look: Look) -> (Harness<'static, App>, (Timestamp, Timestamp)) {
+    let source = fixture_source().with_timeline(reply()).with_not_read(vec![
+        perfy_wire::timeline::NotReadSpan {
+            from: at(200),
+            to: at(180),
+            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+        },
+    ]);
+    let mut h = source_harness(source, look);
+    open(&mut h, "Measurements");
+    tall(&mut h);
+    let range = show_custom(&mut h, 600);
+    tall(&mut h);
+    (h, range)
+}
+
+/// Item 531 (BC-132): on the Not recorded lane of Measurements, a second whose stored labels were not read is worded
+/// "Not read", in the hover and in the lanes' cursor text, not as a gap. In both themes.
+#[test]
+fn a_second_not_read_is_worded_not_read_on_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, range) = page_not_read(look);
+        let p = point(&h, 2, at(190), range);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(60);
+        let p_ = profile(look);
+        let line = format!(
+            "Not read: the stored labels of this block do not decode \u{b7} {}\u{2013}{} (20\u{a0}s)",
+            p_.time(at(200)),
+            p_.time(at(181))
+        );
+        assert!(shows(&h, &line), "the hover: {line}");
+        let lanes = h.get_by_label(LANES_NODE).value().unwrap_or_default();
+        assert!(lanes.ends_with(&line), "{lanes}");
+        assert!(!shows(&h, "Not recorded: no data"), "no gap line");
+        pointer_away(&mut h);
+    }
+}
+
+/// Item 531 (AGENTS.md section 15): hostile not-read spans over the lanes' range never stop the lanes or the charts.
+#[test]
+fn hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing() {
+    perfy_testkit::check("lanes-hostile-not-read", 6, |rng, case| {
+        let look = if rng.chance(0.5) { DARK } else { LIGHT };
+        let source = fixture_source()
+            .with_timeline(reply())
+            .with_not_read(common::hostile::not_read(rng, Some((at(900), at(0)))));
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        h.set_size(egui::vec2(640.0, 8000.0));
+        h.run();
+        if let Some(p) = plot_point(&h) {
+            click(&mut h, p);
+        }
+        let faults: Vec<String> = h
+            .state()
+            .faults_on(Page::History)
+            .iter()
+            .map(|(_, f)| f.message.clone())
+            .collect();
+        if !faults.is_empty() {
+            return Err(format!("case {case}: {faults:?}"));
+        }
+        if history_plot_frames(&h).is_empty() {
+            return Err(format!("case {case}: no chart"));
+        }
+        Ok(())
+    });
 }

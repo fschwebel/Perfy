@@ -406,6 +406,7 @@ fn hostile_case(
     if rng.chance(0.7) {
         source = source
             .with_timeline(hostile::timeline(rng))
+            .with_not_read(hostile::not_read(rng, None))
             .with_sessions(hostile::sessions(rng))
             .with_health(hostile::health(rng));
     }

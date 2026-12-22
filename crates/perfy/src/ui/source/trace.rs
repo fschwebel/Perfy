@@ -45,6 +45,8 @@ pub struct TraceSource {
     no_process_message: bool,
     /// The answer to every `Timeline` request, if set (without it: `Unsupported`, as over an older service).
     timeline: Option<perfy_wire::timeline::TimelineReply>,
+    /// The not-read spans of every `Timeline` answer (item 531; none: as from a service of protocol 9 or older).
+    not_read: Vec<perfy_wire::timeline::NotReadSpan>,
     /// The answer to every `Sessions` request, if set (without it: `Unsupported`, as over an older service).
     sessions: Option<perfy_wire::sessions::SessionsReply>,
     /// The answer to `Health`, if set (without it: `Unsupported`).
@@ -100,6 +102,7 @@ impl TraceSource {
             comparison: None,
             no_process_message: false,
             timeline: None,
+            not_read: Vec::new(),
             sessions: None,
             health: None,
             protocol: perfy_wire::ui::PROTO_VERSION,
@@ -132,6 +135,13 @@ impl TraceSource {
     /// Answers every `Timeline` request with `timeline`.
     pub fn with_timeline(mut self, timeline: perfy_wire::timeline::TimelineReply) -> TraceSource {
         self.timeline = Some(timeline);
+        self
+    }
+
+    /// Adds `spans` to every `Timeline` answer as the spans whose stored labels were not read (item 531), as a
+    /// service of protocol 10 sends them; any spans, the window's checks are those of a reply off the pipe.
+    pub fn with_not_read(mut self, spans: Vec<perfy_wire::timeline::NotReadSpan>) -> TraceSource {
+        self.not_read = spans;
         self
     }
 
@@ -827,6 +837,18 @@ impl DataSource for TraceSource {
                 ErrorKind::Unsupported,
                 "a recorded trace has no bottleneck data",
             )
+        })
+    }
+
+    fn timeline_not_read(
+        &mut self,
+        request: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineNotRead, SourceError> {
+        let reply = self.timeline(request)?;
+        Ok(perfy_wire::timeline::TimelineNotRead {
+            reply,
+            not_read: self.not_read.clone(),
+            not_read_left_out: 0,
         })
     }
 

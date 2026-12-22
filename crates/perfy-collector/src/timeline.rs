@@ -49,7 +49,62 @@ pub(crate) struct StoredRead {
     /// series (they can overlap): their seconds are left out of `labels`, as a record with a field that did not read
     /// is not the stored record (a `label.tags` block read as "no tag", a `label.state` block as no label).
     pub unread: Vec<UnreadSpan>,
+    /// Item 531: the ticks (µs, in time order) left out of `labels` because a span of `unread` holds them: those for
+    /// which a series read gave a point.
+    pub skipped: Vec<i64>,
 }
+
+impl StoredRead {
+    /// Item 531 (BC-977): the seconds this read leaves out, as spans of [`StoredRead::unread`] cut to its skipped
+    /// ticks: each stretch of skipped ticks ([`TICK_JOIN_US`]), to its last tick's second, within its
+    /// span; a span without a skipped tick whole (no series read gave a tick there: the block's ticks are unknown).
+    /// Each keeps its span's cause. BOUND: one span per stretch, at most one per skipped tick.
+    pub(crate) fn left_out(&self) -> Vec<UnreadSpan> {
+        let mut out = Vec::new();
+        for u in &self.unread {
+            let first = self.skipped.partition_point(|t| *t < u.from);
+            let ticks = self
+                .skipped
+                .get(first..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|t| **t < u.to);
+            let mut piece: Option<(i64, i64)> = None;
+            let mut any = false;
+            for &t in ticks {
+                any = true;
+                let end = t.saturating_add(1_000_000).min(u.to);
+                piece = match piece {
+                    Some((a, b)) if t.saturating_sub(b) < TICK_JOIN_US => Some((a, end.max(b))),
+                    Some((a, b)) => {
+                        out.push(UnreadSpan {
+                            from: a,
+                            to: b,
+                            ..u.clone()
+                        });
+                        Some((t, end))
+                    }
+                    None => Some((t, end)),
+                };
+            }
+            match piece {
+                Some((a, b)) if a < b => out.push(UnreadSpan {
+                    from: a,
+                    to: b,
+                    ..u.clone()
+                }),
+                _ if !any => out.push(u.clone()),
+                _ => {}
+            }
+        }
+        out.sort_by_key(|u| (u.from, u.to));
+        out
+    }
+}
+
+/// Item 531: a skipped tick that comes less than this after the end of the stretch before (µs; its last tick's second)
+/// joins it, so that ticks a little more than a second apart make one stretch; a whole second without a tick ends it.
+const TICK_JOIN_US: i64 = 1_000_000;
 
 /// The stored per-second records of `[from, to)`, by second, from every label series (the tests' whole records).
 #[cfg(test)]
@@ -137,11 +192,13 @@ pub(crate) fn stored_labels(
     }
     // R476-B1: the conversion of a long range takes as long as its reads, so it stops at the job's interrupt too.
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     for (n, (t, values)) in by_tick.into_iter().enumerate() {
         if n % CONVERT_CHECK_EVERY == 0 {
             crate::advice_cmd::checkpoint()?;
         }
         if unread.iter().any(|u| u.holds(t)) {
+            skipped.push(t);
             continue;
         }
         let l = StoredLabel::from_values(
@@ -159,6 +216,7 @@ pub(crate) fn stored_labels(
     Ok(StoredRead {
         labels: out,
         unread,
+        skipped,
     })
 }
 
@@ -184,6 +242,154 @@ pub(crate) fn unread_text(unread: &[UnreadSpan]) -> Option<String> {
         ),
         sanitize::MAX_LINE,
     ))
+}
+
+/// One minute, µs: the bucket of the L1 label rollups.
+const MINUTE_US: i64 = 60_000_000;
+
+/// Item 531 (BC-977, BC-3492): the spans of `[from, to)` whose seconds the per-minute timeline leaves out for a label
+/// block whose samples are unknown, from the label rollups `read` of that range. The rollups leave out the seconds of a
+/// block of a series that places a second in them (`label_rollup::leaves_seconds_out`) moved to quarantine, and a day
+/// computed from raw data has no second where a block it read does not decode in place and the seconds hold no state
+/// (`read.corrupt`). A span is one of those blocks cut to the minutes of the rollups that hold no second (a block moved
+/// after its day's rollups were written left them whole, and its minutes are read) and that hold a tick of the block
+/// ([`tick_minutes`]; all of them when its ticks are unknown), so that the time without ticks inside a block (the
+/// service stopped) stays a gap. The cause names the block (an in-place row by its group's labels, as
+/// `LabelRead::corrupt` does not name the series). In time order, without overlap.
+///
+/// BOUND: one quarantine query per label series, a read of each block's span for its ticks (one series, or more while
+/// a series gives no point), and each minute of the range visited at most once.
+pub(crate) fn minute_unread(
+    view: &StoreView,
+    read: &perfy_store::label_rollup::LabelRead,
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<UnreadSpan>, String> {
+    let minutes: std::collections::BTreeSet<i64> = read
+        .days
+        .iter()
+        .flat_map(|r| {
+            r.buckets
+                .iter()
+                .filter(|b| b.seconds > 0)
+                .map(move |b| r.bucket_start(b).micros())
+        })
+        .collect();
+    let mut blocks: Vec<UnreadSpan> = Vec::new();
+    for c in &read.corrupt {
+        let end = view
+            .block_end(LABEL_GROUP.id, c.ts)
+            .map_err(ctx("labels"))?;
+        let (a, b) = (
+            c.ts.micros().max(from.micros()),
+            end.micros().min(to.micros()),
+        );
+        if a < b {
+            blocks.push(UnreadSpan {
+                from: a,
+                to: b,
+                cause: format!(
+                    "labels: the block of {} does not decode ({})",
+                    format::utc(c.ts),
+                    c.reason
+                ),
+                quarantined: false,
+            });
+        }
+    }
+    let entries = view.series().map_err(ctx("catalogue"))?;
+    let mut inputs: Vec<&perfy_store::catalogue::SeriesEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.group == LABEL_GROUP.id && perfy_store::label_rollup::leaves_seconds_out(&e.metric)
+        })
+        .collect();
+    // The state first: the series whose ticks [`tick_minutes`] reads first.
+    inputs.sort_by_key(|e| e.metric != "label.state");
+    for e in &inputs {
+        crate::advice_cmd::checkpoint()?;
+        blocks.extend(
+            crate::advice_reads::unread_spans(view, e, &[], (from, to)).map_err(ctx("labels"))?,
+        );
+    }
+    blocks.sort_by_key(|u| (u.from, u.to));
+    let mut out: Vec<UnreadSpan> = Vec::new();
+    let mut done = i64::MIN;
+    let mut visited = 0usize;
+    for u in blocks {
+        let start = u.from.max(done);
+        if start >= u.to {
+            continue;
+        }
+        let ticks = tick_minutes(view, &inputs, (start, u.to))?;
+        let mut piece: Option<(i64, i64)> = None;
+        let flush = |piece: &mut Option<(i64, i64)>, out: &mut Vec<UnreadSpan>| {
+            if let Some((a, b)) = piece.take() {
+                out.push(UnreadSpan {
+                    from: a,
+                    to: b,
+                    cause: u.cause.clone(),
+                    quarantined: u.quarantined,
+                });
+            }
+        };
+        let mut m = start.div_euclid(MINUTE_US).saturating_mul(MINUTE_US);
+        while m < u.to {
+            visited += 1;
+            if visited.is_multiple_of(CONVERT_CHECK_EVERY) {
+                crate::advice_cmd::checkpoint()?;
+            }
+            let next = m.saturating_add(MINUTE_US);
+            let (a, b) = (m.max(start), next.min(u.to));
+            let left = !minutes.contains(&m) && ticks.as_ref().is_none_or(|t| t.contains(&m));
+            if !left {
+                flush(&mut piece, &mut out);
+            } else {
+                match &mut piece {
+                    Some((_, end)) => *end = b,
+                    None => piece = Some((a, b)),
+                }
+            }
+            if next <= m {
+                break;
+            }
+            m = next;
+        }
+        flush(&mut piece, &mut out);
+        done = done.max(u.to);
+    }
+    Ok(out)
+}
+
+/// Item 531: the minutes (start, µs) of `[from, to)` that hold a tick of the label group, from the first of `series`
+/// whose read gives a point there (a moved chunk reads as samples without a value at its ticks; a chunk that does not
+/// decode gives none, and the next series is read); `None` when none gives one (the ticks row of the block is unknown).
+fn tick_minutes(
+    view: &StoreView,
+    series: &[&perfy_store::catalogue::SeriesEntry],
+    (from, to): (i64, i64),
+) -> Result<Option<std::collections::BTreeSet<i64>>, String> {
+    for e in series {
+        let read = view
+            .read_series(
+                e.id,
+                Timestamp::from_micros(from),
+                Timestamp::from_micros(to),
+            )
+            .map_err(ctx("labels"))?;
+        if !read.points.is_empty() {
+            return Ok(Some(
+                read.points
+                    .iter()
+                    .map(|p| {
+                        p.ts.micros()
+                            .div_euclid(MINUTE_US)
+                            .saturating_mul(MINUTE_US)
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Seconds converted by [`stored_labels`] between two checks of the job's interrupt.
@@ -679,10 +885,14 @@ pub fn render_timeline(
                 .flat_map(|d| d.buckets.iter())
                 .map(|b| b.seconds)
                 .sum();
+            // Item 531 (BC-3492): the minutes the rollups leave out for a label block whose samples are unknown.
+            let unread = minute_unread(view, &read, (from, end))?;
             if seconds == 0 {
-                out.push_str(
-                    "no label in the range (the online classifier runs with the native source)\n",
-                );
+                out.push_str(if unread.is_empty() {
+                    "no label in the range (the online classifier runs with the native source)\n"
+                } else {
+                    "no label read in the range\n"
+                });
             } else {
                 out.push_str(&per_minute(&read.days, from, end));
             }
@@ -691,6 +901,9 @@ pub fn render_timeline(
                     "note: {} stored day(s) of label rollups could not be read and were recomputed\n",
                     read.corrupt_days.len()
                 ));
+            }
+            if let Some(text) = unread_text(&unread) {
+                out.push_str(&format!("note: {text}\n"));
             }
         }
     }

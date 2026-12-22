@@ -585,6 +585,42 @@ fn os_any_client_reads_the_history_span() {
     }
 }
 
+/// Item 531 (protocol 10): any client asks `TimelineNotRead` over the pipe and gets the Timeline reply with its not-read
+/// spans (none on an empty store); a range the Timeline refuses is refused the same way, and the connection stays.
+#[test]
+fn os_any_client_asks_the_timeline_with_its_not_read_spans() {
+    use perfy_wire::timeline::{TimelinePer, TimelineRequest};
+    let dir = TestDir::new("ipc-timeline-not-read");
+    drop(
+        perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+            .expect("an empty store"),
+    );
+    let name = test_name();
+    let server = IpcServer::start_readers(&name, dir.join("perfy.db"), Vec::new()).expect("server");
+    let mut c = client(&name);
+    let ask = |hours: i64| {
+        Request::TimelineNotRead(TimelineRequest {
+            from: Timestamp::from_secs(1_790_000_000),
+            to: Timestamp::from_secs(1_790_000_000 + hours * 3600),
+            per: TimelinePer::Second,
+            workload: None,
+        })
+    };
+    let refused = c.request(ask(7), WAIT).expect_err("over 6 hours");
+    assert_eq!(code(refused), ErrorCode::BadRequest);
+    match c.request(ask(1), WAIT).expect("a timeline") {
+        Reply::TimelineNotRead(t) => {
+            assert_eq!(
+                (t.reply.runs.len(), t.not_read.len(), t.not_read_left_out),
+                (0, 0, 0),
+                "{t:?}"
+            );
+        }
+        other => panic!("not a TimelineNotRead reply: {other:?}"),
+    }
+    drop(server);
+}
+
 /// Item 479 (protocol 9): any client asks the records of groups of series over the pipe; a series outside the
 /// catalogue is refused with `UnknownSeries` and the connection stays usable.
 #[test]

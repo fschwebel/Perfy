@@ -687,7 +687,7 @@ pub(crate) fn cross_scan_with(
         };
         let from = Timestamp::from_micros(first.saturating_sub(preroll));
         let to = Timestamp::from_micros(last.saturating_add(HOUR_US));
-        let crate::timeline::StoredRead { labels, unread } =
+        let crate::timeline::StoredRead { labels, unread, .. } =
             match crate::advice_cmd::optional(crate::timeline::stored_labels(
                 view,
                 entries,

@@ -1731,8 +1731,8 @@ fn timeline_reply(store: &Seeded, (from, to): (i64, i64)) -> perfy_wire::timelin
 /// Item 514 (review 514-tests-3, BC-3321): the pipe's per-second `Timeline` reads the label series of a run's fields.
 /// With the second day's chunk of such a series spoiled, one at a time, the reply has no run in the range and one note
 /// that names the block, its episodes, sessions and events those of the store intact; with the chunk of another series
-/// spoiled, the reply is that of the store intact. The window draws the range's seconds as a gap (the wire carries no
-/// span).
+/// spoiled, the reply is that of the store intact. Since protocol 10 (item 531) `TimelineNotRead` also carries the
+/// seconds left out as not-read spans, which the window words "Not read".
 #[test]
 fn the_pipe_timeline_leaves_out_only_the_runs_of_a_block_of_a_series_they_show() {
     let store = Seeded::build_with("advice-reads-514-pipe", &mut Rng::new(5154), &[]);
@@ -1908,7 +1908,9 @@ fn quarantined_reads<T: std::fmt::Debug>(
     let data = store.spoil(metric);
     let spoiled = format!("{:?}", read(store));
     let moved = store.quarantine(metric);
-    let quarantined = format!("{:?}", read(store)).replace(" and was moved to quarantine", "");
+    let quarantined = format!("{:?}", read(store))
+        .replace(" and was moved to quarantine", "")
+        .replace("quarantined: true", "quarantined: false");
     store.unquarantine(moved, data);
     (intact, spoiled, quarantined)
 }
@@ -2397,7 +2399,8 @@ fn the_cross_scan_reads_a_quarantined_label_ticks_row_as_one_that_does_not_decod
     let moved = perfy_store::quarantine::move_row(&conn, &row).expect("move");
     drop(conn);
     let quarantined = format!("{:?}", scan_parts(&store, &StressHours::default()))
-        .replace(" and was moved to quarantine", "");
+        .replace(" and was moved to quarantine", "")
+        .replace("quarantined: true", "quarantined: false");
     assert_eq!(
         (moved.is_some(), spoiled != intact, quarantined == spoiled),
         (true, true, true)
@@ -2446,5 +2449,171 @@ fn a_block_whose_chunk_and_ticks_row_were_moved_is_one_unknown_span() {
             state_at
         ),
         (vec![day], vec![day], Some(day))
+    );
+}
+
+// Item 531 (TIMELINE-NOT-READ, BC-977, BC-3492): the pipe's `TimelineNotRead` carries the spans whose stored labels were
+// not read, so that the window says "Not read" there instead of drawing a gap.
+
+/// The pipe's `TimelineNotRead` of `[from, to)` at `per`.
+fn timeline_not_read(
+    store: &Seeded,
+    (from, to): (i64, i64),
+    per: perfy_wire::timeline::TimelinePer,
+) -> perfy_wire::timeline::TimelineNotRead {
+    crate::ipc::timeline_wire::timeline_not_read(
+        &store.db,
+        &Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
+        &perfy_wire::timeline::TimelineRequest {
+            from: ts(from),
+            to: ts(to),
+            per,
+            workload: None,
+        },
+    )
+    .expect("timeline")
+}
+
+/// The not-read spans of `r` (s) with their cause, and the count left out.
+fn not_read_of(
+    r: &perfy_wire::timeline::TimelineNotRead,
+) -> (Vec<(i64, i64, perfy_wire::timeline::NotReadCause)>, u32) {
+    (
+        r.not_read
+            .iter()
+            .map(|s| {
+                (
+                    s.from.micros() / 1_000_000,
+                    s.to.micros() / 1_000_000,
+                    s.cause,
+                )
+            })
+            .collect(),
+        r.not_read_left_out,
+    )
+}
+
+/// The stretches the runs of `r` cover (s), touching runs joined.
+fn covered(r: &perfy_wire::timeline::TimelineReply) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for run in &r.runs {
+        let (a, b) = (run.from.micros() / 1_000_000, run.to.micros() / 1_000_000);
+        match out.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The second day's 00:00-06:00: the end of a GAME session (00:00-02:00, ticks each second with a seeded 1 % missing),
+/// then no tick until 13:00.
+const NIGHT: (i64, i64) = (DAY2, DAY2 + 6 * H);
+
+/// Item 531: with the second day's `label.tags` chunk spoiled in place, the per-second reply has no run in the night,
+/// and its not-read spans are the stretches the runs of the store intact cover (00:00-02:00 less the seconds without a
+/// tick), each "does not decode"; the hours without a tick stay a gap. The store intact has none.
+#[test]
+fn the_not_read_spans_of_a_label_block_that_does_not_decode_are_its_seconds_with_a_tick() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let store = Seeded::build_with("advice-reads-531-in-place", &mut Rng::new(5310), &[]);
+    let intact = timeline_not_read(&store, NIGHT, TimelinePer::Second);
+    let spoiled = with_spoiled(&store, &["label.tags"], |s| {
+        timeline_not_read(s, NIGHT, TimelinePer::Second)
+    });
+    let expected: Vec<(i64, i64, NotReadCause)> = covered(&intact.reply)
+        .into_iter()
+        .map(|(a, b)| (a, b, NotReadCause::Undecodable))
+        .collect();
+    let extent = |c: &[(i64, i64)]| c.first().map(|f| f.0).zip(c.last().map(|l| l.1));
+    assert_eq!(
+        (
+            not_read_of(&intact),
+            extent(&covered(&intact.reply)),
+            spoiled.reply.runs.len(),
+            not_read_of(&spoiled),
+        ),
+        (
+            (Vec::new(), 0),
+            Some((DAY2, DAY2 + 2 * H)),
+            0,
+            (expected, 0)
+        )
+    );
+}
+
+/// Item 531: with that chunk moved to quarantine, the spans are those of the chunk spoiled in place, each "moved to
+/// quarantine".
+#[test]
+fn the_not_read_spans_of_a_quarantined_label_chunk_name_the_quarantine() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let store = Seeded::build_with("advice-reads-531-moved", &mut Rng::new(5311), &[]);
+    let data = store.spoil("label.state");
+    let spoiled = timeline_not_read(&store, NIGHT, TimelinePer::Second);
+    let moved = store.quarantine("label.state");
+    let quarantined = timeline_not_read(&store, NIGHT, TimelinePer::Second);
+    store.unquarantine(moved, data);
+    let (spans, left) = not_read_of(&spoiled);
+    let as_moved: Vec<(i64, i64, NotReadCause)> = spans
+        .iter()
+        .map(|(a, b, _)| (*a, *b, NotReadCause::Quarantined))
+        .collect();
+    assert_eq!(
+        (
+            spans.is_empty(),
+            spans.iter().all(|s| s.2 == NotReadCause::Undecodable),
+            quarantined.reply.runs.len(),
+            not_read_of(&quarantined),
+        ),
+        (false, true, 0, (as_moved, left))
+    );
+}
+
+/// Item 531 (BC-3492): per minute over the second day, a `label.tags` chunk the daily job moved to quarantine left its
+/// block's seconds out of the stored rollups: the reply's one not-read span is the block's minutes with a tick
+/// (00:00-02:00, not the hours to the block's end at 12:00 without a tick), "moved to quarantine", with the note that
+/// names the block, and `query timeline` per minute prints the same note. On the store intact, and with the chunk
+/// spoiled after its day's rollups were written (they hold its seconds), the reply has no span.
+#[test]
+fn the_per_minute_view_names_the_minutes_the_rollups_left_out_as_not_read() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let day = (DAY2, DAY2 + DAY);
+    let intact = Seeded::build_with("advice-reads-531-minute-intact", &mut Rng::new(5302), &[]);
+    let moved = Seeded::build_full(
+        "advice-reads-531-minute",
+        &mut Rng::new(5302),
+        &[],
+        Some("label.tags"),
+    );
+    let after = with_spoiled(&intact, &["label.tags"], |s| {
+        timeline_not_read(s, day, TimelinePer::Minute)
+    });
+    let reply = timeline_not_read(&moved, day, TimelinePer::Minute);
+    let note = "labels from 2026-10-04T00:00:00Z to 2026-10-04T02:00:00Z not read, left out (label.tags: the block of \
+                2026-10-04T00:00:00Z does not decode and was moved to quarantine (";
+    let text = crate::timeline::render_timeline(
+        &moved.view(),
+        24 * 60,
+        ts(DAY2 + DAY),
+        Some(crate::timeline::Per::Minute),
+    )
+    .expect("timeline");
+    assert_eq!(
+        (
+            not_read_of(&timeline_not_read(&intact, day, TimelinePer::Minute)),
+            not_read_of(&after),
+            not_read_of(&reply),
+            reply.reply.notes.iter().any(|n| n.0.starts_with(note)),
+            text.contains(&format!("note: {note}")),
+        ),
+        (
+            (Vec::new(), 0),
+            (Vec::new(), 0),
+            (vec![(DAY2, DAY2 + 2 * H, NotReadCause::Quarantined)], 0),
+            true,
+            true,
+        ),
+        "{:?}\n{text}",
+        reply.reply.notes
     );
 }

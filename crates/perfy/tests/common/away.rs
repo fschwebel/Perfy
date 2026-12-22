@@ -109,6 +109,12 @@ impl<S: DataSource> DataSource for Away<S> {
     ) -> Result<perfy_wire::timeline::TimelineReply, SourceError> {
         self.inner.timeline(r)
     }
+    fn timeline_not_read(
+        &mut self,
+        r: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineNotRead, SourceError> {
+        self.inner.timeline_not_read(r)
+    }
     fn explain(
         &mut self,
         at: Timestamp,

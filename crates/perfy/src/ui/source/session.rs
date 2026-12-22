@@ -247,7 +247,7 @@ impl<S: DataSource> Session<S> {
                     if self.superseded(request, |c| matches!(c, Command::Timeline { .. }), out) {
                         continue;
                     }
-                    let mut result = self.source.timeline(&query);
+                    let mut result = self.source.timeline_not_read(&query);
                     let retry = Command::Timeline { request, query };
                     match self.timed_out(now, &retry, &mut result, out) {
                         Timeout::Again => return Duration::ZERO,

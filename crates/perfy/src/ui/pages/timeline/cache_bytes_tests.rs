@@ -60,8 +60,8 @@ fn answered(c: &mut TimelineCache, key: Key, request: u64, reply: TimelineReply)
 /// of each name and text it holds; an error, its text.
 #[test]
 fn an_answer_counts_its_lists_and_texts() {
-    let base = size_of::<TimelineReply>() + 2 * size_of::<usize>();
-    assert_eq!(answer_bytes(&Ok(Arc::new(empty()))), base);
+    let base = size_of::<Answered>() + 2 * size_of::<usize>();
+    assert_eq!(answer_bytes(&Ok(Arc::new(empty().into()))), base);
     let mut runs = Vec::with_capacity(2);
     runs.push(TimelineRun {
         from: t(0),
@@ -116,7 +116,7 @@ fn an_answer_counts_its_lists_and_texts() {
     let event = size_of::<EventLine>() + 2;
     let note = size_of::<Line>() + 4;
     assert_eq!(
-        answer_bytes(&Ok(Arc::new(reply))),
+        answer_bytes(&Ok(Arc::new(reply.into()))),
         base + run + episode + session + event + note
     );
     let refused = SourceError::new(ErrorKind::Server, "BadRequest: refused");
@@ -297,7 +297,7 @@ fn the_largest_answers_are_kept_within_max_bytes() {
         );
         perfy_wire::codec::from_bytes::<TimelineReply>(&wire).expect("decoded")
     };
-    let each = answer_bytes(&Ok(Arc::new(largest.clone())));
+    let each = answer_bytes(&Ok(Arc::new(largest.clone().into())));
     println!(
         "the largest answer: {each} bytes; 16 of them: {} bytes",
         16 * each
@@ -352,7 +352,7 @@ fn past_max_bytes_the_least_recently_asked_answer_leaves_first() {
         "in flight, readable"
     );
     let huge = sized(MAX_BYTES + 1);
-    let huge_bytes = answer_bytes(&Ok(Arc::new(huge.clone())));
+    let huge_bytes = answer_bytes(&Ok(Arc::new(huge.clone().into())));
     answered(&mut c, key(4), 6, huge);
     assert!(c.answer(&key(4)).is_some(), "the newest answer");
     assert!(c.answer(&key(3)).is_none());

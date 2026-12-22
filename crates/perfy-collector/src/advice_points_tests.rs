@@ -582,7 +582,9 @@ impl Store {
         let moved = perfy_store::quarantine::move_row(&conn, &row)
             .expect("move")
             .expect("moved");
-        let quarantined = format!("{:?}", read(self)).replace(" and was moved to quarantine", "");
+        let quarantined = format!("{:?}", read(self))
+            .replace(" and was moved to quarantine", "")
+            .replace("quarantined: true", "quarantined: false");
         let (series, start, valid, min, max) = columns;
         conn.execute("DELETE FROM quarantine WHERE id = ?1", [moved])
             .expect("quarantine row");
@@ -1698,6 +1700,7 @@ fn the_rules_entries_keep_the_disk_model_whole() {
         to: 3_600_000_000,
         cause: "disk.crc_errors: the block of 1970-01-01T00:00:00Z does not decode (bad checksum)"
             .to_owned(),
+        quarantined: false,
     };
     series.add("disk.crc_errors", model, std::slice::from_ref(&span));
     series.add("disk.critical_warning", "SSD\u{ad}MODEL", &[span]);

@@ -767,7 +767,11 @@ Resolution = max(sensor LSB, analysis step):
   written once and kept; the relabel never writes them again (`write_day_if_whole`). The rollups computed on the fly
   (a day after the mark, or one whose stored rollup does not decode) leave out the quarantined rows' seconds the same
   way, so that they read as the rollups the job will store; a block that does not decode in place keeps its seconds
-  there, without the input, and is reported (`LabelRead::corrupt`) until the job moves it. Tested: L2 buckets are
+  there, without the input, and is reported (`LabelRead::corrupt`) until the job moves it. The per-minute timeline
+  (`query timeline`, the pipe's `Timeline` and, since protocol 10, `TimelineNotRead`) names the minutes such a block
+  left out of the rollups (item 531, `timeline::minute_unread`: the block's minutes that hold one of its ticks and no
+  second in the rollups) in a note, and `TimelineNotRead` carries them as not-read spans, which the window words "Not
+  read" instead of a gap ([ipc.md](ipc.md) §6.3). Tested: L2 buckets are
   the sums of their L1 buckets, the blob round-trips and survives 10^5 arbitrary inputs, the stored rollup equals the
   live one, the overlaps equal a per-second count, the version 1 golden decodes without overlaps, the rollups equal
   those of the implementation before item 507 on random records and random stores (`label_rollup_reference.rs`), and

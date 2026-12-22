@@ -369,6 +369,8 @@ struct Labelled {
     inner: TraceSource,
     proto: u32,
     timeline: TimelineReply,
+    /// The not-read spans of every Timeline answer over protocol 10 (item 531).
+    not_read: Vec<perfy_wire::timeline::NotReadSpan>,
     /// The Explain error, if any (otherwise the fixture lines).
     explain_error: Option<SourceError>,
     /// The Timeline error, if any (otherwise the fixture reply).
@@ -427,6 +429,7 @@ impl Labelled {
                 inner: trace_source(),
                 proto: perfy_wire::ui::PROTO_VERSION,
                 timeline,
+                not_read: Vec::new(),
                 explain_error: None,
                 timeline_error: None,
                 extra_lines: 0,
@@ -676,6 +679,23 @@ impl DataSource for Labelled {
             )),
             None => Ok(self.timeline.clone()),
         }
+    }
+    /// Item 531: the spans over protocol 10; over an older one, the Timeline reply alone, as the pipe source asks it.
+    fn timeline_not_read(
+        &mut self,
+        r: &TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineNotRead, SourceError> {
+        let reply = self.timeline(r)?;
+        let not_read = if self.proto >= 10 {
+            self.not_read.clone()
+        } else {
+            Vec::new()
+        };
+        Ok(perfy_wire::timeline::TimelineNotRead {
+            reply,
+            not_read,
+            not_read_left_out: 0,
+        })
     }
     fn explain(&mut self, at: Timestamp) -> Result<ExplainReply, SourceError> {
         self.older()?;
@@ -2277,7 +2297,9 @@ fn the_run_texts_match_their_goldens() {
             .map(|r| timeline::run_lines(r, &p, dated, &devices).join(" | "))
             .collect();
         lines.extend(timeline::period_lines(&timeline::period_block(
-            &fixture, &p, &devices,
+            &fixture.clone().into(),
+            &p,
+            &devices,
         )));
         lines.extend(
             fixture
@@ -6199,4 +6221,111 @@ fn annotations_and_runs_read_as_on_the_advice_page_in_both_themes() {
             );
         }
     }
+}
+
+/// Item 531: the not-read span of the fixture's gap (64 to 180 s), as a service of protocol 10 sends it.
+fn not_read_gap() -> Vec<perfy_wire::timeline::NotReadSpan> {
+    vec![perfy_wire::timeline::NotReadSpan {
+        from: t(64),
+        to: t(180),
+        cause: perfy_wire::timeline::NotReadCause::Quarantined,
+    }]
+}
+
+/// Item 531 (BC-132): a second whose stored labels the service could not read is not a gap: Explain, the cursor, the
+/// hover of the Not recorded lane and the visible period say "Not read", the legend names it, and no "Not recorded"
+/// line is left for it. In both themes.
+#[test]
+fn a_second_not_read_is_worded_not_read_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2); // 64 s to 180 s, around the lanes' centre, which the click selects
+        let (mut source, _) = Labelled::new(reply);
+        source.not_read = not_read_gap();
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let line = format!(
+            "Not read: the stored labels of this block do not decode \u{b7} {}\u{2013}{} (1\u{a0}min\u{a0}56\u{a0}s)",
+            local(look, 64),
+            local(look, 179)
+        );
+        assert_eq!(value_of(&h, "Explain verdict"), line);
+        let cursor = value_of(&h, "Bottlenecks cursor");
+        assert!(
+            cursor.ends_with(&line) && !cursor.contains("Not recorded"),
+            "{cursor}"
+        );
+        assert_eq!(
+            value_of(&h, "Visible period summary"),
+            "1 episode \u{b7} Not recorded: 0 gaps (0\u{a0}s) \u{b7} Not read: 1\u{a0}min\u{a0}56\u{a0}s"
+        );
+        assert!(shows(&h, "Not read"), "the legend names it");
+        let rect = h.get_by_label("Bottlenecks lanes").rect();
+        let p = egui::pos2(
+            rect.left() + rect.width() * 120.0 / 240.0,
+            rect.top() + 16.0 + 18.0 * 2.0 + 9.0,
+        );
+        hover_at(&mut h, p);
+        assert!(shows(&h, &line), "the hover of the Not recorded lane");
+        assert!(
+            !shows(&h, "Not recorded: no data"),
+            "no gap line is left for the second"
+        );
+    }
+}
+
+/// Item 531 (UIR-06, BC-870): a service of protocol 9 sends no span: the second keeps today's gap line and the page
+/// shows no error. In both themes.
+#[test]
+fn an_older_service_keeps_the_gap_words_without_an_error_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2);
+        let (mut source, _) = Labelled::new(reply);
+        source.proto = 9;
+        source.not_read = not_read_gap();
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let line = value_of(&h, "Explain verdict");
+        assert!(line.starts_with("Not recorded: no data"), "{line}");
+        assert!(!shows(&h, "Not read"), "no not-read words");
+        assert!(!shows(&h, "could not be loaded"), "no error");
+    }
+}
+
+/// Item 531 (AGENTS.md section 15): spans as no service sends them (overlapping, reversed, empty, outside the range,
+/// at absurd times, more than the cap) never stop the page: the lanes, the cursor and Explain draw, the page has no
+/// fault, and a second inside one of them reads "Not read". Hostile spans over the fixture's range, seeded.
+#[test]
+fn hostile_not_read_spans_keep_bottlenecks_drawing() {
+    perfy_testkit::check("timeline-hostile-not-read", 6, |rng, case| {
+        let look = if rng.chance(0.5) { DARK } else { LIGHT };
+        let mut reply = seconds();
+        reply.runs.remove(2);
+        let (mut source, _) = Labelled::new(reply);
+        source.not_read = common::hostile::not_read(rng, Some((t(0), t(240))));
+        // One span that holds the selected second, so that its words are checked too.
+        source.not_read.push(perfy_wire::timeline::NotReadSpan {
+            from: t(100),
+            to: t(150),
+            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+        });
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        click_lanes(&mut h);
+        let faults: Vec<String> = h
+            .state()
+            .faults_on(perfy::ui::app::Page::Timeline)
+            .iter()
+            .map(|(_, f)| f.message.clone())
+            .collect();
+        if !faults.is_empty() {
+            return Err(format!("case {case}: {faults:?}"));
+        }
+        let line = value_of(&h, "Explain verdict");
+        if !line.starts_with("Not read: the stored labels of this block do not decode") {
+            return Err(format!("case {case}: {line}"));
+        }
+        Ok(())
+    });
 }

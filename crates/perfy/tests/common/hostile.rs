@@ -414,6 +414,38 @@ fn state(rng: &mut perfy_testkit::Rng) -> LabelState {
     LabelState::ALL[rng.below(LabelState::ALL.len() as u64) as usize]
 }
 
+/// Item 531: not-read spans as no service sends them: overlapping, reversed, empty, outside the reply's range, at
+/// absurd times, and more than the wire's cap (`perfy_wire::timeline::MAX_NOT_READ`); with `near`, most of their
+/// ends lie within that range or a little outside it.
+pub fn not_read(
+    rng: &mut perfy_testkit::Rng,
+    near: Option<(Timestamp, Timestamp)>,
+) -> Vec<perfy_wire::timeline::NotReadSpan> {
+    use perfy_wire::timeline::{NotReadCause, NotReadSpan};
+    let n = if rng.chance(0.2) {
+        1_000
+    } else {
+        rng.below(40)
+    };
+    let end = |rng: &mut perfy_testkit::Rng| match near {
+        Some((from, to)) if rng.chance(0.8) && from < to => {
+            let len = to.micros().saturating_sub(from.micros());
+            Timestamp::from_micros(
+                from.micros()
+                    .saturating_add(rng.range_i64(-len / 10, len.saturating_add(len / 10))),
+            )
+        }
+        _ => moment(rng),
+    };
+    (0..n)
+        .map(|_| NotReadSpan {
+            from: end(rng),
+            to: end(rng),
+            cause: NotReadCause::ALL[rng.below(NotReadCause::ALL.len() as u64) as usize],
+        })
+        .collect()
+}
+
 /// A timeline reply with runs, episodes and sessions of any length, at any time, with absurd numbers and names.
 pub fn timeline(rng: &mut perfy_testkit::Rng) -> TimelineReply {
     let runs = (0..rng.below(30))

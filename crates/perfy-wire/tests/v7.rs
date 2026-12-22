@@ -625,14 +625,14 @@ fn the_agent_protocol_is_7() {
     assert_eq!(agent::PROTO_VERSION, 7);
 }
 
-/// Protocol 9 (previous 8, oldest 2). The service accepts its own version only: a window of protocol 8 is refused
-/// by a service of protocol 9, and the reverse, with `ProtocolMismatch`; only a window of this build falls back to
+/// Protocol 10 (previous 9, oldest 2). The service accepts its own version only: a window of protocol 9 is refused
+/// by a service of protocol 10, and the reverse, with `ProtocolMismatch`; only a window of this build falls back to
 /// an older protocol stated with the same build id (ipc.md §2.3).
 #[test]
-fn protocol_9_refuses_8_and_8_refuses_9() {
-    // Item 479: protocol 9 adds QueryRecords; a v9 client falls back to 8 with an older service.
-    assert_eq!(PROTO_VERSION, 9);
-    assert_eq!(PREVIOUS_PROTO_VERSION, 8);
+fn protocol_10_refuses_9_and_9_refuses_10() {
+    // Item 531: protocol 10 adds TimelineNotRead; a v10 client falls back to 9 with an older service.
+    assert_eq!(PROTO_VERSION, 10);
+    assert_eq!(PREVIOUS_PROTO_VERSION, 9);
     assert_eq!(OLDEST_PROTO_VERSION, 2);
     let build = fixtures::examples::build();
     let hello = |proto_version| Hello {
@@ -641,13 +641,13 @@ fn protocol_9_refuses_8_and_8_refuses_9() {
         client_kind: ClientKind::Ui,
     };
     let ui = [ClientKind::Ui, ClientKind::Cli];
-    assert_eq!(hello(9).check(9, &build, &ui), Ok(()));
+    assert_eq!(hello(10).check(10, &build, &ui), Ok(()));
     assert_eq!(
-        hello(8).check(9, &build, &ui),
+        hello(9).check(10, &build, &ui),
         Err(ErrorCode::ProtocolMismatch)
     );
     assert_eq!(
-        hello(9).check(8, &build, &ui),
+        hello(10).check(9, &build, &ui),
         Err(ErrorCode::ProtocolMismatch)
     );
 }

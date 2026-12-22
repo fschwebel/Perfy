@@ -113,7 +113,14 @@ pub fn event(mut event: Event) -> Event {
         Event::Processes(Ok(Some(p))) => processes(p),
         Event::Advice { result: Ok(r), .. } => advice(r),
         Event::Compare { result: Ok(r), .. } => compare(r),
-        Event::Timeline { result: Ok(r), .. } => timeline(r),
+        Event::Timeline { result: Ok(r), .. } => {
+            timeline(&mut r.reply);
+            // Item 531: the not-read spans move as the reply's times do; the cache makes them safe to draw.
+            for s in &mut r.not_read {
+                s.from = time(s.from);
+                s.to = time(s.to);
+            }
+        }
         Event::Explain { result: Ok(r), .. } => explain(r),
         Event::Sessions { result: Ok(r), .. } => sessions(r),
         Event::SessionDetail { result: Ok(r), .. } => timeline(r),

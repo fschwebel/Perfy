@@ -646,6 +646,14 @@ fn handle(
                     .map(|r| Reply::Timeline(Box::new(r)))
             })
         }
+        // Protocol 10 (item 531): the same reads, with the spans whose stored labels were not read.
+        Request::TimelineNotRead(t) => {
+            let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
+            on_pool_capped(ctx, sid, move || {
+                super::timeline_wire::timeline_not_read(&db, &shared, &t)
+                    .map(|r| Reply::TimelineNotRead(Box::new(r)))
+            })
+        }
         Request::Sessions(q) => match super::sessions_wire::check(&q) {
             Err(r) => Err(r),
             Ok(()) => {

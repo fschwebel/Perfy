@@ -71,9 +71,10 @@ fn every_message_type_has_a_golden_example() {
             Request::SetRecording { .. } => 24,
             Request::HistorySpan => 25,
             Request::QueryRecords(_) => 26,
+            Request::TimelineNotRead(_) => 27,
         })
         .collect();
-    for kind in 1..=26 {
+    for kind in 1..=27 {
         assert!(client.contains(&kind), "request kind {kind} has no golden");
     }
     let server: Vec<u8> = fixtures::examples::server()
@@ -101,6 +102,7 @@ fn every_message_type_has_a_golden_example() {
                 Reply::Settings(_) => 22,
                 Reply::HistorySpan(_) => 23,
                 Reply::Records(_) => 24,
+                Reply::TimelineNotRead(_) => 25,
             },
             ServerMessage::Push { push, .. } => match push {
                 Push::Frame(_) => 9,
@@ -109,7 +111,7 @@ fn every_message_type_has_a_golden_example() {
             ServerMessage::Error(_) => 11,
         })
         .collect();
-    for kind in 1..=24 {
+    for kind in 1..=25 {
         assert!(
             server.contains(&kind),
             "server message kind {kind} has no golden"

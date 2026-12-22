@@ -190,7 +190,11 @@ impl HistoryState {
 }
 
 /// The lanes and share keys of `reply` (`devices` name the GPUs and drives, `visuals` give the theme's colours).
-fn build(reply: &TimelineReply, devices: &Arc<DeviceNames>, visuals: &egui::Visuals) -> Built {
+fn build(
+    reply: &timeline::cache::Answered,
+    devices: &Arc<DeviceNames>,
+    visuals: &egui::Visuals,
+) -> Built {
     let mut lanes = timeline::context_lanes(reply, devices, visuals);
     for lane in &mut lanes {
         merge_touching(&mut lane.segments);
@@ -809,7 +813,7 @@ fn dated(p: &FormatProfile, (from, to): (Timestamp, Timestamp)) -> bool {
 /// The text of the second `t` in the lanes: "13:41:07: Gaming · Limited by: GPU, high confidence (86 %)", from
 /// Bottlenecks' cursor text.
 fn second_text(
-    reply: &TimelineReply,
+    reply: &timeline::cache::Answered,
     t: Timestamp,
     p: &FormatProfile,
     devices: &DeviceNames,
@@ -821,7 +825,7 @@ fn second_text(
 /// The hover text of the lanes at lane `lane` and time `t`: a part not shown says why; else the run under the
 /// pointer, field by field, or the time no run covers; and what a click does there.
 fn hover_text(
-    reply: &TimelineReply,
+    reply: &timeline::cache::Answered,
     (lane, t): (usize, i64),
     uncovered: &Uncovered,
     (p, devices, stopped): (&FormatProfile, &DeviceNames, Option<Timestamp>),
@@ -834,10 +838,10 @@ fn hover_text(
     let dated = dated(p, range);
     let mut lines = match timeline::run_at(reply, at) {
         Some(r) => timeline::run_lines(r, p, dated, devices),
-        None => vec![match timeline::gap_at(reply, at) {
-            Some(g) => timeline::uncovered_text(reply, p, g, dated, stopped),
-            None => format!("{}: not recorded", p.time(at)),
-        }],
+        None => vec![
+            timeline::uncovered_line(reply, p, at, dated, stopped)
+                .unwrap_or_else(|| format!("{}: not recorded", p.time(at))),
+        ],
     };
     match session_at(reply, at).filter(|_| lane == 0) {
         Some(s) => lines.push(format!(

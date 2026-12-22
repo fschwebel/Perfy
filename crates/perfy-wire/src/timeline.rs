@@ -1,7 +1,8 @@
 //! The Timeline and Explain messages of the UI pipe (protocol 3, UIR-40; docs/design/ipc.md §6.4,
 //! analytics.md §11-§12): the labels of a range as runs, the limiter episodes, workload sessions and events
 //! that overlap it, and the Explain trace of one second. The collector fills them with the code of the console
-//! host's `query timeline` and `query explain`.
+//! host's `query timeline` and `query explain`. Protocol 10 (item 531) adds `TimelineNotRead`: the same reply followed
+//! by the spans of the range whose stored labels were not read ([`TimelineNotRead`]).
 //!
 //! Bounded documents: every list is capped and the replies say how many runs, episodes and sessions were left
 //! out; a reply filled to every cap fits in a 16 MiB frame. Names (resources, reasons, tags) are at most
@@ -400,6 +401,98 @@ impl Wire for TimelineReply {
             notes: decode_list(r, "notes", MAX_TIMELINE_NOTES)?,
         };
         reply_valid(&t).map_err(DecodeError::Invalid)?;
+        Ok(t)
+    }
+}
+
+/// Not-read spans of a `TimelineNotRead` reply at most (protocol 10, item 531).
+pub const MAX_NOT_READ: usize = 256;
+
+wire_enum! {
+    /// Why the stored labels of a span were not read (protocol 10, item 531).
+    pub enum NotReadCause: u8, "not-read cause" {
+        /// A stored block of a label series the reply reads does not decode.
+        Undecodable = 1,
+        /// Such a block was moved to quarantine (by the daily job or an upgrade's blob rewrite, item 529).
+        Quarantined = 2,
+    }
+}
+
+/// A span `[from, to)` of a Timeline range whose stored labels were not read: the reply has no run there, although
+/// labels were stored (item 531).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotReadSpan {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub cause: NotReadCause,
+}
+
+impl Wire for NotReadSpan {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        if self.from >= self.to {
+            return Err(EncodeError::Invalid(
+                "a not-read span does not end after it starts",
+            ));
+        }
+        self.from.encode(w)?;
+        self.to.encode(w)?;
+        self.cause.encode(w)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let span = NotReadSpan {
+            from: Timestamp::decode(r)?,
+            to: Timestamp::decode(r)?,
+            cause: NotReadCause::decode(r)?,
+        };
+        if span.from >= span.to {
+            return Err(DecodeError::Invalid(
+                "a not-read span does not end after it starts",
+            ));
+        }
+        Ok(span)
+    }
+}
+
+/// The reply to `TimelineNotRead` (protocol 10, item 531): the `Timeline` reply, then the spans of its range whose
+/// stored labels were not read, in time order without overlap, each within the range (the newest [`MAX_NOT_READ`];
+/// `not_read_left_out` counts the rest, so it is above 0 only with a full list).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineNotRead {
+    pub reply: TimelineReply,
+    pub not_read: Vec<NotReadSpan>,
+    pub not_read_left_out: u32,
+}
+
+fn not_read_valid(t: &TimelineNotRead) -> Result<(), &'static str> {
+    let (from, to) = (t.reply.from, t.reply.to);
+    if t.not_read.iter().any(|s| s.from < from || s.to > to) {
+        return Err("a not-read span lies outside the range");
+    }
+    if !t.not_read.is_sorted_by(|a, b| a.to <= b.from) {
+        return Err("not-read spans overlap or are out of order");
+    }
+    if t.not_read_left_out > 0 && t.not_read.len() < MAX_NOT_READ {
+        return Err("not-read spans are left out of a list that is not full");
+    }
+    Ok(())
+}
+
+impl Wire for TimelineNotRead {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        not_read_valid(self).map_err(EncodeError::Invalid)?;
+        self.reply.encode(w)?;
+        encode_list(w, &self.not_read, "not-read spans", MAX_NOT_READ)?;
+        self.not_read_left_out.encode(w)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let t = TimelineNotRead {
+            reply: TimelineReply::decode(r)?,
+            not_read: decode_list(r, "not-read spans", MAX_NOT_READ)?,
+            not_read_left_out: u32::decode(r)?,
+        };
+        not_read_valid(&t).map_err(DecodeError::Invalid)?;
         Ok(t)
     }
 }

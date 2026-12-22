@@ -326,6 +326,34 @@ fn v3_replies_filled_to_every_cap_fit_in_a_response_frame() {
     }
 }
 
+/// Item 531: the protocol 10 reply filled to every cap (the largest `Timeline` reply and 256 not-read spans of the
+/// widest times) fits the 16 MiB frame and decodes to itself.
+#[test]
+fn the_timeline_not_read_reply_filled_to_every_cap_fits_in_a_response_frame() {
+    let timeline = max_timeline();
+    let (from, to) = (timeline.from.micros(), timeline.to.micros());
+    let step = (to - from) / MAX_NOT_READ as i64;
+    let msg = ServerMessage::Reply {
+        req_id: u64::MAX,
+        reply: Reply::TimelineNotRead(Box::new(TimelineNotRead {
+            reply: timeline,
+            not_read: (0..MAX_NOT_READ as i64)
+                .map(|i| NotReadSpan {
+                    from: Timestamp::from_micros(from + i * step),
+                    to: Timestamp::from_micros(from + (i + 1) * step),
+                    cause: NotReadCause::Quarantined,
+                })
+                .collect(),
+            not_read_left_out: u32::MAX,
+        })),
+    };
+    let frame = msg
+        .to_frame()
+        .expect("a cap-valid reply fits the 16 MiB frame");
+    assert!(frame.len() <= MAX_RESPONSE_PAYLOAD + 4);
+    assert!(ServerMessage::from_frame(&frame).is_ok_and(|back| back == msg));
+}
+
 #[test]
 fn v3_requests_filled_to_every_cap_fit_in_a_request_frame() {
     for request in [
@@ -504,11 +532,11 @@ fn sample_counts_and_periods_are_bounded() {
     );
 }
 
-/// A client of protocol 9 decodes every message a protocol 2 to 8 server sends: the earlier tags keep their
+/// A client of protocol 10 decodes every message a protocol 2 to 9 server sends: the earlier tags keep their
 /// layouts (the golden frames of `golden.rs` hold the bytes), and each version's tags follow the earlier ones.
 #[test]
-fn protocols_3_to_9_only_add_tags() {
-    assert_eq!(PROTO_VERSION, 9);
+fn protocols_3_to_10_only_add_tags() {
+    assert_eq!(PROTO_VERSION, 10);
     assert_eq!(PREVIOUS_PROTO_VERSION, PROTO_VERSION - 1);
     assert_eq!(OLDEST_PROTO_VERSION, 2);
     let mut rng = perfy_testkit::rng::Rng::new(3);
@@ -528,6 +556,7 @@ fn protocols_3_to_9_only_add_tags() {
         let v7 = matches!(reply, Reply::Settings(_));
         let v8 = matches!(reply, Reply::HistorySpan(_));
         let v9 = matches!(reply, Reply::Records(_));
+        let v10 = matches!(reply, Reply::TimelineNotRead(_));
         let tag = ServerMessage::Reply { req_id: 0, reply }
             .to_payload()
             .expect("encodes")[0];
@@ -538,5 +567,6 @@ fn protocols_3_to_9_only_add_tags() {
         assert_eq!(v7, tag == 0x93, "tag {tag:#04x}");
         assert_eq!(v8, tag == 0x94, "tag {tag:#04x}");
         assert_eq!(v9, tag == 0x95, "tag {tag:#04x}");
+        assert_eq!(v10, tag == 0x96, "tag {tag:#04x}");
     }
 }

@@ -10,7 +10,8 @@
 //! upgrade of the files and its restart: the source connects again with a `Hello` of that protocol and keeps working
 //! with its requests; the newer requests (v3: process rows, Timeline, Explain, Health, column means; v4: Sessions;
 //! v5: the Advice evaluation times; v7: the history and recording settings) then answer `Unsupported` with
-//! [`super::older_service`]'s sentence, and nothing is sent. The column means come with their sample counts over protocol 6 and later (`QuerySeriesCoverage`) and
+//! [`super::older_service`]'s sentence, and nothing is sent. The Timeline is asked as `TimelineNotRead` over protocol 10
+//! and as `Timeline`, without the not-read spans, over protocol 3 to 9 (item 531). The column means come with their sample counts over protocol 6 and later (`QuerySeriesCoverage`) and
 //! without them over protocol 3 to 5 (`QuerySeriesMeans`).
 
 use super::{DataSource, ErrorKind, SourceError, TopProcesses};
@@ -186,6 +187,7 @@ fn unexpected(what: &str, reply: &Reply) -> SourceError {
         Reply::Settings(_) => "Settings",
         Reply::HistorySpan(_) => "HistorySpan",
         Reply::Records(_) => "Records",
+        Reply::TimelineNotRead(_) => "TimelineNotRead",
     };
     SourceError::new(ErrorKind::Server, &format!("{name} in reply to {what}"))
 }
@@ -308,6 +310,26 @@ impl DataSource for PipeSource {
             Reply::Timeline(t) => Ok(*t),
             other => Err(unexpected("Timeline", &other)),
         }
+    }
+
+    /// `TimelineNotRead` over protocol 10 (item 531); over protocol 3 to 9, `Timeline` without a span, so that the window
+    /// keeps the gap's words and shows no error (UIR-06, BC-870: decided by the protocol that brought the connection).
+    fn timeline_not_read(
+        &mut self,
+        request: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineNotRead, SourceError> {
+        if self.protocol().is_some_and(|p| p >= 10) {
+            return match self.request(Request::TimelineNotRead(*request))? {
+                Reply::TimelineNotRead(t) => Ok(*t),
+                other => Err(unexpected("TimelineNotRead", &other)),
+            };
+        }
+        self.timeline(request)
+            .map(|reply| perfy_wire::timeline::TimelineNotRead {
+                reply,
+                not_read: Vec::new(),
+                not_read_left_out: 0,
+            })
     }
 
     fn explain(
@@ -483,6 +505,33 @@ mod tests {
                         },
                         false,
                     ),
+                    Request::Timeline(t) if proto >= 3 => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::Timeline(Box::new(empty_timeline(&t))),
+                        },
+                        false,
+                    ),
+                    // Item 531: the protocol 10 reply, with one not-read span over the range's first minute.
+                    Request::TimelineNotRead(t) if proto >= 10 => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::TimelineNotRead(Box::new(
+                                perfy_wire::timeline::TimelineNotRead {
+                                    reply: empty_timeline(&t),
+                                    not_read: vec![perfy_wire::timeline::NotReadSpan {
+                                        from: t.from,
+                                        to: t.to.min(perfy_model::time::Timestamp::from_micros(
+                                            t.from.micros().saturating_add(60_000_000),
+                                        )),
+                                        cause: perfy_wire::timeline::NotReadCause::Quarantined,
+                                    }],
+                                    not_read_left_out: 0,
+                                },
+                            )),
+                        },
+                        false,
+                    ),
                     // The protocol 7 collector before the settings step (S6) refuses the settings requests so.
                     Request::Settings
                     | Request::SetRetention { .. }
@@ -522,6 +571,69 @@ mod tests {
             }
         });
         Listener::start(ListenerConfig::new(name, sddl), handler).expect("listener")
+    }
+
+    /// A Timeline reply of the range of `t` without a run.
+    fn empty_timeline(
+        t: &perfy_wire::timeline::TimelineRequest,
+    ) -> perfy_wire::timeline::TimelineReply {
+        perfy_wire::timeline::TimelineReply {
+            from: t.from,
+            to: t.to,
+            per: t.per,
+            workload: t.workload,
+            runs: Vec::new(),
+            runs_left_out: 0,
+            episodes: Vec::new(),
+            episodes_left_out: 0,
+            sessions: Vec::new(),
+            sessions_left_out: 0,
+            events: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn timeline_request() -> perfy_wire::timeline::TimelineRequest {
+        perfy_wire::timeline::TimelineRequest {
+            from: perfy_model::time::Timestamp::from_secs(1_790_000_000),
+            to: perfy_model::time::Timestamp::from_secs(1_790_000_600),
+            per: perfy_wire::timeline::TimelinePer::Second,
+            workload: None,
+        }
+    }
+
+    /// Item 531 (UIR-06, BC-870): over protocol 9 the window asks `Timeline`, which the older service answers, and gets
+    /// no not-read span and no error (the service would close the connection on `TimelineNotRead`); over protocol 10 it
+    /// asks `TimelineNotRead` and gets the spans.
+    #[test]
+    fn os_the_timeline_comes_without_not_read_spans_from_an_older_service() {
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, 9);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, 9);
+        let old = s
+            .timeline_not_read(&timeline_request())
+            .expect("a timeline");
+        assert_eq!(
+            (old.not_read.len(), old.not_read_left_out, old.reply.from),
+            (0, 0, timeline_request().from)
+        );
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, PROTO_VERSION);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, PROTO_VERSION);
+        let new = s
+            .timeline_not_read(&timeline_request())
+            .expect("a timeline");
+        assert_eq!(new.not_read.len(), 1);
+        drop(s);
+        server.stop();
     }
 
     /// A server of this build that answers its first `Status` after `delay` and the others at once, as a service

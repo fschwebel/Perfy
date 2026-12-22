@@ -450,3 +450,105 @@ fn hostile_tag_seconds_of_stored_buckets_do_not_overflow_a_run() {
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].seconds, 120);
 }
+
+fn unread(from: i64, to: i64, quarantined: bool) -> UnreadSpan {
+    UnreadSpan {
+        from: at(from).micros(),
+        to: at(to).micros(),
+        cause: "label.tags: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
+            .to_owned(),
+        quarantined,
+    }
+}
+
+/// Item 531: the spans of several series and blocks become the reply's spans: clipped to the range, merged where they
+/// overlap or touch (quarantined only when each part is), in time order; reversed, empty and outside spans left out;
+/// over the cap the newest are kept and the others counted, and the result passes the wire's checks.
+#[test]
+fn not_read_spans_are_merged_clipped_and_capped_for_the_wire() {
+    let range = (at(0), at(600));
+    let (spans, left) = not_read_spans(
+        &[
+            unread(300, 400, true),
+            unread(-50, 20, false),
+            unread(350, 450, true),
+            unread(450, 500, false),
+            unread(550, 700, true),
+            unread(80, 70, false),
+            unread(700, 800, false),
+        ],
+        range,
+    );
+    let got: Vec<(i64, i64, NotReadCause)> = spans
+        .iter()
+        .map(|s| (s.from.micros(), s.to.micros(), s.cause))
+        .collect();
+    assert_eq!(
+        (got, left),
+        (
+            vec![
+                (at(0).micros(), at(20).micros(), NotReadCause::Undecodable),
+                (
+                    at(300).micros(),
+                    at(500).micros(),
+                    NotReadCause::Undecodable
+                ),
+                (
+                    at(550).micros(),
+                    at(600).micros(),
+                    NotReadCause::Quarantined
+                ),
+            ],
+            0
+        )
+    );
+    let many: Vec<UnreadSpan> = (0..300).map(|i| unread(i * 2, i * 2 + 1, true)).collect();
+    let (spans, left) = not_read_spans(&many, range);
+    let first = spans.first().map(|s| s.from);
+    assert_eq!((spans.len(), left, first), (MAX_NOT_READ, 44, Some(at(88))));
+    let reply = TimelineNotRead {
+        reply: TimelineReply {
+            from: range.0,
+            to: range.1,
+            per: TimelinePer::Second,
+            workload: None,
+            runs: Vec::new(),
+            runs_left_out: 0,
+            episodes: Vec::new(),
+            episodes_left_out: 0,
+            sessions: Vec::new(),
+            sessions_left_out: 0,
+            events: Vec::new(),
+            notes: Vec::new(),
+        },
+        not_read: spans,
+        not_read_left_out: left,
+    };
+    assert!(to_bytes(&reply).is_ok());
+}
+
+/// Item 531: the seconds a per-second read leaves out are its spans cut to the stretches of skipped ticks (a whole
+/// second without a tick ends one); a span without a skipped tick stays whole.
+#[test]
+fn the_seconds_left_out_are_the_stretches_of_skipped_ticks() {
+    let tick = |s: i64| at(s).micros();
+    let read = crate::timeline::StoredRead {
+        labels: Vec::new(),
+        unread: vec![unread(0, 100, false), unread(200, 300, true)],
+        skipped: [10, 11, 12, 14, 15, 99].into_iter().map(tick).collect(),
+    };
+    let got: Vec<(i64, i64, bool)> = read
+        .left_out()
+        .iter()
+        .map(|u| (u.from, u.to, u.quarantined))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (tick(10), tick(13), false),
+            (tick(14), tick(16), false),
+            (tick(99), tick(100), false),
+            (tick(200), tick(300), true),
+        ]
+    );
+}
