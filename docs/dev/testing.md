@@ -673,15 +673,17 @@ MSI-T16 (procedure, pass criterion, what is scripted) are in [msi-tests.md](msi-
   "System" theme preference follows an injected OS theme.
 - **Inputs**: UI state built from replay traces, never live data. Separate integration tests run the real pipe client
   against the console host (`crates/perfy/tests/ui_console_host.rs`) and check results through AccessKit queries.
-- **Setup and waits** (item 510): the test windows of `ui_widths` and `ui_learn` over the gallery's hour take the
-  replay of the 15 minutes they keep of each series (`TraceSource::with_live_span`, a quarter of the frames);
-  `ui_widths` `the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay` checks that it leaves them the
-  latest tick, rings, latest values and periods of the whole replay. `ui_now_pass`'s windows keep the whole replay:
-  their test of Now's card places (`the_places_of_the_cards_follow_the_data`) needs data that arrives after the
-  window's first pass, and the whole hour arrives over three (4096 frames a pass); the gallery's scenes, which the
-  README images come from, keep it too. The width sweep opens one window per data set, scale and look and opens its
-  pages in it in turn. Its two waits for the wide forms of Now (`ui_widths` `step_until`) step until the page has its
-  first form back, bounded by the 10 s of window time of the 600 passes they ran before.
+- **Setup and waits** (items 510 and 536): the test windows of `ui_widths`, `ui_learn` and `ui_now_pass` over the
+  gallery's hour take the replay of the 15 minutes they keep of each series (`TraceSource::with_live_span`, a
+  quarter of the frames, all of it in the window's first pass); `ui_widths`
+  `the_windows_over_the_hour_hold_the_live_data_of_its_whole_replay` checks that it leaves them the latest tick,
+  rings, latest values and periods of the whole replay. `ui_now_pass`
+  `the_places_of_the_cards_follow_the_data` checks over this span that Now places its cards only from a layout of two
+  passes in a row at the same shape (item 536): a layout taken from the window's first pass alone left a card short.
+  The gallery's scenes, which the README images come from, keep the whole replay. The width sweep opens one window per
+  data set, scale and look and opens its pages in it in turn. Its two waits for the wide forms of Now (`ui_widths`
+  `step_until`) step until the page has its first form back, bounded by the 10 s of window time of the 600 passes
+  they ran before.
 - **Formatting**: three profiles: a custom profile (decimal comma, space grouping), a day-first profile (no-break space
   grouping) and plain en-US; they cover °C, W, MHz and bytes. CSV export always uses `.` and `,` whatever the profile.
 - **Screenshots**: `cargo xtask screenshots` runs `examples/gallery --readme` (eframe glow, in-memory synthetic
