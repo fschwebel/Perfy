@@ -1254,7 +1254,13 @@ before it runs as a service (AGENTS.md §6).
   <reason>): their machine facts were not applied". The note names only the rows taken before the second whose push
   settled the explained second's trace (item 564, BC-3457; `FactsLeftOut::stepped_until`, as the relabel's count):
   the range read ends 80 s after the explained second, its trace is settled 2 s after it when the seconds after it
-  are consecutive, and a snapshot applies from the first second stepped after it. When none of the 16 newest rows
+  are consecutive, and a snapshot applies from the first second stepped after it. The last stored second is settled
+  by the flush after its own push, so the note names the rows taken before it; a second followed by a gap is settled
+  at the first second stepped after the gap, so the note also names the rows taken in the gap, although their facts
+  would apply only after the old classifier settled the second (tests
+  `explain_of_the_last_stored_second_names_only_the_inventory_snapshots_taken_before_it`,
+  `explain_of_a_second_before_a_gap_names_only_the_inventory_snapshots_taken_before_its_trace_settled`). When none
+  of the 16 newest rows
   before the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are read), so the recompute
   started without machine facts" (§11.3). Explain moves the facts it read into its label engine instead of cloning
   them (item 562, `recompute::Stored::explain`, which explains once), so that one Explain holds one copy: building

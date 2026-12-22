@@ -787,7 +787,12 @@ fn explain_names_the_inventory_snapshots_it_could_not_read() {
 /// The notes of Explain at 150 s of the scenario (its trace settled by the push of 152 s) with an inventory row that
 /// does not decode (a version byte the build does not know) stored at each of `rows` (seconds after T0).
 fn notes_with_refused_inventory_rows(name: &str, rows: &[i64]) -> Vec<String> {
-    let h = scenario(name);
+    refused_rows_notes(&scenario(name), 150, rows)
+}
+
+/// The notes of Explain at `explained` of the store of `h` with an inventory row that does not decode (a version byte
+/// the build does not know) stored at each of `rows` (seconds after T0).
+fn refused_rows_notes(h: &Harness, explained: i64, rows: &[i64]) -> Vec<String> {
     let db = h.dir.join("perfy.db");
     let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
     for s in rows {
@@ -799,8 +804,12 @@ fn notes_with_refused_inventory_rows(name: &str, rows: &[i64]) -> Vec<String> {
     }
     drop(conn);
     let view = StoreView::open(&db).expect("view");
-    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
-        .expect("explain");
+    let text = render_explain(
+        &view,
+        at(explained),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .expect("explain");
     text.lines()
         .filter(|l| l.starts_with("note: "))
         .map(str::to_owned)
@@ -835,6 +844,48 @@ fn explain_names_an_inventory_snapshot_taken_before_its_trace_settled() {
     let notes =
         notes_with_refused_inventory_rows("timeline-explain-inventory-before-settled", &[151]);
     assert_eq!(notes, vec![ONE_ROW_REFUSED.to_owned()]);
+}
+
+/// The note of two refused inventory rows of the same reason.
+const TWO_ROWS_REFUSED: &str = "note: 2 stored inventory snapshot(s) could not be read (the newest: invalid data: \
+                                inventory snapshot version): their machine facts were not applied";
+
+/// 564-tests-1: the last stored second (239 s) is settled by the engine's flush after its own push, so the note is
+/// bounded by that second: the refused rows taken before it are named, those taken at it and after the stored data,
+/// within the recomputed range, are not.
+#[test]
+fn explain_of_the_last_stored_second_names_only_the_inventory_snapshots_taken_before_it() {
+    let h = scenario("timeline-explain-inventory-at-the-end");
+    let notes = refused_rows_notes(
+        &h,
+        SECONDS - 1,
+        &[230, SECONDS - 2, SECONDS - 1, SECONDS + 10],
+    );
+    assert_eq!(notes, vec![TWO_ROWS_REFUSED.to_owned()]);
+}
+
+/// The scenario's seconds with none stored from 160 s to 199 s (the collector stopped), so that the seconds after 159 s
+/// are not consecutive.
+fn scenario_with_a_gap(name: &str) -> Harness {
+    let mut h = Harness::new(name, true);
+    for t in (0..160).chain(200..SECONDS) {
+        let busy_from = if t < 180 { 60 } else { i64::MAX };
+        h.feed(&second(t, busy_from));
+    }
+    h.stop();
+    h
+}
+
+/// 564-tests-1: 159 s, followed by a gap of 40 s, is settled at the first second stepped after the gap (200 s), not
+/// 2 s after it: the refused rows taken before that push are named (150 s, and 199 s in the gap, which the rule names
+/// as every row taken before the settling push although the old classifier settles 159 s before facts taken in the
+/// gap would apply), those taken at it and after it, within the recomputed range (which ends at 239 s), are not.
+#[test]
+fn explain_of_a_second_before_a_gap_names_only_the_inventory_snapshots_taken_before_its_trace_settled()
+ {
+    let h = scenario_with_a_gap("timeline-explain-inventory-gap");
+    let notes = refused_rows_notes(&h, 159, &[150, 199, 200, 220]);
+    assert_eq!(notes, vec![TWO_ROWS_REFUSED.to_owned()]);
 }
 
 #[test]
