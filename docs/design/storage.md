@@ -232,7 +232,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   of the relabel worker for the first blocks of a pass, counted in the pass's totals ([analytics.md](analytics.md)
   §11.3, §12). That read (`inventory::history_with_left_out`) also gives each row it left out with its time, at most
   1 016, and the time of the first row it did not read, so that a relabel counts only the rows taken before the last
-  second its replay stepped. Measured with
+  second its replay stepped, and Explain names only those taken before the second that settled its trace (item 564).
+  Measured with
   the benches above (release build, 2026-12-21, three
   runs while other builds ran): the read of every event row 10.5 to 10.7 ms over 60 000 marks, of every inventory
   row 105.4 to 106.6 ms over 2 000 snapshots of 22.7 KB; the range read of 50 000 marks 41.9 to 42.4 ms and the

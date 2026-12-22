@@ -1247,8 +1247,11 @@ before it runs as a service (AGENTS.md §6).
   decode, a value that is no blob; within the range, or before it and newer than the snapshot in effect at its
   start) and the rows past the 1 000 that one read returns are named by a note under the header (BC-3329), where
   they were left out without a word: "note: 2 stored inventory snapshot(s) could not be read (the newest:
-  <reason>): their machine facts were not applied". When none of the 16 newest rows before the range decodes, the
-  note goes on with "; no row read before the range decodes (at most the 16 newest are read), so the recompute
+  <reason>): their machine facts were not applied". The note names only the rows taken before the second whose push
+  settled the explained second's trace (item 564, BC-3457; `FactsLeftOut::stepped_until`, as the relabel's count):
+  the range read ends 80 s after the explained second, its trace is settled 2 s after it when the seconds after it
+  are consecutive, and a snapshot applies from the first second stepped after it. When none of the 16 newest rows
+  before the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are read), so the recompute
   started without machine facts" (§11.3). Explain moves the facts it read into its label engine instead of cloning
   them (item 562, `recompute::Stored::explain`, which explains once), so that it holds one copy: building the facts
   of 1 001 snapshots at the caps and explaining a second took 53.7 to 54.1 MB of private bytes, against 107.7 to

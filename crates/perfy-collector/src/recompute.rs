@@ -72,7 +72,9 @@ pub struct Stored {
     pub not_read: Vec<NotRead>,
     /// The ticks (µs) of those seconds, at most one per second of the range, as `inputs` ([`Stored::not_read_at`]).
     pub left_out: HashSet<i64>,
-    /// The inventory snapshots the read of the facts left out ([`Facts::left_out`]), which Explain names.
+    /// The inventory snapshots the read of the facts left out ([`Facts::left_out`]), which Explain names: over the
+    /// whole range, then, once [`Stored::explain`] explained a second, those taken before the last second it stepped
+    /// (item 564).
     pub facts_left_out: FactsLeftOut,
     /// Item 528 (BC-977): the blocks of the stored CPU_ALL reference clocks (`label.clock.reference`) of the range that
     /// do not decode, whose seconds the recompute reads as labels that say nothing about the reference (it rebuilds
@@ -1374,12 +1376,19 @@ impl Stored {
     /// It moves the machine facts into the engine (item 562): it explains once, and the facts of a `Stored` that was
     /// explained are empty, so a second call returns `None` instead of explaining from no facts. The seconds' lookups
     /// ([`Stored::not_read_at`], [`Stored::unplaced_at`], [`Stored::read_without_at`]) and the other fields stay.
+    ///
+    /// Item 564 (BC-3457): it bounds [`Stored::facts_left_out`] by the last second it stepped, whose push settled the
+    /// trace ([`FactsLeftOut::stepped_until`]). The range read reaches `LOOKAHEAD` + 1 + `RUN_END_SECONDS` + 1 seconds
+    /// past `at` (80 s), while the trace is settled 2 s after `at` when the seconds after it are consecutive; a
+    /// snapshot taken at or after the last second stepped changed nothing in the trace.
     pub fn explain(&mut self, at: Timestamp) -> Option<Explanation> {
         if self.facts_moved || !self.inputs.iter().any(|i| i.t == at) {
             return None;
         }
         let engine = self.engine_taking_facts();
-        self.explain_with(engine, at)
+        let (explanation, last) = self.explain_with(engine, at)?;
+        self.facts_left_out = std::mem::take(&mut self.facts_left_out).stepped_until(Some(last));
+        Some(explanation)
     }
 
     /// [`Stored::explain`] over a copy of the facts, which any number of seconds can use (tests).
@@ -1388,50 +1397,63 @@ impl Stored {
         if !self.inputs.iter().any(|i| i.t == at) {
             return None;
         }
-        self.explain_with(self.engine(), at)
+        self.explain_with(self.engine(), at).map(|(e, _)| e)
     }
 
-    fn explain_with(&self, mut engine: LabelEngine, at: Timestamp) -> Option<Explanation> {
+    /// The trace of `at` with the last second stepped: the one whose push settled it, or at the end of the stored
+    /// seconds the last one before the engine's flush settled it.
+    fn explain_with(
+        &self,
+        mut engine: LabelEngine,
+        at: Timestamp,
+    ) -> Option<(Explanation, Timestamp)> {
         let mut feed = crate::label_feed::LabelFeed::new();
         let mut fed = Vec::new();
         let mut warm = Vec::new();
         let mut out = Vec::new();
+        let mut last = None;
         for i in &self.inputs {
             let labelled = i.t == at
                 || !perfy_analyze::pipeline::judged(i)
                 || self.labelled.as_ref().is_none_or(|s| s.steps(i.t));
             feed.take(i.clone(), labelled, &mut fed);
-            if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out) {
+            if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out, &mut last)
+            {
                 return Some(e);
             }
         }
         feed.end(&mut fed);
-        if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out) {
+        if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out, &mut last) {
             return Some(e);
         }
         engine.flush_explained(&mut out);
-        out.into_iter().find(|e| e.label.t == at)
+        let found = out.into_iter().find(|e| e.label.t == at)?;
+        Some((found, last?))
     }
 }
 
 /// Steps the seconds `fed` (a second is settled by its own push or a later one, so the pushes before `at` need no
-/// trace); returns the trace of `at` once it is settled.
+/// trace), `last` set to the last second stepped; returns the trace of `at` once it is settled, with the second whose
+/// push settled it.
 fn explain_fed(
     engine: &mut LabelEngine,
     fed: &mut Vec<crate::label_feed::Fed>,
     at: Timestamp,
     warm: &mut Vec<perfy_analyze::pipeline::Settled>,
     out: &mut Vec<Explanation>,
-) -> Option<Explanation> {
+    last: &mut Option<Timestamp>,
+) -> Option<(Explanation, Timestamp)> {
     for f in fed.drain(..) {
-        if f.input.t < at {
+        let t = f.input.t;
+        *last = Some(t);
+        if t < at {
             engine.push(f.input, warm);
             warm.clear();
             continue;
         }
         engine.push_explained(f.input, out);
         if let Some(found) = out.iter().position(|e| e.label.t == at) {
-            return Some(out.swap_remove(found));
+            return Some((out.swap_remove(found), t));
         }
         out.clear();
     }

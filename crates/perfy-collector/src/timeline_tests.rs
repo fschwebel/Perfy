@@ -784,6 +784,59 @@ fn explain_names_the_inventory_snapshots_it_could_not_read() {
     );
 }
 
+/// The notes of Explain at 150 s of the scenario (its trace settled by the push of 152 s) with an inventory row that
+/// does not decode (a version byte the build does not know) stored at each of `rows` (seconds after T0).
+fn notes_with_refused_inventory_rows(name: &str, rows: &[i64]) -> Vec<String> {
+    let h = scenario(name);
+    let db = h.dir.join("perfy.db");
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+    for s in rows {
+        conn.execute(
+            "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+            (at(*s).micros(), vec![0x09_u8]),
+        )
+        .expect("row");
+    }
+    drop(conn);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    text.lines()
+        .filter(|l| l.starts_with("note: "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The note of one refused inventory row, as Explain words it.
+const ONE_ROW_REFUSED: &str = "note: 1 stored inventory snapshot(s) could not be read (the newest: invalid data: \
+                               inventory snapshot version): their machine facts were not applied";
+
+/// Item 564 (BC-3457, fails before the fix): refused inventory rows taken at the second whose push settled the
+/// explained second's trace (152 s) and after it, within the recomputed range (which ends at 230 s), changed nothing in
+/// the trace: Explain names none of them, where it named every refused row of the range.
+#[test]
+fn explain_names_no_inventory_snapshot_taken_after_its_trace_settled() {
+    let notes =
+        notes_with_refused_inventory_rows("timeline-explain-inventory-after-settled", &[152, 200]);
+    assert_eq!(notes, Vec::<String>::new());
+}
+
+/// Item 564: a refused inventory row taken before the explained second is still named.
+#[test]
+fn explain_names_an_inventory_snapshot_taken_before_the_second() {
+    let notes = notes_with_refused_inventory_rows("timeline-explain-inventory-before", &[140]);
+    assert_eq!(notes, vec![ONE_ROW_REFUSED.to_owned()]);
+}
+
+/// Item 564: a refused inventory row taken after the explained second and before the second whose push settled its
+/// trace is named: its facts would have applied at that push and could have changed the trace.
+#[test]
+fn explain_names_an_inventory_snapshot_taken_before_its_trace_settled() {
+    let notes =
+        notes_with_refused_inventory_rows("timeline-explain-inventory-before-settled", &[151]);
+    assert_eq!(notes, vec![ONE_ROW_REFUSED.to_owned()]);
+}
+
 #[test]
 fn explain_outside_the_stored_data_is_an_error() {
     let h = scenario("timeline-explain-none");
