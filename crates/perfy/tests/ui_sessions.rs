@@ -347,6 +347,47 @@ fn left_out_sessions_and_events_are_counted_in_both_themes() {
     }
 }
 
+/// Item 554 (BC-3329): the event rows the service's read refused (its note among the reply's notes) are counted in
+/// the Events title and named under the list, and an empty list does not say that no event happened. In both
+/// themes.
+#[test]
+fn event_rows_the_service_could_not_read_are_named_under_the_events_in_both_themes() {
+    use perfy_wire::advice::refused_events_note;
+    for look in [DARK, LIGHT] {
+        let mut r = reply();
+        r.events.clear();
+        r.notes = vec![Line(refused_events_note(
+            2,
+            Some("invalid data: mark bits"),
+        ))];
+        let h = page(trace_source().with_sessions(r.clone()), look);
+        assert!(
+            h.query_by_label("Events (0 listed, 2 not read)").is_some(),
+            "the title counts the rows not read"
+        );
+        assert_eq!(value_of(&h, "Events"), "No event listed in this period");
+        assert_eq!(
+            value_of(&h, "Events not read"),
+            "2 event rows could not be read, so they are not listed: the note at the top of the page says why"
+        );
+        // With events listed, the line closes the list.
+        let mut listed = reply();
+        listed.notes = vec![Line(refused_events_note(1, None))];
+        let h = page(trace_source().with_sessions(listed), look);
+        assert!(
+            h.get_all_by(|n| n.label().is_some_and(|l| l.starts_with("Events (")
+                && l.ends_with(" listed, 1 not read)")
+                && !l.starts_with("Events (0 ")))
+                .next()
+                .is_some()
+        );
+        assert_eq!(
+            value_of(&h, "Events not read"),
+            "1 event row could not be read, so it is not listed: the note at the top of the page says why"
+        );
+    }
+}
+
 /// An empty period says so; a source without the request shows its reason and sends nothing else.
 #[test]
 fn an_empty_period_and_a_source_without_sessions_are_named_in_both_themes() {

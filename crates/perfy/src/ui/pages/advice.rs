@@ -2022,7 +2022,11 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
         if let Some(text) = glossary::events_left_out_text(&app.profile, left_out) {
             widgets::named_value(ui, "Events left out", &text, false);
         }
-        if let Some(text) = glossary::events_not_read_text(&app.profile, not_read) {
+        if let Some(text) = glossary::events_not_read_text(
+            &app.profile,
+            not_read,
+            glossary::NotReadReason::AdviceInputs,
+        ) {
             widgets::named_value(ui, "Events not read", &text, false);
         }
         ask_span(app);
@@ -2094,7 +2098,9 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
             if let Some(text) = glossary::events_left_out_text(&p, left_out) {
                 widgets::named_value(ui, "Events left out", &text, false);
             }
-            if let Some(text) = glossary::events_not_read_text(&p, not_read) {
+            if let Some(text) =
+                glossary::events_not_read_text(&p, not_read, glossary::NotReadReason::AdviceInputs)
+            {
                 widgets::named_value(ui, "Events not read", &text, false);
             }
         });

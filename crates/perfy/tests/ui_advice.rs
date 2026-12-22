@@ -1439,7 +1439,7 @@ fn event_rows_the_service_could_not_read_are_named_beside_the_list_in_both_theme
         );
         assert_eq!(
             value_of(&h, "Events not read"),
-            "2 event rows could not be read, so they are not listed: Inputs read holds the reason"
+            "2 event rows could not be read, so they are not listed: open Details, then Inputs read, to see why"
         );
         // Without a note the list reads as before.
         let mut h = advice_harness(look);
@@ -1457,7 +1457,7 @@ fn event_rows_the_service_could_not_read_are_named_beside_the_list_in_both_theme
         );
         assert_eq!(
             value_of(&h, "Events not read"),
-            "1 event row could not be read, so it is not listed: Inputs read holds the reason"
+            "1 event row could not be read, so it is not listed: open Details, then Inputs read, to see why"
         );
     }
 }

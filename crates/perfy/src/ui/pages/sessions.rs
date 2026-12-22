@@ -1044,12 +1044,29 @@ fn session_body(
 
 fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
     let rows = event_rows(reply.events.iter().rev());
-    egui::CollapsingHeader::new(format!("Events ({})", rows.len()))
+    // Item 554 (BC-3329, BC-3525): the rows the service's read refused (its note is among the reply's notes) are in
+    // no list, so the title counts them and an empty list does not say that no event happened.
+    let not_read = glossary::events_not_read(reply.notes.iter().map(|n| n.0.as_str()));
+    let title = if not_read > 0 {
+        format!(
+            "Events ({} listed, {} not read)",
+            app.profile.number(rows.len() as f64, 0),
+            app.profile.number(not_read as f64, 0)
+        )
+    } else {
+        format!("Events ({})", rows.len())
+    };
+    egui::CollapsingHeader::new(title)
         .id_salt("sessions-events")
         .default_open(true)
         .show(ui, |ui| {
             if rows.is_empty() {
-                widgets::named_value(ui, "Events", "No event in this period", false);
+                let none = if not_read > 0 {
+                    "No event listed in this period"
+                } else {
+                    "No event in this period"
+                };
+                widgets::named_value(ui, "Events", none, false);
             }
             // H2-15: the minor changes (Game Mode, BitLocker, list positions) are folded after the others.
             let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
@@ -1078,6 +1095,13 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
                     ),
                     false,
                 );
+            }
+            if let Some(text) = glossary::events_not_read_text(
+                &app.profile,
+                not_read,
+                glossary::NotReadReason::NotesAbove,
+            ) {
+                widgets::named_value(ui, "Events not read", &text, false);
             }
         });
 }

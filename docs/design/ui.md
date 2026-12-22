@@ -1943,11 +1943,15 @@ over per-section summary cards.
   hold "N event row(s) of the range could not be read ...: they are not listed"
   (`perfy_wire::advice::refused_events_note`, which the collector writes and the window reads back with
   `refused_events_in_note`). Advice's title then reads
-  "(12 listed, 2 not read)", a line "2 event rows could not be read, so they are not listed: Inputs read holds the
-  reason" closes the list (an empty list reads "None listed from ... to ..." with that line), Compare's runs mode says
-  "2 event rows of the last 30 days could not be read, so a run may be missing here: type its label." (joined with the
-  cap's sentence by "and" when both apply, also when a run is listed), and its change mode does not say that no change
-  happened. The Timeline and Sessions pages show the note among their notes.
+  "(12 listed, 2 not read)", a line "2 event rows could not be read, so they are not listed: open Details, then
+  Inputs read, to see why" closes the list (an empty list reads "None listed from ... to ..." with that line), Compare's
+  runs mode says "2 event rows of the last 30 days could not be read, so a run may be missing here: type its label."
+  (joined with the cap's sentence by "and" when both apply, also when a run is listed), and its change mode does not
+  say that no change happened. The Timeline page shows the note among its notes. Sessions & events shows it at the
+  top of the page, and its Events list reads the same count from it: "Events (0 listed, 2 not read)", "No event
+  listed in this period" instead of "No event in this period", and the line "... so they are not listed: the note at
+  the top of the page says why" (`ui_sessions`
+  `event_rows_the_service_could_not_read_are_named_under_the_events_in_both_themes`).
 - Change rows name devices by identity (85b, BC-04; Advice's change list and Compare's anchors, `glossary::event_rows`):
   the inventory numbers the devices of a kind by list position, so within one second the devices whose identity
   field changed (a GPU's PCI device id; a disk's model; a display's monitor id; a memory module's slot locator; a

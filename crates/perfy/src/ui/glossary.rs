@@ -251,12 +251,30 @@ pub fn event_rows_text(p: &crate::ui::format::FormatProfile, rows: u64) -> Strin
     )
 }
 
+/// Where the page shows the service's note on the event rows it could not read, which gives the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotReadReason {
+    /// Advice: under "Details", then "Inputs read", both collapsed.
+    AdviceInputs,
+    /// A page that shows the reply's notes at its top (Sessions & events).
+    NotesAbove,
+}
+
 /// The line under a change list that the service could not read all rows of: "2 event rows could not be read, so
-/// they are not listed: Inputs read holds the reason". `None` when it read them all.
-pub fn events_not_read_text(p: &crate::ui::format::FormatProfile, rows: u64) -> Option<String> {
+/// they are not listed: open Details, then Inputs read, to see why", its end naming where `reason` is shown. `None`
+/// when it read them all.
+pub fn events_not_read_text(
+    p: &crate::ui::format::FormatProfile,
+    rows: u64,
+    reason: NotReadReason,
+) -> Option<String> {
+    let why = match reason {
+        NotReadReason::AdviceInputs => "open Details, then Inputs read, to see why",
+        NotReadReason::NotesAbove => "the note at the top of the page says why",
+    };
     (rows > 0).then(|| {
         format!(
-            "{} could not be read, so {} not listed: Inputs read holds the reason",
+            "{} could not be read, so {} not listed: {why}",
             event_rows_text(p, rows),
             if rows == 1 { "it is" } else { "they are" }
         )
@@ -1747,17 +1765,20 @@ mod tests {
         );
         assert_eq!(events_not_read([other, cap]), 0);
         assert_eq!(events_not_read(std::iter::empty()), 0);
-        assert_eq!(events_not_read_text(&p, 0), None);
         assert_eq!(
-            events_not_read_text(&p, 1).as_deref(),
+            events_not_read_text(&p, 0, NotReadReason::AdviceInputs),
+            None
+        );
+        assert_eq!(
+            events_not_read_text(&p, 1, NotReadReason::AdviceInputs).as_deref(),
             Some(
-                "1 event row could not be read, so it is not listed: Inputs read holds the reason"
+                "1 event row could not be read, so it is not listed: open Details, then Inputs read, to see why"
             )
         );
         assert_eq!(
-            events_not_read_text(&p, 3).as_deref(),
+            events_not_read_text(&p, 3, NotReadReason::NotesAbove).as_deref(),
             Some(
-                "3 event rows could not be read, so they are not listed: Inputs read holds the reason"
+                "3 event rows could not be read, so they are not listed: the note at the top of the page says why"
             )
         );
     }
