@@ -103,13 +103,39 @@ pub fn holds_sealed_rows(
     )
 }
 
+/// The condition on a quarantine row's block (`ts`, `block_end`) that meets the range `[?from, ?to)` of a read of the
+/// raw rows moved since schema v3, `?day` being the start of the UTC day of `?from` ([`span_end`]'s rule in SQL: the
+/// end, cut at the end of the block's UTC day, lies after `?from`, which needs a start on that day or later).
+fn meets_sql(from: &str, to: &str, day: &str) -> String {
+    format!("block_end > ts AND ts < {to} AND block_end > {from} AND ts >= {day}")
+}
+
+/// The end of the block of a quarantine row moved since schema v3 that starts at `ts` and whose stored end is `end`, as
+/// the readers take it (528-robustness-2): a block never crosses midnight (`relabel::block_end`), so a stored end past
+/// the end of the block's UTC day, which only a damaged file holds, is cut there; one at or before the start (no
+/// span) is skipped by [`meets_sql`]. Without the cut, one damaged integer far in the future made the row's seconds
+/// unknown at every later time: the relabel would have kept every later label, and Explain would have read every later
+/// second without the series.
+fn span_end(ts: i64, end: i64) -> i64 {
+    let day_end = crate::rollup::day_start(Timestamp::from_micros(ts))
+        .micros()
+        .saturating_add(crate::rollup::DAY_US);
+    end.min(day_end)
+}
+
+/// The start of the UTC day of `from`, the `?day` of [`meets_sql`].
+fn day_of(from: Timestamp) -> i64 {
+    crate::rollup::day_start(from).micros()
+}
+
 /// A raw row (`raw_chunk` or `raw_ticks`) moved to quarantine since schema v3 (item 529), as a reader of one series
 /// sees it: the span of its block, whose samples of the series are unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantinedBlock {
     /// Where the row's data starts on the timeline (its block start).
     pub ts: Timestamp,
-    /// The end of its block at the move (exclusive): a later compaction merges the blocks around it into one.
+    /// The end of its block at the move (exclusive): a later compaction merges the blocks around it into one. Never
+    /// past the end of the block's UTC day ([`span_end`]).
     pub end: Timestamp,
     /// Why it was moved.
     pub reason: String,
@@ -132,27 +158,44 @@ pub fn raw_blocks_of(
         return Ok(Vec::new());
     }
     crate::interrupt::check()?;
-    let mut st = conn.prepare(
+    let mut st = conn.prepare(&format!(
         "SELECT ts, block_end, reason FROM quarantine \
          WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
-         AND ts < ?4 AND block_end > ?3 ORDER BY ts, id",
-    )?;
+         AND {} ORDER BY ts, id",
+        meets_sql("?3", "?4", "?5")
+    ))?;
     let rows = st.query_map(
         (
             i64::from(series.0),
             i64::from(group.0),
             from.micros(),
             to.micros(),
+            day_of(from),
         ),
-        |r| {
-            Ok(QuarantinedBlock {
-                ts: Timestamp::from_micros(r.get(0)?),
-                end: Timestamp::from_micros(r.get(1)?),
-                reason: r.get(2)?,
-            })
-        },
+        |r| block_row(r, 0),
     )?;
     rows.collect()
+}
+
+/// The block of a quarantine row read as `ts, block_end, reason` from column `first` on, its end cut by [`span_end`].
+fn block_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<QuarantinedBlock> {
+    let ts: i64 = r.get(first)?;
+    Ok(QuarantinedBlock {
+        ts: Timestamp::from_micros(ts),
+        end: Timestamp::from_micros(span_end(ts, r.get(first + 1)?)),
+        reason: r.get(first + 2)?,
+    })
+}
+
+/// The group and series of a quarantine row read as `sample_group, series` (item 528): `None` when either is out of
+/// range, which only a damaged file holds.
+fn place_of(group: i64, series: Option<i64>) -> Option<(GroupId, Option<SeriesId>)> {
+    let group = GroupId(u16::try_from(group).ok()?);
+    match series.map(u32::try_from) {
+        None => Some((group, None)),
+        Some(Ok(s)) => Some((group, Some(SeriesId(s)))),
+        Some(Err(_)) => None,
+    }
 }
 
 /// A raw row moved to quarantine since schema v3 (item 529), with where its data lay: its sample group, its series (a
@@ -176,8 +219,9 @@ pub struct QuarantinedRawRead {
 /// The raw rows of the sample groups `groups` moved to quarantine since schema v3 (item 529) whose block meets
 /// `[from, to)`: their chunks and their ticks rows, in time order, at most `max` of them (item 528, the recompute's
 /// read of a slice of seconds; [`QuarantinedRawRead::more`] tells that more meet the range). A row moved before v3,
-/// or whose group or series is out of range, is not listed. BOUND: `max` rows, whatever the table holds (one row per
-/// stored row moved, unless the file is damaged).
+/// or whose group or series is out of range, is not listed; such a row still counts against `max` (528-robustness-1:
+/// skipped uncounted, it let a read that met more than `max` rows end as a whole one). BOUND: `max` rows, whatever the
+/// table holds (one row per stored row moved, unless the file is damaged).
 pub fn raw_rows_of_groups(
     conn: &Connection,
     groups: &[GroupId],
@@ -197,42 +241,35 @@ pub fn raw_rows_of_groups(
         .join(", ");
     let mut st = conn.prepare(&format!(
         "SELECT sample_group, series, ts, block_end, reason FROM quarantine \
-         WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IN ({list}) AND block_end IS NOT NULL \
-         AND ts < ?2 AND block_end > ?1 ORDER BY ts, id LIMIT ?3"
+         WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IN ({list}) AND {} \
+         ORDER BY ts, id LIMIT ?4",
+        meets_sql("?1", "?2", "?3")
     ))?;
     // One row past `max` tells that more meet the range.
     let limit = i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1);
-    let rows = st.query_map((from.micros(), to.micros(), limit), |r| {
+    let rows = st.query_map((from.micros(), to.micros(), day_of(from), limit), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Option<i64>>(1)?,
-            QuarantinedBlock {
-                ts: Timestamp::from_micros(r.get(2)?),
-                end: Timestamp::from_micros(r.get(3)?),
-                reason: r.get(4)?,
-            },
+            block_row(r, 2)?,
         ))
     })?;
     let mut out = QuarantinedRawRead::default();
+    let mut seen = 0usize;
     for row in rows {
         let (group, series, block) = row?;
-        if out.rows.len() >= max {
+        seen = seen.saturating_add(1);
+        if seen > max {
             out.more = true;
             break;
         }
-        let Ok(group) = u16::try_from(group) else {
-            continue;
-        };
-        let series = match series.map(u32::try_from) {
-            None => None,
-            Some(Ok(s)) => Some(SeriesId(s)),
-            Some(Err(_)) => continue,
-        };
-        out.rows.push(QuarantinedRaw {
-            group: GroupId(group),
-            series,
-            block,
-        });
+        if let Some((group, series)) = place_of(group, series) {
+            out.rows.push(QuarantinedRaw {
+                group,
+                series,
+                block,
+            });
+        }
     }
     Ok(out)
 }
@@ -249,38 +286,28 @@ pub(crate) fn raw_rows_in(
         return Ok(Vec::new());
     }
     crate::interrupt::check()?;
-    let mut st = conn.prepare(
+    let mut st = conn.prepare(&format!(
         "SELECT sample_group, series, ts, block_end, reason FROM quarantine \
-         WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IS NOT NULL AND block_end IS NOT NULL \
-         AND ts < ?2 AND block_end > ?1 ORDER BY ts, id",
-    )?;
-    let rows = st.query_map((from.micros(), to.micros()), |r| {
+         WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IS NOT NULL AND {} ORDER BY ts, id",
+        meets_sql("?1", "?2", "?3")
+    ))?;
+    let rows = st.query_map((from.micros(), to.micros(), day_of(from)), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Option<i64>>(1)?,
-            QuarantinedBlock {
-                ts: Timestamp::from_micros(r.get(2)?),
-                end: Timestamp::from_micros(r.get(3)?),
-                reason: r.get(4)?,
-            },
+            block_row(r, 2)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
         let (group, series, block) = row?;
-        let Ok(group) = u16::try_from(group) else {
-            continue;
-        };
-        let series = match series.map(u32::try_from) {
-            None => None,
-            Some(Ok(s)) => Some(SeriesId(s)),
-            Some(Err(_)) => continue,
-        };
-        out.push(QuarantinedRaw {
-            group: GroupId(group),
-            series,
-            block,
-        });
+        if let Some((group, series)) = place_of(group, series) {
+            out.push(QuarantinedRaw {
+                group,
+                series,
+                block,
+            });
+        }
     }
     Ok(out)
 }
@@ -531,7 +558,9 @@ mod tests {
     /// Item 528 (BC-977): `raw_rows_of_groups` lists the raw rows of the groups asked for whose block meets the range,
     /// chunks with their series and ticks rows without, in time order, and at most `max` of them, saying that more meet
     /// the range. A row of another group, one moved before schema v3 (no group, series or block end) and one whose
-    /// block ends at the range's start are not listed.
+    /// block ends at the range's start are not listed. 528-robustness-1: a row whose series is out of range, which only
+    /// a damaged file holds, is not listed but counts against the bound; skipped uncounted, the read of at most 2 rows
+    /// met it among the 3 it asked for and ended without saying that more meet the range.
     #[test]
     fn the_raw_rows_of_some_groups_are_read_up_to_their_bound() {
         const G1: GroupId = GroupId(1);
@@ -539,7 +568,8 @@ mod tests {
         let (w, _) = fixture(dir.path(), StagePolicy::default());
         // (block start, group, series, block end), in hours from BASE: `None` for a row moved before v3.
         type Row = (i64, Option<i64>, Option<i64>, Option<i64>);
-        let rows: [Row; 7] = [
+        let rows: [Row; 8] = [
+            (0, Some(1), Some(1 << 40), Some(8)),
             (0, Some(1), Some(7), Some(4)),
             (4, Some(1), Some(7), Some(8)),
             (4, Some(1), None, Some(8)),
@@ -594,16 +624,73 @@ mod tests {
             (rows, read.more)
         };
         let all = vec![
-            (4, Some(7), 8, "row 1".to_owned()),
-            (4, None, 8, "row 2".to_owned()),
-            (8, Some(8), 12, "row 5".to_owned()),
+            (4, Some(7), 8, "row 2".to_owned()),
+            (4, None, 8, "row 3".to_owned()),
+            (8, Some(8), 12, "row 6".to_owned()),
         ];
+        // The damaged row is the first the read meets.
         assert_eq!(
-            (read(3), read(2), read(0)),
+            (read(4), read(3), read(2), read(0)),
             (
                 (all.clone(), false),
-                (all.into_iter().take(2).collect(), true),
+                (all.iter().take(2).cloned().collect(), true),
+                (all.into_iter().take(1).collect(), true),
                 (Vec::new(), true)
+            )
+        );
+    }
+
+    /// 528-robustness-2: a stored block end past the end of its block's UTC day, which only a damaged file holds (here
+    /// `i64::MAX`), is cut at that day's end by each reader of the raw rows moved since v3, and a row whose stored end
+    /// is not after its start has no span and is not listed. Before, the first row's block met every later range: the
+    /// relabel kept every later second's label, and Explain read every later second without its series.
+    #[test]
+    fn a_damaged_block_end_is_cut_at_the_end_of_its_day() {
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-raw-rows-damaged-end");
+        let (w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        // (block start, block end) in µs; the series and the group are those read.
+        let rows = [
+            (BASE + 4 * HOUR, i64::MAX),
+            (BASE + 8 * HOUR, BASE + 8 * HOUR),
+            (BASE + 12 * HOUR, BASE + 4 * HOUR),
+        ];
+        for (k, (start, end)) in rows.into_iter().enumerate() {
+            w.connection()
+                .execute(
+                    "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                     VALUES (?1, 'raw_chunk', ?2, 'damaged', x'', 1, ?3, ?4)",
+                    (start, i64::try_from(k).expect("id"), i64::from(s.0), end),
+                )
+                .expect("insert");
+        }
+        let c = w.connection();
+        let spans = |from: i64, to: i64| {
+            let of_groups: Vec<(i64, i64)> = raw_rows_of_groups(c, &[G1], ts(from), ts(to), 16)
+                .expect("rows of groups")
+                .rows
+                .iter()
+                .map(|q| (q.block.ts.micros(), q.block.end.micros()))
+                .collect();
+            let of_series: Vec<(i64, i64)> = raw_blocks_of(c, G1, s, ts(from), ts(to))
+                .expect("blocks of the series")
+                .iter()
+                .map(|b| (b.ts.micros(), b.end.micros()))
+                .collect();
+            let in_range: Vec<(i64, i64)> = raw_rows_in(c, ts(from), ts(to))
+                .expect("rows in")
+                .iter()
+                .map(|q| (q.block.ts.micros(), q.block.end.micros()))
+                .collect();
+            (of_groups, of_series, in_range)
+        };
+        let cut = vec![(BASE + 4 * HOUR, BASE + DAY)];
+        assert_eq!(
+            (spans(BASE, BASE + DAY), spans(BASE + DAY, BASE + 2 * DAY)),
+            (
+                (cut.clone(), cut.clone(), cut),
+                (Vec::new(), Vec::new(), Vec::new())
             )
         );
     }

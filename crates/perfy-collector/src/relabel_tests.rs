@@ -1950,6 +1950,80 @@ fn an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled() {
     );
 }
 
+/// Item 528 (528-tests-1, BC-977): the relabel's read of the stored versions takes a label row moved to quarantine as
+/// the same row that does not decode in place. F10d across 04:00 in an aged copy, the 04:00 block relabelled alone with
+/// its warm-up in the 00:00 block, of which the `label.version` chunk, or the label group's ticks row, does not decode
+/// in place or was moved: each moved row gives the relabel of its row in place (the counts and the labels). A moved
+/// chunk reads as versions without a value, which the replay steps as labelled seconds; a moved ticks row leaves the
+/// block without ticks, so the warm-up's seconds are stepped only through the read of the quarantine: without it they
+/// read as seconds the online queue dropped (a gap), and the block's first seconds were labelled without F10d's
+/// history.
+#[test]
+fn a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode() {
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-label-row-moved-live");
+    let live_db = f10d_live(&live_dir, false);
+    let block = at(4 * 3600);
+    let (_, to) = span(&inputs);
+    let relabelled = |name: &str, ticks: bool, moved: bool| {
+        let dir = TestDir::new(name);
+        let db = copy(&live_db, &dir);
+        age(&db);
+        if ticks {
+            spoil_ticks(&db, LABEL_GROUP.id, at(0));
+        } else {
+            assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+        }
+        if moved {
+            assert_eq!(move_spoiled(&db, at(0)), 1);
+        }
+        let stats = relabel_one(&db, block);
+        (stats.relabelled, stats.kept, labels(&db, block, to))
+    };
+    let chunk = (
+        relabelled("relabel-version-in-place", false, false),
+        relabelled("relabel-version-moved", false, true),
+    );
+    let ticks = (
+        relabelled("relabel-label-ticks-in-place", true, false),
+        relabelled("relabel-label-ticks-moved", true, true),
+    );
+    assert_eq!(
+        (&chunk.1, &ticks.1, chunk.0.0),
+        (&chunk.0, &ticks.0, 1397),
+        "each moved row relabels as the row in place"
+    );
+}
+
+/// Item 528 (528-correctness-1, BC-977): a label chunk moved to quarantine is unread only while the store holds no
+/// sample in its place. F10d across 04:00 with the 00:00 block's `label.version` chunk spoiled and moved: the block is
+/// pending (its versions are missing), and the relabel writes a new `label.version` chunk for it. Explain of 04:00:10,
+/// whose warm-up lies in that block, then names no block whose labels it could not read. Before the fix the moved row
+/// stayed unread until retention deleted it: Explain said "labels not read: label.version: the block of
+/// 2026-10-04T00:00:00Z does not decode" over the rewritten block.
+#[test]
+fn a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read() {
+    let dir = TestDir::new("relabel-version-moved-rewritten");
+    let db = f10d_live(&dir, false);
+    assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+    assert_eq!(move_spoiled(&db, at(0)), 1);
+    let pending = pending_starts(&db);
+    relabel_all(&db);
+    let view = StoreView::open(&db).expect("view");
+    let text =
+        crate::timeline::render_explain(&view, at(4 * 3600 + 10), &ClassifierConfig::default());
+    let unread = text.as_ref().map(|t| {
+        t.lines()
+            .filter(|l| l.starts_with("labels not read: "))
+            .count()
+    });
+    assert_eq!(
+        (pending.contains(&at(0)), unread),
+        (true, Ok(0)),
+        "{text:?}"
+    );
+}
+
 /// The start, end and version of each stored episode and session.
 type RowSpans = (
     Vec<(Timestamp, Timestamp, u32)>,

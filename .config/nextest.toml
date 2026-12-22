@@ -100,8 +100,10 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_block_compacted_during_its_plan_stays_pending)
     | test(=relabel::tests::a_missing_label_block_does_not_widen_the_row_delete)
     | test(=relabel::tests::a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read)
+    | test(=relabel::tests::a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read)
     | test(=relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job)
+    | test(=relabel::tests::a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode)
     | test(=relabel::tests::a_rewrite_applied_twice_is_stale_the_second_time)
     | test(=relabel::tests::an_aged_f10d_store_is_relabelled_to_the_live_labels)
     | test(=relabel::tests::an_interrupted_relabel_resumes_to_the_same_end)
@@ -139,8 +141,8 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 43 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 43 times their limit: 60 s each (43 min) instead of the default 120 s (86 min). Their longest took 7.5 s in a gate
+# BC-3451: the 45 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 45 times their limit: 60 s each (45 min) instead of the default 120 s (90 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 
@@ -163,11 +165,11 @@ filter = "package(perfy-collector) & (test(=compare_cmd::tests::builds_of_versio
 test-group = "compare-raise-14-plain"
 
 [[profile.default.overrides]]
-filter = "package(perfy-collector) & (test(=relabel::tests::an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel) | test(=timeline::tests::explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read) | test(=ipc::timeline_wire::tests::explain_of_a_second_whose_thinning_label_was_not_read_is_a_bad_request_the_window_recognises))"
+filter = "package(perfy-collector) & (test(=relabel::tests::an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel) | test(=timeline::tests::explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read) | test(=timeline::tests::explain_reads_a_quarantined_thinning_label_as_one_that_does_not_decode) | test(=ipc::timeline_wire::tests::explain_of_a_second_whose_thinning_label_was_not_read_is_a_bad_request_the_window_recognises))"
 test-group = "live-idle"
 
 [[profile.default.overrides]]
-filter = "package(perfy-collector) & (test(=relabel::tests::an_undecodable_chunk_of_a_series_no_label_depends_on_leaves_its_block_relabelled) | test(=timeline::tests::explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on))"
+filter = "package(perfy-collector) & (test(=relabel::tests::an_undecodable_chunk_of_a_series_no_label_depends_on_leaves_its_block_relabelled) | test(=timeline::tests::explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on) | test(=timeline::tests::explain_reads_a_quarantined_chunk_no_label_depends_on_as_one_that_does_not_decode))"
 test-group = "live-dpc"
 
 [[profile.default.overrides]]

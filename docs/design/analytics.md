@@ -950,12 +950,19 @@ before it runs as a service (AGENTS.md §6).
     leaves its block's seconds out of the relabel and is read without by Explain, one of a series no label depends on
     is read without, an analysed-group ticks row is a block that cannot be placed, and a label chunk takes the paths
     of a label block that does not decode. Since schema v3 (item 529) the quarantine row keeps the row's group, series
-    and block end; the recompute reads them once per slice of the replay and once per Explain
-    (`recompute::quarantined_rows`, at most 8 192 rows per read, `MAX_QUARANTINED_READ`; a range with more fails its
-    read rather than read the rest as seconds without the series), and takes each span from the stored block end, the
-    block the row had at the move, never the block a later compaction made around it (BC-3490). The slower groups' rows
-    moved to quarantine are read in a read of their own under the same bound, over the slice and, for its first
-    slice, the three periods before it (item 571). The daily job's
+    and block end. The recompute reads the analysed and label groups' rows (`recompute::quarantined_rows`) twice per
+    slice of the replay, in the stream's read and in the relabel's read of the stored versions, and twice per Explain,
+    in the stream's read and in its read of the stored versions; each read takes at most 8 192 rows
+    (`MAX_QUARANTINED_READ`, every row it meets counted, one whose group or series is out of range included), and a
+    range with more fails its read rather than read the rest as seconds without the series. It takes each span from the
+    stored block end, the block the row had at the move, never the block a later compaction made around it (BC-3490),
+    cut at the end of the block's UTC day, past which no block reaches (`quarantine::raw_rows_of_groups`: a damaged end
+    far in the future made every later second unknown, so the relabel kept every later label). The slower groups' rows
+    moved to quarantine are read in a third read of their own under the same bound, over the slice and, for its first
+    slice, the three periods before it (item 571). A tick of a moved chunk at which the store holds a sample again is
+    read (528-correctness-1): a moved `label.version` chunk makes its block pending, and the relabel writes each label
+    series of the block again, so the moved row no longer stands for those seconds; the seconds the relabel kept hold
+    no sample and stay unread. The daily job's
     rollup and compaction steps move such a chunk to quarantine, and its compaction makes the kept label block
     pending again; until item 528's second part the next pass rewrote the seconds the first one kept (measured on
     2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s;

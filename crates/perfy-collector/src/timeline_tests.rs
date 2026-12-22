@@ -373,15 +373,11 @@ fn a_gap_inside_a_block_that_was_not_read_has_no_stored_data() {
     );
 }
 
-/// Item 528 (BC-977, N3K-F01): a 900 s all-core run at 5400 MHz for 450 s, then 4800 MHz; online its reference is
-/// 5400 MHz and 700 s in it is `clock_deficit`. With the stored `label.clock.reference` chunk undecodable, Explain of
-/// 700 s takes the labels of that block as labels that say nothing about the reference (as an older build's) and
-/// rebuilds it from the run it reads, which gives the stored tag, and names the block. Before the fix they read as
-/// labels written without a reference: no reference, no `clock_deficit`, and a difference from the stored record.
-#[test]
-fn explain_rebuilds_a_reference_whose_stored_block_does_not_decode() {
-    use crate::relabel::tests::{spoil_chunks, writer};
-    let mut h = Harness::new("timeline-explain-reference-unread", true);
+/// The store of 900 s of an all-core run whose clock drops from 5400 to 4800 MHz at 450 s, every block sealed, with
+/// the 00:00 block's `label.clock.reference` chunk spoiled, and then moved to quarantine when `moved`; Explain of 700 s.
+fn explain_reference_unread(name: &str, moved: bool) -> String {
+    use crate::relabel::tests::{move_spoiled, spoil_chunks, writer};
+    let mut h = Harness::new(name, true);
     for t in 0..900 {
         let mut s = second(t, 0);
         s.cpu.freq_mhz = Some(if t < 450 { 5400.0 } else { 4800.0 });
@@ -393,9 +389,32 @@ fn explain_rebuilds_a_reference_whose_stored_block_does_not_decode() {
         .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
         .expect("seal");
     assert_eq!(spoil_chunks(&db, "label.clock.reference", at(0)), 1);
+    if moved {
+        assert_eq!(move_spoiled(&db, at(0)), 1);
+    }
     let view = StoreView::open(&db).expect("view");
-    let text = render_explain(&view, at(700), &perfy_analyze::ClassifierConfig::default())
-        .expect("explain");
+    render_explain(&view, at(700), &perfy_analyze::ClassifierConfig::default()).expect("explain")
+}
+
+/// Item 528 (528-tests-1, BC-977): a `label.clock.reference` chunk moved to quarantine reads as the same chunk that does
+/// not decode in place: Explain rebuilds the reference from the run it reads and names the block, the same answer for
+/// both. Without the quarantine read of the stored references, the moved chunk read as labels written without a
+/// reference, and the explanation differed from the stored label.
+#[test]
+fn explain_rebuilds_a_reference_whose_stored_block_was_moved_to_quarantine() {
+    let in_place = explain_reference_unread("timeline-explain-reference-in-place", false);
+    let moved = explain_reference_unread("timeline-explain-reference-moved", true);
+    assert_eq!(&moved, &in_place);
+}
+
+/// Item 528 (BC-977, N3K-F01): a 900 s all-core run at 5400 MHz for 450 s, then 4800 MHz; online its reference is
+/// 5400 MHz and 700 s in it is `clock_deficit`. With the stored `label.clock.reference` chunk undecodable, Explain of
+/// 700 s takes the labels of that block as labels that say nothing about the reference (as an older build's) and
+/// rebuilds it from the run it reads, which gives the stored tag, and names the block. Before the fix they read as
+/// labels written without a reference: no reference, no `clock_deficit`, and a difference from the stored record.
+#[test]
+fn explain_rebuilds_a_reference_whose_stored_block_does_not_decode() {
+    let text = explain_reference_unread("timeline-explain-reference-unread", false);
     assert!(
         text.contains("clock_deficit: 4800 MHz < 0.9 x 5400 MHz")
             && !text.contains("differs")
@@ -874,6 +893,40 @@ fn explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read() {
     );
 }
 
+/// Item 528 (528-tests-1, BC-977): a `label.state` chunk, and a `label.confidence` chunk while the state reads IDLE,
+/// moved to quarantine read as the same chunks that do not decode in place: Explain of an off-grid second of an idle
+/// desktop gives the same answer for both, which says the second's labels were not read. Without the quarantine read
+/// of the stored labels that tell whether the store thinned a second's process rows, the moved chunk read as labels
+/// without a value, and the second was explained as one without processes.
+#[test]
+fn explain_reads_a_quarantined_thinning_label_as_one_that_does_not_decode() {
+    use crate::relabel::tests::{idle_live, move_spoiled, spoil_chunks};
+    let answer = |metric: &str, moved: bool| {
+        let dir = perfy_testkit::TestDir::new(&format!(
+            "timeline-explain-thinning-{}-{}",
+            metric.replace('.', "-"),
+            if moved { "moved" } else { "in-place" }
+        ));
+        let db = idle_live(&dir);
+        assert_eq!(spoil_chunks(&db, metric, at(0)), 1);
+        if moved {
+            assert_eq!(move_spoiled(&db, at(0)), 1);
+        }
+        let view = StoreView::open(&db).expect("view");
+        render_explain(&view, at(1205), &perfy_analyze::ClassifierConfig::default())
+    };
+    let pair = |metric: &str| (answer(metric, true), answer(metric, false));
+    let (state, confidence) = (pair("label.state"), pair("label.confidence"));
+    assert_eq!(
+        (
+            &state.0,
+            &confidence.0,
+            state.1.is_err() && confidence.1.is_err()
+        ),
+        (&state.1, &confidence.1, true)
+    );
+}
+
 /// Item 528 (528-tests-2, BC-3404): an undecodable `label.state` block leaves out only the seconds whose thinning it
 /// leaves unknown, those without stored process rows. F10d across 04:00 with the 00:00 block's `label.state` chunk
 /// undecodable: 03:58:21, a game second off the IDLE grid whose process rows are stored, is explained, its warm-up
@@ -944,14 +997,38 @@ fn explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read() 
 /// (its template, `relabel::tests::dpc_live`), the 00:00 block's `cpu.dpc` chunk undecodable when `spoiled`; Explain of
 /// second 150.
 fn explain_with_dpc(name: &str, spoiled: bool) -> String {
-    use crate::relabel::tests::{dpc_live, spoil_chunks};
+    explain_with_dpc_moved(name, spoiled, false)
+}
+
+/// [`explain_with_dpc`], the spoiled chunk then moved to quarantine when `moved`.
+fn explain_with_dpc_moved(name: &str, spoiled: bool, moved: bool) -> String {
+    use crate::relabel::tests::{dpc_live, move_spoiled, spoil_chunks};
     let dir = perfy_testkit::TestDir::new(name);
     let db = dpc_live(&dir);
     if spoiled {
         assert_eq!(spoil_chunks(&db, "cpu.dpc", at(0)), 1);
     }
+    if moved {
+        assert_eq!(move_spoiled(&db, at(0)), 1);
+    }
     let view = StoreView::open(&db).expect("view");
     render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default()).expect("explain")
+}
+
+/// Item 528 (528-tests-1, BC-977, BC-3404): a chunk moved to quarantine of an analysed series no label depends on
+/// (`cpu.dpc`) reads as the same chunk that does not decode in place: the second is explained from the other series and
+/// a line names the series and the block. Without the quarantine read, the moved chunk read as samples without a value
+/// and the second was explained without that line.
+#[test]
+fn explain_reads_a_quarantined_chunk_no_label_depends_on_as_one_that_does_not_decode() {
+    let in_place = explain_with_dpc_moved("timeline-explain-dpc-in-place", true, false);
+    let moved = explain_with_dpc_moved("timeline-explain-dpc-moved", true, true);
+    let noted = in_place.lines().any(|l| {
+        l.starts_with(
+            "measurements not read: cpu.dpc: the block of 2026-10-04T00:00:00Z does not decode (",
+        )
+    });
+    assert_eq!((noted, &moved), (true, &in_place));
 }
 
 /// Item 528 (528-correctness-1, BC-3404): a stored `cpu.dpc` chunk that does not decode leaves the second explained

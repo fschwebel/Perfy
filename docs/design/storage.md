@@ -141,12 +141,16 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   rows of a series (its chunks and its group's ticks rows) whose block meets a range, for the readers that take them
   as blocks that do not decode ([advisor.md](advisor.md) §12.5a), `quarantine::raw_rows_in` those of every
   series in one query (the label rollups), and `quarantine::raw_rows_of_groups` those of some groups, at most a
-  given number (the recompute, item 528: the relabel's replay and Explain read the analysed and label groups' rows
-  once per slice, [analytics.md](analytics.md) §11.3). A raw row moved before v3 keeps no series and is not among them: the
+  given number, every row met counted against it (the recompute, item 528: the relabel's replay reads the analysed
+  and label groups' rows twice per slice and Explain twice per second explained, and the slower groups' rows in a
+  third read, [analytics.md](analytics.md) §11.3). The three cut a stored block end past the end of the block's UTC
+  day there and skip a row whose end is not after its start, which only a damaged file holds. A raw row moved before
+  v3 keeps no series and is not among them: the
   readers of a raw series read its block as samples without a value, and no reader names it
   (`quarantine::rows_in` lists every row by its start, and only the readers of process blocks use it). Tests:
   `migrate_tests.rs` `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
-  `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`.
+  `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`,
+  `quarantine::tests::a_damaged_block_end_is_cut_at_the_end_of_its_day`.
 - Golden: `crates/perfy-store/tests/golden/schema-v0.sql` holds the schema objects `check` compares (test
   `the_schema_matches_its_golden`). M1b.20 added the `proc_*` tables, their indexes and the `proc_block` origin
   of `quarantine`; a database created before refuses to open with `SchemaMismatch` (schema v0 is not frozen; no

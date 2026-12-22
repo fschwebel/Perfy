@@ -220,8 +220,9 @@ fn holds(start: Timestamp, end: Timestamp, ticks: Option<&HashSet<i64>>, t: i64)
 /// the rows of `read.corrupt`, which do not decode, in their order, then the raw rows moved to quarantine of
 /// `quarantined` ([`quarantined_rows`] of the range): the series' chunks and the group's ticks rows, each over its
 /// block as it was at the move (BC-3490: the stored end, never the block that a later compaction made around it). The
-/// reader reads a moved chunk's ticks as samples without a value, which are the block's ticks here, unless the group's
-/// ticks row of the block was moved too; a moved ticks row leaves the block without ticks.
+/// reader reads a moved chunk's ticks as samples without a value, which are the block's ticks here
+/// ([`moved_chunk_ticks`]: those the relabel wrote again since are read), unless the group's ticks row of the block
+/// was moved too; a moved ticks row leaves the block without ticks.
 pub(crate) fn corrupt_blocks(
     view: &StoreView,
     (group, series): (GroupId, SeriesId),
@@ -260,13 +261,12 @@ pub(crate) fn corrupt_blocks(
         if out.iter().any(|b| b.start == start && b.end == end) {
             continue;
         }
-        let ticks = (q.series.is_some() && !ticks_moved(start, end)).then(|| {
-            read.points
-                .iter()
-                .map(|p| p.ts.micros())
-                .filter(|t| start.micros() <= *t && *t < end.micros())
-                .collect()
-        });
+        let ticks = (q.series.is_some() && !ticks_moved(start, end))
+            .then(|| moved_chunk_ticks(read, start, end));
+        // 528-correctness-1: every tick of a moved chunk holds a sample again (the relabel rewrote its label block).
+        if ticks.as_ref().is_some_and(HashSet::is_empty) {
+            continue;
+        }
         out.push(CorruptBlock {
             start,
             end,
@@ -276,6 +276,22 @@ pub(crate) fn corrupt_blocks(
         });
     }
     Ok(out)
+}
+
+/// The ticks (µs) within `[start, end)`, the block of a chunk moved to quarantine, at which `read` has neither a value
+/// nor a flag: the samples the reader gives for a chunk that is no longer stored. A tick that holds a sample is one
+/// the store wrote again after the move, as the relabel rewrites each label series of the blocks it relabels (a
+/// `label.version` chunk moved to quarantine makes its block pending, `perfy_store::relabel::pending_blocks`), so its
+/// sample is read (528-correctness-1: the moved row was taken as unread until retention deleted it, and Explain named
+/// the rewritten block as one whose labels it could not read). The seconds a relabel kept hold no sample there either,
+/// and stay unread.
+fn moved_chunk_ticks(read: &RawRead, start: Timestamp, end: Timestamp) -> HashSet<i64> {
+    read.points
+        .iter()
+        .filter(|p| p.value.is_none() && p.flags.is_empty())
+        .map(|p| p.ts.micros())
+        .filter(|t| start.micros() <= *t && *t < end.micros())
+        .collect()
 }
 
 /// The most raw rows moved to quarantine that one read of the recompute takes ([`quarantined_rows`], item 528). A read
@@ -1501,13 +1517,8 @@ impl InputStream {
             if blocks.iter().any(|b| b.0 == start && b.1 == end) {
                 continue;
             }
-            let ticks = (q.series.is_some() && !ticks_moved(start, end)).then(|| {
-                read.points
-                    .iter()
-                    .map(|p| p.ts.micros())
-                    .filter(|t| start.micros() <= *t && *t < end.micros())
-                    .collect()
-            });
+            let ticks = (q.series.is_some() && !ticks_moved(start, end))
+                .then(|| moved_chunk_ticks(read, start, end));
             blocks.push((start, end, q.block.reason.clone(), ticks));
         }
         let mut out = BTreeSet::new();
