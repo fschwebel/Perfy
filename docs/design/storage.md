@@ -139,8 +139,10 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   start, the end of its UTC day or the group's sealed-until mark), read while the row is still stored, since a later
   compaction merges the blocks around it into one day block. `quarantine::raw_blocks_of` lists the quarantined raw
   rows of a series (its chunks and its group's ticks rows) whose block meets a range, for the readers that take them
-  as blocks that do not decode ([advisor.md](advisor.md) §12.5a), and `quarantine::raw_rows_in` those of every
-  series in one query (the label rollups). A raw row moved before v3 keeps no series and is not among them: the
+  as blocks that do not decode ([advisor.md](advisor.md) §12.5a), `quarantine::raw_rows_in` those of every
+  series in one query (the label rollups), and `quarantine::raw_rows_of_groups` those of some groups, at most a
+  given number (the recompute, item 528: the relabel's replay and Explain read the analysed and label groups' rows
+  once per slice, [analytics.md](analytics.md) §11.3). A raw row moved before v3 keeps no series and is not among them: the
   readers of a raw series read its block as samples without a value, and no reader names it
   (`quarantine::rows_in` lists every row by its start, and only the readers of process blocks use it). Tests:
   `migrate_tests.rs` `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),

@@ -498,11 +498,14 @@ pub(crate) fn plan_block_with(
         // Item 528 (BC-977): a block of the versions that does not decode holds seconds whose version is unknown, never
         // seconds without a label (the planned block's own label rows decode, or its plan fails: `read_label_block`,
         // `patch_chunk`): its ticks, or every time of it when they do not decode either (BC-3403).
+        // A block moved to quarantine is one that does not decode (item 528, BC-977).
+        let quarantined = crate::recompute::quarantined_rows(&view, from, to)?;
         let unread = crate::recompute::corrupt_blocks(
             &view,
-            labels.group,
+            (labels.group, labels.version),
             "label.version",
-            &read.corrupt,
+            &read,
+            &quarantined,
             (from, to),
         )?;
         let versions: HashMap<i64, Option<u32>> = read

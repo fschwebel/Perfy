@@ -3173,9 +3173,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     unnamed, while every input left the block out). `label.role.gpu`: the rollups leave the block out, and the scan,
     reading its 2 hours from the labels, equals the intact store's.
   - Limits: a row moved before schema v3 keeps no series, and its block still reads as samples without a value. The
-    recompute (the relabel's replay, Explain's recomputed labels) does not read the quarantined chunks yet (item 528's
-    second part); Explain's stored record does. A block damaged after its day was processed stays stored and is read
-    as unknown.
+    recompute (the relabel's replay, Explain's recomputed labels) reads a chunk moved since v3 as unknown too (item
+    528's second part), and so does Explain's stored record. A block damaged after its day was processed stays stored
+    and is read as unknown.
 - The other readers of a raw series (item 530, 2026-12-21, BC-977, BC-3404): each takes the seconds of a block that
   does not decode as unknown, leaves out what they would decide and names them, in the Inputs line of its input
   ("; N s not read, left out (series: the block of ... does not decode (...))") or its own output, and the day-0 rules

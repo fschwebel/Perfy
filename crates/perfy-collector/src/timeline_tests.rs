@@ -480,6 +480,231 @@ fn a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_s
     );
 }
 
+/// Explain of second `s` of the live F10d store across 04:00 ([`crate::relabel::tests::f10d_live`]) after `damage`,
+/// which spoils rows of the 00:00 block, and with those rows then moved to quarantine when `moved`
+/// ([`crate::relabel::tests::move_spoiled`]).
+fn explain_f10d_damaged(
+    name: &str,
+    s: i64,
+    damage: impl Fn(&std::path::Path),
+    moved: bool,
+) -> Result<String, String> {
+    use crate::relabel::tests::{f10d_live, move_spoiled};
+    let dir = perfy_testkit::TestDir::new(name);
+    let db = f10d_live(&dir, false);
+    damage(&db);
+    if moved {
+        assert!(move_spoiled(&db, at(0)) > 0, "rows moved");
+    }
+    let view = StoreView::open(&db).expect("view");
+    render_explain(&view, at(s), &perfy_analyze::ClassifierConfig::default())
+}
+
+/// Item 528 (BC-977): a sample chunk moved to quarantine reads as the same chunk that does not decode in place. F10d
+/// across 04:00 with the 00:00 block's `frame.time.p50` chunk spoiled, and then moved: Explain of 03:58:20 gives the
+/// same answer for both (the trace, the line naming the series it was explained without, the missing sources). Before
+/// the fix the moved chunk read as samples without a value: the second was explained without a line.
+#[test]
+fn explain_reads_a_second_of_a_quarantined_sample_chunk_as_one_that_does_not_decode() {
+    use crate::relabel::tests::spoil_chunks;
+    let spoil = |db: &std::path::Path| assert_eq!(spoil_chunks(db, "frame.time.p50", at(0)), 1);
+    let s = 4 * 3600 - 100;
+    let in_place = explain_f10d_damaged("timeline-explain-chunk-in-place", s, spoil, false);
+    let moved = explain_f10d_damaged("timeline-explain-chunk-moved", s, spoil, true);
+    let noted = in_place
+        .as_ref()
+        .is_ok_and(|t| t.lines().any(|l| l.starts_with(WITHOUT_P50)));
+    assert_eq!((noted, &moved), (true, &in_place), "{moved:?}");
+}
+
+/// Item 528 (BC-3490): a chunk moved to quarantine is unknown over the block it had at the move, never over the block a
+/// later compaction made around it. F10d across 04:00 with the 00:00 block's `frame.time.p50` chunk spoiled, then the
+/// next day's daily job, which moves the chunk (its block then ended at 04:00) and leaves the analysed group's day
+/// uncompacted, and a compaction of that day from its start (`compact::compact_days` with the job's mark cleared), which
+/// makes it one block: Explain of 03:58:20 names the series it was explained without, and that of 04:01:40 only the
+/// seconds of its warm-up read without it. Read over the compacted day's block, the chunk would have left 04:01:40
+/// without it too.
+#[test]
+fn explain_reads_a_chunk_moved_before_its_day_was_compacted_over_its_own_block() {
+    use crate::relabel::tests::{f10d_live, spoil_chunks, writer};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-chunk-moved-compacted");
+    let db = f10d_live(&dir, false);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", at(0)), 1);
+    let moved: std::collections::BTreeSet<Timestamp> = writer(&db)
+        .run_daily(at(86_400 + 3600), &perfy_store::jobs::JobPolicy::default())
+        .expect("daily")
+        .corrupt
+        .iter()
+        .map(|c| c.ts)
+        .collect();
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+    conn.execute(
+        "DELETE FROM job_state WHERE name = ?1",
+        [perfy_store::compact::COMPACT_KEY],
+    )
+    .expect("mark");
+    let compacted = perfy_store::compact::compact_days(&conn, at(86_400), at(0))
+        .expect("compaction")
+        .corrupt;
+    let blocks: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 AND block_start < ?3",
+            (
+                i64::from(crate::analytics::ANALYSED_GROUP.0),
+                at(0).micros(),
+                at(86_400).micros(),
+            ),
+            |r| r.get(0),
+        )
+        .expect("blocks");
+    drop(conn);
+    assert_eq!(
+        (moved, compacted, blocks),
+        ([at(0)].into(), Vec::new(), 1),
+        "the chunk moved, then the day compacted"
+    );
+    let view = StoreView::open(&db).expect("view");
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let lines = |s: i64| {
+        render_explain(&view, at(s), &cfg).map(|text| {
+            (
+                text.lines().any(|l| l.starts_with(WITHOUT_P50)),
+                text.lines().any(|l| l.starts_with("read without: ")),
+            )
+        })
+    };
+    assert_eq!(
+        (lines(4 * 3600 - 100), lines(4 * 3600 + 100)),
+        (Ok((true, true)), Ok((false, true)))
+    );
+}
+
+/// Item 528 (BC-977): a label chunk moved to quarantine reads as the same chunk that does not decode in place. F10d
+/// across 04:00 with the 00:00 block's `label.version` chunk spoiled, and then moved: Explain of 04:00:10, whose warm-up
+/// lies in that block, gives the same answer for both, with the line naming the block whose labels it could not read.
+/// Before the fix the moved chunk read as labels without a value, and the line was missing.
+#[test]
+fn explain_reads_a_quarantined_label_chunk_as_one_that_does_not_decode() {
+    use crate::relabel::tests::spoil_chunks;
+    let spoil = |db: &std::path::Path| assert_eq!(spoil_chunks(db, "label.version", at(0)), 1);
+    let s = 4 * 3600 + 10;
+    let in_place = explain_f10d_damaged("timeline-explain-version-in-place", s, spoil, false);
+    let moved = explain_f10d_damaged("timeline-explain-version-moved", s, spoil, true);
+    let noted = in_place.as_ref().is_ok_and(|t| {
+        t.lines().any(|l| {
+            l.starts_with("labels not read: label.version: the block of 2026-10-04T00:00:00Z")
+        })
+    });
+    assert_eq!((noted, &moved), (true, &in_place), "{moved:?}");
+}
+
+/// Item 528 (BC-3453): a ticks row of the analysed group moved to quarantine reads as the same row that does not decode
+/// in place: none of its block's samples can be placed. F10d across 04:00 with the analysed group's 00:00 ticks row
+/// spoiled, and then moved: Explain of 03:58:20 answers "measurements not read" for both, naming the block, and that of
+/// 04:00:10 names the block its warm-up could not read. Before the fix the moved row's block read as no stored data.
+#[test]
+fn explain_names_the_seconds_of_a_quarantined_ticks_row_as_not_read() {
+    use crate::relabel::tests::spoil_ticks;
+    let spoil = |db: &std::path::Path| spoil_ticks(db, crate::analytics::ANALYSED_GROUP, at(0));
+    let explain = |name: &str, s: i64, moved: bool| explain_f10d_damaged(name, s, spoil, moved);
+    let inside = explain("timeline-explain-ticks-moved-inside", 4 * 3600 - 100, true);
+    let after = explain("timeline-explain-ticks-moved-after", 4 * 3600 + 10, true);
+    let after_in_place = explain(
+        "timeline-explain-ticks-in-place-after",
+        4 * 3600 + 10,
+        false,
+    );
+    let not_read = inside.as_ref().map_err(|e| {
+        e.starts_with(
+            "measurements not read at 2026-10-04T03:58:20Z: the ticks of the block of 2026-10-04T00:00:00Z do not \
+             decode (",
+        )
+    });
+    assert_eq!(
+        (not_read.map(|_| "an explanation"), after.is_ok(), &after),
+        (Err(true), true, &after_in_place),
+        "{inside:?}"
+    );
+}
+
+/// Item 528 (TM-91): a chunk moved to quarantine before schema v3 keeps no group, series or block end, so the recompute
+/// cannot tell whose it was: its block reads as samples without a value, as before item 528. F10d across 04:00 with the
+/// 00:00 block's `frame.time.p50` chunk moved and its quarantine row's place cleared: Explain of 03:58:20 gives a trace
+/// without a line naming a series it was explained without.
+#[test]
+fn explain_reads_a_chunk_moved_before_v3_as_samples_without_a_value() {
+    use crate::relabel::tests::spoil_chunks;
+    let damage = |db: &std::path::Path| {
+        assert_eq!(spoil_chunks(db, "frame.time.p50", at(0)), 1);
+        assert_eq!(crate::relabel::tests::move_spoiled(db, at(0)), 1);
+        let conn = perfy_store::db::open(db, perfy_store::db::Access::ReadWrite).expect("open");
+        conn.execute(
+            "UPDATE quarantine SET sample_group = NULL, series = NULL, block_end = NULL",
+            [],
+        )
+        .expect("v2 row");
+    };
+    let text = explain_f10d_damaged(
+        "timeline-explain-chunk-moved-v2",
+        4 * 3600 - 100,
+        damage,
+        false,
+    )
+    .expect("explained");
+    assert_eq!(
+        (
+            text.contains("\nstate "),
+            text.lines()
+                .any(|l| l.starts_with(EXPLAINED_WITHOUT) || l.starts_with("read without: "))
+        ),
+        (true, false),
+        "{text}"
+    );
+}
+
+/// Item 528 (BC-977): more raw rows moved to quarantine than one read of the recompute takes
+/// ([`recompute::MAX_QUARANTINED_READ`]) over the explained range: Explain says it cannot tell which seconds it reads,
+/// rather than read the seconds of the rows left unread as seconds without their series. One row fewer is read.
+#[test]
+fn explain_refuses_a_range_with_more_quarantined_rows_than_its_bound() {
+    let h = scenario("timeline-explain-quarantine-bound");
+    let db = h.dir.join("perfy.db");
+    let insert = |count: usize| {
+        let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+        conn.execute("DELETE FROM quarantine", []).expect("empty");
+        // Chunks of a series no store holds, over the whole scenario.
+        conn.execute(
+            "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?1) \
+             INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+             SELECT ?2, 'raw_chunk', k, 'spoiled', x'', ?3, 1000000 + k, ?4 FROM n",
+            (
+                i64::try_from(count).expect("count"),
+                at(0).micros(),
+                i64::from(crate::analytics::ANALYSED_GROUP.0),
+                at(SECONDS).micros(),
+            ),
+        )
+        .expect("insert");
+    };
+    let explain = || {
+        let view = StoreView::open(&db).expect("view");
+        render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+    };
+    insert(recompute::MAX_QUARANTINED_READ + 1);
+    let over = explain();
+    insert(recompute::MAX_QUARANTINED_READ);
+    let at_bound = explain();
+    assert_eq!(
+        (
+            over.as_ref()
+                .map_err(|e| e.contains("more than 8192 rows moved to quarantine meet")),
+            at_bound.as_ref().map(|t| t.contains("\nstate "))
+        ),
+        (Err(true), Ok(true)),
+        "{over:?}"
+    );
+}
+
 /// Item 528 (BC-977, BC-3421): the seconds whose samples of a series do not decode keep their other readings. As in
 /// [`explain_counts_the_readings_of_the_seconds_it_did_not_read`], the IntelMSR reads gave values up to 200 s before
 /// the 00:00 block's end and errors after, here with the block's `cpu.busy` chunks undecodable: Explain counts the
@@ -713,6 +938,37 @@ fn explain_names_no_source_whose_readings_it_could_not_read() {
     assert!(
         text.contains("\nread without: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
         "{text}"
+    );
+}
+
+/// Item 528 (567-correctness-1, BC-3421): a source whose every chunk over the 300 s up to the second was moved to
+/// quarantine is not named as without series. The IntelMSR reads gave values up to 200 s before the 00:00 block's end
+/// and errors after; every chunk of theirs in that block is spoiled, and then moved: Explain of 100 s before the block's
+/// end names the same missing sources for both, not IntelMSR. Before the fix the moved chunks read as samples without a
+/// value, so the source had no sample over the window and was named without series, in the broker's words.
+#[test]
+fn explain_names_no_source_whose_chunks_were_moved_to_quarantine() {
+    use crate::relabel::tests::{move_spoiled, spoil_chunks};
+    let missing = |name: &str, moved: bool| {
+        let dir = perfy_testkit::TestDir::new(name);
+        let db = intel_source_04(&dir);
+        for metric in perfy_analyze::mapper::INTEL_READS {
+            assert_eq!(spoil_chunks(&db, metric, at(0)), 1, "{metric}");
+        }
+        if moved {
+            assert_eq!(
+                move_spoiled(&db, at(0)),
+                perfy_analyze::mapper::INTEL_READS.len()
+            );
+        }
+        let view = StoreView::open(&db).expect("view");
+        missing_lines(&view, 4 * 3600 - 100)
+    };
+    let in_place = missing("timeline-explain-source-msr-in-place", false);
+    let moved = missing("timeline-explain-source-msr-moved", true);
+    assert_eq!(
+        (&moved, &in_place),
+        (&in_place, &vec![NO_AGENT.to_owned(), NO_ADLX.to_owned()])
     );
 }
 

@@ -17,6 +17,9 @@
 //! before the explained second). A CPU_ALL run under way when the range starts has its first seconds before it:
 //! its reference clock comes from the stored labels (`label.clock.reference`, N3C-F01), which hold the value
 //! the online classifier used; a block of them that does not decode says nothing about it, as older labels (item 528).
+//! A raw row moved to quarantine since schema v3 is one that does not decode, over the block it had at the move
+//! ([`quarantined_rows`], item 528's second part, BC-3490); one moved before keeps no series and reads as samples
+//! without a value.
 //!
 //! [`InputStream`] reads the same inputs slice by slice, the mapper carried from one slice to the next, so that
 //! a long range (the relabel's replay of a day, RELABEL) never holds more than one slice of values; [`read`] is
@@ -39,7 +42,7 @@ use perfy_store::catalogue::SeriesEntry;
 use perfy_store::inventory::{LeftOutRow, MAX_HISTORY};
 use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_store::proc_query::ProcRead;
-use perfy_store::quarantine::{CorruptRow, Origin};
+use perfy_store::quarantine::{CorruptRow, Origin, QuarantinedRaw};
 use perfy_store::reader::RawRead;
 use perfy_store::seal::{BLOCK_DAY_US, block_span_us};
 use perfy_store::view::StoreView;
@@ -209,17 +212,23 @@ fn holds(start: Timestamp, end: Timestamp, ticks: Option<&HashSet<i64>>, t: i64)
     }
 }
 
-/// The rows of `corrupt` (blocks of a series of `group` named `metric` that a read of `range` could not decode) as
-/// blocks with their ends and, for a chunk row, their ticks within `range` ([`CorruptBlock::ticks`]), in the order of
-/// `corrupt` (item 528, BC-977).
+/// The blocks of the series `series` of `group`, named `metric`, whose samples a read of `range` (`read`) could not
+/// read, with their ends and, for a chunk, their ticks within `range` ([`CorruptBlock::ticks`]) (item 528, BC-977):
+/// the rows of `read.corrupt`, which do not decode, in their order, then the raw rows moved to quarantine of
+/// `quarantined` ([`quarantined_rows`] of the range): the series' chunks and the group's ticks rows, each over its
+/// block as it was at the move (BC-3490: the stored end, never the block that a later compaction made around it). The
+/// reader reads a moved chunk's ticks as samples without a value, which are the block's ticks here, unless the group's
+/// ticks row of the block was moved too; a moved ticks row leaves the block without ticks.
 pub(crate) fn corrupt_blocks(
     view: &StoreView,
-    group: GroupId,
+    (group, series): (GroupId, SeriesId),
     metric: &str,
-    corrupt: &[CorruptRow],
+    read: &RawRead,
+    quarantined: &[QuarantinedRaw],
     range: (Timestamp, Timestamp),
 ) -> Result<Vec<CorruptBlock>, String> {
-    corrupt
+    let mut out = read
+        .corrupt
         .iter()
         .map(|c| {
             let ticks = match c.origin {
@@ -234,7 +243,72 @@ pub(crate) fn corrupt_blocks(
                 ticks,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    let ticks_moved = |start: Timestamp, end: Timestamp| {
+        quarantined.iter().any(|q| {
+            q.series.is_none() && q.group == group && q.block.ts < end && q.block.end > start
+        })
+    };
+    for q in quarantined.iter().filter(|q| match q.series {
+        Some(s) => s == series,
+        None => q.group == group,
+    }) {
+        let (start, end) = (q.block.ts, q.block.end);
+        if out.iter().any(|b| b.start == start && b.end == end) {
+            continue;
+        }
+        let ticks = (q.series.is_some() && !ticks_moved(start, end)).then(|| {
+            read.points
+                .iter()
+                .map(|p| p.ts.micros())
+                .filter(|t| start.micros() <= *t && *t < end.micros())
+                .collect()
+        });
+        out.push(CorruptBlock {
+            start,
+            end,
+            metric: metric.to_owned(),
+            reason: q.block.reason.clone(),
+            ticks,
+        });
+    }
+    Ok(out)
+}
+
+/// The most raw rows moved to quarantine that one read of the recompute takes ([`quarantined_rows`], item 528). A read
+/// covers at most a slice of the relabel's replay (`relabel::SLICE`, 30 min) or Explain's range (380 s), shorter than a
+/// 4 h block, so it meets at most two blocks of each series and of each ticks row, and a third once a day was compacted
+/// after a move: 8 192 rows hold the analysed group's and the label group's rows of a whole block for a few thousand
+/// series, about 1.5 MB at 200 bytes a row.
+pub(crate) const MAX_QUARANTINED_READ: usize = 8_192;
+
+/// The raw rows of the analysed group and of the label group moved to quarantine since schema v3 whose block meets
+/// `[from, to)` (item 528, BC-977; `perfy_store::quarantine::raw_rows_of_groups`), at most
+/// [`MAX_QUARANTINED_READ`]. More than that is an error: the seconds of the rows left unread would read as samples
+/// without a value, which the recompute reads as seconds without the series. A row moved before v3 keeps no series and
+/// is not among them: its block still reads as samples without a value (TM-91).
+pub(crate) fn quarantined_rows(
+    view: &StoreView,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<QuarantinedRaw>, String> {
+    let read = view
+        .quarantined_raw(
+            &[ANALYSED_GROUP, LABEL_GROUP.id],
+            from,
+            to,
+            MAX_QUARANTINED_READ,
+        )
+        .map_err(ctx("quarantined rows"))?;
+    if read.more {
+        return Err(format!(
+            "quarantined rows: more than {MAX_QUARANTINED_READ} rows moved to quarantine meet {} to {}, so the \
+             recompute cannot tell which of its seconds it reads",
+            crate::format::utc(from),
+            crate::format::utc(to)
+        ));
+    }
+    Ok(read.rows)
 }
 
 /// The ticks (µs) within `[from, to)` of the sealed block of `group` that starts at `start`, from its ticks row; `None`
@@ -548,12 +622,12 @@ impl StoredReferences {
 }
 
 /// The CPU_ALL reference clock stored with the labels of `[from, to)` (`label.clock.reference` of the layout's
-/// package, `entries`; [`StoredReferences`]).
+/// package, `entries`; [`StoredReferences`]), with the raw rows moved to quarantine of the range (`quarantined`).
 fn stored_references(
     view: &StoreView,
     entries: &[SeriesEntry],
-    from: Timestamp,
-    to: Timestamp,
+    (from, to): (Timestamp, Timestamp),
+    quarantined: &[QuarantinedRaw],
 ) -> Result<StoredReferences, String> {
     let mut out = StoredReferences::default();
     for e in entries {
@@ -565,9 +639,10 @@ fn stored_references(
             .map_err(ctx("reference clock"))?;
         out.unread.extend(corrupt_blocks(
             view,
-            e.group,
+            (e.group, e.id),
             &e.metric,
-            &read.corrupt,
+            &read,
+            quarantined,
             (from, to),
         )?);
         for p in read.points {
@@ -725,8 +800,9 @@ pub struct InputStream {
     /// (`Layout::feeds_labels`), read without it, which Explain names. One per metric and block start, in the order
     /// found: at most the metrics `feeds_labels` leaves out (three) per block the stream reads.
     series_unread: Vec<CorruptBlock>,
-    /// Item 528 (BC-3453): the analysed group's blocks whose ticks row does not decode, one per block start, in time
-    /// order (the slices read forward, and blocks do not overlap): at most one per block the stream reads.
+    /// Item 528 (BC-3453): the analysed group's blocks whose ticks row does not decode or was moved to quarantine, one
+    /// per block start, in the order of their ends (the slices read forward, [`InputStream::sample_blocks`]): at most
+    /// one per block the stream reads, and one per ticks row moved.
     unplaced: Vec<UnplacedBlock>,
     /// How many of `unplaced` the mapper's source tracking has taken (`Mapper::note_unread` at their last second, once
     /// the replay passed them).
@@ -928,13 +1004,15 @@ impl InputStream {
         let read = self
             .read_series(view, id, from, to)
             .map_err(ctx("stored label versions"))?;
+        let quarantined = quarantined_rows(view, from, to)?;
         Ok(Some(Labelled {
             ticks: read.points.iter().map(|p| p.ts.micros()).collect(),
             unread: corrupt_blocks(
                 view,
-                LABEL_GROUP.id,
+                (LABEL_GROUP.id, id),
                 "label.version",
-                &read.corrupt,
+                &read,
+                &quarantined,
                 (from, to),
             )?,
         }))
@@ -1008,11 +1086,13 @@ impl InputStream {
                 cause: Cause::Processes(b.cause),
             })
             .collect();
-        let samples_unread = self.sample_blocks(view, corrupt)?;
+        // Item 528 (BC-977): the raw rows moved to quarantine read as the same rows that do not decode in place.
+        let quarantined = quarantined_rows(view, from, to)?;
+        let samples_unread = self.sample_blocks(view, corrupt, &quarantined)?;
         let rows = analysed_seconds(view, &procs)?;
-        let thinned = self.thinned_seconds(view, from, to)?;
+        let thinned = self.thinned_seconds(view, (from, to), &quarantined)?;
         let references = match &self.references {
-            Some(entries) => stored_references(view, entries, from, to)?,
+            Some(entries) => stored_references(view, entries, (from, to), &quarantined)?,
             None => StoredReferences::default(),
         };
         for b in &references.unread {
@@ -1055,9 +1135,15 @@ impl InputStream {
                 self.mapper.note_unread(last, &analysed);
                 self.unplaced_noted += 1;
             }
-            let block = samples_unread.iter().find(|b| b.holds(t));
-            if let Some(b) = block {
+            // The blocks of this second whose samples are unknown: a block moved to quarantine keeps the span it had at
+            // the move, so one can lie within a block stored around it later (a compacted day). The first that can
+            // change the labels names the cause.
+            let mut block: Option<&SampleBlock> = None;
+            for b in samples_unread.iter().filter(|b| b.holds(t)) {
                 self.mapper.note_unread(at, &b.series);
+                if block.is_none_or(|k| k.cause.is_none() && b.cause.is_some()) {
+                    block = Some(b);
+                }
             }
             let no_rows = !rows.contains_key(&t);
             // Item 571: the block's cause, which leaves the second out, or which Explain reads it without.
@@ -1082,11 +1168,14 @@ impl InputStream {
                 self.leave_out(start, cause, at);
                 continue;
             }
-            if let (Some((start, cause)), Some(b), Some(runs)) =
-                (without, block, self.read_without.as_mut())
-            {
+            if let (Some((start, cause)), Some(runs)) = (without, self.read_without.as_mut()) {
                 // Item 571: the undecodable series get no value here, not even one held from the seconds before.
-                self.mapper.drop_held(&b.series);
+                for b in samples_unread
+                    .iter()
+                    .filter(|b| b.cause.is_some() && b.holds(t))
+                {
+                    self.mapper.drop_held(&b.series);
+                }
                 add_to_runs(runs, start, cause, at);
             }
             let mut input = self.mapper.map_flagged(at, &samples).with(rows.get(&t));
@@ -1111,14 +1200,29 @@ impl InputStream {
     /// - A ticks row, which every series of its block reports, places none of its samples: the block is recorded once
     ///   ([`UnplacedBlock`], BC-3453).
     ///
-    /// The catalogue is read only when a row does not decode.
+    /// Item 528 (BC-977, BC-3490): the raw rows of the analysed group moved to quarantine (`quarantined`, of the slice)
+    /// count as the same rows that do not decode in place, a chunk of a series the mapper reads for its series and a
+    /// ticks row for its block, each over the block it had at the move (the stored end, never the block a later
+    /// compaction made around it).
+    ///
+    /// The catalogue is read only when a row does not decode or was moved.
     fn sample_blocks(
         &mut self,
         view: &StoreView,
         corrupt: Vec<(SeriesId, CorruptRow)>,
+        quarantined: &[QuarantinedRaw],
     ) -> Result<Vec<SampleBlock>, String> {
         let mut out = Vec::new();
-        if corrupt.is_empty() {
+        let reads = |id: SeriesId| {
+            self.reads
+                .iter()
+                .position(|(s, g, _)| *s == id && *g == ANALYSED_GROUP)
+        };
+        let moved: Vec<&QuarantinedRaw> = quarantined
+            .iter()
+            .filter(|q| q.group == ANALYSED_GROUP && q.series.is_none_or(|s| reads(s).is_some()))
+            .collect();
+        if corrupt.is_empty() && moved.is_empty() {
             return Ok(out);
         }
         let entries = view.series().map_err(ctx("catalogue"))?;
@@ -1128,39 +1232,67 @@ impl InputStream {
                 .find(|e| e.id == id)
                 .map_or_else(|| format!("series {}", id.0), |e| e.metric.clone())
         };
-        // The chunk rows by block start, each block's in catalogue order.
-        let mut chunks: BTreeMap<i64, Vec<(SeriesId, CorruptRow)>> = BTreeMap::new();
+        // The chunks by block (start and end, µs), each block's with their reasons.
+        let mut chunks: BTreeMap<(i64, i64), Vec<(SeriesId, String)>> = BTreeMap::new();
+        // The ticks rows: start, end and reason.
+        let mut ticks: Vec<(Timestamp, Timestamp, String)> = Vec::new();
+        // The end of each block start of `corrupt` (its rows share it).
+        let mut ends: HashMap<i64, Timestamp> = HashMap::new();
         for (id, c) in corrupt {
-            if c.origin != Origin::RawTicks {
-                chunks.entry(c.ts.micros()).or_default().push((id, c));
-            } else if !self.unplaced.iter().any(|u| u.start == c.ts) {
-                self.unplaced.push(UnplacedBlock {
-                    start: c.ts,
-                    end: view
+            let end = match ends.get(&c.ts.micros()) {
+                Some(end) => *end,
+                None => {
+                    let end = view
                         .block_end(ANALYSED_GROUP, c.ts)
-                        .map_err(ctx("block end"))?,
-                    reason: c.reason,
-                });
+                        .map_err(ctx("block end"))?;
+                    ends.insert(c.ts.micros(), end);
+                    end
+                }
+            };
+            if c.origin != Origin::RawTicks {
+                chunks
+                    .entry((c.ts.micros(), end.micros()))
+                    .or_default()
+                    .push((id, c.reason));
+            } else {
+                ticks.push((c.ts, end, c.reason));
             }
         }
-        for rows in chunks.into_values() {
-            let Some((_, first)) = rows.first() else {
-                continue;
-            };
-            let start = first.ts;
-            let end = view
-                .block_end(ANALYSED_GROUP, start)
-                .map_err(ctx("block end"))?;
+        for q in moved {
+            let (start, end) = (q.block.ts, q.block.end);
+            match q.series {
+                Some(id) => chunks
+                    .entry((start.micros(), end.micros()))
+                    .or_default()
+                    .push((id, q.block.reason.clone())),
+                None => ticks.push((start, end, q.block.reason.clone())),
+            }
+        }
+        for (start, end, reason) in ticks {
+            if !self.unplaced.iter().any(|u| u.start == start) {
+                self.unplaced.push(UnplacedBlock { start, end, reason });
+            }
+        }
+        // The blocks not noted yet end after every block noted (their seconds come after the last one replayed), so
+        // they are put in the order of their ends, in which the replay notes them.
+        if let Some(fresh) = self.unplaced.get_mut(self.unplaced_noted..) {
+            fresh.sort_by_key(|u| (u.end, u.start));
+        }
+        for ((start, end), mut rows) in chunks {
+            let (start, end) = (Timestamp::from_micros(start), Timestamp::from_micros(end));
+            // Catalogue order, one row per series.
+            rows.sort_by_key(|(id, _)| reads(*id));
+            rows.dedup_by_key(|(id, _)| *id);
             let cause = rows
                 .iter()
                 .find(|(id, _)| self.layout.feeds_labels(*id))
-                .map(|(id, c)| Cause::Samples {
+                .map(|(id, reason)| Cause::Samples {
                     metric: metric(*id),
-                    reason: c.reason.clone(),
+                    reason: reason.clone(),
                     more: rows.len().saturating_sub(1),
                 });
             if cause.is_none() {
-                for (id, c) in &rows {
+                for (id, reason) in &rows {
                     let metric = metric(*id);
                     if !self
                         .series_unread
@@ -1171,7 +1303,7 @@ impl InputStream {
                             start,
                             end,
                             metric,
-                            reason: c.reason.clone(),
+                            reason: reason.clone(),
                             ticks: None,
                         });
                     }
@@ -1204,8 +1336,8 @@ impl InputStream {
     fn thinned_seconds(
         &mut self,
         view: &StoreView,
-        from: Timestamp,
-        to: Timestamp,
+        (from, to): (Timestamp, Timestamp),
+        quarantined: &[QuarantinedRaw],
     ) -> Result<Thinned, String> {
         let (Some(state), Some(confidence)) = self.idle_labels else {
             return Ok(Thinned::default());
@@ -1217,9 +1349,10 @@ impl InputStream {
         let mut out = Thinned {
             state: thinning(corrupt_blocks(
                 view,
-                LABEL_GROUP.id,
+                (LABEL_GROUP.id, state),
                 "label.state",
-                &states.corrupt,
+                &states,
+                quarantined,
                 (from, to),
             )?),
             idle: states
@@ -1238,9 +1371,10 @@ impl InputStream {
             .map_err(ctx("stored label confidences"))?;
         out.confidence = thinning(corrupt_blocks(
             view,
-            LABEL_GROUP.id,
+            (LABEL_GROUP.id, confidence),
             "label.confidence",
-            &confidences.corrupt,
+            &confidences,
+            quarantined,
             (from, to),
         )?);
         out.ticks = confidences

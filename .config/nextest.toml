@@ -101,6 +101,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_missing_label_block_does_not_widen_the_row_delete)
     | test(=relabel::tests::a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read)
     | test(=relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job)
+    | test(=relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job)
     | test(=relabel::tests::a_rewrite_applied_twice_is_stale_the_second_time)
     | test(=relabel::tests::an_aged_f10d_store_is_relabelled_to_the_live_labels)
     | test(=relabel::tests::an_interrupted_relabel_resumes_to_the_same_end)
@@ -127,14 +128,19 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_series_that_decode)
     | test(=timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read)
     | test(=timeline::tests::explain_names_the_seconds_of_a_quarantined_process_block_as_not_read)
+    | test(=timeline::tests::explain_names_the_seconds_of_a_quarantined_ticks_row_as_not_read)
     | test(=timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read)
+    | test(=timeline::tests::explain_reads_a_chunk_moved_before_its_day_was_compacted_over_its_own_block)
+    | test(=timeline::tests::explain_reads_a_chunk_moved_before_v3_as_samples_without_a_value)
+    | test(=timeline::tests::explain_reads_a_quarantined_label_chunk_as_one_that_does_not_decode)
+    | test(=timeline::tests::explain_reads_a_second_of_a_quarantined_sample_chunk_as_one_that_does_not_decode)
     | test(=timeline::tests::explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode)
     | test(=timeline::tests::explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block)
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 37 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 37 times their limit: 60 s each (37 min) instead of the default 120 s (74 min). Their longest took 7.5 s in a gate
+# BC-3451: the 43 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 43 times their limit: 60 s each (43 min) instead of the default 120 s (86 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 
@@ -165,7 +171,7 @@ filter = "package(perfy-collector) & (test(=relabel::tests::an_undecodable_chunk
 test-group = "live-dpc"
 
 [[profile.default.overrides]]
-filter = "package(perfy-collector) & (test(=timeline::tests::explain_counts_the_readings_of_the_seconds_it_did_not_read) | test(=timeline::tests::explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read) | test(=timeline::tests::explain_names_no_source_whose_readings_it_could_not_read))"
+filter = "package(perfy-collector) & (test(=timeline::tests::explain_counts_the_readings_of_the_seconds_it_did_not_read) | test(=timeline::tests::explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read) | test(=timeline::tests::explain_names_no_source_whose_readings_it_could_not_read) | test(=timeline::tests::explain_names_no_source_whose_chunks_were_moved_to_quarantine))"
 test-group = "intel-source-04"
 
 # PresentMon ETW sessions (M8): one capture at a time.

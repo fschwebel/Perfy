@@ -1650,6 +1650,75 @@ pub(crate) fn spoil_ticks(db: &Path, group: GroupId, start: Timestamp) {
         .expect("spoil");
 }
 
+/// Moves to quarantine with `quarantine::move_row`, as the daily job moves the rows its steps report, every raw row of
+/// the block that starts at `start` that a read of the day from `start` reports as not decoding (spoiled by
+/// [`spoil_chunks`] or [`spoil_ticks`]), each with the reason the read gives (item 528). Returns how many.
+pub(crate) fn move_spoiled(db: &Path, start: Timestamp) -> usize {
+    use perfy_store::quarantine::{CorruptRow, move_row};
+    let view = StoreView::open(db).expect("view");
+    let end = Timestamp::from_micros(start.micros() + DAY_S * SECOND_US);
+    let mut rows: Vec<CorruptRow> = Vec::new();
+    for e in view.series().expect("catalogue") {
+        for c in view.read_series(e.id, start, end).expect("read").corrupt {
+            if c.ts == start && !rows.iter().any(|r| r.origin == c.origin && r.id == c.id) {
+                rows.push(c);
+            }
+        }
+    }
+    drop(view);
+    let conn = open(db, Access::ReadWrite).expect("open");
+    rows.iter()
+        .filter(|r| move_row(&conn, r).expect("move").is_some())
+        .count()
+}
+
+/// Item 528 (BC-977): F10d across 04:00 in an aged copy, its 04:00 block's `frame.time.p50` chunk undecodable. The
+/// first relabel keeps the block's 1397 s; the next daily job moves the chunk to quarantine (its steps read the
+/// completed day) and compacts the label day, which is pending again. The second relabel reads the chunk moved to
+/// quarantine as one that does not decode, over its 4 h block (the stored block end, BC-3490): the 1397 s keep their
+/// labels of version 4 and nothing is relabelled. Before the fix the second relabel rewrote them from the other inputs.
+#[test]
+fn a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job() {
+    let inputs = f10d(ACROSS_04);
+    let dir = TestDir::new("relabel-quarantined-chunk");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let block = at(4 * 3600);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", block), 1);
+    let (_, to) = span(&inputs);
+    let aged = labels(&db, block, to);
+    let first = relabel_all(&db);
+    assert_eq!((first.relabelled, first.kept), (1500, 1397));
+    let report = writer(&db)
+        .run_daily(at(DAY_S + 3600), &perfy_store::jobs::JobPolicy::default())
+        .expect("daily");
+    // Two of its steps report the chunk; it moves once.
+    let mut quarantined: Vec<(Timestamp, perfy_store::quarantine::Origin)> =
+        report.corrupt.iter().map(|c| (c.ts, c.origin)).collect();
+    quarantined.dedup();
+    let pending = pending_starts(&db);
+    let second = relabel_all(&db);
+    assert_eq!(
+        (
+            quarantined,
+            pending,
+            second.relabelled,
+            second.kept,
+            labels(&db, block, to) == aged,
+            pending_starts(&db),
+        ),
+        (
+            vec![(block, perfy_store::quarantine::Origin::RawChunk)],
+            vec![at(0)],
+            0,
+            1397,
+            true,
+            Vec::new()
+        ),
+        "the quarantined chunk's block keeps its labels; the compacted day block is recorded as kept"
+    );
+}
+
 /// Item 528 (BC-977; the measurement of item 513's review): F10d across 04:00 in an aged copy, its stored
 /// `frame.time.p50` chunk of the 04:00 block undecodable. The samples of a series the classifier reads are unknown over
 /// the block, not absent: relabelled alone, the block keeps the labels of version 4 of its 1397 s and is recorded as

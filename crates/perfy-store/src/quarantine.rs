@@ -158,10 +158,83 @@ pub fn raw_blocks_of(
 /// A raw row moved to quarantine since schema v3 (item 529), with where its data lay: its sample group, its series (a
 /// chunk; `None` for a ticks row, which held the ticks of every series of the group) and its block.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct QuarantinedRaw {
+pub struct QuarantinedRaw {
     pub group: GroupId,
     pub series: Option<SeriesId>,
     pub block: QuarantinedBlock,
+}
+
+/// The raw rows of some sample groups moved to quarantine whose block meets a range ([`raw_rows_of_groups`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarantinedRawRead {
+    /// At most the `max` the read was given, in time order.
+    pub rows: Vec<QuarantinedRaw>,
+    /// More rows than `max` meet the range: those after `rows` were not read.
+    pub more: bool,
+}
+
+/// The raw rows of the sample groups `groups` moved to quarantine since schema v3 (item 529) whose block meets
+/// `[from, to)`: their chunks and their ticks rows, in time order, at most `max` of them (item 528, the recompute's
+/// read of a slice of seconds; [`QuarantinedRawRead::more`] tells that more meet the range). A row moved before v3,
+/// or whose group or series is out of range, is not listed. BOUND: `max` rows, whatever the table holds (one row per
+/// stored row moved, unless the file is damaged).
+pub fn raw_rows_of_groups(
+    conn: &Connection,
+    groups: &[GroupId],
+    from: Timestamp,
+    to: Timestamp,
+    max: usize,
+) -> rusqlite::Result<QuarantinedRawRead> {
+    if from >= to || groups.is_empty() {
+        return Ok(QuarantinedRawRead::default());
+    }
+    crate::interrupt::check()?;
+    // Group ids are `u16`: written into the statement, they need no placeholder per group.
+    let list = groups
+        .iter()
+        .map(|g| g.0.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut st = conn.prepare(&format!(
+        "SELECT sample_group, series, ts, block_end, reason FROM quarantine \
+         WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IN ({list}) AND block_end IS NOT NULL \
+         AND ts < ?2 AND block_end > ?1 ORDER BY ts, id LIMIT ?3"
+    ))?;
+    // One row past `max` tells that more meet the range.
+    let limit = i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1);
+    let rows = st.query_map((from.micros(), to.micros(), limit), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            QuarantinedBlock {
+                ts: Timestamp::from_micros(r.get(2)?),
+                end: Timestamp::from_micros(r.get(3)?),
+                reason: r.get(4)?,
+            },
+        ))
+    })?;
+    let mut out = QuarantinedRawRead::default();
+    for row in rows {
+        let (group, series, block) = row?;
+        if out.rows.len() >= max {
+            out.more = true;
+            break;
+        }
+        let Ok(group) = u16::try_from(group) else {
+            continue;
+        };
+        let series = match series.map(u32::try_from) {
+            None => None,
+            Some(Ok(s)) => Some(SeriesId(s)),
+            Some(Err(_)) => continue,
+        };
+        out.rows.push(QuarantinedRaw {
+            group: GroupId(group),
+            series,
+            block,
+        });
+    }
+    Ok(out)
 }
 
 /// The raw rows moved to quarantine since schema v3 whose block meets `[from, to)`, of every group and series, in time
@@ -451,6 +524,86 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+            )
+        );
+    }
+
+    /// Item 528 (BC-977): `raw_rows_of_groups` lists the raw rows of the groups asked for whose block meets the range,
+    /// chunks with their series and ticks rows without, in time order, and at most `max` of them, saying that more meet
+    /// the range. A row of another group, one moved before schema v3 (no group, series or block end) and one whose
+    /// block ends at the range's start are not listed.
+    #[test]
+    fn the_raw_rows_of_some_groups_are_read_up_to_their_bound() {
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-raw-rows-of-groups");
+        let (w, _) = fixture(dir.path(), StagePolicy::default());
+        // (block start, group, series, block end), in hours from BASE: `None` for a row moved before v3.
+        type Row = (i64, Option<i64>, Option<i64>, Option<i64>);
+        let rows: [Row; 7] = [
+            (0, Some(1), Some(7), Some(4)),
+            (4, Some(1), Some(7), Some(8)),
+            (4, Some(1), None, Some(8)),
+            (4, Some(3), Some(9), Some(8)),
+            (4, None, None, None),
+            (8, Some(1), Some(8), Some(12)),
+            (12, Some(1), Some(7), Some(16)),
+        ];
+        for (k, (start, group, series, end)) in rows.into_iter().enumerate() {
+            let origin = if series.is_some() || group.is_none() {
+                "raw_chunk"
+            } else {
+                "raw_ticks"
+            };
+            w.connection()
+                .execute(
+                    "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                     VALUES (?1, ?2, ?3, ?4, x'', ?5, ?6, ?7)",
+                    (
+                        BASE + start * HOUR,
+                        origin,
+                        i64::try_from(k).expect("id"),
+                        format!("row {k}"),
+                        group,
+                        series,
+                        end.map(|e| BASE + e * HOUR),
+                    ),
+                )
+                .expect("insert");
+        }
+        let read = |max: usize| {
+            let read = raw_rows_of_groups(
+                w.connection(),
+                &[G1],
+                ts(BASE + 4 * HOUR),
+                ts(BASE + 12 * HOUR),
+                max,
+            )
+            .expect("read");
+            let rows: Vec<(i64, Option<u32>, i64, String)> = read
+                .rows
+                .iter()
+                .map(|q| {
+                    (
+                        (q.block.ts.micros() - BASE) / HOUR,
+                        q.series.map(|s| s.0),
+                        (q.block.end.micros() - BASE) / HOUR,
+                        q.block.reason.clone(),
+                    )
+                })
+                .collect();
+            (rows, read.more)
+        };
+        let all = vec![
+            (4, Some(7), 8, "row 1".to_owned()),
+            (4, None, 8, "row 2".to_owned()),
+            (8, Some(8), 12, "row 5".to_owned()),
+        ];
+        assert_eq!(
+            (read(3), read(2), read(0)),
+            (
+                (all.clone(), false),
+                (all.into_iter().take(2).collect(), true),
+                (Vec::new(), true)
             )
         );
     }

@@ -230,7 +230,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
     builds).
   - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
     `compare-builds`.
-  - `live-f10d` (item 522): the 37 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, seven of
+  - `live-f10d` (item 522): the 43 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, twelve of
     `timeline::tests`, one of `recompute::tests` and two of `ipc::timeline_wire::tests`) that copy `live-f10d`, the
     live store of F10d across the 04:00 block boundary (`relabel_tests.rs`: `f10d_live`); one of them also copies
     `live-f10d-daily`, the same store after the next day's daily job, and two copy that one alone.
@@ -244,7 +244,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   - `live-idle`, `live-dpc` and `intel-source-04` (item 528): the tests of perfy-collector that copy each of these
     templates, the live store of an idle desktop without CPU busy time (`relabel_tests.rs`: `idle_live`, three tests),
     that of the timeline scenario with DPC time (`dpc_live`, two tests) and the store of an Intel PC whose IntelMSR
-    reads fail from 200 s before the 04:00 block (`timeline_tests.rs`: `intel_source_04`, three tests).
+    reads fail from 200 s before the 04:00 block (`timeline_tests.rs`: `intel_source_04`, four tests).
 
   A new test that copies one of these templates joins its group. A new template gets a group of its own, unless the
   tests that copy it also copy a template of an existing group: a test runs in one group, so the template joins that

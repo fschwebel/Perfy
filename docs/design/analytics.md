@@ -932,15 +932,22 @@ before it runs as a service (AGENTS.md §6).
     slower group's series that does not decode still reads as that series missing for the seconds that would use its
     samples; every group above 1.4 s seals daily blocks, so leaving those seconds out would leave out about a day for
     one block (a decision).
-  - A sample chunk moved to quarantine is not such a block (open, BC-977, item 528's second part): the recompute
-    does not read the quarantine, so its series reads as missing over the chunk's block, and the relabel rewrites
-    those seconds from the other inputs. Since schema v3 (item 529) the quarantine row keeps the chunk's group, series
-    and block end (`StoreView::quarantined_blocks`), which the Advice readers already use
-    ([advisor.md](advisor.md) §12.5a) and the recompute can read the same way. The daily job's rollup and
-    compaction steps move such a chunk to quarantine, and its compaction makes the kept label block pending again, so
-    the seconds the first pass kept are rewritten at the next one (measured on 2026-12-21 on F10d's 04:00 block with
-    its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s; after the daily job, the second pass
-    rewrote them, the state of all 1397 s differing from the live labels).
+  - A raw row moved to quarantine is such a block (item 528's second part, BC-977): the recompute (the relabel's
+    replay and Explain) takes a quarantined chunk of a series it reads, and a quarantined ticks row of a group it
+    reads, exactly as the same row that does not decode in place: a chunk of a series that can change the labels
+    leaves its block's seconds out of the relabel and is read without by Explain, one of a series no label depends on
+    is read without, an analysed-group ticks row is a block that cannot be placed, and a label chunk takes the paths
+    of a label block that does not decode. Since schema v3 (item 529) the quarantine row keeps the row's group, series
+    and block end; the recompute reads them once per slice of the replay and once per Explain
+    (`recompute::quarantined_rows`, at most 8 192 rows per read, `MAX_QUARANTINED_READ`; a range with more fails its
+    read rather than read the rest as seconds without the series), and takes each span from the stored block end, the
+    block the row had at the move, never the block a later compaction made around it (BC-3490). The daily job's
+    rollup and compaction steps move such a chunk to quarantine, and its compaction makes the kept label block
+    pending again; until item 528's second part the next pass rewrote the seconds the first one kept (measured on
+    2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s;
+    after the daily job, the second pass rewrote them, the state of all 1397 s differing from the live labels); it
+    now keeps them too (test `a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job`). A row
+    moved before schema v3 keeps no group or series, so its block still reads as samples without a value (TM-91).
   - An inventory snapshot that the replay's read refuses (a blob over its size cap, one that does not decode, a value
     that is no blob) is not applied, and neither are those past the 1 000 rows of the range that one read returns: the
     facts in effect before them stay, so the labels of the seconds after them can differ from the online ones (item
@@ -1147,9 +1154,11 @@ before it runs as a service (AGENTS.md §6).
       left the seconds of the gap without the library's line once it was back, while the same second explained during
       the gap named it, so the answer depended on when Explain was asked. A slower group's period without a sample of
       the series (stored as an invalid sample without a flag) is no sample. PresentMon keeps its store-wide rule
-      (below). Open (next step 529): a sample chunk that the daily job moved to quarantine reads as no sample, as the
-      quarantine row keeps no series to mark unread, so a source whose every series over the 300 s lost its chunks to
-      quarantine is named as without series, with a reason the stored data does not show.
+      (below). A sample chunk that the daily job moved to quarantine counts as one that does not decode (item 528,
+      §11.3): a source whose every series over the 300 s lost its chunks to quarantine is not named as without
+      series, where it was named so, with a reason the stored data does not show (567-correctness-1, test
+      `explain_names_no_source_whose_chunks_were_moved_to_quarantine`); a chunk moved before schema v3 still reads
+      as no sample.
     - A source name that two providers write is one source per provider (PDH's GPU counters and its disk counters),
       so the values of one never hide the other's failure.
     - The CPU's limit source is the vendor's (N3C-F10): an Intel CPU misses the IntelMSR reads, never the Ryzen

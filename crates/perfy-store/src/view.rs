@@ -618,6 +618,20 @@ impl StoreView {
         )?)
     }
 
+    /// The raw rows of `groups` moved to quarantine whose block meets `[from, to)`, at most `max`
+    /// ([`crate::quarantine::raw_rows_of_groups`], item 528).
+    pub fn quarantined_raw(
+        &self,
+        groups: &[perfy_model::frame::GroupId],
+        from: Timestamp,
+        to: Timestamp,
+        max: usize,
+    ) -> Result<crate::quarantine::QuarantinedRawRead, ViewError> {
+        Ok(crate::quarantine::raw_rows_of_groups(
+            &self.conn, groups, from, to, max,
+        )?)
+    }
+
     /// The stored process rows over `[from, to)` ([`proc_query::read_procs`]).
     pub fn read_procs(&self, from: Timestamp, to: Timestamp) -> Result<ProcRead, ViewError> {
         let block = self.block()?;
