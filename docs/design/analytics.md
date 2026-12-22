@@ -814,7 +814,7 @@ before it runs as a service (AGENTS.md §6).
   checkpointed); no view is open while the relabel paces or pauses: the block's old chunks are read at once and the
   view is dropped before they are patched (N3R-F02). The plan keeps the decoded sealed blocks of each series' last
   read from one slice to the next (item 260, P-F20; `perfy_store::kept_blocks`, at most `relabel::KEPT_BLOCKS`,
-  32 MiB, dropped with the plan): a slice whose rows hold the same bytes as a kept block uses it instead of decoding
+  32 MiB, dropped at the replay's end and freed by an Advice evaluation that takes the read turn, item 563): a slice whose rows hold the same bytes as a kept block uses it instead of decoding
   the 4 h block or the day chunk again, so a block is decoded once per plan, not once per slice. The rows are still
   fetched in each slice's own view, and decoding is a function of their bytes, so the plan is the same (test
   `a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read`); the marks and the transaction of the rewrite do
@@ -1053,7 +1053,12 @@ before it runs as a service (AGENTS.md §6).
   while an evaluation runs or waits, and when an evaluation asks, the running step ends at its next pacing point,
   where no read view is open. The evaluation waits for that step, at most 10 s (a step reads at most one slice),
   then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do not add up
-  (§14). A commit that fails for a full disk, or that the writer does not answer, ends the pass, and no block is
+  (§14). What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
+  gives its turn back during the replay, it leaves its kept blocks (Replay, below) with the turns, and an
+  evaluation that takes its turn frees them before it reads (the timing part "relabel blocks freed"); the plan
+  decodes them again at its next slice, with the same result. At the replay's end the plan drops its kept blocks
+  and the machine facts of the snapshots it read but never applied (those taken after its last second, up to 24 h
+  past the block), before it patches the block's chunks with a pacing point per label series. A commit that fails for a full disk, or that the writer does not answer, ends the pass, and no block is
   planned while the writer reports a full disk (`WriterStatus::disk_full_since`, N3R-F05); the next pass starts
   10 min later, as does the next look for pending blocks once none is left (the open block's older seconds become
   pending at their seal). A host stop ends it between two steps; the host waits at most 5 s (a commit the writer is
@@ -1466,22 +1471,47 @@ Verification:
   | 7 days | relabel, 660 s (the pass not ended) | 64.3 MiB (15 s) | up to 45.0 MiB | 64.3 MiB at 15 s, 57.5 MiB at 605 s |
   | 7 days | no relabel work | 67.4 MiB (15 s) | about 10 MiB | 67.4 MiB at 15 s, 18.6 MiB at 616 s |
 
-  Every run stays below DEC-81's 100 MB (95.4 MiB). The pass adds about 35 MiB while it runs (45.0 against
+  Every run stays below DEC-81's 100 MB (95.4 MiB) in these samples, which miss an evaluation's peak (the kernel's
+  peak, read in the runs of 2026-12-22 below). The pass adds about 35 MiB while it runs (45.0 against
   10.1 MiB); the highest peak is the Advice evaluation's own, at start, with or without a pass (TM-90), and the two
   did not add up in either coincident evaluation. If they did, the 7-day figures would reach about 102 MiB (67.4
   plus 35); the Advice peak of a 30-day window is not measured here. The pass's CPU was 32.7 s over 660 s
   (49.5 ms/s). Since these runs the two take turns (§11.3, Pacing: `read_turns`): the relabel does not read while an
   evaluation runs, so a pass and an evaluation no longer read together, and the peaks of their reads cannot add up.
-  What a block's plan holds between its reads stays allocated while an evaluation runs (N3R-F20, TM-93): the
-  per-slice state, a few MiB (estimated); the decoded blocks it keeps from one slice to the next (§11.3 Replay, item
-  260, after the runs above), at most 32 MiB (`relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and 25.3 MiB over a
-  compacted day of 200 series, measured); and the machine facts of the replay's range (item 517), at most those of
-  1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB) measured at the caps of `MachineFacts::from_items`
-  (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`, test profile, six
-  runs on 2026-12-21). Added to the 7-day evaluation's 67.4 MiB (estimated by adding the figures, not measured):
-  about 93 MiB with the kept blocks of a compacted day of 200 series, 2 MiB below DEC-81's 95.4 MiB before the
-  per-slice state; about 119 MiB with the facts of a store written to their caps (write access to `data\`, TM-91),
-  and about 151 MiB with both at their bounds, above it.
+  What a block's plan holds between its reads stays allocated while an evaluation runs (N3R-F20, TM-93), except what
+  item 563 frees: the per-slice state, a few MiB (estimated); the machine facts of the replay's range (item 517), at
+  most those of 1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB) measured at the caps of
+  `MachineFacts::from_items` (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`,
+  test profile, six runs on 2026-12-21), held until the replay's end, where the facts of the snapshots it never
+  applied are dropped (item 563). The decoded blocks it keeps from one slice to the next (§11.3 Replay, item 260, at
+  most 32 MiB, `relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and 25.3 MiB over a compacted day of 200 series,
+  measured) are freed by an evaluation that takes the read turn during the replay, before it reads, and dropped at
+  the replay's end (item 563).
+- RELABEL private bytes with Advice evaluations, before and after item 563 (2026-12-22): release console hosts of the
+  commit before the item and of the item, side by side, each on its own copy of the 7-day store of
+  `slow_relabel_measure_store` (604 464 s, 7 day blocks; the reference machine's series) with `--pipe` and the idle
+  trace replayed at its recorded speed; since item 254 the worker evaluates only on request, so a debug build of
+  `perfy report --pipe <name> --at 2026-10-11T00:00:00Z` asked for the Advice of the 7 days before that time (an
+  evaluation of the worker in its read turn) at the times below; `PrivateMemorySize64` sampled every 250 ms from
+  outside, and the kernel's peak private bytes (`PeakPagedMemorySize64`, the process's `PeakPagefileUsage`) read
+  before the host was stopped; other builds loaded the machine. The 250 ms samples miss an evaluation's peak (the
+  evaluations alone, on the store before aging: 54.3 MiB kernel peak, 19.7 MiB highest sample), so the kernel's peak
+  is the figure compared with DEC-81's 95.4 MiB:
+
+  | Run (one each unless said) | Evaluations | Peak before 563 | Peak with 563 |
+  |---|---|---|---|
+  | relabel, 660 s | none | 66.5 MiB | 65.6 MiB |
+  | relabel, 330 s (two runs per build) | one at 300 s, during a plan (blocks freed: yes) | 98.1, 98.5 MiB | 74.1, 67.5 MiB |
+  | relabel, 420 s | 13, every 30 s from 45 s | 105.2 MiB | 97.2 MiB |
+  | relabel, 660 s | 22, every 30 s from 20 s | 109.5 MiB | 108.8 MiB |
+  | no relabel work (the store before aging), 200 s | 6, every 30 s from 20 s | | 54.3 MiB |
+
+  An evaluation during a plan added about 32 MiB to the relabel's peak before item 563 and 2 to 9 MiB with it (21 of
+  the 22 evaluations of the last run freed kept blocks). With evaluations every 30 s the peak stays above DEC-81's
+  95.4 MiB in both builds: what reaches it besides the kept blocks is not identified (the per-slice state, the facts
+  of an ordinary store and the rewrite waiting for its commit stay allocated; heap memory freed and allocated again
+  at each evaluation may stay committed), open (TM-93, N3R-F20). With the facts of a store written to their caps
+  (write access to `data\`, TM-91), their 51.7 MiB add to an evaluation during the replay (estimated, not measured).
 - Acceptance (V4, M10): scenarios S1-S7 are recorded by scripts that write the UTC window and expected labels; the
   exported trace is scored offline. Run A calibrates the [P] thresholds; run B must match within ±10 points and then
   becomes a regression trace. Expected: S1 idle → IDLE ≥ 90 %; S2 `cargo build --release -j32` → CPU_ALL ≥ 60 % of

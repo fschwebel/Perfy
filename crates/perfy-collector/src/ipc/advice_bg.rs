@@ -310,8 +310,8 @@ pub fn memo_evaluate(memo: Arc<crate::advice_memo::StressMemo>) -> Evaluate {
 
 /// `evaluate` in its read turn (RELABEL, [`crate::read_turns`]): it first waits for the relabel's running step to
 /// end (at most [`crate::read_turns::ADVICE_WAIT`]; a wait of 10 ms or more is the part "relabel step" of the
-/// evaluation's timing line), and no relabel step starts until it ends, so the two never read the store at the same
-/// time.
+/// evaluation's timing line; a shorter one that freed the relabel plan's kept blocks, item 563, is the part "relabel
+/// blocks freed"), and no relabel step starts until it ends, so the two never read the store at the same time.
 pub fn taking_turns(evaluate: Evaluate, turns: Arc<crate::read_turns::ReadTurns>) -> Evaluate {
     Arc::new(move |job: &Job| {
         let turn = turns.advice(crate::read_turns::ADVICE_WAIT);
@@ -319,6 +319,9 @@ pub fn taking_turns(evaluate: Evaluate, turns: Arc<crate::read_turns::ReadTurns>
             crate::advice_timing::mark("relabel step (not ended, read anyway)");
         } else if turn.waited >= Duration::from_millis(10) {
             crate::advice_timing::mark("relabel step");
+        } else if turn.freed > 0 {
+            // Item 563: the relabel plan's kept blocks, freed before the evaluation reads (part of `waited`).
+            crate::advice_timing::mark("relabel blocks freed");
         }
         let out = evaluate(job);
         drop(turn);

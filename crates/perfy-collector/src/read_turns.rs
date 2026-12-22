@@ -9,7 +9,12 @@
 //! - The relabel takes its turn ([`ReadTurns::take_relabel`]) before every read phase: the listing of the pending
 //!   blocks, the read of a block before its plan and each step of the plan. It gives it back while it sleeps for its
 //!   budget, pauses, waits for a commit (the writer thread's work) or idles.
+//! - The decoded blocks a relabel plan keeps from one slice to the next (`relabel::KEPT_BLOCKS`, at most 32 MiB) are
+//!   left with the turns while the relabel gives its turn back ([`ReadTurns::park`]); an evaluation that takes its
+//!   turn frees them before it reads (item 563), and the relabel decodes them again at its next read. Without an
+//!   evaluation meanwhile, the relabel takes them back ([`ReadTurns::unpark`]).
 
+use perfy_store::kept_blocks::DecodedBlocks;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -32,6 +37,8 @@ struct State {
     advice: u32,
     /// A relabel step holds its turn.
     relabel: bool,
+    /// The relabel plan's kept blocks, left here while the relabel gives its turn back ([`ReadTurns::park`]).
+    parked: Option<DecodedBlocks>,
 }
 
 /// An Advice evaluation's turn, held until it is dropped.
@@ -42,6 +49,8 @@ pub struct AdviceTurn<'a> {
     pub waited: Duration,
     /// The step did not end within the wait: the evaluation reads anyway.
     pub late: bool,
+    /// The bytes of the relabel plan's kept blocks the evaluation freed when it took its turn (item 563).
+    pub freed: usize,
 }
 
 impl ReadTurns {
@@ -70,11 +79,16 @@ impl ReadTurns {
                 .0;
         }
         let late = s.relabel;
+        let parked = s.parked.take();
         drop(s);
+        // Freed before the evaluation reads (item 563).
+        let freed = parked.as_ref().map_or(0, DecodedBlocks::bytes);
+        drop(parked);
         AdviceTurn {
             turns: self,
             waited: asked.elapsed(),
             late,
+            freed,
         }
     }
 
@@ -101,6 +115,24 @@ impl ReadTurns {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// Leaves the relabel plan's kept blocks with the turns before the relabel gives its turn back: an evaluation that
+    /// takes its turn frees them first (item 563); while one runs or waits already, they are freed here.
+    pub fn park(&self, kept: Option<DecodedBlocks>) {
+        let mut s = self.lock();
+        let freed = if s.advice > 0 {
+            kept
+        } else {
+            std::mem::replace(&mut s.parked, kept)
+        };
+        drop(s);
+        drop(freed);
+    }
+
+    /// Takes back the kept blocks [`ReadTurns::park`] left: `None` when an evaluation freed them meanwhile.
+    pub fn unpark(&self) -> Option<DecodedBlocks> {
+        self.lock().parked.take()
     }
 
     /// Gives the relabel's turn back.

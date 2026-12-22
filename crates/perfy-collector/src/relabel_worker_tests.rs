@@ -298,6 +298,38 @@ fn a_pause_holds_the_work_and_a_stop_ends_it() {
     assert!(!pacer.wait_while_paused());
 }
 
+/// Item 563: an Advice evaluation that takes the read turn while the relabel rests between two steps frees the
+/// plan's kept blocks (the plan decodes them again at its next read); without one, the plan keeps them.
+#[test]
+fn an_evaluation_during_a_rest_frees_the_kept_blocks() {
+    let kept_after = |evaluate: bool| {
+        let turns = Arc::new(crate::read_turns::ReadTurns::default());
+        let stop = AtomicBool::new(false);
+        // The evaluation runs while the relabel looks at its pause condition, the turn given back.
+        let check: &PauseCheck<'_> = &|| {
+            if evaluate {
+                drop(turns.advice(crate::read_turns::ADVICE_WAIT));
+            }
+            None
+        };
+        let mut turn = Turn::new(Some(Arc::clone(&turns)));
+        assert!(turn.take(&stop));
+        let mut pacer = Pacer::new(
+            Budget {
+                ms_per_s: 1000,
+                step_ms: 0,
+            },
+            &stop,
+            check,
+            &mut turn,
+        );
+        let mut kept = Some(DecodedBlocks::new(1 << 20));
+        assert!(pacer.pace_keeping(&mut kept));
+        kept.is_some()
+    };
+    assert_eq!((kept_after(false), kept_after(true)), (true, false));
+}
+
 /// The worker relabels an aged store through the writer thread and ends its pass (the Advice trigger); a planner
 /// panic (the fault battery: the first pause check inside a plan panics) records that block as kept and the worker
 /// goes on with the next; a stop ends the thread.

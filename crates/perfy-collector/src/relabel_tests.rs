@@ -339,6 +339,8 @@ struct TestHost<'a> {
     hook: Option<PaceHook<'a>>,
     /// The progress reported in the block, in call order.
     progress: Vec<u64>,
+    /// `Some`: the plan's kept blocks are freed at every pacing call of the replay, with the bytes freed at each.
+    free_kept: Option<Vec<usize>>,
 }
 
 impl<'a> TestHost<'a> {
@@ -349,6 +351,7 @@ impl<'a> TestHost<'a> {
             paced: 0,
             hook: None,
             progress: Vec::new(),
+            free_kept: None,
         }
     }
 }
@@ -360,6 +363,13 @@ impl Host for TestHost<'_> {
             hook(self.writer, self.paced);
         }
         self.stop_after.is_none_or(|n| self.paced <= n)
+    }
+
+    fn pace_keeping(&mut self, kept: &mut Option<DecodedBlocks>) -> bool {
+        if let Some(freed) = &mut self.free_kept {
+            freed.push(kept.take().map_or(0, |k| k.bytes()));
+        }
+        self.pace()
     }
 
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String> {
@@ -1028,6 +1038,61 @@ fn a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read() {
             );
         }
     }
+}
+
+/// Item 563: a plan whose kept blocks are freed at every pacing point (as when an Advice evaluation takes the read
+/// turn at each of them) gives the rewrite and the counts of the plan that keeps them, over a day compacted into one
+/// block; the blocks freed held decoded data.
+#[test]
+fn a_plan_whose_kept_blocks_are_freed_at_each_pause_equals_the_plan_that_keeps_them() {
+    let dir = TestDir::new("relabel-kept-freed");
+    let db = f10d_live(&dir, true);
+    age(&db);
+    let mut w = writer(&db);
+    let start = *pending_starts(&db).first().expect("the day block");
+    let mut plan = |free: bool| {
+        let mut host = TestHost::new(&mut w);
+        host.free_kept = free.then(Vec::new);
+        let planned =
+            plan_block(&db, start, NOW, &ClassifierConfig::default(), &mut host).expect("plan");
+        (format!("{planned:?}"), host.free_kept.unwrap_or_default())
+    };
+    let (kept, _) = plan(false);
+    let (freed, bytes) = plan(true);
+    assert!(kept.starts_with("Rewrite"), "{kept}");
+    assert_eq!(
+        (&freed, bytes.iter().any(|b| *b > 0)),
+        (&kept, true),
+        "{} pauses, bytes freed {bytes:?}",
+        bytes.len()
+    );
+}
+
+/// Item 563: at the replay's end the plan drops the facts of the inventory snapshots it read but no stepped second
+/// applied (those taken at or after its last second, up to 24 h past the block), before it patches the block's
+/// chunks; a snapshot within the replay is applied, not counted.
+#[test]
+fn the_facts_of_the_snapshots_past_the_replay_are_dropped_at_its_end() {
+    let dir = TestDir::new("relabel-facts-dropped");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let inputs = f10d(ACROSS_04);
+    let last = inputs.last().expect("inputs").t.micros() / SECOND_US - T0;
+    let model = |k: i64| format!("Model {k}");
+    for k in 0..6 {
+        // One snapshot within the replay (applied), five after its end (never applied).
+        let s = if k == 0 {
+            last - 100
+        } else {
+            last + 600 + 60 * k
+        };
+        let snapshot = Snapshot::new(at(s), facts_with_second_drive(Some((&model(k), "ssd"))))
+            .expect("snapshot");
+        writer(&db).record_inventory(&snapshot).expect("inventory");
+    }
+    let start = *pending_starts(&db).first().expect("the newest block");
+    let stats = relabel_one(&db, start);
+    assert_eq!(stats.facts_dropped, 5, "{stats:?}");
 }
 
 /// N3R-F01 (the reviewer's probe): the daily job of the next day compacts the day while the 00:00 block is planned.

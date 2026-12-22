@@ -25,6 +25,7 @@ use perfy_model::identity::{EntityKey, MetricName, SeriesDesc, SeriesId, SeriesK
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
 use perfy_store::chunk::ChunkSample;
+use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_store::open_column::PackedColumn;
 use perfy_store::relabel::{self as store, LabelSeries, Patch, Rewrite};
 use perfy_store::view::StoreView;
@@ -42,7 +43,8 @@ pub const SLICE: i64 = 1800 * SECOND_US;
 /// The bytes of decoded blocks a plan keeps from one slice to the next (item 260, P-F20 of the 0.2.4 audit;
 /// `perfy_store::kept_blocks`): the blocks of every series' last read. Measured for 200 series of a 1 Hz group
 /// (`slow_bench_relabel_reads_of_a_day`): 4.5 MiB over 4 h blocks, 25.3 MiB over a compacted day. A block past the
-/// budget is decoded at each read, as before, so the budget bounds the memory and not the result.
+/// budget is decoded at each read, as before, so the budget bounds the memory and not the result. The blocks are freed
+/// when an Advice evaluation takes the read turn during the replay ([`Host::pace_keeping`]) and at its end (item 563).
 pub const KEPT_BLOCKS: usize = 32 << 20;
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;
@@ -66,6 +68,13 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 pub trait Host {
     /// Called between steps of work; false stops the planner (the host stops).
     fn pace(&mut self) -> bool;
+    /// [`Host::pace`] during the replay, with the decoded blocks the plan keeps from one slice to the next (`kept`;
+    /// `None` when it keeps none). The host may free them, setting `None` (item 563: the worker's read turn frees them
+    /// when an Advice evaluation takes it); the plan decodes them again at its next read, with the same result. By
+    /// default, [`Host::pace`] with the blocks kept.
+    fn pace_keeping(&mut self, _kept: &mut Option<DecodedBlocks>) -> bool {
+        self.pace()
+    }
     /// Registers a label series the store does not have yet (a resource or a series this build adds) and
     /// returns its id.
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String>;
@@ -90,6 +99,9 @@ pub struct PlanStats {
     /// it stepped (item 517, BC-3329; [`FactsLeftOut::stepped_until`]), which the worker logs: the replay kept the
     /// facts in effect before each of them, none at its start when no row read before its range decodes.
     pub facts_left_out: FactsLeftOut,
+    /// The inventory snapshots read with the facts that no stepped second applied (taken at or after the last one),
+    /// whose facts the plan drops at the replay's end, before it patches the block's chunks (item 563).
+    pub facts_dropped: u64,
 }
 
 /// The plan of one block.
@@ -525,7 +537,12 @@ pub(crate) fn plan_block_with(
             if steps.is_multiple_of(STEPS_PER_CHECK) {
                 let passed = block.ticks.partition_point(|t| *t < input.t);
                 host.progress(u64::try_from(passed).unwrap_or(u64::MAX));
-                if !host.pace() {
+                // Item 563: the kept blocks are lent for the pause, so that an evaluation that reads meanwhile does
+                // not find them allocated beside its own reads.
+                let mut kept = stream.lend_kept();
+                let go = host.pace_keeping(&mut kept);
+                stream.return_kept(kept);
+                if !go {
                     return Ok(Planned::Stopped);
                 }
             }
@@ -561,6 +578,11 @@ pub(crate) fn plan_block_with(
         }
         r.end(host)?;
     }
+    // The replay's end (item 563): no second is stepped any more, so the kept blocks and the facts of the snapshots
+    // not applied yet (up to those of 1 001 snapshots read up to `limit`, 24 h past the block) are freed before the
+    // chunks are patched, with a pacing point per label series.
+    drop(stream);
+    let facts_dropped = u64::try_from(r.engine.drop_snapshots()).unwrap_or(u64::MAX);
     let episodes: Vec<_> = r
         .episodes
         .iter()
@@ -582,6 +604,7 @@ pub(crate) fn plan_block_with(
         unlabelled: r.unlabelled,
         // The facts were read up to `limit`, 24 h past the block at most; the replay stepped less (517-correctness-1).
         facts_left_out: facts.left_out.stepped_until(r.last_t),
+        facts_dropped,
     };
     // Older seconds without a new label keep theirs, with their rows: only the rows that start at relabelled
     // seconds are replaced (N3R-F03).

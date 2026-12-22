@@ -181,6 +181,15 @@ impl LabelEngine {
         out
     }
 
+    /// Drops the facts of the snapshots not applied yet and returns how many there were: the end of a replay that will
+    /// step no further second (item 563: the relabel frees them before it patches its block's chunks). A snapshot
+    /// given after this applies as before.
+    pub fn drop_snapshots(&mut self) -> usize {
+        let n = self.pending.len();
+        self.pending = VecDeque::new();
+        n
+    }
+
     /// The end of the input (a stop): the seconds waiting for their look-ahead settle into `out` with the samples
     /// that exist, the open runs close and the remaining episodes are returned; the engine starts again (as after a
     /// gap).
@@ -280,6 +289,34 @@ mod tests {
             assert_eq!(e.labels_bound().len(), 11);
         }
         assert!(out[0].label.is_on(ResourceId::CPU_ALL));
+    }
+
+    /// Item 563: the snapshots dropped are those not applied yet, and their facts never apply; a snapshot given after
+    /// the drop applies as before.
+    #[test]
+    fn dropped_snapshots_are_those_not_applied_and_never_apply() {
+        let mut e = engine(MachineFacts::default());
+        let mut out = Vec::new();
+        e.snapshot(
+            Timestamp::from_micros(500_000),
+            MachineFacts::from_items(&synth::reference_facts()),
+        );
+        for at in [10, 20] {
+            e.snapshot(Timestamp::from_secs(at), MachineFacts::default());
+        }
+        e.push(busy(1), &mut out);
+        let dropped = e.drop_snapshots();
+        for t in 2..30 {
+            e.push(busy(t), &mut out);
+        }
+        let kept_facts = e.bound().len();
+        e.snapshot(Timestamp::from_secs(30), MachineFacts::default());
+        e.push(busy(31), &mut out);
+        assert_eq!(
+            (dropped, kept_facts, e.bound().len()),
+            (2, 11, 13),
+            "the two later snapshots dropped, the one given after the drop applied"
+        );
     }
 
     /// Item 544: a flush settles the seconds waiting for their look-ahead and nothing else, so that the input after a

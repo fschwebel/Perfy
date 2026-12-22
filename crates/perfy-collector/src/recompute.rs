@@ -878,6 +878,9 @@ pub struct InputStream {
     /// The decoded sealed blocks kept from one slice to the next ([`InputStream::keep_blocks`], item 260); `None`:
     /// each read decodes its blocks.
     kept: Option<DecodedBlocks>,
+    /// The budget of `kept` ([`InputStream::keep_blocks`]): blocks freed while lent ([`InputStream::return_kept`]) are
+    /// kept again from the next read on.
+    keep: Option<usize>,
     /// The seconds the slices read so far left out, in time order ([`InputStream::next`]): one entry per run of them
     /// with one block and one cause. A block of one kind (process rows, the analysed group's samples, the labels)
     /// gives its cause to a run of seconds that a block of another kind can split once, where it starts or ends, so
@@ -1038,6 +1041,7 @@ impl InputStream {
                 idle_labels,
                 version_labels,
                 kept: None,
+                keep: None,
                 not_read: Vec::new(),
                 left_out: None,
                 series_unread: Vec::new(),
@@ -1072,6 +1076,20 @@ impl InputStream {
     /// while its rows do not change. The inputs are the same.
     pub fn keep_blocks(&mut self, budget: usize) {
         self.kept = Some(DecodedBlocks::new(budget));
+        self.keep = Some(budget);
+    }
+
+    /// Lends the kept blocks ([`InputStream::keep_blocks`]; `None` when the stream keeps none) to a caller that may
+    /// free them before [`InputStream::return_kept`] (item 563: the relabel's read turn, while an Advice evaluation
+    /// reads).
+    pub fn lend_kept(&mut self) -> Option<DecodedBlocks> {
+        self.kept.take()
+    }
+
+    /// Takes back the blocks lent by [`InputStream::lend_kept`]; when they were freed, the stream keeps new ones from
+    /// its next read on, within the same budget. The inputs are the same: a block not kept is decoded at its read.
+    pub fn return_kept(&mut self, kept: Option<DecodedBlocks>) {
+        self.kept = kept.or_else(|| self.keep.map(DecodedBlocks::new));
     }
 
     /// The samples of `id` over `[from, to)` in `view`, through the kept blocks when the stream keeps them.

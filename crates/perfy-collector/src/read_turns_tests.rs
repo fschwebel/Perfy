@@ -121,3 +121,32 @@ fn an_evaluation_and_a_relabel_step_never_read_together() {
     let late = advice.join().expect("advice thread");
     assert_eq!((overlaps.load(Ordering::Relaxed), late), (0, 0));
 }
+
+/// Item 563: the kept blocks the relabel leaves with the turns while it rests are freed by an evaluation that takes
+/// its turn meanwhile, before it reads; without an evaluation the relabel takes them back.
+#[test]
+fn an_evaluation_frees_the_parked_blocks_and_the_relabel_takes_them_back_without_one() {
+    let stop = AtomicBool::new(false);
+    let back = |evaluate: bool| {
+        let turns = ReadTurns::default();
+        assert!(turns.take_relabel(&stop));
+        turns.park(Some(DecodedBlocks::new(1 << 20)));
+        turns.release_relabel();
+        if evaluate {
+            drop(turns.advice(ADVICE_WAIT));
+        }
+        assert!(turns.take_relabel(&stop));
+        turns.unpark().is_some()
+    };
+    assert_eq!((back(false), back(true)), (true, false));
+}
+
+/// Item 563: blocks parked while an evaluation already runs or waits are freed at once, not kept for later.
+#[test]
+fn blocks_parked_while_an_evaluation_runs_are_freed_at_once() {
+    let turns = ReadTurns::default();
+    let turn = turns.advice(ADVICE_WAIT);
+    turns.park(Some(DecodedBlocks::new(1 << 20)));
+    drop(turn);
+    assert!(turns.unpark().is_none());
+}

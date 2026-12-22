@@ -101,6 +101,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_missing_label_block_does_not_widen_the_row_delete)
     | test(=relabel::tests::a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read)
     | test(=relabel::tests::a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read)
+    | test(=relabel::tests::a_plan_whose_kept_blocks_are_freed_at_each_pause_equals_the_plan_that_keeps_them)
     | test(=relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode)
@@ -113,6 +114,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled)
     | test(=relabel::tests::no_read_view_is_open_while_the_plan_paces)
     | test(=relabel::tests::the_plan_reports_its_progress_through_the_block)
+    | test(=relabel::tests::the_facts_of_the_snapshots_past_the_replay_are_dropped_at_its_end)
     | test(=relabel::tests::the_seconds_of_the_previous_version_are_relabelled_to_this_one)
     | test(=relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted)
     | test(=relabel_worker::tests::a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends)
@@ -141,8 +143,8 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 45 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 45 times their limit: 60 s each (45 min) instead of the default 120 s (90 min). Their longest took 7.5 s in a gate
+# BC-3451: the 47 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 47 times their limit: 60 s each (47 min) instead of the default 120 s (94 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 

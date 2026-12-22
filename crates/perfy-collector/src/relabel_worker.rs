@@ -39,6 +39,7 @@ use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId};
 use perfy_model::inventory::Snapshot;
 use perfy_model::log::Logger;
 use perfy_model::time::Timestamp;
+use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_store::relabel::{Applied, ChunkRead, PendingBlock, Rewrite};
 use perfy_store::writer_thread::{FrameSender, RelabelRefusal};
 use std::collections::{HashMap, HashSet};
@@ -289,6 +290,21 @@ impl Turn {
     fn wanted(&self) -> bool {
         self.turns.as_ref().is_some_and(|t| t.advice_waits())
     }
+
+    /// Leaves the plan's kept blocks with the turns before the turn is given back ([`ReadTurns::park`]): an
+    /// evaluation that takes the turn frees them (item 563). Without turns they stay in `kept`.
+    fn park(&mut self, kept: &mut Option<DecodedBlocks>) {
+        if let Some(t) = &self.turns {
+            t.park(kept.take());
+        }
+    }
+
+    /// Takes back what [`Turn::park`] left: `None` when an evaluation freed it.
+    fn unpark(&mut self, kept: &mut Option<DecodedBlocks>) {
+        if let Some(t) = &self.turns {
+            *kept = t.unpark();
+        }
+    }
 }
 
 impl Drop for Turn {
@@ -339,14 +355,18 @@ impl<'a> Pacer<'a> {
     }
 
     /// Gives the read turn back, sleeps `d`, waits while a pause condition holds, then takes the turn again (after
-    /// an Advice evaluation that asked for it); false once stopped. None of it is busy time.
-    fn rest(&mut self, d: Duration) -> bool {
+    /// an Advice evaluation that asked for it); false once stopped. None of it is busy time. The plan's kept blocks
+    /// (`kept`) are left with the turns meanwhile: an evaluation that takes the turn frees them, setting `None`
+    /// (item 563).
+    fn rest(&mut self, d: Duration, kept: &mut Option<DecodedBlocks>) -> bool {
+        self.turn.park(kept);
         self.turn.release();
         let mut ok = self.sleep(d);
         while ok && (self.pause)().is_some() {
             ok = self.sleep(PAUSE_POLL);
         }
         ok = ok && self.turn.take(self.stop);
+        self.turn.unpark(kept);
         self.step_started = Instant::now();
         ok && !self.stop.load(Ordering::Relaxed)
     }
@@ -354,12 +374,18 @@ impl<'a> Pacer<'a> {
     /// Waits while a pause condition holds (the read turn given back meanwhile); false once stopped. The wait is
     /// not busy time.
     pub fn wait_while_paused(&mut self) -> bool {
-        self.rest(Duration::ZERO)
+        self.rest(Duration::ZERO, &mut None)
     }
 
     /// Ends the step if it ran its time, or at once when an Advice evaluation waits for the read turn: sleeps for
     /// the budget, then waits while paused. False once stopped.
     pub fn pace(&mut self) -> bool {
+        self.pace_keeping(&mut None)
+    }
+
+    /// [`Pacer::pace`] with the plan's kept blocks, which an evaluation that takes the turn while the step rests
+    /// frees (`None` afterwards; item 563).
+    pub fn pace_keeping(&mut self, kept: &mut Option<DecodedBlocks>) -> bool {
         if self.stop.load(Ordering::Relaxed) {
             return false;
         }
@@ -368,16 +394,20 @@ impl<'a> Pacer<'a> {
         {
             return true;
         }
-        self.end_step()
+        self.end_step_keeping(kept)
     }
 
     /// Ends the current step whatever its length: sleeps for the budget, then waits while paused.
     pub fn end_step(&mut self) -> bool {
+        self.end_step_keeping(&mut None)
+    }
+
+    fn end_step_keeping(&mut self, kept: &mut Option<DecodedBlocks>) -> bool {
         let (worked, rest) = step_cost(self.step_started.elapsed(), self.budget);
         self.busy += worked;
         // `self.relabel.busy` (N3R-F09): the own-cost card and doctor name the relabel when it runs.
         perfy_collect::providers::self_cost::note_relabel_busy(worked);
-        self.rest(rest)
+        self.rest(rest, kept)
     }
 }
 
@@ -432,6 +462,10 @@ struct WorkerHost<'a, 'b> {
 impl Host for WorkerHost<'_, '_> {
     fn pace(&mut self) -> bool {
         self.pacer.pace()
+    }
+
+    fn pace_keeping(&mut self, kept: &mut Option<DecodedBlocks>) -> bool {
+        self.pacer.pace_keeping(kept)
     }
 
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String> {
