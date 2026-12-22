@@ -297,6 +297,8 @@ mod tests {
     fn dropped_snapshots_are_those_not_applied_and_never_apply() {
         let mut e = engine(MachineFacts::default());
         let mut out = Vec::new();
+        // The resources the default facts bind; the reference facts bind others.
+        let default_bound = e.bound().to_vec();
         e.snapshot(
             Timestamp::from_micros(500_000),
             MachineFacts::from_items(&synth::reference_facts()),
@@ -305,16 +307,23 @@ mod tests {
             e.snapshot(Timestamp::from_secs(at), MachineFacts::default());
         }
         e.push(busy(1), &mut out);
+        let reference_bound = e.bound().to_vec();
         let dropped = e.drop_snapshots();
         for t in 2..30 {
             e.push(busy(t), &mut out);
         }
-        let kept_facts = e.bound().len();
+        // Still the reference facts: the default facts of the snapshots at 10 and 20 s never applied.
+        let after_drop = e.bound() == reference_bound.as_slice();
         e.snapshot(Timestamp::from_secs(30), MachineFacts::default());
         e.push(busy(31), &mut out);
         assert_eq!(
-            (dropped, kept_facts, e.bound().len()),
-            (2, 11, 13),
+            (
+                dropped,
+                reference_bound != default_bound,
+                after_drop,
+                e.bound() == default_bound.as_slice()
+            ),
+            (2, true, true, true),
             "the two later snapshots dropped, the one given after the drop applied"
         );
     }

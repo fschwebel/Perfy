@@ -847,6 +847,49 @@ fn a_pass_and_an_advice_evaluation_never_read_at_the_same_time() {
     );
 }
 
+/// Item 563: the worker's plan lends its kept blocks at its pacing points (`WorkerHost::pace_keeping`), so an
+/// Advice evaluation that asks while the worker plans has them freed before it reads, and its timing line says so
+/// (the part "relabel blocks freed", or "relabel step (blocks freed)" after a wait for a slice's read). Without that
+/// lending no evaluation frees any.
+#[test]
+fn an_evaluation_during_a_plan_of_the_worker_frees_its_kept_blocks_and_says_so() {
+    use crate::ipc::advice_bg;
+    let mut rig = Rig::new("relabel-turns-freed");
+    let turns = Arc::new(crate::read_turns::ReadTurns::default());
+    rig.turns = Some(Arc::clone(&turns));
+    let mut worker = rig.worker(Arc::new(Discarding(rig.sender())));
+    let probe: advice_bg::Evaluate = Arc::new(|_job: &advice_bg::Job| {
+        Err((perfy_wire::ui::ErrorCode::Internal, "probe".to_owned()))
+    });
+    let evaluate = advice_bg::taking_turns(probe, Arc::clone(&turns));
+    let job = advice_bg::Job {
+        db: rig.db.clone(),
+        shared: Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
+        at: Timestamp::from_secs(T0 + 86_400),
+        now: Timestamp::from_secs(T0 + 86_400),
+        refresh: None,
+    };
+    let deadline = Instant::now() + STATE_WAIT;
+    let (mut evaluations, mut said) = (0u32, false);
+    let mut parts = std::collections::BTreeMap::new();
+    while !said && Instant::now() < deadline {
+        let (_, timings) = crate::advice_timing::record(|| evaluate(&job));
+        evaluations += 1;
+        for (name, _) in &timings.parts {
+            *parts.entry(*name).or_insert(0u32) += 1;
+        }
+        said = parts.keys().any(|name| name.contains("blocks freed"));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert!(
+        said,
+        "{evaluations} evaluations, parts {parts:?}, {status:?}"
+    );
+}
+
 /// The writer thread that refuses every registration of a label series (a lasting cause the planner classes as
 /// transient, like a damaged page of an input read).
 struct NoRegistration(FrameSender);

@@ -341,6 +341,9 @@ struct TestHost<'a> {
     progress: Vec<u64>,
     /// `Some`: the plan's kept blocks are freed at every pacing call of the replay, with the bytes freed at each.
     free_kept: Option<Vec<usize>>,
+    /// The replay's end ([`Host::replay_ended`]): the bytes of the kept blocks handed over, the count of facts
+    /// dropped, and the pacing calls made before it.
+    replay_end: Option<(usize, usize, usize)>,
 }
 
 impl<'a> TestHost<'a> {
@@ -352,6 +355,7 @@ impl<'a> TestHost<'a> {
             hook: None,
             progress: Vec::new(),
             free_kept: None,
+            replay_end: None,
         }
     }
 }
@@ -370,6 +374,11 @@ impl Host for TestHost<'_> {
             freed.push(kept.take().map_or(0, |k| k.bytes()));
         }
         self.pace()
+    }
+
+    fn replay_ended(&mut self, kept: Option<DecodedBlocks>, facts_dropped: usize) {
+        let bytes = kept.map_or(0, |k| k.bytes());
+        self.replay_end = Some((bytes, facts_dropped, self.paced));
     }
 
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String> {
@@ -1068,11 +1077,12 @@ fn a_plan_whose_kept_blocks_are_freed_at_each_pause_equals_the_plan_that_keeps_t
     );
 }
 
-/// Item 563: at the replay's end the plan drops the facts of the inventory snapshots it read but no stepped second
-/// applied (those taken at or after its last second, up to 24 h past the block), before it patches the block's
-/// chunks; a snapshot within the replay is applied, not counted.
+/// Item 563: at the replay's end the plan hands over its kept blocks, which held decoded data, and drops the facts of
+/// the inventory snapshots it read but no stepped second applied (those taken at or after its last second, up to
+/// 24 h past the block), before it patches the block's chunks (the patching paces once per label series); a
+/// snapshot within the replay is applied, not counted.
 #[test]
-fn the_facts_of_the_snapshots_past_the_replay_are_dropped_at_its_end() {
+fn the_kept_blocks_and_the_facts_past_the_replay_are_dropped_before_the_patching() {
     let dir = TestDir::new("relabel-facts-dropped");
     let db = f10d_live(&dir, false);
     age(&db);
@@ -1091,8 +1101,25 @@ fn the_facts_of_the_snapshots_past_the_replay_are_dropped_at_its_end() {
         writer(&db).record_inventory(&snapshot).expect("inventory");
     }
     let start = *pending_starts(&db).first().expect("the newest block");
-    let stats = relabel_one(&db, start);
-    assert_eq!(stats.facts_dropped, 5, "{stats:?}");
+    let mut w = writer(&db);
+    let mut host = TestHost::new(&mut w);
+    let planned =
+        plan_block(&db, start, NOW, &ClassifierConfig::default(), &mut host).expect("plan");
+    let Planned::Rewrite(_, stats) = planned else {
+        panic!("block {start:?}: {planned:?}");
+    };
+    let (kept_bytes, facts, paced_before) = host.replay_end.expect("the replay's end");
+    assert_eq!(
+        (
+            stats.facts_dropped,
+            facts,
+            kept_bytes > 0,
+            host.paced > paced_before
+        ),
+        (5, 5, true, true),
+        "{stats:?}, {kept_bytes} bytes kept, paced {paced_before} then {}",
+        host.paced
+    );
 }
 
 /// N3R-F01 (the reviewer's probe): the daily job of the next day compacts the day while the 00:00 block is planned.

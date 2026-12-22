@@ -11,8 +11,10 @@
 //!   budget, pauses, waits for a commit (the writer thread's work) or idles.
 //! - The decoded blocks a relabel plan keeps from one slice to the next (`relabel::KEPT_BLOCKS`, at most 32 MiB) are
 //!   left with the turns while the relabel gives its turn back ([`ReadTurns::park`]); an evaluation that takes its
-//!   turn frees them before it reads (item 563), and the relabel decodes them again at its next read. Without an
-//!   evaluation meanwhile, the relabel takes them back ([`ReadTurns::unpark`]).
+//!   turn frees them before it reads (item 563), and the relabel decodes them again at its next read. When the
+//!   evaluation asked during a step, the relabel frees them itself as it ends that step, before the evaluation
+//!   reads. Either way their bytes count for the evaluation ([`AdviceTurn::freed`]). Without an evaluation
+//!   meanwhile, the relabel takes them back ([`ReadTurns::unpark`]).
 
 use perfy_store::kept_blocks::DecodedBlocks;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +41,9 @@ struct State {
     relabel: bool,
     /// The relabel plan's kept blocks, left here while the relabel gives its turn back ([`ReadTurns::park`]).
     parked: Option<DecodedBlocks>,
+    /// The bytes of kept blocks [`ReadTurns::park`] freed at once because an evaluation ran or waited: the first
+    /// evaluation that ends its wait counts them in [`AdviceTurn::freed`]; reset when no evaluation runs or waits.
+    freed: usize,
 }
 
 /// An Advice evaluation's turn, held until it is dropped.
@@ -49,7 +54,8 @@ pub struct AdviceTurn<'a> {
     pub waited: Duration,
     /// The step did not end within the wait: the evaluation reads anyway.
     pub late: bool,
-    /// The bytes of the relabel plan's kept blocks the evaluation freed when it took its turn (item 563).
+    /// The bytes of the relabel plan's kept blocks freed for the evaluation before it reads (item 563): those it
+    /// freed when it took its turn, and those the relabel freed as it ended its step for the waiting evaluation.
     pub freed: usize,
 }
 
@@ -80,9 +86,13 @@ impl ReadTurns {
         }
         let late = s.relabel;
         let parked = s.parked.take();
+        let freed_at_park = std::mem::take(&mut s.freed);
         drop(s);
         // Freed before the evaluation reads (item 563).
-        let freed = parked.as_ref().map_or(0, DecodedBlocks::bytes);
+        let freed = parked
+            .as_ref()
+            .map_or(0, DecodedBlocks::bytes)
+            .saturating_add(freed_at_park);
         drop(parked);
         AdviceTurn {
             turns: self,
@@ -118,10 +128,13 @@ impl ReadTurns {
     }
 
     /// Leaves the relabel plan's kept blocks with the turns before the relabel gives its turn back: an evaluation that
-    /// takes its turn frees them first (item 563); while one runs or waits already, they are freed here.
+    /// takes its turn frees them first (item 563); while one runs or waits already, they are freed here, and their
+    /// bytes count for the evaluation that waits ([`AdviceTurn::freed`]).
     pub fn park(&self, kept: Option<DecodedBlocks>) {
         let mut s = self.lock();
         let freed = if s.advice > 0 {
+            let bytes = kept.as_ref().map_or(0, DecodedBlocks::bytes);
+            s.freed = s.freed.saturating_add(bytes);
             kept
         } else {
             std::mem::replace(&mut s.parked, kept)
@@ -150,6 +163,10 @@ impl Drop for AdviceTurn<'_> {
     fn drop(&mut self) {
         let mut s = self.turns.lock();
         s.advice = s.advice.saturating_sub(1);
+        if s.advice == 0 {
+            // Freed for an evaluation that read without waiting (late): no later one counts them.
+            s.freed = 0;
+        }
         drop(s);
         self.turns.changed.notify_all();
     }

@@ -75,6 +75,10 @@ pub trait Host {
     fn pace_keeping(&mut self, _kept: &mut Option<DecodedBlocks>) -> bool {
         self.pace()
     }
+    /// The replay's end (item 563), before the plan patches the block's chunks: the plan hands over the decoded
+    /// blocks it kept (`None` when it kept none), which the host drops, and says how many snapshots' facts it
+    /// dropped ([`PlanStats::facts_dropped`]). By default the blocks are dropped here.
+    fn replay_ended(&mut self, _kept: Option<DecodedBlocks>, _facts_dropped: usize) {}
     /// Registers a label series the store does not have yet (a resource or a series this build adds) and
     /// returns its id.
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String>;
@@ -581,8 +585,11 @@ pub(crate) fn plan_block_with(
     // The replay's end (item 563): no second is stepped any more, so the kept blocks and the facts of the snapshots
     // not applied yet (up to those of 1 001 snapshots read up to `limit`, 24 h past the block) are freed before the
     // chunks are patched, with a pacing point per label series.
+    let kept = stream.lend_kept();
     drop(stream);
-    let facts_dropped = u64::try_from(r.engine.drop_snapshots()).unwrap_or(u64::MAX);
+    let facts_dropped = r.engine.drop_snapshots();
+    host.replay_ended(kept, facts_dropped);
+    let facts_dropped = u64::try_from(facts_dropped).unwrap_or(u64::MAX);
     let episodes: Vec<_> = r
         .episodes
         .iter()

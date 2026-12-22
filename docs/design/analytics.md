@@ -1055,10 +1055,13 @@ before it runs as a service (AGENTS.md §6).
   then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do not add up
   (§14). What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
   gives its turn back during the replay, it leaves its kept blocks (Replay, below) with the turns, and an
-  evaluation that takes its turn frees them before it reads (the timing part "relabel blocks freed"); the plan
-  decodes them again at its next slice, with the same result. At the replay's end the plan drops its kept blocks
-  and the machine facts of the snapshots it read but never applied (those taken after its last second, up to 24 h
-  past the block), before it patches the block's chunks with a pacing point per label series. A commit that fails for a full disk, or that the writer does not answer, ends the pass, and no block is
+  evaluation that takes its turn frees them before it reads; when the evaluation asked during a step, the relabel
+  frees them itself as it ends that step, before the evaluation reads. The evaluation's timing line shows the part
+  "relabel blocks freed" when its wait for the turn was shorter than 10 ms, and "relabel step (blocks freed)" for
+  a longer wait (the usual case: the step that ends had read a slice). The plan decodes them again at its next slice, with the same result. At the
+  replay's end the plan drops its kept blocks and the machine facts of the snapshots it read but never applied
+  (those taken at or after its last second, up to 24 h past the block), before it patches the block's chunks with a
+  pacing point per label series. A commit that fails for a full disk, or that the writer does not answer, ends the pass, and no block is
   planned while the writer reports a full disk (`WriterStatus::disk_full_since`, N3R-F05); the next pass starts
   10 min later, as does the next look for pending blocks once none is left (the open block's older seconds become
   pending at their seal). A host stop ends it between two steps; the host waits at most 5 s (a commit the writer is
@@ -1485,8 +1488,8 @@ Verification:
   test profile, six runs on 2026-12-21), held until the replay's end, where the facts of the snapshots it never
   applied are dropped (item 563). The decoded blocks it keeps from one slice to the next (§11.3 Replay, item 260, at
   most 32 MiB, `relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and 25.3 MiB over a compacted day of 200 series,
-  measured) are freed by an evaluation that takes the read turn during the replay, before it reads, and dropped at
-  the replay's end (item 563).
+  measured) are freed before an evaluation that takes the read turn during the replay reads, and dropped at the
+  replay's end (item 563).
 - RELABEL private bytes with Advice evaluations, before and after item 563 (2026-12-22): release console hosts of the
   commit before the item and of the item, side by side, each on its own copy of the 7-day store of
   `slow_relabel_measure_store` (604 464 s, 7 day blocks; the reference machine's series) with `--pipe` and the idle
@@ -1506,9 +1509,17 @@ Verification:
   | relabel, 660 s | 22, every 30 s from 20 s | 109.5 MiB | 108.8 MiB |
   | no relabel work (the store before aging), 200 s | 6, every 30 s from 20 s | | 54.3 MiB |
 
-  An evaluation during a plan added about 32 MiB to the relabel's peak before item 563 and 2 to 9 MiB with it (21 of
-  the 22 evaluations of the last run freed kept blocks). With evaluations every 30 s the peak stays above DEC-81's
-  95.4 MiB in both builds: what reaches it besides the kept blocks is not identified (the per-slice state, the facts
+  The only before-and-after result is the 330 s row, two runs per build: one evaluation during a plan took the peak
+  from 98.1 and 98.5 MiB to 74.1 and 67.5 MiB. Against the 660 s runs without evaluations (66.5 and 65.6 MiB), that
+  evaluation added about 32 MiB before item 563 and 2 to 9 MiB with it; these differences subtract a peak from runs
+  of another length, not paired with the 330 s runs, and a plan's own peak grows while its kept blocks fill (up to
+  25.3 MiB over a compacted day), so they are indications, not measurements. The 420 s and 660 s rows are one run per
+  build on a loaded machine: their differences (8.0 and 0.7 MiB) are no larger than the 6.6 MiB between the two runs
+  with item 563 of the 330 s row, so they do not show whether item 563 changes the case of an evaluation every 30 s.
+  In the last run, the timing lines of 21 of the 22 evaluations showed the part "relabel blocks freed"; that build
+  did not count the blocks the relabel freed as it ended a step for a waiting evaluation, so 21 is a lower bound.
+  With evaluations every 30 s the peak stays above DEC-81's 95.4 MiB in both builds: what reaches it besides the
+  kept blocks is not identified (the per-slice state, the facts
   of an ordinary store and the rewrite waiting for its commit stay allocated; heap memory freed and allocated again
   at each evaluation may stay committed), open (TM-93, N3R-F20). With the facts of a store written to their caps
   (write access to `data\`, TM-91), their 51.7 MiB add to an evaluation during the replay (estimated, not measured).
