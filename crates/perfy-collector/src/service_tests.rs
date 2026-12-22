@@ -223,7 +223,7 @@ fn every_accepted_control_maps_to_the_console_command_and_the_rest_to_none() {
 }
 
 /// The service's controls drive the same host paths as the console host's standard-input commands: a suspend is
-/// held until the host flushed (the provider saw it before the handler returned), a resume and a PARAMCHANGE
+/// held until the host flushed (the provider receives it at its lane's next wake), a resume and a PARAMCHANGE
 /// reach the provider, unknown codes are refused, and PRESHUTDOWN stops cleanly well within the wait hint
 /// with the SCM status sequence START_PENDING, RUNNING, STOP_PENDING (advancing), STOPPED (0).
 #[test]
@@ -250,12 +250,11 @@ fn scm_controls_drive_the_host_like_its_standard_input_commands() {
         NO_ERROR
     );
     assert!(t.elapsed() < SUSPEND_HOLD + Duration::from_millis(200));
-    assert!(
-        seen.lock()
-            .expect("lock")
-            .contains(&Seen::Event(RuntimeEvent::Suspend)),
-        "the handler returned before the flush"
-    );
+    // The acknowledgement waits for the supervisor's flush and the store's commit; the lane hands the Suspend to
+    // the provider at its own wake, which can come after the handler returned.
+    wait_for("suspend", &seen, |s| {
+        s.contains(&Seen::Event(RuntimeEvent::Suspend))
+    });
     assert_eq!(
         scm.control(Control::Power {
             event: PBT_APMRESUMESUSPEND
