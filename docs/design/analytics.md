@@ -786,7 +786,12 @@ before it runs as a service (AGENTS.md §6).
   are gone (no stored tick of the analysed 1 s group, or its block quarantined) keeps its label and version, and so
   does a second of a process block of the analysed group that does not decode, stored or moved to quarantine (item
   513, L3, BC-977, BC-3401: its process rows are unknown, and the replay would read it as a second without
-  processes; `recompute::NotRead`, `recompute::undecodable_blocks`); a block
+  processes; `recompute::NotRead`, `recompute::undecodable_blocks`), a second of a stored block of the analysed group
+  in which the samples of a series whose values can change the labels do not decode (item 528: the series would read
+  as missing; `Layout::feeds_labels`), and a second off the IDLE grid without stored process rows whose stored
+  `label.state`, or `label.confidence` while its state is IDLE, does not decode (item 528: whether the store thinned
+  its rows, RND-SR-01, is unknown). A block of the analysed group whose ticks row does not decode has no second the
+  replay can read, so its seconds keep their labels too; a block
   left with such seconds is recorded in `job_state` (`relabel/kept/<block start µs>/<tick count>` = the version; a
   compaction that changes the block makes it pending again) and not tried again for that version. A block that
   cannot be planned is recorded the same way. The relabel adds no tick: a second the online classifier did not
@@ -853,7 +858,19 @@ before it runs as a service (AGENTS.md §6).
     crash's tail whatever follows. A drop in the last seconds of a run, at any gap after it, reads as a crash's
     tail, so the replay settles the seconds before it with more samples than the online classifier did. A second
     the idle gate cannot judge has no label online either and is stepped, so a short stall (LV-SR-03) carries the
-    state across in the replays as online.
+    state across in the replays as online. A labelled second of a stored `label.version` block that does not decode
+    (item 528, BC-977) is stepped, its version unknown, as Explain steps every second of a store without the series:
+    the online classifier stepped each second it labelled, and reading such a second as one without a label made a
+    warm-up in that block a gap (test `an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled`: F10d's
+    04:00 block relabelled alone, with the 00:00 block's version chunk undecodable, differed from the live labels in
+    18 of its 1397 s before; Explain's `explain_steps_the_seconds_whose_label_version_does_not_decode`). The labelled
+    seconds are those the label group's ticks row of the block lists, which still decodes when only the chunk does
+    not; a second without a tick there (dropped by the online queue, or after the block's last tick) is a gap or
+    look-ahead by the rule above (528-correctness-2, BC-3403: stepping every second of the block's span turned a
+    stored UNCONSTRAINED second into LIMITED, test
+    `explain_treats_a_dropped_second_in_an_undecodable_version_block_as_a_gap`). When the ticks row does not decode
+    either, every second of the block's span is stepped. A restart within such a block is not seen. The planned
+    block's own label rows always decode, or its plan fails (Failure isolation, below).
   - An Explain of one of the newest 2 s is provisional: its stored label is not written yet, and the recompute
     settles it with the seconds that exist.
   - A new layout (LE-02) or a new `[analytics]` configuration settles the online classifier's waiting seconds with
@@ -878,11 +895,42 @@ before it runs as a service (AGENTS.md §6).
     `a_quarantined_process_block_keeps_its_labels_after_the_daily_job`). The quarantine keeps no group: a
     quarantined block at a start where the analysed group has a stored block is another group's, one at another
     start counts as the analysed group's (process rows come from the 1 s group alone).
-  - A sample chunk of an analysed-group series that does not decode, stored or moved to quarantine, is not such a
-    block (open, BC-977): its series reads as missing over the chunk's block, and the relabel rewrites those
-    seconds from the other inputs, so their labels can differ from the online ones (measured on 2026-12-20 on
-    F10d's 04:00 block: an undecodable `frame.time.p50` chunk changed the state of all 1397 s, undecodable
-    `cpu.busy` chunks their confidence).
+  - A stored block of the analysed group in which the samples of a series whose values can change the labels do not
+    decode (item 528, BC-977) is such a block too: its seconds get no input (`recompute::NotRead`, the replay steps
+    over them, the relabel keeps their labels and Explain names them), with the same consequences for the replay and
+    the rows (test `an_undecodable_sample_chunk_keeps_the_labels_of_its_block`: F10d's 04:00 block with its
+    `frame.time.p50` chunk undecodable keeps the labels of its 1397 s; before, the series read as missing and the
+    relabel rewrote them: the state of all 1397 s changed, measured on 2026-12-20; undecodable `cpu.busy` chunks
+    changed their confidence). Every series the classifier reads can change the labels but `cpu.dpc` and
+    `cpu.interrupt`, which only Explain's error lines read, and `session.interactive`, which nothing reads
+    (`Layout::feeds_labels`): a block in which only those do not decode is read without them and relabelled (BC-3404,
+    528-correctness-1: leaving its seconds out would keep their older labels for the version, as measured on F10d's
+    04:00 block with one undecodable `cpu.dpc` chunk, 1397 s kept; test
+    `an_undecodable_chunk_of_a_series_no_label_depends_on_leaves_its_block_relabelled`). A block of the analysed
+    group whose ticks row does not decode places none of its samples: the store cannot tell which of its seconds it
+    holds, so the replay has none of them and steps over the block as over a gap (BC-3453). The unit is the stored
+    block: 4 h, or the whole UTC day once the daily job has compacted the day, so one chunk that does not decode in a
+    compacted day leaves out each second of that day, which keeps its labels for the version and gets "measurements
+    not read" in Explain (528-robustness-1; measured on the F10d template after its daily job: Explain of 03:50 and
+    of 04:10 both answer so, where the 4 h layout explains 03:50). The daily job moves a chunk that does not decode to
+    quarantine when it reads its day (below), so a compacted day holds one only when it was damaged after its
+    compaction, until the raw retention deletes it. Whether such a second is explained from the series that decode,
+    with the series named as not read, is a decision (open). So is a second off the IDLE grid without stored process
+    rows whose stored `label.state`, or `label.confidence` while its state is IDLE, does not decode: whether the store
+    thinned its rows (RND-SR-01) is unknown, and the replay would read it as a second without processes; a second
+    whose state reads another state, or whose process rows are stored, is read (BC-3404, tests
+    `a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_without_rows`,
+    `explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block`). Open (BC-977): a block of a
+    slower group's series that does not decode still reads as that series missing for the seconds that would use its
+    samples; every group above 1.4 s seals daily blocks, so leaving those seconds out would leave out about a day for
+    one block (a decision).
+  - A sample chunk moved to quarantine is not such a block (open, BC-977, next step 529): the quarantine keeps no
+    group or series, so its series reads as missing over the chunk's block, and the relabel rewrites those seconds
+    from the other inputs. The daily job's rollup and compaction steps move such a chunk to quarantine, and its
+    compaction makes the kept label block pending again, so the seconds the first pass kept are rewritten at the
+    next one (measured on 2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first
+    pass kept the 1397 s; after the daily job, the second pass rewrote them, the state of all 1397 s differing from
+    the live labels).
   - An inventory snapshot that the replay's read refuses (a blob over its size cap, one that does not decode, a value
     that is no blob) is not applied, and neither are those past the 1 000 rows of the range that one read returns: the
     facts in effect before them stay, so the labels of the seconds after them can differ from the online ones (item
@@ -955,9 +1003,9 @@ before it runs as a service (AGENTS.md §6).
   (measured: §14). The console host's status line shows a running or paused pass.
 - **Progress.** Advice's Inputs paragraph gets a line while seconds of an older version remain in its window:
   "labels: 62 % of the labelled seconds of the last 30 days follow the current rules (version 6); Perfy relabels
-  the others from the stored measurements, newest first" and, for seconds whose measurements are gone or whose
-  process block does not decode (item 513), "N s keep the labels of an older version (their measurements are gone
-  or unreadable)" (`relabel::inputs_line`). It is computed from the
+  the others from the stored measurements, newest first" and, for seconds whose measurements are gone or do not
+  decode (their process block, item 513; a block of their samples, item 528), "N s keep the labels of an older
+  version (their measurements are gone or unreadable)" (`relabel::inputs_line`). It is computed from the
   stored `label.version` (`StoreView::version_counts`: data, not the worker's state, the open block included), so
   the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it also says
   "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
@@ -1066,9 +1114,14 @@ before it runs as a service (AGENTS.md §6).
         only while the service is installed; Components says that it is not and what installing it adds.
     - A 1 s sample counts at its second; a slower group's sample counts at each second the classifier uses it
       (`[tick + period, tick + 3·period)`, §3.1), so SATA SMART, read every 600 s, is named exactly while the
-      readings in use over the 300 s gave none. The seconds of a process block that does not decode count with
-      their stored samples (`Mapper::note_flagged`). A source whose series have no sample at all in the window (left
-      out of the frames: PresentMon without a target, a reading carried) is not named.
+      readings in use over the 300 s gave none. The seconds the recompute does not read (a process block, a block of
+      samples or the label that tells whether processes were thinned does not decode; item 528) count with their
+      stored samples that decode (`Mapper::note_flagged`). Stored samples that do not decode (a chunk of a series, or
+      a block whose ticks row does not decode) leave their sources unknown: such a source is not named for the 300 s
+      after them (`Mapper::note_unread`; item 528, 528-robustness-4, BC-3421), where "no usable reading in the last
+      300 s" rested on the samples read only (test `explain_names_no_source_whose_readings_it_could_not_read`). A
+      source whose series have no sample at all in the window (left out of the frames: PresentMon without a target, a
+      reading carried) is not named.
     - A source name that two providers write is one source per provider (PDH's GPU counters and its disk counters),
       so the values of one never hide the other's failure.
     - The CPU's limit source is the vendor's (N3C-F10): an Intel CPU misses the IntelMSR reads, never the Ryzen
@@ -1112,25 +1165,59 @@ before it runs as a service (AGENTS.md §6).
   they differ in state, dominant resource, workload or tags, and prints the stored tags when those differ, with
   the cause: another classifier version; for a record of this version that lacks a GPU tag from the agent's
   readings (`power`, `thermal`, `vram_bw`), those readings, which the online classifier did not have (LE-02);
-  otherwise the online classifier's longer history. A CPU_ALL run already under way at the start of the 300 s takes the
+  otherwise the online classifier's longer history, and with it the stored seconds of the range that the recompute
+  could not read, when there are any ("..., and it read the stored seconds that the recompute could not read, named
+  above"; item 528, BC-3421: the note gave the earlier start alone). A CPU_ALL run already under way at the start of
+  the 300 s takes the
   reference clock stored with the labels (`label.clock.reference`), and its `clock_deficit` and plateau lines say
   so (N3C-F01). A stored second of a process block of the analysed group that does not decode, stored or moved to
   quarantine, is not read (item 513, L3, BC-977): its Explain answers "process rows not read at <second>: the process
   block of <start> does not decode (<reason>)" ("... does not decode and was moved to quarantine (<reason>)") instead
   of an explanation from a second without processes, or of "no stored data", which the window shows as raw data
-  expired; the pipe refuses it as `BadRequest`, and the window says it in its own sentence (ui.md). A second the
-  store does not hold stays "no stored data", also between two seconds that were not read (`Stored::not_read_at`).
-  When the recomputed range holds such seconds, a line under the header names them ("not read: N s from ... to ...,
-  which the recompute skips as a gap: ...") and the classifier steps over them as over a
-  gap. The recompute reads the inventory snapshots of its range one at a time, each mapped to its machine facts as it
-  is decoded (item 517, `recompute::facts_of`), and applies the facts of those it read: a row that its read refuses (a
-  blob over its size cap, one that does not decode, a value that is no blob; within the range, or before it and newer
-  than the snapshot in effect at its start) and the rows past the 1 000 that one read returns are named by a note
-  under the header (BC-3329), where they were left out without a word: "note: 2 stored inventory snapshot(s) could
-  not be read (the newest: <reason>): their machine facts were not applied". When none of the 16 newest rows before
-  the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are read),
-  so the recompute started without machine facts" (§11.3). The stored record is read from the label
-  series of the fields the line prints (the state, the roles, the
+  expired; the pipe refuses it as `BadRequest`, and the window says it in its own sentence (ui.md). So is a stored
+  second whose other input does not decode (item 528, §11.3), each with its own words, which the window says in a
+  sentence of its own (528-correctness-3, BC-132):
+  - one of a block of the analysed group in which the samples of a series whose values can change the labels do not
+    decode answers "measurements not read at <second>: the samples of <series> in the block of <start> do not decode
+    (<reason>)" ("the samples of <series> and of N more series in the block of <start> do not decode (<series>:
+    <reason>)"), where it was explained without that series;
+  - a time of a block of the analysed group whose ticks row does not decode answers "measurements not read at
+    <second>: the ticks of the block of <start> do not decode (<reason>), so the store cannot tell which of its
+    seconds it holds", where it answered "no stored data", which the window shows as raw data expired (BC-3453, test
+    `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`);
+  - one off the IDLE grid without stored process rows whose stored `label.state` (or `label.confidence` while its
+    state is IDLE) does not decode answers "labels not read at <second>: the stored labels of the block of <start>,
+    which tell whether the store thinned the process rows of its seconds, do not decode (<series>: <reason>)", where
+    it was explained as a second without processes.
+
+  A second the store does not hold stays "no stored data", also between two seconds that were not read
+  (`Stored::not_read_at`). When the recomputed range holds such seconds, a line under the header names them ("not
+  read: N s from ... to ..., which the recompute skips as a gap: ...", and for a block whose ticks do not decode "not
+  read: <start> to <end>, which the recompute skips as a gap: the ticks of the block of <start> do not decode ...")
+  and the classifier steps over them as over a gap. A block of `cpu.dpc`, `cpu.interrupt` or `session.interactive`
+  that does not decode holding the second gets the line "measurements not read: <series>: the block of <start> does
+  not decode (<reason>); the recompute reads its seconds without it, as no label depends on it", and the second is
+  explained without the error line that series gives (`% DPC Time`, `% Interrupt Time`), where it was explained
+  without the line and without a word (528-correctness-1, BC-3404: leaving those seconds out instead refused each
+  second of the block; test `explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on`). A stored
+  `label.version`
+  block that does not decode gets the line "labels not read: label.version: the block of <start> does not decode
+  (<reason>); the recompute steps its seconds as seconds the online classifier labelled", and its labelled seconds
+  are stepped (§11.3, look-ahead), where they read as seconds the online queue dropped. A stored
+  `label.clock.reference` block that does not decode gets "labels not read: label.clock.reference: the block of
+  <start> does not decode (<reason>); the recompute takes the reference clock of an all-core run under way at its
+  start from the seconds it reads": its labels say nothing about the reference, as an older build's, where they read
+  as labels written without one (N3K-F01), which took the run's `clock_deficit` away (test
+  `explain_rebuilds_a_reference_whose_stored_block_does_not_decode`). The recompute reads the inventory snapshots of
+  its range one at a time, each mapped to its machine facts as it is decoded (item 517, `recompute::facts_of`), and
+  applies the facts of those it read: a row that its read refuses (a blob over its size cap, one that does not
+  decode, a value that is no blob; within the range, or before it and newer than the snapshot in effect at its
+  start) and the rows past the 1 000 that one read returns are named by a note under the header (BC-3329), where
+  they were left out without a word: "note: 2 stored inventory snapshot(s) could not be read (the newest:
+  <reason>): their machine facts were not applied". When none of the 16 newest rows before the range decodes, the
+  note goes on with "; no row read before the range decodes (at most the 16 newest are read), so the recompute
+  started without machine facts" (§11.3). The stored record is read from the label series of the fields the line
+  prints (the state, the roles, the
   workload, the confidence, the tags and the version; item 514, BC-3321). A stored record whose block of one of them
   does not decode (a sealed chunk of the series, or the group's ticks) is unknown (item 514, BC-977): Explain prints
   "stored record: not read (<series>: the block of <start> does not decode (<reason>))", where it printed a record

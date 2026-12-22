@@ -86,6 +86,9 @@ fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> 
         not_read: stream.not_read,
         left_out: stream.left_out.unwrap_or_default(),
         facts_left_out: facts.left_out,
+        references_unread: stream.references_unread,
+        series_unread: stream.series_unread,
+        unplaced: stream.unplaced,
     }
 }
 
@@ -577,6 +580,100 @@ fn explain_treats_a_dropped_second_as_a_gap() {
     }
 }
 
+/// Item 528 (528-correctness-2, BC-3403): a stored `label.version` block that does not decode steps the seconds its
+/// ticks row lists, those the online classifier settled, as labelled ones; a second the online queue dropped has no
+/// tick there and stays a gap. The fixture of [`explain_treats_a_dropped_second_as_a_gap`], sealed, its block's version
+/// chunk undecodable: seconds 7 to 12 are explained with their stored labels. Stepping every second of the block's
+/// span stepped the dropped second 10, and second 9 read LIMITED where it was stored UNCONSTRAINED.
+#[test]
+fn explain_treats_a_dropped_second_in_an_undecodable_version_block_as_a_gap() {
+    use crate::relabel::tests::{spoil_chunks, writer};
+    let mut h = Harness::new("recompute-dropped-version-unread", true);
+    for t in 0..20 {
+        let i = crate::analytics::tests::second(t, 9);
+        if t == 10 {
+            h.feed_unclassified(&i);
+        } else {
+            h.feed(&i);
+        }
+    }
+    h.stop();
+    let db = h.dir.join("perfy.db");
+    writer(&db)
+        .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
+        .expect("seal");
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 20));
+    let stored: Vec<StoredLabel> = stored_labels(&StoreView::open(&db).expect("view"), from, to)
+        .into_iter()
+        .filter(|s| (7..13).contains(&(s.t.micros_since(from) / 1_000_000)))
+        .collect();
+    assert_eq!(spoil_chunks(&db, "label.version", from), 1);
+    let view = StoreView::open(&db).expect("view");
+    let data = read(&view, from, to).expect("read");
+    let explained: Vec<_> = stored
+        .iter()
+        .map(|s| {
+            data.explain(s.t)
+                .map(|e| (Some(e.label.state), e.label.dominant.map(|d| d.kind)))
+        })
+        .collect();
+    let expected: Vec<_> = stored
+        .iter()
+        .map(|s| Some((s.state, s.dominant().map(|d| d.kind))))
+        .collect();
+    assert_eq!(
+        (stored.len(), explained),
+        (5, expected),
+        "seconds 7 to 12 but the dropped 10"
+    );
+}
+
+/// Item 528 (528-tests-2, BC-3404): a `label.confidence` block that does not decode leaves out exactly the seconds
+/// whose thinning it leaves unknown: off the IDLE grid, without stored process rows, and IDLE by their stored state.
+/// Idle seconds around ten busy seconds without a process section (no rows either, a busy state): the busy seconds off
+/// the grid are read. Without the IDLE condition they were left out too.
+#[test]
+fn a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_without_rows() {
+    use crate::relabel::tests::{spoil_chunks, writer};
+    let mut h = Harness::new("recompute-confidence-unread", true);
+    for t in 0..120 {
+        let busy = (60..70).contains(&t);
+        let mut i = crate::analytics::tests::second(t, if busy { 0 } else { i64::MAX });
+        if busy {
+            i.processes = None;
+        }
+        h.feed(&i);
+    }
+    h.stop();
+    let db = h.dir.join("perfy.db");
+    writer(&db)
+        .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
+        .expect("seal");
+    let (from, to) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 120));
+    // From the intact store: the seconds off the grid without rows, by whether their stored state is IDLE.
+    let (idle, busy): (Vec<StoredLabel>, Vec<StoredLabel>) = {
+        let view = StoreView::open(&db).expect("view");
+        let rows = proc_seconds(&view, from, to).expect("rows");
+        stored_labels(&view, from, to)
+            .into_iter()
+            .filter(|s| off_grid(s.t.micros()) && !rows.contains_key(&s.t.micros()))
+            .partition(|s| s.state == Some(State::Idle))
+    };
+    let ticks = |labels: &[StoredLabel]| -> std::collections::BTreeSet<i64> {
+        labels.iter().map(|s| s.t.micros()).collect()
+    };
+    assert_eq!(spoil_chunks(&db, "label.confidence", from), 1);
+    let view = StoreView::open(&db).expect("view");
+    let data = read(&view, from, to).expect("read");
+    let left_out: std::collections::BTreeSet<i64> = data.left_out.iter().copied().collect();
+    assert_eq!(
+        (left_out, busy.is_empty()),
+        (ticks(&idle), false),
+        "the busy seconds without rows: {:?}",
+        ticks(&busy)
+    );
+}
+
 /// 322 (review M1, BC-3024): a short LV-03 stall has inputs and no stored label; Explain steps it as the online
 /// classifier did (its state carried across, LV-SR-03) instead of reading a gap.
 #[test]
@@ -658,5 +755,55 @@ fn the_slow_samples_held_over_a_block_that_is_not_read_stay_within_a_slice() {
         ),
         (1397, true),
         "{held} slow values held at most"
+    );
+}
+
+/// Item 528 (BC-977): the stream leaves out the seconds of each stored block of the analysed group in which the samples
+/// of series the mapper reads do not decode, one entry per block. F10d across 04:00, read in 300 s slices: the 00:00
+/// block's `frame.time.p50` chunk and every `cpu.busy` chunk of the 04:00 block undecodable. The 00:00 block's 1500 s
+/// name `frame.time.p50` alone; the 04:00 block's 1397 s name the first `cpu.busy` series and count the others; no
+/// second is read.
+#[test]
+fn the_seconds_of_a_block_whose_samples_do_not_decode_are_left_out_once_per_block() {
+    use crate::relabel::tests::{ACROSS_04, f10d, f10d_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new("recompute-chunks-unread");
+    let db = f10d_live(&dir, false);
+    let (b0, b4) = (
+        Timestamp::from_secs(T0),
+        Timestamp::from_secs(T0 + 4 * 3600),
+    );
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", b0), 1);
+    let busy = spoil_chunks(&db, "cpu.busy", b4);
+    assert!(busy > 1, "{busy} cpu.busy chunks");
+    let inputs = f10d(ACROSS_04);
+    let (first, last) = (inputs[0].t, inputs[inputs.len() - 1].t);
+    let to = Timestamp::from_micros(last.micros() + 1_000_000);
+    let view = StoreView::open(&db).expect("view");
+    let (mut stream, _) =
+        InputStream::open(&view, first, to, to, References::Ignore).expect("stream");
+    let mut read = 0usize;
+    let mut from = first;
+    while from < to {
+        let next = Timestamp::from_micros(from.micros() + 300 * 1_000_000).min(to);
+        read += stream.next(&view, next).expect("inputs").len();
+        from = next;
+    }
+    let entries: Vec<(Timestamp, String, usize, u64)> = stream
+        .not_read
+        .iter()
+        .map(|n| match &n.cause {
+            Cause::Samples { metric, more, .. } => (n.block, metric.clone(), *more, n.seconds),
+            other => (n.block, format!("{other:?}"), 0, n.seconds),
+        })
+        .collect();
+    assert_eq!(
+        (read, entries),
+        (
+            0,
+            vec![
+                (b0, "frame.time.p50".to_owned(), 0, 1500),
+                (b4, "cpu.busy".to_owned(), busy - 1, 1397)
+            ]
+        )
     );
 }

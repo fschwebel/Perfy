@@ -788,6 +788,21 @@ impl Layout {
         self.slots.contains_key(&id)
     }
 
+    /// Whether the series' values can change the classifier's labels: every series it reads ([`Layout::reads`]) but
+    /// `cpu.dpc` and `cpu.interrupt`, which only Explain's error lines read (`CpuSignals::dpc_time`, `interrupt_time`),
+    /// and `session.interactive`, which nothing reads (`SessionSignals::interactive`). Item 528 (BC-3404): a stored
+    /// block of such a series that does not decode leaves the labels of its seconds as they are, so a recompute reads
+    /// those seconds without it instead of leaving them out.
+    pub fn feeds_labels(&self, id: SeriesId) -> bool {
+        self.slots.get(&id).is_some_and(|s| {
+            !matches!(
+                s.field,
+                Field::Cpu(CpuField::Dpc | CpuField::Interrupt)
+                    | Field::Session(SessionField::Interactive)
+            )
+        })
+    }
+
     /// The classifier's inventory: entities from the series, facts from the inventory snapshot. A GPU without
     /// a fact is taken as discrete, with unknown dedicated memory; a disk without a fact is flash when it has
     /// NVMe health series, else of unknown class (scored with the HDD formula, §5); an interface with a Wi-Fi
@@ -1550,6 +1565,9 @@ pub struct Mapper {
 struct Seen {
     value: Option<Timestamp>,
     faults: [Option<Timestamp>; SOURCE_FAULTS.len()],
+    /// Item 528 (BC-3421): the last second whose stored samples of the source could not be read ([`Mapper::note_unread`]):
+    /// whether the source gave a usable value then is unknown.
+    unread: Option<Timestamp>,
 }
 
 impl Seen {
@@ -1573,12 +1591,13 @@ impl Seen {
     }
 
     /// The fault flags of the source's samples over the [`SOURCE_WINDOW_US`] up to `t` when none of them there had a
-    /// usable value; `None` when one had, or when none carried a fault (a series left out of every frame there).
+    /// usable value; `None` when one had, when none carried a fault (a series left out of every frame there), or when
+    /// some of its stored samples there could not be read (item 528: one of them may have had a value).
     fn missing(&self, t: Timestamp) -> Option<SampleFlags> {
         let within = |at: Option<Timestamp>| {
             at.is_some_and(|at| at <= t && t.micros_since(at) <= SOURCE_WINDOW_US)
         };
-        if self.reads(t) {
+        if self.reads(t) || within(self.unread) {
             return None;
         }
         let flags = SOURCE_FAULTS
@@ -1715,6 +1734,24 @@ impl Mapper {
                 .and_then(|k| self.seen.get_mut(k))
             {
                 seen.note(t, value, flags);
+            }
+        }
+    }
+
+    /// Records that the stored samples of `series` at second `t` could not be read (item 528, BC-3421: their stored
+    /// block does not decode): whether their sources gave a usable value then is unknown, so none of them is named
+    /// missing over the [`SOURCE_WINDOW_US`] after `t` ([`SecondInput::unavailable`]), where "no usable reading in the
+    /// last 300 s" would rest on the samples read only. Nothing else of the mapper changes.
+    pub fn note_unread(&mut self, t: Timestamp, series: &[SeriesId]) {
+        let l = &self.layout;
+        for id in series {
+            if let Some(seen) = l
+                .slots
+                .get(id)
+                .and_then(|slot| slot.source)
+                .and_then(|k| self.seen.get_mut(k))
+            {
+                seen.unread = Some(seen.unread.map_or(t, |u| u.max(t)));
             }
         }
     }

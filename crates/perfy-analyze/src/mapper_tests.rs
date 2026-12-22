@@ -2682,6 +2682,32 @@ fn a_second_noted_without_mapping_counts_for_its_sources() {
     );
 }
 
+/// Item 528 (528-robustness-4, BC-3421): a second whose stored samples of a series could not be read
+/// ([`Mapper::note_unread`]) leaves the series' source unknown: it is not named missing for the 300 s after it, even
+/// with only errors read around it, and is named again once that second leaves the window.
+#[test]
+fn a_second_whose_samples_were_not_read_names_no_source_for_the_window() {
+    let keys = vec![key_from("cpu.tctl", EntityKey::cpu_package(0), "pawnio")];
+    let mut m = Mapper::new(layout(&keys));
+    let error = [(SeriesId(0), None, SampleFlags::SOURCE_ERROR)];
+    seconds(&mut m, 1, 50, &error);
+    for s in 51..=100 {
+        m.note_unread(Timestamp::from_secs(s), &[SeriesId(0)]);
+    }
+    let at_400 = seconds(&mut m, 101, 400, &error);
+    let at_401 = seconds(&mut m, 401, 401, &error);
+    assert_eq!(
+        (named(&at_400), named(&at_401)),
+        (
+            vec![],
+            vec![(
+                Source::AmdSmn,
+                Missing::NoReading(SampleFlags::SOURCE_ERROR)
+            )]
+        )
+    );
+}
+
 /// Item 116: the mapper keeps one entry per source of the bound series, whatever the number of series and seconds,
 /// and names each failing source once (the reference machine's series, 1000 s of errors).
 #[test]

@@ -174,6 +174,51 @@ pub const NOT_READ_TEXT: &str = "The processes stored for this second cannot be 
 /// tests pin; the service sends the answer as a refused request).
 const NOT_READ_ANSWER: &str = "process rows not read";
 
+/// The sentence of a stored second some of whose other measurements the service could not read (item 528): the stored
+/// block of the samples of a series that can change its label does not decode, and the second's other measurements
+/// decode, which Measurements shows (528-tests-4: the sentence said that its measurements could not be read); or the
+/// ticks of the second's block of the 1 s group do not decode, and the slower groups' measurements decode.
+pub const MEASUREMENTS_NOT_READ_TEXT: &str = "Some of the measurements stored for this second cannot be read (the \
+                                              stored data is damaged): this second is explained from its label, \
+                                              episode and session.";
+
+/// The words that start the service's answer for such a second (`perfy-collector`'s
+/// `timeline::MEASUREMENTS_NOT_READ`).
+const MEASUREMENTS_NOT_READ_ANSWER: &str = "measurements not read";
+
+/// The sentence of a stored second without a stored process list whose stored label, which tells whether the list was
+/// thinned away (an idle second's), the service could not read (item 528). The Timeline leaves an unreadable label out
+/// of its runs (item 514), so the second is explained from its episode and session (BC-132: it read as damaged
+/// processes, explained from its label).
+pub const LABELS_NOT_READ_TEXT: &str = "The label stored for this second cannot be read (the stored data is \
+                                        damaged), so Perfy cannot tell whether its processes were recorded: this \
+                                        second is explained from its episode and session.";
+
+/// The words that start the service's answer for such a second (`perfy-collector`'s `timeline::LABELS_NOT_READ`).
+const LABELS_NOT_READ_ANSWER: &str = "labels not read";
+
+/// What of a stored second the service could not read ([`ExplainView::NotRead`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreadable {
+    /// Its process list ([`NOT_READ_TEXT`], item 513).
+    Processes,
+    /// Some of its other measurements ([`MEASUREMENTS_NOT_READ_TEXT`], item 528).
+    Measurements,
+    /// Its label, which tells whether its process list was thinned away ([`LABELS_NOT_READ_TEXT`], item 528).
+    Labels,
+}
+
+impl Unreadable {
+    /// The panel's sentence.
+    pub fn text(self) -> &'static str {
+        match self {
+            Unreadable::Processes => NOT_READ_TEXT,
+            Unreadable::Measurements => MEASUREMENTS_NOT_READ_TEXT,
+            Unreadable::Labels => LABELS_NOT_READ_TEXT,
+        }
+    }
+}
+
 fn safe(text: &str) -> String {
     sanitize::text(text, MAX_SHOWN)
 }
@@ -539,8 +584,9 @@ pub enum ExplainView {
     Answer(ExplainReply),
     /// The second's raw data has expired: older than the raw retention (`raw_cutoff`), or the collector holds none.
     Expired(Timestamp),
-    /// The second is stored, and the service could not read its process list ([`NOT_READ_TEXT`], item 513).
-    NotRead(Timestamp),
+    /// The second is stored, and the service could not read its process list, some of its other measurements, or the
+    /// label that tells whether its process list was thinned away ([`Unreadable`], items 513 and 528).
+    NotRead(Timestamp, Unreadable),
     Failed(Timestamp, SourceError),
 }
 
@@ -550,7 +596,7 @@ impl ExplainView {
         match self {
             ExplainView::Pending(t)
             | ExplainView::Expired(t)
-            | ExplainView::NotRead(t)
+            | ExplainView::NotRead(t, _)
             | ExplainView::Failed(t, _) => *t,
             ExplainView::Answer(r) => r.at,
         }
@@ -628,7 +674,9 @@ impl TimelineState {
 impl TimelineState {
     /// Takes the answer to the latest Explain request, which came over `connection` (`Model::connected_at`); others are
     /// ignored. "No stored data" from the collector is the raw-expired case; "process rows not read" a stored second
-    /// whose process list it could not read.
+    /// whose process list it could not read, "measurements not read" one some of whose other measurements it could not
+    /// read, and "labels not read" one without a stored process list whose label, which tells whether the list was
+    /// thinned away, it could not read.
     ///
     /// Item 527: the second explained counts as asked on `connection` ([`TimelineState::answered_over`]).
     pub fn accept_explain(
@@ -651,7 +699,16 @@ impl TimelineState {
                 ExplainView::Expired(at)
             }
             Err(e) if e.kind == ErrorKind::Server && e.detail.contains(NOT_READ_ANSWER) => {
-                ExplainView::NotRead(at)
+                ExplainView::NotRead(at, Unreadable::Processes)
+            }
+            Err(e)
+                if e.kind == ErrorKind::Server
+                    && e.detail.contains(MEASUREMENTS_NOT_READ_ANSWER) =>
+            {
+                ExplainView::NotRead(at, Unreadable::Measurements)
+            }
+            Err(e) if e.kind == ErrorKind::Server && e.detail.contains(LABELS_NOT_READ_ANSWER) => {
+                ExplainView::NotRead(at, Unreadable::Labels)
             }
             Err(e) => ExplainView::Failed(at, e),
         });
@@ -3610,8 +3667,8 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
                 let days = raw_days(app.model.settings.as_ref());
                 widgets::named_value(ui, "Explain status", &raw_expired_text(days), false);
             }
-            ExplainView::NotRead(_) => {
-                widgets::named_value(ui, "Explain status", NOT_READ_TEXT, false);
+            ExplainView::NotRead(_, what) => {
+                widgets::named_value(ui, "Explain status", what.text(), false);
             }
             ExplainView::Answer(r) => trace_fold(ui, app, &r, (&p, dated), lanes),
         }
@@ -5000,8 +5057,8 @@ mod tests {
                 answer(&format!("the service could not answer: {detail}")),
             ),
             (
-                Some(ExplainView::NotRead(t(10))),
-                Some(ExplainView::NotRead(t(10)))
+                Some(ExplainView::NotRead(t(10), Unreadable::Processes)),
+                Some(ExplainView::NotRead(t(10), Unreadable::Processes))
             )
         );
     }
@@ -5060,6 +5117,45 @@ mod tests {
         assert_eq!(
             (s.explain_again(), s.explain.clone()),
             (Some(t(10)), Some(ExplainView::Pending(t(10))))
+        );
+    }
+
+    /// Item 528: the service's answer for a stored second whose samples of a series that can change its label it could
+    /// not read is the state of its measurements, not that of its process list, nor a failure of the service.
+    #[test]
+    fn an_explain_of_a_second_whose_measurements_were_not_read_is_that_state() {
+        let mut s = TimelineState {
+            explain_pending: Some((5, t(10))),
+            ..TimelineState::default()
+        };
+        let detail = "the service did not accept this request: measurements not read at 2026-10-04T04:01:40Z: the \
+                      samples of frame.time.p50 in the block of 2026-10-04T04:00:00Z do not decode (checksum \
+                      mismatch)";
+        assert!(s.accept_explain(5, Err(SourceError::new(ErrorKind::Server, detail)), None));
+        assert_eq!(
+            s.explain,
+            Some(ExplainView::NotRead(t(10), Unreadable::Measurements))
+        );
+    }
+
+    /// Item 528 (528-correctness-3, BC-132): the service's answer for a stored second without a stored process list
+    /// whose label, which tells whether the list was thinned away, it could not read is the state of its label. It read
+    /// as the state of its process list ("The processes stored for this second cannot be read"), of which none is
+    /// stored. The detail is the service's text that `perfy-collector`'s
+    /// `explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read` pins.
+    #[test]
+    fn an_explain_of_a_second_whose_thinning_label_was_not_read_is_that_state() {
+        let mut s = TimelineState {
+            explain_pending: Some((5, t(10))),
+            ..TimelineState::default()
+        };
+        let detail = "the service did not accept this request: labels not read at 2026-10-04T00:20:05Z: the stored \
+                      labels of the block of 2026-10-04T00:00:00Z, which tell whether the store thinned the process \
+                      rows of its seconds, do not decode (label.state: chunk envelope: checksum mismatch)";
+        assert!(s.accept_explain(5, Err(SourceError::new(ErrorKind::Server, detail)), None));
+        assert_eq!(
+            s.explain,
+            Some(ExplainView::NotRead(t(10), Unreadable::Labels))
         );
     }
 

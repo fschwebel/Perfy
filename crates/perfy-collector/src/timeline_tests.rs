@@ -177,8 +177,8 @@ fn a_tag_difference_is_noted_with_the_stored_tags() {
             .contains(perfy_analyze::label::Tag::ClockDeficit),
         "the reference is the recomputed range's first 10 s"
     );
-    let line =
-        stored_record_line(&view, &explanation, at(700), &BTreeMap::new()).expect("stored line");
+    let line = stored_record_line(&view, &explanation, at(700), &BTreeMap::new(), false)
+        .expect("stored line");
     assert!(
         line.contains(", tags ")
             && line.contains("clock_deficit")
@@ -193,7 +193,7 @@ fn a_tag_difference_is_noted_with_the_stored_tags() {
 #[test]
 fn a_difference_names_an_older_classifier_version_instead_of_history() {
     let current = perfy_analyze::record::CLASSIFIER_VERSION;
-    let older = difference_cause(Some(current - 1), &[]);
+    let older = difference_cause(Some(current - 1), &[], false);
     assert!(
         older.contains(&format!(
             "labelled by an older version of Perfy's classifier (version {})",
@@ -202,16 +202,16 @@ fn a_difference_names_an_older_classifier_version_instead_of_history() {
             && !older.contains("history"),
         "{older}"
     );
-    let newer = difference_cause(Some(current + 1), &[]);
+    let newer = difference_cause(Some(current + 1), &[], false);
     assert!(newer.contains("a newer version"), "{newer}");
     for same in [Some(current), None] {
         assert!(
-            difference_cause(same, &[]).contains("the stored record had more history"),
+            difference_cause(same, &[], false).contains("the stored record had more history"),
             "{same:?}"
         );
     }
     assert!(!older.contains("  "), "one sentence: {older}");
-    let missing = difference_cause(Some(current), &[Tag::Power, Tag::VramBw]);
+    let missing = difference_cause(Some(current), &[Tag::Power, Tag::VramBw], false);
     assert!(
         missing.contains("lacks power, vram_bw, from the GPU readings of Perfy's agent")
             && !missing.contains("history"),
@@ -341,6 +341,336 @@ fn a_gap_inside_a_block_that_was_not_read_has_no_stored_data() {
             "no stored data".to_owned(),
             "process rows not read".to_owned()
         )
+    );
+}
+
+/// Item 528 (BC-977, N3K-F01): a 900 s all-core run at 5400 MHz for 450 s, then 4800 MHz; online its reference is
+/// 5400 MHz and 700 s in it is `clock_deficit`. With the stored `label.clock.reference` chunk undecodable, Explain of
+/// 700 s takes the labels of that block as labels that say nothing about the reference (as an older build's) and
+/// rebuilds it from the run it reads, which gives the stored tag, and names the block. Before the fix they read as
+/// labels written without a reference: no reference, no `clock_deficit`, and a difference from the stored record.
+#[test]
+fn explain_rebuilds_a_reference_whose_stored_block_does_not_decode() {
+    use crate::relabel::tests::{spoil_chunks, writer};
+    let mut h = Harness::new("timeline-explain-reference-unread", true);
+    for t in 0..900 {
+        let mut s = second(t, 0);
+        s.cpu.freq_mhz = Some(if t < 450 { 5400.0 } else { 4800.0 });
+        h.feed(&s);
+    }
+    h.stop();
+    let db = h.dir.join("perfy.db");
+    writer(&db)
+        .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
+        .expect("seal");
+    assert_eq!(spoil_chunks(&db, "label.clock.reference", at(0)), 1);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(&view, at(700), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    assert!(
+        text.contains("clock_deficit: 4800 MHz < 0.9 x 5400 MHz")
+            && !text.contains("differs")
+            && text.contains(
+                "\nlabels not read: label.clock.reference: the block of 2026-10-04T00:00:00Z does not decode ("
+            ),
+        "{text}"
+    );
+}
+
+/// Item 528 (BC-977): F10d across 04:00 with the stored `frame.time.p50` chunk of the 00:00 block undecodable. A second
+/// of that block was not read: Explain says its measurements were not read and names the series and the block, instead
+/// of explaining the second without the series (before the fix). The explanation of a second after the block names the
+/// seconds of its warm-up that were not read and is recomputed from the others.
+#[test]
+fn explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read() {
+    use crate::relabel::tests::{f10d_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-chunk-undecodable");
+    let db = f10d_live(&dir, false);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", at(0)), 1);
+    let view = StoreView::open(&db).expect("view");
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let inside = render_explain(&view, at(4 * 3600 - 100), &cfg).map_err(|e| {
+        e.starts_with(
+            "measurements not read at 2026-10-04T03:58:20Z: the samples of frame.time.p50 in the block of \
+             2026-10-04T00:00:00Z do not decode (",
+        )
+    });
+    let after = render_explain(&view, at(4 * 3600 + 10), &cfg).expect("explained");
+    let note = after.lines().nth(1).map(|l| {
+        l.starts_with(
+            "not read: 290 s from 2026-10-04T03:55:10Z to 2026-10-04T03:59:59Z, which the recompute skips as a gap: \
+             the samples of frame.time.p50 in the block of 2026-10-04T00:00:00Z do not decode (",
+        )
+    });
+    assert_eq!(
+        (inside.map(|_| "an explanation"), note),
+        (Err(true), Some(true)),
+        "{after}"
+    );
+}
+
+/// Item 528 (528-robustness-1, BC-977): the seconds a sample chunk that does not decode leaves out are those of its
+/// stored block, the whole UTC day once the daily job has compacted the day (analytics.md §11.3, open decision). F10d
+/// across 04:00 after the next day's daily job, which makes one 00:00 block of each group's day, with that block's
+/// `frame.time.p50` chunk undecodable: Explain answers "measurements not read" for 03:50 and for 04:10, which the 4 h
+/// layout explains ([`explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read`]).
+#[test]
+fn a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day() {
+    use crate::relabel::tests::{f10d_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-chunk-undecodable-day");
+    let db = f10d_live(&dir, true);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", at(0)), 1);
+    let view = StoreView::open(&db).expect("view");
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let not_read = |s: i64, utc: &str| {
+        render_explain(&view, at(s), &cfg).map_err(|e| {
+            e.starts_with(&format!(
+                "measurements not read at {utc}: the samples of frame.time.p50 in the block of 2026-10-04T00:00:00Z do \
+                 not decode ("
+            ))
+        })
+    };
+    assert_eq!(
+        (
+            not_read(4 * 3600 - 600, "2026-10-04T03:50:00Z").map(|_| "an explanation"),
+            not_read(4 * 3600 + 600, "2026-10-04T04:10:00Z").map(|_| "an explanation")
+        ),
+        (Err(true), Err(true))
+    );
+}
+
+/// Item 528 (BC-977, BC-3421): the seconds whose samples of a series do not decode are not mapped, yet their other
+/// readings are stored. As in [`explain_counts_the_readings_of_the_seconds_it_did_not_read`], the IntelMSR reads gave
+/// values up to 200 s before the 00:00 block's end and errors after, here with the block's `cpu.busy` chunks
+/// undecodable: Explain counts the values of the seconds it did not read, so the source is not named.
+#[test]
+fn explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read() {
+    use crate::relabel::tests::spoil_chunks;
+    let end = 4 * 3600;
+    let dir = perfy_testkit::TestDir::new("timeline-explain-source-chunk-unread");
+    let db = intel_source_04(&dir);
+    assert!(spoil_chunks(&db, "cpu.busy", at(0)) > 0);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(
+        &view,
+        at(end + 50),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .expect("explain");
+    assert!(
+        text.contains("\nnot read: 250 s from ") && text.contains("missing sources: none"),
+        "{text}"
+    );
+}
+
+/// Item 528 (BC-977): Explain's recompute steps the stored seconds by the relabel's rule from their stored labels. F10d
+/// across 04:00 with the 00:00 block's `label.version` chunk undecodable: the explanation of 04:00:10, whose warm-up
+/// lies in that block, steps those seconds as labelled ones, as the online classifier stepped them, and so equals that
+/// of the intact store, with a line naming the block. Before the fix they read as seconds the online queue dropped,
+/// and the second was explained from the 10 s after 04:00 alone.
+#[test]
+fn explain_steps_the_seconds_whose_label_version_does_not_decode() {
+    use crate::relabel::tests::{f10d_live, spoil_chunks};
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let explain = |spoiled: bool| {
+        let dir = perfy_testkit::TestDir::new("timeline-explain-version-unread");
+        let db = f10d_live(&dir, false);
+        if spoiled {
+            assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+        }
+        let view = StoreView::open(&db).expect("view");
+        render_explain(&view, at(4 * 3600 + 10), &cfg).expect("explained")
+    };
+    let intact = explain(false);
+    let spoiled = explain(true);
+    let (notes, rest): (Vec<&str>, Vec<&str>) = spoiled
+        .lines()
+        .partition(|l| l.starts_with("labels not read: "));
+    let named = notes.iter().all(|l| {
+        l.starts_with(
+            "labels not read: label.version: the block of 2026-10-04T00:00:00Z does not decode (",
+        )
+    });
+    assert_eq!(
+        (notes.len(), named, rest),
+        (1, true, intact.lines().collect::<Vec<_>>()),
+        "{spoiled}"
+    );
+}
+
+/// Item 528 (BC-977): a second off the IDLE grid of an idle desktop (`relabel::tests::idle_without_busy_time`) has no
+/// stored process rows, and its stored label tells whether the store thinned them. With the block's `label.state`
+/// chunk undecodable, or its `label.confidence` chunk while the state reads IDLE, that is unknown: Explain says the
+/// second's labels were not read and names the label block, instead of explaining a second without processes (before
+/// the fix). 528-correctness-3 (BC-132): the answer started with the words of a process block that does not decode,
+/// and the window said the second's stored processes could not be read; none are stored.
+#[test]
+fn explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read() {
+    use crate::relabel::tests::{idle_live, spoil_chunks};
+    let answer = |metric: &str| {
+        let dir = perfy_testkit::TestDir::new(&format!(
+            "timeline-explain-thinning-{}",
+            metric.replace('.', "-")
+        ));
+        let db = idle_live(&dir);
+        assert_eq!(spoil_chunks(&db, metric, at(0)), 1);
+        let view = StoreView::open(&db).expect("view");
+        render_explain(&view, at(1205), &perfy_analyze::ClassifierConfig::default())
+            .map(|_| "an explanation")
+    };
+    let names = |r: &Result<&str, String>, metric: &str| {
+        r.as_ref().is_err_and(|e| {
+            e.starts_with(&format!(
+                "labels not read at 2026-10-04T00:20:05Z: the stored labels of the block of 2026-10-04T00:00:00Z, \
+                 which tell whether the store thinned the process rows of its seconds, do not decode ({metric}: "
+            ))
+        })
+    };
+    let (state, confidence) = (answer("label.state"), answer("label.confidence"));
+    assert!(
+        names(&state, "label.state") && names(&confidence, "label.confidence"),
+        "{state:?}\n{confidence:?}"
+    );
+}
+
+/// Item 528 (528-tests-2, BC-3404): an undecodable `label.state` block leaves out only the seconds whose thinning it
+/// leaves unknown, those without stored process rows. F10d across 04:00 with the 00:00 block's `label.state` chunk
+/// undecodable: 03:58:21, a game second off the IDLE grid whose process rows are stored, is explained, its warm-up
+/// read whole (no "not read" line). Leaving out every off-grid second of the block would refuse it.
+#[test]
+fn explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block() {
+    use crate::relabel::tests::{f10d_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-state-unread-game");
+    let db = f10d_live(&dir, false);
+    assert_eq!(spoil_chunks(&db, "label.state", at(0)), 1);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(
+        &view,
+        at(4 * 3600 - 99),
+        &perfy_analyze::ClassifierConfig::default(),
+    );
+    assert!(
+        text.as_ref()
+            .is_ok_and(|t| !t.lines().any(|l| l.starts_with("not read: "))),
+        "{text:?}"
+    );
+}
+
+/// Item 528 (528-tests-3, BC-3453): F10d across 04:00 with the analysed group's 00:00 ticks row undecodable, so that
+/// none of the block's samples can be placed. A second of the block is not read: Explain says so and names the block,
+/// where it answered "no stored data", which the window shows as expired raw data. The explanation of a second after
+/// the block names the block its warm-up could not read, where it was recomputed from 10 s without a word, and its
+/// stored record, which differs, puts the difference down to those seconds too (BC-3421: to the online classifier's
+/// earlier start alone).
+#[test]
+fn explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read() {
+    use crate::relabel::tests::{f10d_live, spoil_ticks};
+    let dir = perfy_testkit::TestDir::new("timeline-explain-ticks-unread");
+    let db = f10d_live(&dir, false);
+    spoil_ticks(&db, crate::analytics::ANALYSED_GROUP, at(0));
+    let view = StoreView::open(&db).expect("view");
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let inside = render_explain(&view, at(4 * 3600 - 100), &cfg).map_err(|e| {
+        e.starts_with(
+            "measurements not read at 2026-10-04T03:58:20Z: the ticks of the block of 2026-10-04T00:00:00Z do not \
+             decode (",
+        )
+    });
+    let after = render_explain(&view, at(4 * 3600 + 10), &cfg).expect("explained");
+    let note = after.lines().nth(1).map(|l| {
+        l.starts_with(
+            "not read: 2026-10-04T00:00:00Z to 2026-10-04T04:00:00Z, which the recompute skips as a gap: the ticks of \
+             the block of 2026-10-04T00:00:00Z do not decode (",
+        )
+    });
+    let differs = after
+        .lines()
+        .find(|l| l.starts_with("stored record: "))
+        .map(|l| {
+            l.ends_with(
+                " (differs: the stored record had more history; the online classifier started earlier, and it read \
+                 the stored seconds that the recompute could not read, named above)",
+            )
+        });
+    assert_eq!(
+        (inside.map(|_| "an explanation"), note, differs),
+        (Err(true), Some(true), Some(true)),
+        "{after}"
+    );
+}
+
+/// The timeline scenario with `% DPC Time` at 20 % ([`crate::relabel::tests::compile_with_dpc`]), every block sealed
+/// (its template, `relabel::tests::dpc_live`), the 00:00 block's `cpu.dpc` chunk undecodable when `spoiled`; Explain of
+/// second 150.
+fn explain_with_dpc(name: &str, spoiled: bool) -> String {
+    use crate::relabel::tests::{dpc_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new(name);
+    let db = dpc_live(&dir);
+    if spoiled {
+        assert_eq!(spoil_chunks(&db, "cpu.dpc", at(0)), 1);
+    }
+    let view = StoreView::open(&db).expect("view");
+    render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default()).expect("explain")
+}
+
+/// Item 528 (528-correctness-1, BC-3404): a stored `cpu.dpc` chunk that does not decode leaves the second explained
+/// from the other series, as no label depends on it: the explanation is the intact store's without its `% DPC Time`
+/// error line, which it cannot check, and a line names the series and the block. Taking it as a series the labels read
+/// refused every second of the block ("measurements not read").
+#[test]
+fn explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on() {
+    let intact = explain_with_dpc("timeline-explain-dpc-intact", false);
+    let spoiled = explain_with_dpc("timeline-explain-dpc-unread", true);
+    let (notes, rest): (Vec<&str>, Vec<&str>) = spoiled
+        .lines()
+        .partition(|l| l.starts_with("measurements not read: "));
+    let named = notes.iter().all(|l| {
+        l.starts_with(
+            "measurements not read: cpu.dpc: the block of 2026-10-04T00:00:00Z does not decode (",
+        )
+    });
+    let without_dpc: Vec<&str> = intact
+        .lines()
+        .filter(|l| !l.starts_with("error: % DPC Time"))
+        .collect();
+    assert_eq!(
+        (
+            notes.len(),
+            named,
+            rest,
+            without_dpc.len() < intact.lines().count()
+        ),
+        (1, true, without_dpc, true),
+        "{intact}\n{spoiled}"
+    );
+}
+
+/// Item 528 (528-robustness-4, BC-3421): the stored readings of a source whose chunks do not decode are unknown, not
+/// absent. The IntelMSR reads gave values up to 200 s before the 00:00 block's end and errors after, and every chunk of
+/// theirs in that block is undecodable: Explain of 50 s after the block does not name the source with "no usable
+/// reading in the last 300 s", since 250 s of that window hold readings of it the store could not read. Before the fix
+/// it named it.
+#[test]
+fn explain_names_no_source_whose_readings_it_could_not_read() {
+    use crate::relabel::tests::spoil_chunks;
+    let end = 4 * 3600;
+    let dir = perfy_testkit::TestDir::new("timeline-explain-source-msr-unread");
+    let db = intel_source_04(&dir);
+    let spoiled: usize = perfy_analyze::mapper::INTEL_READS
+        .iter()
+        .map(|metric| spoil_chunks(&db, metric, at(0)))
+        .sum();
+    assert_eq!(spoiled, perfy_analyze::mapper::INTEL_READS.len());
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(
+        &view,
+        at(end + 50),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .expect("explain");
+    assert!(
+        text.contains("\nnot read: 250 s from ") && text.contains("missing sources: none"),
+        "{text}"
     );
 }
 
@@ -554,6 +884,36 @@ fn intel_second(t: i64) -> perfy_analyze::SecondInput {
     s
 }
 
+/// The store of an Intel PC's scenario ([`intel_second`]) over the 400 s before the 04:00 block and the 60 s after it,
+/// whose IntelMSR reads give values up to 200 s before the block's end and errors after, every block sealed, copied
+/// into `dir` from its template (group `intel-source-04`; item 528, BC-3333: three tests built it); returns its
+/// database path.
+fn intel_source_04(dir: &perfy_testkit::TestDir) -> std::path::PathBuf {
+    use crate::relabel::tests::{copy_folded, writer};
+    perfy_testkit::template::copy_into(
+        "intel-source-04",
+        &["intel-source-04"],
+        dir.path(),
+        |into| {
+            let end = 4 * 3600;
+            let mut h = Harness::on("intel-source-04", true, synth::Machine::i9_13900k());
+            for t in end - 400..end + 60 {
+                if t == end - 200 {
+                    h.mute(&["pawnio"]);
+                }
+                h.feed(&intel_second(t));
+            }
+            h.stop();
+            let db = h.dir.join("perfy.db");
+            writer(&db)
+                .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
+                .expect("seal");
+            copy_folded(&db, &into.join("perfy.db"));
+        },
+    );
+    dir.join("perfy.db")
+}
+
 /// The trace of second 150 of an Intel PC's scenario ([`intel_second`]), whose IntelMSR reads give a value every
 /// second, or from second `muted.0` on only samples flagged `muted.1`.
 fn explain_intel(name: &str, muted: Option<(i64, SampleFlags)>) -> String {
@@ -639,24 +999,10 @@ fn explain_words_an_absent_source_as_not_available() {
 /// source is not named: "no usable reading in the last 300 s" would contradict the stored data.
 #[test]
 fn explain_counts_the_readings_of_the_seconds_it_did_not_read() {
-    use crate::relabel::tests::{corrupt_proc_block, writer};
+    use crate::relabel::tests::corrupt_proc_block;
     let end = 4 * 3600;
-    let mut h = Harness::on(
-        "timeline-explain-source-unread",
-        true,
-        synth::Machine::i9_13900k(),
-    );
-    for t in end - 400..end + 60 {
-        if t == end - 200 {
-            h.mute(&["pawnio"]);
-        }
-        h.feed(&intel_second(t));
-    }
-    h.stop();
-    let db = h.dir.join("perfy.db");
-    writer(&db)
-        .seal_due(Timestamp::from_secs(T0 + 86_400 + 3600))
-        .expect("seal");
+    let dir = perfy_testkit::TestDir::new("timeline-explain-source-unread");
+    let db = intel_source_04(&dir);
     corrupt_proc_block(&db, crate::analytics::ANALYSED_GROUP, at(0));
     let view = StoreView::open(&db).expect("view");
     let text = render_explain(

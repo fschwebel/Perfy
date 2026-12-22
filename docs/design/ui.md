@@ -1451,7 +1451,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     low").
   - "Explain status" while the answer is pending, failed or expired, or when the service could not read the second's
     stored process list (item 513: "The processes stored for this second cannot be read (the stored data is
-    damaged): this second is explained from its label, episode and session."), and the fold "How Perfy decided" (its
+    damaged): this second is explained from its label, episode and session."), some of its other measurements (item
+    528: "Some of the measurements stored for this second cannot be read (the stored data is damaged): this second is
+    explained from its label, episode and session."; the others decode, and Measurements shows them), or the label
+    that tells whether its process list was thinned away, when none is stored (item 528: "The label stored for this
+    second cannot be read (the stored data is damaged), so Perfy cannot tell whether its processes were recorded:
+    this second is explained from its episode and session."; the Timeline leaves an unreadable label out of its runs,
+    item 514), and the fold "How Perfy decided" (its
     line count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: up to 5 min
     00 s of stored data before this second": the trace's first line counts the seconds read), then the classifier's
     trace in local time (beside the lanes it scrolls in the

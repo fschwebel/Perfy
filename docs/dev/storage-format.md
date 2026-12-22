@@ -363,8 +363,9 @@ last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (
   `i64::MIN` before the table's first row, which a scan then reads whatever its id, BC-3320); they are deleted when
   the rewrite ends.
 - `relabel/kept/<block start µs>/<tick count>` (RELABEL, DEC-153, N3R-F12): the classifier version for which the
-  sealed label block with that start and tick count keeps older labels (its seconds' measurements are gone or their
-  process block does not decode, stored or moved to quarantine, or it could not be relabelled), so that the relabel
+  sealed label block with that start and tick count keeps older labels (its seconds' measurements are gone or do not
+  decode: their process block, stored or moved to quarantine, a stored block of the samples of a series whose values
+  can change the labels, or one whose ticks do not decode, item 528; or it could not be relabelled), so that the relabel
   skips it until a newer version; a block whose tick count changed (compaction) is pending again (storage.md §10,
   analytics.md §11.3).
 - `system_log/from` and `system_log/until` (G-01, item 409): the earliest and the latest time the System-log reader

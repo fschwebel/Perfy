@@ -206,6 +206,61 @@ fn explain_of_a_second_that_was_not_read_is_a_bad_request_the_window_recognises(
     );
 }
 
+/// Item 528: Explain of a stored second whose samples of a series that can change its label do not decode is refused as
+/// `BadRequest` too, and its detail starts with the words the window matches for the measurements
+/// ([`crate::timeline::MEASUREMENTS_NOT_READ`]). The second's other measurements still read: the window says that
+/// some of them cannot be read (528-tests-4), and Measurements shows the others. F10d across 04:00 from its template
+/// (BC-3333), a second of the 00:00 block.
+#[test]
+fn explain_of_a_second_whose_measurements_were_not_read_is_a_bad_request_the_window_recognises() {
+    use crate::relabel::tests::{f10d_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new("timeline-wire-explain-chunk-unread");
+    let db = f10d_live(&dir, false);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", at(0)), 1);
+    let second = at(4 * 3600 - 100);
+    let e = explain(&db, &Arc::new(SharedOpenBlock::new()), second).expect_err("not read");
+    // The second's CPU use, a series of the same stored block.
+    let view = perfy_store::view::StoreView::open(&db).expect("view");
+    let busy = view
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|s| s.metric == "cpu.busy" && s.group == crate::analytics::ANALYSED_GROUP)
+        .expect("a cpu.busy series");
+    let read = view
+        .read_series(busy.id, second, at(4 * 3600 - 99))
+        .expect("read");
+    assert_eq!(
+        (
+            e.0,
+            e.1.starts_with("measurements not read at "),
+            read.corrupt.len(),
+            read.points.iter().filter(|p| p.usable().is_some()).count()
+        ),
+        (ErrorCode::BadRequest, true, 0, 1),
+        "{}",
+        e.1
+    );
+}
+
+/// Item 528 (528-correctness-3): Explain of a stored second without stored process rows whose stored label, which
+/// tells whether the store thinned them, does not decode is refused as `BadRequest` too, and its detail starts with
+/// the words the window matches for the label ([`crate::timeline::LABELS_NOT_READ`]), not those of a process block.
+#[test]
+fn explain_of_a_second_whose_thinning_label_was_not_read_is_a_bad_request_the_window_recognises() {
+    use crate::relabel::tests::{idle_live, spoil_chunks};
+    let dir = perfy_testkit::TestDir::new("timeline-wire-explain-label-unread");
+    let db = idle_live(&dir);
+    assert_eq!(spoil_chunks(&db, "label.state", at(0)), 1);
+    let e = explain(&db, &Arc::new(SharedOpenBlock::new()), at(1205)).expect_err("not read");
+    assert_eq!(
+        (e.0, e.1.starts_with("labels not read at ")),
+        (ErrorCode::BadRequest, true),
+        "{}",
+        e.1
+    );
+}
+
 /// H3-02 (BC-1056): with a workload filter, the reply names the time of the other workloads and idle time it
 /// leaves out, so it is not read as a recording gap: the BUILD filter of the scenario leaves out its two idle
 /// minutes.

@@ -725,7 +725,7 @@ Resolution = max(sensor LSB, analysis step):
   numeric rollups of its rewritten `label.*` series when the daily job already wrote them and every row they read
   decodes (otherwise the stored rollups stay). No schema change: the pending blocks are those whose
   `label.version` chunk has a minimum below the version; `job_state` rows `relabel/kept/<block start µs>/<tick
-  count>` record blocks that keep older seconds because their inputs are gone.
+  count>` record blocks that keep older seconds because their inputs are gone or do not decode.
 - Repair of the stored Ryzen Master records (item 301, DEC-217, `rmsdk_repair.rs`, BC-2998): records that the
   judgement of [sensors.md](sensors.md) §3.4 refuses (`perfy_model::rmsdk::judge`) were stored as readings before it
   existed (on the development PC, 2026-11-06 to 2026-11-10: the records of #152 and the records of zeros of item 292,

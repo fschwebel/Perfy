@@ -6,9 +6,11 @@
 //! sealed data only, at most [`MAX_TAIL`]) until the episodes and the session that began in the block have ended.
 //! A change of the stored `label.version` is a restart by another build: the engine and the session end there, as
 //! the online classifier's did at its stop. A second without a stored label was not classified online (its queue was
-//! full), so it is not stepped. The relabelled seconds take the labels of this build; a second of an older version
-//! without inputs (no stored tick, or a process block of the analysed group that does not decode, stored or moved to
-//! quarantine, item 513: [`crate::recompute::NotRead`]) keeps its label, and its block is recorded as kept.
+//! full), so it is not stepped; one whose stored version does not decode is (item 528). The relabelled seconds take
+//! the labels of this build; a second of an older version without inputs (no stored tick, or a stored second whose
+//! input the store cannot give: a process block of the analysed group that does not decode, stored or moved to
+//! quarantine, item 513, or a stored block of the analysed group in which a series whose values can change the labels
+//! does not decode, item 528: [`crate::recompute::NotRead`]) keeps its label, and its block is recorded as kept.
 
 use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
 use crate::label_feed::{Fed, LabelFeed};
@@ -77,7 +79,7 @@ pub trait Host {
 pub struct PlanStats {
     /// Seconds of an older version that get the labels of this build.
     pub relabelled: u64,
-    /// Seconds of an older version that keep their labels (no stored input, or a process block that does not decode).
+    /// Seconds of an older version that keep their labels (no stored input, or stored input that does not decode).
     pub kept: u64,
     /// Seconds the replay stepped (warm-up and tail included).
     pub replayed: u64,
@@ -490,9 +492,20 @@ pub(crate) fn plan_block_with(
         let to = Timestamp::from_micros(from.micros().saturating_add(SLICE)).min(limit);
         let view = sealed(db)?;
         let inputs = stream.next(&view, to)?;
-        let versions: HashMap<i64, Option<u32>> = stream
+        let read = stream
             .read_series(&view, labels.version, from, to)
-            .map_err(ctx("label versions"))?
+            .map_err(ctx("label versions"))?;
+        // Item 528 (BC-977): a block of the versions that does not decode holds seconds whose version is unknown, never
+        // seconds without a label (the planned block's own label rows decode, or its plan fails: `read_label_block`,
+        // `patch_chunk`): its ticks, or every time of it when they do not decode either (BC-3403).
+        let unread = crate::recompute::corrupt_blocks(
+            &view,
+            labels.group,
+            "label.version",
+            &read.corrupt,
+            (from, to),
+        )?;
+        let versions: HashMap<i64, Option<u32>> = read
             .points
             .iter()
             .map(|p| {
@@ -517,9 +530,12 @@ pub(crate) fn plan_block_with(
             // waiting for its look-ahead (`label_feed`).
             let stored = versions.get(&input.t.micros()).copied();
             let t = input.t;
+            // Item 528: a second of a version block that does not decode is stepped, its version unknown (as every
+            // second is in Explain without the series), as the online classifier stepped each second it settled.
+            let unknown = stored.is_none() && unread.iter().any(|b| b.holds(t.micros()));
             // LV-03: a second the idle gate cannot judge has no label online either; the classifier decides
             // between a short stall and the end of the run, as online.
-            let labelled = stored.is_some() || !perfy_analyze::pipeline::judged(&input);
+            let labelled = stored.is_some() || unknown || !perfy_analyze::pipeline::judged(&input);
             r.take(input, labelled, stored.flatten(), host)?;
             if t >= b && !r.open_in_block() {
                 tail_done = true;
@@ -672,8 +688,8 @@ pub(crate) fn inputs_text(
              service log names them)"
         ));
     }
-    // Kept: no stored tick, or a process block that does not decode (item 513), whose other measurements the
-    // Measurements page still shows.
+    // Kept: no stored tick, or stored input that does not decode (a process block, item 513; the samples of a series,
+    // item 528), whose other measurements the Measurements page still shows.
     if counts.kept > 0 {
         line.push_str(&format!(
             "; {} s keep the labels of an older version (their measurements are gone or unreadable)",

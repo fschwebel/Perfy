@@ -1524,13 +1524,10 @@ fn older_idle0_seconds_become_unlabelled_and_the_block_is_done() {
     assert_eq!(again, PlanStats::default(), "a second pass finds nothing");
 }
 
-/// LV-SR-01: an idle desktop without CPU busy time. Online every second has its process section; the store keeps the
-/// IDLE seconds' process rows on the 10 s grid only, so the recompute and the relabel see 9 of 10 seconds without busy
-/// time and without a process section. Every second keeps its IDLE label online, in the recompute and after a
-/// relabel (before the fix: 30 of 300).
-#[test]
-fn an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel() {
-    let inputs: Vec<SecondInput> = traces::f1()
+/// F1's idle desktop without CPU busy time, from 1000 s after T0 (LV-SR-01): the store keeps its IDLE seconds' process
+/// rows on the 10 s grid only.
+pub(crate) fn idle_without_busy_time() -> Vec<SecondInput> {
+    traces::f1()
         .into_iter()
         .enumerate()
         .map(|(n, mut i)| {
@@ -1539,10 +1536,35 @@ fn an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel() {
             i.cpu.busy_core = None;
             i
         })
-        .collect();
+        .collect()
+}
+
+/// The live store of [`idle_without_busy_time`] ([`live`]), copied into `dir` from its template ([`live_template`],
+/// group `live-idle`; item 528, BC-3333: four tests built it); returns its database path.
+pub(crate) fn idle_live(dir: &TestDir) -> PathBuf {
+    live_template(dir, "live-idle", "live-idle", || {
+        live("live-idle", &idle_without_busy_time(), false)
+    })
+}
+
+/// The live store of [`compile_with_dpc`] ([`live`]), copied into `dir` from its template ([`live_template`], group
+/// `live-dpc`; item 528, BC-3333: three tests built it); returns its database path.
+pub(crate) fn dpc_live(dir: &TestDir) -> PathBuf {
+    live_template(dir, "live-dpc", "live-dpc", || {
+        live("live-dpc", &compile_with_dpc(), false)
+    })
+}
+
+/// LV-SR-01: an idle desktop without CPU busy time. Online every second has its process section; the store keeps the
+/// IDLE seconds' process rows on the 10 s grid only, so the recompute and the relabel see 9 of 10 seconds without busy
+/// time and without a process section. Every second keeps its IDLE label online, in the recompute and after a
+/// relabel (before the fix: 30 of 300).
+#[test]
+fn an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel() {
+    let inputs = idle_without_busy_time();
     let n = inputs.len();
-    let h = live("lv-nobusy-live", &inputs, false);
-    let live_db = h.dir.join("perfy.db");
+    let live_dir = TestDir::new("lv-nobusy-live");
+    let live_db = idle_live(&live_dir);
     let (from, to) = span(&inputs);
     let reference = labels(&live_db, from, to);
     assert_eq!(reference.len(), n, "every second labelled online");
@@ -1578,6 +1600,151 @@ pub(crate) fn corrupt_proc_block(db: &Path, group: GroupId, start: Timestamp) {
         )
         .expect("corrupt");
     assert_eq!(changed, 1, "one process block of {group:?} at {start:?}");
+}
+
+/// Spoils every stored chunk of `metric` (of any series and group) in the block that starts at `start`: the last byte
+/// of each, in its checksum, flipped, so that each always changes (BC-3303). Returns how many.
+pub(crate) fn spoil_chunks(db: &Path, metric: &str, start: Timestamp) -> usize {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let rows: Vec<(i64, Vec<u8>)> = {
+        let mut st = conn
+            .prepare(
+                "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series JOIN metric m ON m.id = \
+                 s.metric WHERE m.name = ?1 AND c.block_start = ?2",
+            )
+            .expect("prepare");
+        st.query_map((metric, start.micros()), |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("chunks")
+            .collect::<Result<_, _>>()
+            .expect("chunk rows")
+    };
+    for (id, data) in &rows {
+        let mut spoiled = data.clone();
+        if let Some(last) = spoiled.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute(
+            "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+            (spoiled, id),
+        )
+        .expect("spoil");
+    }
+    rows.len()
+}
+
+/// Spoils the stored ticks row of `group`'s block that starts at `start`: the last byte, in its checksum, flipped
+/// (BC-3303), so that no sample of the block can be placed.
+pub(crate) fn spoil_ticks(db: &Path, group: GroupId, start: Timestamp) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let (id, mut data): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT id, data FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+            (i64::from(group.0), start.micros()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("ticks row");
+    if let Some(last) = data.last_mut() {
+        *last ^= 0xFF;
+    }
+    conn.execute("UPDATE raw_ticks SET data = ?1 WHERE id = ?2", (data, id))
+        .expect("spoil");
+}
+
+/// Item 528 (BC-977; the measurement of item 513's review): F10d across 04:00 in an aged copy, its stored
+/// `frame.time.p50` chunk of the 04:00 block undecodable. The samples of a series the classifier reads are unknown over
+/// the block, not absent: relabelled alone, the block keeps the labels of version 4 of its 1397 s and is recorded as
+/// kept. Before the fix the seconds were relabelled from the other inputs (kept 0), and the state of all 1397 s
+/// changed.
+#[test]
+fn an_undecodable_sample_chunk_keeps_the_labels_of_its_block() {
+    let inputs = f10d(ACROSS_04);
+    let dir = TestDir::new("relabel-undecodable-chunk");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let block = at(4 * 3600);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", block), 1);
+    let (_, to) = span(&inputs);
+    let aged = labels(&db, block, to);
+    let stats = relabel_one(&db, block);
+    assert_eq!(
+        (
+            stats.kept,
+            stats.relabelled,
+            labels(&db, block, to) == aged,
+            pending_starts(&db)
+        ),
+        (1397, 0, true, vec![at(0)]),
+        "the 04:00 block keeps its labels of version 4 and is no longer pending"
+    );
+}
+
+/// 240 s of the timeline tests' scenario (idle, an all-core compile from 60 s, idle from 180 s) with `% DPC Time` at
+/// 20 % and `% Interrupt Time` at 1 %, which only Explain's error lines read (`Layout::feeds_labels`).
+pub(crate) fn compile_with_dpc() -> Vec<SecondInput> {
+    (0..240)
+        .map(|t| {
+            let busy_from = if t < 180 { 60 } else { i64::MAX };
+            let mut i = crate::analytics::tests::second(t, busy_from);
+            i.cpu.dpc_time = Some(0.2);
+            i.cpu.interrupt_time = Some(0.01);
+            i
+        })
+        .collect()
+}
+
+/// Item 528 (528-correctness-1, BC-3404): a stored block of the analysed group whose `cpu.dpc` chunk does not decode is
+/// relabelled from the other series, as no label depends on that series; only a series that can change the labels
+/// leaves the block's seconds out. With every analysed series taken, the block kept its 240 labels of version 4 for
+/// the version (relabelled 0, kept 240).
+#[test]
+fn an_undecodable_chunk_of_a_series_no_label_depends_on_leaves_its_block_relabelled() {
+    let inputs = compile_with_dpc();
+    let live_dir = TestDir::new("relabel-dpc-unread-live");
+    let live_db = dpc_live(&live_dir);
+    let (from, to) = span(&inputs);
+    let reference = labels(&live_db, from, to);
+    let dir = TestDir::new("relabel-dpc-unread");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    assert_eq!(spoil_chunks(&db, "cpu.dpc", at(0)), 1);
+    let stats = relabel_one(&db, at(0));
+    assert_eq!(
+        (
+            stats.relabelled,
+            stats.kept,
+            reference.len(),
+            labels(&db, from, to) == reference
+        ),
+        (240, 0, 240, true),
+        "every second relabelled as the live classifier labelled it"
+    );
+}
+
+/// Item 528 (BC-977): the relabel's read of the stored versions takes a `label.version` block that does not decode as
+/// labels it could not read, never as seconds without a label. F10d across 04:00 in an aged copy, the 00:00 block's
+/// `label.version` chunk undecodable: relabelled alone, the 04:00 block gets the live labels, its warm-up (03:00 to
+/// 04:00, in the 00:00 block) stepped as the online classifier stepped it. Before the fix the warm-up's seconds read as
+/// seconds the online queue dropped, a gap, and the block's first seconds were labelled without F10d's history.
+#[test]
+fn an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled() {
+    let inputs = f10d(ACROSS_04);
+    let live_dir = TestDir::new("relabel-version-unread-live");
+    let live_db = f10d_live(&live_dir, false);
+    let dir = TestDir::new("relabel-version-unread");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+    let block = at(4 * 3600);
+    let (_, to) = span(&inputs);
+    let stats = relabel_one(&db, block);
+    let live = labels(&live_db, block, to);
+    let relabelled = labels(&db, block, to);
+    let differ = live.iter().zip(&relabelled).filter(|(a, b)| a != b).count();
+    assert_eq!(
+        (stats.relabelled, differ, relabelled.len()),
+        (1397, 0, 1397),
+        "the 04:00 block as the live classifier labelled it"
+    );
 }
 
 /// The start, end and version of each stored episode and session.

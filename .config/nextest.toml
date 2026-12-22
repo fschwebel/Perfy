@@ -65,6 +65,13 @@ live-f10d-open = { max-threads = 1 }
 # pressure of `workload_cmd::tests::heavy_week` and the raise-14 store of `compare_cmd::tests::raise_14_plain_store`.
 heavy-week = { max-threads = 1 }
 compare-raise-14-plain = { max-threads = 1 }
+# Item 528 (BC-3333): the perfy-collector tests that copy each of these templates, the live stores of an idle desktop
+# without CPU busy time (`relabel::tests::idle_live`) and of a compile with DPC time (`relabel::tests::dpc_live`), and
+# the store of an Intel PC whose IntelMSR reads fail from 200 s before the 04:00 block
+# (`timeline::tests::intel_source_04`).
+live-idle = { max-threads = 1 }
+live-dpc = { max-threads = 1 }
+intel-source-04 = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "package(perfy-store) & test(/^relabel::tests::/)"
@@ -87,7 +94,9 @@ test-group = "compare-game-then-build"
 
 [[profile.default.overrides]]
 filter = '''package(perfy-collector) & (
-    test(=relabel::tests::a_block_compacted_during_its_plan_stays_pending)
+    test(=ipc::timeline_wire::tests::explain_of_a_second_whose_measurements_were_not_read_is_a_bad_request_the_window_recognises)
+    | test(=recompute::tests::the_seconds_of_a_block_whose_samples_do_not_decode_are_left_out_once_per_block)
+    | test(=relabel::tests::a_block_compacted_during_its_plan_stays_pending)
     | test(=relabel::tests::a_missing_label_block_does_not_widen_the_row_delete)
     | test(=relabel::tests::a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read)
     | test(=relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job)
@@ -95,6 +104,8 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::an_aged_f10d_store_is_relabelled_to_the_live_labels)
     | test(=relabel::tests::an_interrupted_relabel_resumes_to_the_same_end)
     | test(=relabel::tests::an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled)
+    | test(=relabel::tests::an_undecodable_sample_chunk_keeps_the_labels_of_its_block)
+    | test(=relabel::tests::an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled)
     | test(=relabel::tests::no_read_view_is_open_while_the_plan_paces)
     | test(=relabel::tests::the_plan_reports_its_progress_through_the_block)
     | test(=relabel::tests::the_seconds_of_the_previous_version_are_relabelled_to_this_one)
@@ -111,12 +122,17 @@ filter = '''package(perfy-collector) & (
     | test(=relabel_worker::tests::the_progress_of_a_listing_counts_pending_and_skipped_ticks)
     | test(=relabel_worker::tests::the_worker_counts_the_store_down_to_nothing_left)
     | test(=relabel_worker::tests::the_worker_relabels_through_the_writer_thread_and_survives_a_panic)
+    | test(=timeline::tests::a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day)
+    | test(=timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read)
     | test(=timeline::tests::explain_names_the_seconds_of_a_quarantined_process_block_as_not_read)
     | test(=timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read)
+    | test(=timeline::tests::explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read)
+    | test(=timeline::tests::explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block)
+    | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 26 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 26 times their limit: 60 s each (26 min) instead of the default 120 s (52 min). Their longest took 7.5 s in a gate
+# BC-3451: the 35 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 35 times their limit: 60 s each (35 min) instead of the default 120 s (70 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 
@@ -137,6 +153,18 @@ test-group = "heavy-week"
 [[profile.default.overrides]]
 filter = "package(perfy-collector) & (test(=compare_cmd::tests::builds_of_versions_13_and_14_compare_on_a_machine_without_a_double_space_drive) | test(=compare_cmd::tests::a_damaged_inventory_does_not_fail_compare_and_keeps_raise_14))"
 test-group = "compare-raise-14-plain"
+
+[[profile.default.overrides]]
+filter = "package(perfy-collector) & (test(=relabel::tests::an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel) | test(=timeline::tests::explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read) | test(=ipc::timeline_wire::tests::explain_of_a_second_whose_thinning_label_was_not_read_is_a_bad_request_the_window_recognises))"
+test-group = "live-idle"
+
+[[profile.default.overrides]]
+filter = "package(perfy-collector) & (test(=relabel::tests::an_undecodable_chunk_of_a_series_no_label_depends_on_leaves_its_block_relabelled) | test(=timeline::tests::explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on))"
+test-group = "live-dpc"
+
+[[profile.default.overrides]]
+filter = "package(perfy-collector) & (test(=timeline::tests::explain_counts_the_readings_of_the_seconds_it_did_not_read) | test(=timeline::tests::explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read) | test(=timeline::tests::explain_names_no_source_whose_readings_it_could_not_read))"
+test-group = "intel-source-04"
 
 # PresentMon ETW sessions (M8): one capture at a time.
 [[profile.default.overrides]]

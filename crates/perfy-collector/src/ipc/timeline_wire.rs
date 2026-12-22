@@ -557,10 +557,14 @@ pub fn explain(
     }
     let view = open_shared(db, shared)?;
     let (cfg, note) = crate::query::explain_config(db);
-    // A second without stored data, or one whose process rows were not read (item 513): the service answered, from
-    // what the store holds; the window words both itself.
+    // A second without stored data, or one whose process rows (item 513), other measurements or thinning label (item
+    // 528) were not read: the service answered, from what the store holds; the window words each itself.
     let text = crate::timeline::render_explain(&view, at, &cfg).map_err(|e| {
-        if e.starts_with("no stored data") || e.starts_with(crate::timeline::NOT_READ) {
+        if e.starts_with("no stored data")
+            || e.starts_with(crate::timeline::NOT_READ)
+            || e.starts_with(crate::timeline::MEASUREMENTS_NOT_READ)
+            || e.starts_with(crate::timeline::LABELS_NOT_READ)
+        {
             (ErrorCode::BadRequest, e)
         } else {
             internal(e)

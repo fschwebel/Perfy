@@ -230,10 +230,10 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
     builds).
   - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
     `compare-builds`.
-  - `live-f10d` (item 522): the 26 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests` and two of
-    `timeline::tests`) that copy `live-f10d`, the live store of F10d across the 04:00 block boundary
-    (`relabel_tests.rs`: `f10d_live`); one of them also copies `live-f10d-daily`, the same store after the next
-    day's daily job.
+  - `live-f10d` (item 522): the 35 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, seven of
+    `timeline::tests`, one of `recompute::tests` and one of `ipc::timeline_wire::tests`) that copy `live-f10d`, the
+    live store of F10d across the 04:00 block boundary (`relabel_tests.rs`: `f10d_live`); one of them also copies
+    `live-f10d-daily`, the same store after the next day's daily job, and one copies that one alone.
   - `live-f10d-gap` and `live-f10d-open` (item 522): the two tests that copy each of these templates, the live store
     of F10d with a 20 s gap (`f10d_gap_live`) and that of F10d across the 08:00 block boundary with the 08:00 block
     left open (`f10d_open_live`).
@@ -241,6 +241,10 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
     the store of a week of commit pressure of the Advice tests (`workload_cmd_tests.rs`: `heavy_week`) and the live
     store of two builds across the 04:00 block on a machine whose drive models hold no whitespace run
     (`compare_cmd_tests.rs`: `raise_14_plain_store`).
+  - `live-idle`, `live-dpc` and `intel-source-04` (item 528): the tests of perfy-collector that copy each of these
+    templates, the live store of an idle desktop without CPU busy time (`relabel_tests.rs`: `idle_live`, three tests),
+    that of the timeline scenario with DPC time (`dpc_live`, two tests) and the store of an Intel PC whose IntelMSR
+    reads fail from 200 s before the 04:00 block (`timeline_tests.rs`: `intel_source_04`, three tests).
 
   A new test that copies one of these templates joins its group. A new template gets a group of its own, unless the
   tests that copy it also copy a template of an existing group: a test runs in one group, so the template joins that
@@ -250,11 +254,11 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   time limits one after another (BC-3451): when a regression hangs every test of a group, the group holds the run
   for its number of tests times their limit. The tests of `relabel-template` and of the three `live-f10d` groups,
   whose longest took 1.2 s and 7.5 s in the gates of 2026-12-21 (templates built), are therefore ended after 60 s
-  (two periods of 30 s): at most 26 minutes for each of the two large groups, instead of 52; the waits of the
+  (two periods of 30 s): at most 26 and 35 minutes for the two large groups, instead of 52 and 70; the waits of the
   relabel worker tests give up after 25 s (`relabel_worker_tests.rs`: `STATE_WAIT`), so that such a test fails with
   the worker's status before nextest ends it. The other groups keep the default 120 s: the Compare groups, whose
   tests that build a template took 11 and 14 s in a gate (at most 10 minutes for the 5 tests of `compare-builds`),
-  and the other groups of two tests (4 minutes each).
+  and the other groups of two or three tests (4 or 6 minutes each).
 
   Measured on 2026-12-21 with the relabel and Compare tests alone (8 test threads, three interleaved runs, each
   without templates): the run took 8.6 to 8.9 s with a group per Compare template, 11.1 to 12.3 s with one group for

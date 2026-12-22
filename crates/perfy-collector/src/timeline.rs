@@ -721,11 +721,27 @@ pub fn render_explain(
     let to = Timestamp::from_micros(at.micros().saturating_add(after.saturating_mul(1_000_000)));
     let data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {
-        // L3 (BC-977, item 513): the process block that holds the second does not decode, so it was not read. Its
-        // samples are stored: "no stored data", which the window shows as raw data expired, would be wrong. A second
-        // that is not stored stays "no stored data", also between two seconds that were not read.
+        // L3 (BC-977, items 513 and 528): the second's input could not be read (its process block, a block of its
+        // samples or the label that tells whether its process rows were thinned does not decode). Its data is stored:
+        // "no stored data", which the window shows as raw data expired, would be wrong. A second that is not stored
+        // stays "no stored data", also between two seconds that were not read. Each cause has its own words, which the
+        // window says in its own sentence (BC-132: the thinning label's answer read as the process block's).
         if let Some(n) = data.not_read_at(at) {
-            let text = format!("{NOT_READ} at {}: {}", format::utc(at), not_read_cause(n));
+            let what = match n.cause {
+                recompute::Cause::Processes(_) => NOT_READ,
+                recompute::Cause::Samples { .. } => MEASUREMENTS_NOT_READ,
+                recompute::Cause::Thinning { .. } => LABELS_NOT_READ,
+            };
+            let text = format!("{what} at {}: {}", format::utc(at), not_read_cause(n));
+            return Err(sanitize::text(&text, sanitize::MAX_LINE));
+        }
+        // Item 528 (BC-3453): a time of a block whose ticks do not decode: the store cannot tell whether it holds it.
+        if let Some(u) = data.unplaced_at(at) {
+            let text = format!(
+                "{MEASUREMENTS_NOT_READ} at {}: {}",
+                format::utc(at),
+                unplaced_cause(u)
+            );
             return Err(sanitize::text(&text, sanitize::MAX_LINE));
         }
         return Err(format!(
@@ -749,6 +765,58 @@ pub fn render_explain(
             format::utc(n.first),
             format::utc(n.last),
             not_read_cause(n)
+        ));
+    }
+    // Item 528 (BC-3453): the blocks whose ticks do not decode, of which the recompute has no second.
+    for u in data
+        .unplaced
+        .iter()
+        .filter(|u| u.start < to && u.end > from)
+    {
+        out.push_str(&format!(
+            "not read: {} to {}, which the recompute skips as a gap: {}\n",
+            format::utc(u.start),
+            format::utc(u.end),
+            unplaced_cause(u)
+        ));
+    }
+    // Item 528 (BC-3404): the series no label depends on whose block holding the second does not decode.
+    for b in data.series_unread.iter().filter(|b| b.holds(at.micros())) {
+        out.push_str(&format!(
+            "measurements not read: {}: the block of {} does not decode ({}); the recompute reads its seconds without \
+             it, as no label depends on it\n",
+            b.metric,
+            format::utc(b.start),
+            b.reason
+        ));
+    }
+    // Item 528: the stored label versions that do not decode, whose seconds the recompute steps as labelled ones.
+    for b in data
+        .labelled
+        .iter()
+        .flat_map(|l| &l.unread)
+        .filter(|b| b.touches(from, to))
+    {
+        out.push_str(&format!(
+            "labels not read: {}: the block of {} does not decode ({}); the recompute steps its seconds as seconds \
+             the online classifier labelled\n",
+            b.metric,
+            format::utc(b.start),
+            b.reason
+        ));
+    }
+    // Item 528: the stored reference clocks that do not decode, which the recompute rebuilds from the run it reads.
+    for b in data
+        .references_unread
+        .iter()
+        .filter(|b| b.touches(from, to))
+    {
+        out.push_str(&format!(
+            "labels not read: {}: the block of {} does not decode ({}); the recompute takes the reference clock of an \
+             all-core run under way at its start from the seconds it reads\n",
+            b.metric,
+            format::utc(b.start),
+            b.reason
         ));
     }
     // Item 517 (BC-3329): the inventory snapshots the recompute's read of the machine facts refused or did not reach.
@@ -783,7 +851,17 @@ pub fn render_explain(
         out.push_str(&format!("resources: {}\n", names.join(", ")));
     }
     out.push_str(&explanation.render());
-    out.push_str(&stored_record_line(view, &explanation, at, &gpu_names)?);
+    // Item 528 (BC-3421): the stored seconds of the range the recompute could not read, which the online classifier
+    // read, are a cause of a difference too.
+    let unread =
+        !data.not_read.is_empty() || data.unplaced.iter().any(|u| u.start < to && u.end > from);
+    out.push_str(&stored_record_line(
+        view,
+        &explanation,
+        at,
+        &gpu_names,
+        unread,
+    )?);
     // Explain notes carry image names: every line goes through sanitize.
     Ok(out
         .lines()
@@ -791,24 +869,65 @@ pub fn render_explain(
         .collect())
 }
 
-/// The start of Explain's error for a stored second that was not read (L3, BC-977, item 513): the pipe sends it as
-/// `BadRequest` (`timeline_wire::explain`), and the window, which matches these words, says it in its own sentence.
+/// The start of Explain's error for a stored second whose process rows could not be read (L3, BC-977, items 513 and
+/// 528): the pipe sends it as `BadRequest` (`timeline_wire::explain`), and the window, which matches these words, says
+/// it in its own sentence.
 pub const NOT_READ: &str = "process rows not read";
 
-/// Why the seconds of `n` were not read (L3, BC-977, item 513): the process block that holds them does not decode,
-/// stored or moved to quarantine, so their process rows are unknown.
+/// The start of Explain's error for a stored second whose samples of a series that can change its label could not be
+/// read, or for a time of a block whose ticks do not decode (item 528), sent and matched as [`NOT_READ`].
+pub const MEASUREMENTS_NOT_READ: &str = "measurements not read";
+
+/// The start of Explain's error for a stored second without stored process rows whose stored label, which tells
+/// whether the store thinned them, could not be read (item 528), sent and matched as [`NOT_READ`].
+pub const LABELS_NOT_READ: &str = "labels not read";
+
+/// Why the seconds of the block `u` were not read (item 528, BC-3453).
+fn unplaced_cause(u: &recompute::UnplacedBlock) -> String {
+    format!(
+        "the ticks of the block of {} do not decode ({}), so the store cannot tell which of its seconds it holds",
+        format::utc(u.start),
+        u.reason
+    )
+}
+
+/// Why the seconds of `n` were not read (L3, BC-977, items 513 and 528).
 fn not_read_cause(n: &recompute::NotRead) -> String {
-    format!("the process block of {} {}", format::utc(n.block), n.cause)
+    let block = format::utc(n.block);
+    match &n.cause {
+        // The process block that holds them does not decode, stored or moved to quarantine.
+        recompute::Cause::Processes(cause) => format!("the process block of {block} {cause}"),
+        recompute::Cause::Samples {
+            metric,
+            reason,
+            more: 0,
+        } => format!("the samples of {metric} in the block of {block} do not decode ({reason})"),
+        recompute::Cause::Samples {
+            metric,
+            reason,
+            more,
+        } => format!(
+            "the samples of {metric} and of {more} more series in the block of {block} do not decode ({metric}: \
+             {reason})"
+        ),
+        // 528-tests-1: the confidence does not tell whether a second was idle (its state does), but whether the store
+        // thinned the rows of an idle one.
+        recompute::Cause::Thinning { metric, reason } => format!(
+            "the stored labels of the block of {block}, which tell whether the store thinned the process rows of its \
+             seconds, do not decode ({metric}: {reason})"
+        ),
+    }
 }
 
 /// The stored record line of the second `at` under its explanation, with a note when they differ. N3C-F01: the
 /// tags count too (a tag whose state outlasts the recomputed range differed without a note); differing stored tags
-/// are printed.
+/// are printed. `unread`: the recompute could not read some stored seconds of its range ([`difference_cause`]).
 pub(crate) fn stored_record_line(
     view: &StoreView,
     explanation: &perfy_analyze::explain::Explanation,
     at: Timestamp,
     gpu_names: &BTreeMap<String, String>,
+    unread: bool,
 ) -> Result<String, String> {
     let to = Timestamp::from_micros(at.micros().saturating_add(1_000_000));
     // Item 514 (BC-3321): the fields of the line, not every label series.
@@ -857,6 +976,7 @@ pub(crate) fn stored_record_line(
             difference_cause(
                 s.version,
                 &missing_agent_tags(s.tags, explanation.label.tags),
+                unread,
             )
         }
     ))
@@ -880,8 +1000,14 @@ pub(crate) fn missing_agent_tags(stored: Tags, recomputed: Tags) -> Vec<Tag> {
 /// tag the explanation draws from the agent's GPU readings (`missing`) was labelled without those readings: until
 /// LE-02 was fixed the online classifier read only the series registered before it started, and the agent always
 /// declares its series later. Any other difference of such a record comes from the online classifier's longer
-/// history.
-pub(crate) fn difference_cause(stored_version: Option<u32>, missing: &[Tag]) -> String {
+/// history, and when the recompute could not read some stored seconds of its range (`unread`: the "not read" lines
+/// above the explanation), from those seconds too, which the online classifier read (item 528, BC-3421: the note put
+/// the difference down to the earlier start alone).
+pub(crate) fn difference_cause(
+    stored_version: Option<u32>,
+    missing: &[Tag],
+    unread: bool,
+) -> String {
     let current = record::CLASSIFIER_VERSION;
     match stored_version {
         Some(v) if v < current => format!(
@@ -902,6 +1028,9 @@ pub(crate) fn difference_cause(stored_version: Option<u32>, missing: &[Tag]) -> 
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        _ if unread => " (differs: the stored record had more history; the online classifier started earlier, and it \
+                         read the stored seconds that the recompute could not read, named above)"
+            .to_owned(),
         _ => {
             " (differs: the stored record had more history; the online classifier started earlier)"
                 .to_owned()

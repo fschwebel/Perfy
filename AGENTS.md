@@ -89,11 +89,11 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
 - Test groups limited to one test at a time (`max-threads = 1`, `.config/nextest.toml`): `etw` holds the ETW tests;
   `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared for hardware tests and hold none yet;
   `relabel-template`, `compare-builds`, `compare-game-then-build`, `live-f10d`, `live-f10d-gap`, `live-f10d-open`,
-  `heavy-week` and `compare-raise-14-plain` hold the tests that copy template stores (`perfy_testkit::template`,
-  items 510 and 522): each group runs its tests one at a time, the first test that asks for a template builds it and
-  the others copy it (the templates of each group: testing.md section 3). `copy_into` names the groups of its
-  template and fails at once, under nextest, a test that runs in none of them: add a new test that copies a template
-  to its group's override.
+  `heavy-week`, `compare-raise-14-plain`, `live-idle`, `live-dpc` and `intel-source-04` hold the tests that copy
+  template stores (`perfy_testkit::template`, items 510, 522 and 528): each group runs its tests one at a time, the
+  first test that asks for a template builds it and the others copy it (the templates of each group: testing.md
+  section 3). `copy_into` names the groups of its template and fails at once, under nextest, a test that runs in none
+  of them: add a new test that copies a template to its group's override.
 - Tests inject every global name (pipe names, ETW session names, `Global\Access_*` mutex names) as
   `perfy-test-<uuid>`, so they never block board vendor utilities, HWiNFO or AMD's own capture. Each test uses its own temporary
   data directory.

@@ -1867,6 +1867,75 @@ fn a_second_whose_processes_were_not_read_shows_the_episode_summary_in_both_them
     }
 }
 
+/// Item 528 (528-correctness-3, BC-132): the service could not read the stored label that tells whether the second's
+/// process list was thinned away (its stored block does not decode), and the store holds no process list for it; the
+/// panel says so in its own words, for the label and not the process list, and shows the episode. The sentence is
+/// written out, as the panel shows it.
+#[test]
+fn a_second_whose_thinning_label_was_not_read_shows_the_episode_summary_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.explain_error = Some(SourceError::new(
+            ErrorKind::Server,
+            "the service did not accept this request: labels not read at 2026-10-04T00:02:00Z: the stored labels of \
+             the block of 2026-10-04T00:00:00Z, which tell whether the store thinned the process rows of its seconds, \
+             do not decode (label.state: checksum mismatch)",
+        ));
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            (
+                value_of(&h, "Explain status"),
+                value_of(&h, "Explain episode")
+            ),
+            (
+                "The label stored for this second cannot be read (the stored data is damaged), so Perfy cannot tell \
+                 whether its processes were recorded: this second is explained from its episode and session."
+                    .to_owned(),
+                format!(
+                    "{}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
+                    local(look, 60),
+                    local(look, 179)
+                )
+            )
+        );
+    }
+}
+
+/// Item 528: the service could not read the samples of a series that can change the second's label (their stored block
+/// does not decode); the panel says so in its own words, for some of the measurements and not the process list, and
+/// shows the episode. 528-tests-4: the second's other measurements decode and Measurements shows them, so the sentence,
+/// written out as the panel shows it, says "some of" them; it said that the second's measurements could not be read.
+#[test]
+fn a_second_whose_measurements_were_not_read_shows_the_episode_summary_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.explain_error = Some(SourceError::new(
+            ErrorKind::Server,
+            "the service did not accept this request: measurements not read at 2026-10-04T00:02:00Z: the samples of \
+             frame.time.p50 in the block of 2026-10-04T00:00:00Z do not decode (checksum mismatch)",
+        ));
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            (
+                value_of(&h, "Explain status"),
+                value_of(&h, "Explain episode")
+            ),
+            (
+                "Some of the measurements stored for this second cannot be read (the stored data is damaged): this \
+                 second is explained from its label, episode and session."
+                    .to_owned(),
+                format!(
+                    "{}\u{2013}{} (2\u{a0}min\u{a0}00\u{a0}s)",
+                    local(look, 60),
+                    local(look, 179)
+                )
+            )
+        );
+    }
+}
+
 /// `seconds()` moved so that it starts `days` days and one hour before the trace's last tick (the window's clock).
 fn aged(days: i64) -> TimelineReply {
     let mut old = seconds();

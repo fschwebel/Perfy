@@ -3,15 +3,19 @@
 //!
 //! The same rules as online: the series bound are the stored series of the range (outside the `labels`
 //! group), mapped by `perfy_analyze::mapper` from their stored values; process rows come in their stored form
-//! (an IDLE second thinned away has none), and the seconds of a process block of the analysed group that does not
-//! decode, stored or moved to quarantine, are left out, as unknown ([`NotRead`], L3, BC-977); slow-group samples
-//! enter the mapper's slow window in tick order;
+//! (an IDLE second thinned away has none), and the seconds whose input the store cannot give are left out, as unknown
+//! ([`NotRead`], L3, BC-977): those of a process block of the analysed group that does not decode, stored or moved
+//! to quarantine, those of a stored block of the analysed group in which a series whose values can change the labels
+//! does not decode (a series no label depends on is read as missing there, BC-3404), and the seconds off the IDLE
+//! grid without stored process rows whose stored label, which tells whether the store thinned their rows, does not
+//! decode (item 528); a block of the analysed group whose ticks do not decode has no second to read
+//! ([`UnplacedBlock`]); slow-group samples enter the mapper's slow window in tick order;
 //! inventory snapshots apply by the label engine's rule (the last one taken before the range, then those taken
 //! within it). A recompute from the first stored second of a run gives the stored labels exactly; one that
 //! starts later warms the classifier up from its own start (Explain reads at least [`WARM_UP_SECONDS`]
 //! before the explained second). A CPU_ALL run under way when the range starts has its first seconds before it:
 //! its reference clock comes from the stored labels (`label.clock.reference`, N3C-F01), which hold the value
-//! the online classifier used.
+//! the online classifier used; a block of them that does not decode says nothing about it, as older labels (item 528).
 //!
 //! [`InputStream`] reads the same inputs slice by slice, the mapper carried from one slice to the next, so that
 //! a long range (the relabel's replay of a day, RELABEL) never holds more than one slice of values; [`read`] is
@@ -59,16 +63,26 @@ pub struct Stored {
     /// The classifier's configuration (the `[analytics]` app map, M8.15); the compiled defaults unless
     /// [`Stored::with_config`] sets it.
     pub cfg: ClassifierConfig,
-    /// The ticks (µs) with a stored label (`label.version`), which Explain's recompute steps by the relabel's rule
+    /// The ticks with a stored label (`label.version`), which Explain's recompute steps by the relabel's rule
     /// (`label_feed`); `None` without the series: every second is stepped.
-    pub labelled: Option<HashSet<i64>>,
-    /// The stored seconds left out of `inputs` because the process block that holds them was not read, one entry per
-    /// such block, in time order ([`InputStream::next`]).
+    pub labelled: Option<Labelled>,
+    /// The stored seconds left out of `inputs` because their input could not be read, one entry per run of them with
+    /// one block and one cause, in time order ([`InputStream::next`]).
     pub not_read: Vec<NotRead>,
     /// The ticks (µs) of those seconds, at most one per second of the range, as `inputs` ([`Stored::not_read_at`]).
     pub left_out: HashSet<i64>,
     /// The inventory snapshots the read of the facts left out ([`Facts::left_out`]), which Explain names.
     pub facts_left_out: FactsLeftOut,
+    /// Item 528 (BC-977): the blocks of the stored CPU_ALL reference clocks (`label.clock.reference`) of the range that
+    /// do not decode, whose seconds the recompute reads as labels that say nothing about the reference (it rebuilds
+    /// it from the run, as for older builds); at most one per block of the range.
+    pub references_unread: Vec<CorruptBlock>,
+    /// Item 528 (BC-3404): the blocks of the analysed group whose chunk of a series no label depends on does not decode
+    /// (`Layout::feeds_labels`), whose seconds were read without it; one per metric and block of the range.
+    pub series_unread: Vec<CorruptBlock>,
+    /// Item 528 (BC-3453): the blocks of the analysed group whose ticks row does not decode, none of whose seconds the
+    /// range holds ([`Stored::unplaced_at`]); one per block of the range.
+    pub unplaced: Vec<UnplacedBlock>,
 }
 
 /// Why the process rows of a block of the analysed group are unknown (L3, BC-977).
@@ -102,19 +116,272 @@ pub struct UnreadBlock {
     pub cause: Unread,
 }
 
-/// Stored seconds of the analysed group that a recompute leaves out (L3, BC-977, item 513): those of one process
-/// block of the group whose rows are unknown ([`UnreadBlock`]). They get no input, never one without process rows:
-/// the relabel keeps their labels (a second of an older version without inputs) and Explain names them as not read.
+/// Why the stored seconds of a block get no input from the recompute (L3, BC-977): what of their input is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// Their process rows: the analysed group's process block that holds them does not decode, stored or moved to
+    /// quarantine ([`UnreadBlock`], item 513).
+    Processes(Unread),
+    /// Item 528: their samples of a series whose values can change the labels (`Layout::feeds_labels`, BC-3404): the
+    /// stored block of the analysed group that holds them does not decode for that series (`metric`, the first such
+    /// series of the block in catalogue order, and `reason`), nor for `more` other series of the block.
+    Samples {
+        metric: String,
+        reason: String,
+        more: usize,
+    },
+    /// Item 528: whether their process rows were thinned (RND-SR-01): no process row of theirs is stored, they lie off
+    /// the IDLE grid, and the stored label that tells whether the store thinned their rows does not decode (the label
+    /// series' `metric` and `reason`): their `label.state`, or their `label.confidence` while their state is IDLE.
+    Thinning { metric: String, reason: String },
+}
+
+/// Stored seconds of the analysed group that a recompute leaves out (L3, BC-977, items 513 and 528): a run of seconds
+/// of one block whose input is unknown for one cause ([`Cause`]). They get no input, never one from a part of their
+/// stored data: the relabel keeps their labels (a second of an older version without inputs) and Explain names them as
+/// not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotRead {
-    /// The start of the process block.
+    /// The start of the block that does not decode: the process block, or the block of the samples or of the label.
     pub block: Timestamp,
-    pub cause: Unread,
-    /// The first and the last second left out: every stored second between them is left out too.
+    pub cause: Cause,
+    /// The first and the last second left out. A stored second between them can be one that was read, when the cause
+    /// does not reach every second of the block ([`Cause::Thinning`]); [`Stored::not_read_at`] tells them apart.
     pub first: Timestamp,
     pub last: Timestamp,
     /// The stored seconds left out.
     pub seconds: u64,
+}
+
+/// A stored block of one series that a read could not decode (item 528, BC-977): the series' samples at the block's
+/// seconds are unknown, never absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptBlock {
+    pub start: Timestamp,
+    /// The end of the block ([`StoreView::block_end`]: the group's next block, the end of the block's UTC day or the
+    /// group's sealed-until mark, whichever comes first).
+    pub end: Timestamp,
+    /// The series' metric.
+    pub metric: String,
+    /// Why it does not decode.
+    pub reason: String,
+    /// The block's ticks (µs) within the range read, from its group's ticks row, when only a chunk of the series does
+    /// not decode ([`corrupt_blocks`]): the seconds whose value is unknown. `None` when the ticks row does not decode
+    /// either: any time of `[start, end)` may be one of them. Item 528 (BC-3403): the span also covered the seconds
+    /// without a tick (dropped by the online queue, or after the block's last tick), which the replay stepped as
+    /// labelled ones.
+    ticks: Option<HashSet<i64>>,
+}
+
+impl CorruptBlock {
+    /// Whether the block holds the second `t` (µs): one of its ticks, or a time of its span when they are unknown.
+    pub fn holds(&self, t: i64) -> bool {
+        holds(self.start, self.end, self.ticks.as_ref(), t)
+    }
+
+    /// Whether the block holds a second of `[from, to)`, a range within the one read.
+    pub fn touches(&self, from: Timestamp, to: Timestamp) -> bool {
+        match &self.ticks {
+            Some(ticks) => ticks
+                .iter()
+                .any(|t| from.micros() <= *t && *t < to.micros()),
+            None => self.start < to && self.end > from,
+        }
+    }
+}
+
+/// Whether the second `t` (µs) is one of `ticks`, or a time of `[start, end)` when they are unknown.
+fn holds(start: Timestamp, end: Timestamp, ticks: Option<&HashSet<i64>>, t: i64) -> bool {
+    match ticks {
+        Some(ticks) => ticks.contains(&t),
+        None => start.micros() <= t && t < end.micros(),
+    }
+}
+
+/// The rows of `corrupt` (blocks of a series of `group` named `metric` that a read of `range` could not decode) as
+/// blocks with their ends and, for a chunk row, their ticks within `range` ([`CorruptBlock::ticks`]), in the order of
+/// `corrupt` (item 528, BC-977).
+pub(crate) fn corrupt_blocks(
+    view: &StoreView,
+    group: GroupId,
+    metric: &str,
+    corrupt: &[CorruptRow],
+    range: (Timestamp, Timestamp),
+) -> Result<Vec<CorruptBlock>, String> {
+    corrupt
+        .iter()
+        .map(|c| {
+            let ticks = match c.origin {
+                Origin::RawChunk => block_ticks(view, group, c.ts, range)?,
+                _ => None,
+            };
+            Ok(CorruptBlock {
+                start: c.ts,
+                end: view.block_end(group, c.ts).map_err(ctx("block end"))?,
+                metric: metric.to_owned(),
+                reason: c.reason.clone(),
+                ticks,
+            })
+        })
+        .collect()
+}
+
+/// The ticks (µs) within `[from, to)` of the sealed block of `group` that starts at `start`, from its ticks row; `None`
+/// when the row is gone, refused by its size cap or does not decode (item 528).
+fn block_ticks(
+    view: &StoreView,
+    group: GroupId,
+    start: Timestamp,
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Option<HashSet<i64>>, String> {
+    let row = match view.ticks_row(group, start) {
+        Ok(row) => row,
+        Err(perfy_store::view::ViewError::Relabel(
+            perfy_store::relabel::RelabelError::Corrupt(_),
+        )) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("ticks row: {e}")),
+    };
+    Ok(row.and_then(|(blob, count)| {
+        let ticks = perfy_store::ticks::decode_ticks(&blob).ok()?;
+        (u64::try_from(ticks.len()).ok() == Some(count)).then(|| {
+            ticks
+                .iter()
+                .map(|t| t.micros())
+                .filter(|t| from.micros() <= *t && *t < to.micros())
+                .collect()
+        })
+    }))
+}
+
+/// A stored block of the analysed group whose ticks row does not decode (item 528, BC-3453): none of its samples can be
+/// placed, so the store cannot tell which seconds of `[start, end)` it holds; the recompute has none of them. A second
+/// of the span is not read, never one without stored data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnplacedBlock {
+    pub start: Timestamp,
+    /// The end of the block ([`StoreView::block_end`]).
+    pub end: Timestamp,
+    /// Why its ticks row does not decode.
+    pub reason: String,
+}
+
+impl UnplacedBlock {
+    /// Whether the time `t` lies in the block's span.
+    pub fn holds(&self, t: Timestamp) -> bool {
+        self.start <= t && t < self.end
+    }
+}
+
+/// The ticks of a range with a stored label (`label.version`), which Explain's recompute steps by the relabel's rule
+/// (`label_feed`), and the blocks of the series that do not decode (item 528, BC-977). The version of a second such a
+/// block holds is unknown, and the second is stepped, as every second is without the series: the block's ticks are
+/// the seconds the online classifier settled and so stepped (labelled, or unlabelled by LV-03), and when they do not
+/// decode either, every time of the block is stepped ([`CorruptBlock::holds`]). Such a second is never taken as one
+/// without a label, which the step rule reads as one the online queue dropped (a gap) or a crash's tail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Labelled {
+    /// The ticks (µs) with a stored label.
+    pub ticks: HashSet<i64>,
+    pub unread: Vec<CorruptBlock>,
+}
+
+impl Labelled {
+    /// Whether the stored second `t` is stepped as one with a stored label: it has one, or its block does not decode.
+    pub fn steps(&self, t: Timestamp) -> bool {
+        self.ticks.contains(&t.micros()) || self.unread.iter().any(|b| b.holds(t.micros()))
+    }
+}
+
+/// Stored seconds of the analysed group whose input is unknown for `cause` (L3, BC-977): those of `[start, end)`, or of
+/// `ticks` when known ([`CorruptBlock::ticks`]); `start` is the start of the block that does not decode.
+#[derive(Debug, Clone)]
+struct Unknown {
+    start: Timestamp,
+    end: Timestamp,
+    ticks: Option<HashSet<i64>>,
+    cause: Cause,
+}
+
+impl Unknown {
+    fn holds(&self, t: i64) -> bool {
+        holds(self.start, self.end, self.ticks.as_ref(), t)
+    }
+}
+
+/// A stored block of the analysed group in which the samples of some series the mapper reads do not decode (item
+/// 528, BC-977).
+#[derive(Debug, Clone)]
+struct SampleBlock {
+    start: Timestamp,
+    end: Timestamp,
+    /// The series whose chunk of the block does not decode, in catalogue order: their sources' readings there are
+    /// unknown (`Mapper::note_unread`, BC-3421).
+    series: Vec<SeriesId>,
+    /// Why the block's seconds get no input: `None` when none of `series` can change the labels
+    /// (`Layout::feeds_labels`, BC-3404), so they are read without them.
+    cause: Option<Cause>,
+}
+
+impl SampleBlock {
+    fn holds(&self, t: i64) -> bool {
+        self.start.micros() <= t && t < self.end.micros()
+    }
+}
+
+/// Whether the tick `t` (µs) lies off the IDLE process grid, where the store thins the process rows of an IDLE second
+/// (RND-SR-01).
+fn off_grid(t: i64) -> bool {
+    t.rem_euclid(perfy_analyze::pipeline::PROCESS_IDLE_GRID_US) != 0
+}
+
+/// What the stored labels of a slice say of its seconds without stored process rows (RND-SR-01,
+/// [`InputStream::thinned_seconds`]).
+#[derive(Debug, Default)]
+struct Thinned {
+    /// The ticks (µs) off the IDLE grid whose stored label is IDLE with a confidence above 0: the store thinned their
+    /// process rows.
+    ticks: HashSet<i64>,
+    /// The ticks (µs) off the IDLE grid whose stored label is IDLE.
+    idle: HashSet<i64>,
+    /// Item 528 (BC-977): the `label.state` blocks that do not decode: whether a labelled second of theirs was IDLE is
+    /// unknown.
+    state: Vec<Unknown>,
+    /// Item 528: the `label.confidence` blocks that do not decode: whether an IDLE second of theirs was thinned is
+    /// unknown (an IDLE label at confidence 0 is an older build's, LV-03, whose rows the store kept).
+    confidence: Vec<Unknown>,
+}
+
+impl Thinned {
+    /// The label block that does not decode and leaves unknown whether the second `t` (µs), off the IDLE grid and
+    /// without stored process rows, was thinned (item 528): its `label.state` block, or its `label.confidence` block
+    /// while its state reads IDLE (BC-3404: a state that reads another state is a second the store kept the rows of).
+    fn unknown(&self, t: i64) -> Option<&Unknown> {
+        self.state.iter().find(|b| b.holds(t)).or_else(|| {
+            self.idle
+                .contains(&t)
+                .then(|| self.confidence.iter().find(|b| b.holds(t)))
+                .flatten()
+        })
+    }
+}
+
+/// The label blocks that do not decode as seconds whose thinning is unknown ([`Cause::Thinning`]): the block's labelled
+/// seconds when its ticks decode, else its span.
+fn thinning(blocks: Vec<CorruptBlock>) -> Vec<Unknown> {
+    blocks
+        .into_iter()
+        .map(|b| Unknown {
+            start: b.start,
+            end: b.end,
+            ticks: b.ticks,
+            cause: Cause::Thinning {
+                metric: b.metric,
+                reason: b.reason,
+            },
+        })
+        .collect()
 }
 
 fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
@@ -246,33 +513,59 @@ fn analysed_seconds(
     Ok(rows)
 }
 
+/// The CPU_ALL reference clocks stored with the labels of a range (N3C-F01, N3K-F01; [`stored_references`]).
+#[derive(Debug, Default)]
+struct StoredReferences {
+    /// MHz by tick (µs).
+    mhz: HashMap<i64, f64>,
+    /// The first tick (µs) from which the series exists. Labels from that tick on that have no value in `mhz` were
+    /// written without a reference; labels before it, or all labels without the series (older builds), say nothing
+    /// about it.
+    since: Option<i64>,
+    /// Item 528 (BC-977): the blocks of the series that do not decode, whose labels say nothing about it either, as
+    /// those of older builds, never labels written without a reference: at most one per block of the range read.
+    unread: Vec<CorruptBlock>,
+}
+
+impl StoredReferences {
+    /// The stored reference of the second `t` (µs) as `SecondInput::stored_reference_mhz` takes it.
+    fn at(&self, t: i64) -> Option<Option<f64>> {
+        self.since
+            .filter(|since| t >= *since && !self.unread.iter().any(|b| b.holds(t)))
+            .map(|_| self.mhz.get(&t).copied())
+    }
+}
+
 /// The CPU_ALL reference clock stored with the labels of `[from, to)` (`label.clock.reference` of the layout's
-/// package), MHz by tick (µs), and the first tick (µs) from which the series exists. Labels from that tick on that
-/// have no value in the map were written without a reference; labels before it, or all labels without the series
-/// (older builds), say nothing about it (N3C-F01, N3K-F01).
+/// package, `entries`; [`StoredReferences`]).
 fn stored_references(
     view: &StoreView,
     entries: &[SeriesEntry],
     from: Timestamp,
     to: Timestamp,
-) -> Result<(HashMap<i64, f64>, Option<i64>), String> {
-    let mut out = HashMap::new();
-    let mut since: Option<i64> = None;
+) -> Result<StoredReferences, String> {
+    let mut out = StoredReferences::default();
     for e in entries {
         if let Some(first) = e.first_ts {
-            since = Some(since.map_or(first.micros(), |s| s.min(first.micros())));
+            out.since = Some(out.since.map_or(first.micros(), |s| s.min(first.micros())));
         }
-        for p in view
+        let read = view
             .read_series(e.id, from, to)
-            .map_err(ctx("reference clock"))?
-            .points
-        {
+            .map_err(ctx("reference clock"))?;
+        out.unread.extend(corrupt_blocks(
+            view,
+            e.group,
+            &e.metric,
+            &read.corrupt,
+            (from, to),
+        )?);
+        for p in read.points {
             if let Some(mhz) = perfy_analyze::signals::clock_mhz(p.usable().map(|hz| hz / 1e6)) {
-                out.insert(p.ts.micros(), mhz);
+                out.mhz.insert(p.ts.micros(), mhz);
             }
         }
     }
-    Ok((out, since))
+    Ok(out)
 }
 
 /// The facts of a range: those in effect at its start and the snapshots taken within it.
@@ -408,13 +701,29 @@ pub struct InputStream {
     /// The decoded sealed blocks kept from one slice to the next ([`InputStream::keep_blocks`], item 260); `None`:
     /// each read decodes its blocks.
     kept: Option<DecodedBlocks>,
-    /// The seconds the slices read so far left out, in time order ([`InputStream::next`]): one entry per process
-    /// block of the analysed group whose rows are unknown, so at most one per block of the range the stream reads (14
-    /// for the relabel's longest replay of 1 h + 1 day + 24 h over 4 h blocks).
+    /// The seconds the slices read so far left out, in time order ([`InputStream::next`]): one entry per run of them
+    /// with one block and one cause. A block of one kind (process rows, the analysed group's samples, the labels)
+    /// gives its cause to a run of seconds that a block of another kind can split once, where it starts or ends, so
+    /// there are at most a few entries per block of the range the stream reads (14 blocks of each kind for the
+    /// relabel's longest replay of 1 h + 1 day + 24 h over 4 h blocks).
     not_read: Vec<NotRead>,
     /// The ticks (µs) of those seconds, kept only when [`InputStream::keep_left_out`] asked for them: at most one per
     /// second the stream reads.
     left_out: Option<HashSet<i64>>,
+    /// Item 528 (BC-3404): the analysed group's blocks whose chunk of a series no label depends on does not decode
+    /// (`Layout::feeds_labels`), read without it, which Explain names. One per metric and block start, in the order
+    /// found: at most the metrics `feeds_labels` leaves out (three) per block the stream reads.
+    series_unread: Vec<CorruptBlock>,
+    /// Item 528 (BC-3453): the analysed group's blocks whose ticks row does not decode, one per block start, in time
+    /// order (the slices read forward, and blocks do not overlap): at most one per block the stream reads.
+    unplaced: Vec<UnplacedBlock>,
+    /// How many of `unplaced` the mapper's source tracking has taken (`Mapper::note_unread` at their last second, once
+    /// the replay passed them).
+    unplaced_noted: usize,
+    /// Item 528 (BC-977): the blocks of the stored reference clocks that do not decode ([`StoredReferences::unread`]),
+    /// one per block start, in the order found, for Explain's notes (528-tests-5: [`read`] read the series a second
+    /// time for them): at most one per block the stream reads.
+    references_unread: Vec<CorruptBlock>,
 }
 
 impl InputStream {
@@ -519,6 +828,10 @@ impl InputStream {
                 kept: None,
                 not_read: Vec::new(),
                 left_out: None,
+                series_unread: Vec::new(),
+                unplaced: Vec::new(),
+                unplaced_noted: 0,
+                references_unread: Vec::new(),
             },
             facts,
         ))
@@ -555,32 +868,45 @@ impl InputStream {
         &self.layout
     }
 
-    /// The ticks (µs) of `[from, to)` with a stored label; `None` without the `label.version` series.
+    /// The ticks of `[from, to)` with a stored label, and the blocks of `label.version` that do not decode (item 528:
+    /// their seconds are stepped, [`Labelled`]); `None` without the `label.version` series.
     pub fn labelled(
         &mut self,
         view: &StoreView,
         from: Timestamp,
         to: Timestamp,
-    ) -> Result<Option<HashSet<i64>>, String> {
+    ) -> Result<Option<Labelled>, String> {
         let Some(id) = self.version_labels else {
             return Ok(None);
         };
-        Ok(Some(
-            self.read_series(view, id, from, to)
-                .map_err(ctx("stored label versions"))?
-                .points
-                .iter()
-                .map(|p| p.ts.micros())
-                .collect(),
-        ))
+        let read = self
+            .read_series(view, id, from, to)
+            .map_err(ctx("stored label versions"))?;
+        Ok(Some(Labelled {
+            ticks: read.points.iter().map(|p| p.ts.micros()).collect(),
+            unread: corrupt_blocks(
+                view,
+                LABEL_GROUP.id,
+                "label.version",
+                &read.corrupt,
+                (from, to),
+            )?,
+        }))
     }
 
-    /// The inputs of the stored seconds of the analysed group in `[position, to)`, in tick order. A second of a
-    /// process block of the analysed group that does not decode, stored or moved to quarantine, gets no input (L3,
-    /// BC-977, item 513; [`undecodable_blocks`]): its process rows are unknown, and an input without them would read
-    /// as a second without processes. The replay steps over it as over a gap, and the stream records it
-    /// ([`NotRead`]; [`read`] passes them on to Explain); its stored samples still count for the sources Explain names
-    /// missing (`Mapper::note_flagged`, item 116).
+    /// The inputs of the stored seconds of the analysed group in `[position, to)`, in tick order. A second whose input
+    /// the store cannot give gets no input (L3, BC-977): an input from the part that reads would read as a second
+    /// without the rest. These are the seconds of a process block of the analysed group that does not decode, stored
+    /// or moved to quarantine (item 513, [`undecodable_blocks`]: their process rows are unknown); those of a stored
+    /// block of the analysed group in which the samples of a series whose values can change the labels do not decode
+    /// (item 528, [`InputStream::sample_blocks`]: that series would read as missing); and a second off the IDLE grid
+    /// without stored process rows whose stored `label.state`, or `label.confidence` while its state is IDLE, does not
+    /// decode (item 528: whether its rows were thinned is unknown, [`InputStream::thinned_seconds`]). The replay steps
+    /// over such a second as over a gap, and the stream records it ([`NotRead`]; [`read`] passes them on to Explain).
+    /// Its stored samples that decode still count for the sources Explain names missing (`Mapper::note_flagged`, item
+    /// 116), and those that do not leave their sources unknown there (`Mapper::note_unread`, item 528, BC-3421). A block
+    /// whose undecodable series feed no label is read without them (BC-3404), and one whose ticks row does not decode
+    /// has no second to read ([`UnplacedBlock`], BC-3453); the stream records both for Explain.
     pub fn next(&mut self, view: &StoreView, to: Timestamp) -> Result<Vec<SecondInput>, String> {
         let from = self.next;
         if to <= from {
@@ -588,6 +914,8 @@ impl InputStream {
         }
         // Values by tick of the analysed group.
         let mut fast: BTreeMap<i64, Values> = BTreeMap::new();
+        // Item 528: the rows of the analysed group's series that the reads could not decode.
+        let mut corrupt: Vec<(SeriesId, CorruptRow)> = Vec::new();
         for k in 0..self.reads.len() {
             let Some(&(id, group, period)) = self.reads.get(k) else {
                 break;
@@ -601,6 +929,9 @@ impl InputStream {
             let read = self
                 .read_series(view, id, start, to)
                 .map_err(ctx("series"))?;
+            if group == ANALYSED_GROUP {
+                corrupt.extend(read.corrupt.into_iter().map(|c| (id, c)));
+            }
             for p in read.points {
                 if group == ANALYSED_GROUP {
                     let second = fast.entry(p.ts.micros()).or_default();
@@ -619,12 +950,37 @@ impl InputStream {
             }
         }
         let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
-        let unread = undecodable_blocks(view, &procs.corrupt, from, to)?;
+        // The process blocks whose seconds get no input.
+        let procs_unread: Vec<Unknown> = undecodable_blocks(view, &procs.corrupt, from, to)?
+            .into_iter()
+            .map(|b| Unknown {
+                start: b.start,
+                end: b.end,
+                ticks: None,
+                cause: Cause::Processes(b.cause),
+            })
+            .collect();
+        let samples_unread = self.sample_blocks(view, corrupt)?;
         let rows = analysed_seconds(view, &procs)?;
         let thinned = self.thinned_seconds(view, from, to)?;
-        let (references, references_since) = match &self.references {
+        let references = match &self.references {
             Some(entries) => stored_references(view, entries, from, to)?,
-            None => (HashMap::new(), None),
+            None => StoredReferences::default(),
+        };
+        for b in &references.unread {
+            if !self.references_unread.iter().any(|r| r.start == b.start) {
+                self.references_unread.push(b.clone());
+            }
+        }
+        // BC-3453: the analysed group's series, whose readings a block that cannot be placed leaves unknown.
+        let analysed: Vec<SeriesId> = if self.unplaced.is_empty() {
+            Vec::new()
+        } else {
+            self.reads
+                .iter()
+                .filter(|(_, g, _)| *g == ANALYSED_GROUP)
+                .map(|(id, _, _)| *id)
+                .collect()
         };
         // Replay the mapper in tick order, the slow frames first up to each second.
         let mut inputs = Vec::with_capacity(fast.len());
@@ -640,25 +996,44 @@ impl InputStream {
                 self.mapper
                     .slow_flagged(Timestamp::from_micros(st), period, &values);
             }
-            if let Some(block) = unread
-                .iter()
-                .find(|b| t >= b.start.micros() && t < b.end.micros())
+            let at = Timestamp::from_micros(t);
+            // Item 528 (BC-3421): the stored readings that do not decode leave their sources unknown, so that "no
+            // usable reading in the last 300 s" rests on no reading the store holds: those of a block that cannot be
+            // placed, up to its last second (noted once, at the first second after it), and those of this second.
+            while let Some(u) = self.unplaced.get(self.unplaced_noted)
+                && u.end.micros() <= t
             {
-                // Item 116 (116-correctness-3): the second's readings are stored and decode; they count for Explain's
+                let last = Timestamp::from_micros(u.end.micros().saturating_sub(1_000_000));
+                self.mapper.note_unread(last, &analysed);
+                self.unplaced_noted += 1;
+            }
+            let block = samples_unread.iter().find(|b| b.holds(t));
+            if let Some(b) = block {
+                self.mapper.note_unread(at, &b.series);
+            }
+            let no_rows = !rows.contains_key(&t);
+            let left_out = procs_unread
+                .iter()
+                .find(|b| b.holds(t))
+                .map(|b| (b.start, &b.cause))
+                .or_else(|| block.and_then(|b| Some((b.start, b.cause.as_ref()?))))
+                // Item 528: whether the rows of a second the store may have thinned were thinned.
+                .or_else(|| {
+                    (no_rows && off_grid(t))
+                        .then(|| thinned.unknown(t))
+                        .flatten()
+                        .map(|b| (b.start, &b.cause))
+                });
+            if let Some((start, cause)) = left_out {
+                // Item 116 (116-correctness-3): the second's readings that are stored and decode count for Explain's
                 // missing sources, which say "no usable reading in the last 300 s" of the stored data.
-                self.mapper
-                    .note_flagged(Timestamp::from_micros(t), &samples);
-                self.leave_out(block, Timestamp::from_micros(t));
+                self.mapper.note_flagged(at, &samples);
+                self.leave_out(start, cause, at);
                 continue;
             }
-            let mut input = self
-                .mapper
-                .map_flagged(Timestamp::from_micros(t), &samples)
-                .with(rows.get(&t));
-            input.processes_thinned = !rows.contains_key(&t) && thinned.contains(&t);
-            input.cpu.stored_reference_mhz = references_since
-                .filter(|since| t >= *since)
-                .map(|_| references.get(&t).copied());
+            let mut input = self.mapper.map_flagged(at, &samples).with(rows.get(&t));
+            input.processes_thinned = no_rows && thinned.ticks.contains(&t);
+            input.cpu.stored_reference_mhz = references.at(t);
             inputs.push(input);
         }
         self.next = to;
@@ -666,20 +1041,108 @@ impl InputStream {
         Ok(inputs)
     }
 
-    /// Records the second `t` of the process block `block`, whose rows are unknown, as left out. Seconds come in time
-    /// order and the blocks of one group do not overlap, so a block's seconds extend the last entry.
-    fn leave_out(&mut self, block: &UnreadBlock, t: Timestamp) {
+    /// Item 528 (BC-977): the stored blocks of the analysed group in which the reads of a slice could not decode the
+    /// samples of series the mapper reads (`corrupt`: each series and the rows its read could not decode, in catalogue
+    /// order).
+    ///
+    /// - A chunk row makes its series' samples unknown over its block ([`SampleBlock`], one per block start, in time
+    ///   order). The first series whose values can change the labels (`Layout::feeds_labels`) names the cause that
+    ///   leaves the block's seconds out, the others are counted. A block whose series feed no label is read without
+    ///   them (BC-3404: leaving its seconds out lost the labels the other series decide), each such series recorded
+    ///   once per block for Explain ([`InputStream::series_unread`]).
+    /// - A ticks row, which every series of its block reports, places none of its samples: the block is recorded once
+    ///   ([`UnplacedBlock`], BC-3453).
+    ///
+    /// The catalogue is read only when a row does not decode.
+    fn sample_blocks(
+        &mut self,
+        view: &StoreView,
+        corrupt: Vec<(SeriesId, CorruptRow)>,
+    ) -> Result<Vec<SampleBlock>, String> {
+        let mut out = Vec::new();
+        if corrupt.is_empty() {
+            return Ok(out);
+        }
+        let entries = view.series().map_err(ctx("catalogue"))?;
+        let metric = |id: SeriesId| {
+            entries
+                .iter()
+                .find(|e| e.id == id)
+                .map_or_else(|| format!("series {}", id.0), |e| e.metric.clone())
+        };
+        // The chunk rows by block start, each block's in catalogue order.
+        let mut chunks: BTreeMap<i64, Vec<(SeriesId, CorruptRow)>> = BTreeMap::new();
+        for (id, c) in corrupt {
+            if c.origin != Origin::RawTicks {
+                chunks.entry(c.ts.micros()).or_default().push((id, c));
+            } else if !self.unplaced.iter().any(|u| u.start == c.ts) {
+                self.unplaced.push(UnplacedBlock {
+                    start: c.ts,
+                    end: view
+                        .block_end(ANALYSED_GROUP, c.ts)
+                        .map_err(ctx("block end"))?,
+                    reason: c.reason,
+                });
+            }
+        }
+        for rows in chunks.into_values() {
+            let Some((_, first)) = rows.first() else {
+                continue;
+            };
+            let start = first.ts;
+            let end = view
+                .block_end(ANALYSED_GROUP, start)
+                .map_err(ctx("block end"))?;
+            let cause = rows
+                .iter()
+                .find(|(id, _)| self.layout.feeds_labels(*id))
+                .map(|(id, c)| Cause::Samples {
+                    metric: metric(*id),
+                    reason: c.reason.clone(),
+                    more: rows.len().saturating_sub(1),
+                });
+            if cause.is_none() {
+                for (id, c) in &rows {
+                    let metric = metric(*id);
+                    if !self
+                        .series_unread
+                        .iter()
+                        .any(|b| b.start == start && b.metric == metric)
+                    {
+                        self.series_unread.push(CorruptBlock {
+                            start,
+                            end,
+                            metric,
+                            reason: c.reason.clone(),
+                            ticks: None,
+                        });
+                    }
+                }
+            }
+            out.push(SampleBlock {
+                start,
+                end,
+                series: rows.iter().map(|(id, _)| *id).collect(),
+                cause,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Records the second `t` of the block that starts at `block`, whose input is unknown for `cause`, as left out.
+    /// Seconds come in time order, so a second of the same block and cause as the last entry extends it.
+    fn leave_out(&mut self, block: Timestamp, cause: &Cause, t: Timestamp) {
         if let Some(ticks) = &mut self.left_out {
             ticks.insert(t.micros());
         }
         match self.not_read.last_mut() {
-            Some(n) if n.block == block.start => {
+            Some(n) if n.block == block && n.cause == *cause => {
                 n.last = t;
                 n.seconds = n.seconds.saturating_add(1);
             }
             _ => self.not_read.push(NotRead {
-                block: block.start,
-                cause: block.cause.clone(),
+                block,
+                cause: cause.clone(),
                 first: t,
                 last: t,
                 seconds: 1,
@@ -690,37 +1153,57 @@ impl InputStream {
     /// The ticks (µs) of `[from, to)` off the IDLE process grid whose stored label is IDLE with a confidence above 0:
     /// the online gate judged them IDLE and the store thinned their process rows (`SecondInput::processes_thinned`,
     /// RND-SR-01). A stall second has no stored label, and one an older build stored as IDLE at confidence 0 (before
-    /// LV-03) is no such second.
+    /// LV-03) is no such second. Item 528 (BC-977): with the blocks of the two label series that do not decode, where
+    /// it is unknown whether a second was thinned ([`Thinned::unknown`]), never taken as a second whose rows were not.
     fn thinned_seconds(
         &mut self,
         view: &StoreView,
         from: Timestamp,
         to: Timestamp,
-    ) -> Result<HashSet<i64>, String> {
+    ) -> Result<Thinned, String> {
         let (Some(state), Some(confidence)) = self.idle_labels else {
-            return Ok(HashSet::new());
+            return Ok(Thinned::default());
         };
         let idle = f64::from(perfy_analyze::label::State::Idle.code());
-        let off_grid = |t: i64| t.rem_euclid(perfy_analyze::pipeline::PROCESS_IDLE_GRID_US) != 0;
-        let idle_ticks: HashSet<i64> = self
+        let states = self
             .read_series(view, state, from, to)
-            .map_err(ctx("stored label states"))?
+            .map_err(ctx("stored label states"))?;
+        let mut out = Thinned {
+            state: thinning(corrupt_blocks(
+                view,
+                LABEL_GROUP.id,
+                "label.state",
+                &states.corrupt,
+                (from, to),
+            )?),
+            idle: states
+                .points
+                .into_iter()
+                .filter(|p| p.usable() == Some(idle) && off_grid(p.ts.micros()))
+                .map(|p| p.ts.micros())
+                .collect(),
+            ..Thinned::default()
+        };
+        if out.idle.is_empty() {
+            return Ok(out);
+        }
+        let confidences = self
+            .read_series(view, confidence, from, to)
+            .map_err(ctx("stored label confidences"))?;
+        out.confidence = thinning(corrupt_blocks(
+            view,
+            LABEL_GROUP.id,
+            "label.confidence",
+            &confidences.corrupt,
+            (from, to),
+        )?);
+        out.ticks = confidences
             .points
             .into_iter()
-            .filter(|p| p.usable() == Some(idle) && off_grid(p.ts.micros()))
+            .filter(|p| p.usable().is_some_and(|c| c > 0.0) && out.idle.contains(&p.ts.micros()))
             .map(|p| p.ts.micros())
             .collect();
-        if idle_ticks.is_empty() {
-            return Ok(idle_ticks);
-        }
-        Ok(self
-            .read_series(view, confidence, from, to)
-            .map_err(ctx("stored label confidences"))?
-            .points
-            .into_iter()
-            .filter(|p| p.usable().is_some_and(|c| c > 0.0) && idle_ticks.contains(&p.ts.micros()))
-            .map(|p| p.ts.micros())
-            .collect())
+        Ok(out)
     }
 }
 
@@ -740,6 +1223,9 @@ pub fn read(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Stored, 
         not_read: stream.not_read,
         left_out: stream.left_out.unwrap_or_default(),
         facts_left_out: facts.left_out,
+        references_unread: stream.references_unread,
+        series_unread: stream.series_unread,
+        unplaced: stream.unplaced,
     })
 }
 
@@ -750,14 +1236,20 @@ impl Stored {
         self
     }
 
-    /// The block whose rows are unknown that left the stored second `at` out of `inputs` (L3, BC-977, item 513);
-    /// `None` for a second that was read, and for one that is not stored, also between two left-out seconds
-    /// (513-correctness-2: a gap there is no data, not data that was not read).
+    /// The run of seconds whose input is unknown that left the stored second `at` out of `inputs` (L3, BC-977, items
+    /// 513 and 528); `None` for a second that was read, and for one that is not stored, also between two left-out
+    /// seconds (513-correctness-2: a gap there is no data, not data that was not read).
     pub fn not_read_at(&self, at: Timestamp) -> Option<&NotRead> {
         if !self.left_out.contains(&at.micros()) {
             return None;
         }
         self.not_read.iter().find(|n| n.first <= at && at <= n.last)
+    }
+
+    /// The block of the analysed group whose ticks row does not decode and whose span holds `at` (item 528, BC-3453):
+    /// whether the store holds the second is unknown, so it is not read, never without stored data.
+    pub fn unplaced_at(&self, at: Timestamp) -> Option<&UnplacedBlock> {
+        self.unplaced.iter().find(|u| u.holds(at))
     }
 
     fn engine(&self) -> LabelEngine {
@@ -798,7 +1290,8 @@ impl Stored {
     /// The Explain trace of the second `at`: the seconds before it warm the classifier up, and the two after it
     /// (when the input has them) complete its S̃, as online. The stored seconds are stepped by the relabel's rule
     /// (`label_feed`, analytics.md §11.3): a second the online queue dropped is a gap, a crash's tail is
-    /// look-ahead; `at` itself is stepped whether or not it has a stored label.
+    /// look-ahead; `at` itself is stepped whether or not it has a stored label, and so is a second whose stored label
+    /// version does not decode (item 528, [`Labelled::steps`]).
     pub fn explain(&self, at: Timestamp) -> Option<Explanation> {
         if !self.inputs.iter().any(|i| i.t == at) {
             return None;
@@ -811,10 +1304,7 @@ impl Stored {
         for i in &self.inputs {
             let labelled = i.t == at
                 || !perfy_analyze::pipeline::judged(i)
-                || self
-                    .labelled
-                    .as_ref()
-                    .is_none_or(|s| s.contains(&i.t.micros()));
+                || self.labelled.as_ref().is_none_or(|s| s.steps(i.t));
             feed.take(i.clone(), labelled, &mut fed);
             if let Some(e) = explain_fed(&mut engine, &mut fed, at, &mut warm, &mut out) {
                 return Some(e);
