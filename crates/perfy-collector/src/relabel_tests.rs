@@ -1034,6 +1034,7 @@ fn a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read() {
                         &ClassifierConfig::default(),
                         &mut host,
                         kept,
+                        OLD_CHUNKS_READ,
                     )
                     .expect("plan");
                     format!("{planned:?}")
@@ -1119,6 +1120,185 @@ fn the_kept_blocks_and_the_facts_past_the_replay_are_dropped_before_the_patching
         (5, 5, true, true),
         "{stats:?}, {kept_bytes} bytes kept, paced {paced_before} then {}",
         host.paced
+    );
+}
+
+/// Item 574 (BC-3496): a plan that reads the block's old label chunks in one view per chunk, or all in one view as
+/// before the item, gives the rewrite and the counts of the plan that reads them in views of [`OLD_CHUNKS_READ`]
+/// bytes, over two 4 h blocks and over a day compacted into one block.
+#[test]
+fn a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_them_in_one() {
+    for daily in [false, true] {
+        let dir = TestDir::new("relabel-old-chunks");
+        let db = f10d_live(&dir, daily);
+        age(&db);
+        let mut w = writer(&db);
+        let starts = pending_starts(&db);
+        assert_eq!(starts.len(), if daily { 1 } else { 2 }, "{starts:?}");
+        for start in starts {
+            let plans: Vec<String> = [OLD_CHUNKS_READ, 0, usize::MAX]
+                .into_iter()
+                .map(|old_read| {
+                    let mut host = TestHost::new(&mut w);
+                    let planned = plan_block_with(
+                        &db,
+                        start,
+                        NOW,
+                        &ClassifierConfig::default(),
+                        &mut host,
+                        Some(KEPT_BLOCKS),
+                        old_read,
+                    )
+                    .expect("plan");
+                    format!("{planned:?}")
+                })
+                .collect();
+            assert!(plans[0].starts_with("Rewrite"), "{}", plans[0]);
+            assert_eq!(
+                (&plans[1], &plans[2]),
+                (&plans[0], &plans[0]),
+                "daily {daily}, block {start:?}"
+            );
+        }
+    }
+}
+
+/// The label series of the aged store at `db` and its label block at `start`, read before any of its rows is damaged.
+fn label_block_of(db: &Path, start: Timestamp) -> (LabelSeries, store::LabelBlock) {
+    let view = sealed(db).expect("view");
+    let labels = view
+        .label_series()
+        .expect("label series")
+        .expect("registered");
+    let block = view
+        .label_block(&labels, start)
+        .expect("label block")
+        .expect("the block");
+    (labels, block)
+}
+
+/// Sets the chunks of `series` in the label block at `start` to `bytes` zero bytes each, as a damaged or tampered
+/// store holds them; returns how many rows changed.
+fn set_label_chunks(db: &Path, start: Timestamp, series: &[SeriesId], bytes: usize) -> usize {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let bytes = i64::try_from(bytes).expect("size");
+    series
+        .iter()
+        .map(|id| {
+            conn.execute(
+                "UPDATE raw_chunk SET data = zeroblob(?1) WHERE series = ?2 AND block_start = ?3",
+                (bytes, i64::from(id.0), start.micros()),
+            )
+            .expect("damage")
+        })
+        .sum()
+}
+
+/// Item 574 (BC-3496): in a damaged or tampered store whose 00:00 block holds four label chunks at their size cap
+/// (`chunk::MAX_BLOB`), the `label.version` chunk among them, the read of the block's old chunks holds at most
+/// [`OLD_CHUNKS_HELD`] bytes at once, and gives every label series' chunk in order and the version chunk to keep. Read
+/// in one view, as before the item, the same store holds more than the bound. Four capped chunks are enough to exceed
+/// it; capping all 29 chunks of the block would write about 310 MB to the test's store for the same check.
+#[test]
+fn the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound() {
+    let cap = perfy_store::chunk::MAX_BLOB;
+    let dir = TestDir::new("relabel-old-chunks-capped");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let start = at(0);
+    let (labels, block) = label_block_of(&db, start);
+    let ids: Vec<SeriesId> = labels
+        .series
+        .iter()
+        .map(|(id, _)| *id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut capped: Vec<SeriesId> = ids
+        .iter()
+        .copied()
+        .filter(|id| *id != labels.version)
+        .take(3)
+        .collect();
+    capped.push(labels.version);
+    assert_eq!(set_label_chunks(&db, start, &capped, cap), 4);
+    let read = |budget: usize| {
+        held::reset();
+        let mut given = Vec::new();
+        let read = each_old_chunk(&db, &labels, &block, &ids, budget, |id, old| {
+            given.push((id, old.map_or(0, <[u8]>::len)));
+            Ok(true)
+        })
+        .expect("read");
+        let OldChunks::Read(version) = read else {
+            panic!("{read:?}");
+        };
+        (held::peak(), given, version.map_or(0, |v| v.len()))
+    };
+    let (peak, given, version) = read(OLD_CHUNKS_READ);
+    let (one_view, ..) = read(usize::MAX);
+    let order: Vec<SeriesId> = given.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        (
+            peak <= OLD_CHUNKS_HELD,
+            one_view > OLD_CHUNKS_HELD,
+            order == ids,
+            given.iter().filter(|(_, len)| *len == cap).count(),
+            version,
+        ),
+        (true, true, true, 4, cap),
+        "peak {peak}, in one view {one_view}, bound {OLD_CHUNKS_HELD}"
+    );
+}
+
+/// Item 574 (item 518): a label chunk longer than its size cap, the last chunk of the block in read order (the
+/// label series with the highest id that has one, other than the version and the state), is refused unread as a
+/// row of the block that does not decode, the same way when the plan reads it in a view of its own after patching
+/// the others as when it reads every chunk in one view.
+#[test]
+fn a_label_chunk_over_its_cap_read_in_a_later_view_is_refused_as_before() {
+    let dir = TestDir::new("relabel-old-chunk-over");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let start = at(0);
+    let (labels, _) = label_block_of(&db, start);
+    let view = sealed(&db).expect("view");
+    let last = labels
+        .series
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != labels.version && *id != labels.state)
+        .filter(|id| view.label_chunk(*id, start).expect("chunk").is_some())
+        .max()
+        .expect("a label series with a chunk in the block");
+    drop(view);
+    assert_eq!(
+        set_label_chunks(&db, start, &[last], perfy_store::chunk::MAX_BLOB + 1),
+        1
+    );
+    let mut w = writer(&db);
+    let errors: Vec<String> = [0, usize::MAX]
+        .into_iter()
+        .map(|old_read| {
+            let mut host = TestHost::new(&mut w);
+            match plan_block_with(
+                &db,
+                start,
+                NOW,
+                &ClassifierConfig::default(),
+                &mut host,
+                Some(KEPT_BLOCKS),
+                old_read,
+            ) {
+                Err(PlanError::Block(e)) => e,
+                other => format!("not a block error: {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        (errors[0].starts_with("label chunk: "), &errors[1]),
+        (true, &errors[0]),
+        "{errors:?}"
     );
 }
 

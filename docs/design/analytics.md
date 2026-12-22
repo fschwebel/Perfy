@@ -811,9 +811,12 @@ before it runs as a service (AGENTS.md §6).
   newest first, one transaction each. The recent weeks, which Advice weights most, are right first.
 - **Replay.** The label engine of the offline recompute (§12, `recompute.rs`) over the stored inputs, streamed in
   slices of 30 min with one short read view per slice (an open read transaction would keep the WAL from being
-  checkpointed); no view is open while the relabel paces or pauses: the block's old chunks are read at once and the
-  view is dropped before they are patched (N3R-F02). The plan keeps the decoded sealed blocks of each series' last
-  read from one slice to the next (item 260, P-F20; `perfy_store::kept_blocks`, at most `relabel::KEPT_BLOCKS`,
+  checkpointed); no view is open while the relabel paces or pauses: the block's old chunks are read in batches of
+  about `relabel::OLD_CHUNKS_READ` (4 MiB), each in its own view that first finds the block's ticks row unchanged,
+  and each view is dropped before its chunks are patched (N3R-F02, N3R-F01; item 574: the chunks of an ordinary
+  block take one view, and the plan holds at most `relabel::OLD_CHUNKS_HELD`, 25 608 248 bytes, of old chunks at
+  once, where reading every chunk in one view held up to about 278 MB with 26 label series at their caps). The plan
+  keeps the decoded sealed blocks of each series' last read from one slice to the next (item 260, P-F20; `perfy_store::kept_blocks`, at most `relabel::KEPT_BLOCKS`,
   32 MiB, dropped at the replay's end and freed by an Advice evaluation that takes the read turn, item 563): a slice whose rows hold the same bytes as a kept block uses it instead of decoding
   the 4 h block or the day chunk again, so a block is decoded once per plan, not once per slice. The rows are still
   fetched in each slice's own view, and decoding is a function of their bytes, so the plan is the same (test
@@ -1534,6 +1537,19 @@ Verification:
   of an ordinary store and the rewrite waiting for its commit stay allocated; heap memory freed and allocated again
   at each evaluation may stay committed), open (TM-93, N3R-F20). With the facts of a store written to their caps
   (write access to `data\`, TM-91), their 51.7 MiB add to an evaluation during the replay (estimated, not measured).
+- RELABEL old label chunks (item 574, BC-3496, 2026-12-23): the patching of a block read every old label chunk in one
+  view (N3R-F02), so at the chunk cap (`chunk::MAX_BLOB`, 10 706 972 bytes, a damaged or tampered store) a plan
+  held up to that much per label series at once, about 278 MB with 26 series (computed). It now reads them in
+  batches of about `relabel::OLD_CHUNKS_READ` (4 MiB, the batch's slots counted), each in its own view, and holds
+  at most `relabel::OLD_CHUNKS_HELD` (25 608 248 bytes: a batch, its last chunk and the `label.version` chunk the
+  rewrite keeps). Counted bytes, test profile (`relabel::tests::the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound`,
+  four of a block's 29 chunks at the cap): 10 708 697 bytes held at most, against 42 830 043 for the same block
+  read in one view. The label chunks of the F10d test store's 4 h blocks take 1.5 to 1.8 KB, so an ordinary
+  block is still read in one view; the plan is the same with one view per chunk, one view in all, or the default
+  (`a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_them_in_one`, 4 h blocks and a
+  compacted day), and a chunk over its cap read in a later view is refused as before
+  (`a_label_chunk_over_its_cap_read_in_a_later_view_is_refused_as_before`). The decoded samples of the chunk being
+  patched and the rewrite's new chunks, built from the block's ticks, are not counted in that bound.
 - Explain beside an Advice evaluation and two callers' Explains (item 572, 2026-12-22): release console hosts of the
   commit before the item and of the item, on copies of the 7-day live store of `slow_relabel_measure_store` (no
   relabel work) with 1 001 inventory snapshots at the caps of `MachineFacts::from_items` added in the 300 s before

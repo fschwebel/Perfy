@@ -46,6 +46,23 @@ pub const SLICE: i64 = 1800 * SECOND_US;
 /// budget is decoded at each read, as before, so the budget bounds the memory and not the result. The blocks are freed
 /// when an Advice evaluation takes the read turn during the replay ([`Host::pace_keeping`]) and at its end (item 563).
 pub const KEPT_BLOCKS: usize = 32 << 20;
+/// The bytes of old label chunks one read view gathers before the plan drops it and patches them (item 574, BC-3496):
+/// a view reads the chunks of the next label series, the slots of the batch counted, until they reach this many bytes.
+/// The label chunks of a 4 h block of the F10d test store take 1.5 to 1.8 KB (29 and 28 chunks), so a view reads
+/// them all, as before the item; chunks grown towards their size cap in a damaged or tampered store are read in
+/// several views, with the same plan.
+pub const OLD_CHUNKS_READ: usize = 4 << 20;
+/// The most bytes of old label chunks a plan holds at once (item 574, BC-3496): a batch below [`OLD_CHUNKS_READ`]
+/// before its last chunk, that chunk, and the `label.version` chunk the rewrite keeps (N3R-F04), each at most
+/// `chunk::MAX_BLOB` (10 706 972 bytes): 25 608 248 bytes, with fewer than 131 072 label series (32 bytes of slot each,
+/// counted in the batch). Read in one view, as before the item, a block's chunks held up to the cap of each label
+/// series at once: about 278 MB for 26 series.
+pub const OLD_CHUNKS_HELD: usize = OLD_CHUNKS_READ + 2 * perfy_store::chunk::MAX_BLOB;
+// The figures stated above.
+const _: () = assert!(
+    OLD_CHUNKS_HELD == 25_608_248
+        && OLD_CHUNKS_READ / std::mem::size_of::<(SeriesId, Option<Vec<u8>>)>() == 131_072
+);
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;
 /// The period of the label group: a run of relabelled seconds ends where the next stored label comes later
@@ -427,11 +444,20 @@ pub fn plan_block(
     cfg: &ClassifierConfig,
     host: &mut dyn Host,
 ) -> Result<Planned, PlanError> {
-    plan_block_with(db, start, version, cfg, host, Some(KEPT_BLOCKS))
+    plan_block_with(
+        db,
+        start,
+        version,
+        cfg,
+        host,
+        Some(KEPT_BLOCKS),
+        OLD_CHUNKS_READ,
+    )
 }
 
 /// [`plan_block`], keeping at most `kept` bytes of decoded blocks from one slice to the next (`None`: each read
-/// decodes its blocks; the plan is the same).
+/// decodes its blocks; the plan is the same), and reading the block's old label chunks in views of about `old_read`
+/// bytes ([`each_old_chunk`]; the plan is the same).
 pub(crate) fn plan_block_with(
     db: &Path,
     start: Timestamp,
@@ -439,6 +465,7 @@ pub(crate) fn plan_block_with(
     cfg: &ClassifierConfig,
     host: &mut dyn Host,
     kept: Option<usize>,
+    old_read: usize,
 ) -> Result<Planned, PlanError> {
     let view = sealed(db)?;
     let Some(labels) = view.label_series().map_err(ctx("label series"))? else {
@@ -624,37 +651,35 @@ pub(crate) fn plan_block_with(
     let replace_rows_in = store::runs_of(&block.ticks, &r.relabelled, LABEL_PERIOD_US);
     // The block's new chunks, from a view in which the block is still the one planned: a block compacted or
     // deleted meanwhile is listed again, its new chunks are never read as its old ones (N3R-F01).
-    // The old chunks are read at once and the view is dropped before any pacing: a read snapshot held across a
-    // budget sleep or a pause would keep the WAL from being checkpointed (N3R-F02).
-    let old_chunks = {
-        let view = sealed(db)?;
-        match view.ticks_row(labels.group, a).map_err(ctx("ticks row"))? {
-            Some((ticks, _)) if ticks == block.ticks_blob => {}
-            _ => return Ok(Planned::Changed),
-        }
-        let mut old = Vec::with_capacity(r.columns.len());
-        for id in r.columns.keys() {
-            // A chunk longer than its size cap is a row of the block that does not decode (item 518).
-            old.push(view.label_chunk(*id, a).map_err(row_error("label chunk"))?);
-        }
-        old
-    };
+    // The old chunks are read in batches of at most `old_read` bytes, each in its own view, and each view is dropped
+    // before any pacing: a read snapshot held across a budget sleep or a pause would keep the WAL from being
+    // checkpointed (N3R-F02).
+    let ids: Vec<SeriesId> = r.columns.keys().copied().collect();
     let mut chunks = Vec::new();
-    for ((id, column), old) in r.columns.iter().zip(&old_chunks) {
+    let read = each_old_chunk(db, &labels, &block, &ids, old_read, |id, old| {
         if !host.pace() {
-            return Ok(Planned::Stopped);
+            return Ok(false);
         }
-        match store::patch_chunk(*id, old.as_deref(), &r.relabelled, column.iter())
+        let Some(column) = r.columns.get(&id) else {
+            return Ok(true);
+        };
+        match store::patch_chunk(id, old, &r.relabelled, column.iter())
             .map_err(|e| PlanError::Block(format!("label chunk: {e}")))?
         {
             Patch::Unchanged => {}
             Patch::Replace(chunk, span) => {
                 let span =
                     span.and_then(|(f, l)| Some((*block.ticks.get(f)?, *block.ticks.get(l)?)));
-                chunks.push((*id, chunk, span));
+                chunks.push((id, chunk, span));
             }
         }
-    }
+        Ok(true)
+    })?;
+    let version_read = match read {
+        OldChunks::Read(version_read) => version_read,
+        OldChunks::Changed => return Ok(Planned::Changed),
+        OldChunks::Stopped => return Ok(Planned::Stopped),
+    };
     let mut rewrite = Rewrite::new(labels.group, a, block.ticks_blob.clone(), version);
     rewrite.chunks = chunks;
     rewrite.episodes = episodes;
@@ -662,14 +687,104 @@ pub(crate) fn plan_block_with(
     rewrite.kept_for = (stats.kept > 0).then_some(version);
     rewrite.replace_rows_in = replace_rows_in;
     // The labels the plan read (N3R-F04): a second application of this rewrite finds them changed.
-    let version_read = r
-        .columns
-        .keys()
-        .zip(&old_chunks)
-        .find(|(id, _)| **id == labels.version)
-        .and_then(|(_, blob)| blob.clone());
     rewrite.labels_read = Some((labels.version, version_read.into()));
     Ok(Planned::Rewrite(Box::new(rewrite), stats))
+}
+
+/// How the read of a block's old label chunks ended ([`each_old_chunk`]).
+#[derive(Debug)]
+pub(crate) enum OldChunks {
+    /// Every chunk was given; the `label.version` chunk, kept for the rewrite (`None`: no chunk stored).
+    Read(Option<Vec<u8>>),
+    /// The block's ticks row is no longer the one planned (compaction, retention; N3R-F01).
+    Changed,
+    /// The consumer stopped.
+    Stopped,
+}
+
+/// Gives `each` the old chunk of every label series of `ids`, in their order, in the label `block` (`None`: no chunk
+/// stored); `each` returns false to stop. Item 574 (BC-3496): the chunks are read in batches, each in its own sealed
+/// view that first finds the block's ticks row unchanged (N3R-F01); a batch ends once its chunks and slots reach
+/// `read` bytes, and its view is dropped before `each` gets its chunks, so that no view is open while `each` paces
+/// (N3R-F02). The plan holds at most [`OLD_CHUNKS_HELD`] bytes of old chunks at once with [`OLD_CHUNKS_READ`].
+pub(crate) fn each_old_chunk(
+    db: &Path,
+    labels: &LabelSeries,
+    block: &store::LabelBlock,
+    ids: &[SeriesId],
+    read: usize,
+    mut each: impl FnMut(SeriesId, Option<&[u8]>) -> Result<bool, PlanError>,
+) -> Result<OldChunks, PlanError> {
+    let mut batch: Vec<(SeriesId, Option<Vec<u8>>)> = Vec::with_capacity(ids.len());
+    let slots = batch
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(SeriesId, Option<Vec<u8>>)>());
+    let mut version: Option<Vec<u8>> = None;
+    let mut next = 0usize;
+    while next < ids.len() {
+        {
+            let view = sealed(db)?;
+            match view
+                .ticks_row(labels.group, block.start)
+                .map_err(ctx("ticks row"))?
+            {
+                Some((ticks, _)) if ticks == block.ticks_blob => {}
+                _ => return Ok(OldChunks::Changed),
+            }
+            let mut bytes = slots;
+            while let Some(id) = ids.get(next) {
+                if !batch.is_empty() && bytes >= read {
+                    break;
+                }
+                // A chunk longer than its size cap is a row of the block that does not decode (item 518).
+                let old = view
+                    .label_chunk(*id, block.start)
+                    .map_err(row_error("label chunk"))?;
+                bytes = bytes.saturating_add(old.as_ref().map_or(0, Vec::capacity));
+                held::note(bytes.saturating_add(version.as_ref().map_or(0, Vec::capacity)));
+                batch.push((*id, old));
+                next += 1;
+            }
+        }
+        for (id, old) in batch.drain(..) {
+            if !each(id, old.as_deref())? {
+                return Ok(OldChunks::Stopped);
+            }
+            if id == labels.version {
+                version = old;
+            }
+        }
+    }
+    Ok(OldChunks::Read(version))
+}
+
+/// The bytes of old label chunks [`each_old_chunk`] holds (item 574): counted on the thread in a test build, with
+/// their peak since [`held::reset`]; nothing in a shipped build.
+pub(crate) mod held {
+    #[cfg(test)]
+    thread_local! {
+        static PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Records that `bytes` are held now.
+    pub(crate) fn note(bytes: usize) {
+        #[cfg(test)]
+        PEAK.with(|p| p.set(p.get().max(bytes)));
+        #[cfg(not(test))]
+        let _ = bytes;
+    }
+
+    /// Forgets the peak.
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        PEAK.with(|p| p.set(0));
+    }
+
+    /// The most bytes held at once since [`reset`].
+    #[cfg(test)]
+    pub(crate) fn peak() -> usize {
+        PEAK.with(std::cell::Cell::get)
+    }
 }
 
 /// The line of Advice's Inputs paragraph (analytics.md §11.3) while seconds of an older version remain in
