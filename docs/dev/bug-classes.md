@@ -13873,6 +13873,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `ui::lanes::drawn_tests::the_kept_tessellation_follows_each_of_its_inputs`: the size case changed the clip rect with
     it, so a key without the rect passed every test. The key was complete, so nothing shipped wrong. A case now moves
     the plot under the same clip rect, and fails through the debug comparison when the rect is left out of the key.
+  - 2026-12-22 (item 536, 3a6da888): the places of Now's cards (item 509's) were still off after a change of shape,
+    because they were taken from the first pass that laid every card out, whose grids egui sizes from their previous
+    pass: over the live span the board card stayed 4 points short (fixed: cards placed only from two passes in a row at
+    the same shape, `now::CardsLaidOut::settled`; BC-3516).
 
 ### BC-2977 A kept answer refused while the back-off of its refresh runs
 
@@ -15603,8 +15607,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     Windows did not create included (glutin-winit's `DisplayBuilder` creates it first on WGL; eframe reports it as
     `NoGlutinConfigs`), and a winit error (fixed: `ui::start::label` by eframe's variant, `NoGlutinConfigs` told apart
     by its winit source; `a_renderer_whose_window_did_not_start_blames_no_graphics`,
-    `each_kind_of_error_names_the_part_that_failed`). Left: while the window runs, every failure gets the driver advice
-    (decision D2 of next step 266).
+    `each_kind_of_error_names_the_part_that_failed`). Left then: while the window ran, every failure got the driver
+    advice (decision D2 of next step 266; fixed by item 266, 46bbaf40: `ui::start::again` gives the driver advice only
+    after an OpenGL error or a panic in the graphics crates, BC-3511).
 
 ### BC-3073 A live value shown from its latest sample without its age
 
@@ -17778,14 +17783,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: the default only for a source that does not serve the value (`Unsupported`); otherwise "not
   known" with why.
 - **Regression test**: `perfy` `ui_pages_other` (a recorded trace, which serves no settings, keeps the default),
-  `ui_recording` (an older service keeps the default).
+  `ui_recording` (an older service keeps the default); item 556:
+  `ui::pages::timeline::tests::the_expired_sentence_names_no_default_while_the_settings_are_unknown`, `ui_timeline`
+  `the_expired_sentence_names_the_days_only_from_known_settings_in_both_themes` (both fail without the fix).
 - **Instances**:
   - 2026-12-06 (item 447): About's Retention row (fixed).
-  - Open (next step 556; item 527's class search, 2026-12-21): the expired sentence of Bottlenecks'
-    Explain panel (`timeline::raw_expired_text` of `raw_days`) names the default 30 days while the settings of the
-    connection are unknown or their request failed, whatever the history size; display only, drawn in each frame
-    (Explain's cutoff takes the default only from a service without settings since 2e187685,
-    `timeline::explain_cutoff`).
+  - 2026-12-22 (item 556, de844960; found by item 527's class search, 2026-12-21): the expired sentence of Bottlenecks'
+    Explain panel (`timeline::raw_expired_text` of `raw_days`) named the default 30 days while the settings of the
+    connection were unknown or their request had failed, whatever the history size; display only, drawn in each frame
+    (fixed: `timeline::raw_expired_sentence` names the days only from known settings or from an `Unsupported` service,
+    and otherwise draws the sentence of "Keep everything"; BC-3522). Explain's cutoff takes the default only from a
+    service without settings since 2e187685 (`timeline::explain_cutoff`).
 
 ### BC-3253 A byte index stepped by one after a character search
 
@@ -18987,9 +18995,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `relabel_worker::tests::only_the_first_blocks_of_a_pass_replayed_without_an_inventory_snapshot_are_logged` (fails
     with 4 lines without the log limit),
     `recompute::facts_tests::the_read_names_the_rows_it_refused_and_a_range_with_more_rows_than_it_reads`.
-  - Open (next step 554): the window's Compare page (`crates/perfy/src/ui/pages/compare.rs`) says
-    "No perfy run in the last 30 days" from the events-left-out note alone (`glossary::events_left_out`), so a refused
-    stop mark, now named in its own note, does not make it say that a run may be missing.
+  - 2026-12-22 (item 554, 79b22165, df9d085a): the window's Compare page said "No perfy run in the last 30 days" from
+    the events-left-out note alone (`glossary::events_left_out`), so a refused stop mark, named in its own note, did not
+    make it say that a run may be missing; Advice's list, Compare's change mode and Sessions & events' Events list
+    stated their absences the same way (fixed: `glossary::events_not_read` reads the refused-rows note through
+    perfy-wire's `refused_events_in_note`; BC-3525, BC-3526, BC-3527).
   - Open (same class, outside item 519's list): the label reads keep the ids of the rows they refuse without the reason
     (`labels::Read::corrupt`: episodes, sessions, longest sessions), and their callers show a count only
     (`ipc::sessions_wire`, `ipc::timeline_wire`, `timeline.rs`, `query.rs`, the Advice reads); the format statistics
@@ -19584,20 +19594,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   "eprintln|ExitCode::FAILURE|process::exit" crates/perfy/src/main.rs crates/perfy/src/ui/mod.rs`), and the other
   windowed process, `perfy-agent` (`windows_subsystem = "windows"`).
 - **Prevention**: a failure of eframe's start or run goes through `ui::start::run_window` and `ui::start::report`, which
-  pair the line on standard error with a message box (`ui::start::show`, ui.md §1.3).
+  pair the line on standard error with a message box (`ui::start::show`, ui.md §1.3). The refusal of the OpenGL library
+  override before eframe starts gets its box only when the process has no standard-error handle
+  (`ui::check_environment(override_set, std_error)`, `ui::start::override_refusal`, `has_std_error`).
 - **Regression test**: `perfy` `ui::start::tests`: the texts by stage, part and service state;
   `the_run_says_where_the_window_failed` (stand-ins for eframe's run);
-  `a_failure_with_a_box_writes_its_line_and_shows_the_box`, `a_refusal_before_eframe_writes_its_line_and_shows_no_box`,
-  `a_box_that_fails_adds_its_own_line`.
+  `a_failure_with_a_box_writes_its_line_and_shows_the_box`,
+  `a_refusal_before_eframe_with_standard_error_writes_its_line_and_shows_no_box`, `a_box_that_fails_adds_its_own_line`;
+  item 266's D3: `a_refusal_of_the_opengl_override_without_standard_error_shows_its_box`,
+  `the_opengl_override_box_says_how_to_remove_the_variable`,
+  `the_environment_check_shows_the_override_box_only_without_standard_error`.
 - **Instances**:
   - 2026-12-21 (item 266, 5e9cfd63): eframe's start error, its run-time error and a panic out of it (fixed: the box).
   - 2026-12-21 (review of item 266, 38bead78): no test ran the stage tracking of `ui::run` or the box call of `main`
     (moved into `run_window` and `report`, tested with stand-ins; mutations of both fail tests).
-  - Checked and left: the refusal of the OpenGL library override `GLUTIN_WGL_OPENGL_DLL` before eframe starts (standard
-    error alone; from the Start menu nothing appears; a box for it is decision D3 of next step 266); the failure of
-    `restrict_dll_search_to_system32` in `main` (before any window); a release build's `--pipe` (a command line); the
-    single-instance lines (the window opens anyway); `perfy-agent`, whose start failures the window reports (Status
-    `NoAgentInSession`, the agent's exit codes in `ui::local`).
+  - 2026-12-22 (item 266, 46bbaf40; review d6a0bc1b): the refusal of the OpenGL library override `GLUTIN_WGL_OPENGL_DLL`
+    before eframe starts went to standard error only, so a Start-menu start showed nothing (fixed:
+    `ui::check_environment(override_set, std_error)` and `ui::start::override_refusal` show a box when the process has
+    no standard-error handle, `has_std_error`; a start from a terminal or a script keeps standard error alone).
+  - Checked and left: the failure of `restrict_dll_search_to_system32` in `main` (before any window); a release build's
+    `--pipe` (a command line); the single-instance lines (the window opens anyway); `perfy-agent`, whose start failures
+    the window reports (Status `NoAgentInSession`, the agent's exit codes in `ui::local`).
 
 ### BC-3396 A modal dialog where nobody can close it
 
@@ -20627,6 +20644,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - The arrays of perfy-analyze `tests/advice.rs` indexed by `rng.below(<literal>)` have that length.
     - The other `query_all_by_role(Role::Button)` sites (`ui_advice_decline`, `ui_advice_badge`,
       `common::component_rows`) look for named buttons and fail when one is missing.
+  - 2026-12-22 (item 553, ad0e3547): the window campaign skipped the side bar's entries by page title (`press_widgets`),
+    and `common::open` looked an entry up by name, so the range bar's "Now" was never pressed on hostile data and two
+    nodes named "Now" were found while Measurements was shown (fixed: the side bar told apart by its place; BC-3531).
 
 ### BC-3429 A property runner that gives the failing case and its replay line only for an error the property returns
 
@@ -20771,8 +20791,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     records and `Model::recording_stopped` draw from the value in each frame; `ask_settings` and `ask_span` ask while it
     is unknown; the History size card's shortening asks for confirmation without the store's span
     (`recording::deletes_something`), the safe side, at each choice. The Explain panel's expired sentence, drawn in each
-    frame, names the default 30 days while the settings are unknown or failed (display only; an instance of BC-3260,
-    next step 556).
+    frame, named the default 30 days while the settings were unknown or failed (display only; an instance of BC-3260,
+    fixed by item 556, de844960; BC-3522).
 
 ### BC-3433 A shown answer replaced by its loading state while the same thing is asked again
 
@@ -20793,12 +20813,17 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Regression test**: `ui_timeline` `the_answer_stays_shown_while_the_second_is_asked_again_in_both_themes`,
   `f5_leaves_the_keyboard_focus_on_the_trace_fold_in_both_themes` (both failed before the fix); `perfy`
   `timeline::tests::an_explain_asked_again_and_replaced_unsent_is_asked_again` (a kept answer whose request is replaced
-  unsent gives way to "Explaining", so that it is asked again, BC-2963).
+  unsent gives way to "Explaining", so that it is asked again, BC-2963). Item 555: `ui_sessions`
+  `refresh_and_f5_keep_the_open_sessions_episodes_and_energy_until_the_new_answers_in_both_themes`,
+  `an_error_after_refresh_replaces_the_open_sessions_episodes_and_energy_in_both_themes` (both failed before the fix);
+  `perfy` `sessions::tests::an_answer_asked_before_a_refresh_is_not_taken`,
+  `a_coarser_energy_answer_after_a_refresh_keeps_the_shown_energy_until_the_wider_answer`.
 - **Instances**:
   - 2026-12-21 (item 527, 2e187685): Bottlenecks' Explain panel (fixed).
-  - Open (next step 555): Sessions & events' open session: "Refresh" and F5 clear its episodes and
-    energy (`SessionsState::refresh`), which read "Loading the episodes from the service" and "Energy (estimated):
-    loading" until the answer; the lines hold no widget that takes the focus.
+  - 2026-12-22 (item 555, 3f3c84cb, 0abb672a): Sessions & events' open session (fixed): its episodes and energy stay
+    drawn after "Refresh" and F5 (`SessionsState::detail_fresh`, `energy_fresh`) until the new answer or error replaces
+    them; an energy answer from a coarser tier keeps the shown energy and is asked again in wider columns; an answer to
+    a request sent before the refresh is not taken.
   - Checked and left: Bottlenecks' lanes and Measurements' lanes item (the Timeline cache keeps a stale answer,
     "Updating"); Measurements' charts (each answer stays until the new one replaces it); Advice (a background refresh
     keeps the answer; a reconnection clears it on purpose, with a note, as an answer of another connection); Compare (a
@@ -21875,3 +21900,278 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: `chart::column_at` and `cpu::value_at` test whether a time lies inside a gap with exact times.
     `cpu::column_touches_gap` uses the column's exact bounds. `live_tail` and the tile area break on time differences.
     `power` reads a gap's cause at a column's middle, a lookup and not a break.
+
+### BC-3510 Failure advice that the failure's own situation makes useless
+
+- **Class**: a box or message tells the user how to fix a failure (install a driver, restart) in a situation where that
+  fix cannot help, such as a Remote Desktop session that gets only Windows' OpenGL 1.1 or a virtual machine without 3D
+  acceleration. The user follows it, and each new attempt shows the same box. The reverse is the same class: a cause
+  stated for failures that it does not prove, which removes advice that could help. Related: BC-3072.
+- **Seen in**: item 266 D1 (2026-12-22, 46bbaf40): the window's start-failure box gave the graphics-driver advice in
+  Remote Desktop.
+- **Search**: `rg -n "driver|restart the computer|install" crates/perfy/src/ui --type rust`, looking at failure texts
+  and the conditions that choose them.
+- **Prevention**: `ui::start::notice` takes `Situation { service, remote }` (`perfy_win::session::is_remote_session`)
+  and gives the Remote Desktop text only for egui_glow's version error (`ui::start::OPENGL_VERSION_ERROR`). Other remote
+  graphics failures keep the driver advice. The graphics text names the virtual machine's 3D acceleration.
+- **Regression test**: default tier. perfy
+  `ui::start::tests::a_renderer_whose_graphics_did_not_start_in_remote_desktop_names_the_session`,
+  `a_remote_session_changes_only_the_box_of_graphics_that_did_not_start`,
+  `a_remote_graphics_failure_other_than_the_opengl_version_keeps_the_driver_advice` (fails when every graphics failure
+  gets the Remote Desktop text), `the_opengl_version_error_is_egui_glows`.
+- **Instances**:
+  - 2026-12-22 (item 266, 46bbaf40): the start-failure box in Remote Desktop (fixed).
+  - 2026-12-22 (review of item 266, d6a0bc1b): the Remote Desktop cause was stated, and the driver advice dropped, for
+    every graphics failure in a remote session (fixed: only egui_glow's version error).
+
+### BC-3511 Advice for a panic chosen without knowing where it happened
+
+- **Class**: a handler that catches a panic (`catch_unwind`) gives advice or blames a part from the payload alone, but
+  the payload has no location. A panic raised again with `resume_unwind` (winit's window procedure) also calls no hook.
+  So a panic in Perfy's own code is blamed on a driver, and nobody asks the user to report it.
+- **Seen in**: item 266 D2 (2026-12-22, 46bbaf40): every stop of a running window advised "install the latest driver",
+  including after a panic in Perfy's code.
+- **Search**: `rg -n "catch_unwind|resume_unwind|set_hook" crates --type rust`, looking at the texts chosen after a
+  caught panic and at where each hook is installed.
+- **Prevention**: `ui::start::record_panics` (a panic hook with a per-thread record of the file, installed by
+  `ui::start::run_window`), `ui::start::origin` and `ui::start::again`.
+- **Regression test**: default tier. perfy `ui::start::tests::the_panic_hook_locates_the_panic_that_ended_the_run`,
+  `a_window_run_installs_the_panic_hook`, `a_panics_file_gives_its_origin`,
+  `the_advice_after_a_stop_follows_the_origin_then_the_part`,
+  `a_window_stopped_by_a_panic_in_perfys_code_asks_for_a_report`. A hook that records nothing fails 3 tests; no hook
+  installed by `run_window` fails 1.
+- **Instances**:
+  - 2026-12-22 (item 266, 46bbaf40): the box of a window that stopped (fixed).
+  - 2026-12-22 (review of item 266, d6a0bc1b): the hook was installed in `main`, outside any tested path (moved into
+    `run_window`).
+  - Checked and left: the collector and agent hooks (`logging.rs`) and the broker setup hook log panics and choose no
+    advice.
+
+### BC-3512 An instruction that names a place without its address, or leaves one branch without its next step
+
+- **Class**: on-screen text that asks the reader to act names a destination only by description ("Perfy's issue page on
+  GitHub"), or gives two alternative ways of doing something but puts "what to do next" in only one of them. A reader on
+  the other branch, or one who cannot find the place, stops there.
+- **Seen in**: review of item 266 (2026-12-22, of 46bbaf40): the report advice of the start-failure box had no address,
+  and the `GLUTIN_WGL_OPENGL_DLL` box's system-variable paragraph had no "open Perfy again" step.
+- **Search**: `rg -n "issue page|website|search the Start menu|If .* instead" crates/perfy/src --type rust`, reading
+  each multi-branch instruction for a shared next step.
+- **Prevention**: `ui::start::ISSUE_PAGE` in the report advice (a test ties it to perfy-win's hardware-support form).
+  The override box ends with its next step after both alternatives.
+- **Regression test**: default tier. perfy
+  `ui::start::tests::a_window_stopped_by_a_panic_in_perfys_code_asks_for_a_report`, `the_issue_page_is_perfys`,
+  `the_opengl_override_box_says_how_to_remove_the_variable`.
+- **Instances**: 2026-12-22 (review of item 266, d6a0bc1b): the report advice and the override box (fixed).
+
+### BC-3513 A text or offer that takes the window's session for the session the collector counts
+
+- **Class**: the collector counts only the agent of the active console session. A sentence "in this session", a Start
+  button, or an agent start made by the window is right only when the window runs in that session, and only for as long
+  as it does. In a Remote Desktop session, for a switched-out user, with no console session, or after a switch that
+  keeps the window's pipe, the window says the agent is missing where one may run, and starts an agent that is not
+  counted.
+- **Seen in**: item 565 (2026-12-22, ac6204dc; item 546's review found it in the code, 2026-12-21).
+- **Search**: `rg -n
+  "in this session|NoAgentInSession|no_agent_in_session|start_agent\(|AgentOffer::Available|agent_session"
+  crates/perfy/src`, then every user text that says "this session" about the agent, and every place the session is read.
+- **Prevention**: one choice, `AgentSession::of(own session, console session)`, read by `Local::agent_session` at start,
+  at each connection, at each status reply and in `App::start_agent`, and injected in tests (`FixedLocal::session`,
+  shared). Every sentence and offer takes it (`source_reason_sentence_in`, `reason_short_in`, `reason_phrase`,
+  `Input::agent_session`, `counts_agent_started_here`).
+- **Regression test**: default tier. `ui::agent_session::tests::another_session_gets_explains_words_and_no_button`,
+  `the_texts_of_the_other_session_give_the_sign_in_at_the_computer_s_screen`,
+  `ui_sensors::a_window_in_another_session_says_which_agent_counts_and_offers_no_start`,
+  `ui_sensors::a_missing_agent_program_keeps_its_repair_advice_in_another_session`,
+  `ui_now::a_missing_agent_is_said_without_a_start_button_in_another_session`,
+  `ui_agent_autostart::a_session_switch_that_keeps_the_pipe_changes_the_banner_at_the_next_status`,
+  `ui::source_names::tests::the_missing_agent_is_worded_for_the_window_s_session`.
+- **Instances**:
+  - 2026-12-22 (item 565, ac6204dc): About, Components, Hardware support and the Now banner in another session (fixed).
+  - 2026-12-22 (review of item 565, 55b8b9de): the pair was read only at a connection and at the first local check, so a
+    Remote Desktop takeover of the console session, which keeps the pipe, was never seen (fixed: read at each status
+    reply). In the same review, the other-session texts sent the user to "open Perfy in that session", where nobody may
+    be signed in, and hid the Repair advice of a missing perfy-agent.exe (fixed: the sign-in step;
+    `AgentOffer::NotInstalled` first).
+  - Open (next step 576): `perfy report` and `perfy report --hardware` still say "No Perfy agent in
+    this session" when the command runs in another session: `cli/report.rs` `render` and `cli/hwreport.rs`
+    `sources_section` write `pages::now::NO_AGENT`, and the hardware report's support lines come from
+    `support::Input::from_replies`, which keeps `AgentSession::Console`. The CLI has no window to read the session from,
+    and a golden must not read the PC's sessions, so the pair is to be injected.
+
+### BC-3514 A kept value whose key omits an input that a new field changed
+
+- **Class**: `Model::support()` keeps the Hardware support assessment, keyed by the revisions of the status, the
+  catalogue and the inventory plus the connected adapters. A new model field that the assessment reads (the session) is
+  outside that key, so the old text stays until an unrelated revision changes. A form of BC-2976.
+- **Seen in**: item 565 (2026-12-22, ac6204dc), found while threading the session into `support::Input::from_model`,
+  before any test failed.
+- **Search**: every `Kept<` in `model.rs`, and for each, the fields its closure reads.
+- **Prevention**: the key lists every input; `SupportKey` holds the session.
+- **Regression test**: none for this class yet; the key change was made by reading the code.
+- **Instances**: 2026-12-22 (item 565, ac6204dc): `SupportKey` without the session (fixed).
+
+### BC-3515 A start path of the agent that skips the offer's rule
+
+- **Class**: the window starts the agent through the Start buttons, by itself once a status comes (`autostart_agent`),
+  and after "Turn recording on" (`agent_after_recording_on`). A condition added to the buttons (here, the session) must
+  apply on every path, checked against the current state rather than a kept value, or one path starts an agent the offer
+  would refuse.
+- **Seen in**: item 565 (2026-12-22, ac6204dc), class search on `start_agent()` callers: `agent_after_recording_on` had
+  no offer check at all.
+- **Search**: `rg -n "start_agent\(\)" crates/perfy/src`.
+- **Prevention**: `App::start_agent`, which every path calls, asks the session again and refuses outside the console
+  session. `autostart_agent` waits for the console session instead of being used up.
+- **Regression test**: default tier. `ui_agent_autostart::a_window_in_another_session_starts_no_agent_by_itself`,
+  `a_start_after_a_session_switch_not_yet_shown_starts_nothing`,
+  `a_window_that_reaches_the_console_session_starts_the_agent_once`,
+  `ui_recording::a_window_in_another_session_starts_no_agent_after_recording_is_on`.
+- **Instances**:
+  - 2026-12-22 (item 565, ac6204dc): `agent_after_recording_on` and `autostart_agent` (fixed).
+  - 2026-12-22 (review of item 565, 55b8b9de): every start path checked the kept session, and the autostart was used up
+    by a reading taken outside the console session (fixed).
+
+### BC-3516 A height kept from egui's first layout after a change
+
+- **Class**: a size measured in a single egui pass is kept and reused (a placed card, a cached extent), although egui
+  0.37 sizes a grid's rows and columns from that grid's previous pass and draws a new grid invisible. The first pass
+  after a change of contents, or after a time without layout, gives a size a few points off. The kept size stays wrong
+  until the next layout.
+- **Seen in**: 2026-12-22, item 536 (found by item 510). The whole live-span replay arrived in the window's first pass.
+  Now's board card was placed 4 points short (535 against 539), and the page measured 3,747 points against 3,751.
+- **Search**: `rg -n "insert_temp" crates/perfy/src` for sizes kept from one layout (`card_extent_id`,
+  `cards_laid_out_id`). For each one, check that the kept size comes from a pass whose grids were also laid out in the
+  pass before.
+- **Prevention**: Now places cards only from a settled layout (`now::CardsLaidOut::settled`: two passes in a row at the
+  same `CardsShape`). docs/dev/testing.md "Setup and waits" describes the test's live-span setup (46083f1e).
+- **Regression test**: default tier. perfy `ui_now_pass` `the_places_of_the_cards_follow_the_data`, over the live span.
+  It fails without the fix.
+- **Instances**:
+  - item 536 (3a6da888, 46083f1e), 2026-12-22: `now::show`'s record of the last layout (fixed).
+  - Checked and left: Components' live widths (`components-live-width`, a maximum measured each pass); Measurements'
+    time column (`history::column`, keyed and measured each time).
+
+### BC-3522 A retention duration named from the default while the settings are unknown (instance of BC-3260)
+
+- **Class**: a sentence names a number of days taken from the default choice while the connection's settings are unknown
+  or their request failed (`raw_days(None)` and `raw_days(Some(Err(_)))` give 30). A PC set to 1 week or "Keep
+  everything" then reads 30 days.
+- **Seen in**: item 527's class search (2026-12-21), fixed by item 556 (de844960, 2026-12-22). Bottlenecks' Explain
+  panel drew `raw_expired_text(raw_days(settings))`. For a second the service answered "no stored data" for, it read
+  "Second-by-second detail is kept 30 days" while the settings were unknown or their request had failed.
+- **Search**: `rg -n "raw_days\(" crates/perfy/src`, and each use of `Choice::default()` in the window. The days of a
+  sentence must come from known settings or from an `Unsupported` service.
+- **Prevention**: `timeline::raw_expired_sentence(settings)` is the one place that turns settings into the sentence. No
+  settings, or an error other than `Unsupported`, gives no duration ("No second-by-second detail is stored for this
+  second: ...").
+- **Regression test**: default tier. perfy
+  `ui::pages::timeline::tests::the_expired_sentence_names_no_default_while_the_settings_are_unknown`; `ui_timeline`
+  `the_expired_sentence_names_the_days_only_from_known_settings_in_both_themes`. Both fail without the fix.
+- **Instances**:
+  - item 556 (de844960), 2026-12-22: Explain's expired sentence (fixed).
+  - Checked and left: About's Retention row, Settings, Advice's `recorded_text` and the Explain cutoff. Each names
+    nothing, or asks the service, while the settings are unknown.
+
+### BC-3525 An absence stated from a list the service did not read completely (instance of BC-3329)
+
+- **Class**: the window says "no run", "None" or "no event" from a list, and tests only the note of the service's cap,
+  not the note of the event rows the read refused (`perfy_wire::advice::refused_events_note`). A refused row may hide
+  what the sentence says did not happen.
+- **Seen in**: item 554 (79b22165, df9d085a), 2026-12-22.
+  - Compare's runs-mode hint said "No perfy run in the last 30 days" while a refused stop mark might hide a run.
+  - Advice's list said "None from ... to ...".
+  - Compare's change mode said "No change, annotation or run in the last 30 days", and `CompareState::windows` had a
+    matching message.
+  - Sessions & events said "No event in this period" under its Events header while its notes held the refused-rows note
+    (found by item 554's review).
+- **Search**: `rg -n "No perfy run|None from|No change|No event" crates/perfy/src` and `rg -n
+  "events_left_out\(|events_not_read\(" crates/perfy/src`. For each place that says "none" or "no" from the events,
+  check that it reads both notes (the Advice inputs, or the Sessions or Timeline reply's notes).
+- **Prevention**: `glossary::events_not_read` reads the count beside `events_left_out`. Compare's
+  `Context::events_not_read` carries it to the change mode. `glossary::events_not_read_text(p, rows, NotReadReason)`
+  gives the closing line and says where the page shows the reason: Advice reads "open Details, then Inputs read, to see
+  why"; Sessions reads "the note at the top of the page says why".
+- **Regression test**: default tier.
+  - perfy `ui_compare` `refused_event_rows_leave_no_perfy_run_unknown_in_both_themes` and
+    `an_empty_change_list_names_the_event_rows_that_could_not_be_read_in_both_themes`.
+  - `ui_advice` `event_rows_the_service_could_not_read_are_named_beside_the_list_in_both_themes`.
+  - `ui_sessions` `event_rows_the_service_could_not_read_are_named_under_the_events_in_both_themes` (fails without
+    df9d085a).
+  - Unit tests: glossary `the_events_not_read_come_from_the_services_note`, compare
+    `no_change_to_compare_around_names_the_rows_not_read`.
+- **Instances**:
+  - item 554 (79b22165), 2026-12-22: Compare's runs mode, Compare's change mode and `CompareState::windows`, and
+    Advice's list (fixed).
+  - item 554 review (df9d085a), 2026-12-22: Sessions & events' Events list (fixed).
+  - Checked and left: the Timeline page shows the note among its notes and states no absence from it.
+
+### BC-3526 A note that the window parses is worded twice, once by the collector and once by the window
+
+- **Class**: a note's text is written by the collector and matched by the window, and only the collector's own test pins
+  it. A reworded note then turns the window's notice off with no failing test.
+- **Seen in**: item 554 (79b22165), 2026-12-22, for the refused-event-rows note.
+- **Search**: `rg -n "starts_with\(.*NOTE|_NOTE: &str|_WORDS: &str" crates/perfy/src/ui/glossary.rs`.
+- **Prevention**: perfy-wire `advice` holds one builder and one reader (`refused_events_note`,
+  `refused_events_in_note`). The collector's test (`sessions_wire::tests::refused_event_rows_are_named_in_the_notes`)
+  reads the count back from the real note.
+- **Regression test**: default tier. perfy-wire `the_refused_events_note_is_read_back_to_its_count`; perfy-collector
+  `sessions_wire::tests::refused_event_rows_are_named_in_the_notes`.
+- **Instances**:
+  - item 554 (79b22165), 2026-12-22: the refused-rows note (fixed).
+  - Open (next step 577): `EVENTS_LEFT_OUT_NOTE` and `RELABEL_SHARE_WORDS` (glossary.rs) still follow the
+    two-copy pattern.
+
+### BC-3527 A note the window reads is cut at the line cap
+
+- **Class**: a reader that requires the end of a note drops its count once `Line::cut` ends the note with an ellipsis.
+- **Seen in**: item 554 (79b22165), 2026-12-22, while writing `refused_events_in_note`.
+- **Search**: the readers of notes in glossary.rs and perfy-wire (`rg -n "strip_suffix|ends_with"
+  crates/perfy/src/ui/glossary.rs crates/perfy-wire/src/advice.rs`).
+- **Prevention**: `refused_events_in_note` reads only the start of the line.
+- **Regression test**: default tier. perfy-wire `the_refused_events_note_is_read_back_to_its_count`, which covers a cut
+  note.
+- **Instances**: item 554 (79b22165), 2026-12-22: `refused_events_in_note` (written that way, no defect shipped).
+
+### BC-3528 A "none in the period" sentence names a period longer than the stored data
+
+- **Class**: a "none in the period" sentence names the whole period (a fixed 30-day range) instead of the span the data
+  covers. A store of a few minutes then reads as fully read.
+- **Seen in**: the live window audit of 2026-12-22, on a new console host's store. Advice's empty list of changes,
+  annotations and runs read "None from" the date 30 days earlier.
+- **Search**: `rg -n "None from|in the last 30 days|from \{\} to \{\}" crates/perfy/src/ui`. For each hit, ask whether
+  the text claims a reading range. If it does, check whether the span is known (`HistorySpan`) and later than the
+  range's start.
+- **Prevention**: `advice::events_period_start` moves the start to the store's first data when that data starts later
+  than the period. `ask_span` requests the span once per connection.
+- **Regression test**: default tier. perfy `ui_advice`
+  `an_empty_event_list_starts_at_the_stores_first_data_in_both_themes` (fails without the fix) and
+  `an_empty_event_list_keeps_the_periods_start_without_a_shorter_store_in_both_themes`.
+- **Instances**:
+  - item 570 (37f02afc), 2026-12-22: Advice's empty event sentence (fixed).
+  - Checked and left: Compare's "No change/run/annotation in the last 30 days" texts are literally true on a young store
+    and name no reading range. Advice Details' "Period read: ..." states the period the advice read.
+
+### BC-3531 A widget taken for a side-bar entry because it carries a page's name
+
+- **Class**: a test tells the side bar's page entries apart from a page's own widgets by their names (the page titles).
+  A page's own widget that carries a page's name ("Now", the range bar's button that Measurements and Bottlenecks share)
+  is then skipped as a side-bar entry, or found twice by a lookup by name. The property meant is the place: the entries
+  are the widgets inside the `perfy-nav` panel. A form of BC-3428 (a name in place of the property meant).
+- **Seen in**: item 553 (2026-12-22, ad0e3547; found by item 526's review fixes, 2026-12-21): the window's hostile
+  campaign (`ui_faults` `press_widgets`) never pressed the range bar's "Now" (key End) on hostile data, and
+  `common::open(h, "Now")` panicked with "two or more nodes" while Measurements was shown; `ui_shell`'s every-page loop
+  avoided it only by opening the pages in `Page::ALL` order.
+- **Search**: `rg -n "\.title\(\)" crates/perfy/tests`, for each page title used as the name of a widget to press, skip
+  or look up; and every page at 700 and 1280 points for a widget outside the side bar named like a page title
+  (2026-12-22: the range bar's "Now" alone).
+- **Prevention**: `common::side_bar_edge` gives the right edge of the `perfy-nav` panel in AccessKit's physical pixels
+  (the rail below the look's `rail_below`, else the full bar, times the window's scale). `common::open` clicks the side
+  bar's button named like the page, or "<page>, ..." for Advice's count. `press_widgets` skips the side bar's widgets by
+  place, and breaks ties between roles by the name pressed least, so that the widgets pages share are reached under the
+  default tier's budget. Both campaigns assert, on whole campaigns, that "Now" was pressed (BC-3412).
+- **Regression test**: default tier. perfy `ui_faults`
+  `the_campaign_presses_the_range_bars_now_and_not_the_side_bars_entries` (both pages, full bar and rail),
+  `open_finds_the_side_bars_entry_while_a_page_has_a_widget_of_the_same_name`, and the "Now pressed" assertions of
+  `every_page_draws_hostile_data` and `slow_every_page_draws_hostile_data_campaign`. The two new tests and the default
+  campaign fail with the old skip of the name Now.
+- **Instances**: item 553 (ad0e3547), 2026-12-22: `ui_faults` `press_widgets`, `common::open` and `ui_shell`'s
+  every-page loop (fixed). Pressing the range bar's Now on hostile data found no window defect.
