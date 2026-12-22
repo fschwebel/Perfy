@@ -3359,11 +3359,19 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   inputs, so the reply keeps its 16 Inputs lines (BC-820). Review of item 557: D16 judges a count whose only spans not
   read precede its first reading read (`NotRead::oldest`) and reads its envelope before the window in a fixed number
   of queries (§3 D16); D11 takes each drive's own spans, so that two drives of one model are told apart (§3 D11); the
-  doctor lists no sub-period piece of a gap beside a span ([sensors.md](sensors.md) §16). A row moved to quarantine
-  gives these readers no span: a rolled-up day reads its stored rollup, which a raw row moved after the rollup was
-  written left whole, as a raw row left undecodable in place leaves it; where the query reads raw data (the raw tier,
-  and the days not rolled up yet on a rollup tier), a raw row moved to quarantine reads as a gap (next step 584), as
-  a rollup row moved to quarantine does on every tier, since it keeps no series ([storage.md](storage.md) §4).
+  doctor lists no sub-period piece of a gap beside a span ([sensors.md](sensors.md) §16). Item 584 (BC-977): a raw
+  row moved to quarantine (item 529) gives these readers the span the same row left undecodable in place gives. Where
+  the query read raw data (the raw tier, and on a rollup tier the days from the daily job's rollup mark on, which the
+  result names as `QueryResult::raw_from`, [storage.md](storage.md) §11), such a row reads as a gap, so its block is not
+  read. A rolled-up day reads its stored rollup: one written while the row decoded holds the block's samples, as for
+  the row left in place, and the block gives no span; one written once the row no longer decoded (the daily job's
+  rollup step meets such a row, then the job moves it) or after the move holds none of them, and the block is not read
+  where every bucket of the rollup over it holds no sample. Residual: a block whose samples were all unusable, moved
+  after its day's rollup was written, reads as not read there, where the row left in place reads as a gap. Before, a
+  moved raw row read as time without data where the query read raw data, and H1-01 sized the need without its seconds
+  (tests `advice_points_tests::the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read`,
+  `h1_01_reads_a_*`). A rollup row moved to quarantine still reads as a gap on every tier, since it keeps no series
+  ([storage.md](storage.md) §4).
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000

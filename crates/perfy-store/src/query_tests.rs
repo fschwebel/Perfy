@@ -41,6 +41,8 @@ fn the_gap_margins_follow_the_period_and_the_tier() {
             columns: Vec::new(),
             gaps: Vec::new(),
             corrupt: Vec::new(),
+            rolled_from: Timestamp::from_secs(0),
+            raw_from: Timestamp::from_secs(0),
         }
         .gap_slack();
         (slack.window_us / SECOND, slack.join_us / SECOND)
@@ -231,6 +233,14 @@ fn columns(w: &Writer, s: SeriesId, from: i64, to: i64, px: u32, tier: Tier) -> 
 
 /// With columns aligned on whole buckets, every tier gives the same columns with the same minimum and
 /// maximum; first and last of a coarser tier lie within them.
+/// `r` without the parts it names (`rolled_from`, `raw_from`, item 584): the envelope, for the tests that compare a
+/// day computed from raw samples with its stored rollup.
+fn envelope(mut r: QueryResult) -> QueryResult {
+    r.rolled_from = Timestamp::from_secs(0);
+    r.raw_from = Timestamp::from_secs(0);
+    r
+}
+
 #[test]
 fn coarser_tiers_contain_finer_ones() {
     let dir = TestDir::new("query-containment");
@@ -283,7 +293,7 @@ fn rollups_of_the_current_day_are_computed_on_the_fly() {
     let to = BASE + 2 * DAY + HOUR;
     let before: Vec<QueryResult> = [Tier::L1, Tier::L2]
         .iter()
-        .map(|t| columns(&w, s, from, to, 37, *t))
+        .map(|t| envelope(columns(&w, s, from, to, 37, *t)))
         .collect();
     // Day 2 (00:00-00:10) falls in column 34 of 37 (each 21 min 5 s wide).
     assert_eq!(
@@ -298,7 +308,7 @@ fn rollups_of_the_current_day_are_computed_on_the_fly() {
     .expect("daily job");
     let after: Vec<QueryResult> = [Tier::L1, Tier::L2]
         .iter()
-        .map(|t| columns(&w, s, from, to, 37, *t))
+        .map(|t| envelope(columns(&w, s, from, to, 37, *t)))
         .collect();
     assert_eq!(before, after);
 }
@@ -424,6 +434,44 @@ fn query_series_picks_the_tier_and_respects_retention() {
         query_series(w.connection(), None, s, ts(BASE), ts(BASE), 10),
         Err(QueryError::M4(M4Error::EmptyRange))
     ));
+}
+
+/// Item 584 (BC-977): a query names where it read stored rollups and where raw data (`rolled_from`, `raw_from`): the
+/// raw tier reads raw data over its whole range; a rollup tier reads the rolled-up days (before the daily job's rollup
+/// mark, here the third day) from their rollups and the others from raw data, and the days its retention deleted from
+/// neither.
+#[test]
+fn a_query_names_where_it_read_rollups_and_raw_data() {
+    let dir = TestDir::new("query-parts");
+    let (w, s) = two_days(&dir);
+    let parts = |from: i64, to: i64, tier: Tier| {
+        let r = columns(&w, s, from, to, 24, tier);
+        (r.rolled_from.micros(), r.raw_from.micros())
+    };
+    let end = BASE + 2 * DAY + 10 * MINUTE;
+    let third = BASE + 2 * DAY;
+    w.connection()
+        .execute(
+            "INSERT OR REPLACE INTO job_state (name, done_until) VALUES (?1, ?2)",
+            (RETENTION_L2_KEY, BASE + DAY),
+        )
+        .expect("mark");
+    assert_eq!(
+        [
+            parts(BASE + HOUR, BASE + 2 * HOUR, Tier::Raw),
+            parts(BASE + HOUR, end, Tier::L1),
+            parts(BASE + HOUR, BASE + DAY, Tier::L1),
+            parts(third + MINUTE, end, Tier::L1),
+            parts(BASE + HOUR, end, Tier::L2),
+        ],
+        [
+            (BASE + HOUR, BASE + HOUR),
+            (BASE + HOUR, third),
+            (BASE + HOUR, BASE + DAY),
+            (third + MINUTE, third + MINUTE),
+            (BASE + DAY, third),
+        ]
+    );
 }
 
 /// BC-66: client ranges at the ends of the `i64` range are refused before any arithmetic (they used to
@@ -787,7 +835,7 @@ fn ranges_from_and_across_the_sealed_until_mark_answer_like_the_stored_rollups()
         asks.iter()
             .flat_map(|(from, to, px, tier)| {
                 pair.iter()
-                    .map(move |s| columns(w, *s, *from, *to, *px, *tier))
+                    .map(move |s| envelope(columns(w, *s, *from, *to, *px, *tier)))
             })
             .collect()
     };

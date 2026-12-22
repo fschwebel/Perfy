@@ -107,6 +107,16 @@ pub struct QueryResult {
     pub gaps: Vec<Gap>,
     /// Stored rows that failed to decode (their data reads as a gap).
     pub corrupt: Vec<CorruptRow>,
+    /// Item 584 (BC-977): where the stored rollups the query read start within the range: the range's start, or on a
+    /// rollup tier the end of the days the tier's retention deleted (they read as gaps, whatever else is stored),
+    /// whichever is later. The range reads stored rollups over `[rolled_from, raw_from)`.
+    pub rolled_from: Timestamp,
+    /// Item 584 (BC-977): where the part of the range read from raw data starts; it runs to the range's end. The
+    /// range's start on the raw tier; on a rollup tier, the first day the daily job has not rolled up yet (its rollup
+    /// mark, [`crate::jobs::ROLLUP_KEY`]), within the range, and never before [`QueryResult::rolled_from`]. The range's
+    /// end when the query read no raw data. A reader learns from it whether a raw row moved to quarantine lay in what
+    /// the query read from raw data (where it reads as a gap) or in a day read from its stored rollup.
+    pub raw_from: Timestamp,
 }
 
 /// The least join and window of a result's gaps, µs ([`QueryResult::gap_slack`]): the time a source may take, beyond
@@ -558,6 +568,7 @@ pub(crate) fn tier_in(
     let mut m4 = M4Builder::new(from, to, px)?;
     let mut gaps = Vec::new();
     let mut corrupt = Vec::new();
+    let (mut rolled_from, mut raw_from) = (from, from);
     match tier.level() {
         None => {
             let read = read_samples_with(conn, open, series, meta, from, to, kept)?;
@@ -592,6 +603,10 @@ pub(crate) fn tier_in(
             let rolled = memo.mark(conn, ROLLUP_KEY)?;
             let first_day = day_start(from);
             let stored_end = rolled.map_or(first_day, |r| r.max(first_day)).min(to);
+            // Item 584: the days before `deleted_until` read as gaps, those before `stored_end` their stored rollups,
+            // the others raw data, in that order of precedence.
+            rolled_from = Timestamp::from_micros(deleted_until.max(from.micros()).min(to.micros()));
+            raw_from = stored_end.max(from).min(to).max(rolled_from);
             let stored = rollup::load(conn, series, level, first_day, stored_end)?;
             corrupt.extend(stored.corrupt);
             let mut days = stored.days.into_iter().peekable();
@@ -659,6 +674,8 @@ pub(crate) fn tier_in(
         columns: m4.finish(),
         gaps,
         corrupt,
+        rolled_from,
+        raw_from,
     })
 }
 

@@ -51,8 +51,13 @@
 //! Item 557 (ROLLUP-READERS, BC-977): the readers of envelopes (`StoreView::query_series`: D11's fill levels and long
 //! writes, D17's free space, D16's envelope before its window, H1-01's daily memory peaks and the doctor's gap list)
 //! read through [`query_known`], whose spans come from `QueryResult::corrupt`, the stored rows the query could not
-//! decode and returned as a gap (a rollup row's span is its UTC day). A row moved to quarantine gives them no span
-//! (next step 584).
+//! decode and returned as a gap (a rollup row's span is its UTC day).
+//!
+//! Item 584 (ENVELOPE-MOVED-ROWS, BC-977): a raw row moved to quarantine gives an envelope the span the same row left
+//! undecodable in place gives: over the part of the range the query read from raw data (`QueryResult::raw_from`), and
+//! over a rolled-up day only where its stored rollup holds no sample of the row's block (the daily job wrote it once
+//! the row no longer decoded); a rollup written while the row decoded holds them, and the block gives no span there
+//! ([`query_known`]).
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -109,25 +114,43 @@ pub(crate) fn unread_spans(
     corrupt: &[CorruptRow],
     range: (Timestamp, Timestamp),
 ) -> Result<Vec<UnreadSpan>, ViewError> {
-    spans(view, e, corrupt, range, true)
+    spans(view, e, corrupt, range, Moved::All)
 }
 
-/// [`unread_spans`], with the spans of the raw rows of `e` moved to quarantine when `moved` is set, or without them
-/// (an envelope, [`query_known`]).
+/// Which raw rows moved to quarantine [`spans`] gives a span.
+#[derive(Clone, Copy)]
+enum Moved<'a> {
+    /// Each one over the whole read's range (a raw read, [`unread_spans`]).
+    All,
+    /// Item 584 (BC-977): those of an envelope ([`query_known`]), over the part of its range read from raw data, and
+    /// over the part read from stored rollups where the rollups hold no sample of the row's block.
+    Envelope(&'a QueryResult),
+}
+
+/// How [`spans`] words a block moved to quarantine.
+const MOVED: &str = "does not decode and was moved to quarantine";
+
+/// [`unread_spans`], with the spans of the raw rows of `e` moved to quarantine that `moved` selects.
 fn spans(
     view: &StoreView,
     e: &SeriesEntry,
     corrupt: &[CorruptRow],
     (from, to): (Timestamp, Timestamp),
-    moved: bool,
+    moved: Moved<'_>,
 ) -> Result<Vec<UnreadSpan>, ViewError> {
     let mut out: Vec<UnreadSpan> = Vec::new();
-    let mut add = |start: Timestamp, end: Timestamp, what: &str, how: &str, reason: &str| {
-        let (a, b) = (
-            start.micros().max(from.micros()),
-            end.micros().min(to.micros()),
-        );
-        if a < b && !out.iter().any(|u| u.from == a && u.to == b) {
+    // `[a, b)` (µs) of the block `[start, end)`, cut to the range; a span already held, or (an envelope) a part that
+    // a held span covers, is not added again.
+    let add = |out: &mut Vec<UnreadSpan>,
+               (a, b): (i64, i64),
+               (start, end): (Timestamp, Timestamp),
+               (what, how, reason): (&str, &str, &str)| {
+        let (a, b) = (a.max(from.micros()), b.min(to.micros()));
+        let held = out.iter().any(|u| match moved {
+            Moved::Envelope(_) if how != IN_PLACE => u.from <= a && b <= u.to,
+            _ => u.from == a && u.to == b,
+        });
+        if a < b && !held {
             out.push(UnreadSpan {
                 from: a,
                 to: b,
@@ -149,26 +172,49 @@ fn spans(
             ),
             _ => (view.block_end(e.group, c.ts)?, "the block"),
         };
-        add(c.ts, end, what, IN_PLACE, &c.reason);
+        add(
+            &mut out,
+            (c.ts.micros(), end.micros()),
+            (c.ts, end),
+            (what, IN_PLACE, &c.reason),
+        );
     }
     // Item 529 (BC-977): a row the daily job or an upgrade's blob rewrite moved to quarantine is no longer read: its
     // chunk's ticks read as samples without a value, its ticks row's seconds as seconds without a tick.
-    let moved_rows = if moved {
-        view.quarantined_blocks(e.group, e.id, from, to)?
-    } else {
-        Vec::new()
-    };
-    for q in moved_rows {
-        add(
-            q.ts,
-            q.end,
-            "the block",
-            "does not decode and was moved to quarantine",
-            &q.reason,
-        );
+    for q in view.quarantined_blocks(e.group, e.id, from, to)? {
+        let (start, end) = (q.ts.micros(), q.end.micros());
+        let why = ("the block", MOVED, q.reason.as_str());
+        match moved {
+            Moved::All => add(&mut out, (start, end), (q.ts, q.end), why),
+            Moved::Envelope(r) => {
+                // Item 584 (BC-977): where the query read raw data, the moved row reads as a gap, as the row left in
+                // place reads as one that does not decode.
+                let raw = (start.max(r.raw_from.micros()), end);
+                add(&mut out, raw, (q.ts, q.end), why);
+                // A rolled-up day reads its stored rollup: written while the row decoded, it holds the block's samples
+                // (as for the row left in place); written once the row no longer decoded (the daily job's rollup step
+                // meets such a row, then the job moves it) or after the move, none of them, and its buckets over the
+                // block read as a gap.
+                let rolled = (
+                    start.max(r.rolled_from.micros()).max(from.micros()),
+                    end.min(r.raw_from.micros()).min(to.micros()),
+                );
+                if rolled.0 < rolled.1 && gap_over(r, rolled) {
+                    add(&mut out, rolled, (q.ts, q.end), why);
+                }
+            }
+        }
     }
     out.sort_by_key(|u| u.from);
     Ok(out)
+}
+
+/// Item 584 (BC-977): whether one gap of `r` covers `[a, b)` (µs): on a rollup tier, every bucket of `[a, b)` holds no
+/// sample (or its day no stored rollup).
+fn gap_over(r: &QueryResult, (a, b): (i64, i64)) -> bool {
+    r.gaps
+        .iter()
+        .any(|g| g.from.micros() <= a && b <= g.to.micros())
 }
 
 /// Item 529 (BC-977): whether the block of the tick `t` of `e` was moved to quarantine (its chunk or its group's ticks
@@ -193,11 +239,16 @@ const DAY_US: i64 = 86_400_000_000;
 /// rollup row, or a sealed block read for a day without one), whose data the query returns as a gap. A reader of an
 /// envelope takes those spans as not read, never as time without data.
 ///
-/// A row moved to quarantine gives no span here (item 529's spans are those of the raw reads). A rolled-up day reads
-/// its stored rollup, which a raw row moved after the rollup was written left whole, as a raw row left undecodable in
-/// place leaves it. Where the query reads raw data (the raw tier, and the days not rolled up yet on a rollup tier), a
-/// raw row moved to quarantine reads as a gap (next step 584), as a rollup row moved to quarantine does on every tier:
-/// it keeps no series (advisor.md §12.5a).
+/// Item 584 (BC-977): the raw rows of `e` moved to quarantine (item 529) read as the same rows left undecodable in
+/// place. Where the query read raw data (`QueryResult::raw_from` on: the raw tier, and the days not rolled up yet on a
+/// rollup tier), such a row reads as a gap, so its block gives a span. A rolled-up day reads its stored rollup: one
+/// written while the row decoded holds the block's samples, as for the row left in place, and the block gives no span;
+/// one written once the row no longer decoded (the daily job's rollup step meets such a row, then the job moves it) or
+/// after the move holds none of them, and the block gives a span where every bucket of the rollup over it holds no
+/// sample (a gap of the result). Residual: a block whose samples were all unusable, moved after its day's rollup was
+/// written (the rollup's buckets over it count none either), also reads as not read, where the row left in place
+/// reads as a gap. A rollup row moved to quarantine reads as a gap on every tier: it keeps no series (advisor.md
+/// §12.5a).
 pub(crate) fn query_known(
     view: &StoreView,
     e: &SeriesEntry,
@@ -205,7 +256,13 @@ pub(crate) fn query_known(
     px: u32,
 ) -> Result<(QueryResult, Vec<UnreadSpan>), ViewError> {
     let result = view.query_series(e.id, from, to, px)?;
-    let unread = spans(view, e, &result.corrupt, (from, to), false)?;
+    let unread = spans(
+        view,
+        e,
+        &result.corrupt,
+        (from, to),
+        Moved::Envelope(&result),
+    )?;
     Ok((result, unread))
 }
 

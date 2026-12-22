@@ -2374,6 +2374,122 @@ fn the_doctor_names_a_rollup_that_does_not_decode_as_not_read_not_as_a_gap() {
     );
 }
 
+// Item 584 (ENVELOPE-MOVED-ROWS, BC-977): through an envelope, a raw row moved to quarantine reads as the same row left
+// undecodable in place (`Store::quarantined_reads`): where the query reads raw data, its block is not read; on a
+// rolled-up day, the stored rollup decides. Before, the readers of envelopes took no span from a moved row, so where
+// the query read raw data its seconds read as time without data.
+
+/// The doctor's gap parts and spans not read in its 24 h before `at` (s).
+fn doctor_gaps(
+    s: &Store,
+    at: i64,
+) -> (
+    (Vec<perfy_store::event::GapPart>, usize),
+    (Vec<crate::advice_reads::UnreadSpan>, usize),
+) {
+    let report = crate::doctor::gather(&s.db, Vec::new(), ts(at));
+    (report.gaps, report.gaps_not_read)
+}
+
+/// H1-01's read of `s` at `now` (s): the number of daily peaks that size the RAM need, and the samples of its minutes
+/// not read.
+fn h1_01(s: &Store, now: i64) -> (Option<usize>, crate::advice_reads::UnreadSeconds) {
+    let (telemetry, notes) = crate::workload_cmd::telemetry_read(
+        &s.view(),
+        ts(now),
+        &crate::advice_cmd::StressHours::default(),
+    )
+    .expect("telemetry");
+    (
+        telemetry.memory_need.map(|p| p.n as usize),
+        notes.minutes.not_read,
+    )
+}
+
+/// Item 584: the doctor's 24 h end ten hours after the last sample, so it reads its 14 h of data from the raw tier: a
+/// `self.cpu.time` chunk of the third day moved to quarantine reads as the chunk spoiled in place, a span not read.
+#[test]
+fn the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read() {
+    let store = Store::build("points-584-doctor");
+    let at = END + 10 * H;
+    let sys = EntityKey::system();
+    let e = store.entry("self.cpu.time", &sys);
+    let last = e.last_ts.expect("last sample");
+    let tier = store
+        .view()
+        .query_series(e.id, ts(at - DAY), last, 1440)
+        .expect("query")
+        .tier;
+    assert_eq!(tier, perfy_store::query::Tier::Raw);
+    let reads = store.quarantined_reads(("self.cpu.time", &sys, T0 + 2 * DAY), |s| {
+        doctor_gaps(s, at)
+    });
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 584: H1-01 reads the third day, which the daily job has not rolled up yet, from raw data on the minute tier: a
+/// `mem.commit` chunk of it moved to quarantine reads as the chunk spoiled in place, so no RAM need is sized.
+#[test]
+fn h1_01_reads_a_quarantined_chunk_of_a_day_not_rolled_up_as_not_read() {
+    let store = Store::build("points-584-h1-raw");
+    let reads = store.quarantined_reads(("mem.commit", &EntityKey::memory(), T0 + 2 * DAY), |s| {
+        h1_01(s, END)
+    });
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 584: on a rolled-up day, H1-01 reads the stored rollup, written before the chunk was moved and holding its
+/// samples: the moved chunk changes nothing, as the chunk spoiled in place changes nothing.
+#[test]
+fn h1_01_reads_a_chunk_moved_after_its_days_rollup_from_the_rollup() {
+    let store = Store::build("points-584-h1-rolled");
+    let reads = store.quarantined_reads(("mem.commit", &EntityKey::memory(), DAY1), |s| {
+        h1_01(s, END)
+    });
+    assert_eq!(read_as_spoiled(&reads), (false, true), "{reads:#?}");
+}
+
+/// Item 584: a `mem.commit` chunk of the third day spoiled in place, then the next day's daily job: its rollup step
+/// meets the chunk, so the day's rollups leave its 4 h out, and the job moves the chunk to quarantine. H1-01 reads the
+/// day from those rollups, whose buckets over the block hold no sample: the block is not read (14400 s, named as moved
+/// to quarantine) and no RAM need is sized, where the same store with the chunk intact sizes it.
+#[test]
+fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
+    let now = T0 + 3 * DAY + H;
+    let mem = EntityKey::memory();
+    let rolled = |store: &Store| {
+        let conn = open(&store.db, Access::ReadWrite).expect("open");
+        let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        w.run_daily(ts(now), &JobPolicy::default())
+            .expect("daily job");
+        drop(w);
+        h1_01(store, now)
+    };
+    let intact = rolled(&Store::build("points-584-after-intact"));
+    let store = Store::build("points-584-after");
+    store.spoil("mem.commit", &mem, T0 + 2 * DAY);
+    let (need, not_read) = rolled(&store);
+    let e = store.entry("mem.commit", &mem);
+    let moved = store
+        .view()
+        .quarantined_blocks(e.group, e.id, ts(T0 + 2 * DAY), ts(LAST))
+        .expect("quarantine");
+    assert_eq!(
+        (
+            intact.0.is_some(),
+            moved.len(),
+            need,
+            not_read.seconds,
+            not_read
+                .cause
+                .as_deref()
+                .is_some_and(|c| c.contains("was moved to quarantine")),
+        ),
+        (true, 1, None, 4 * H as u64, true),
+        "{not_read:?}"
+    );
+}
+
 /// A store with one SATA disk's `disk.reallocated` read every hour over 40 days (from [`HISTORY_T0`] to
 /// [`HISTORY_NOW`]): 5 on the first day, 8 from the second on; the daily job ran, so the days are rolled up.
 fn reallocated_history(name: &str) -> Store {
