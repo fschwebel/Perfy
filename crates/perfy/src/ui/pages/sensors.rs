@@ -6,6 +6,7 @@
 //! `runtime_rows`, `disagreement_line`). `merged_sources`, `sources_summary`, `reason_line` and `collector_figures`
 //! are shared with `perfy report --hardware`.
 
+use crate::ui::agent_session::AgentSession;
 use crate::ui::app::App;
 use crate::ui::format::{FormatProfile, with_unit};
 use crate::ui::local::{AgentOffer, LocalFacts, NvmlState, PawnioCheck, RuntimeState};
@@ -727,6 +728,8 @@ fn check_id() -> egui::Id {
 
 /// Starts the local checks: on a worker thread when they take time (`Local::facts_job`), else here.
 fn start_check(ctx: &egui::Context, app: &mut App) {
+    // Item 565: the session is asked again with each check (a page open of About or Components, "Check again").
+    app.refresh_agent_session();
     let Some(job) = app.local.facts_job() else {
         app.local_facts = Some(app.local.facts());
         return;
@@ -885,31 +888,32 @@ pub const START_AGENT: &str = "Start Perfy agent";
 fn agent(ui: &mut egui::Ui, app: &mut App) {
     let no_agent = app.model.status.as_ref().map(|s| s.no_agent_in_session);
     let offer = app.local_facts.as_ref().map(|f| f.agent.clone());
+    let session = app.model.agent_session;
     page_card(ui, "Agent", |ui| {
         match no_agent {
             None => {
                 widgets::named_value(ui, "Agent", "Waiting for the service's status", false);
             }
             Some(false) => {
-                widgets::named_value(
-                    ui,
-                    "Agent",
-                    "An agent serves this session (GPU sensors, cooler, Game Mode and the foreground application)",
-                    false,
-                );
+                widgets::named_value(ui, "Agent", session.agent_serves(), false);
             }
             Some(true) => {
                 // DEC-134 (Y-05): neutral here; the warning is the banner of Now, where the Start button is.
-                widgets::named_value(ui, "Agent", crate::ui::pages::now::NO_AGENT, false);
-                // Why the agent cannot be started from this window: `AgentOffer::refusal`, the one wording.
-                match offer {
-                    Some(AgentOffer::Available) => start_button(ui, app),
-                    Some(other) => {
-                        if let Some(why) = other.refusal() {
-                            widgets::named_value(ui, "Agent start", &why, false);
+                widgets::named_value(ui, "Agent", session.no_agent_banner(), false);
+                // Item 565: an agent started from another session than the console's is not counted.
+                if let Some(why) = session.start_refusal() {
+                    widgets::named_value(ui, "Agent start", why, false);
+                } else {
+                    // Why the agent cannot be started from this window: `AgentOffer::refusal`, the one wording.
+                    match offer {
+                        Some(AgentOffer::Available) => start_button(ui, app),
+                        Some(other) => {
+                            if let Some(why) = other.refusal() {
+                                widgets::named_value(ui, "Agent start", &why, false);
+                            }
                         }
+                        None => {}
                     }
-                    None => {}
                 }
             }
         }
@@ -1027,10 +1031,14 @@ pub(crate) fn runtime_rows(ui: &mut egui::Ui, facts: &LocalFacts, which: Runtime
 /// their source's name (`source_names::gpu_reason_line`, item 309), also under a source whose own state is Ok
 /// ([`shown_status`]); the GPU named by `gpu_words` from its position in ADLX's list
 /// ([`crate::ui::model::Model::adlx_gpu_words`]). `s` is the status as received.
+///
+/// `session` words `NoAgentInSession` for a window that is not in the session whose agent the collector counts
+/// (item 565).
 pub fn reason_line(
     id: &str,
     s: &SourceStatus,
     gpu_words: &dyn Fn(u32) -> Option<String>,
+    session: AgentSession,
 ) -> Option<String> {
     let reason = s.reason()?;
     let detail = match s {
@@ -1050,7 +1058,7 @@ pub fn reason_line(
             "It did not answer within {wait}; Perfy retries it."
         ));
     }
-    let sentence = source_names::source_reason_sentence(id, reason);
+    let sentence = source_names::source_reason_sentence_in(session, id, reason);
     Some(source_names::with_detail(&sentence, &detail))
 }
 
@@ -1121,7 +1129,14 @@ pub fn part_notices(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<PartNotice> 
         })
         .map(|e| {
             let known = source_names::lookup(e.source.as_str());
-            let reason = reason_line(e.source.as_str(), &e.status, &|_| None).unwrap_or_default();
+            // The reason is `PartRestarting`: no agent is involved.
+            let reason = reason_line(
+                e.source.as_str(),
+                &e.status,
+                &|_| None,
+                AgentSession::Console,
+            )
+            .unwrap_or_default();
             PartNotice {
                 id: e.source.as_str().to_owned(),
                 text: format!("{}: {reason} Lost meanwhile: {}.", known.name, known.feeds),
@@ -1274,6 +1289,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
         *n = n.saturating_add(p.samples);
     }
     let offer_start = status.no_agent_in_session
+        && app.model.agent_session.counts_agent_started_here()
         && app
             .local_facts
             .as_ref()
@@ -1396,8 +1412,13 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     cell(ui, width - 16.0 - gap, |ui| feeds_value(ui, id, &known));
                 });
             }
-            let reason = reason_line(id, &entry.status, &|n| app.model.adlx_gpu_words(n))
-                .or_else(|| silent(id, &shown).then(|| OK_WITHOUT_SERIES.to_owned()));
+            let reason = reason_line(
+                id,
+                &entry.status,
+                &|n| app.model.adlx_gpu_words(n),
+                app.model.agent_session,
+            )
+            .or_else(|| silent(id, &shown).then(|| OK_WITHOUT_SERIES.to_owned()));
             if crate::ui::tone::safety_stop(&shown) {
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0);

@@ -398,10 +398,12 @@ fn no_agent_banner(ui: &mut egui::Ui, app: &mut App) {
     }
     // The start is offered unless this window's checks found it cannot be (not installed, elevated); the start
     // itself refuses what is not offered.
-    let offered = app
-        .local_facts
-        .as_ref()
-        .is_none_or(|f| f.agent == crate::ui::local::AgentOffer::Available);
+    // Item 565: an agent started from a session other than the console's is not counted, so none is offered.
+    let offered = app.model.agent_session.counts_agent_started_here()
+        && app
+            .local_facts
+            .as_ref()
+            .is_none_or(|f| f.agent == crate::ui::local::AgentOffer::Available);
     ui.add_space(4.0);
     crate::ui::kit::card_frame(ui)
         .stroke(egui::Stroke::new(1.0, widgets::warn_colour(ui)))
@@ -409,7 +411,12 @@ fn no_agent_banner(ui: &mut egui::Ui, app: &mut App) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::with_dot(ui, Some(widgets::warn_colour(ui)), |ui| {
-                widgets::named_value(ui, "No agent", NO_AGENT, false);
+                widgets::named_value(
+                    ui,
+                    "No agent",
+                    app.model.agent_session.no_agent_banner(),
+                    false,
+                );
                 if offered
                     && ui
                         .add_enabled(

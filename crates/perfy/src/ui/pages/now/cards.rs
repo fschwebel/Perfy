@@ -170,7 +170,11 @@ pub const BROKER_NOT_INSTALLED: &str = "Hardware sensors service not installed";
 pub const KRAKEN_NO_REPORT: &str = "no status report from the cooler yet";
 
 /// A short phrase for a source that is not Ok, with the action when there is one.
-pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
+pub fn reason_phrase(
+    session: crate::ui::agent_session::AgentSession,
+    source: &str,
+    reason: Option<ReasonCode>,
+) -> String {
     let pawnio = source == "pawnio";
     let text = match reason {
         None => "no reading yet",
@@ -184,7 +188,7 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
         // #181: the development console host started without `--frame-target`.
         Some(ReasonCode::DisabledByConfig) if source == "presentmon" => "no --frame-target given",
         // Item 496 (W-06): every other reason in the cards' words, never the logs' `ReasonCode::describe`.
-        Some(r) => return crate::ui::source_names::reason_short(source, r),
+        Some(r) => return crate::ui::source_names::reason_short_in(session, source, r),
     };
     text.to_owned()
 }
@@ -203,10 +207,10 @@ pub fn source_reason(model: &Model, source: &str, st: &SourceStatus) -> String {
                 state,
                 at.and_then(|n| model.adlx_gpu_words(n)).as_deref(),
             ),
-            None => reason_phrase(source, part.reason.or(st.reason())),
+            None => reason_phrase(model.agent_session, source, part.reason.or(st.reason())),
         },
         GpuShare::OtherVendor(_) => NOT_IN_AGENT_STATUS.to_owned(),
-        GpuShare::NotMerged => reason_phrase(source, st.reason()),
+        GpuShare::NotMerged => reason_phrase(model.agent_session, source, st.reason()),
     };
     format!("{}: {text}", source_names::display_name(source))
 }

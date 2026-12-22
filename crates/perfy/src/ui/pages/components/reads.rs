@@ -205,11 +205,15 @@ fn sources(ui: &mut egui::Ui, app: &App, row: &Row, live: bool, asked: &mut Aske
                 ui.add_space(16.0);
                 ui.vertical(|ui| sensors::off_lines(ui, &off_prefix(c, id), id, status));
             });
-        } else if let Some(reason) =
-            sensors::reason_line(id, received, &|n| app.model.adlx_gpu_words(n)).or_else(|| {
-                sensors::silent(id, status, &fed).then(|| sensors::OK_WITHOUT_SERIES.to_owned())
-            })
-        {
+        } else if let Some(reason) = sensors::reason_line(
+            id,
+            received,
+            &|n| app.model.adlx_gpu_words(n),
+            app.model.agent_session,
+        )
+        .or_else(|| {
+            sensors::silent(id, status, &fed).then(|| sensors::OK_WITHOUT_SERIES.to_owned())
+        }) {
             ui.horizontal_top(|ui| {
                 ui.add_space(16.0);
                 named(

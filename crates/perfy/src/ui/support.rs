@@ -7,6 +7,7 @@
 //! of Components and the line on Now draw it (`pages::components`, `pages::support`). Every fact is read without indexing or
 //! unchecked arithmetic, and shown through `perfy_model::sanitize::text` (AGENTS.md §15).
 
+use crate::ui::agent_session::AgentSession;
 use crate::ui::source_names;
 use perfy_analyze::advice::cpus;
 use perfy_model::board::{intel_msr, kraken, nct6687, zen_thermal};
@@ -331,6 +332,9 @@ pub struct Input {
     /// The status says that no agent runs in the console session (`StatusReply::no_agent_in_session`): an agent
     /// source it does not list is not read now for that reason (`source_names::unlisted`).
     pub no_agent_in_session: bool,
+    /// Whether the window's session is the one whose agent the collector counts: the words of the same state
+    /// (item 565); the console session for a report made without a window.
+    pub agent_session: crate::ui::agent_session::AgentSession,
 }
 
 impl Input {
@@ -353,6 +357,7 @@ impl Input {
             facts: inventory.map(crate::ui::facts::from_snapshot),
             connected_nets: None,
             no_agent_in_session: status.is_some_and(|s| s.no_agent_in_session),
+            agent_session: crate::ui::agent_session::AgentSession::default(),
         }
     }
 
@@ -367,6 +372,7 @@ impl Input {
             model.inventory.as_ref().and_then(Option::as_ref),
         );
         input.connected_nets = connected_nets(model);
+        input.agent_session = model.agent_session;
         input
     }
 
@@ -505,13 +511,13 @@ pub const NO_ENERGY_METER: &str = "Windows has no energy meter for this CPU.";
 pub const LIBRARY_FINDS_NO_GPU: &str = "Its library finds no GPU of this vendor.";
 /// Why `source` is not read for `reason`, and whether it is a passing state or no such device. The sentences are
 /// About's (`source_names::source_reason_sentence`, item 496) unless an optional part is not installed.
-fn classify(source: &str, reason: ReasonCode) -> Got {
+fn classify(session: AgentSession, source: &str, reason: ReasonCode) -> Got {
     use ReasonCode::*;
     // #153: the SDK's reads failing names the likely cause seen on 2026-11-06 (#148).
     if source == "rmsdk" && matches!(reason, Transient | CrashLoop) {
         let text = format!(
             "{} {RMSDK_AMD_CLIENT}",
-            source_names::source_reason_sentence(source, reason)
+            source_names::source_reason_sentence_in(session, source, reason)
         );
         return if PASSING.contains(&reason) {
             Got::NotNow(text)
@@ -520,7 +526,9 @@ fn classify(source: &str, reason: ReasonCode) -> Got {
         };
     }
     if PASSING.contains(&reason) {
-        return Got::NotNow(source_names::source_reason_sentence(source, reason));
+        return Got::NotNow(source_names::source_reason_sentence_in(
+            session, source, reason,
+        ));
     }
     // A listed Kraken that has sent no status report (`perfy_agent::cooler`): not an error, nothing to install.
     if source == "kraken" && reason == NotSupported {
@@ -537,7 +545,9 @@ fn classify(source: &str, reason: ReasonCode) -> Got {
         ("presentmon", NotPresent) => PRESENTMON_MISSING,
         ("adlx" | "adl" | "nvml", NotPresent) => LIBRARY_FINDS_NO_GPU,
         ("emi", NotPresent) => NO_ENERGY_METER,
-        (_, r) => return Got::Missing(source_names::source_reason_sentence(source, r)),
+        (_, r) => {
+            return Got::Missing(source_names::source_reason_sentence_in(session, source, r));
+        }
     };
     Got::Missing(text.to_owned())
 }
@@ -551,7 +561,7 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
         // T4-UI: the cause of a missing entry from what is known; "this version of the service" only otherwise.
         return match source_names::unlisted(source, input.no_agent_in_session) {
             source_names::Unlisted::NoAgent => {
-                Got::NotNow(source_names::reason_sentence(ReasonCode::NoAgentInSession))
+                Got::NotNow(input.agent_session.no_agent_sentence().to_owned())
             }
             source_names::Unlisted::BrokerNotInstalled if source == "rmsdk" => {
                 Got::Missing(BROKER_MISSING_FOR_RMSDK.to_owned())
@@ -594,7 +604,7 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
             | SourceStatus::Unavailable { reason, .. }
             | SourceStatus::Disabled { reason },
             _,
-        ) => classify(source, *reason),
+        ) => classify(input.agent_session, source, *reason),
     }
 }
 
@@ -709,7 +719,11 @@ impl<'a> Builder<'a> {
                 sample: None,
             } => {
                 self.delivered = true;
-                let why = source_names::source_reason_sentence(source, *reason);
+                let why = source_names::source_reason_sentence_in(
+                    self.input.agent_session,
+                    source,
+                    *reason,
+                );
                 if PASSING.contains(reason) {
                     self.line(
                         item.key,
@@ -1933,6 +1947,7 @@ mod tests {
             facts: Some(facts(&THIS_MACHINE_FACTS)),
             connected_nets: None,
             no_agent_in_session: false,
+            agent_session: AgentSession::Console,
         }
     }
 
@@ -1991,6 +2006,7 @@ mod tests {
             ])),
             connected_nets: None,
             no_agent_in_session: false,
+            agent_session: AgentSession::Console,
         }
     }
 
@@ -2051,6 +2067,7 @@ mod tests {
             ])),
             connected_nets: None,
             no_agent_in_session: false,
+            agent_session: AgentSession::Console,
         }
     }
 
@@ -2651,6 +2668,31 @@ mod tests {
         assert!(text_of(&s, "board.chip").contains("partly read now"));
         assert!(!s.has_limit());
         assert_eq!(s.notice(), None);
+    }
+
+    /// Item 565 (BC-3513): a window in a session other than the console's words the missing agent as Explain does,
+    /// on the line of a listed source and on the line of an agent source the status does not list.
+    #[test]
+    fn a_window_in_another_session_words_the_missing_agent_for_its_session() {
+        let mut input = this_machine();
+        input.agent_session = AgentSession::Other;
+        input.no_agent_in_session = true;
+        let st = input.statuses.as_mut().expect("statuses");
+        st.insert("adlx".to_owned(), unavailable(ReasonCode::NoAgentInSession));
+        st.remove("kraken");
+        let s = assess(&input);
+        let other = AgentSession::Other.no_agent_sentence();
+        assert!(
+            text_of(&s, "gpu.adlx").ends_with(other),
+            "{}",
+            text_of(&s, "gpu.adlx")
+        );
+        assert!(!text_of(&s, "gpu.adlx").contains("not running in this session"));
+        input.agent_session = AgentSession::Console;
+        let s = assess(&input);
+        assert!(
+            text_of(&s, "gpu.adlx").ends_with("The Perfy agent is not running in this session.")
+        );
     }
 
     #[test]

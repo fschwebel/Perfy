@@ -816,6 +816,9 @@ pub struct Model {
     /// The numbers of the drives whose names carry one ([`Model::drive_numbers`]), with their own revision, which
     /// [`Model::device_names_key`] folds in.
     drive_numbers: Tracked<BTreeMap<String, usize>>,
+    /// Whether this window's session is the one whose agent the collector counts (item 565): set by the app when
+    /// it connects and when About or Components opens, and read by the sentences that say no agent runs.
+    pub agent_session: crate::ui::agent_session::AgentSession,
 }
 
 /// The values the model keeps between passes, each with the revisions of the parts it is computed from.
@@ -829,8 +832,15 @@ struct KeptFacts {
     support: Kept<SupportKey, std::sync::Arc<crate::ui::support::Support>>,
 }
 
-/// The revisions of the status, the catalogue and the inventory, and the adapters connected now.
-type SupportKey = (u64, u64, u64, Option<std::collections::BTreeSet<String>>);
+/// The revisions of the status, the catalogue and the inventory, the adapters connected now, and the session of the
+/// window (the words of "no agent", item 565).
+type SupportKey = (
+    u64,
+    u64,
+    u64,
+    Option<std::collections::BTreeSet<String>>,
+    crate::ui::agent_session::AgentSession,
+);
 
 /// The revisions of every part of the model that has one ([`Model::revisions`]): two models with the same revisions
 /// hold the same catalogue, live rings and latest samples, status, inventory, drive numbers and records.
@@ -917,11 +927,20 @@ impl Default for Model {
             adapters: Vec::new(),
             drives: Vec::new(),
             drive_numbers: Tracked::default(),
+            agent_session: crate::ui::agent_session::AgentSession::default(),
         }
     }
 }
 
 impl Model {
+    /// An empty model of a window in `agent_session` (item 565).
+    pub fn in_session(agent_session: crate::ui::agent_session::AgentSession) -> Model {
+        Model {
+            agent_session,
+            ..Model::default()
+        }
+    }
+
     /// Where the collector's CPU share is measured from after the answer `d`: kept while the uptime and the CPU time
     /// grow, the uptime by steps of at most [`MAX_DIAGNOSTICS_STEP_US`]; else `d` itself (the first answer, a service
     /// restarted, a sleep or a stall, figures that go back).
@@ -1439,6 +1458,7 @@ impl Model {
             self.series.revision(),
             self.inventory.revision(),
             support::connected_nets(self),
+            self.agent_session,
         );
         self.kept.support.get(key, || {
             std::sync::Arc::new(support::assess(&support::Input::from_model(self)))

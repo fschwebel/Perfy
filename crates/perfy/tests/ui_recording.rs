@@ -451,6 +451,33 @@ fn the_agent_starts_after_recording_is_on_even_when_it_does_not_start_at_sign_in
     assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// Item 565 (BC-3515): a window in another session than the console's starts no agent after recording is on (the
+/// collector would not count it).
+#[test]
+fn a_window_in_another_session_starts_no_agent_after_recording_is_on() {
+    let source = trace_source().with_settings(reply(
+        Choice::KeepSummaries,
+        Recording::Stopped {
+            since: an_hour_ago(),
+        },
+    ));
+    let mut local = FixedLocal::default();
+    local.session = perfy::ui::agent_session::AgentSession::Other;
+    let starts = local.starts();
+    let mut h = harness(app_with(
+        Box::new(InlineFeed::new(source)),
+        DARK,
+        None,
+        Some(Endpoint::service()),
+        Box::new(local),
+    ));
+    h.run();
+    open(&mut h, "Settings");
+    click_in_view(&mut h, START);
+    assert!(!has_value(&h, BANNER_NAME), "recording is on");
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 /// RS-5: a console host's window starts no agent (it would be the installed service's).
 #[test]
 fn a_console_hosts_window_starts_no_agent_after_recording_is_on() {

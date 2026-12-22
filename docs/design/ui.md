@@ -2992,6 +2992,17 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   the installed service and the first status reports `NoAgentInSession`, while the agent starts at sign-in
   (`local::starts_at_sign_in`: the HKLM Run value is there and Windows' Startup apps does not turn it off); the
   note then starts with "Perfy started the agent by itself." (or "Perfy tried to start the agent by itself.").
+  The collector counts only the agent of the active console session (the session shown on the computer's own
+  screen), so a window in another session (Remote Desktop, a switched-out user, no console session) has no Start
+  button and starts nothing by itself or after recording is turned on, and its sentences say so (item 565,
+  `ui::agent_session::AgentSession`: the Agent card, the banner of Now, About's Sources rows, Components, the
+  Hardware support lines): "No Perfy agent is running in the session shown on the computer's own screen, and an
+  agent started from this session is not counted. To start one, open Perfy in that session." (Explain's words since
+  item 546, with what the window adds).
+  The session pair (`perfy_win::session::current_session`, `active_console_session`) is read once per connection
+  and once per About or Components open or "Check again" (`Local::agent_session`), never per frame; a failed
+  query of the window's own session keeps the console words and the button. The check in a real Remote Desktop
+  session has not been made.
   The window keeps the started process's handle: if it ends before the service lists it, the note says how instead
   of "not listed" after 30 s (`app::agent_exit_note`, item 207): a refusal at the start check, or the exit code.
   ALREADY_RUNNING (review L3: the other agent is younger than 30 s and starting, or did not close) keeps the start

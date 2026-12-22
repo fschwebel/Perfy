@@ -9,6 +9,7 @@
 //! The window uses [`SystemLocal`], whose checks run on a worker thread ([`Local::facts_job`], UIR-41); tests and
 //! screenshots inject [`FixedLocal`], so no test starts a program, reads System32, opens a device or writes a file.
 
+use crate::ui::agent_session::AgentSession;
 use perfy_win::exposure::Exposure;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -260,6 +261,11 @@ pub trait Local {
     fn agent_exit(&mut self, pid: u32) -> Option<u32>;
     /// Whether the agent starts at sign-in ([`starts_at_sign_in`]); the window starts it by itself only then.
     fn agent_starts_at_sign_in(&self) -> bool;
+    /// Whether this window's session is the one whose agent the collector counts (item 565): two session queries,
+    /// asked once per connection and once per page open of About and Components, never per frame.
+    fn agent_session(&self) -> AgentSession {
+        AgentSession::Console
+    }
     /// Writes the report `text` as a new file named after `base` in the user's Documents folder (HW-REPORT-BUTTON,
     /// [`crate::ui::report_save::save_new`]: `base.md`, else `base-2.md`, ...; nothing is overwritten).
     fn save_report(
@@ -404,6 +410,13 @@ impl Local for SystemLocal {
             }
             Ok(None) | Err(_) => None,
         }
+    }
+
+    fn agent_session(&self) -> AgentSession {
+        AgentSession::of(
+            perfy_win::session::current_session().map_err(|e| e.to_string()),
+            perfy_win::session::active_console_session(),
+        )
     }
 
     /// Three registry reads (`KEY_QUERY_VALUE` only): the HKLM Run value and the two Startup apps records.
@@ -645,6 +658,8 @@ pub struct FixedLocal {
     changes: Arc<AtomicUsize>,
     /// Whether the agent starts at sign-in (on, as after an installation).
     pub sign_in: bool,
+    /// The session this window runs in, as the agent is concerned (item 565): the console session.
+    pub session: AgentSession,
     task_managers: Arc<AtomicUsize>,
     /// When set, the facts come from a worker job that waits for this lock (a test holds it to see the page
     /// while the check runs).
@@ -673,6 +688,7 @@ impl FixedLocal {
             change_outcome: Some(Ok(())),
             changes: Arc::new(AtomicUsize::new(0)),
             sign_in: true,
+            session: AgentSession::Console,
             task_managers: Arc::new(AtomicUsize::new(0)),
             gate: None,
             accent: Arc::new(Mutex::new(None)),
@@ -795,6 +811,10 @@ impl Local for FixedLocal {
 
     fn agent_starts_at_sign_in(&self) -> bool {
         self.sign_in
+    }
+
+    fn agent_session(&self) -> AgentSession {
+        self.session
     }
 
     fn save_report(

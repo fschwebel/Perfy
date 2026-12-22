@@ -3767,6 +3767,29 @@ fn a_missing_agent_is_said_once_with_the_start_button() {
     }
 }
 
+/// Item 565 (BC-3513): in a session other than the console's, the banner of Now names the session whose agent
+/// counts and has no Start button (an agent started there would not be counted). In both themes.
+#[test]
+fn a_missing_agent_is_said_without_a_start_button_in_another_session() {
+    for look in [DARK, LIGHT] {
+        let mut local = perfy::ui::local::FixedLocal::default();
+        local.session = perfy::ui::agent_session::AgentSession::Other;
+        let mut h = harness(app_with_local(
+            Box::new(perfy::ui::source::session::InlineFeed::new(
+                trace_source().with_status(no_agent_status()),
+            )),
+            look,
+            Box::new(local),
+        ));
+        h.run();
+        assert_eq!(
+            value_of(&h, "No agent"),
+            perfy::ui::agent_session::AgentSession::Other.no_agent_banner()
+        );
+        assert!(h.query_by_label("Start Perfy agent").is_none());
+    }
+}
+
 /// UIR-18: connected without a sample, Now says it waits, then that nothing came, with a way to Sensors.
 #[test]
 fn connected_without_samples_now_says_it_waits_then_that_nothing_came() {

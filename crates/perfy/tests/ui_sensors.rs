@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::agent_session::AgentSession;
 use perfy::ui::local::{AgentOffer, FixedLocal, LocalFacts, NvmlState, PawnioCheck, RuntimeState};
 use perfy::ui::source::DataSource;
 use perfy::ui::source::session::InlineFeed;
@@ -134,6 +135,62 @@ fn without_an_agent_the_page_offers_to_start_the_installed_one() {
             value_of(&h, "Agent start result")
                 .starts_with("Started perfy-agent.exe --supervise --replace (process 4321) as you"),
         );
+    }
+}
+
+/// Item 565 (BC-3513): the collector counts only the agent of the session shown on the computer's own screen. In
+/// another session (Remote Desktop, a switched-out user) About, Agent and Sources say so, and offer no Start button
+/// (an agent started there is not counted); the console session keeps today's words and buttons. In both themes.
+#[test]
+fn a_window_in_another_session_says_which_agent_counts_and_offers_no_start() {
+    for look in [DARK, LIGHT] {
+        let mut local = FixedLocal::new(facts(AgentOffer::Available));
+        local.session = AgentSession::Other;
+        let starts = local.starts();
+        let mut h = sensors(trace_source().with_status(status(true)), look, local);
+        tall(&mut h);
+        assert_eq!(
+            value_of(&h, "Agent"),
+            AgentSession::Other.no_agent_banner(),
+            "the Agent card in another session"
+        );
+        assert_eq!(
+            value_of(&h, "Agent start"),
+            AgentSession::Other.start_refusal().expect("a refusal")
+        );
+        assert_eq!(
+            value_of(&h, "adlx reason"),
+            AgentSession::Other.no_agent_sentence()
+        );
+        assert!(h.query_by_label("Start Perfy agent").is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Item 565: the Agent card's line while an agent is listed names the session whose agent it is.
+#[test]
+fn a_window_in_another_session_says_whose_agent_serves() {
+    let mut local = FixedLocal::new(facts(AgentOffer::Available));
+    local.session = AgentSession::Other;
+    let h = sensors(trace_source().with_status(status(false)), DARK, local);
+    assert_eq!(value_of(&h, "Agent"), AgentSession::Other.agent_serves());
+}
+
+/// Item 565: the console session keeps the words and the Start button of the Sources table.
+#[test]
+fn a_window_in_the_console_session_keeps_the_sentence_of_the_missing_agent() {
+    for look in [DARK, LIGHT] {
+        let mut h = sensors(
+            trace_source().with_status(status(true)),
+            look,
+            FixedLocal::new(facts(AgentOffer::Available)),
+        );
+        tall(&mut h);
+        assert_eq!(
+            value_of(&h, "adlx reason"),
+            "The Perfy agent is not running in this session."
+        );
+        assert!(h.query_all_by_label("Start Perfy agent").count() >= 2);
     }
 }
 

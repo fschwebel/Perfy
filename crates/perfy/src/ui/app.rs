@@ -517,6 +517,7 @@ impl App {
         };
         let pending_charts = view.history.charts.clone();
         let timeline_view = view.timeline;
+        let agent_session = config.local.agent_session();
         App {
             feed: config.feed,
             clock: config.clock,
@@ -535,7 +536,7 @@ impl App {
             normal_window: None,
             window_maximized,
             ctx: None,
-            model: Model::default(),
+            model: Model::in_session(agent_session),
             history,
             pending_charts,
             charts_known: false,
@@ -761,6 +762,8 @@ impl App {
                 self.span_asked = None;
                 self.now_records = pages::now::tops::Asked::default();
                 self.recording.reset();
+                // Item 565: the session of this window, asked once per connection.
+                self.refresh_agent_session();
             }
             // BC-761: no page sees a time that its arithmetic could overflow on.
             match self.model.apply(crate::ui::sane::event(event)) {
@@ -892,7 +895,8 @@ impl App {
             .endpoint
             .as_ref()
             .is_some_and(|e| e.name == perfy_ipc::name::UI_PIPE);
-        if service {
+        // Item 565 (BC-3515): an agent started from another session than the console's is not counted.
+        if service && self.model.agent_session.counts_agent_started_here() {
             self.start_agent();
         }
     }
@@ -916,7 +920,12 @@ impl App {
             .endpoint
             .as_ref()
             .is_some_and(|e| e.name == perfy_ipc::name::UI_PIPE);
-        if missing && service && self.local.agent_starts_at_sign_in() {
+        // Item 565: an agent started from another session than the console's is not counted.
+        if missing
+            && service
+            && self.model.agent_session.counts_agent_started_here()
+            && self.local.agent_starts_at_sign_in()
+        {
             self.start_agent();
             let started = self.pending_agent_start.is_some();
             self.agent_note = self.agent_note.take().map(|note| {
@@ -1845,6 +1854,12 @@ impl App {
             egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Disconnected banner")
         });
         ui.add_space(8.0);
+    }
+
+    /// Asks the session of this window again ([`crate::ui::agent_session::AgentSession`], item 565): two cheap
+    /// session queries, made once per connection and once per page open of About and Components.
+    pub(crate) fn refresh_agent_session(&mut self) {
+        self.model.agent_session = self.local.agent_session();
     }
 
     /// Starts the agent for the Start buttons of About and Now (UIR-17, UIR-18), unless a start is

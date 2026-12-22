@@ -172,6 +172,17 @@ fn an_agent_turned_off_at_sign_in_is_not_started() {
     assert_eq!(w.h.state().agent_note(), None);
 }
 
+/// Item 565 (BC-3513): the collector counts only the agent of the console session, so a window in another session
+/// (Remote Desktop) starts none by itself.
+#[test]
+fn a_window_in_another_session_starts_no_agent_by_itself() {
+    let mut local = FixedLocal::default();
+    local.session = perfy::ui::agent_session::AgentSession::Other;
+    let w = window(DARK, true, Some(Endpoint::service()), local);
+    assert_eq!(w.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(w.h.state().agent_note(), None);
+}
+
 #[test]
 fn a_running_agent_is_not_started_again() {
     let w = window(

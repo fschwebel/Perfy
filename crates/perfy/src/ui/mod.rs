@@ -6,6 +6,7 @@
 //! `GLUTIN_WGL_OPENGL_DLL` refused (glutin C1).
 
 pub mod accent;
+pub mod agent_session;
 pub mod app;
 pub mod changelog;
 pub mod cpu_view;

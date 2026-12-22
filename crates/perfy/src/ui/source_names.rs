@@ -5,6 +5,7 @@
 //!
 //! Owner: Phase 1 track N2 (docs/design/ui-review-2026-10-06.md §6).
 
+use crate::ui::agent_session::AgentSession;
 pub use perfy_model::source_names::{
     EVENT_SOURCES, HOST_PARTS, SOURCES, SourceName, display_name, lookup,
 };
@@ -123,6 +124,12 @@ fn turned_off_sentence(id: &str) -> String {
 /// `NotPresent`); `UnsafeDirectoryAcl` is a file or folder that is not admin-only, a reparse point or hard link, or
 /// a foreign module loaded with the vendor's; `VersionNotAllowListed` includes the end of the signer window.
 pub fn source_reason_sentence(id: &str, reason: ReasonCode) -> String {
+    source_reason_sentence_in(AgentSession::Console, id, reason)
+}
+
+/// [`source_reason_sentence`] for a window in `session` (item 565): `NoAgentInSession` is worded for a window whose
+/// session is not the one whose agent the collector counts ([`AgentSession::no_agent_sentence`]).
+pub fn source_reason_sentence_in(session: AgentSession, id: &str, reason: ReasonCode) -> String {
     use ReasonCode::*;
     let c = component(id);
     let cap = capitalised(&c);
@@ -187,6 +194,7 @@ pub fn source_reason_sentence(id: &str, reason: ReasonCode) -> String {
              minute.",
             change_sentence(id)
         ),
+        (_, NoAgentInSession) => session.no_agent_sentence().to_owned(),
         (_, r) => generic_sentence(r).to_owned(),
     }
 }
@@ -215,6 +223,11 @@ pub fn reason_sentence(reason: ReasonCode) -> String {
 /// fell back to `ReasonCode::describe`, the logs' developer text). Every reason is listed, so a new reason gets its
 /// words here; About's Sources table has the full sentence ([`source_reason_sentence`]).
 pub fn reason_short(id: &str, reason: ReasonCode) -> String {
+    reason_short_in(AgentSession::Console, id, reason)
+}
+
+/// [`reason_short`] for a window in `session` (item 565).
+pub fn reason_short_in(session: AgentSession, id: &str, reason: ReasonCode) -> String {
     use ReasonCode::*;
     let c = component(id);
     let text = match reason {
@@ -223,7 +236,7 @@ pub fn reason_short(id: &str, reason: ReasonCode) -> String {
         NeedsElevation => "needs administrator rights",
         NeedsUserSession => "needs a signed-in user",
         NoUserLoggedOn => "no user signed in",
-        NoAgentInSession => "the Perfy agent is not running in this session",
+        NoAgentInSession => session.no_agent_short(),
         VendorRuntimeMissing => {
             "a Visual C++ runtime file is missing: install the Visual C++ Redistributable"
         }
@@ -624,7 +637,7 @@ fn generic_sentence(reason: ReasonCode) -> &'static str {
             "It needs an interactive user session and runs in the Perfy agent."
         }
         ReasonCode::NoUserLoggedOn => "No user is signed in.",
-        ReasonCode::NoAgentInSession => "The Perfy agent is not running in this session.",
+        ReasonCode::NoAgentInSession => AgentSession::Console.no_agent_sentence(),
         ReasonCode::VendorRuntimeMissing => {
             "A Microsoft Visual C++ runtime file it needs is missing from Windows' System32 folder: install the \
              current Microsoft Visual C++ Redistributable for x64, then restart Windows."
@@ -822,6 +835,41 @@ mod tests {
         );
     }
 
+    /// Item 565 (BC-3513): the sentence and the card phrase of a missing agent depend on the window's session; every
+    /// other reason reads the same in both.
+    #[test]
+    fn the_missing_agent_is_worded_for_the_window_s_session() {
+        let reason = ReasonCode::NoAgentInSession;
+        assert_eq!(
+            source_reason_sentence_in(AgentSession::Console, "adlx", reason),
+            "The Perfy agent is not running in this session."
+        );
+        assert_eq!(
+            source_reason_sentence_in(AgentSession::Other, "adlx", reason),
+            AgentSession::Other.no_agent_sentence()
+        );
+        assert_eq!(
+            reason_short_in(AgentSession::Console, "adlx", reason),
+            "the Perfy agent is not running in this session"
+        );
+        assert_eq!(
+            reason_short_in(AgentSession::Other, "adlx", reason),
+            AgentSession::Other.no_agent_short()
+        );
+        for &r in ReasonCode::all().iter().filter(|r| **r != reason) {
+            assert_eq!(
+                source_reason_sentence_in(AgentSession::Other, "adlx", r),
+                source_reason_sentence("adlx", r),
+                "{r:?}"
+            );
+            assert_eq!(
+                reason_short_in(AgentSession::Other, "adlx", r),
+                reason_short("adlx", r),
+                "{r:?}"
+            );
+        }
+    }
+
     /// Item 496 (W-06): every reason has a card phrase of its own, without the internal words of the logs' developer
     /// texts (`ReasonCode::describe`).
     #[test]
@@ -840,8 +888,11 @@ mod tests {
     #[test]
     fn frame_timing_without_a_target_is_not_called_a_config_toml_setting() {
         let sentence = source_reason_sentence("presentmon", ReasonCode::DisabledByConfig);
-        let phrase =
-            crate::ui::pages::now::reason_phrase("presentmon", Some(ReasonCode::DisabledByConfig));
+        let phrase = crate::ui::pages::now::reason_phrase(
+            AgentSession::Console,
+            "presentmon",
+            Some(ReasonCode::DisabledByConfig),
+        );
         assert!(
             sentence.contains("--frame-target") && phrase.contains("--frame-target"),
             "{sentence} / {phrase}"
