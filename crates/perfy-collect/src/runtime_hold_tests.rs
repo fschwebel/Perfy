@@ -276,6 +276,12 @@ fn a_hold_during_a_tick_stops_the_rest_of_the_tick() {
         assert!(start.elapsed() < WAIT, "tick 1's frame was not closed");
         std::thread::sleep(Duration::from_millis(2));
     }
+    // BC-3462: the supervisor closes that frame by the clock, whether or not the lane has woken for tick 2; a lane
+    // that wakes after the Release reads the Hold and the Release together and samples tick 2.
+    assert!(
+        h.ticker.wait_for_idle(1, WAIT),
+        "the lane read the Hold at 2 s"
+    );
     assert!(events.send_and_wait(Release, WAIT));
     h.advance(1, S);
     let f = h.frame();

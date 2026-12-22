@@ -34,7 +34,8 @@ fn battery_config(
 
 /// The status of provider `index` once the supervisor has published it: it publishes the statuses after handing
 /// the frames to the sink, so a test that just received a frame waits for the status that is not `Ok` (the
-/// clock does not move meanwhile, so nothing else changes it).
+/// clock does not move meanwhile, so nothing else changes it). The wait ends at that status, within [`WAIT`] like
+/// the harness's other waits (BC-2910).
 fn published_status(h: &Harness, index: usize) -> SourceStatus {
     let start = Instant::now();
     loop {
@@ -43,7 +44,7 @@ fn published_status(h: &Harness, index: usize) -> SourceStatus {
             .statuses()
             .get(index)
             .map_or(SourceStatus::Ok, |s| s.status.clone());
-        if !status.is_ok() || start.elapsed() > Duration::from_secs(2) {
+        if !status.is_ok() || start.elapsed() > WAIT {
             return status;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -1875,10 +1876,15 @@ fn stalled_sink() -> Stall {
         RuntimeOptions::default(),
     )
     .expect("start");
-    let took = |ticks: usize| {
+    // Waits until the sink has taken the frame of `tick` (seconds after T0).
+    let took = |tick: i64| {
         let start = Instant::now();
-        while lock(&taken).len() < ticks {
-            assert!(start.elapsed() < WAIT, "{:?}", lock(&taken));
+        while !lock(&taken).contains(&tick) {
+            assert!(
+                start.elapsed() < WAIT,
+                "no frame of {tick} s: {:?}",
+                lock(&taken)
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     };
@@ -1901,8 +1907,9 @@ fn stalled_sink() -> Stall {
     // The lane finishes the tick it was held in, then waits for the next one.
     assert!(ticker.wait_for_idle(1, WAIT), "the lane goes on");
     ticker.advance_micros(S);
-    let after = lock(&taken).len();
-    took(after + 1);
+    // BC-3463: the frame of that tick, named by its tick; a count of the frames read after this step can include it
+    // already, and one more is then never taken.
+    took(1 + STALLED_TICKS + 1);
     assert!(ticker.wait_for_idle(1, WAIT));
     let stopped = handle.stop().expect("stop");
     Stall {

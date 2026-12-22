@@ -2970,6 +2970,16 @@ mod tests {
         !h.ticker.wait_for_idle(1, Duration::from_millis(300))
     }
 
+    /// Waits (real time) until the supervisor has taken provider `index`'s report of `tick`: its published status
+    /// names that tick or a later one (the supervisor publishes the statuses after each look).
+    fn wait_reported(h: &Harness, index: usize, tick: Timestamp) {
+        let start = Instant::now();
+        while h.handle.statuses().get(index).and_then(|s| s.last_tick) < Some(tick) {
+            assert!(start.elapsed() < WAIT, "no report of {tick:?} from {index}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn a_hung_provider_is_abandoned_and_the_fast_lane_restarts_without_it_after_a_backoff() {
         let (hung, entered, release) = hanging("h");
@@ -3024,6 +3034,10 @@ mod tests {
         // Restart 1 at 4.1 s; the next tick, 5 s, hangs in i.
         h.advance(1, 900_000);
         entered2.recv_timeout(WAIT).expect("i hangs at 5 s");
+        // BC-3462: a's report of 5 s is sent before i's call, and the supervisor takes it at a look of its own. A
+        // look that reads the clock moved below before it takes the report judges i hung first: i has then left the
+        // group when the frame closes, and gets no STALE sample.
+        wait_reported(&h, 0, at(5 * S));
         h.ticker.advance_micros(2_100_000);
         h.wait_for_log("fast lane abandoned", 2);
         let f = h.frame();
@@ -3097,6 +3111,10 @@ mod tests {
         let h = Harness::start(vec![a, b]);
         h.advance(2, 600_000);
         entered.recv_timeout(WAIT).expect("b is in its call");
+        // BC-3462: that b is in its call says nothing of the fast lane. A lane that reads the Suspend before it
+        // samples skips tick 1, and a report of 1 s that the supervisor takes after the Suspend's flush is not in
+        // it. Once the fast lane waits for 2 s, a's report is in the queue, which the Suspend takes before it flushes.
+        assert!(h.ticker.wait_for_idle(1, WAIT), "a reported 1 s");
         let events = h.handle.events();
         assert!(
             events.send_and_wait(RuntimeEvent::Suspend, WAIT),
