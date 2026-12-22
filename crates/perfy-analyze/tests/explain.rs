@@ -270,8 +270,8 @@ fn a_source_without_a_usable_reading_is_named_with_its_state() {
              implausible readings)",
             "missing source: NVIDIA GPU (NVML) (no usable reading in the last 300 s: it was not available or reported \
              errors, sent no new reading and gave implausible readings; About, Sources says its current state)",
-            "missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no reading of it is stored for this \
-             range; About, Sources says its current state)",
+            "missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no reading of it is stored for the \
+             last 300 s; About, Sources says its current state)",
         ]
     );
 }

@@ -48,6 +48,10 @@ const NO_SDK: &str = "missing source: Ryzen Master SDK (Perfy's hardware sensors
 /// AMD's GPU library, whose series hold no sample, named for the agent of [`NO_AGENT`].
 const NO_ADLX: &str = "missing source: AMD GPU (ADLX) (no Perfy agent was running in the session shown on the \
                        computer's own screen; About, Sources says its current state)";
+/// AMD's GPU library without a sample over the 300 s up to the second while the agent reads (567-tests-1: the line
+/// names those 300 s, not the recomputed range, which reaches 80 s past the second).
+const ADLX_NOT_STORED: &str = "missing source: AMD GPU (ADLX) (no reading of it is stored for the last 300 s; About, \
+                               Sources says its current state)";
 
 /// The missing-source lines of an Explain trace.
 fn missing_in(text: &str) -> Vec<&str> {
@@ -1099,11 +1103,7 @@ fn explain_without_adlx_series(name: &str, agent: bool) -> Vec<String> {
 fn explain_guesses_no_reason_for_amd_gpu_library_without_series_while_the_agent_runs() {
     assert_eq!(
         explain_without_adlx_series("timeline-explain-adlx-agent", true),
-        [
-            NO_SDK,
-            "missing source: AMD GPU (ADLX) (no reading of it is stored for this range; About, Sources says its \
-             current state)"
-        ]
+        [NO_SDK, ADLX_NOT_STORED]
     );
 }
 
@@ -1154,12 +1154,17 @@ fn explain_adlx_gap(name: &str, refused: std::ops::Range<i64>, to: i64) -> Vec<S
 fn explain_names_amd_gpu_library_for_a_second_of_a_gap_after_its_return() {
     let after = explain_adlx_gap("timeline-explain-adlx-back", 100..700, 800);
     let during = explain_adlx_gap("timeline-explain-adlx-gap", 100..700, 600);
-    let named = [
-        NO_SDK,
-        "missing source: AMD GPU (ADLX) (no reading of it is stored for this range; About, Sources says its current \
-         state)",
-    ];
+    let named = [NO_SDK, ADLX_NOT_STORED];
     assert_eq!([after, during], [named, named]);
+}
+
+/// 567-tests-1 (BC-3471): ADLX refused from second 100 to 539, then allowed again. Second 500 is recomputed up to second
+/// 580, so ADLX's samples from second 540 on are read with it, but none is in the 300 s up to second 500: the line names
+/// those 300 s. It read "no reading of it is stored for this range", which the samples read after the second belied.
+#[test]
+fn explain_words_amd_gpu_library_by_the_300_s_up_to_the_second_when_it_returns_after_it() {
+    let lines = explain_adlx_gap("timeline-explain-adlx-soon", 100..540, 800);
+    assert_eq!(lines, [NO_SDK, ADLX_NOT_STORED]);
 }
 
 /// What PresentMon's provider writes for a second of a captured game: every frame series the classifier reads.
@@ -1258,7 +1263,7 @@ fn explain_names_frame_timing_without_any_series_in_the_store() {
             NO_AGENT,
             NO_SDK,
             NO_ADLX,
-            "missing source: Frame timing (PresentMon) (no reading of it is stored for this range; About, Sources \
+            "missing source: Frame timing (PresentMon) (no reading of it is stored for the last 300 s; About, Sources \
              says its current state)"
         ]
     );

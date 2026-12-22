@@ -90,7 +90,8 @@
 //! exist: PawnIO turned off wrote SOURCE_ERROR every second, and Explain said "missing sources: none". The online path
 //! and the recompute give the flags with the values ([`Mapper::map_flagged`], [`Mapper::slow_flagged`];
 //! [`Mapper::note_flagged`] for a second the recompute does not map); a source whose series have no sample at all (left
-//! out of the frames: PresentMon without a target, a reading carried) is not named.
+//! out of the frames: PresentMon without a target, a reading carried) is not named from flags; the sources listed
+//! without series (above) are then without series.
 
 use crate::advice::cpus::{self, CpuVendor};
 use crate::inventory::{

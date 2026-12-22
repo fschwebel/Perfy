@@ -3,8 +3,9 @@
 //! contributing signal with its value, thresholds and provenance; the rule path (idle gate, workload rule,
 //! causality marks, suppressions, tie-break, CAPPED tests); the confidence breakdown; missing sources, named as the
 //! window's About, Sources table names their rows (item 546, [`Source::name`]), with their `Unavailable` reason (or
-//! that no reading of them is stored), or with what their samples carried when none had a usable value over the 300 s
-//! up to the second (item 116, [`crate::signals::Missing`]); and the error signals that create no score.
+//! that no reading of them is stored for the 300 s up to the second), or with what their samples carried when none
+//! had a usable value over the 300 s up to the second (item 116, [`crate::signals::Missing`]); and the error signals
+//! that create no score.
 //!
 //! The rendered trace is read by users (Timeline's Explain panel, `perfy explain`): resources, states, reasons and
 //! workloads are written with the display names of the UI glossary (`perfy/src/ui/glossary.rs`: "CPU (single
@@ -326,8 +327,9 @@ fn unavailable_text(reason: ReasonCode) -> String {
 
 /// Why a source is missing, in words: the reason of a source that was not available at the second, in the past
 /// tense ("Perfy's hardware sensors service was not installed, or Perfy could not reach it"), that no reading of it is
-/// stored, or what the samples of a source carried when none had a usable value (item 116): "no usable reading in the
-/// last 300 s: it was not available or reported errors". SOURCE_ERROR is worded as broadly as the runtime writes it,
+/// stored for the 300 s up to the second ("no reading of it is stored for the last 300 s"), or what the samples of a
+/// source carried when none had a usable value (item 116): "no usable reading in the last 300 s: it was not available
+/// or reported errors". SOURCE_ERROR is worded as broadly as the runtime writes it,
 /// for a failed read and for a source that is absent, turned off or not installed alike (116-tests-3, BC-2750:
 /// "source errors" called a calm absence a fault); a sample STALE "sent no new reading", one IMPLAUSIBLE "gave
 /// implausible readings". A line whose cause is the source's state names where the window shows it
@@ -335,8 +337,11 @@ fn unavailable_text(reason: ReasonCode) -> String {
 pub fn missing_text(m: Missing) -> String {
     match m {
         Missing::Unavailable(reason) => unavailable_text(reason),
+        // Item 567 (567-tests-1, BC-3471): "for this range" was false once a source counted only from its samples over
+        // the 300 s up to the second, as the recompute also reads the 80 s after it, where the source may have them.
         Missing::NotStored => {
-            format!("no reading of it is stored for this range; {SOURCE_STATE_PAGE}")
+            let window = crate::mapper::SOURCE_WINDOW_US.div_euclid(1_000_000);
+            format!("no reading of it is stored for the last {window} s; {SOURCE_STATE_PAGE}")
         }
         Missing::NoReading(flags) => {
             let what: Vec<&str> = [

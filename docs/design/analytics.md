@@ -1093,13 +1093,14 @@ before it runs as a service (AGENTS.md §6).
   - the confidence breakdown: coverage, margin, independent signals, caps;
   - missing sources with their `Unavailable` reason, worded for the second explained (for example "Perfy's hardware
     sensors service was not installed, or Perfy could not reach it; Components says its current state"), or "no
-    reading of it is stored for this range" when the stored series cannot tell why; and, from the stored samples'
-    flags (item 116, BC-3419), each source of a series the classifier reads whose samples used over the 300 s up to
-    the second had no usable value and at least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those flags
-    ("missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no usable reading in the last 300 s: it was not
-    available or reported errors; About, Sources says its current state)"; `mapper::SOURCE_WINDOW_US`,
-    `SecondInput::unavailable`). Before, a source was counted present once it had series, so PawnIO switched off,
-    which wrote SOURCE_ERROR every second, left "missing sources: none".
+    reading of it is stored for the last 300 s" when the stored series cannot tell why (it read "for this range",
+    which samples stored in the 80 s after the second belied once item 567 counted the 300 s up to it; 567-tests-1,
+    BC-3471); and, from the stored samples' flags (item 116, BC-3419), each source of a series the classifier reads
+    whose samples used over the 300 s up to the second had no usable value and at least one flagged SOURCE_ERROR,
+    STALE or IMPLAUSIBLE, with those flags ("missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no
+    usable reading in the last 300 s: it was not available or reported errors; About, Sources says its current
+    state)"; `mapper::SOURCE_WINDOW_US`, `SecondInput::unavailable`). Before, a source was counted present once it
+    had series, so PawnIO switched off, which wrote SOURCE_ERROR every second, left "missing sources: none".
     - Each source is named as the window's About, Sources table names its row, where the line sends the reader: the
       display name of its catalogue source, from the one table of source names that the window reads too
       (`perfy_model::source_names`), followed by its part where one row holds two of Explain's sources ("GPU and disk
@@ -1141,7 +1142,9 @@ before it runs as a service (AGENTS.md §6).
       left the seconds of the gap without the library's line once it was back, while the same second explained during
       the gap named it, so the answer depended on when Explain was asked. A slower group's period without a sample of
       the series (stored as an invalid sample without a flag) is no sample. PresentMon keeps its store-wide rule
-      (below).
+      (below). Open (next step 529): a sample chunk that the daily job moved to quarantine reads as no sample, as the
+      quarantine row keeps no series to mark unread, so a source whose every series over the 300 s lost its chunks to
+      quarantine is named as without series, with a reason the stored data does not show.
     - A source name that two providers write is one source per provider (PDH's GPU counters and its disk counters),
       so the values of one never hide the other's failure.
     - The CPU's limit source is the vendor's (N3C-F10): an Intel CPU misses the IntelMSR reads, never the Ryzen
@@ -1154,16 +1157,16 @@ before it runs as a service (AGENTS.md §6).
       the 300 s, ADLX's or its ADL's, whatever metrics they hold (item 547, BC-3465; the agent reads ADL only for the GPUs that ADLX
       declared). Its presence was read from the hotspot temperature, board power, VRAM use and memory controller load
       of any provider: an NVIDIA GPU's NVML series of the last three hid the library's absence, and an AMD GPU whose
-      ADLX declared none of the four had it listed while it read. It is "no reading of it is stored for this range"
-      when the agent's session series gave a usable value over the window, as the agent declares no series for ADLX
-      refused, turned off or failing to open alike (item 546; it read "not present", also for the 300 s after the agent
-      stopped); otherwise the no-agent words above. The collector describes the agent's session series from its start,
-      an agent in the session or not, so their existence does not tell that the agent runs. Each source listed without
-      series counts its own series only, never a series of the same metric from another source.
+      ADLX declared none of the four had it listed while it read. It is "no reading of it is stored for the last
+      300 s" when the agent's session series gave a usable value over the window, as the agent declares no series for
+      ADLX refused, turned off or failing to open alike (item 546; it read "not present", also for the 300 s after the
+      agent stopped); otherwise the no-agent words above. The collector describes the agent's session series from its
+      start, an agent in the session or not, so their existence does not tell that the agent runs. Each source listed
+      without series counts its own series only, never a series of the same metric from another source.
     - PresentMon is listed only when the store holds none of its series, samples over the 300 s or not (item 567: its
       provider writes nothing for hours while its capture runs without a target): its capture never started (the FrameTiming
       feature not installed, the launcher's refusal, a start that failed, a console host without a frame target),
-      which the stored data does not tell apart, so "no reading of it is stored for this range" (item 546; it read
+      which the stored data does not tell apart, so "no reading of it is stored for the last 300 s" (item 546; it read
       "not present"). Its provider writes its series only while it has a frame target, and the recompute binds only
       the series with a sample in its range, so from 300 s after the last game they were left out, and PresentMon was
       named on every such second while the capture ran without a target; the recompute notes the series stored
