@@ -507,6 +507,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     clamped to `perfy_model::metrics::MAX_FRAME_FPS` (10 000).
   - R3-F02 2026-10-06: the mapper's fallback rate `1 / frame.time.p50` had no bound; bounded by `MAX_FRAME_FPS`.
   - 2026-12-06 (item 474, R474-F6): the collector's log files read whole by the elevated steps (fixed: 16 MiB per file).
+  - item 528's review (fa1d8f75), 2026-12-22 (528-robustness-2): `quarantine::raw_blocks_of`, `raw_rows_of_groups` and
+    `raw_rows_in` took a v3 quarantine row's stored `block_end` with no plausibility check, so one damaged integer far
+    in the future made the row meet every later range: the readers of item 529 took every later second of the series as
+    unknown, and the recompute of item 528's second part would have kept every later label in the relabel and read every
+    later second without the series in Explain. Fixed: the end is cut at the end of the block's UTC day (`span_end`),
+    and a row whose end is not after its start is skipped (`meets_sql`). Test: perfy-store
+    `quarantine::tests::a_damaged_block_end_is_cut_at_the_end_of_its_day`.
 
 ### BC-18 Panics crossing an FFI boundary
 
@@ -7109,7 +7116,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `relabel::tests::another_groups_undecodable_process_block_changes_no_relabelled_label`,
     `timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read`. Left as decided in
     49fc753e: D4's peak holder (`recompute::proc_seconds`), which gives no holder either way, quarantined block
-    included. Fixed by item 528 (20ab652d, below) for stored chunks, open for chunks moved to quarantine (next step 528)
+    included. Fixed by item 528 (20ab652d, below) for stored chunks, and moved ones by its second part (e5134dad, below)
     (older than the item, review 513-tests-2): `InputStream::next` kept `RawRead::points` and dropped
     `RawRead::corrupt`. A sample chunk of an analysed-group series that does not decode, stored or moved to quarantine,
     therefore read as a missing series over its block, and the relabel rewrites those seconds from the other inputs.
@@ -7162,17 +7169,48 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `explain_steps_the_seconds_whose_label_version_does_not_decode`,
     `explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read`,
     `explain_rebuilds_a_reference_whose_stored_block_does_not_decode`,
-    `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. Open: a chunk moved to quarantine
-    (its second part); a slower group's undecodable block and the day-wide span of a compacted day (BC-3454), both
-    decisions.
+    `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. Since closed: a chunk moved to
+    quarantine, by its second part (e5134dad, below); the day-wide span of a compacted day, by item 571 (2bd36ce4,
+    dc00a76d; BC-3454); a slower group's undecodable block, by item 571's second part (fe7c020c, below).
   - item 529 (059e92e7, review fixes 6c4403ce), 2026-12-22: a raw chunk moved to quarantine read as samples without a
     value from the next night on (the open instance from item 514). Fixed in `advice_reads::unread_spans` (every reader
     of items 514 and 530), `newest_where` and `query::render_now`; the label rollups leave its seconds out
     (`label_rollup::write_day`, BC-3491) and the cross scan adds back the hours they left out (BC-3492). Review fix
     6c4403ce: in the GAME seconds, such a block (and a block that does not decode in place) made the whole 30-day window
     a read error for as long as its quarantine row stayed. It now leaves out only its UTC day, named in the Inputs
-    paragraph (`GameFold::leave_out`, `DisplaysRead::days_left_out`; BC-3494). The recompute stays open (item 528's
-    second part). A row moved before schema v3 keeps no series and still reads as samples without a value.
+    paragraph (`GameFold::leave_out`, `DisplaysRead::days_left_out`; BC-3494). The recompute reads such rows since item
+    528's second part (e5134dad, below), and the slower groups' rows since item 571's second part (fe7c020c, below). A
+    row moved before schema v3 keeps no series and still reads as samples without a value.
+  - item 528's second part (e5134dad, review fixes fa1d8f75), 2026-12-22: `recompute::InputStream::next`
+    (`sample_blocks`), `thinned_seconds`, `stored_references`, `labelled` and the relabel's `label.version` read took a
+    raw chunk or ticks row moved to quarantine as samples without a value. The relabel rewrote at its next pass the
+    seconds its first pass kept (F10d's 04:00 block, 1397 s), and Explain read such a block without a note. Fixed: they
+    read `recompute::quarantined_rows` (at most `MAX_QUARANTINED_READ`, 8,192 rows per read) and take each row as the
+    same row undecodable in place. Tests:
+    `relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job`,
+    `timeline::tests::explain_reads_a_second_of_a_quarantined_sample_chunk_as_one_that_does_not_decode`,
+    `explain_names_the_seconds_of_a_quarantined_ticks_row_as_not_read`,
+    `explain_reads_a_quarantined_label_chunk_as_one_that_does_not_decode`; review (fa1d8f75):
+    `relabel::tests::a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode`,
+    `timeline::tests::explain_reads_a_quarantined_thinning_label_as_one_that_does_not_decode`,
+    `explain_rebuilds_a_reference_whose_stored_block_was_moved_to_quarantine`,
+    `explain_reads_a_quarantined_chunk_no_label_depends_on_as_one_that_does_not_decode`. Checked and left: `query now`,
+    the Advice readers and the timeline's label reads already read the quarantine (item 529); rows moved before v3 keep
+    no series (TM-91); the slower groups' blocks: item 571's second part (below).
+  - item 571's second part (fe7c020c, review fixes cb5316ef), 2026-12-22: `recompute::InputStream::next` kept the
+    corrupt rows of the analysed group only, and the quarantine read covered the analysed and label groups only, so a
+    slower group's block that does not decode, stored or moved to quarantine, read as that series missing for the
+    seconds that would use its samples: the relabel rewrote them and Explain named the source missing. Fixed:
+    `Mapper::slow_unread` and `unread_due`, `InputStream::slow_unread_ticks`, `slow_quarantined`, `slow_cause`. Tests:
+    relabel `the_seconds_that_use_an_undecodable_slow_block_keep_their_labels`, timeline
+    `explain_reads_a_second_of_an_undecodable_slow_block_from_the_series_that_decode`,
+    `explain_names_an_undecodable_slow_block_of_a_series_no_label_depends_on`; review (cb5316ef): relabel
+    `the_seconds_that_use_a_moved_or_unplaced_slow_block_keep_their_labels`, recompute
+    `the_seconds_that_use_an_undecodable_slow_block_are_the_same_read_whole_or_in_slices`,
+    `a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it`, timeline
+    `explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound`. Class search: the other `read_series`
+    callers in perfy-collector (`advice_reads`, `workload_cmd::day_values` and the label-hour read, the relabel's
+    version read, the recompute's label and reference reads) already handle `corrupt` or quarantine.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -19721,8 +19759,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   group), since item 529: `rg -n "read_series\(|read_series_kept\(|\.latest\(" crates/perfy-collector/src`; each read of
   a raw series takes the spans of the series' quarantined chunks and its group's quarantined ticks rows as unknown
   (`advice_reads::read_known`, `unread_spans`), and each read of its newest sample checks
-  `advice_reads::quarantined_at`; the recompute's reads do not yet (item 528's second part). A raw row moved before
-  schema v3 keeps no series and is not found.
+  `advice_reads::quarantined_at`; the recompute's reads take them through `recompute::quarantined_rows`, and the slower
+  groups' rows through `quarantined_rows_of` (item 528's second part, item 571). A raw row moved before schema v3 keeps
+  no series and is not found.
 - **Prevention**: a reader of process rows gets its blocks through `recompute::undecodable_blocks`, which returns the
   stored blocks that do not decode and the quarantined ones (`quarantine::rows_in`, `StoreView::quarantined`). A
   `proc_block` row in quarantine keeps no group (schema v3 fills `sample_group` for raw rows only): a quarantined block
@@ -19746,7 +19785,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     without a tick, in every reader of a raw series, and the quarantine table kept no group or series to attribute it
     to. Fixed: schema v3 keeps the row's group, series and block end (`quarantine::move_row`, BC-3490);
     `advice_reads::unread_spans` and `quarantined_at` take its block as unknown; the label rollups leave its seconds out
-    (BC-3491). Open: the recompute (item 528's second part); rows moved before schema v3.
+    (BC-3491). The recompute: item 528's second part (e5134dad, below). Open: rows moved before schema v3.
+  - item 528's second part (e5134dad, review fixes fa1d8f75), 2026-12-22: the recompute (the relabel's replay, Explain)
+    read a raw chunk or ticks row of the analysed or label group moved to quarantine as samples without a value, or as
+    seconds without a tick; it now takes each as the same row that does not decode in place
+    (`recompute::quarantined_rows`; the instance under BC-977). Item 571's second part (fe7c020c) reads the slower
+    groups' moved rows the same way (`slow_quarantined`).
 
 ### BC-3402 A skipped element passed over the step that drains the state carried to it
 
@@ -20406,6 +20450,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the online classifier's earlier start alone, while the recompute's range held seconds it could not read. Fixed: the
     note names those seconds too (the `unread` argument of `stored_record_line`). Test:
     `timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`.
+  - item 528's second part (e5134dad), 2026-12-22 (review 567-correctness-1): a source whose every series over the 300 s
+    up to the second lost its chunks to quarantine had no sample there, so Explain named it as without series (IntelMSR
+    in the broker's words, a running agent as not in the session). Fixed: the quarantined spans go through
+    `Mapper::note_unread`, every unread block that holds the second included. Test:
+    `timeline::tests::explain_names_no_source_whose_chunks_were_moved_to_quarantine`.
 
 ### BC-3422 A test of a refusal rule whose inputs never break that rule alone
 
@@ -21165,8 +21214,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 571 (2bd36ce4, dc00a76d), 2026-12-22: Explain reads such a block's seconds from the series that decode
     (`InputStream::read_from_what_decodes`), and the relabel keeps the day. The explained-without line and the window's
     note name no writer of the stored label (571-tests-1: the relabel writes labels too). Checked and left:
-    `advice_reads::unread_spans` (Advice's own rule, advisor.md §12.5a). Open (next step 571, its second part): a slower
-    group's undecodable block still reads as that series missing for the seconds that use its samples.
+    `advice_reads::unread_spans` (Advice's own rule, advisor.md §12.5a). Closed by item 571's second part (fe7c020c,
+    cb5316ef): a slower group's block (a UTC day) of a series that can change the labels leaves the seconds that would
+    use its samples out of the relabel, up to a day for one block, and Explain reads them from the series that decode
+    (tests `the_seconds_that_use_an_undecodable_slow_block_keep_their_labels`,
+    `the_seconds_that_use_a_moved_or_unplaced_slow_block_keep_their_labels`; slices and look-back:
+    `the_seconds_that_use_an_undecodable_slow_block_are_the_same_read_whole_or_in_slices`,
+    `a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it`).
 
 ### BC-3455 A rule of several conditions tested only on cases that meet them all
 
@@ -21558,11 +21612,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     sources' wording follows the same rule.
   - Checked and left: `workload_cmd::gpu_power_limit_read`, `cpu_temperature_read` and `advice_cmd`'s newest-reading
     check compare `last_ts` with a window that ends at the newest stored data.
-  - Open (next step 528, its second part, which needs the group and series that next step 529 keeps in the quarantine
-    rows; review 567-correctness-1): a sample chunk moved to quarantine reads as no sample and leaves no unread note, so
-    a source whose every series over the window lost its chunks to quarantine is named as without series, with a reason
-    the stored data does not show. Fix: `InputStream` calls `Mapper::note_unread` for the quarantined sample chunks of
-    the series it reads.
+  - item 528's second part (e5134dad), 2026-12-22 (review 567-correctness-1): a sample chunk moved to quarantine read as
+    no sample and left no unread note, so a source whose every series over the window lost its chunks to quarantine was
+    named as without series, with a reason the stored data does not show. Fixed: `InputStream` calls
+    `Mapper::note_unread` for the quarantined spans of the series it reads, every unread block that holds the second
+    included (also under BC-3421). Test:
+    `timeline::tests::explain_names_no_source_whose_chunks_were_moved_to_quarantine`.
 
 ### BC-3471 A missing-source line worded for a wider span than the rule that names the source
 
@@ -21655,6 +21710,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: `recompute::undecodable_blocks` (process blocks, which are not compacted); `unread_spans` for
     stored corrupt rows (their own block is still there); `quarantine::raw_rows_in` and
     `workload_cmd::quarantined_label_hours` (6c4403ce) read the stored end.
+  - item 528's second part (e5134dad), 2026-12-22: the recompute's spans of quarantined raw rows come from the stored
+    `block_end` (`QuarantinedRaw::block`), never from `view.block_end` at read time (prevented). Test:
+    `timeline::tests::explain_reads_a_chunk_moved_before_its_day_was_compacted_over_its_own_block`, which fails with the
+    end read at read time once the day is compacted around the moved chunk.
+  - Checked and left (item 528's second part): `corrupt_blocks` and `sample_blocks` take `view.block_end` for rows still
+    stored and undecodable in place, whose own block is there.
 
 ### BC-3491 Derived data written from records with an unknown input as if the input were absent
 
@@ -21984,7 +22045,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `ui_sensors::a_missing_agent_program_keeps_its_repair_advice_in_another_session`,
   `ui_now::a_missing_agent_is_said_without_a_start_button_in_another_session`,
   `ui_agent_autostart::a_session_switch_that_keeps_the_pipe_changes_the_banner_at_the_next_status`,
-  `ui::source_names::tests::the_missing_agent_is_worded_for_the_window_s_session`.
+  `ui::source_names::tests::the_missing_agent_is_worded_for_the_window_s_session`. Item 576: perfy `report` and
+  `hwreport` `the_report_in_another_session_says_which_agent_counts` (both fail with the renderers set back to the
+  console words), `report` `the_report_in_the_console_session_keeps_the_no_agent_line` and
+  `a_failed_session_query_keeps_the_console_line_in_the_report`, `hwreport`
+  `the_report_in_the_console_session_keeps_the_no_agent_words` and
+  `a_failed_session_query_keeps_the_console_words_in_the_report`,
+  `ui_support::copy_the_report_in_another_session_says_which_agent_counts`,
+  `ui::agent_session::tests::the_status_line_of_a_report_is_worded_for_the_session`.
 - **Instances**:
   - 2026-12-22 (item 565, ac6204dc): About, Components, Hardware support and the Now banner in another session (fixed).
   - 2026-12-22 (review of item 565, 55b8b9de): the pair was read only at a connection and at the first local check, so a
@@ -21992,11 +22060,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     reply). In the same review, the other-session texts sent the user to "open Perfy in that session", where nobody may
     be signed in, and hid the Repair advice of a missing perfy-agent.exe (fixed: the sign-in step;
     `AgentOffer::NotInstalled` first).
-  - Open (next step 576): `perfy report` and `perfy report --hardware` still say "No Perfy agent in
-    this session" when the command runs in another session: `cli/report.rs` `render` and `cli/hwreport.rs`
-    `sources_section` write `pages::now::NO_AGENT`, and the hardware report's support lines come from
-    `support::Input::from_replies`, which keeps `AgentSession::Console`. The CLI has no window to read the session from,
-    and a golden must not read the PC's sessions, so the pair is to be injected.
+  - 2026-12-22 (item 576, f321fc1a): `perfy report` and `perfy report --hardware` (the Sources line, the Hardware
+    support lines and the sources' status cells) said "No Perfy agent in this session" when the command ran in another
+    session (fixed: the pair is read once per command by `ui::local::agent_session_now` and injected as
+    `ReportInput::agent_session` and `HardwareInput::agent_session`; BC-3594).
 
 ### BC-3514 A kept value whose key omits an input that a new field changed
 
@@ -22175,3 +22242,161 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   campaign fail with the old skip of the name Now.
 - **Instances**: item 553 (ad0e3547), 2026-12-22: `ui_faults` `press_widgets`, `common::open` and `ui_shell`'s
   every-page loop (fixed). Pressing the range bar's Now on hostile data found no window defect.
+
+### BC-3570 A read bounded by a LIMIT of max + 1 whose skipped rows are not counted against max
+
+- **Class**: a read asks SQLite for `max + 1` rows, so that the extra row tells that more rows meet the range, but its
+  loop skips some rows (an out-of-range id, a damaged value) without counting them. A skipped row then takes the place
+  of the extra one: the read ends with at most `max` rows and says that nothing more meets the range, while the rows
+  past the LIMIT were never read.
+- **Seen in**: item 528's review (528-robustness-1), 2026-12-22: perfy-store `quarantine::raw_rows_of_groups` skipped a
+  row whose series was out of `u32` range (`Some(Err(_)) => continue`) before its `out.rows.len() >= max` check. The
+  recompute took such a read as whole, so the seconds of the rows past the LIMIT would have read as samples without a
+  value, the defect the read exists to prevent.
+- **Search**: `rg -n "saturating_add\(1\)|LIMIT \?" crates/perfy-store/src --glob '!*tests*'` (most hits of the first
+  pattern are counters). For each read with a LIMIT of one past its bound, check that every row returned counts toward
+  the bound, the rows it skips included.
+- **Prevention**: count every row returned (`seen`), kept or skipped, and set `more` when `seen > max`.
+- **Regression test**: default tier. perfy-store
+  `quarantine::tests::the_raw_rows_of_some_groups_are_read_up_to_their_bound`, with a damaged row placed first: with the
+  old count and `max` 2, the read returned 2 rows and `more` false.
+- **Instances**:
+  - item 528's review (fa1d8f75), 2026-12-22: `quarantine::raw_rows_of_groups` (fixed).
+  - Open (next step 583): the search ran in the quarantine module only; the other LIMIT reads of
+    perfy-store (20 `LIMIT ?` statements in 9 files on 2026-12-22) were not checked.
+
+### BC-3571 A row moved to quarantine taken as unread after the store wrote its place again
+
+- **Class**: a reader takes a raw row moved to quarantine as data it could not read for as long as the quarantine row
+  exists (until retention deletes it). Where a later writer writes the row's place again (the relabel rewrites every
+  label series of a block it relabels, and a moved `label.version` chunk makes its block pending), the reader still
+  names the rewritten seconds as unread and ignores the new data.
+- **Seen in**: item 528's review (528-correctness-1), 2026-12-22, in e5134dad: `recompute::corrupt_blocks` gave Explain
+  "labels not read: label.version: the block of ... does not decode" over a block the relabel had written again, and
+  `StoredReferences::at` ignored a rewritten reference clock, until retention deleted the quarantine row.
+- **Search**: `rg -n "quarantined_blocks|quarantined_raw|raw_rows_in|raw_blocks_of|quarantined_rows" crates --glob
+  '!*tests*'`. For each reader of label-group rows, check whether the relabel can write the row's place again after the
+  move.
+- **Prevention**: `recompute::moved_chunk_ticks` takes as unread only the ticks of a moved chunk at which the read has
+  neither a value nor a flag, which is what the reader gives for a chunk no longer stored. The ticks at which the store
+  holds a sample again are read; the seconds a relabel kept hold no sample and stay unread.
+- **Regression test**: default tier. perfy-collector
+  `relabel::tests::a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read`: it moves F10d's 00:00
+  `label.version` chunk, checks that the block is pending, runs the relabel and expects no "labels not read" line in
+  Explain of 04:00:10. It fails without the fix.
+- **Instances**:
+  - item 528's review (fa1d8f75), 2026-12-22: `recompute::corrupt_blocks` (the label versions, states, confidences and
+    reference clocks of Explain and the relabel) and `slow_unread_ticks` (fixed).
+  - Open (next step 581): `advice_reads::unread_spans` and `quarantined_at` (item 529) still take a
+    moved label-group chunk's whole block as unknown after a relabel wrote it again, so the readers of items 514 and 530
+    read the rewritten labels as unknown, which loses them without reading a wrong one. Fixing it needs a tick-level
+    rule in perfy-collector `advice_reads`.
+  - Checked and left: perfy-store `label_rollup::quarantined_spans`. The rollups of a day are written once, and
+    `write_day_if_whole` refuses a day with a quarantined row, so no rollup is written after such a rewrite.
+
+### BC-3573 A round-up to a multiple through a saturating sum gives a value below its input at the top of the range
+
+- **Class**: `x.saturating_add(n - 1).div_euclid(n) * n` rounds `x` up to a multiple of `n`. Within `n` of `i64::MAX`
+  the sum saturates, and `i64::MAX` rounded down to a multiple of `n` lies below `x`. The "first multiple at or after x"
+  then lies before `x`: a range gets a point outside it, or an end lies before the time it should cover.
+- **Seen in**: item 571's review (571-tests-1), 2026-12-22: `recompute::grid_ticks` (the tick grid of a slower group's
+  block whose ticks are unknown) gave a tick before its range for a start within a period of `i64::MAX`.
+- **Search**: `rg -n -U "saturating_add\([^)]*saturating_sub\(1\)\)\s*\.div_euclid" crates`.
+- **Prevention**: round up with `rem_euclid` and a checked add: with `offset = x.rem_euclid(n)`, the result is `x` when
+  `offset` is 0, else `x.checked_add(n - offset)`, where `None` means that no multiple remains in range.
+- **Regression test**: default tier. perfy-collector `recompute::tests::the_tick_grid_of_a_block_lies_within_its_range`
+  (alignment, an empty or reversed range, a period of 0 or less, the last tick before the end, both ends of the time
+  scale). It fails with the old rounding.
+- **Instances**:
+  - item 571's review (cb5316ef), 2026-12-22: `recompute::grid_ticks` (fixed).
+  - Open (next step 582): perfy `ui/pages/history/navigator.rs` `on_grid` rounds the navigator's query end up
+    the same way, so for a `to` within one column width of `i64::MAX` the end lies before `to`.
+  - Checked and left: the round-downs of the class search (`div_euclid(n).saturating_mul(n)`), which stay at or below
+    their input.
+
+### BC-3594 A command's renderer that reuses a window sentence without the state the window keys it on
+
+- **Class**: the window and the commands (`perfy report`, `perfy report --hardware`, the window's copies of the reports)
+  share constants and `Display` texts. When the window starts wording a sentence by a new input (here the session),
+  every other writer of the same sentence keeps the old words until it takes the input too. The writer is a constant
+  used directly (`pages::now::NO_AGENT`), a `Display` of `SourceStatus`, or a `source_reason_sentence` call without the
+  session. A form of BC-3513.
+- **Seen in**: item 576 (2026-12-22, f321fc1a; found by item 565's review, in the code): for a command run in another
+  session than the console's (a Remote Desktop session, a switched-out user), both reports said "No Perfy agent in this
+  session" and gave the agent's sources "unavailable: the Perfy agent is not running in this session", and the hardware
+  report's support lines said "The Perfy agent is not running in this session."
+- **Search**: `rg -n
+  "NO_AGENT|no_agent_sentence|source_reason_sentence\(|reason_short\(|status\.to_string\(\)|describe\(\)"
+  crates/perfy/src`, then every writer of a sentence that the window words by a state.
+- **Prevention**: the state is an input field of the renderer (`ReportInput::agent_session`,
+  `HardwareInput::agent_session`, `Answers::agent_session`), read once per command (`ui::local::agent_session_now`) and
+  never inside the renderer. `AgentSession::status_text` words a status line for the session.
+- **Regression test**: default tier. perfy `report` and `hwreport`
+  `the_report_in_another_session_says_which_agent_counts` (both fail with the renderers set back to the console words),
+  `ui_support::copy_the_report_in_another_session_says_which_agent_counts`,
+  `ui::agent_session::tests::the_status_line_of_a_report_is_worded_for_the_session`, and the console-session and
+  failed-query tests listed under BC-3513.
+- **Instances**:
+  - item 576 (f321fc1a), 2026-12-22: both reports' Sources line and sources' status cells, and the hardware report's
+    support lines (fixed).
+  - Open (next step 579): a part of the agent's merged GPU status whose reason is `NoAgentInSession` keeps
+    the console words in both reports (`source_names::own_words`, through `ReasonCode::describe`) and on About and
+    Components (`source_names::gpu_reason_line`, through `part_sentence`, which calls `source_reason_sentence` without
+    the session). No part of the current agent carries that reason.
+  - Checked and left: `generic_sentence`'s `NoAgentInSession` arm, which `source_reason_sentence_in` never reaches (its
+    own arm for that reason comes first).
+
+### BC-3597 A caught panic reported by its message alone
+
+- **Class**: a handler that catches a panic (`catch_unwind`) shows or logs the payload's message without where the panic
+  happened. Only the panic hook sees the location: a payload raised again with `resume_unwind` (winit's window
+  procedure) carries none. The companion of BC-3511 (item 266), which chose the advice by the panic's origin.
+- **Seen in**: item 578 (2026-12-22, bbfa9d56; found by item 266, D2): the start-failure box, which asks the user to
+  report the problem with its technical detail, held "panic: <message>" without the file or line.
+- **Search**: `rg -n "catch_unwind|resume_unwind|set_hook" crates --type rust`, then check what each handler keeps of
+  the payload (`ui::start::run_guarded`, `ui/guard.rs` `message_of`, `perfy-agent/src/contain.rs` `panic_message`,
+  `perfy-collect/src/frametiming/supervisor.rs`, `perfy-broker/src/setup/lib.rs`).
+- **Prevention**: `ui::start::PanicSite` (the file and line recorded by the hook), `End::Panic { at }` and
+  `ui::start::panic_text`.
+- **Regression test**: default tier. perfy
+  `ui::start::tests::the_detail_of_a_window_stopped_by_a_panic_names_its_file_and_line`,
+  `the_detail_of_a_panic_keeps_the_crate_of_its_place_and_redacts_the_message`,
+  `a_long_panic_message_keeps_the_place_in_the_detail`.
+- **Instances**:
+  - item 578 (bbfa9d56, 9aab3fd0), 2026-12-22: the window's start-failure box and its line on standard error (fixed).
+  - Open (next step 580): a page's failure notice (`ui/guard.rs` `message_of`) shows the message alone; its
+    text is user-visible, so it needs its own wording decision.
+  - Not checked: the agent's source failure cause (`perfy-agent/src/contain.rs` `panic_message`) and the collector's
+    frame-timing supervisor (`perfy-collect/src/frametiming/supervisor.rs`).
+
+### BC-3598 A source path in a report: a build folder shown, a name too short to trace, or cut off by a long message
+
+- **Class**: a text meant for a report and bounded by a byte cut carries a source path as the build recorded it (the
+  profile folder in a debug build, the registry's folder, a release build's remapped roots); or cuts the path to its
+  last component, which many crates share (`mod.rs`, `lib.rs`), so that the report cannot be traced; or puts a
+  variable-length message before a fixed-size fact, so that the cut takes the fact off.
+- **Seen in**: item 578 (2026-12-22, bbfa9d56, then 9aab3fd0 after its review): the panic's place was first cut to its
+  file name ("(at mod.rs:57)"), then kept from the crate's folder; `detail()`'s file-name cut of `.rs:` words would also
+  have cut the place back.
+- **Search**: `rg -n "location\(\)|file!\(\)|\.file\(\)|rsplit\(\[" crates --type rust` for a path put into a text. For
+  each bounded text, check whether a long message before it could push a fixed part past the bound.
+- **Prevention**: `ui::start::source_place` (the path from the crate's folder: `crates\perfy*`, the registry's
+  `<name>-<x.y.z>`, `library\core|alloc|std`; the file name otherwise; the middle folders elided beyond the bound), used
+  by both `PanicSite::shown` and `detail()`; the place escaped and bounded to `MAX_SITE_FILE` (72 bytes); `panic_text`
+  (the message redacted, then cut to 200 bytes, then the place), with a const assertion that the parts fit in
+  `MAX_DETAIL`.
+- **Regression test**: default tier. perfy
+  `ui::start::tests::the_place_of_a_panic_names_its_crate_and_no_folder_above_it`,
+  `the_detail_of_a_panic_keeps_the_crate_of_its_place_and_redacts_the_message`,
+  `a_long_place_keeps_its_crate_and_file_within_the_bound`, `a_control_character_in_the_place_is_escaped`,
+  `a_long_panic_message_keeps_the_place_in_the_detail`,
+  `the_detail_keeps_a_source_files_crate_part_and_no_folder_above_it`. The file-name-only place fails 9 tests, `shown`
+  without `sanitize::text` 2, and `detail()`'s former file-name cut 4.
+- **Instances**:
+  - item 578 (bbfa9d56), 2026-12-22: the panic's place in the 300-byte detail (fixed: no folder of the build, the
+    message cut to 200 bytes before the place).
+  - review of item 578 (9aab3fd0), 2026-12-22: the file name alone named none of the workspace's 41 `mod.rs`, `lib.rs`
+    or `main.rs` files (fixed: the path from the crate's folder). `detail()`'s cut of winit's os-error locations takes
+    the same form (`winit-0.30.13\src\platform_impl\windows\window.rs:1234`).
+  - Checked and left: a git-checkout dependency (`git\checkouts\...`) shows its file name alone; none links into
+    perfy.exe.
