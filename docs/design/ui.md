@@ -1344,11 +1344,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   settings (protocol before 7); before the settings of the connection are known (the window asks them again at each
   connection) and after a failed request of them, it takes no cutoff and asks the service, which says whether it
   holds the second (`timeline::explain_cutoff`, item 527, BC-3432: decided from the default 30 days, a second older
-  than that read "No second-by-second detail is stored for this second" under "Keep everything", unasked). Tests:
+  than that read "No second-by-second detail is stored for this second" under "Keep everything", unasked). The
+  expired sentence names the days only from known settings or from a service without them (the default 30 days);
+  while the settings are unknown or their request failed, it names no duration, as under "Keep everything"
+  (`timeline::raw_expired_sentence`, item 556, BC-3522, an instance of BC-3260). Tests:
   `timeline`
   `the_raw_retention_follows_the_services_choice`, `the_raw_cutoff_counts_whole_utc_days_before_today`,
-  `the_explain_cutoff_waits_for_the_settings_of_the_connection`; `ui_timeline`
+  `the_explain_cutoff_waits_for_the_settings_of_the_connection`,
+  `the_expired_sentence_names_no_default_while_the_settings_are_unknown`; `ui_timeline`
   `the_raw_retention_is_the_one_of_the_history_size_in_both_themes`,
+  `the_expired_sentence_names_the_days_only_from_known_settings_in_both_themes`,
   `a_second_clicked_before_the_settings_of_a_connection_are_known_is_asked_in_both_themes`.
 - Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): the range bar of the range
   shared with Measurements (item 297, §3.2 "One time context"; `history::shared_bar` over `widgets::range_bar`,

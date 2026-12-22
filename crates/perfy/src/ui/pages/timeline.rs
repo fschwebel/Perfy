@@ -146,6 +146,19 @@ fn explain_cutoff(
     }
 }
 
+/// The sentence of a second without raw samples, from the settings of the connection: the days named only from known
+/// settings or from a service without them (`Unsupported`: the default 30 days); while the settings are unknown or
+/// their request failed, no duration, as under "Keep everything" (BC-3522: the default 30 days was named there, a
+/// default shown as the current value, BC-3260).
+pub fn raw_expired_sentence(settings: Option<&Result<SettingsReply, SourceError>>) -> String {
+    let days = match settings {
+        None => None,
+        Some(Err(e)) if e.kind != ErrorKind::Unsupported => None,
+        known => raw_days(known),
+    };
+    raw_expired_text(days)
+}
+
 /// The sentence of a second without raw samples (`days` as [`raw_days`]): "Second-by-second detail is kept 7 days
 /// (History and recording, in Settings): this second is explained from its label, episode and session."; with raw
 /// samples kept forever (the second was not recorded, or was deleted under an earlier choice), "No second-by-second
@@ -3701,8 +3714,8 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
                 );
             }
             ExplainView::Expired(_) => {
-                let days = raw_days(app.model.settings.as_ref());
-                widgets::named_value(ui, "Explain status", &raw_expired_text(days), false);
+                let text = raw_expired_sentence(app.model.settings.as_ref());
+                widgets::named_value(ui, "Explain status", &text, false);
             }
             ExplainView::NotRead(_, what) => {
                 widgets::named_value(ui, "Explain status", what.text(), false);
@@ -4131,6 +4144,34 @@ mod tests {
         for extreme in [i64::MIN, i64::MAX] {
             let _ = raw_cutoff(Timestamp::from_micros(extreme), Some(i64::MAX));
         }
+    }
+
+    /// BC-3522 (an instance of BC-3260): the Explain panel's expired sentence names the days only from known settings or
+    /// from a service without them; while the settings are unknown or their request failed, it names no duration.
+    #[test]
+    fn the_expired_sentence_names_no_default_while_the_settings_are_unknown() {
+        let none = raw_expired_text(None);
+        assert_eq!(raw_expired_sentence(None), none, "settings unknown");
+        for kind in [ErrorKind::Timeout, ErrorKind::Server] {
+            let failed = Err(SourceError::new(kind, "x"));
+            assert_eq!(
+                raw_expired_sentence(Some(&failed)),
+                none,
+                "failed: {kind:?}"
+            );
+        }
+        let unsupported = Err(SourceError::new(ErrorKind::Unsupported, "x"));
+        assert_eq!(
+            raw_expired_sentence(Some(&unsupported)),
+            raw_expired_text(Some(30))
+        );
+        let week = settings(Choice::OneWeek);
+        assert_eq!(
+            raw_expired_sentence(week.as_ref()),
+            raw_expired_text(Some(7))
+        );
+        let forever = settings(Choice::KeepEverything);
+        assert_eq!(raw_expired_sentence(forever.as_ref()), none);
     }
 
     /// BC-2959: the sentence names the days kept.

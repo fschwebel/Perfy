@@ -1841,6 +1841,57 @@ fn a_second_without_raw_data_shows_the_episode_summary_in_both_themes() {
     }
 }
 
+/// Item 556 (BC-3522, an instance of BC-3260): the service answers "no stored data" for a second while its settings
+/// request failed (it is starting): the panel names no duration, where it named the default 30 days whatever the
+/// history size. With the settings known ("1 week"), the same answer names 7 days. In both themes.
+#[test]
+fn the_expired_sentence_names_the_days_only_from_known_settings_in_both_themes() {
+    use perfy::ui::pages::timeline::raw_expired_text;
+    use perfy_model::retention::Choice;
+    use perfy_wire::ui::ErrorCode;
+    let no_data = || {
+        SourceError::new(
+            ErrorKind::Server,
+            "server error BadRequest: no stored data at 2026-10-04T00:02:00Z (raw data is kept 7 days; the \
+             second must be one of the 1 s group)",
+        )
+    };
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.explain_error = Some(no_data());
+        with_choice(&mut source, Choice::OneWeek);
+        source.inner = std::mem::replace(&mut source.inner, trace_source()).with_settings_refusal(
+            ErrorCode::Unavailable,
+            "the service is starting; its settings are not ready yet",
+        );
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert!(
+            h.state()
+                .model
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.is_err())
+        );
+        assert_eq!(
+            value_of(&h, "Explain status"),
+            raw_expired_text(None),
+            "{look:?}: settings failed"
+        );
+
+        let (mut source, _) = Labelled::new(seconds());
+        source.explain_error = Some(no_data());
+        with_choice(&mut source, Choice::OneWeek);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            value_of(&h, "Explain status"),
+            raw_expired_text(Some(7)),
+            "{look:?}: settings known"
+        );
+    }
+}
+
 /// Item 513 (513-tests-4): the service could not read the process list of the second (its stored block does not
 /// decode); the panel says so in its own words, without the service's UTC times and storage terms, and shows the
 /// episode, as for a second without raw data.
