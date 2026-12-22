@@ -309,21 +309,32 @@ fn the_handshake_uses_the_frozen_ui_layouts() {
 
 #[test]
 fn image_names_are_file_names_only() {
+    for bad in ["", &"x".repeat(261)] {
+        assert_eq!(
+            ImageName::new(bad),
+            Err(InvalidText("image names are 1 to 260 bytes")),
+            "{bad:?}"
+        );
+    }
     for bad in [
-        "",
         r"C:\Windows\explorer.exe",
         "a/b.exe",
         "c:x.exe",
         "file.exe:stream",
         "tab\t.exe",
-        &"x".repeat(261),
         // SG3A-F15: bidirectional, format and invisible characters, as in every sanitised text.
         "evil\u{202e}exe.txt",
         "a\u{200b}.exe",
         "a\u{fe0f}.exe",
         "a\u{e0041}.exe",
     ] {
-        assert!(ImageName::new(bad).is_err(), "{bad:?}");
+        assert_eq!(
+            ImageName::new(bad),
+            Err(InvalidText(
+                "an image name is a file name: no path separator, colon, control or invisible character"
+            )),
+            "{bad:?}"
+        );
     }
     assert_eq!(ImageName::new("cargo.exe").unwrap().as_str(), "cargo.exe");
     assert!(ImageName::new(&"x".repeat(260)).is_ok());
@@ -333,15 +344,15 @@ fn image_names_are_file_names_only() {
 fn gpu_instances_are_upper_case_entity_parts() {
     let ok = GpuInstance::new(r"PCI\VEN_1002&DEV_7550\4&1&0&0").unwrap();
     assert_eq!(ok.entity().as_str(), r"gpu/PCI\VEN_1002&DEV_7550\4&1&0&0");
-    for bad in [
-        "",
-        r"pci\ven_1002",
-        "\u{e9}",
-        "A\u{1}B",
-        "...",
-        &"A".repeat(201),
+    for (bad, rule) in [
+        ("", "GPU instance ids are 1 to 200 bytes"),
+        (&"A".repeat(201), "GPU instance ids are 1 to 200 bytes"),
+        (r"pci\ven_1002", "GPU instance ids are upper-case ASCII"),
+        ("\u{e9}", "GPU instance ids are upper-case ASCII"),
+        ("A\u{1}B", "control character in key text"),
+        ("...", "key text made of dots only"),
     ] {
-        assert!(GpuInstance::new(bad).is_err(), "{bad:?}");
+        assert_eq!(GpuInstance::new(bad), Err(InvalidText(rule)), "{bad:?}");
     }
 }
 
@@ -436,7 +447,13 @@ fn caps_and_canonical_order_are_enforced_in_both_directions() {
             gpu: true,
             gpu_interval_ms: ms,
         });
-        assert!(c.to_payload().is_err(), "{ms}");
+        assert_eq!(
+            c.to_payload(),
+            Err(EncodeError::Invalid(
+                "GPU interval not a multiple of 250 ms in 250-5000"
+            )),
+            "{ms}"
+        );
     }
 }
 
@@ -453,14 +470,18 @@ fn the_game_bar_message_takes_three_codes_only() {
             Ok(AgentMessage::GameBar(state))
         );
     }
-    for bad in [
-        &[0x2D, 0][..],
-        &[0x2D, 4],
-        &[0x2D, 0xFF],
-        &[0x2D],
-        &[0x2D, 1, 0],
+    let unknown = |tag| DecodeError::UnknownTag {
+        what: "game bar",
+        tag,
+    };
+    for (bad, refusal) in [
+        (&[0x2D, 0][..], unknown(0)),
+        (&[0x2D, 4], unknown(4)),
+        (&[0x2D, 0xFF], unknown(255)),
+        (&[0x2D], DecodeError::Truncated),
+        (&[0x2D, 1, 0], DecodeError::TrailingBytes),
     ] {
-        assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
+        assert_eq!(AgentMessage::from_payload(bad), Err(refusal), "{bad:?}");
     }
     assert_eq!(
         [GameBar::Installed, GameBar::NotInstalled, GameBar::Unknown].map(GameBar::inventory_value),
@@ -504,27 +525,33 @@ fn the_foreground_refresh_carries_a_finite_rate_or_none() {
         );
     }
     for hz in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(
-            AgentMessage::ForegroundRefresh(Some(hz))
-                .to_payload()
-                .is_err(),
+        assert_eq!(
+            AgentMessage::ForegroundRefresh(Some(hz)).to_payload(),
+            Err(EncodeError::Invalid("non-finite float")),
             "{hz} encoded"
         );
-        assert!(
-            AgentMessage::from_payload(&with(1, hz)).is_err(),
+        assert_eq!(
+            AgentMessage::from_payload(&with(1, hz)),
+            Err(DecodeError::Invalid("non-finite float")),
             "{hz} decoded"
         );
     }
     let mut longer = with(1, 144.0);
     longer.push(0);
-    for bad in [
-        &with(2, 144.0)[..],
-        &with(1, 144.0)[..9],
-        &[0x2E],
-        &[0x2E, 0, 0],
-        &longer,
+    for (bad, refusal) in [
+        (
+            &with(2, 144.0)[..],
+            DecodeError::UnknownTag {
+                what: "option marker",
+                tag: 2,
+            },
+        ),
+        (&with(1, 144.0)[..9], DecodeError::Truncated),
+        (&[0x2E], DecodeError::Truncated),
+        (&[0x2E, 0, 0], DecodeError::TrailingBytes),
+        (&longer, DecodeError::TrailingBytes),
     ] {
-        assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
+        assert_eq!(AgentMessage::from_payload(bad), Err(refusal), "{bad:?}");
     }
 }
 
@@ -567,15 +594,27 @@ fn the_foreground_display_carries_an_index_of_the_display_list_or_none() {
             Err(DecodeError::TooLarge { max: 15, .. })
         ));
     }
-    for bad in [
-        &[0x2F][..],
-        &[0x2F, 1],
-        &[0x2F, 2, 0],
-        &[0x2F, 0, 0],
-        &[0x2F, 1, 0, 0],
-        &[0x30, 0],
+    for (bad, refusal) in [
+        (&[0x2F][..], DecodeError::Truncated),
+        (&[0x2F, 1], DecodeError::Truncated),
+        (
+            &[0x2F, 2, 0],
+            DecodeError::UnknownTag {
+                what: "option marker",
+                tag: 2,
+            },
+        ),
+        (&[0x2F, 0, 0], DecodeError::TrailingBytes),
+        (&[0x2F, 1, 0, 0], DecodeError::TrailingBytes),
+        (
+            &[0x30, 0],
+            DecodeError::UnknownTag {
+                what: "agent message tag",
+                tag: 0x30,
+            },
+        ),
     ] {
-        assert!(AgentMessage::from_payload(bad).is_err(), "{bad:?}");
+        assert_eq!(AgentMessage::from_payload(bad), Err(refusal), "{bad:?}");
     }
     // A protocol 6 report, byte for byte.
     let mut refresh = vec![0x2E, 1];
@@ -855,7 +894,11 @@ fn cooler_messages_name_each_metric_once() {
     let mut bytes = two.to_payload().unwrap();
     assert_eq!(bytes.len(), 3 + 2 * 9, "{bytes:02x?}");
     bytes[12] = bytes[3];
-    assert!(AgentMessage::from_payload(&bytes).is_err(), "{bytes:02x?}");
+    assert_eq!(
+        AgentMessage::from_payload(&bytes),
+        Err(DecodeError::Invalid("a cooler metric twice")),
+        "{bytes:02x?}"
+    );
     for m in CoolerMetric::ALL {
         assert!(m.metric().starts_with("cooler."));
         assert!(m.in_range(m.range().1) && !m.in_range(f64::NAN));

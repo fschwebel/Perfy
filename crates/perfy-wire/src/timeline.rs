@@ -598,8 +598,13 @@ mod tests {
         workload.workload = Some(MAX_WORKLOAD + 1);
         let mut confidence = run(0, 10);
         confidence.confidence = Some(1.5);
-        for r in [seconds, zero, workload, confidence] {
-            assert!(to_bytes(&r).is_err(), "{r:?}");
+        for (r, rule) in [
+            (seconds, "a run's seconds do not fit its range"),
+            (zero, "a run's seconds do not fit its range"),
+            (workload, "unknown workload code"),
+            (confidence, "a confidence lies outside 0-1"),
+        ] {
+            assert_eq!(to_bytes(&r), Err(EncodeError::Invalid(rule)), "{r:?}");
         }
     }
 

@@ -1021,8 +1021,19 @@ fn annotations_are_short_visible_texts_on_a_forward_range() {
             raw_annotate(5, 5, 1, "\u{2800} \u{3000}".as_bytes()),
         ),
     ] {
-        assert!(
-            ClientMessage::from_payload(&payload).is_err(),
+        // Each payload breaks one rule only, and the refusal names it.
+        let refusal = match what {
+            "ends before it starts" => DecodeError::Invalid("annotation ends before it starts"),
+            "unknown kind" => DecodeError::UnknownTag {
+                what: "annotation kind",
+                tag: 3,
+            },
+            "invalid UTF-8" => DecodeError::Invalid("text is not UTF-8"),
+            _ => DecodeError::Invalid("annotation text"),
+        };
+        assert_eq!(
+            ClientMessage::from_payload(&payload),
+            Err(refusal),
             "{what} is refused"
         );
     }
@@ -1061,7 +1072,10 @@ fn labels_are_plain_ascii_and_a_run_result_belongs_to_a_stop() {
         w.varint(0);
         w.u8(0);
     });
-    assert!(ClientMessage::from_payload(&start_with_run).is_err());
+    assert_eq!(
+        ClientMessage::from_payload(&start_with_run),
+        Err(DecodeError::Invalid("a run result belongs to a stop mark"))
+    );
     let mark = Mark {
         action: MarkAction::Start,
         label: MarkLabel::new("a").expect("valid"),
@@ -1073,13 +1087,13 @@ fn labels_are_plain_ascii_and_a_run_result_belongs_to_a_stop() {
         root: None,
         workload: None,
     };
-    assert!(
+    assert_eq!(
         ClientMessage {
             req_id: 1,
             request: Request::Mark(mark)
         }
-        .to_payload()
-        .is_err(),
+        .to_payload(),
+        Err(EncodeError::Invalid("a run result belongs to a stop mark")),
         "the encoder refuses it too"
     );
 }
@@ -1109,8 +1123,18 @@ fn compare_windows_end_after_they_start_and_take_one_filter() {
         label: Some(MarkLabel::new("x").expect("valid")),
         ..ok.clone()
     };
-    for bad in [empty_window, both] {
-        assert!(msg(bad.clone()).to_payload().is_err(), "{bad:?}");
+    for (rule, bad) in [
+        (
+            "a compare window does not end after it starts",
+            empty_window,
+        ),
+        ("a workload and a label cannot be combined", both),
+    ] {
+        assert_eq!(
+            msg(bad.clone()).to_payload(),
+            Err(EncodeError::Invalid(rule)),
+            "{bad:?}"
+        );
         let raw = raw_request(0x0D, |w| {
             use perfy_wire::codec::Wire;
             for ts in [bad.a_from, bad.a_to, bad.b_from, bad.b_to] {
@@ -1119,7 +1143,11 @@ fn compare_windows_end_after_they_start_and_take_one_filter() {
             bad.workload.encode(w).expect("encodes");
             bad.label.encode(w).expect("encodes");
         });
-        assert!(ClientMessage::from_payload(&raw).is_err(), "{bad:?}");
+        assert_eq!(
+            ClientMessage::from_payload(&raw),
+            Err(DecodeError::Invalid(rule)),
+            "{bad:?}"
+        );
     }
 }
 
@@ -1128,18 +1156,27 @@ fn advice_texts_above_their_cap_are_refused() {
     let mut w = Writer::new();
     w.varint((perfy_wire::advice::MAX_LINE + 1) as u64);
     w.bytes(&vec![b'a'; perfy_wire::advice::MAX_LINE + 1]);
-    assert!(from_bytes::<Line>(&w.into_vec()).is_err());
+    assert_eq!(
+        from_bytes::<Line>(&w.into_vec()),
+        Err(DecodeError::TooLarge {
+            what: "advice text",
+            max: perfy_wire::advice::MAX_LINE as u64
+        })
+    );
     let item = AdviceItem {
         id: Line::cut(&"x".repeat(5000)),
         ..max_item()
     };
     assert!(item.id.as_str().len() <= perfy_wire::advice::MAX_LINE);
-    assert!(
+    assert_eq!(
         to_bytes(&AdviceReply {
             day0: vec![item; perfy_wire::advice::MAX_DAY0_ITEMS + 1],
             ..max_advice()
-        })
-        .is_err(),
+        }),
+        Err(EncodeError::TooLarge {
+            what: "day-0 items",
+            max: perfy_wire::advice::MAX_DAY0_ITEMS as u64
+        }),
         "a list above its cap is refused by the encoder"
     );
 }
@@ -1178,8 +1215,9 @@ fn the_run_root_follows_its_own_action_codes() {
         .expect("encodes");
     assert_eq!(stop[2], 4);
     for cut in without.len()..with.len() {
-        assert!(
-            ClientMessage::from_payload(&with[..cut]).is_err(),
+        assert_eq!(
+            ClientMessage::from_payload(&with[..cut]),
+            Err(DecodeError::Truncated),
             "a root cut after {cut} bytes"
         );
     }
@@ -1212,24 +1250,33 @@ fn the_run_root_follows_its_own_action_codes() {
         ClientMessage::from_payload(&r),
         Ok(render(MarkAction::Start, Some(root)))
     );
-    assert!(
-        render(MarkAction::Start, None).to_payload().is_err(),
+    let needs_a_start_with_a_root =
+        EncodeError::Invalid("a run workload belongs to a start mark with a root");
+    assert_eq!(
+        render(MarkAction::Start, None).to_payload(),
+        Err(needs_a_start_with_a_root.clone()),
         "a workload needs a root"
     );
-    assert!(
-        render(MarkAction::Stop, Some(root)).to_payload().is_err(),
+    assert_eq!(
+        render(MarkAction::Stop, Some(root)).to_payload(),
+        Err(needs_a_start_with_a_root),
         "a workload belongs to a start"
     );
     let mut build = r.clone();
     if let Some(last) = build.last_mut() {
         *last = 3;
     }
-    assert!(
-        ClientMessage::from_payload(&build).is_err(),
+    assert_eq!(
+        ClientMessage::from_payload(&build),
+        Err(DecodeError::UnknownTag {
+            what: "run workload",
+            tag: 3
+        }),
         "BUILD is the mark without a workload, so 3 is no run workload"
     );
-    assert!(
-        ClientMessage::from_payload(&r[..r.len() - 1]).is_err(),
+    assert_eq!(
+        ClientMessage::from_payload(&r[..r.len() - 1]),
+        Err(DecodeError::Truncated),
         "the workload cut"
     );
 }

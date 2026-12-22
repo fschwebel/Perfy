@@ -1047,10 +1047,18 @@ mod tests {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut bytes = sample;
             bytes[SAMPLE_VALUES..SAMPLE_VALUES + 4].copy_from_slice(&bad.to_le_bytes());
-            assert!(Record::decode(&bytes).is_err(), "sample {bad}");
+            assert_eq!(
+                Record::decode(&bytes),
+                Err(DecodeError::Invalid("sample value not finite")),
+                "sample {bad}"
+            );
             let mut bytes = board;
             bytes[board_value_at(0)..board_value_at(0) + 4].copy_from_slice(&bad.to_le_bytes());
-            assert!(Record::decode(&bytes).is_err(), "board {bad}");
+            assert_eq!(
+                Record::decode(&bytes),
+                Err(DecodeError::Invalid("board value not finite")),
+                "board {bad}"
+            );
         }
     }
 
@@ -1086,7 +1094,39 @@ mod tests {
         ];
         for (what, mut bytes, at, value) in cases {
             bytes[at] = value;
-            assert!(Record::decode(&bytes).is_err(), "{what}");
+            // Each corruption breaks one rule only, and the refusal names it.
+            let refusal = match what {
+                "magic" => DecodeError::Invalid("record magic"),
+                "kind" => DecodeError::UnknownTag {
+                    what: "record kind",
+                    tag: 9,
+                },
+                "source" => DecodeError::UnknownTag {
+                    what: "record source",
+                    tag: 7,
+                },
+                "reserved header" => DecodeError::Invalid("record reserved bytes"),
+                "mask bit beyond the fields" => DecodeError::Invalid("sample field mask"),
+                "core count" => DecodeError::Invalid("sample core count"),
+                "reserved before values" | "tail" => DecodeError::Invalid("sample reserved bytes"),
+                "absent value not zero" => {
+                    DecodeError::Invalid("an absent sample value is not zero")
+                }
+                "value not finite" => DecodeError::Invalid("sample value not finite"),
+                "state" => DecodeError::UnknownTag {
+                    what: "status state",
+                    tag: 9,
+                },
+                "reason" => DecodeError::UnknownTag {
+                    what: "status reason",
+                    tag: 200,
+                },
+                "detail byte" | "detail after its end" => DecodeError::Invalid("status detail"),
+                "status tail" => DecodeError::Invalid("status reserved bytes"),
+                "ack from a source" | "ack tail" => DecodeError::Invalid("hello ack"),
+                other => panic!("no refusal is named for {other}"),
+            };
+            assert_eq!(Record::decode(&bytes), Err(refusal), "{what}");
         }
         let board = records()[4].encode().unwrap();
         let contended = records()[5].encode().unwrap();
@@ -1103,7 +1143,29 @@ mod tests {
         ];
         for (what, mut bytes, at, value) in board_cases {
             bytes[at] = value;
-            assert!(Record::decode(&bytes).is_err(), "{what}");
+            let refusal = match what {
+                "group" => DecodeError::UnknownTag {
+                    what: "board group",
+                    tag: 0,
+                },
+                "unknown group" => DecodeError::UnknownTag {
+                    what: "board group",
+                    tag: 10,
+                },
+                "flags" => DecodeError::Invalid("board sample flags"),
+                "reserved" => DecodeError::Invalid("board sample reserved bytes"),
+                "mask beyond the capacity" | "contended with a value" => {
+                    DecodeError::Invalid("board sample mask")
+                }
+                "absent value not zero" => {
+                    DecodeError::Invalid("an absent board value is not zero")
+                }
+                "board from rmsdk" | "board from the broker" => {
+                    DecodeError::Invalid("a board sample comes from the pawnio source")
+                }
+                other => panic!("no refusal is named for {other}"),
+            };
+            assert_eq!(Record::decode(&bytes), Err(refusal), "{what}");
         }
         // A Running status with a reason, an Unavailable one without.
         let mut bytes = records()[2].encode().unwrap();
@@ -1131,7 +1193,12 @@ mod tests {
         for (at, value) in [(0, b'x'), (8, b' '), (8, 0), (20, b'z'), (8, 0x80)] {
             let mut bytes = hello;
             bytes[at] = value;
-            assert!(Hello::decode(&bytes).is_err(), "{at} {value}");
+            let refusal = if at == 0 {
+                DecodeError::Invalid("hello magic")
+            } else {
+                DecodeError::Invalid("hello build id")
+            };
+            assert_eq!(Hello::decode(&bytes), Err(refusal), "{at} {value}");
         }
         assert!(Hello::decode(&hello[..HELLO_LEN - 1]).is_err());
         assert!(Hello::new("").encode().is_err());
@@ -1142,7 +1209,15 @@ mod tests {
         for (at, value) in [(0, b'x'), (4, 3), (8, 1), (15, 1)] {
             let mut bytes = resume;
             bytes[at] = value;
-            assert!(Command::decode(&bytes).is_err(), "{at}");
+            let refusal = if at == 4 {
+                DecodeError::UnknownTag {
+                    what: "command",
+                    tag: 3,
+                }
+            } else {
+                DecodeError::Invalid("command")
+            };
+            assert_eq!(Command::decode(&bytes), Err(refusal), "{at}");
         }
     }
 
@@ -1175,7 +1250,13 @@ mod tests {
         assert!(r.encode().is_err());
         let mut b = records()[4].clone();
         b.source = Source::Rmsdk;
-        assert!(b.encode().is_err(), "a board sample from rmsdk");
+        assert_eq!(
+            b.encode(),
+            Err(EncodeError::Invalid(
+                "a board sample comes from the pawnio source"
+            )),
+            "a board sample from rmsdk"
+        );
         let mut over = BoardSample::new(BoardGroup::DimmTemperature, &[]);
         over.values[8] = Some(30.0);
         let mut contended = BoardSample::contended(BoardGroup::CpuTemperature);
@@ -1189,7 +1270,11 @@ mod tests {
                 qpc: 0,
                 body: Body::Board(Box::new(body)),
             };
-            assert!(r.encode().is_err(), "{r:?}");
+            assert_eq!(
+                r.encode(),
+                Err(EncodeError::Invalid("board sample value")),
+                "{r:?}"
+            );
         }
         assert_eq!(
             Status::new(

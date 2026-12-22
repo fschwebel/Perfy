@@ -349,7 +349,14 @@ mod tests {
         for interval in [0, MAX_INTERVAL_US + 1] {
             let mut s = snapshot();
             s.interval_us = interval;
-            assert!(to_bytes(&s).is_err(), "{interval}");
+            assert_eq!(
+                to_bytes(&s),
+                Err(EncodeError::TooLarge {
+                    what: "process interval",
+                    max: MAX_INTERVAL_US
+                }),
+                "{interval}"
+            );
         }
         let mut many = snapshot();
         many.data.rows = (0..=MAX_ROWS as u64).map(row).collect();

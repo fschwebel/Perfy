@@ -332,8 +332,14 @@ mod tests {
         workload.workload = 0;
         let mut backwards = session(0, 10);
         backwards.end = t(-1);
-        for s in [twice, peak, fps, workload, backwards] {
-            assert!(to_bytes(&s).is_err(), "{s:?}");
+        for (s, rule) in [
+            (twice, "a state is listed twice"),
+            (peak, "a peak lies outside 0-1"),
+            (fps, "a frame rate is negative"),
+            (workload, "unknown workload code"),
+            (backwards, "a session ends before it starts"),
+        ] {
+            assert_eq!(to_bytes(&s), Err(EncodeError::Invalid(rule)), "{s:?}");
         }
     }
 
