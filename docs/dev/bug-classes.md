@@ -2392,6 +2392,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `workload_cmd_tests::the_inputs_lines_name_the_read_errors_of_the_optional_reads`. Open (next step 531): the window
     shows the seconds the per-second `Timeline` leaves out as "Not recorded: no data from the Perfy service (...)"
     (514-tests-3); the wire carries no cause.
+  - item 528 (20ab652d), 2026-12-22 (528-correctness-3, 528-robustness-3, 528-tests-1): Explain's answer for a second
+    whose thinning label did not decode started with "process rows not read". The window therefore said that the
+    second's stored processes could not be read and that it was explained from its label; in fact none are stored, and
+    the label is what did not decode. Fixed: "labels not read at ..." (`timeline::LABELS_NOT_READ`) and the window's
+    `Unreadable::Labels` with its own sentence. Tests: collector timeline, wire, window unit and ui_timeline (named in
+    the commit).
 
 ### BC-133 Action button not disabled while its request is in flight
 
@@ -7065,6 +7071,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   leaving out what each series feeds (BC-3404).
   Since item 530: `rg -n "query_series\(" crates/perfy-collector/src`, for each reader of rollups or envelopes that
   drops `QueryResult::corrupt` (D11, D17, H1-01's daily peaks, D16's envelope, the doctor's gap list; next step 557).
+  Since item 528: the replay's label reads (the step rule's versions, the thinning labels, the stored references) and
+  the analysed group's ticks rows. An undecodable block takes each read's own unknown path, never the absence of the
+  label or of the second.
 - **Prevention**: a cache keeps `Result` per key and every consumer has an "unknown" branch.
 - **Regression test**: `crates/perfy-collector/src/advice_cmd.rs`
   `a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate`.
@@ -7093,11 +7102,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `relabel::tests::another_groups_undecodable_process_block_changes_no_relabelled_label`,
     `timeline::tests::explain_names_the_seconds_of_an_undecodable_process_block_as_not_read`. Left as decided in
     49fc753e: D4's peak holder (`recompute::proc_seconds`), which gives no holder either way, quarantined block
-    included. Open (older than the item, review 513-tests-2; next step 528): `InputStream::next` keeps `RawRead::points`
-    and drops `RawRead::corrupt`. A sample chunk of an analysed-group series that does not decode, stored or moved to
-    quarantine, therefore reads as a missing series over its block, and the relabel rewrites those seconds from the
-    other inputs. Measured on F10d's 04:00 block: an undecodable `frame.time.p50` chunk changed the state of all 1397 s;
-    undecodable `cpu.busy` chunks changed their confidence. Stated in analytics.md §11.3.
+    included. Fixed by item 528 (20ab652d, below) for stored chunks, open for chunks moved to quarantine (next step 529)
+    (older than the item, review 513-tests-2): `InputStream::next` kept `RawRead::points` and dropped
+    `RawRead::corrupt`. A sample chunk of an analysed-group series that does not decode, stored or moved to quarantine,
+    therefore read as a missing series over its block, and the relabel rewrites those seconds from the other inputs.
+    Measured on F10d's 04:00 block: an undecodable `frame.time.p50` chunk changed the state of all 1397 s; undecodable
+    `cpu.busy` chunks changed their confidence. Stated in analytics.md §11.3.
   - item 514 (b340bdfb), 2026-12-20: the Advice and timeline readers of raw series kept only `RawRead.points`. A
     `label.tags` block that did not decode read as seconds without tags: the cross scan counted no thermal-limit second
     in its hours and no hour unreadable. A `label.state` or `label.workload` block read as no label, and a GPU holder
@@ -7114,16 +7124,92 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     also writes the label rollups of a day with such a chunk from records without its values
     (`label_rollup::roll_up_days_within` calls `write_day`). The other reads that keep `points` only, as listed by the
     search above: `advice_cmd::values` and its readers, the throttle seconds and Compare's means, fixed by item 530
-    (below); open (next step 528), the reads of `recompute` and the relabel. Checked and left: the X3D placement, which
-    counts a second only with every logical processor's flag.
+    (below); the reads of `recompute` and the relabel, fixed by item 528 (below). Checked and left: the X3D placement,
+    which counts a second only with every logical processor's flag.
   - item 530 (7ebf2d8a), 2026-12-21: the readers of raw series that kept only `RawRead.points` read the seconds of a
     block that does not decode as seconds without the series, so the day-0 rules stated absences from data they could
     not read (BC-3443). Fixed: `advice_cmd::values` (D4, D6, D7, D16's counts), `soc_voltage`, `newest_where`,
     `advice_cpu::read` (D12, D13, D14), `workload_cmd::values` (H1-03), `nvme_temp_peaks`, `nvme_throttle`, Compare's
     `mean_of`, `doctor::collector_values` and, after its review (530-correctness-5), `query::render_now`; tests
-    `advice_points_tests` (26). Checked: `x3d_placement_with`. Left: the recompute's reads (next step 528). Open (next
-    step 557): the readers of rollups and envelopes (`query_series`) drop `QueryResult::corrupt`: D11, D17, H1-01's
-    daily peaks, D16's envelope, the doctor's gap list.
+    `advice_points_tests` (26). Checked: `x3d_placement_with`. Left: the recompute's reads, fixed by item 528 (below).
+    Open (next step 557): the readers of rollups and envelopes (`query_series`) drop `QueryResult::corrupt`: D11, D17,
+    H1-01's daily peaks, D16's envelope, the doctor's gap list.
+  - item 528 (20ab652d), 2026-12-22: `recompute::InputStream::next` kept `RawRead::points` and dropped
+    `RawRead::corrupt`. An analysed-group block in which the samples of a series the classifier reads did not decode
+    therefore read as that series missing, and the relabel rewrote those seconds from the other inputs. On F10d's 04:00
+    block with its `frame.time.p50` chunk undecodable, 1397 s were relabelled and none kept, and every state differed
+    from the live labels; Explain explained them without a note. The replay's label reads did the same:
+    `InputStream::labelled` and the relabel's version read took an undecodable `label.version` block as seconds without
+    a label, so a gap (18 of 1397 s differed from the live labels); `thinned_seconds` took an undecodable `label.state`
+    or `label.confidence` block as seconds whose process rows were not thinned; `stored_references` (found by the class
+    search) took an undecodable reference block as labels written without a reference (N3K-F01), which dropped
+    `clock_deficit`; A block whose ticks row did not decode answered "no stored data" (BC-3453). Fixed by:
+    `recompute::Cause::Samples` (only for a series that can change the labels, `Layout::feeds_labels`, BC-3404);
+    `Cause::Thinning`; `recompute::Labelled` (labelled ticks only, BC-3403); `StoredReferences::at` returning `None`;
+    `recompute::UnplacedBlock`. Explain answers "measurements not read at ..." or "labels not read at ..." and names the
+    blocks; the window says each in its own sentence. Tests: relabel
+    `an_undecodable_sample_chunk_keeps_the_labels_of_its_block`,
+    `an_undecodable_version_chunk_in_the_warm_up_is_stepped_as_labelled`; recompute
+    `the_seconds_of_a_block_whose_samples_do_not_decode_are_left_out_once_per_block`; timeline
+    `explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read`,
+    `explain_steps_the_seconds_whose_label_version_does_not_decode`,
+    `explain_names_a_second_whose_thinning_label_does_not_decode_as_not_read`,
+    `explain_rebuilds_a_reference_whose_stored_block_does_not_decode`,
+    `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. Open: a chunk moved to quarantine
+    (next step 529); a slower group's undecodable block and the day-wide span of a compacted day (BC-3454), both
+    decisions.  ### BC-3453 A per-member unknown path for a span whose members only the unreadable row lists ;
+    **Class**: a reader leaves out, member by member, the members of a block whose data it could not read, and takes the
+    members from rows that decode (the group's ticks, read through the other series). When the row that lists the
+    members is the one that does not decode, no member is known. The unknown path is then never taken, and the span
+    reads as a span without data; **Seen in**: item 528's class search and review (528-tests-3), 2026-12-21. With the
+    analysed group's ticks row of F10d's 00:00 block undecodable, `timeline::render_explain` answered "no stored data"
+    for a second of that block, which the window shows as expired raw data. Explain of 04:00:10 was recomputed from 10 s
+    of warm-up with no note; **Search**: readers that decide "unknown" per member from a member list read elsewhere: `rg
+    -n "left_out|not_read_at|fast\.entry|UnreadSlots" crates/perfy-collector/src`. For each, check what happens when the
+    unreadable row is the group's ticks row (`CorruptRow::origin == Origin::RawTicks`); **Prevention**: keep the span of
+    an unreadable block (its start and `StoreView::block_end`) beside its members, and answer "not read" for any time in
+    the span that the store cannot place, as `advice_reads::UnreadSpan` and `recompute::UnplacedBlock` do; **Regression
+    test**: perfy-collector
+    `timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. It fails when the
+    stream does not record the block: "no stored data" inside the block, and no line after it; **Instances**:; item 528
+    (20ab652d), 2026-12-22: `recompute::InputStream` and `timeline::render_explain`. Fixed: `UnplacedBlock`,
+    `Stored::unplaced_at`, the "not read: <start> to <end>" header line, and the block's series noted as unread for the
+    source tracking. Checked, not instances: item 514's `UnreadSpan` readers, which mark by time; the relabel, which
+    keeps such seconds because they have no tick and so no input.  ### BC-3454 An unknown span sized by the stored
+    block, which the daily compaction widens to a day ; **Class**: a reader leaves out the whole stored block of a row
+    it cannot decode, from the block's start to `StoreView::block_end`. A block is 4 h while its day is open and the
+    whole UTC day once the daily job has compacted it. A rule stated, measured or tested on 4 h blocks therefore leaves
+    out six times as much on a compacted day, and its documents do not say so; **Seen in**: review of item 528
+    (528-robustness-1), 2026-12-21. One undecodable `frame.time.p50` chunk of F10d's compacted 00:00 day block made
+    Explain answer "measurements not read" for every second of the day, where the 4 h layout explains 03:50; the relabel
+    keeps the day for the version. analytics.md stated the day-scale cost only for the slower groups; **Search**: the
+    spans built from `block_end` or a group's block span (`rg -n "block_end\(|block_span_us\("
+    crates/perfy-collector/src`). For each, check whether the rule's documents and tests cover a compacted day
+    (`f10d_live(_, true)`, `live(_, _, true)`). Process blocks stay 4 h, since compaction leaves `proc_block` alone;
+    **Prevention**: a rule that leaves out a block states its unit for both layouts, and a test on the compacted layout
+    pins it; **Regression test**: perfy-collector
+    `timeline::tests::a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day`. It pins today's
+    day-wide span, which a decision may change; **Instances**:; item 528 (20ab652d), 2026-12-22:
+    `recompute::InputStream::sample_blocks`. Stated in analytics.md §11.3, open as a decision: whether such a second is
+    explained from the series that decode, with the unread series named. Not checked: `advice_reads::unread_spans` (item
+    514, also `block_end`); advisor.md §12.5a states a damaged processed day as read unknown.  ### BC-3455 A rule of
+    several conditions tested only on cases that meet them all ; **Class**: a rule applies only when several conditions
+    hold (off the grid, no stored rows, an IDLE state), but its tests use a fixture in which every case meets all of
+    them. A version of the rule without one of the conditions passes the tests, so a later change that drops it goes
+    unseen; **Seen in**: review of item 528 (528-tests-2), 2026-12-21. The thinning cause's test used an idle store,
+    where every off-grid second is IDLE and has no stored rows. Without `no_rows`, or without the IDLE condition, all
+    204 related tests passed. Under the first mutation, an F10d game second with stored rows was refused; **Search**:
+    the rules of the item under review whose condition is a conjunction (`&&`, chained `filter` or `then`), and the
+    tests that name them. For each condition, look for a case that meets the others and fails that one; a mutation that
+    drops the condition and runs the module's tests finds the gap; **Prevention**: each condition has a test case that
+    meets every other condition and fails that one, and the change's verification removes each condition once;
+    **Regression test**: perfy-collector
+    `timeline::tests::explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block` (fails without
+    `no_rows`) and
+    `recompute::tests::a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_without_rows` (fails
+    without the IDLE condition); **Instances**:; item 528 (20ab652d), 2026-12-22: `recompute::Thinned::unknown` and the
+    thinning cause of `InputStream::next` (tests added). Checked the same way with mutations: `Layout::feeds_labels` and
+    `CorruptBlock::ticks`.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -19035,6 +19121,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     tier); `heavy_store(_, 22, 178, 7)` (a default-tier and a slow-tier test, never in one run); perfy-analyze
     `through_the_store` (other inputs at each call); the window harnesses of perfy's UI tests (`stored_window`,
     `stored_page`), which are not files.
+  - item 528 (20ab652d), 2026-12-22: the item's new tests rebuilt fixtures that other tests of the perfy-collector
+    unit-test binary also built: item 513's F10d wire store (13.6 s), the idle desktop (four builds), the DPC compile
+    (three) and item 116's Intel store (three). Fixed: templates `live-idle`, `live-dpc` and `intel-source-04` with
+    one-thread groups, and the new F10d tests copy `live-f10d`.
 
 ### BC-3334 Tests whose store flushes every commit while they check rows, not durability
 
@@ -19678,6 +19768,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 513 (3d570c06), 2026-12-20: `timeline::render_explain` over `NotRead` (fixed). Checked, not instances: the
     window's gap lookups (`history` chart, cpu, legend, power), where a gap is one span; `timeline::run_at`, since
     per-second runs are cut at a missing second and a run merged over the cap covers its gaps by design.
+  - item 528 (20ab652d), 2026-12-22 (528-correctness-2, 528-robustness-2): `recompute::Labelled::steps` and the
+    relabel's version rule tested membership in an undecodable `label.version` block by its span `[start, block_end)`,
+    although the block's ticks row, which lists the labelled seconds, decoded. Seconds dropped by the online queue, and
+    seconds after the block's last tick, were therefore stepped: a stored UNCONSTRAINED second read LIMITED. Fixed:
+    `CorruptBlock::ticks`; the span is used only when the ticks row does not decode either. Test:
+    `recompute::tests::explain_treats_a_dropped_second_in_an_undecodable_version_block_as_a_gap`. The thinning and
+    reference spans share `CorruptBlock`.
 
 ### BC-3404 A per-second join that skips only an unknown series, or drops the whole second for a series feeding one part
 
@@ -19727,6 +19824,16 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     reading (`NotRead::oldest`). Tests:
     `advice_points_tests::d6_judges_a_count_whose_blocks_before_its_window_do_not_decode`,
     `d6_dates_no_rise_that_a_block_which_does_not_decode_may_hold`.
+  - item 528 (20ab652d), 2026-12-22 (528-correctness-1): `InputStream::sample_blocks` left out every second of an
+    analysed-group block in which any series the mapper reads did not decode. That included `cpu.dpc` and
+    `cpu.interrupt` (read only by Explain's error lines) and `session.interactive` (read by nothing). The relabel kept
+    the block's older labels for the version, and Explain refused each of its seconds. Fixed: `Layout::feeds_labels`;
+    such a block is read without those series and Explain names them. Tests:
+    `relabel::tests::an_undecodable_chunk_of_a_series_no_label_depends_on_leaves_its_block_relabelled`,
+    `timeline::tests::explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on`. Applied: the thinning
+    cause leaves out only off-grid seconds without stored rows, and for label.confidence only IDLE ones (BC-3455's
+    tests). Checked, still feeding the labels: `cpu.pl1.time` (CPU_ALL coverage), net errors (coverage), the session
+    display index and rate, `frame.dropped`.
 
 ### BC-3405 A differential test that passes when both sides return the same error
 
@@ -20269,6 +20376,15 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - The classifier's own state over such a block: stepped over as a gap by design (L3, BC-977, item 513).
     - The slow samples held over a block (`the_slow_samples_held_over_a_block_that_is_not_read_stay_within_a_slice`).
     - The relabel: it reads through the same `InputStream` and stores no missing-source list.
+  - item 528 (20ab652d), 2026-12-22 (528-robustness-4; the gap dates from item 116): `Mapper::note_flagged` noted only
+    the samples that decode. A source whose samples were in an undecodable chunk was therefore named "no usable reading
+    in the last 300 s" while the store held them. Fixed: `Mapper::note_unread` (`Seen::unread`), used for sample chunks
+    and unplaced blocks. Tests: `mapper::tests::a_second_whose_samples_were_not_read_names_no_source_for_the_window`
+    (edge at 400 and 401 s, BC-3461), `timeline::tests::explain_names_no_source_whose_readings_it_could_not_read`.
+  - item 528's class search, 2026-12-22: `timeline::difference_cause` put a difference from the stored record down to
+    the online classifier's earlier start alone, while the recompute's range held seconds it could not read. Fixed: the
+    note names those seconds too (the `unread` argument of `stored_record_line`). Test:
+    `timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`.
 
 ### BC-3422 A test of a refusal rule whose inputs never break that rule alone
 
@@ -20937,6 +21053,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     copied the live-f10d template outside its group; the integration gate found it with a compile error of the same
     merge (item 522 had removed the helpers' imports), and a scan of the 30 tests that copy a live template now finds
     none outside its group.
+  - item 528 (20ab652d), 2026-12-22: a scan of the callers of `f10d_live`, `idle_live`, `dpc_live` and `intel_source_04`
+    against .config/nextest.toml. Two new F10d tests of the review fixes were outside live-f10d
+    (`explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block`,
+    `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`); both joined it.
 
 ### BC-3451 A one-thread test group whose tests keep the profile's time limit
 
@@ -20963,6 +21083,76 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `compare-game-then-build`, `heavy-week` and `compare-raise-14-plain` (2 tests each, 4 min). Checked: the other
     waits of 120 s or more in tests (`ipc/tests.rs` `slow_while_marked`) stand for a slow scan that the test
     interrupts, not for a state it waits for.
+
+### BC-3453 A per-member unknown path for a span whose members only the unreadable row lists
+
+- **Class**: a reader leaves out, member by member, the members of a block whose data it could not read, and takes the
+  members from rows that decode (the group's ticks, read through the other series). When the row that lists the members
+  is the one that does not decode, no member is known. The unknown path is then never taken, and the span reads as a
+  span without data.
+- **Seen in**: item 528's class search and review (528-tests-3), 2026-12-21. With the analysed group's ticks row of
+  F10d's 00:00 block undecodable, `timeline::render_explain` answered "no stored data" for a second of that block, which
+  the window shows as expired raw data. Explain of 04:00:10 was recomputed from 10 s of warm-up with no note.
+- **Search**: readers that decide "unknown" per member from a member list read elsewhere: `rg -n
+  "left_out|not_read_at|fast\.entry|UnreadSlots" crates/perfy-collector/src`. For each, check what happens when the
+  unreadable row is the group's ticks row (`CorruptRow::origin == Origin::RawTicks`).
+- **Prevention**: keep the span of an unreadable block (its start and `StoreView::block_end`) beside its members, and
+  answer "not read" for any time in the span that the store cannot place, as `advice_reads::UnreadSpan` and
+  `recompute::UnplacedBlock` do.
+- **Regression test**: perfy-collector
+  `timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. It fails when the
+  stream does not record the block: "no stored data" inside the block, and no line after it.
+- **Instances**:
+  - item 528 (20ab652d), 2026-12-22: `recompute::InputStream` and `timeline::render_explain`. Fixed: `UnplacedBlock`,
+    `Stored::unplaced_at`, the "not read: <start> to <end>" header line, and the block's series noted as unread for the
+    source tracking. Checked, not instances: item 514's `UnreadSpan` readers, which mark by time; the relabel, which
+    keeps such seconds because they have no tick and so no input.
+
+### BC-3454 An unknown span sized by the stored block, which the daily compaction widens to a day
+
+- **Class**: a reader leaves out the whole stored block of a row it cannot decode, from the block's start to
+  `StoreView::block_end`. A block is 4 h while its day is open and the whole UTC day once the daily job has compacted
+  it. A rule stated, measured or tested on 4 h blocks therefore leaves out six times as much on a compacted day, and its
+  documents do not say so.
+- **Seen in**: review of item 528 (528-robustness-1), 2026-12-21. One undecodable `frame.time.p50` chunk of F10d's
+  compacted 00:00 day block made Explain answer "measurements not read" for every second of the day, where the 4 h
+  layout explains 03:50; the relabel keeps the day for the version. analytics.md stated the day-scale cost only for the
+  slower groups.
+- **Search**: the spans built from `block_end` or a group's block span (`rg -n "block_end\(|block_span_us\("
+  crates/perfy-collector/src`). For each, check whether the rule's documents and tests cover a compacted day
+  (`f10d_live(_, true)`, `live(_, _, true)`). Process blocks stay 4 h, since compaction leaves `proc_block` alone.
+- **Prevention**: a rule that leaves out a block states its unit for both layouts, and a test on the compacted layout
+  pins it.
+- **Regression test**: perfy-collector
+  `timeline::tests::a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day`. It pins today's
+  day-wide span, which a decision may change.
+- **Instances**:
+  - item 528 (20ab652d), 2026-12-22: `recompute::InputStream::sample_blocks`. Stated in analytics.md §11.3, open as a
+    decision: whether such a second is explained from the series that decode, with the unread series named. Not checked:
+    `advice_reads::unread_spans` (item 514, also `block_end`); advisor.md §12.5a states a damaged processed day as read
+    unknown.
+
+### BC-3455 A rule of several conditions tested only on cases that meet them all
+
+- **Class**: a rule applies only when several conditions hold (off the grid, no stored rows, an IDLE state), but its
+  tests use a fixture in which every case meets all of them. A version of the rule without one of the conditions passes
+  the tests, so a later change that drops it goes unseen.
+- **Seen in**: review of item 528 (528-tests-2), 2026-12-21. The thinning cause's test used an idle store, where every
+  off-grid second is IDLE and has no stored rows. Without `no_rows`, or without the IDLE condition, all 204 related
+  tests passed. Under the first mutation, an F10d game second with stored rows was refused.
+- **Search**: the rules of the item under review whose condition is a conjunction (`&&`, chained `filter` or `then`),
+  and the tests that name them. For each condition, look for a case that meets the others and fails that one; a mutation
+  that drops the condition and runs the module's tests finds the gap.
+- **Prevention**: each condition has a test case that meets every other condition and fails that one, and the change's
+  verification removes each condition once.
+- **Regression test**: perfy-collector
+  `timeline::tests::explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block` (fails without
+  `no_rows`) and
+  `recompute::tests::a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_without_rows` (fails
+  without the IDLE condition).
+- **Instances**:
+  - item 528 (20ab652d), 2026-12-22: `recompute::Thinned::unknown` and the thinning cause of `InputStream::next` (tests
+    added). Checked the same way with mutations: `Layout::feeds_labels` and `CorruptBlock::ticks`.
 
 ### BC-3456 A result kept for each row of a range read, bounded only by the row's own limits
 
@@ -21172,6 +21362,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     readings written once (`CARRY_US`); a slower group's use window (the SATA tests, exact second ranges); the
     compressed-memory growth (an adjacent second / a gap).
   - Not searched: windows outside the mapper's missing-source list (tag rules, advice).
+  - item 528 (20ab652d), 2026-12-22: the `Seen::unread` window has its edge test.
 
 ### BC-3462 A runtime test that takes another thread's progress for a lane's or the supervisor's
 
