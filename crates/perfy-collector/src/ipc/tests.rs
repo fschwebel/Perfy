@@ -1976,17 +1976,23 @@ fn os_an_explain_still_waiting_at_its_deadline_times_out_and_leaves_the_turns_fr
         ..Limits::default()
     };
     let (server, name) = start(limits, LiveRing::default(), h.dir.join("perfy.db"));
-    let evaluation = server.ctx.turns.advice(crate::read_turns::ADVICE_WAIT);
+    // A relabel step holds the turn until the job gave up, so the job cannot find it free late.
+    assert!(
+        server
+            .ctx
+            .turns
+            .take_relabel(&std::sync::atomic::AtomicBool::new(false))
+    );
     let e = client(&name)
         .request(Request::Explain { at }, WAIT)
         .expect_err("the turn is held");
-    drop(evaluation);
-    // The job ends within its deadline once it gives up; its slot and its turn are then free.
+    // The job ends at its deadline once it gives up; its turn is then free.
     let t = Instant::now();
     while server.ctx.turns.evaluation_waits() && t.elapsed() < WAIT {
         std::thread::sleep(Duration::from_millis(10));
     }
     let free = !server.ctx.turns.evaluation_waits();
+    server.ctx.turns.release_relabel();
     server.stop();
     assert_eq!((code(e), free), (ErrorCode::Timeout, true));
 }
@@ -2021,6 +2027,60 @@ fn two_callers_explains_during_an_evaluation_each_give_the_reply_given_alone() {
     });
     server.stop();
     assert_eq!(answers, (true, vec![Ok(alone.clone()), Ok(alone)]));
+}
+
+/// Item 572 (BC-3625): the `Explain` job still holds its turn while it reads, so an Advice evaluation that asks then
+/// would read beside it only late (after its bound), and no other caller's Explain reads meanwhile.
+#[test]
+fn the_explain_job_holds_its_turn_while_it_reads() {
+    let turns = crate::read_turns::ReadTurns::default();
+    let mut held_while_reading = None;
+    let reply = session::explain_in_turn(&turns, Instant::now() + WAIT, || {
+        held_while_reading = Some(turns.advice(Duration::ZERO).late_explain);
+        Ok(Reply::Ack)
+    });
+    assert_eq!((held_while_reading, reply.is_ok()), (Some(true), true));
+}
+
+/// Item 572 (BC-3625): an `Explain` job whose turn is not free at its deadline answers `Timeout` and never reads.
+#[test]
+fn the_explain_job_never_reads_when_its_turn_is_not_free_at_its_deadline() {
+    let turns = crate::read_turns::ReadTurns::default();
+    assert!(turns.take_relabel(&std::sync::atomic::AtomicBool::new(false)));
+    let mut reads = 0;
+    let reply =
+        session::explain_in_turn(&turns, Instant::now() + Duration::from_millis(50), || {
+            reads += 1;
+            Ok(Reply::Ack)
+        });
+    assert_eq!(
+        (reply.map_err(|e| e.0).err(), reads),
+        (Some(ErrorCode::Timeout), 0)
+    );
+}
+
+/// Item 572 (BC-3625): an `Advice` evaluated on the query pool (the background worker did not start) waits while an
+/// `Explain` reads, so their peaks do not add up, then answers as it does alone.
+#[test]
+fn os_an_advice_on_the_pool_waits_while_an_explain_reads() {
+    let (h, _) = explain_store("ipc-pool-advice-turn");
+    let (server, _name) = start(
+        Limits::default(),
+        LiveRing::default(),
+        h.dir.join("perfy.db"),
+    );
+    let ask = || session::advice_on_pool(&server.ctx, "S-1-5-21-1", None).is_ok();
+    let alone = ask();
+    let explain = server.ctx.turns.explain(Instant::now() + WAIT);
+    let (waiting, during) = std::thread::scope(|scope| {
+        let asker = scope.spawn(ask);
+        std::thread::sleep(Duration::from_millis(300));
+        let waiting = !asker.is_finished();
+        drop(explain);
+        (waiting, asker.join().expect("asker"))
+    });
+    server.stop();
+    assert_eq!((waiting, during), (true, alone));
 }
 
 #[test]

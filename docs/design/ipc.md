@@ -699,11 +699,16 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   (`read_turns`, [analytics.md](analytics.md) §11.3): it waits while the Advice evaluation, another caller's `Explain`
   or a relabel step reads, so the process runs one recompute at a time and holds the machine facts of one range (up
   to 54 MB at the caps of `MachineFacts::from_items`); a job still waiting at its request's deadline (the 5 s query
-  timeout, counted from the request) does not read, and its caller has the request's `Timeout`, which the window's
+  timeout, counted from the request), or one that starts after it, does not read, and its caller has the request's `Timeout`, which the window's
   Explain panel shows as for any request past the query timeout (its status says "the service took too long to
-  answer; try again later"); this happens when the evaluation it waits for still reads about 5 s after the request,
-  less the Explain's own time (on the 7-day store of analytics.md §14 an evaluation took 0.6 s on a calm PC, and up
-  to 16.6 s, once more than 35 s, while other builds loaded it). An `Advice` evaluated on the pool, when the
+  answer; try again later"); this happens when what it waits for still holds its turn about 5 s after the request:
+  an Advice evaluation (on the 7-day store of analytics.md §14 an evaluation took 0.6 s on a calm PC, and up to
+  16.6 s, once more than 35 s, while other builds loaded it), other callers' `Explain`s ahead of it (0.6 to 1.3 s
+  each on the store at the caps of `MachineFacts::from_items`), or a relabel step, which also holds its turn while it
+  waits for the writer's status for the full-disk check (up to 10 s) and for a series registration inside a step
+  (up to 30 s). When an Advice evaluation or another `Explain` ends while the relabel waits, the relabel has the
+  next turn, so that two callers asking again at once cannot hold it off (analytics.md §11.3): an `Explain` that
+  waits then also waits for that one step. An `Advice` evaluated on the pool, when the
   background worker did not start, takes the same turn. The refusals that clear by themselves (the pool queue full,
   the job slots, a running `Explain`) end with `perfy_wire::ui::RETRY_LATER` ("retry later");
   `ErrorReply::is_busy` is true for them and for a request's `Timeout`, and the window handles such a reply as its own

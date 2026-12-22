@@ -4,14 +4,22 @@
 //!
 //! - The Advice evaluation and Explain have priority over the relabel. Once one asks for its turn
 //!   ([`ReadTurns::advice`], [`ReadTurns::explain`]), the relabel ends its step at its next pacing point, where no
-//!   read view is open (N3R-F02), and starts no step until no evaluation runs or waits. The Advice evaluation waits
+//!   read view is open (N3R-F02), and starts no step until no evaluation runs or waits (but the step given the next
+//!   turn, below). The Advice evaluation waits
 //!   for that step, at most [`ADVICE_WAIT`] (a step reads at most one 30 min slice), then reads anyway: a relabel
 //!   thread that hangs does not stop Advice.
+//! - Explains, and the Advice evaluated on the query pool when the background worker did not start, are not spaced
+//!   as the worker's evaluations are (two callers may each ask again as soon as they have their answer, so one always
+//!   runs or waits), so an evaluation or an Explain that ends while the relabel waits gives the relabel the next turn:
+//!   those that wait then wait for one relabel step, which ends at its next pacing point since they wait (an Advice
+//!   evaluation still at most [`ADVICE_WAIT`]). The relabel thus waits at most for the turn that is held when it
+//!   asks, never for a stream of them.
 //! - The Advice evaluation and the Explains take turns among themselves (item 572): one reads at a time, so the
 //!   machine facts of an Explain's range (up to 54 MB at the caps of `MachineFacts::from_items`, analytics.md §12)
-//!   are held once and never beside an evaluation's own peak. An Explain waits for its turn until its request's
-//!   deadline (the query timeout) and does not read once it has passed: its caller has had the timeout's answer. The
-//!   Advice evaluation waits for an Explain at most [`ADVICE_WAIT`], then reads anyway, as for a relabel step.
+//!   are held once, and beside an evaluation's own peak only when an Explain reads for longer than [`ADVICE_WAIT`]:
+//!   the Advice evaluation waits for an Explain at most that long, then reads anyway, as for a relabel step. An
+//!   Explain waits for its turn until its request's deadline (the query timeout) and does not read once it has
+//!   passed: its caller has had the timeout's answer.
 //! - The relabel takes its turn ([`ReadTurns::take_relabel`]) before every read phase: the listing of the pending
 //!   blocks, the read of a block before its plan and each step of the plan. It gives it back while it sleeps for its
 //!   budget, pauses, waits for a commit (the writer thread's work) or idles.
@@ -41,7 +49,8 @@ pub struct ReadTurns {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Advice evaluations and Explains that run or wait for their turn: the relabel starts no step meanwhile.
+    /// Advice evaluations and Explains that run or wait for their turn: the relabel starts no step meanwhile, but the
+    /// one given the next turn (`relabel_next`).
     evaluations: u32,
     /// Advice evaluations and Explains that hold their turn (read). More than one only when an Advice evaluation read
     /// anyway after its wait ([`AdviceTurn::late`], [`AdviceTurn::late_explain`]).
@@ -50,6 +59,11 @@ struct State {
     explaining: u32,
     /// A relabel step holds its turn.
     relabel: bool,
+    /// The relabel waits for its turn ([`ReadTurns::take_relabel`]).
+    relabel_waits: bool,
+    /// An evaluation or an Explain ended while the relabel waited: the relabel has the next turn, before those that
+    /// wait.
+    relabel_next: bool,
     /// The relabel plan's kept blocks, left here while the relabel gives its turn back ([`ReadTurns::park`]).
     parked: Option<DecodedBlocks>,
     /// The bytes of kept blocks [`ReadTurns::park`] freed at once because an evaluation ran or waited: the first
@@ -61,6 +75,12 @@ impl State {
     /// Whether a relabel step or an evaluation reads now.
     fn busy(&self) -> bool {
         self.relabel || self.reading > 0
+    }
+
+    /// Whether an evaluation or an Explain waits: while a relabel step or an evaluation reads, and while the relabel
+    /// has the next turn.
+    fn turn_waits(&self) -> bool {
+        self.busy() || self.relabel_next
     }
 }
 
@@ -92,15 +112,15 @@ impl ReadTurns {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits on `s` while a relabel step or an evaluation reads, until `deadline`; returns the guard and whether an
-    /// Explain held its turn meanwhile.
+    /// Waits on `s` while a relabel step or an evaluation reads, or the relabel has the next turn, until `deadline`;
+    /// returns the guard and whether an Explain held its turn meanwhile.
     fn wait_turn<'s>(
         &'s self,
         mut s: MutexGuard<'s, State>,
         deadline: Instant,
     ) -> (MutexGuard<'s, State>, bool) {
         let mut after_explain = false;
-        while s.busy() {
+        while s.turn_waits() {
             after_explain |= s.explaining > 0;
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
@@ -136,8 +156,8 @@ impl ReadTurns {
         freed
     }
 
-    /// An Advice evaluation's turn: from now on no relabel step starts; waits until the running step, or a running
-    /// Explain, ends, at most `wait`.
+    /// An Advice evaluation's turn: from now on no relabel step starts, but the one given the next turn; waits until
+    /// the running step, a running Explain or the step given the next turn ends, at most `wait`.
     pub fn advice(&self, wait: Duration) -> AdviceTurn<'_> {
         let asked = Instant::now();
         let deadline = asked.checked_add(wait).unwrap_or(asked);
@@ -157,13 +177,15 @@ impl ReadTurns {
         }
     }
 
-    /// An `Explain`'s turn (item 572): from now on no relabel step starts; waits until the running relabel step,
-    /// Advice evaluation or other Explain ends. `None` when one still reads at `deadline`: the Explain does not read.
+    /// An `Explain`'s turn (item 572): from now on no relabel step starts, but the one given the next turn; waits
+    /// until the running relabel step, Advice evaluation or other Explain ends. `None` when one still reads, or the
+    /// relabel still has the next turn, at `deadline`, and whenever `deadline` has passed: the Explain does not read,
+    /// as its caller has had the request's timeout.
     pub fn explain(&self, deadline: Instant) -> Option<ExplainTurn<'_>> {
         let mut s = self.lock();
         s.evaluations = s.evaluations.saturating_add(1);
         let (mut s, _) = self.wait_turn(s, deadline);
-        if s.busy() {
+        if s.turn_waits() || Instant::now() >= deadline {
             s.evaluations = s.evaluations.saturating_sub(1);
             if s.evaluations == 0 {
                 s.freed = 0;
@@ -185,17 +207,28 @@ impl ReadTurns {
     }
 
     /// The relabel's turn: waits while an Advice evaluation or an Explain runs or waits, then holds it until
-    /// [`ReadTurns::release_relabel`]. False, without the turn, once `stop` is set.
+    /// [`ReadTurns::release_relabel`]; an evaluation or an Explain that ends meanwhile gives it the next turn, before
+    /// those that wait. False, without the turn, once `stop` is set.
     pub fn take_relabel(&self, stop: &AtomicBool) -> bool {
         let mut s = self.lock();
         loop {
             if stop.load(Ordering::Relaxed) {
+                let next = std::mem::take(&mut s.relabel_next);
+                s.relabel_waits = false;
+                drop(s);
+                if next {
+                    // The evaluations and Explains that waited for the relabel's turn may read now.
+                    self.changed.notify_all();
+                }
                 return false;
             }
-            if s.evaluations == 0 {
+            if s.evaluations == 0 || (s.relabel_next && s.reading == 0) {
                 s.relabel = true;
+                s.relabel_waits = false;
+                s.relabel_next = false;
                 return true;
             }
+            s.relabel_waits = true;
             s = self
                 .changed
                 .wait_timeout(s, POLL)
@@ -241,6 +274,9 @@ impl ReadTurns {
         s.reading = s.reading.saturating_sub(1);
         if explain {
             s.explaining = s.explaining.saturating_sub(1);
+        }
+        if s.relabel_waits {
+            s.relabel_next = true;
         }
         s.evaluations = s.evaluations.saturating_sub(1);
         if s.evaluations == 0 {

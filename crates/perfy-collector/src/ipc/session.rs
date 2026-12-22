@@ -513,30 +513,7 @@ fn handle(
                 None => Err((ErrorCode::Unavailable, ADVICE_PREPARING.to_owned())),
             }
         }
-        Request::Advice { at } => {
-            let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
-            let (log, record) = (Arc::clone(&ctx.log), Arc::clone(&ctx.advice));
-            let started = ctx.now();
-            let for_time = at.is_some();
-            let at = at.unwrap_or(started);
-            let refresh = super::advice_bg::live_refresh(ctx.refresh.get(), at, started);
-            let turns = Arc::clone(&ctx.turns);
-            on_pool_capped(ctx, sid, move || {
-                // Item 572 (BC-3625): without the worker the evaluation still reads in its turn, so it does not add
-                // its peak to an Explain's or a relabel step's.
-                let _turn = turns.advice(crate::read_turns::ADVICE_WAIT);
-                super::advice_bg::evaluate_timed(
-                    (&db, &shared),
-                    at,
-                    started,
-                    for_time,
-                    &log,
-                    &record,
-                    refresh.as_deref(),
-                )
-                .map(|r| Reply::Advice(Box::new(r)))
-            })
-        }
+        Request::Advice { at } => advice_on_pool(ctx, sid, at),
         Request::AdviceStatus => Ok(Reply::AdviceStatus(Box::new(ctx.advice.status()))),
         // Protocol 7 (#87, #88): the history and recording settings; the changes from configured readers only,
         // rate-limited (ipc.md §6.2).
@@ -696,10 +673,56 @@ pub(super) fn explain(ctx: &Arc<Context>, sid: &str, at: Timestamp) -> Result<Re
         .unwrap_or_else(Instant::now);
     on_pool_capped(ctx, sid, move || {
         let _slot = slot;
-        let Some(_turn) = turns.explain(deadline) else {
-            return Err((ErrorCode::Timeout, "the query timed out".to_owned()));
-        };
-        super::timeline_wire::explain(&db, &shared, at).map(|r| Reply::Explain(Box::new(r)))
+        explain_in_turn(&turns, deadline, || {
+            super::timeline_wire::explain(&db, &shared, at).map(|r| Reply::Explain(Box::new(r)))
+        })
+    })
+}
+
+/// The pool job of an `Explain` (item 572): `read` runs while the job holds its Explain turn, and not at all when
+/// the turn is not free at `deadline` or `deadline` has passed (the request's `Timeout`, which its caller has had).
+pub(super) fn explain_in_turn(
+    turns: &crate::read_turns::ReadTurns,
+    deadline: Instant,
+    read: impl FnOnce() -> Result<Reply, Refusal>,
+) -> Result<Reply, Refusal> {
+    let Some(turn) = turns.explain(deadline) else {
+        return Err((ErrorCode::Timeout, "the query timed out".to_owned()));
+    };
+    let reply = read();
+    drop(turn);
+    reply
+}
+
+/// `Advice` for caller `sid` when the background worker did not start: evaluated on the query pool, one of the
+/// caller's costly store reads, in the Advice evaluation's read turn (item 572, BC-3625), so that its peak does not
+/// add to an Explain's or a relabel step's.
+pub(super) fn advice_on_pool(
+    ctx: &Arc<Context>,
+    sid: &str,
+    at: Option<Timestamp>,
+) -> Result<Reply, Refusal> {
+    let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
+    let (log, record) = (Arc::clone(&ctx.log), Arc::clone(&ctx.advice));
+    let started = ctx.now();
+    let for_time = at.is_some();
+    let at = at.unwrap_or(started);
+    let refresh = super::advice_bg::live_refresh(ctx.refresh.get(), at, started);
+    let turns = Arc::clone(&ctx.turns);
+    on_pool_capped(ctx, sid, move || {
+        let turn = turns.advice(crate::read_turns::ADVICE_WAIT);
+        let reply = super::advice_bg::evaluate_timed(
+            (&db, &shared),
+            at,
+            started,
+            for_time,
+            &log,
+            &record,
+            refresh.as_deref(),
+        )
+        .map(|r| Reply::Advice(Box::new(r)));
+        drop(turn);
+        reply
     })
 }
 

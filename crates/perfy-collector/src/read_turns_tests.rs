@@ -318,3 +318,96 @@ fn explains_of_several_callers_never_read_together() {
     let late = advice.join().expect("advice thread");
     assert_eq!((overlaps.load(Ordering::Relaxed), refused, late), (0, 0, 0));
 }
+
+/// Item 572 (review): an Explain asked once its deadline has passed does not read, even with the turns free (its
+/// caller has had the request's timeout), and leaves no evaluation counted.
+#[test]
+fn an_explain_asked_past_its_deadline_does_not_read_with_the_turns_free() {
+    let turns = ReadTurns::default();
+    let turn = turns.explain(Instant::now());
+    assert_eq!((turn.is_none(), turns.evaluation_waits()), (true, false));
+}
+
+/// Two callers that each ask again as soon as their turn ends (an Explain when `explain`, else an Advice evaluation
+/// on the query pool), each turn reading 20 ms: whether the relabel, asking once both run, took its turn, and how long
+/// it waited. Without its turn after 3 s it gives up.
+fn relabel_beside_two_callers_that_ask_again_at_once(explain: bool) -> (bool, Duration) {
+    let turns = Arc::new(ReadTurns::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let turns_ended = Arc::new(AtomicU32::new(0));
+    let callers: Vec<_> = (0..2)
+        .map(|_| {
+            let (turns, done, ended) = (
+                Arc::clone(&turns),
+                Arc::clone(&done),
+                Arc::clone(&turns_ended),
+            );
+            std::thread::spawn(move || {
+                let read = || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    ended.fetch_add(1, Ordering::SeqCst);
+                };
+                while !done.load(Ordering::SeqCst) {
+                    if explain {
+                        if let Some(turn) = turns.explain(Instant::now() + Duration::from_secs(30))
+                        {
+                            read();
+                            drop(turn);
+                        }
+                    } else {
+                        let turn = turns.advice(ADVICE_WAIT);
+                        read();
+                        drop(turn);
+                    }
+                }
+            })
+        })
+        .collect();
+    while turns_ended.load(Ordering::SeqCst) < 4 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let setter = {
+        let (stop, done) = (Arc::clone(&stop), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            while !done.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::Relaxed);
+        })
+    };
+    let asked = Instant::now();
+    let took = turns.take_relabel(&stop);
+    let waited = asked.elapsed();
+    turns.release_relabel();
+    done.store(true, Ordering::SeqCst);
+    for caller in callers {
+        caller.join().expect("caller thread");
+    }
+    setter.join().expect("setter");
+    (took, waited)
+}
+
+/// Item 572 (review, BC-3626): two callers that each ask an Explain again as soon as theirs ends keep an Explain
+/// running or waiting at every moment; the relabel still takes its turn after the Explain that reads when it asks,
+/// not after the stream of Explains.
+#[test]
+fn a_relabel_takes_its_turn_between_the_explains_of_two_callers_that_ask_again_at_once() {
+    let (took, waited) = relabel_beside_two_callers_that_ask_again_at_once(true);
+    assert!(
+        took && waited < Duration::from_secs(1),
+        "took {took} after {waited:?}"
+    );
+}
+
+/// Item 572 (review, BC-3626): the same with two callers' Advice evaluated on the query pool (the background worker
+/// did not start), which no schedule spaces either.
+#[test]
+fn a_relabel_takes_its_turn_between_the_pool_evaluations_of_two_callers_that_ask_again_at_once() {
+    let (took, waited) = relabel_beside_two_callers_that_ask_again_at_once(false);
+    assert!(
+        took && waited < Duration::from_secs(1),
+        "took {took} after {waited:?}"
+    );
+}

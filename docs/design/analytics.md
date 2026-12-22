@@ -1053,12 +1053,18 @@ before it runs as a service (AGENTS.md §6).
   a step of the system clock does not change the pause. It takes turns with the Advice evaluation (ADVICE-BG) and,
   since item 572, the `Explain` requests (`read_turns`): the relabel reads the store (the listing, the block before its plan, each step of the plan) only
   while it holds its turn, which it gives back whenever it sleeps, pauses, waits for a commit or idles; it takes none
-  while an evaluation runs or waits, and when an evaluation asks, the running step ends at its next pacing point,
+  while an evaluation runs or waits (but the next turn, below), and when an evaluation asks, the running step ends at its next pacing point,
   where no read view is open. The evaluation waits for that step, at most 10 s (a step reads at most one slice),
   then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do not add up
   (§14). An Explain counts as an evaluation here; it reads only when no relabel step, Advice evaluation or other
-  Explain reads, and gives up at its request's deadline, the 5 s query timeout; the Advice evaluation waits for a
-  running Explain at most 10 s, then reads anyway (item 572, §12). What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
+  Explain reads, and gives up at its request's deadline, the 5 s query timeout (it does not read once that deadline
+  has passed, even with the turns free); the Advice evaluation waits for a running Explain at most 10 s, then reads
+  anyway (item 572, §12). Explains, and the Advice evaluated on the query pool when the background worker did not
+  start, are not spaced as the worker's evaluations are (two callers may each ask again as soon as they have their
+  answer, so one always runs or waits), so an evaluation or an Explain that ends while the relabel waits gives the
+  relabel the next turn, before those that wait; they wait for one step, which ends at its next pacing point (an
+  Advice evaluation still at most 10 s). The relabel thus waits for the turn held when it asks, never for a stream
+  of them. What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
   gives its turn back during the replay, it leaves its kept blocks (Replay, below) with the turns, and an
   evaluation that takes its turn frees them before it reads; when the evaluation asked during a step, the relabel
   frees them itself as it ends that step, before the evaluation reads. The evaluation's timing line shows the part
@@ -1340,9 +1346,12 @@ before it runs as a service (AGENTS.md §6).
   memory. Up to item 572 Explain took no read turn and each caller could run one, so two callers' Explains, or one
   beside an Advice evaluation, each held their own peak at once. Since item 572 an `Explain` request reads in its read
   turn (§11.3, Pacing; `read_turns`): it waits while the Advice evaluation, another caller's Explain or a relabel step
-  reads, so the process holds the facts of one Explain's range at a time and never beside an evaluation's reads; a
-  request still waiting at its deadline (the 5 s query timeout) does not read and is answered `Timeout` (ipc.md
-  §6.5). Measured on a release console host (§14, item 572): the store at the caps took the process to 70.6 to
+  reads, so the process holds the facts of one Explain's range at a time, and beside an evaluation's reads only
+  when the Explain reads for longer than the evaluation's 10 s wait (the evaluation then reads anyway, as after a
+  relabel step that does not end; its timing line shows the part "Explain (not ended, read anyway)"; an Explain
+  took 0.64 to 0.79 s on the store at the caps, so this needs a PC slowed more than ten times, which a heavy load
+  can do: the 7-day evaluation took 0.6 s on a calm PC and once more than 35 s while other builds ran); a request still
+  waiting at its deadline (the 5 s query timeout) does not read and is answered `Timeout` (ipc.md §6.5). Measured on a release console host (§14, item 572): the store at the caps took the process to 70.6 to
   72.2 MB with one Explain, two callers' Explains at once and an Explain beside a 7-day evaluation, against 136.9 to
   138.4 MB for two Explains and up to 110.7 MB for an Explain beside the evaluation before the item. The stored record is read from the
   label series of the fields the line prints (the state, the roles, the workload, the confidence, the tags and the
@@ -1576,7 +1585,9 @@ Verification:
   1.19 to 1.36 s against 0.64 to 0.79 s), an evaluation asked during an Explain waited for it (the part "Explain",
   0.51 s), and in one run an Explain asked 3 s after the Advice, while the evaluation read (it had not ended 35 s
   later on the loaded PC), was answered `Timeout` after 5.0 s without reading (peak 50.3 MB); that is the cost of the turn when the evaluation runs longer than the query
-  timeout. The Explain's reply was the same 17 lines in every run.
+  timeout. The Explain's reply was the same 17 lines in every run. Not bounded by the turns: an Explain that reads
+  for longer than the evaluation's 10 s wait (on a PC slowed more than ten times) has the evaluation read beside it
+  (§12), as a relabel step that does not end does.
 - Acceptance (V4, M10): scenarios S1-S7 are recorded by scripts that write the UTC window and expected labels; the
   exported trace is scored offline. Run A calibrates the [P] thresholds; run B must match within ±10 points and then
   becomes a regression trace. Expected: S1 idle → IDLE ≥ 90 %; S2 `cargo build --release -j32` → CPU_ALL ≥ 60 % of
