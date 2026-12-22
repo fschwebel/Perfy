@@ -1788,6 +1788,113 @@ pub(crate) fn compile_with_dpc() -> Vec<SecondInput> {
         .collect()
 }
 
+/// The 10 s group of [`slow_live`] (group 3 of the group table), whose blocks are UTC days (above 1.4 s).
+pub(crate) const SLOW_GROUP: GroupId = GroupId(3);
+
+/// The live store of [`compile_with_dpc`] (240 s from T0) on the reference machine without the series of the sources
+/// `without`, with a 10 s series of `metric` from `source` on `entity` beside it (`value` at each tick from the first
+/// second to the last, in [`SLOW_GROUP`]), every block sealed; returns the harness. The online classifier had no value
+/// of that series (it is written after the run), so a relabel that reads it as missing labels as online did.
+pub(crate) fn slow_live(
+    name: &str,
+    without: &[&str],
+    (metric, source, entity): (&str, &str, EntityKey),
+    value: f64,
+) -> Harness {
+    use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+    let inputs = compile_with_dpc();
+    let (first, last) = (inputs[0].t, inputs[inputs.len() - 1].t);
+    sealed_live(Harness::without(name, without), &inputs, false, |w, _| {
+        w.register_group(SLOW_GROUP, "10s", 10 * SECOND_US)
+            .expect("group");
+        let desc = perfy_model::metrics::desc(metric, entity, source).expect("desc");
+        let id = w.register_series(&desc, SLOW_GROUP, first).expect("series");
+        let mut t = first;
+        while t <= last {
+            let frame = GroupFrame {
+                group: SLOW_GROUP,
+                tick: t,
+                samples: vec![(
+                    id,
+                    Sample {
+                        value: Some(value),
+                        flags: SampleFlags::NONE,
+                    },
+                )],
+            };
+            assert!(w.accept(&frame).expect("frame"));
+            t = Timestamp::from_micros(t.micros() + 10 * SECOND_US);
+        }
+    })
+}
+
+/// Item 571 (BC-3454, BC-977): the seconds that would use the samples of a slower group's block that does not decode,
+/// of a series that can change the labels, keep their labels in the relabel, as those of an analysed-group block do. The
+/// compile scenario with a 10 s `cpu.ppt.limit` series of the Ryzen Master SDK (its 1 s series left out), in an aged
+/// copy, the day block of that
+/// series undecodable: its samples (every 10 s from the first second) are used from 10 s after the first; the 230 s
+/// from there keep their labels of version 4, the first 10 s are relabelled. Before the fix the series read as missing
+/// and all 240 s were relabelled.
+#[test]
+fn the_seconds_that_use_an_undecodable_slow_block_keep_their_labels() {
+    let inputs = compile_with_dpc();
+    let h = slow_live(
+        "relabel-slow-unread",
+        &["rmsdk"],
+        ("cpu.ppt.limit", "rmsdk", EntityKey::cpu_package(0)),
+        142.0,
+    );
+    let dir = TestDir::new("relabel-slow-unread-copy");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    assert_eq!(spoil_chunks(&db, "cpu.ppt.limit", at(0)), 1);
+    let (from, to) = span(&inputs);
+    let aged = labels(&db, from, to);
+    let stats = relabel_one(&db, at(0));
+    let after = labels(&db, from, to);
+    let kept_equal = aged
+        .iter()
+        .zip(&after)
+        .skip(10)
+        .filter(|(a, b)| a == b)
+        .count();
+    assert_eq!(
+        (stats.relabelled, stats.kept, kept_equal),
+        (10, 230, 230),
+        "the seconds from T0 + 10 s keep their labels of version 4"
+    );
+}
+
+/// Item 571 (BC-3404): a slower group's block that does not decode, of a series no label depends on
+/// (`session.interactive`), is read without it and relabelled, as before: every second gets the label the online
+/// classifier gave, which did not have the series either.
+#[test]
+fn an_undecodable_slow_block_of_a_series_no_label_depends_on_is_relabelled() {
+    let inputs = compile_with_dpc();
+    let h = slow_live(
+        "relabel-slow-unread-interactive",
+        &["agent"],
+        ("session.interactive", "agent", EntityKey::system()),
+        1.0,
+    );
+    let live_db = h.dir.join("perfy.db");
+    let (from, to) = span(&inputs);
+    let reference = labels(&live_db, from, to);
+    let dir = TestDir::new("relabel-slow-unread-interactive-copy");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    assert_eq!(spoil_chunks(&db, "session.interactive", at(0)), 1);
+    let stats = relabel_one(&db, at(0));
+    assert_eq!(
+        (
+            stats.relabelled,
+            stats.kept,
+            labels(&db, from, to) == reference
+        ),
+        (240, 0, true)
+    );
+}
+
 /// Item 528 (528-correctness-1, BC-3404): a stored block of the analysed group whose `cpu.dpc` chunk does not decode is
 /// relabelled from the other series, as no label depends on that series; only a series that can change the labels
 /// leaves the block's seconds out. With every analysed series taken, the block kept its 240 labels of version 4 for

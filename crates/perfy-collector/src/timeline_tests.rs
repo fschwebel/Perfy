@@ -480,6 +480,80 @@ fn a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_s
     );
 }
 
+/// Item 571 (BC-3454, BC-977): Explain of a second that would use the samples of a slower group's block that does not
+/// decode, stored or moved to quarantine, explains it from the series that decode and names the series it was explained
+/// without; its source is not named missing, as its stored samples there could not be read. The compile scenario
+/// without the broker's 1 s series, with a 10 s `cpu.ppt.limit` series of the Ryzen Master SDK whose day block does not
+/// decode, explained at 150 s. Before the fix the series read as missing: no such line, and the SDK named missing in the
+/// broker's words.
+#[test]
+fn explain_reads_a_second_of_an_undecodable_slow_block_from_the_series_that_decode() {
+    use crate::relabel::tests::{move_spoiled, slow_live, spoil_chunks};
+    let explained = |name: &str, moved: bool| {
+        let h = slow_live(
+            name,
+            &["rmsdk", "pawnio"],
+            ("cpu.ppt.limit", "rmsdk", EntityKey::cpu_package(0)),
+            142.0,
+        );
+        let db = h.dir.join("perfy.db");
+        assert_eq!(spoil_chunks(&db, "cpu.ppt.limit", at(0)), 1);
+        if moved {
+            assert_eq!(move_spoiled(&db, at(0)), 1);
+        }
+        let view = StoreView::open(&db).expect("view");
+        let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+            .expect("explained");
+        (
+            text.lines().any(|l| {
+                l.starts_with(
+                    "explained without cpu.ppt.limit: the samples of cpu.ppt.limit in the block of \
+                     2026-10-04T00:00:00Z do not decode (",
+                )
+            }),
+            text.contains("\nstate "),
+            missing_in(&text).contains(&NO_SDK),
+        )
+    };
+    assert_eq!(
+        (
+            explained("timeline-explain-slow-unread", false),
+            explained("timeline-explain-slow-moved", true)
+        ),
+        ((true, true, false), (true, true, false))
+    );
+}
+
+/// Item 571 (BC-3404): a second that would use the samples of a slower group's block that does not decode, of a series
+/// no label depends on (`session.interactive`), is explained without it and names it as for the analysed group, with no
+/// "explained without" line. The compile scenario without the agent's 1 s series, with a 10 s `session.interactive`
+/// series whose day block does not decode, explained at 150 s.
+#[test]
+fn explain_names_an_undecodable_slow_block_of_a_series_no_label_depends_on() {
+    use crate::relabel::tests::{slow_live, spoil_chunks};
+    let h = slow_live(
+        "timeline-explain-slow-interactive",
+        &["agent"],
+        ("session.interactive", "agent", EntityKey::system()),
+        1.0,
+    );
+    let db = h.dir.join("perfy.db");
+    assert_eq!(spoil_chunks(&db, "session.interactive", at(0)), 1);
+    let view = StoreView::open(&db).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explained");
+    assert_eq!(
+        (
+            text.lines().any(|l| l.starts_with(
+                "measurements not read: session.interactive: the block of 2026-10-04T00:00:00Z does not decode ("
+            )),
+            text.lines().any(|l| l.starts_with(EXPLAINED_WITHOUT)),
+        ),
+        (true, false),
+        "{text}"
+    );
+}
+
 /// Explain of second `s` of the live F10d store across 04:00 ([`crate::relabel::tests::f10d_live`]) after `damage`,
 /// which spoils rows of the 00:00 block, and with those rows then moved to quarantine when `moved`
 /// ([`crate::relabel::tests::move_spoiled`]).

@@ -3220,6 +3220,52 @@ fn a_dropped_hold_gives_the_next_second_no_value_of_the_series() {
     );
 }
 
+/// Item 571 (BC-3454): a slower group's sample that could not be read leaves its series without a value at the seconds
+/// that would use it, also where the sample before it is still in its window (it does not hold its value through), and
+/// is listed there; a newer sample read is used from its own window on.
+#[test]
+fn an_unread_slow_sample_hides_the_older_one_where_it_would_be_used() {
+    let nvme = synth::disk_entities()[0].clone();
+    let keys = vec![key("disk.temp", nvme)];
+    let mut m = Mapper::new(layout(&keys));
+    let p = 30_000_000;
+    m.slow(Timestamp::from_secs(30), p, &[(SeriesId(0), Some(60.0))]);
+    m.slow_unread(Timestamp::from_secs(60), p, &[SeriesId(0)]);
+    m.slow(Timestamp::from_secs(90), p, &[(SeriesId(0), Some(62.0))]);
+    let mut temp = |s: i64| {
+        let t = Timestamp::from_secs(s);
+        let unread = m.unread_due(t).len();
+        let value = m
+            .second(t, &[], None)
+            .disks
+            .first()
+            .and_then(|d| d.composite_c);
+        (value, unread)
+    };
+    assert_eq!(
+        [temp(75), temp(90), temp(119), temp(120)],
+        [(Some(60.0), 0), (None, 1), (None, 1), (Some(62.0), 0)]
+    );
+}
+
+/// Item 571 (BC-3454): a slow source whose only samples in the window could not be read is not named as without series
+/// ([`Mapper::slow_unread`] counts as [`Mapper::note_unread`]); with the samples simply absent, it is.
+#[test]
+fn a_slow_source_whose_samples_could_not_be_read_is_not_named_as_without_series() {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let agent_at_20 = |unread: bool| {
+        let mut m = Mapper::new(layout(&keys));
+        if unread {
+            m.slow_unread(Timestamp::from_secs(0), 10 * SECOND_US, &[SeriesId(0)]);
+        }
+        agent_entry(&seconds(&mut m, 10, 20, &[]))
+    };
+    assert_eq!(
+        (agent_at_20(true), agent_at_20(false).is_some()),
+        (None, true)
+    );
+}
+
 /// The tags of each of `seconds`, with the CPU_ALL gate open.
 fn tags_per_second(
     keys: &[SeriesKey],

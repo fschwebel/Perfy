@@ -10,7 +10,10 @@
 //! that decode and names them, [`InputStream::read_from_what_decodes`], item 571), and the seconds off the IDLE
 //! grid without stored process rows whose stored label, which tells whether the store thinned their rows, does not
 //! decode (item 528); a block of the analysed group whose ticks do not decode has no second to read
-//! ([`UnplacedBlock`]); slow-group samples enter the mapper's slow window in tick order;
+//! ([`UnplacedBlock`]); slow-group samples enter the mapper's slow window in tick order, and those of a stored block of
+//! a slower group that do not decode, stored or moved to quarantine, enter it as samples not read
+//! (`Mapper::slow_unread`, item 571, BC-3454): a second that would use one of a series that can change the labels is
+//! left out of the relabel and read without it by Explain, as for the analysed group;
 //! inventory snapshots apply by the label engine's rule (the last one taken before the range, then those taken
 //! within it). A recompute from the first stored second of a run gives the stored labels exactly; one that
 //! starts later warms the classifier up from its own start (Explain reads at least [`WARM_UP_SECONDS`]
@@ -46,7 +49,7 @@ use perfy_store::quarantine::{CorruptRow, Origin, QuarantinedRaw};
 use perfy_store::reader::RawRead;
 use perfy_store::seal::{BLOCK_DAY_US, block_span_us};
 use perfy_store::view::StoreView;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Seconds read before an explained second, so that smoothing, hysteresis and the 60 s windows are warm.
 pub const WARM_UP_SECONDS: i64 = 300;
@@ -279,7 +282,9 @@ pub(crate) fn corrupt_blocks(
 /// covers at most a slice of the relabel's replay (`relabel::SLICE`, 30 min) or Explain's range (380 s), shorter than a
 /// 4 h block, so it meets at most two blocks of each series and of each ticks row, and a third once a day was compacted
 /// after a move: 8 192 rows hold the analysed group's and the label group's rows of a whole block for a few thousand
-/// series, about 1.5 MB at 200 bytes a row.
+/// series, about 1.5 MB at 200 bytes a row. The read of the slower groups (item 571) is a separate read under the same
+/// bound: their blocks are daily, and a slice with the three periods before it (at most 3 h) meets at most two of each
+/// series.
 pub(crate) const MAX_QUARANTINED_READ: usize = 8_192;
 
 /// The raw rows of the analysed group and of the label group moved to quarantine since schema v3 whose block meets
@@ -292,13 +297,19 @@ pub(crate) fn quarantined_rows(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<Vec<QuarantinedRaw>, String> {
+    quarantined_rows_of(view, &[ANALYSED_GROUP, LABEL_GROUP.id], from, to)
+}
+
+/// [`quarantined_rows`] of the sample groups `groups` (item 571: the slower groups a stream reads, over its slice and
+/// the three periods before it whose samples its seconds use).
+fn quarantined_rows_of(
+    view: &StoreView,
+    groups: &[GroupId],
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<QuarantinedRaw>, String> {
     let read = view
-        .quarantined_raw(
-            &[ANALYSED_GROUP, LABEL_GROUP.id],
-            from,
-            to,
-            MAX_QUARANTINED_READ,
-        )
+        .quarantined_raw(groups, from, to, MAX_QUARANTINED_READ)
         .map_err(ctx("quarantined rows"))?;
     if read.more {
         return Err(format!(
@@ -763,6 +774,57 @@ pub enum References {
     Ignore,
 }
 
+/// The samples of one tick of a slower group, as the stream feeds them to the mapper.
+#[derive(Debug, Default)]
+struct SlowTick {
+    /// The samples read.
+    values: Values,
+    /// Item 571 (BC-3454): the series whose stored sample of the tick could not be read ([`SlowUnread`]).
+    unread: Vec<SeriesId>,
+}
+
+/// Item 571 (BC-3454): a stored block of a slower group's series that the mapper reads whose samples could not be read:
+/// its chunk does not decode, the group's ticks row of the block does not, or one of them was moved to quarantine (over
+/// the block it had at the move, BC-3490).
+#[derive(Debug, Clone)]
+struct SlowUnread {
+    series: SeriesId,
+    start: Timestamp,
+    end: Timestamp,
+    /// The group's period (µs): the block's last sample is used up to three periods after its tick.
+    period: i64,
+    reason: String,
+}
+
+impl SlowUnread {
+    /// Whether the block holds the sample of tick `tick`.
+    fn holds(&self, tick: Timestamp) -> bool {
+        self.start <= tick && tick < self.end
+    }
+}
+
+/// The ticks (µs) of the grid of `period` (µs) within `[from, to)`: those of a slower group's block whose ticks are
+/// unknown (its ticks row does not decode), each a time at which a sample may be stored. At most
+/// `(to - from) / period + 1`.
+fn grid_ticks(period: i64, from: i64, to: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    if period <= 0 {
+        return out;
+    }
+    let mut t = from
+        .saturating_add(period.saturating_sub(1))
+        .div_euclid(period)
+        .saturating_mul(period);
+    while t < to {
+        out.push(t);
+        let Some(next) = t.checked_add(period) else {
+            break;
+        };
+        t = next;
+    }
+    out
+}
+
 /// The stored inputs of a range, read slice by slice in time order ([`InputStream::next`]): the same inputs as
 /// one [`read`] over the whole range, the mapper and the slow samples not fed yet carried from one slice to the
 /// next.
@@ -770,10 +832,16 @@ pub struct InputStream {
     layout: Layout,
     /// The series the mapper reads: id, group and period (µs), in catalogue order.
     reads: Vec<(SeriesId, GroupId, i64)>,
+    /// The metric of each series of `reads` of a slower group (item 571: the cause names it).
+    slow_metrics: HashMap<SeriesId, String>,
     periods: HashMap<GroupId, i64>,
     mapper: Mapper,
-    /// Slow-group values read but not fed yet (their tick is after the last second of the slice).
-    slow: BTreeMap<(i64, u16), Values>,
+    /// Slow-group samples read but not fed yet (their tick is after the last second of the slice).
+    slow: BTreeMap<(i64, u16), SlowTick>,
+    /// Item 571 (BC-3454): the blocks of the slower groups' series whose samples could not be read and whose samples
+    /// the slices to come can still use (a block is dropped three periods after its end), one per series and block
+    /// start: at most two per series the stream reads of a slower group.
+    slow_unread: Vec<SlowUnread>,
     /// The start of the next slice.
     next: Timestamp,
     first: bool,
@@ -881,7 +949,7 @@ impl InputStream {
         // Item 546 (546-correctness-1, BC-3419): PresentMon's series, which its provider writes only while it has a
         // frame target, left the span 300 s after the last game, and Explain named PresentMon on every such second.
         layout.note_stored_outside(&outside);
-        let reads = entries
+        let reads: Vec<(SeriesId, GroupId, i64)> = entries
             .iter()
             .filter(|e| layout.reads(e.id))
             .map(|e| {
@@ -891,6 +959,15 @@ impl InputStream {
                     periods.get(&e.group).copied().unwrap_or(1_000_000),
                 )
             })
+            .collect();
+        let slow_metrics = entries
+            .iter()
+            .filter(|e| {
+                reads
+                    .iter()
+                    .any(|(id, g, p)| *id == e.id && *g != ANALYSED_GROUP && *p > 1_000_000)
+            })
+            .map(|e| (e.id, e.metric.clone()))
             .collect();
         let references = (references == References::Read).then(|| {
             let package = layout
@@ -928,8 +1005,10 @@ impl InputStream {
                 mapper: Mapper::new(layout.clone()),
                 layout,
                 reads,
+                slow_metrics,
                 periods,
                 slow: BTreeMap::new(),
+                slow_unread: Vec::new(),
                 next: from,
                 first: true,
                 references,
@@ -1023,8 +1102,10 @@ impl InputStream {
     /// without the rest. These are the seconds of a process block of the analysed group that does not decode, stored
     /// or moved to quarantine (item 513, [`undecodable_blocks`]: their process rows are unknown); those of a stored
     /// block of the analysed group in which the samples of a series whose values can change the labels do not decode
-    /// (item 528, [`InputStream::sample_blocks`]: that series would read as missing), unless the stream reads them from
-    /// the series that decode (item 571, [`InputStream::read_from_what_decodes`], Explain); and a second off the IDLE
+    /// (item 528, [`InputStream::sample_blocks`]: that series would read as missing), or that would use a sample of
+    /// such a series of a slower group whose stored block does not decode (item 571, [`InputStream::slow_cause`]: a
+    /// slower group's block is a UTC day, so this is about a day of seconds for one block), unless the stream reads them
+    /// from the series that decode (item 571, [`InputStream::read_from_what_decodes`], Explain); and a second off the IDLE
     /// grid without stored process rows whose stored `label.state`, or `label.confidence` while its state is IDLE, does
     /// not decode (item 528: whether its rows were thinned is unknown, [`InputStream::thinned_seconds`]). The replay
     /// steps over such a second as over a gap, and the stream records it ([`NotRead`]; [`read`] passes them on to
@@ -1042,10 +1123,17 @@ impl InputStream {
         let mut fast: BTreeMap<i64, Values> = BTreeMap::new();
         // Item 528: the rows of the analysed group's series that the reads could not decode.
         let mut corrupt: Vec<(SeriesId, CorruptRow)> = Vec::new();
+        // Item 571 (BC-3454): the raw rows of the slower groups moved to quarantine, over the slice and the three
+        // periods before it on the first slice (the later slices met the earlier ones), and the blocks whose samples
+        // no second from this slice on can use.
+        let slow_moved = self.slow_quarantined(view, from, to)?;
+        self.slow_unread
+            .retain(|u| u.end.micros().saturating_add(u.period.saturating_mul(3)) > from.micros());
         for k in 0..self.reads.len() {
             let Some(&(id, group, period)) = self.reads.get(k) else {
                 break;
             };
+            let slow = group != ANALYSED_GROUP && period > 1_000_000;
             // Slow samples are used up to three periods after their tick.
             let start = if group == ANALYSED_GROUP || !self.first {
                 from
@@ -1055,6 +1143,12 @@ impl InputStream {
             let read = self
                 .read_series(view, id, start, to)
                 .map_err(ctx("series"))?;
+            // Item 571: the ticks of the series' samples that could not be read, which the stream feeds as such.
+            let unread = if slow {
+                self.slow_unread_ticks(view, (id, group, period), &read, &slow_moved, (start, to))?
+            } else {
+                BTreeSet::new()
+            };
             if group == ANALYSED_GROUP {
                 corrupt.extend(read.corrupt.into_iter().map(|c| (id, c)));
             }
@@ -1067,12 +1161,21 @@ impl InputStream {
                     if p.value.is_some() || !p.flags.is_empty() {
                         second.push((id, p.usable(), p.flags));
                     }
-                } else if period > 1_000_000 {
+                } else if slow && !unread.contains(&p.ts.micros()) {
+                    // A tick of a chunk moved to quarantine reads as a sample without a value: it is one not read.
                     self.slow
                         .entry((p.ts.micros(), group.0))
                         .or_default()
+                        .values
                         .push((id, p.usable(), p.flags));
                 }
+            }
+            for tick in unread {
+                self.slow
+                    .entry((tick, group.0))
+                    .or_default()
+                    .unread
+                    .push(id);
             }
         }
         let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
@@ -1119,10 +1222,13 @@ impl InputStream {
             while let Some(entry) = self.slow.first_entry()
                 && entry.key().0 <= t
             {
-                let ((st, g), values) = entry.remove_entry();
+                let ((st, g), tick) = entry.remove_entry();
                 let period = self.periods.get(&GroupId(g)).copied().unwrap_or(1_000_000);
-                self.mapper
-                    .slow_flagged(Timestamp::from_micros(st), period, &values);
+                let st = Timestamp::from_micros(st);
+                self.mapper.slow_flagged(st, period, &tick.values);
+                if !tick.unread.is_empty() {
+                    self.mapper.slow_unread(st, period, &tick.unread);
+                }
             }
             let at = Timestamp::from_micros(t);
             // Item 528 (BC-3421): the stored readings that do not decode leave their sources unknown, so that "no
@@ -1146,8 +1252,13 @@ impl InputStream {
                 }
             }
             let no_rows = !rows.contains_key(&t);
+            // Item 571 (BC-3454): the samples of a slower group that this second would use and that could not be read
+            // (the mapper gives their series no value and leaves their sources unknown).
+            let slow_cause = self.slow_cause(at);
             // Item 571: the block's cause, which leaves the second out, or which Explain reads it without.
-            let samples_cause = block.and_then(|b| Some((b.start, b.cause.as_ref()?)));
+            let samples_cause = block
+                .and_then(|b| Some((b.start, b.cause.as_ref()?)))
+                .or_else(|| slow_cause.as_ref().map(|(start, c)| (*start, c)));
             let without = samples_cause.filter(|_| self.read_without.is_some());
             let left_out = procs_unread
                 .iter()
@@ -1317,6 +1428,173 @@ impl InputStream {
             });
         }
         Ok(out)
+    }
+
+    /// Item 571 (BC-3454): the raw rows of the slower groups the stream reads that were moved to quarantine since
+    /// schema v3, whose block meets the slice `[from, to)` or, on the first slice, the three periods before it whose
+    /// samples its seconds use ([`quarantined_rows`]'s bound). Empty without such a group.
+    fn slow_quarantined(
+        &self,
+        view: &StoreView,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<QuarantinedRaw>, String> {
+        let mut groups: Vec<GroupId> = Vec::new();
+        let mut longest = 0i64;
+        for (_, g, p) in &self.reads {
+            if *g != ANALYSED_GROUP && *p > 1_000_000 {
+                if !groups.contains(g) {
+                    groups.push(*g);
+                }
+                longest = longest.max(*p);
+            }
+        }
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lower = if self.first {
+            Timestamp::from_micros(from.micros().saturating_sub(longest.saturating_mul(3)))
+        } else {
+            from
+        };
+        quarantined_rows_of(view, &groups, lower, to)
+    }
+
+    /// Item 571 (BC-3454): the ticks (µs) within `[from, to)` (the range of `read`) of the samples of the series `id`
+    /// of the slower group `group` (period `period`) that are stored but could not be read, each block recorded once
+    /// ([`InputStream::slow_unread`]):
+    ///
+    /// - the rows of `read.corrupt`: a chunk that does not decode over the ticks of its block, from the group's ticks
+    ///   row; a ticks row that does not decode (or a chunk whose ticks row cannot be read) over the group's tick grid,
+    ///   as any time of the block may hold a sample;
+    /// - the rows of `moved` (the slower groups' rows moved to quarantine): the series' chunk over the ticks at which
+    ///   the reader gives samples without a value, or over the grid when the group's ticks row of the block was moved
+    ///   too; the group's ticks row over the grid. Each over the block it had at the move (BC-3490).
+    fn slow_unread_ticks(
+        &mut self,
+        view: &StoreView,
+        (id, group, period): (SeriesId, GroupId, i64),
+        read: &RawRead,
+        moved: &[QuarantinedRaw],
+        (from, to): (Timestamp, Timestamp),
+    ) -> Result<BTreeSet<i64>, String> {
+        // Start, end, reason and the ticks when known.
+        let mut blocks: Vec<(Timestamp, Timestamp, String, Option<HashSet<i64>>)> = Vec::new();
+        for c in &read.corrupt {
+            let end = view.block_end(group, c.ts).map_err(ctx("block end"))?;
+            let ticks = match c.origin {
+                Origin::RawChunk => block_ticks(view, group, c.ts, (from, to))?,
+                _ => None,
+            };
+            blocks.push((c.ts, end, c.reason.clone(), ticks));
+        }
+        let ticks_moved = |start: Timestamp, end: Timestamp| {
+            moved.iter().any(|q| {
+                q.series.is_none() && q.group == group && q.block.ts < end && q.block.end > start
+            })
+        };
+        for q in moved
+            .iter()
+            .filter(|q| q.group == group && q.series.is_none_or(|s| s == id))
+        {
+            let (start, end) = (q.block.ts, q.block.end);
+            if blocks.iter().any(|b| b.0 == start && b.1 == end) {
+                continue;
+            }
+            let ticks = (q.series.is_some() && !ticks_moved(start, end)).then(|| {
+                read.points
+                    .iter()
+                    .map(|p| p.ts.micros())
+                    .filter(|t| start.micros() <= *t && *t < end.micros())
+                    .collect()
+            });
+            blocks.push((start, end, q.block.reason.clone(), ticks));
+        }
+        let mut out = BTreeSet::new();
+        for (start, end, reason, ticks) in blocks {
+            let lo = start.micros().max(from.micros());
+            let hi = end.micros().min(to.micros());
+            match ticks {
+                Some(ticks) => out.extend(ticks.into_iter().filter(|t| lo <= *t && *t < hi)),
+                None => out.extend(grid_ticks(period, lo, hi)),
+            }
+            if !self
+                .slow_unread
+                .iter()
+                .any(|u| u.series == id && u.start == start)
+            {
+                self.slow_unread.push(SlowUnread {
+                    series: id,
+                    start,
+                    end,
+                    period,
+                    reason,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Item 571 (BC-3454): why the second `at` is read without samples of a slower group that it would use and that
+    /// could not be read (`Mapper::unread_due`): the first such series that can change the labels
+    /// (`Layout::feeds_labels`) names the cause, with its block, and the others are counted; `None` when none of them
+    /// can. A series no label depends on is read without, as in the analysed group (BC-3404), and Explain names it
+    /// ([`InputStream::series_unread`], the seconds it holds, at most those Explain reads).
+    fn slow_cause(&mut self, at: Timestamp) -> Option<(Timestamp, Cause)> {
+        let due = self.mapper.unread_due(at);
+        if due.is_empty() {
+            return None;
+        }
+        let mut cause: Option<(Timestamp, Cause)> = None;
+        for (id, tick) in &due {
+            let Some(u) = self
+                .slow_unread
+                .iter()
+                .find(|u| u.series == *id && u.holds(*tick))
+            else {
+                continue;
+            };
+            let metric = self
+                .slow_metrics
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("series {}", id.0));
+            if self.layout.feeds_labels(*id) {
+                if cause.is_none() {
+                    cause = Some((
+                        u.start,
+                        Cause::Samples {
+                            metric,
+                            reason: u.reason.clone(),
+                            more: due.len().saturating_sub(1),
+                        },
+                    ));
+                }
+                continue;
+            }
+            if self.read_without.is_none() {
+                continue;
+            }
+            match self
+                .series_unread
+                .iter_mut()
+                .find(|b| b.start == u.start && b.metric == metric)
+            {
+                Some(b) => {
+                    if let Some(ticks) = &mut b.ticks {
+                        ticks.insert(at.micros());
+                    }
+                }
+                None => self.series_unread.push(CorruptBlock {
+                    start: u.start,
+                    end: u.end,
+                    metric,
+                    reason: u.reason.clone(),
+                    ticks: Some(HashSet::from([at.micros()])),
+                }),
+            }
+        }
+        cause
     }
 
     /// Records the second `t` of the block that starts at `block`, whose input is unknown for `cause`, as left out.

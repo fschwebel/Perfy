@@ -796,7 +796,13 @@ fn the_slow_samples_held_over_a_block_that_is_not_read_stay_within_a_slice() {
     while from < to {
         let next = Timestamp::from_micros(from.micros() + SLICE_S * 1_000_000).min(to);
         stream.next(&view, next).expect("inputs");
-        held = held.max(stream.slow.values().map(Vec::len).sum());
+        held = held.max(
+            stream
+                .slow
+                .values()
+                .map(|s| s.values.len() + s.unread.len())
+                .sum(),
+        );
         from = next;
     }
     let left_out: u64 = stream.not_read.iter().map(|n| n.seconds).sum();

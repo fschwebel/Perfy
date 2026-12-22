@@ -928,10 +928,22 @@ before it runs as a service (AGENTS.md §6).
     processes; a second
     whose state reads another state, or whose process rows are stored, is read (BC-3404, tests
     `a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_without_rows`,
-    `explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block`). Open (BC-977): a block of a
-    slower group's series that does not decode still reads as that series missing for the seconds that would use its
-    samples; every group above 1.4 s seals daily blocks, so leaving those seconds out would leave out about a day for
-    one block (a decision).
+    `explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block`). A stored block of a slower
+    group's series that does not decode, stored or moved to quarantine, takes the same rule over the seconds that would
+    use its samples (item 571, BC-3454, BC-977): the recompute feeds its samples to the mapper as samples not read
+    (`Mapper::slow_unread`), so at a second whose sample due is one of them (`[tick + period, tick + 3·period)`, unless
+    a newer sample is due) the series has no value and none held from an older sample, and its source is not named
+    missing. For a series that can change the labels, the relabel leaves such a second out and keeps its label, and
+    Explain reads it from the series that decode with the same lines as above; every group above 1.4 s seals daily
+    blocks, so one such block keeps about a day of labels, as one chunk of a compacted day of the analysed group does
+    (test `the_seconds_that_use_an_undecodable_slow_block_keep_their_labels`: a 10 s `cpu.ppt.limit` series, 230 of
+    240 s kept). A series no label depends on is read without and relabelled, and Explain names it with the
+    "measurements not read" line (BC-3404, tests
+    `an_undecodable_slow_block_of_a_series_no_label_depends_on_is_relabelled`,
+    `explain_names_an_undecodable_slow_block_of_a_series_no_label_depends_on`). The block's ticks come from the group's
+    ticks row; when that row does not decode or was moved, every time of the group's tick grid in the block counts as
+    one. Before, such a block read as the series missing for those seconds: the relabel rewrote their labels without
+    it, and Explain named its source missing where the store holds samples it could not read.
   - A raw row moved to quarantine is such a block (item 528's second part, BC-977): the recompute (the relabel's
     replay and Explain) takes a quarantined chunk of a series it reads, and a quarantined ticks row of a group it
     reads, exactly as the same row that does not decode in place: a chunk of a series that can change the labels
@@ -941,7 +953,9 @@ before it runs as a service (AGENTS.md §6).
     and block end; the recompute reads them once per slice of the replay and once per Explain
     (`recompute::quarantined_rows`, at most 8 192 rows per read, `MAX_QUARANTINED_READ`; a range with more fails its
     read rather than read the rest as seconds without the series), and takes each span from the stored block end, the
-    block the row had at the move, never the block a later compaction made around it (BC-3490). The daily job's
+    block the row had at the move, never the block a later compaction made around it (BC-3490). The slower groups' rows
+    moved to quarantine are read in a read of their own under the same bound, over the slice and, for its first
+    slice, the three periods before it (item 571). The daily job's
     rollup and compaction steps move such a chunk to quarantine, and its compaction makes the kept label block
     pending again; until item 528's second part the next pass rewrote the seconds the first one kept (measured on
     2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s;
@@ -1140,7 +1154,8 @@ before it runs as a service (AGENTS.md §6).
       readings in use over the 300 s gave none. The seconds the recompute does not read (a process block, a block of
       samples or the label that tells whether processes were thinned does not decode; item 528) count with their
       stored samples that decode (`Mapper::note_flagged`). Stored samples that do not decode (a chunk of a series, or
-      a block whose ticks row does not decode) leave their sources unknown: such a source is not named for the 300 s
+      a block whose ticks row does not decode; for a slower group, at each second that would use them,
+      `Mapper::slow_unread`, item 571) leave their sources unknown: such a source is not named for the 300 s
       after them (`Mapper::note_unread`; item 528, 528-robustness-4, BC-3421), where "no usable reading in the last
       300 s" rested on the samples read only (test `explain_names_no_source_whose_readings_it_could_not_read`). A
       source whose series have no sample at all in the window (left out of the frames: PresentMon without a target, a
@@ -1240,9 +1255,13 @@ before it runs as a service (AGENTS.md §6).
   answered "measurements not read at <second>: ..." there, for every second of the stored block: a whole UTC day once compacted (tests
   `explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode`,
   `a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_series_that_decode`). A second after
-  the block whose warm-up holds such seconds gets their "read without" line and not the second's own. A block of
+  the block whose warm-up holds such seconds gets their "read without" line and not the second's own. A second that
+  would use a sample of a slower group's block that does not decode, stored or moved to quarantine, of such a series
+  gets the same lines, naming that block, a UTC day (item 571, BC-3454, §11.3; test
+  `explain_reads_a_second_of_an_undecodable_slow_block_from_the_series_that_decode`): it read as that series missing,
+  and its source was named missing although the store holds samples of it there. A block of
   `cpu.dpc`, `cpu.interrupt` or `session.interactive`
-  that does not decode holding the second gets the line "measurements not read: <series>: the block of <start> does
+  that does not decode holding the second (of a slower group: whose sample the second would use, item 571) gets the line "measurements not read: <series>: the block of <start> does
   not decode (<reason>); the recompute reads its seconds without it, as no label depends on it", and the second is
   explained without the error line that series gives (`% DPC Time`, `% Interrupt Time`), where it was explained
   without the line and without a word (528-correctness-1, BC-3404: leaving those seconds out instead refused each

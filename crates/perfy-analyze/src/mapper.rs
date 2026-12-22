@@ -1394,6 +1394,9 @@ struct Slow {
     value: Option<f64>,
     /// The sample's flags: what it gives its source's tracking at each second it is used (item 116, [`Seen`]).
     flags: SampleFlags,
+    /// Item 571 (BC-3454): a stored sample that could not be read ([`Mapper::slow_unread`]): at the seconds it would
+    /// be used, the series has no value, none held from an older sample either, and its source is unknown.
+    unread: bool,
 }
 
 /// Values of one second, by field and index.
@@ -1605,6 +1608,11 @@ impl Seen {
         }
     }
 
+    /// Second `t`'s stored samples of the source could not be read (item 528, [`Mapper::note_unread`]).
+    fn note_unread(&mut self, t: Timestamp) {
+        self.unread = Some(self.unread.map_or(t, |u| u.max(t)));
+    }
+
     /// Whether one of the source's samples over the [`SOURCE_WINDOW_US`] up to `t` had a usable value.
     fn reads(&self, t: Timestamp) -> bool {
         in_window(self.value, t)
@@ -1692,27 +1700,68 @@ impl Mapper {
         self.slow_samples(tick, period_us, samples);
     }
 
+    /// Item 571 (BC-3454): the samples of `series` at `tick`, of a slower group of period `period_us`, are stored but
+    /// could not be read (their stored block does not decode, or was moved to quarantine). At each second that would
+    /// use them (`[tick + period, tick + 3·period)`, unless a newer sample is due), the series has no value and no
+    /// value held from an older sample, never a made-up one, and its source is not named missing there
+    /// ([`Mapper::note_unread`]); [`Mapper::unread_due`] lists them. The recompute only: the online path reads
+    /// every sample it stores.
+    pub fn slow_unread(&mut self, tick: Timestamp, period_us: i64, series: &[SeriesId]) {
+        for id in series {
+            self.keep_slow(
+                *id,
+                Slow {
+                    tick,
+                    period_us,
+                    value: None,
+                    flags: SampleFlags::NONE,
+                    unread: true,
+                },
+            );
+        }
+    }
+
     fn slow_samples<R: Reading>(&mut self, tick: Timestamp, period_us: i64, samples: &[R]) {
         for r in samples {
             let (id, value, flags) = r.parts();
-            if !self.layout.reads(id) {
-                continue;
-            }
-            let kept = self.slow.entry(id).or_default();
-            if kept.iter().any(|s| s.tick >= tick) {
-                continue;
-            }
-            kept.push(Slow {
-                tick,
-                period_us,
-                // DEC-125: the value of an IMPLAUSIBLE sample is never used.
-                value: flags.usable(value),
-                flags,
-            });
-            if kept.len() > SLOW_KEPT {
-                kept.remove(0);
-            }
+            self.keep_slow(
+                id,
+                Slow {
+                    tick,
+                    period_us,
+                    // DEC-125: the value of an IMPLAUSIBLE sample is never used.
+                    value: flags.usable(value),
+                    flags,
+                    unread: false,
+                },
+            );
         }
+    }
+
+    /// Keeps the slow sample `s` of the series `id` (one the layout reads), after those kept, the last [`SLOW_KEPT`]
+    /// only; a sample not newer than one kept is dropped (the samples come in tick order).
+    fn keep_slow(&mut self, id: SeriesId, s: Slow) {
+        if !self.layout.reads(id) {
+            return;
+        }
+        let kept = self.slow.entry(id).or_default();
+        if kept.iter().any(|k| k.tick >= s.tick) {
+            return;
+        }
+        kept.push(s);
+        if kept.len() > SLOW_KEPT {
+            kept.remove(0);
+        }
+    }
+
+    /// Item 571 (BC-3454): the slow series whose sample due at second `t` could not be read ([`Mapper::slow_unread`]),
+    /// each with that sample's tick, in (tick, series) order.
+    pub fn unread_due(&self, t: Timestamp) -> Vec<(SeriesId, Timestamp)> {
+        self.due(t)
+            .into_iter()
+            .filter(|(_, s)| s.unread)
+            .map(|(id, s)| (id, s.tick))
+            .collect()
     }
 
     /// Per slow series, the newest kept sample whose window holds second `t` (`[tick + period, tick + 3·period)`), in
@@ -1749,16 +1798,23 @@ impl Mapper {
         let l = &self.layout;
         let readings = samples
             .iter()
-            .map(|&(id, value, flags)| (id, flags.usable(value), flags, true))
-            .chain(due.iter().map(|(id, s)| (*id, s.value, s.flags, false)));
-        for (id, value, flags, sampled) in readings {
+            .map(|&(id, value, flags)| (id, flags.usable(value), flags, true, false))
+            .chain(
+                due.iter()
+                    .map(|(id, s)| (*id, s.value, s.flags, false, s.unread)),
+            );
+        for (id, value, flags, sampled, unread) in readings {
             if let Some(seen) = l
                 .slots
                 .get(&id)
                 .and_then(|slot| slot.source)
                 .and_then(|k| self.seen.get_mut(k))
             {
-                seen.note(t, value, flags, sampled);
+                if unread {
+                    seen.note_unread(t);
+                } else {
+                    seen.note(t, value, flags, sampled);
+                }
             }
         }
     }
@@ -1776,7 +1832,7 @@ impl Mapper {
                 .and_then(|slot| slot.source)
                 .and_then(|k| self.seen.get_mut(k))
             {
-                seen.unread = Some(seen.unread.map_or(t, |u| u.max(t)));
+                seen.note_unread(t);
             }
         }
     }
@@ -1863,8 +1919,20 @@ impl Mapper {
             }
         }
         // Per slow series, the newest sample whose window holds this second; it counts for its source at this second
-        // (item 116).
+        // (item 116). Item 571: one that could not be read gives no value, hides the older ones, and leaves its source
+        // unknown.
         for (id, s) in &self.due(t) {
+            if s.unread {
+                if let Some(seen) = l
+                    .slots
+                    .get(id)
+                    .and_then(|slot| slot.source)
+                    .and_then(|k| self.seen.get_mut(k))
+                {
+                    seen.note_unread(t);
+                }
+                continue;
+            }
             if let Some(slot) = l.slots.get(id) {
                 let fresh = self
                     .accumulated_slow
