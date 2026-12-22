@@ -10,10 +10,15 @@ use common::*;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, Page};
+use perfy::ui::source::session::{Feed, InlineFeed};
 use perfy::ui::source::trace::TraceSource;
+use perfy::ui::source::{Command, ErrorKind, Event, SourceError};
 use perfy_wire::advice::{EventKind, EventLine, Line};
 use perfy_wire::sessions::{SessionSummary, SessionsReply};
 use perfy_wire::timeline::{LabelState, TimelineReply};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex};
 
 // The fixtures are shared with the width sweep (item 526).
 use common::sessions::{at, build, episodes, name, reply};
@@ -406,6 +411,192 @@ fn an_advice_item_opens_the_sessions_behind_it_in_both_themes() {
         assert!(
             selected.iter().any(|l| l == "Gaming" || l == "Compiling"),
             "the item's workload is chosen: {selected:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Item 555 (BC-3433): the open session's episodes and energy stay drawn while "Refresh" and F5 ask them again.
+
+/// A feed over the real session whose rounds run only while `open` is set (meanwhile the commands wait in the
+/// session's queue, as while a busy service serves a long request); once `fail` is set the episodes and the energy
+/// answer with an error, and `episodes_reply` replaces the episodes of the answers. It counts the episodes requests
+/// and the energy requests sent.
+struct Held {
+    feed: InlineFeed<TraceSource>,
+    open: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
+    episodes_reply: Arc<Mutex<Option<TimelineReply>>>,
+    details: Arc<AtomicUsize>,
+    energies: Arc<AtomicUsize>,
+}
+
+impl Feed for Held {
+    fn send(&mut self, command: Command) {
+        match command {
+            Command::SessionDetail { .. } => self.details.fetch_add(1, SeqCst),
+            Command::QueryMeans { .. } => self.energies.fetch_add(1, SeqCst),
+            _ => 0,
+        };
+        self.feed.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<Event> {
+        if !self.open.load(SeqCst) {
+            return Vec::new();
+        }
+        let refused = || SourceError::new(ErrorKind::Server, "the store is busy");
+        let mut events = self.feed.poll();
+        for event in &mut events {
+            match event {
+                Event::SessionDetail { result, .. } => {
+                    if self.fail.load(SeqCst) {
+                        *result = Err(refused());
+                    } else if let Some(reply) = self.episodes_reply.lock().expect("lock").clone() {
+                        *result = Ok(reply);
+                    }
+                }
+                Event::SeriesMeans { result, .. } if self.fail.load(SeqCst) => {
+                    *result = Err(refused());
+                }
+                _ => {}
+            }
+        }
+        events
+    }
+}
+
+/// The window over [`Held`], with the game session opened and its answers shown.
+struct Opened {
+    h: Harness<'static, App>,
+    open: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
+    episodes_reply: Arc<Mutex<Option<TimelineReply>>>,
+    details: Arc<AtomicUsize>,
+    energies: Arc<AtomicUsize>,
+}
+
+fn opened(look: Look) -> Opened {
+    let source = trace_source()
+        .with_sessions(reply())
+        .with_timeline(episodes());
+    let held = Held {
+        feed: InlineFeed::new(source),
+        open: Arc::new(AtomicBool::new(true)),
+        fail: Arc::default(),
+        episodes_reply: Arc::default(),
+        details: Arc::default(),
+        energies: Arc::default(),
+    };
+    let switches = (
+        Arc::clone(&held.open),
+        Arc::clone(&held.fail),
+        Arc::clone(&held.episodes_reply),
+        Arc::clone(&held.details),
+        Arc::clone(&held.energies),
+    );
+    let mut h = harness(app(Box::new(held), look, None, None));
+    h.run();
+    open(&mut h, "Sessions & events");
+    h.run_steps(2);
+    tall(&mut h);
+    let game = heading(&h, "Gaming");
+    h.get_by_label(&game).click();
+    h.run_steps(4);
+    Opened {
+        h,
+        open: switches.0,
+        fail: switches.1,
+        episodes_reply: switches.2,
+        details: switches.3,
+        energies: switches.4,
+    }
+}
+
+const EPISODES: &str = "Session 2 episodes";
+const EPISODE_1: &str = "Session 2 episode 1";
+const ENERGY: &str = "Session 2 energy";
+
+/// "Refresh" and F5 ask the open session's episodes and energy again and leave them drawn until the new answers
+/// come, which replace them. Before, both gave way to "Loading the episodes from the service" and "Energy
+/// (estimated): loading". In both themes.
+#[test]
+fn refresh_and_f5_keep_the_open_sessions_episodes_and_energy_until_the_new_answers_in_both_themes()
+{
+    for look in [DARK, LIGHT] {
+        for f5 in [false, true] {
+            let mut o = opened(look);
+            let episode = value_of(&o.h, EPISODE_1);
+            let energy = value_of(&o.h, ENERGY);
+            assert!(episode.starts_with("Limited by: CPU"), "{episode}");
+            assert!(
+                energy.starts_with("Energy (estimated): ") && !energy.ends_with("loading"),
+                "{energy}"
+            );
+            assert_eq!((o.details.load(SeqCst), o.energies.load(SeqCst)), (1, 1));
+            // The answers wait in the session's queue.
+            o.open.store(false, SeqCst);
+            if f5 {
+                o.h.key_press(egui::Key::F5);
+            } else {
+                o.h.get_by_label("Refresh").click();
+            }
+            o.h.run_steps(3);
+            assert_eq!(
+                (o.details.load(SeqCst), o.energies.load(SeqCst)),
+                (2, 2),
+                "{look:?}: asked again"
+            );
+            assert_eq!(
+                value_of(&o.h, EPISODE_1),
+                episode,
+                "{look:?} f5 {f5}: the episodes stay"
+            );
+            assert_eq!(value_of(&o.h, ENERGY), energy, "{look:?}: the energy stays");
+            // The new answers replace them: the same session now with no episode.
+            *o.episodes_reply.lock().expect("lock") = Some(TimelineReply {
+                episodes: Vec::new(),
+                episodes_left_out: 0,
+                ..episodes()
+            });
+            o.open.store(true, SeqCst);
+            o.h.run_steps(4);
+            assert_eq!(
+                value_of(&o.h, EPISODES),
+                "No limiter episode in this session",
+                "{look:?}: replaced"
+            );
+            assert!(!has_value(&o.h, EPISODE_1));
+            assert_eq!(value_of(&o.h, ENERGY), energy, "{look:?}: asked and shown");
+            assert_eq!((o.details.load(SeqCst), o.energies.load(SeqCst)), (2, 2));
+        }
+    }
+}
+
+/// An error answering the new asking replaces the episodes and the energy shown, as a first asking's error would.
+/// In both themes.
+#[test]
+fn an_error_after_refresh_replaces_the_open_sessions_episodes_and_energy_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut o = opened(look);
+        assert!(has_value(&o.h, EPISODE_1));
+        o.open.store(false, SeqCst);
+        o.h.get_by_label("Refresh").click();
+        o.h.run_steps(3);
+        assert!(has_value(&o.h, EPISODE_1), "kept while asked");
+        o.fail.store(true, SeqCst);
+        o.open.store(true, SeqCst);
+        o.h.run_steps(4);
+        assert_eq!(
+            value_of(&o.h, EPISODES),
+            "The episodes of this session could not be loaded: the store is busy",
+            "{look:?}"
+        );
+        assert!(!has_value(&o.h, EPISODE_1));
+        let energy = value_of(&o.h, ENERGY);
+        assert!(
+            energy.starts_with("Energy (estimated): ") && energy.contains("the store is busy"),
+            "{energy}"
         );
     }
 }

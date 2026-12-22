@@ -135,11 +135,16 @@ pub struct SessionsState {
     detail_pending: Option<(u64, SessionKey)>,
     /// The episodes of the open session (a Timeline per minute over its span).
     pub detail: Option<(SessionKey, Result<TimelineReply, SourceError>)>,
+    /// `detail` answers the latest asking: after "Refresh" it stays drawn, not fresh, until the new answer or error
+    /// replaces it (BC-3433).
+    detail_fresh: bool,
     /// The devices of the latest inventory, which name the GPU and disk resources.
     pub devices: std::sync::Arc<DeviceNames>,
     /// The estimated energy of the open session (DEC-144): the request in flight, and the answer with its columns.
     energy_pending: Option<(u64, SessionKey, Grid)>,
     energy: Option<(SessionKey, Grid, EnergyAnswer)>,
+    /// `energy` answers the latest asking (see `detail_fresh`).
+    energy_fresh: bool,
     /// The session whose energy answer came from a tier coarser than its columns, and the least column width to ask
     /// it again in (N6 F3).
     energy_floor: Option<(SessionKey, i64)>,
@@ -163,9 +168,11 @@ impl Default for SessionsState {
             open: None,
             detail_pending: None,
             detail: None,
+            detail_fresh: false,
             devices: std::sync::Arc::default(),
             energy_pending: None,
             energy: None,
+            energy_fresh: false,
             energy_floor: None,
         }
     }
@@ -192,6 +199,7 @@ impl SessionsState {
             Some((id, key)) if id == request => {
                 self.detail_pending = None;
                 self.detail = Some((key, result));
+                self.detail_fresh = true;
                 true
             }
             _ => false,
@@ -209,7 +217,10 @@ impl SessionsState {
                         let least = bucket.max(self.energy_floor_us(key));
                         self.energy_floor = Some((key, least));
                     }
-                    None => self.energy = Some((key, grid, result.clone())),
+                    None => {
+                        self.energy = Some((key, grid, result.clone()));
+                        self.energy_fresh = true;
+                    }
                 }
                 true
             }
@@ -311,11 +322,15 @@ impl SessionsState {
         self.open = Some(key);
     }
 
-    /// Asks again with the same settings (Refresh, F5); the open session's episodes are asked again too.
+    /// Asks again with the same settings (Refresh, F5); the open session's episodes and energy are asked again too.
+    /// They stay drawn meanwhile and the new answer or error replaces them (BC-3433). A request in flight is
+    /// forgotten, so that its answer, asked before the refresh, does not stand for the new asking.
     pub fn refresh(&mut self) {
         self.refresh = self.refresh.wrapping_add(1);
-        self.detail = None;
-        self.energy = None;
+        self.detail_fresh = false;
+        self.detail_pending = None;
+        self.energy_fresh = false;
+        self.energy_pending = None;
     }
 }
 
@@ -370,7 +385,7 @@ fn ask_detail(app: &mut App) {
     };
     let state = &app.sessions;
     if state.detail_pending.is_some_and(|(_, k)| k == key)
-        || state.detail.as_ref().is_some_and(|(k, _)| *k == key)
+        || state.detail_fresh && state.detail.as_ref().is_some_and(|(k, _)| *k == key)
     {
         return;
     }
@@ -390,7 +405,7 @@ fn ask_energy(app: &mut App) {
     };
     let state = &app.sessions;
     if state.energy_pending.is_some_and(|(_, k, _)| k == key)
-        || state.energy.as_ref().is_some_and(|(k, _, _)| *k == key)
+        || state.energy_fresh && state.energy.as_ref().is_some_and(|(k, _, _)| *k == key)
     {
         return;
     }
@@ -1096,6 +1111,27 @@ mod tests {
         assert!(state.superseded(4));
         assert!(!state.detail_is_pending());
         assert!(!state.superseded(4), "answered once");
+    }
+
+    /// BC-3433: "Refresh" keeps the answers shown but forgets the requests in flight, so that an answer asked before
+    /// it is not taken for the new asking's.
+    #[test]
+    fn an_answer_asked_before_a_refresh_is_not_taken() {
+        let t = |s: i64| Timestamp::from_secs(1_790_000_040 + s);
+        let key: SessionKey = (t(0), t(900), 2);
+        let mut state = SessionsState {
+            open: Some(key),
+            detail_pending: Some((4, key)),
+            ..SessionsState::default()
+        };
+        state.refresh();
+        assert!(!state.accept_detail(4, Err(SourceError::new(ErrorKind::Server, "late"))));
+        assert!(state.detail.is_none());
+        state.detail_pending = Some((5, key));
+        assert!(state.accept_detail(5, Err(SourceError::new(ErrorKind::Server, "new"))));
+        assert!(state.detail_fresh && state.detail.is_some());
+        state.refresh();
+        assert!(state.detail.is_some() && !state.detail_fresh, "kept, stale");
     }
 
     /// N6 F3: the energy answer of a session past the raw retention, from minute buckets on 10 s columns, is not
