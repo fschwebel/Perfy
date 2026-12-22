@@ -1376,6 +1376,46 @@ fn a_capped_change_list_says_how_many_events_it_leaves_out_in_both_themes() {
     }
 }
 
+/// Item 554 (BC-3329): the event rows the service's read refused (its note among the inputs, `refused_events_note`)
+/// are named beside the list, in its title and under it, and an empty list does not say "None". In both themes.
+#[test]
+fn event_rows_the_service_could_not_read_are_named_beside_the_list_in_both_themes() {
+    use perfy_wire::advice::refused_events_note;
+    let note = Line(refused_events_note(2, Some("invalid data: mark bits")));
+    for look in [DARK, LIGHT] {
+        let mut advice = docs::advice();
+        advice.inputs.push(note.clone());
+        let rows = advice.events.len();
+        let mut h = reply_harness(advice.clone(), look);
+        click_below(
+            &mut h,
+            &format!("Changes, annotations and runs ({rows} listed, 2 not read)"),
+        );
+        assert_eq!(
+            value_of(&h, "Events not read"),
+            "2 event rows could not be read, so they are not listed: Inputs read holds the reason"
+        );
+        // Without a note the list reads as before.
+        let mut h = advice_harness(look);
+        open_events(&mut h);
+        assert!(!has_value(&h, "Events not read"));
+        // With no event listed, the page does not say that none happened.
+        advice.events.clear();
+        advice.inputs = vec![Line(refused_events_note(1, None))];
+        let h = reply_harness(advice, look);
+        let p = profile(look);
+        let (from, to) = (docs::advice().from, docs::advice().to);
+        assert_eq!(
+            value_of(&h, "Events"),
+            format!("None listed from {} to {}", p.date(from), p.date(to))
+        );
+        assert_eq!(
+            value_of(&h, "Events not read"),
+            "1 event row could not be read, so it is not listed: Inputs read holds the reason"
+        );
+    }
+}
+
 /// DEC-138: the page has no top coverage block, banner or progress rows, whatever the workloads' evidence. In both
 /// themes.
 #[test]

@@ -293,6 +293,92 @@ fn no_perfy_run_is_said_only_when_the_event_list_was_complete_in_both_themes() {
     }
 }
 
+/// Item 554 (BC-3329): the rows the service's read refused (its note among the inputs, `refused_events_note`) leave
+/// "no perfy run" unknown too: the page says that a run may be missing, alone or with the cap's note. In both themes.
+#[test]
+fn refused_event_rows_leave_no_perfy_run_unknown_in_both_themes() {
+    use perfy_wire::advice::{EventKind, Line, refused_events_note};
+    let cap = "300 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
+               and device changes first, then the newest runs, notes and other changes)";
+    for look in [DARK, LIGHT] {
+        let mut advice = docs::advice();
+        advice.events.retain(|e| e.kind != EventKind::Run);
+        let runs_hint = |advice: perfy_wire::advice::AdviceReply| {
+            let source = trace_source()
+                .with_advice(advice)
+                .with_comparison(docs::comparison());
+            let mut h = source_harness(source, look);
+            open(&mut h, "Compare");
+            h.run();
+            h.get_by_label("Runs of a label").click();
+            h.run();
+            value_of(&h, "Runs hint")
+        };
+        let hint = perfy::ui::pages::compare::run_hint();
+        let refused = |rows: u64| Line(refused_events_note(rows, Some("invalid data: mark bits")));
+        let mut one = advice.clone();
+        one.inputs.push(refused(1));
+        assert_eq!(
+            runs_hint(one),
+            format!(
+                "No perfy run among the events listed. 1 event row of the last 30 days could not be read, so a \
+                 run may be missing here: type its label. {hint}"
+            )
+        );
+        let mut both = advice.clone();
+        both.inputs.push(refused(2));
+        both.inputs.push(Line(cap.to_owned()));
+        assert_eq!(
+            runs_hint(both),
+            format!(
+                "No perfy run among the events listed. {} more events of the last 30 days are not listed and 2 \
+                 event rows of the last 30 days could not be read, so a run may be missing here: type its label. \
+                 {hint}",
+                profile(look).number(300.0, 0)
+            )
+        );
+        // A run in the list does not make the rows not read harmless: another one may be among them.
+        let mut with_run = docs::advice();
+        with_run.inputs.push(refused(3));
+        assert!(
+            runs_hint(with_run).starts_with(
+                "3 event rows of the last 30 days could not be read, so a run may be missing here: type its label."
+            )
+        );
+    }
+}
+
+/// Item 554 (BC-3329): with no event listed, the change mode does not say that none happened when event rows were not
+/// read, and says so as before when all were. In both themes.
+#[test]
+fn an_empty_change_list_names_the_event_rows_that_could_not_be_read_in_both_themes() {
+    use perfy_wire::advice::{Line, refused_events_note};
+    for look in [DARK, LIGHT] {
+        let change_text = |inputs: Vec<Line>| {
+            let mut advice = docs::advice();
+            advice.events.clear();
+            advice.inputs = inputs;
+            let source = trace_source()
+                .with_advice(advice)
+                .with_comparison(docs::comparison());
+            let mut h = source_harness(source, look);
+            open(&mut h, "Compare");
+            h.run();
+            h.get_by_label("Before / after a change").click();
+            h.run();
+            value_of(&h, "Change")
+        };
+        assert_eq!(
+            change_text(Vec::new()),
+            "No change, annotation or run in the last 30 days"
+        );
+        assert_eq!(
+            change_text(vec![Line(refused_events_note(2, None))]),
+            "No change, annotation or run listed in the last 30 days: 2 event rows could not be read"
+        );
+    }
+}
+
 /// H3-04 (BC-1090): a typed start the service would refuse (a year before 2000 or from 2200) is refused in words on
 /// the page and disables Compare; a start inside the years is not refused for its year. In both themes.
 #[test]

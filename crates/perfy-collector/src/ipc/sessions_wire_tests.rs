@@ -241,6 +241,14 @@ fn refused_event_rows_are_named_in_the_notes() {
             1
         )
     );
+    // Item 554: the window counts the refused rows back from the note, and not the disk-full rows before the range.
+    assert_eq!(
+        notes(&reply)
+            .iter()
+            .map(|n| perfy_wire::advice::refused_events_in_note(n))
+            .collect::<Vec<_>>(),
+        vec![1, 0]
+    );
     round_trips(&reply);
 }
 

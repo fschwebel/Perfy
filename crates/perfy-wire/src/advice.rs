@@ -104,6 +104,38 @@ pub fn capped(lines: impl IntoIterator<Item = String>, max: usize) -> Vec<Line> 
     out
 }
 
+/// What follows the number in the note of the event rows that an events read refused (item 554, BC-3329): "2 event
+/// row(s) of the range could not be read (the newest: invalid data: mark bits): they are not listed". The collector
+/// writes the note with [`refused_events_note`] (among the Advice reply's inputs and the Timeline and Sessions
+/// replies' notes) and the window reads the count back with [`refused_events_in_note`], so that a list of events is
+/// not read as complete; one definition keeps the two from drifting apart.
+const REFUSED_EVENTS_AFTER_COUNT: &str = " event row(s) of the range could not be read";
+
+/// The end of that note.
+const REFUSED_EVENTS_END: &str = ": they are not listed";
+
+/// The note of `rows` event rows of the range that a read refused, with the reason of the newest when it is known
+/// (item 554).
+pub fn refused_events_note(rows: u64, newest: Option<&str>) -> String {
+    let newest = newest.map_or_else(String::new, |why| format!(" (the newest: {why})"));
+    format!("{rows}{REFUSED_EVENTS_AFTER_COUNT}{newest}{REFUSED_EVENTS_END}")
+}
+
+/// The number of event rows that `line` says a read refused ([`refused_events_note`]); 0 for any other line, and for
+/// a number that does not fit. Only the start of the line is read, so a note cut with the line's ellipsis still
+/// counts.
+pub fn refused_events_in_note(line: &str) -> u64 {
+    let digits = line
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(line.len());
+    let (count, rest) = line.split_at(digits);
+    if rest.starts_with(REFUSED_EVENTS_AFTER_COUNT) {
+        count.parse::<u64>().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 wire_enum! {
     /// The state of an advice item (day-0 states of advisor.md §11, plus the early signal of §6.1).
     pub enum ItemState: u8, "advice item state" {
@@ -571,6 +603,37 @@ mod tests {
         assert!(cut.0.len() <= MAX_LINE);
         assert!(cut.0.ends_with('…'));
         assert!(cut.0.chars().filter(|c| *c == 'é').count() >= 500);
+    }
+
+    /// Item 554: the note of the refused event rows is read back to its count, with or without the newest reason, and
+    /// no other note of the events (the disk-full rows before the range, the cap's) counts.
+    #[test]
+    fn the_refused_events_note_is_read_back_to_its_count() {
+        assert_eq!(
+            refused_events_note(2, Some("invalid data: mark bits")),
+            "2 event row(s) of the range could not be read (the newest: invalid data: mark bits): they are not listed"
+        );
+        assert_eq!(
+            refused_events_note(1, None),
+            "1 event row(s) of the range could not be read: they are not listed"
+        );
+        let read = |line: &str| refused_events_in_note(line);
+        assert_eq!(read(&refused_events_note(7, Some("truncated data"))), 7);
+        assert_eq!(read(&refused_events_note(30, None)), 30);
+        assert_eq!(
+            read(&Line::cut(&refused_events_note(3, Some(&"é".repeat(600)))).0),
+            3
+        );
+        for other in [
+            "",
+            "event row(s) of the range could not be read: they are not listed",
+            "x event row(s) of the range could not be read: they are not listed",
+            "1 disk-full event row(s) from before the range could not be read: a disk-full episode may be missing",
+            "44 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: ...)",
+            "99999999999999999999999 event row(s) of the range could not be read: they are not listed",
+        ] {
+            assert_eq!(read(other), 0, "{other:?}");
+        }
     }
 
     #[test]

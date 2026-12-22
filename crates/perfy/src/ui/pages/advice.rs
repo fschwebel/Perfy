@@ -1986,18 +1986,25 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
     // H3-07 (BC-1055): the number of events the service's cap left out (its note is among the inputs), so that the
     // count in the title is not read as a total.
     let left_out = glossary::events_left_out(reply.inputs.iter().map(|l| l.as_str()));
+    // Item 554 (BC-3329): the rows the service's read refused (its note is among the inputs) are in no list either.
+    let not_read = glossary::events_not_read(reply.inputs.iter().map(|l| l.as_str()));
     if reply.events.is_empty() {
         ui.label(heading);
         // T5-28: the dates of the Details' period, not "the window" (item 374).
         let p = &app.profile;
+        // With rows not read, "None" would say that nothing happened.
+        let none = if not_read > 0 { "None listed" } else { "None" };
         widgets::named_value(
             ui,
             "Events",
-            &format!("None from {} to {}", p.date(reply.from), p.date(reply.to)),
+            &format!("{none} from {} to {}", p.date(reply.from), p.date(reply.to)),
             false,
         );
         if let Some(text) = glossary::events_left_out_text(&app.profile, left_out) {
             widgets::named_value(ui, "Events left out", &text, false);
+        }
+        if let Some(text) = glossary::events_not_read_text(&app.profile, not_read) {
+            widgets::named_value(ui, "Events not read", &text, false);
         }
         return;
     }
@@ -2008,12 +2015,15 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
         .collect();
     let rows = glossary::event_rows(texts.iter().map(|(at, k, t)| (*at, *k, t.as_str())));
     let p = app.profile.clone();
-    let title = if left_out > 0 {
-        format!(
-            "Changes, annotations and runs ({} listed, {} more not listed)",
-            rows.len(),
-            p.number(left_out as f64, 0)
-        )
+    let mut counts = vec![format!("{} listed", rows.len())];
+    if left_out > 0 {
+        counts.push(format!("{} more not listed", p.number(left_out as f64, 0)));
+    }
+    if not_read > 0 {
+        counts.push(format!("{} not read", p.number(not_read as f64, 0)));
+    }
+    let title = if counts.len() > 1 {
+        format!("Changes, annotations and runs ({})", counts.join(", "))
     } else {
         format!("Changes, annotations and runs ({})", rows.len())
     };
@@ -2063,6 +2073,9 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
             widgets::minor_changes(ui, "advice-minor-events", "Minor event", &minor);
             if let Some(text) = glossary::events_left_out_text(&p, left_out) {
                 widgets::named_value(ui, "Events left out", &text, false);
+            }
+            if let Some(text) = glossary::events_not_read_text(&p, not_read) {
+                widgets::named_value(ui, "Events not read", &text, false);
             }
         });
 }

@@ -230,6 +230,39 @@ pub fn events_left_out<'a>(lines: impl IntoIterator<Item = &'a str>) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// The number of stored event rows that the service's read of the range refused (a payload that does not decode, too
+/// long, no blob), read from its note among `lines` (the Advice reply's inputs, the Timeline reply's notes); 0 without
+/// such a note (item 554, BC-3329). The note's wording is `perfy_wire::advice::refused_events_note`, which the
+/// collector writes and this reads back. Those rows are in no list, so a list or an absence drawn from the events is
+/// not complete (H3-07).
+pub fn events_not_read<'a>(lines: impl IntoIterator<Item = &'a str>) -> u64 {
+    lines
+        .into_iter()
+        .map(perfy_wire::advice::refused_events_in_note)
+        .fold(0, u64::saturating_add)
+}
+
+/// "1 event row" or "12 event rows", the rows that [`events_not_read`] counts.
+pub fn event_rows_text(p: &crate::ui::format::FormatProfile, rows: u64) -> String {
+    format!(
+        "{} event {}",
+        p.number(rows as f64, 0),
+        if rows == 1 { "row" } else { "rows" }
+    )
+}
+
+/// The line under a change list that the service could not read all rows of: "2 event rows could not be read, so
+/// they are not listed: Inputs read holds the reason". `None` when it read them all.
+pub fn events_not_read_text(p: &crate::ui::format::FormatProfile, rows: u64) -> Option<String> {
+    (rows > 0).then(|| {
+        format!(
+            "{} could not be read, so {} not listed: Inputs read holds the reason",
+            event_rows_text(p, rows),
+            if rows == 1 { "it is" } else { "they are" }
+        )
+    })
+}
+
 /// The words of the Advice reply's Inputs line on the labels after its share (`perfy-collector`
 /// `relabel::inputs_text`): "  labels: 70 % of the labelled seconds of the last 30 days follow the current rules
 /// (version 6); Perfy relabels the others from the stored measurements, newest first".
@@ -1695,6 +1728,37 @@ mod tests {
         assert_eq!(
             relabel_notice(70),
             "Perfy is updating older data to the current rules: 70\u{a0}% done; advice may change when it ends"
+        );
+    }
+
+    /// Item 554: the rows the service refused come from its note, written with the wire crate's builder; the other
+    /// notes of the events count none.
+    #[test]
+    fn the_events_not_read_come_from_the_services_note() {
+        let p = crate::ui::format::FormatProfile::user_custom();
+        let note = perfy_wire::advice::refused_events_note(4, Some("truncated data"));
+        let other = "1 disk-full event row(s) from before the range could not be read: a disk-full episode may be missing";
+        let cap = "44 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: ...)";
+        assert_eq!(events_not_read([other, cap, note.as_str()]), 4);
+        assert_eq!(
+            events_not_read([note.as_str(), note.as_str()]),
+            8,
+            "the notes of the Timeline reply add up"
+        );
+        assert_eq!(events_not_read([other, cap]), 0);
+        assert_eq!(events_not_read(std::iter::empty()), 0);
+        assert_eq!(events_not_read_text(&p, 0), None);
+        assert_eq!(
+            events_not_read_text(&p, 1).as_deref(),
+            Some(
+                "1 event row could not be read, so it is not listed: Inputs read holds the reason"
+            )
+        );
+        assert_eq!(
+            events_not_read_text(&p, 3).as_deref(),
+            Some(
+                "3 event rows could not be read, so they are not listed: Inputs read holds the reason"
+            )
         );
     }
 

@@ -316,6 +316,9 @@ pub struct Context<'a> {
     /// The end of ranges ending now (`App::range_end`).
     pub end: Timestamp,
     pub zone: &'a TimeZone,
+    /// The event rows of the list's range that the service's read refused (item 554): with some, an empty list is
+    /// not "no event".
+    pub events_not_read: u64,
 }
 
 /// The choices a request was made from, with the defaults resolved.
@@ -542,10 +545,16 @@ impl CompareState {
             Mode::Change => {
                 let t = self.anchor(cx).ok_or_else(|| {
                     // Item 447: the list may hold changes that cannot affect performance, so "No change event" read
-                    // as a contradiction, and "anchor" is no word the page shows.
-                    "No change in the last 30 days that can affect performance: choose an event in the list, or \
-                     Two periods"
-                        .to_owned()
+                    // as a contradiction, and "anchor" is no word the page shows. Item 554: with event rows not read,
+                    // one may be among them.
+                    if cx.events_not_read > 0 {
+                        "No change that can affect performance was listed in the last 30 days, and some event rows \
+                         could not be read: choose an event in the list, or Two periods"
+                    } else {
+                        "No change in the last 30 days that can affect performance: choose an event in the list, or \
+                         Two periods"
+                    }
+                    .to_owned()
                 })?;
                 ((at(t, -len), t), (t, at(t, len).min(end)))
             }
@@ -718,13 +727,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     if app.advice.data.is_none() && !app.advice.is_pending() {
         crate::ui::pages::advice::request(app);
     }
-    let (anchor_list, labels, events_left_out) = match &app.advice.data {
+    let (anchor_list, labels, events_left_out, events_not_read) = match &app.advice.data {
         Some(Ok(reply)) => (
             anchors(reply),
             run_labels(reply),
             glossary::events_left_out(reply.inputs.iter().map(|l| l.as_str())),
+            glossary::events_not_read(reply.inputs.iter().map(|l| l.as_str())),
         ),
-        _ => (Vec::new(), Vec::new(), 0),
+        _ => (Vec::new(), Vec::new(), 0, 0),
     };
     let end = app.range_end();
     let zone = app.zone.clone();
@@ -732,6 +742,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         anchors: &anchor_list,
         end,
         zone: &zone,
+        events_not_read,
     };
     let mode = app.compare.mode(&cx);
     // Option rows: one Tab stop each, changed with Left and Right (UIR-36).
@@ -747,7 +758,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let mode = app.compare.mode(&cx);
     match mode {
         Mode::Change => anchor_row(ui, app, &cx),
-        Mode::Runs => runs_row(ui, app, &labels, events_left_out),
+        Mode::Runs => runs_row(ui, app, &labels, events_left_out, events_not_read),
         Mode::Periods => {}
     }
     // H2-11: the units offered are the workloads Perfy has seen (DEC-143's rule) and the current choice.
@@ -898,6 +909,10 @@ fn anchor_row(ui: &mut egui::Ui, app: &mut App, cx: &Context<'_>) {
             let why = match &app.advice.data {
                 None => "Loading the changes, annotations and runs from the service".to_owned(),
                 Some(Err(e)) => format!("No list of changes: {}", e.cause_text()),
+                Some(Ok(_)) if cx.events_not_read > 0 => format!(
+                    "No change, annotation or run listed in the last 30 days: {} could not be read",
+                    glossary::event_rows_text(&app.profile, cx.events_not_read)
+                ),
                 Some(Ok(_)) => "No change, annotation or run in the last 30 days".to_owned(),
             };
             widgets::named_value(ui, "Change", &why, false);
@@ -942,8 +957,15 @@ pub fn run_hint() -> String {
 
 /// The label choice of the runs mode: the labels of the window's runs with their counts, or a typed label.
 /// `events_left_out` is the number of events the service's cap left out of the list the labels come from: with
-/// some, "no run" is not known (H3-07, BC-1055).
-fn runs_row(ui: &mut egui::Ui, app: &mut App, labels: &[(String, usize)], events_left_out: u64) {
+/// some, "no run" is not known (H3-07, BC-1055); `events_not_read` is the number of event rows of that range that the
+/// service's read refused (item 554, BC-3329), which leaves it unknown as well.
+fn runs_row(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    labels: &[(String, usize)],
+    events_left_out: u64,
+    events_not_read: u64,
+) {
     let state = &mut app.compare;
     ui.horizontal_wrapped(|ui| {
         let caption = ui.label("Label:");
@@ -976,12 +998,29 @@ fn runs_row(ui: &mut egui::Ui, app: &mut App, labels: &[(String, usize)], events
         .labelled_by(typed.id);
     });
     let hint = run_hint();
-    let capped = glossary::events_left_out_text(&app.profile, events_left_out).map(|_| {
-        format!(
-            "{} more {} of the last 30 days {} not listed, so a run may be missing here: type its label.",
+    let mut causes = Vec::new();
+    if glossary::events_left_out_text(&app.profile, events_left_out).is_some() {
+        causes.push(format!(
+            "{} more {} of the last 30 days {} not listed",
             app.profile.number(events_left_out as f64, 0),
-            if events_left_out == 1 { "event" } else { "events" },
+            if events_left_out == 1 {
+                "event"
+            } else {
+                "events"
+            },
             if events_left_out == 1 { "is" } else { "are" }
+        ));
+    }
+    if events_not_read > 0 {
+        causes.push(format!(
+            "{} of the last 30 days could not be read",
+            glossary::event_rows_text(&app.profile, events_not_read)
+        ));
+    }
+    let capped = (!causes.is_empty()).then(|| {
+        format!(
+            "{}, so a run may be missing here: type its label.",
+            causes.join(" and ")
         )
     });
     let text = match (labels.is_empty(), capped) {
@@ -1351,6 +1390,7 @@ mod tests {
             anchors,
             end: Timestamp::from_secs(end),
             zone,
+            events_not_read: 0,
         }
     }
 
@@ -1587,6 +1627,37 @@ mod tests {
             ..s.clone()
         };
         assert!(overlap.windows(&cx(&[], &utc, end)).is_err());
+    }
+
+    /// Item 554 (BC-3329): with no change listed, the change mode says that none that can affect performance was
+    /// listed when event rows were not read, and that there is none when all were.
+    #[test]
+    fn no_change_to_compare_around_names_the_rows_not_read() {
+        let s = CompareState {
+            mode: Some(Mode::Change),
+            ..CompareState::default()
+        };
+        let utc = utc();
+        let end = 1_790_000_000;
+        let plain = s.windows(&cx(&[], &utc, end));
+        assert_eq!(
+            plain.err().as_deref(),
+            Some(
+                "No change in the last 30 days that can affect performance: choose an event in the list, or Two \
+                 periods"
+            )
+        );
+        let unread = Context {
+            events_not_read: 2,
+            ..cx(&[], &utc, end)
+        };
+        assert_eq!(
+            s.windows(&unread).err().as_deref(),
+            Some(
+                "No change that can affect performance was listed in the last 30 days, and some event rows could \
+                 not be read: choose an event in the list, or Two periods"
+            )
+        );
     }
 
     /// H3-04 (BC-1090): the service refuses times before 2000 and from 2200 (UTC); a typed start outside is refused

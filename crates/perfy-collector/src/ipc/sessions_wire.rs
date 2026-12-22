@@ -136,10 +136,10 @@ pub(crate) fn refused_events_notes(read: &perfy_store::event::EventRead) -> Vec<
     };
     let mut notes = Vec::new();
     if read.refused > 0 {
-        notes.push(format!(
-            "{} event row(s) of the range could not be read{}: they are not listed",
-            read.refused,
-            newest(&read.reason)
+        // Item 554: the window counts these rows back from the note's text (`perfy_wire::advice`).
+        notes.push(perfy_wire::advice::refused_events_note(
+            u64::from(read.refused),
+            read.reason.as_ref().map(ToString::to_string).as_deref(),
         ));
     }
     if read.refused_before > 0 {

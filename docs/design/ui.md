@@ -1931,6 +1931,15 @@ over per-section summary cards.
   "Events" list reads the same from its notes). The wire has no count field before its next version, so the window
   reads the number from the note (BC-1091). Compare's "No perfy run in the last 30 days" is said only without such a
   note; with one the page says a run may be missing and to type its label.
+- The same lists say when the service's read refused stored event rows (item 554, BC-3329): the Advice reply's inputs
+  hold "N event row(s) of the range could not be read ...: they are not listed"
+  (`perfy_wire::advice::refused_events_note`, which the collector writes and the window reads back with
+  `refused_events_in_note`). Advice's title then reads
+  "(12 listed, 2 not read)", a line "2 event rows could not be read, so they are not listed: Inputs read holds the
+  reason" closes the list (an empty list reads "None listed from ... to ..." with that line), Compare's runs mode says
+  "2 event rows of the last 30 days could not be read, so a run may be missing here: type its label." (joined with the
+  cap's sentence by "and" when both apply, also when a run is listed), and its change mode does not say that no change
+  happened. The Timeline and Sessions pages show the note among their notes.
 - Change rows name devices by identity (85b, BC-04; Advice's change list and Compare's anchors, `glossary::event_rows`):
   the inventory numbers the devices of a kind by list position, so within one second the devices whose identity
   field changed (a GPU's PCI device id; a disk's model; a display's monitor id; a memory module's slot locator; a
