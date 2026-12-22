@@ -173,15 +173,23 @@ mod tests {
             for bit in 0..8 {
                 let mut bad = blob.clone();
                 bad[byte] ^= 1 << bit;
-                assert!(
-                    open(&bad, BlobKind::Stage, &[0]).is_err(),
+                assert_eq!(
+                    open(&bad, BlobKind::Stage, &[0]),
+                    Err(EnvelopeError::ChecksumMismatch),
                     "flip {byte}:{bit}"
                 );
             }
         }
         for len in 0..blob.len() {
-            assert!(
-                open(&blob[..len], BlobKind::Stage, &[0]).is_err(),
+            // Under the header and the checksum the blob is too short; above them the checksum fails.
+            let refusal = if len < OVERHEAD {
+                EnvelopeError::TooShort
+            } else {
+                EnvelopeError::ChecksumMismatch
+            };
+            assert_eq!(
+                open(&blob[..len], BlobKind::Stage, &[0]),
+                Err(refusal),
                 "truncated to {len}"
             );
         }

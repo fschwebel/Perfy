@@ -27,6 +27,14 @@ const METRICS: [(&str, f64); 6] = [
     ("label.score.cpu_1t", 0.001),
 ];
 
+/// The text of the refusal of a relabel that is refused as invalid; `None` when it is accepted or fails otherwise.
+fn relabel_refusal(w: &mut Writer, rewrite: &Rewrite) -> Option<String> {
+    match w.relabel_block(rewrite) {
+        Err(crate::writer::WriterError::Relabel(text)) => Some(text),
+        _ => None,
+    }
+}
+
 fn register(w: &mut Writer) -> Vec<(String, SeriesId)> {
     w.register_group(LABELS, "labels", SECOND).expect("group");
     METRICS
@@ -459,7 +467,13 @@ fn a_rewrite_that_does_not_fit_its_block_is_refused_and_writes_nothing() {
     let before = values(&w, series[0].1, start, start + 4 * HOUR);
     let mut r = rewrite(&w, &labels, &series, start);
     r.episodes = vec![episode(start + 5 * HOUR, NEW)];
-    assert!(w.relabel_block(&r).is_err(), "a row of the next block");
+    assert_eq!(
+        relabel_refusal(&mut w, &r).as_deref(),
+        Some(
+            "invalid relabel: a row that does not start at a relabelled second or cannot be stored"
+        ),
+        "a row of the next block"
+    );
     let mut r = rewrite(&w, &labels, &series, start);
     let short = crate::chunk::encode_chunk(&[
         UNSET,
@@ -472,7 +486,11 @@ fn a_rewrite_that_does_not_fit_its_block_is_refused_and_writes_nothing() {
     if let Some((_, Some(c), _)) = r.chunks.first_mut() {
         c.blob = short;
     }
-    assert!(w.relabel_block(&r).is_err(), "a chunk of two samples");
+    assert_eq!(
+        relabel_refusal(&mut w, &r).as_deref(),
+        Some("invalid relabel: a chunk of another block"),
+        "a chunk of two samples"
+    );
     let other = crate::catalogue::load(w.connection())
         .expect("catalogue")
         .into_iter()
@@ -486,7 +504,11 @@ fn a_rewrite_that_does_not_fit_its_block_is_refused_and_writes_nothing() {
             c.series = other;
         }
     }
-    assert!(w.relabel_block(&r).is_err(), "a series of another group");
+    assert_eq!(
+        relabel_refusal(&mut w, &r).as_deref(),
+        Some("invalid relabel: a series of another group"),
+        "a series of another group"
+    );
     assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
 }
 
@@ -1011,7 +1033,11 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
     let before = values(&w, series[0].1, start, start + 4 * HOUR);
     let mut r = rewrite(&w, &labels, &series, start);
     r.group = GroupId(1);
-    assert!(w.relabel_block(&r).is_err(), "another group");
+    assert_eq!(
+        relabel_refusal(&mut w, &r).as_deref(),
+        Some("invalid relabel: a group other than the label group"),
+        "another group"
+    );
     let mut r = rewrite(&w, &labels, &series, start);
     if let Some((id, c, _)) = r.chunks.first_mut() {
         *id = fake;
@@ -1019,14 +1045,16 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
             c.series = fake;
         }
     }
-    assert!(
-        w.relabel_block(&r).is_err(),
+    assert_eq!(
+        relabel_refusal(&mut w, &r).as_deref(),
+        Some("invalid relabel: a series that is not a label series"),
         "a series that is not a label series"
     );
     let mut r = rewrite(&w, &labels, &series, start);
     r.labels_read = Some((groups[&GroupId(1)][0], ChunkRead::Missing));
-    assert!(
-        w.relabel_block(&r).is_err(),
+    assert_eq!(
+        relabel_refusal(&mut w, &r).as_deref(),
+        Some("invalid relabel: labels read from a series other than the version"),
         "labels read from another series"
     );
     assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);

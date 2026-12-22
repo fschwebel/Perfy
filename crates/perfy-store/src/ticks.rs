@@ -230,10 +230,24 @@ mod tests {
         for i in 0..blob.len() * 8 {
             let mut bad = blob.clone();
             bad[i / 8] ^= 1 << (i % 8);
-            assert!(decode_ticks(&bad).is_err(), "bit {i}");
+            assert_eq!(
+                decode_ticks(&bad),
+                Err(TicksError::Envelope(EnvelopeError::ChecksumMismatch)),
+                "bit {i}"
+            );
         }
         for len in 0..blob.len() {
-            assert!(decode_ticks(&blob[..len]).is_err(), "length {len}");
+            // Under the envelope's header and checksum the blob is too short; above it the checksum fails.
+            let refusal = if len < envelope::OVERHEAD {
+                EnvelopeError::TooShort
+            } else {
+                EnvelopeError::ChecksumMismatch
+            };
+            assert_eq!(
+                decode_ticks(&blob[..len]),
+                Err(TicksError::Envelope(refusal)),
+                "length {len}"
+            );
         }
         let chunk = crate::chunk::encode_chunk(&[]).expect("chunk");
         assert!(matches!(

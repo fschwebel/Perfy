@@ -380,8 +380,11 @@ mod tests {
         assert_eq!(decode_stage(&render).expect("decode"), group(true));
         let opened = envelope::open(&render, BlobKind::Stage, &ACCEPTED_VERSIONS).expect("open");
         let as_v3 = envelope::seal(BlobKind::Stage, VERSION, 0, opened.payload);
-        assert!(
-            decode_stage(&as_v3).is_err(),
+        assert_eq!(
+            decode_stage(&as_v3),
+            Err(StageError::Decode(DecodeError::Invalid(
+                "unknown process row presence bits"
+            ))),
             "bit 32 is unknown in version 3"
         );
     }
@@ -541,25 +544,39 @@ mod tests {
             procs: Vec::new(),
         };
         assert!(encode_stage(&[group(1, &[1, 2], 2)]).is_ok());
-        assert!(
-            encode_stage(&[group(1, &[2, 2], 2)]).is_err(),
+        assert_eq!(
+            encode_stage(&[group(1, &[2, 2], 2)]),
+            Err(StageError::Invalid("ticks not strictly increasing")),
             "repeated tick"
         );
-        assert!(
-            encode_stage(&[group(1, &[3, 2], 2)]).is_err(),
+        assert_eq!(
+            encode_stage(&[group(1, &[3, 2], 2)]),
+            Err(StageError::Invalid("ticks not strictly increasing")),
             "backward tick"
         );
-        assert!(
-            encode_stage(&[group(1, &[1, 2], 3)]).is_err(),
+        assert_eq!(
+            encode_stage(&[group(1, &[1, 2], 3)]),
+            Err(StageError::Invalid(
+                "a series does not have one sample per tick"
+            )),
             "sample count"
         );
-        assert!(
-            encode_stage(&[group(2, &[1], 1), group(1, &[1], 1)]).is_err(),
+        assert_eq!(
+            encode_stage(&[group(2, &[1], 1), group(1, &[1], 1)]),
+            Err(StageError::Invalid(
+                "groups not in strictly increasing id order"
+            )),
             "group order"
         );
         let mut twice = group(1, &[1], 1);
         twice.series.push(twice.series[0].clone());
-        assert!(encode_stage(&[twice]).is_err(), "duplicate series");
+        assert_eq!(
+            encode_stage(&[twice]),
+            Err(StageError::Invalid(
+                "series not in strictly increasing id order"
+            )),
+            "duplicate series"
+        );
         let proc_tick = |t: i64| ProcTick {
             tick: Timestamp::from_micros(t),
             other: crate::procs::ProcOther::default(),
@@ -570,12 +587,19 @@ mod tests {
         with_procs.procs = vec![proc_tick(2)];
         assert!(encode_stage(std::slice::from_ref(&with_procs)).is_ok());
         with_procs.procs = vec![proc_tick(3)];
-        assert!(
-            encode_stage(std::slice::from_ref(&with_procs)).is_err(),
+        assert_eq!(
+            encode_stage(std::slice::from_ref(&with_procs)),
+            Err(StageError::Invalid(
+                "a process tick is not a tick of its group"
+            )),
             "a process tick outside the group's ticks"
         );
         with_procs.procs = vec![proc_tick(2), proc_tick(1)];
-        assert!(encode_stage(&[with_procs]).is_err(), "process tick order");
+        assert_eq!(
+            encode_stage(&[with_procs]),
+            Err(StageError::Invalid("process ticks not strictly increasing")),
+            "process tick order"
+        );
     }
 
     fn sealed(payload: &[u8]) -> Vec<u8> {

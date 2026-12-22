@@ -1221,13 +1221,31 @@ pub(crate) mod tests {
     fn rule_violations_are_refused() {
         let mut backward = fixed();
         backward.swap(0, 1);
-        assert!(encode_proc_block(&backward).is_err(), "tick order");
+        assert_eq!(
+            encode_proc_block(&backward),
+            Err(ProcBlockError::Invalid(
+                "process ticks not strictly increasing"
+            )),
+            "tick order"
+        );
         let mut repeated = fixed();
         repeated[1].rows[1].instance = 1;
-        assert!(encode_proc_block(&repeated).is_err(), "instance order");
+        assert_eq!(
+            encode_proc_block(&repeated),
+            Err(ProcBlockError::Invalid(
+                "process rows not in strictly increasing instance order"
+            )),
+            "instance order"
+        );
         let mut negative = fixed();
         negative[0].rows[0].working_set = -1;
-        assert!(encode_proc_block(&negative).is_err(), "negative value");
+        assert_eq!(
+            encode_proc_block(&negative),
+            Err(ProcBlockError::Invalid(
+                "negative value or instance id in a process row"
+            )),
+            "negative value"
+        );
         let mut many = fixed();
         many[0].rows = (1..=MAX_ROWS as i64 + 1)
             .map(|instance| ProcRow {
@@ -1235,14 +1253,27 @@ pub(crate) mod tests {
                 ..many[0].rows[0]
             })
             .collect();
-        assert!(encode_proc_block(&many).is_err(), "rows per tick");
+        assert_eq!(
+            encode_proc_block(&many),
+            Err(ProcBlockError::Invalid("too many process rows in one tick")),
+            "rows per tick"
+        );
         let mut busy = fixed_v1();
         busy[0].rows[1].gpu = Some([GPU_LSB_PER_UNIT + 1, 0, 0]);
-        assert!(encode_proc_block(&busy).is_err(), "GPU use above 100 %");
+        assert_eq!(
+            encode_proc_block(&busy),
+            Err(ProcBlockError::Invalid(
+                "GPU engine use outside 0 to 100 % in a process row"
+            )),
+            "GPU use above 100 %"
+        );
         let mut stray = fixed_v1();
         stray[0].foreground = Some(7);
-        assert!(
-            encode_proc_block(&stray).is_err(),
+        assert_eq!(
+            encode_proc_block(&stray),
+            Err(ProcBlockError::Invalid(
+                "the foreground is not one of the tick's rows"
+            )),
             "a foreground without its row"
         );
         // Trailing bytes and a wrong codec byte.
@@ -1290,8 +1321,9 @@ pub(crate) mod tests {
         assert_eq!(decode_proc_block(&blob).expect("decode"), render);
         let opened = envelope::open(&blob, BlobKind::Processes, &BLOCK_VERSIONS).expect("open");
         let as_v3 = envelope::seal(BlobKind::Processes, BLOCK_VERSION, 0, opened.payload);
-        assert!(
-            decode_proc_block(&as_v3).is_err(),
+        assert_eq!(
+            decode_proc_block(&as_v3),
+            Err(ProcBlockError::Invalid("a perfy run flag out of its range")),
             "a RENDER run in a version 3 block"
         );
     }
@@ -1381,8 +1413,11 @@ pub(crate) mod tests {
         let ticks = decode_stage_ticks(&mut r, 1, &mut budget, STAGE_GPU_VERSION).expect("decodes");
         assert_eq!(ticks[0].rows[0].instance, i64::MIN);
         assert!(valid_ticks(&ticks).is_err());
-        assert!(
-            encode_proc_block(&[tick(i64::MIN)]).is_err(),
+        assert_eq!(
+            encode_proc_block(&[tick(i64::MIN)]),
+            Err(ProcBlockError::Invalid(
+                "negative value or instance id in a process row"
+            )),
             "the encoder refuses it too"
         );
     }
