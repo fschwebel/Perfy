@@ -33,10 +33,13 @@
 //! a second counts there only with its three label values. A reader reads only the series it uses (BC-3321), so that a
 //! block of another one changes nothing.
 //!
-//! Limit: the spans come from the rows a read reports as not decoding. The daily job moves the undecodable rows its
-//! steps meet to quarantine (`Writer::quarantine`), and a moved chunk reads as samples without a value, with no
-//! corrupt row: from then on its seconds read as seconds without the series again. The quarantine table keeps no
-//! series to attribute such a row to (open, advisor.md §12.5a).
+//! Item 529 (QUARANTINE-CHUNKS, BC-977): the spans also come from the raw rows moved to quarantine. The daily job moves
+//! the undecodable rows its steps meet to quarantine (`Writer::quarantine`), and so does an upgrade's blob rewrite; a
+//! moved chunk reads as samples without a value, with no corrupt row, so that from the next night on its seconds read
+//! as seconds without the series again. Since schema v3 the quarantine row keeps the group, the series and the block
+//! end, and [`unread_spans`] adds the span of each such row of the series read (its chunks and its group's ticks rows),
+//! so every reader above treats it as a block that does not decode. A row moved before schema v3 keeps no series and
+//! still reads as samples without a value (advisor.md §12.5a).
 //!
 //! Item 530 (POINTS-READERS, BC-977): the other readers of a raw series (the day-0 memory, SoC voltage, disks, network
 //! and drive health reads, the newest readings of D16, D18 and D19, the CPU telemetry, the AI sessions' and NVMe
@@ -78,35 +81,64 @@ impl UnreadSpan {
 }
 
 /// The spans of `[from, to)` whose samples of `e` are unknown: those of the blocks of `corrupt`, the rows a read of that
-/// range could not decode. A block the reader fetched that ends before `from` (it starts before the range, and the
-/// group has no block after it up to `from`) gives no span.
+/// range could not decode, and (item 529) those of the raw rows of `e` moved to quarantine, its chunks and its group's
+/// ticks rows ([`StoreView::quarantined_blocks`]), each over its block as it was at the move. A block the reader
+/// fetched that ends before `from` (it starts before the range, and the group has no block after it up to `from`)
+/// gives no span. A block both stored and moved (a ticks row and a chunk of one block) gives one span. In time order.
 pub(crate) fn unread_spans(
     view: &StoreView,
     e: &SeriesEntry,
     corrupt: &[CorruptRow],
     (from, to): (Timestamp, Timestamp),
 ) -> Result<Vec<UnreadSpan>, ViewError> {
-    let mut out = Vec::new();
-    for c in corrupt {
-        let end = view.block_end(e.group, c.ts)?;
+    let mut out: Vec<UnreadSpan> = Vec::new();
+    let mut add = |start: Timestamp, end: Timestamp, how: &str, reason: &str| {
         let (a, b) = (
-            c.ts.micros().max(from.micros()),
+            start.micros().max(from.micros()),
             end.micros().min(to.micros()),
         );
-        if a < b {
+        if a < b && !out.iter().any(|u| u.from == a && u.to == b) {
             out.push(UnreadSpan {
                 from: a,
                 to: b,
                 cause: format!(
-                    "{}: the block of {} does not decode ({})",
+                    "{}: the block of {} {how} ({reason})",
                     e.metric,
-                    crate::format::utc(c.ts),
-                    c.reason
+                    crate::format::utc(start),
                 ),
             });
         }
+    };
+    for c in corrupt {
+        let end = view.block_end(e.group, c.ts)?;
+        add(c.ts, end, "does not decode", &c.reason);
     }
+    // Item 529 (BC-977): a row the daily job or an upgrade's blob rewrite moved to quarantine is no longer read: its
+    // chunk's ticks read as samples without a value, its ticks row's seconds as seconds without a tick.
+    for q in view.quarantined_blocks(e.group, e.id, from, to)? {
+        add(
+            q.ts,
+            q.end,
+            "does not decode and was moved to quarantine",
+            &q.reason,
+        );
+    }
+    out.sort_by_key(|u| u.from);
     Ok(out)
+}
+
+/// Item 529 (BC-977): whether the block of the tick `t` of `e` was moved to quarantine (its chunk or its group's ticks
+/// row), for the readers of a series' newest sample (`view.latest`), which read such a block as holding no sample.
+pub(crate) fn quarantined_at(
+    view: &StoreView,
+    e: &SeriesEntry,
+    t: Timestamp,
+) -> Result<Option<perfy_store::quarantine::QuarantinedBlock>, ViewError> {
+    let next = Timestamp::from_micros(t.micros().saturating_add(1));
+    Ok(view
+        .quarantined_blocks(e.group, e.id, t, next)?
+        .into_iter()
+        .next())
 }
 
 /// A read of a series ([`SeriesReads::read_known`]): its points and the spans of its range whose samples are unknown.

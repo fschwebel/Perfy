@@ -5,7 +5,7 @@ lossless replay trace: SQLite settings, every table, the blob envelope, every bl
 codecs, the rollups, the label series and the event payloads, with the compatibility rules and what the freeze
 fixes. [../design/storage.md](../design/storage.md) gives the design reasons; this document states the bytes.
 
-Status: v1, revised 2026-11-23. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
+Status: v1, revised 2026-12-22. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
 FZ-6 of [runs/M2c-capture.md](runs/M2c-capture.md) §7.1, approved in DEC-133). From v1 on, a change is a new blob
 version or a new schema step (§10).
 
@@ -36,15 +36,18 @@ version or a new schema step (§10).
   `mmap_size=0` and `trusted_schema` off (`db.rs`); the page cache is 2,000 KiB for the writer and 512 KiB for a
   read-only connection.
 - `PRAGMA application_id` = `0x50524659` ("PRFY"). `PRAGMA user_version` = 0 for the development schema v0, 1
-  since the freeze, 2 since the System-log events (G-01, item 409; `perfy_store::db::SCHEMA_VERSION`). Schema v1 has
-  the objects of v0 as they stood at the freeze; schema v2 has v1's objects and the `system_event` table
-  (`db::V2_OBJECTS`). `perfy-collector migrate`, and every host at its start, move an older file to v2 (§11).
+  since the freeze, 2 since the System-log events (G-01, item 409), 3 since the quarantine keeps a raw row's group,
+  series and block end (item 529; `perfy_store::db::SCHEMA_VERSION`). Schema v1 has the objects of v0 as they stood
+  at the freeze; schema v2 has v1's objects and the `system_event` table (`db::V2_OBJECTS`); schema v3 has v2's
+  objects with three columns added to `quarantine` (`db::V3_COLUMNS`). `perfy-collector migrate`, and every host at
+  its start, move an older file to v3 (§11).
 - A file is opened only if its application id is Perfy's, its `user_version` is this build's and its schema
   objects (type, name, SQL text, SQLite's own objects left out) equal this build's exactly; anything else is
   refused unchanged (`ForeignDatabase`, `UnsupportedVersion`, `SchemaMismatch`). The migration opens an older file
   (`db::open_older`) only with the objects of its own version (v0 and v1: v1's). The golden
-  `crates/perfy-store/tests/golden/schema-v2.sql` holds the objects; `schema-v1.sql` stays as the reference of v1
-  (checked against the objects a v1 file must have) and `schema-v0.sql` as that of v0 (checked to be the same text as
+  `crates/perfy-store/tests/golden/schema-v3.sql` holds the objects; `schema-v2.sql` and `schema-v1.sql` stay as the
+  references of v2 and v1 (checked against the objects a file of that version must have) and `schema-v0.sql` as that
+  of v0 (checked to be the same text as
   v1's).
 - All tables are STRICT; blobs live only in rowid tables; there are no triggers or views.
 
@@ -69,7 +72,7 @@ version or a new schema step (§10).
 | `event` | id, ts, kind, entity NULL → `entity`, data BLOB NULL (§7); index on ts | writer | history tier; kind 6 forever |
 | `inventory_snapshot` | id, ts, data = snapshot blob (§5.7) | writer, when facts change | forever |
 | `job_state` | name PRIMARY KEY, done_until; WITHOUT ROWID | jobs (§8) | forever |
-| `quarantine` | id, ts, origin (`stage`, `raw_ticks`, `raw_chunk`, `rollup`, `proc_block`), origin_id, reason, data | writer, jobs | history tier |
+| `quarantine` | id, ts, origin (`stage`, `raw_ticks`, `raw_chunk`, `rollup`, `proc_block`), origin_id, reason, data; since schema v3 (item 529) sample_group, series and block_end (µs, exclusive): a `raw_ticks` row's group, a `raw_chunk` row's group and series, and the end of the row's block at the move (`relabel::block_end`); NULL for the other origins and for the rows moved before v3 | writer, jobs | history tier |
 | `episode` | id, resource 0-255, entity TEXT, start_ts, end_ts > start_ts, sustained 0/1, tags ≥ 0, confidence 0-1, workload 0-255 NULL, version ≥ 0, top = episode blob (§6.3); index on end_ts | writer (classifier) | history tier |
 | `workload_session` | id, workload 1-255, start_ts, end_ts > start_ts, seconds > 0, version ≥ 0, summary = session blob (§6.3); index on end_ts | writer (classifier) | history tier |
 | `label_rollup` | id, level (60, 3600), day, data = label rollup blob (§6.2); UNIQUE (level, day) | daily job | L1 forever (with a bounded history tier, `l1_days`), L2 history tier |
@@ -464,4 +467,14 @@ v2 was not measured). That build's service then stops at each start and records 
 unchanged, so no data is lost, and its event log entry and `doctor` name the schema version ("unsupported schema
 version 2"). Installing the current package again restores the service. Tests:
 `migrate_tests.rs` `a_v1_store_moves_to_v2_and_keeps_its_data`, `host_fault_tests.rs`
-`os_a_host_started_on_an_older_store_migrates_it_and_serves` (from v0 and from v1).
+`os_a_host_started_on_an_older_store_migrates_it_and_serves` (from v0, v1 and v2).
+
+The second step (item 529, 2026-12-22) moves schema v2 to v3: one transaction adds the `quarantine` columns
+`sample_group`, `series` and `block_end` with the same statements as a new database (`db::V3_COLUMNS`: SQLite writes an
+added column into the stored table text its own way, so both run ALTER TABLE ADD COLUMN) and sets `user_version` to 3;
+the rows moved before keep NULL there, every other row stays as it is and no blob changes (crash-tested at
+`migrate.before_commit`: a crash leaves version 2 unchanged). The move to quarantine fills the columns for a raw row
+([../design/storage.md](../design/storage.md) §4). A build before v3 meets a v3 store as one before v2 meets a v2 store
+above ("unsupported schema version 3"). Tests: `migrate_tests.rs`
+`a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows`, `host_fault_tests.rs`
+`os_a_host_started_on_an_older_store_migrates_it_and_serves`.

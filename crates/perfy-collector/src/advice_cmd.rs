@@ -2314,7 +2314,17 @@ fn newest_where(
 ) -> Result<Newest, String> {
     checkpoint()?;
     let latest = view.latest(e.id).map_err(ctx("latest"))?;
-    if !latest.corrupt.is_empty() {
+    // Item 529 (BC-977): the block of the series' newest tick moved to quarantine reads as holding no sample, as one
+    // that does not decode does.
+    let moved = match e.last_ts {
+        Some(last) if latest.points.is_empty() && latest.corrupt.is_empty() => {
+            crate::advice_reads::quarantined_at(view, e, last)
+                .map_err(ctx("latest"))?
+                .is_some()
+        }
+        _ => false,
+    };
+    if !latest.corrupt.is_empty() || moved {
         // The block of the series' newest tick (the catalogue's last tick): the newest reading of the window is in it,
         // unless that tick is older than the window.
         if e.last_ts.is_some_and(|t| t < from) {

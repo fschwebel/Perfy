@@ -1285,19 +1285,27 @@ fn os_after_repeated_exits_for_one_cause_the_host_stays_up_degraded() {
 }
 
 /// T4-F01: a host started on a store of an older schema version that has a migration step (v0, as every store
-/// collected before the M2c freeze, and v1, as every store before the System-log events of G-01) migrates it in
+/// collected before the M2c freeze, v1, as every store before the System-log events of G-01, and v2, as every store
+/// before the quarantine kept a raw row's series, item 529) migrates it in
 /// place after taking the lock and before the writer resumes, then serves the pipe; the stored rows are kept.
 #[test]
 fn os_a_host_started_on_an_older_store_migrates_it_and_serves() {
-    for version in [0, 1] {
+    for version in [0, 1, 2] {
         let dir = TestDir::new(&format!("host-older-store-v{version}"));
         let db_path = dir.join("data").join(crate::datadir::DB_FILE);
         std::fs::create_dir_all(dir.join("data")).expect("data dir");
+        // The objects v3 added (item 529) and, before v2, those v2 added (G-01).
+        let v2_objects = if version < 2 {
+            "DROP TABLE system_event;"
+        } else {
+            ""
+        };
         db::open(&db_path, Access::ReadWrite)
             .expect("create")
             .execute_batch(&format!(
-                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); DROP TABLE system_event; \
-                 PRAGMA user_version = {version};"
+                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); ALTER TABLE quarantine DROP COLUMN block_end; \
+                 ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group; \
+                 {v2_objects} PRAGMA user_version = {version};"
             ))
             .expect("older store");
         assert_eq!(
@@ -1354,7 +1362,7 @@ fn os_a_host_serves_an_older_store_before_its_blobs_are_rewritten() {
         (format::utc_now().micros(), newer.as_slice()),
     )
     .expect("newer blob");
-    conn.execute_batch("DROP TABLE system_event; PRAGMA user_version = 0;")
+    conn.execute_batch("ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group; DROP TABLE system_event; PRAGMA user_version = 0;")
         .expect("older store");
     drop(conn);
     let (status, result, out) = with_host(&dir, Vec::new(), |name| {
@@ -1464,7 +1472,7 @@ fn os_a_failed_schema_step_is_recorded_and_reported_by_doctor() {
     let db_path = args.data_dir.join(crate::datadir::DB_FILE);
     db::open(&db_path, Access::ReadWrite)
         .expect("create")
-        .execute_batch("DROP TABLE system_event; ALTER TABLE event ADD COLUMN extra INTEGER; PRAGMA user_version = 0;")
+        .execute_batch("ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group; DROP TABLE system_event; ALTER TABLE event ADD COLUMN extra INTEGER; PRAGMA user_version = 0;")
         .expect("changed v0 file");
     let (_send, commands) = mpsc::channel();
     let result = run_with(
@@ -1500,7 +1508,7 @@ fn legacy_v0_store(data: &std::path::Path) -> std::path::PathBuf {
     db::open(&legacy, Access::ReadWrite)
         .expect("create")
         .execute_batch(
-            "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); DROP TABLE system_event; PRAGMA user_version = 0;",
+            "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group; DROP TABLE system_event; PRAGMA user_version = 0;",
         )
         .expect("v0 store");
     legacy

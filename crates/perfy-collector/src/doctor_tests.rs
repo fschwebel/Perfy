@@ -1135,7 +1135,7 @@ fn failed_migration(dir: &TestDir) -> std::path::PathBuf {
     let db = fixture(dir, false);
     open(&db, Access::ReadWrite)
         .expect("open")
-        .execute_batch("DROP TABLE system_event; PRAGMA user_version = 0;")
+        .execute_batch("ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group; DROP TABLE system_event; PRAGMA user_version = 0;")
         .expect("older store");
     let now = Timestamp::from_secs(NOW);
     crate::exits::record(

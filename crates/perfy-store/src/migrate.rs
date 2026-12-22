@@ -8,8 +8,9 @@
 //!   freeze there was no step: schema v0 changed without migration. The freeze added the step from v0 to v1,
 //!   which keeps every schema object (v1 is v0 as it stood at the freeze, checked against v1's objects by
 //!   [`db::open_older`]) and sets `user_version` to 1; G-01 (item 409) the step from v1 to v2, which adds the
-//!   `system_event` table. Each step runs in its own transaction, with `user_version` set in the same
-//!   transaction, so a crash leaves either version.
+//!   `system_event` table; item 529 the step from v2 to v3, which adds the `quarantine` columns of a raw row's group,
+//!   series and block end. Each step runs in its own transaction, with `user_version` set in the same transaction,
+//!   so a crash leaves either version.
 //! - Blobs: every stored blob whose format version is older than the version this build writes is decoded and
 //!   written again at the current version ([`reencode`]); a blob already at the current version is left as it
 //!   is, so a second run changes nothing. The values are the decoded values (the quantized LSBs do not change),
@@ -73,6 +74,11 @@ pub const SCHEMA_STEPS: &[SchemaStep] = &[
         what: "schema v1 to v2 (G-01: the system_event table of the System-log events)",
         apply: v1_to_v2,
     },
+    SchemaStep {
+        from: 2,
+        what: "schema v2 to v3 (item 529: the group, series and block end of a quarantined raw row)",
+        apply: v2_to_v3,
+    },
 ];
 
 /// v0 to v1: no object changes (the objects were checked by [`db::open_older`]).
@@ -85,6 +91,14 @@ fn v0_to_v1(_conn: &Connection) -> rusqlite::Result<()> {
 /// the migrated file has exactly the v2 objects.
 fn v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(db::V2_OBJECTS)
+}
+
+/// v2 to v3 (item 529): the `quarantine` columns of a raw row's group, series and block end, NULL in every row moved
+/// before, which keeps no attribution (its readers keep item 513's rule, `quarantine::rows_in`). The same statements
+/// as in a new database ([`db::V3_COLUMNS`]), so the migrated file has exactly the v3 objects; ALTER TABLE ADD COLUMN
+/// writes no row.
+fn v2_to_v3(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(db::V3_COLUMNS)
 }
 
 /// A kind of stored blob that has more than one format version.

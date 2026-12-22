@@ -204,7 +204,8 @@ pub fn render_series(entries: &[SeriesEntry], groups: &[GroupEntry]) -> String {
 }
 
 /// The latest sample of every series that is valid or flagged. Review 530-correctness-5 (BC-3441): a series whose
-/// newest block does not decode (no sample of it in the open block) reads "not read" with that block, never "no data".
+/// newest block does not decode (no sample of it in the open block) reads "not read" with that block, never "no data";
+/// so does one whose newest block was moved to quarantine (item 529).
 pub fn render_now(entries: &[SeriesEntry], view: &StoreView) -> Result<String, String> {
     let mut t = Table::new(&[
         ("id", true),
@@ -235,7 +236,20 @@ pub fn render_now(entries: &[SeriesEntry], view: &StoreView) -> Result<String, S
                     String::new(),
                     "-".to_owned(),
                 ),
-                None => ("no data".to_owned(), String::new(), "-".to_owned()),
+                // Item 529 (BC-977): the block of the series' last tick moved to quarantine.
+                None => match e.last_ts.map_or(Ok(None), |last| {
+                    crate::advice_reads::quarantined_at(view, e, last).map_err(ctx("read"))
+                })? {
+                    Some(q) => (
+                        format!(
+                            "not read (the block of {} does not decode and was moved to quarantine)",
+                            format::utc(q.ts)
+                        ),
+                        String::new(),
+                        "-".to_owned(),
+                    ),
+                    None => ("no data".to_owned(), String::new(), "-".to_owned()),
+                },
             },
         };
         t.row(vec![

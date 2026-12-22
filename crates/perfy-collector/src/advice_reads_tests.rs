@@ -24,8 +24,11 @@
 //! seconds out and count them (a `label.tags` block only the AI placement's offload medians), the cool-start clock
 //! leaves out the runs it holds, and the timeline, the pipe's `Timeline` and Explain's stored record leave out the
 //! labels of a block of a series they show, with a note. Before, its seconds read as seconds without the series: a day
-//! with its `label.tags` chunk spoiled read 0 thermal-limit seconds of GAME with no hour unreadable. A chunk moved to
-//! quarantine is not covered: it reads as samples without a value, as before (advice_reads.rs).
+//! with its `label.tags` chunk spoiled read 0 thermal-limit seconds of GAME with no hour unreadable.
+//!
+//! Item 529 (QUARANTINE-CHUNKS, BC-977): each reader reads a chunk moved to quarantine as one that does not decode in
+//! place (the tests at the end), and so does the cross scan after a real daily job moved it, whose label rollups leave
+//! the block's seconds out.
 
 use crate::advice_cmd::StressHours;
 use crate::advice_reads::SeriesReads;
@@ -137,6 +140,18 @@ impl Seeded {
 
     /// A seeded store with the second day's chunk of each series of `spoiled` spoiled ([`Seeded::spoil`]).
     fn build_with(name: &str, rng: &mut Rng, spoiled: &[&str]) -> Seeded {
+        Seeded::build_full(name, rng, spoiled, None)
+    }
+
+    /// [`Seeded::build_with`], with the chunk of `before_daily` in the second day's 00:00 block spoiled before the daily
+    /// job runs (item 529): its steps report the block, the job moves it to quarantine, and the second day's label
+    /// group stays in 4 h blocks (a group-day holding a row that does not decode is not compacted).
+    fn build_full(
+        name: &str,
+        rng: &mut Rng,
+        spoiled: &[&str],
+        before_daily: Option<&str>,
+    ) -> Seeded {
         let dir = TestDir::new(name);
         let data = dir.join("data");
         std::fs::create_dir_all(&data).expect("data directory");
@@ -441,6 +456,9 @@ impl Seeded {
             });
         }
         w.stage().expect("stage");
+        if let Some(metric) = before_daily {
+            spoil_chunk(&db, metric, DAY2);
+        }
         // The daily job: rollups, the first two days compacted, the third day's blocks before 12:00 sealed.
         w.run_daily(ts(DAILY), &JobPolicy::default())
             .expect("daily job");
@@ -452,7 +470,9 @@ impl Seeded {
             conn.query_row(sql, (from * 1_000_000, to * 1_000_000), |r| r.get(0))
                 .expect("count")
         };
-        // Each group's first two days are one compacted block each, and the third day's 12:00 block is open.
+        // Each group's first two days are one compacted block each (but the label group's second day with a chunk
+        // spoiled before the job: its four 4 h blocks), and the third day's 12:00 block is open.
+        let compacted = if before_daily.is_some() { 7 } else { 4 };
         assert_eq!(
             (
                 count(
@@ -466,7 +486,7 @@ impl Seeded {
                     END
                 )
             ),
-            (4, 0),
+            (compacted, 0),
             "compacted days and open block"
         );
         let inventory = Snapshot::new(
@@ -523,25 +543,7 @@ impl Seeded {
     /// checksum) flipped, so that the chunk always changes (BC-3303), and checked to read as a block that does not
     /// decode. Returns the bytes it held, for [`Seeded::restore_at`].
     fn spoil_at(&self, metric: &str, day: i64) -> Vec<u8> {
-        let conn = open(&self.db, Access::ReadWrite).expect("open");
-        let (id, data): (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
-                 JOIN metric m ON m.id = s.metric WHERE c.block_start = ?1 AND m.name = ?2",
-                (day * 1_000_000, metric),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("chunk");
-        let mut spoiled = data.clone();
-        if let Some(last) = spoiled.last_mut() {
-            *last ^= 0xFF;
-        }
-        conn.execute(
-            "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
-            (spoiled, id),
-        )
-        .expect("spoil");
-        drop(conn);
+        let data = spoil_chunk(&self.db, metric, day);
         let view = self.view();
         let e = view
             .series()
@@ -573,6 +575,96 @@ impl Seeded {
             .expect("restore");
         assert_eq!(changed, 1, "{metric} restored");
     }
+
+    /// Item 529: moves the second day's chunk of `metric`, spoiled by [`Seeded::spoil`], to quarantine with
+    /// `quarantine::move_row`, as the daily job moves the rows its steps report. Returns what [`Seeded::unquarantine`]
+    /// puts back.
+    fn quarantine(&self, metric: &str) -> Moved {
+        let view = self.view();
+        let e = view
+            .series()
+            .expect("catalogue")
+            .into_iter()
+            .find(|e| e.metric == metric)
+            .expect("series");
+        let row = view
+            .read_series(e.id, ts(DAY2), ts(DAY2 + DAY))
+            .expect("read")
+            .corrupt
+            .into_iter()
+            .next()
+            .expect("the spoiled chunk");
+        drop(view);
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let columns = conn
+            .query_row(
+                "SELECT id, series, block_start, valid_count, min_value, max_value FROM raw_chunk WHERE id = ?1",
+                [row.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .expect("chunk row");
+        let quarantine_id = perfy_store::quarantine::move_row(&conn, &row)
+            .expect("move")
+            .expect("moved");
+        Moved {
+            columns,
+            quarantine_id,
+        }
+    }
+
+    /// Puts back the chunk row [`Seeded::quarantine`] moved, with `data` as its blob, and removes its quarantine row
+    /// and event.
+    fn unquarantine(&self, moved: Moved, data: Vec<u8>) {
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let (id, series, start, valid, min, max) = moved.columns;
+        conn.execute(
+            "DELETE FROM quarantine WHERE id = ?1",
+            [moved.quarantine_id],
+        )
+        .expect("quarantine row");
+        conn.execute(
+            "DELETE FROM event WHERE id = (SELECT max(id) FROM event WHERE kind = 3)",
+            [],
+        )
+        .expect("quarantine event");
+        conn.execute(
+            "INSERT INTO raw_chunk (id, series, block_start, valid_count, min_value, max_value, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (id, series, start, valid, min, max, data),
+        )
+        .expect("chunk row back");
+    }
+}
+
+/// A chunk row moved by [`Seeded::quarantine`]: its columns but the blob (id, series, block start, valid count, min,
+/// max) and its quarantine row.
+struct Moved {
+    columns: (i64, i64, i64, i64, Option<i64>, Option<i64>),
+    quarantine_id: i64,
+}
+
+/// Spoils the chunk of `metric` in the block that starts at `block` (s): its last byte (in its checksum) flipped, so that
+/// the chunk always changes (BC-3303). Returns the bytes it held.
+fn spoil_chunk(db: &std::path::Path, metric: &str, block: i64) -> Vec<u8> {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let (id, data): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT c.id, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
+             JOIN metric m ON m.id = s.metric WHERE c.block_start = ?1 AND m.name = ?2",
+            (block * 1_000_000, metric),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("chunk");
+    let mut spoiled = data.clone();
+    if let Some(last) = spoiled.last_mut() {
+        *last ^= 0xFF;
+    }
+    conn.execute(
+        "UPDATE raw_chunk SET data = ?1 WHERE id = ?2",
+        (spoiled, id),
+    )
+    .expect("spoil");
+    data
 }
 
 /// The cross scan of a seeded store's telemetry window with `reads`: its days, tools, read notes and cooling clocks.
@@ -1752,5 +1844,328 @@ fn the_inputs_paragraph_names_the_seconds_left_out_by_a_block_that_does_not_deco
         (true, true, true, true, true),
         "{}",
         e.inputs
+    );
+}
+
+// Item 529 (QUARANTINE-CHUNKS, BC-977): a chunk the daily job moved to quarantine reads as one that does not decode.
+// Each reader of item 514 reads the store with the second day's chunk of one of its series spoiled in place, then the
+// same chunk moved to quarantine (`quarantine::move_row`), against the store intact: the two reads give the same result,
+// but the causes, which say "does not decode and was moved to quarantine". Before, a moved chunk read as samples
+// without a value: its seconds read as seconds without the series, as the store intact never reads them.
+
+/// `read` of `store` intact, with the second day's chunk of `metric` spoiled in place, and with that chunk moved to
+/// quarantine, each as text; the third without the words the quarantine adds to the causes.
+fn quarantined_reads<T: std::fmt::Debug>(
+    store: &Seeded,
+    metric: &str,
+    read: impl Fn(&Seeded) -> T,
+) -> (String, String, String) {
+    let intact = format!("{:?}", read(store));
+    let data = store.spoil(metric);
+    let spoiled = format!("{:?}", read(store));
+    let moved = store.quarantine(metric);
+    let quarantined = format!("{:?}", read(store)).replace(" and was moved to quarantine", "");
+    store.unquarantine(moved, data);
+    (intact, spoiled, quarantined)
+}
+
+/// [`quarantined_reads`] for each series of `metrics`: per series, whether the spoiled read differs from the intact
+/// one, and the quarantined read against the spoiled one.
+fn read_as_spoiled<T: std::fmt::Debug>(
+    store: &Seeded,
+    metrics: &[&str],
+    read: impl Fn(&Seeded) -> T,
+) -> Vec<(String, bool, bool)> {
+    metrics
+        .iter()
+        .map(|m| {
+            let (intact, spoiled, quarantined) = quarantined_reads(store, m, &read);
+            ((*m).to_owned(), spoiled != intact, quarantined == spoiled)
+        })
+        .collect()
+}
+
+/// What [`read_as_spoiled`] gives when every quarantined read is the spoiled one and differs from the intact one.
+fn as_spoiled(metrics: &[&str]) -> Vec<(String, bool, bool)> {
+    metrics
+        .iter()
+        .map(|m| ((*m).to_owned(), true, true))
+        .collect()
+}
+
+/// Item 529: the cross scan counts the hours of a quarantined label chunk as unreadable and names it, as for a chunk
+/// that does not decode in place.
+#[test]
+fn the_cross_scan_reads_a_quarantined_label_chunk_as_unreadable() {
+    let store = Seeded::build_with("advice-reads-529-scan", &mut Rng::new(5291), &[]);
+    let metrics = ["label.tags", "label.state"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, |s| scan_parts(s, &StressHours::default())),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the cross scan's clocks and limits take a quarantined clock, temperature or limit chunk as a read error.
+#[test]
+fn the_cross_scan_takes_a_quarantined_clock_chunk_as_a_read_error() {
+    let store = Seeded::build_with("advice-reads-529-clocks", &mut Rng::new(5292), &[]);
+    let metrics = ["cpu.freq.actual", "cpu.htc.limit"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, |s| scan_parts(s, &StressHours::default())),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the GAME seconds take a quarantined chunk of their series as a read error, and the headroom leaves its
+/// seconds out.
+#[test]
+fn the_game_seconds_take_a_quarantined_chunk_as_a_read_error() {
+    let store = Seeded::build_with("advice-reads-529-one-pass", &mut Rng::new(5293), &[]);
+    let metrics = ["label.state", "label.tags", "power.ac"];
+    let read = |s: &Seeded| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        one_pass(s, &view, &entries)
+    };
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, read),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the game VRAM leaves out and counts the seconds of a quarantined holder chunk.
+#[test]
+fn the_game_vram_leaves_out_the_seconds_of_a_quarantined_holder_chunk() {
+    let store = Seeded::build_with("advice-reads-529-game-vram", &mut Rng::new(5294), &[]);
+    let metrics = ["gpu.proc.first.local", "gpu.proc.second.pid"];
+    let read = |s: &Seeded| (game_vram(s), game_vram_cause(s));
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, read),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the AI placement leaves out the seconds of a quarantined holder chunk, and those of a quarantined
+/// `label.tags` chunk from its offload medians only.
+#[test]
+fn the_ai_placement_leaves_out_the_seconds_of_a_quarantined_chunk() {
+    let store = Seeded::build_with("advice-reads-529-ai", &mut Rng::new(5295), &[]);
+    let metrics = ["gpu.proc.first.local", "label.tags"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, ai_placement),
+        as_spoiled(&metrics)
+    );
+}
+
+/// The game list of the seeded store's misplaced games.
+fn game_list(store: &Seeded) -> crate::advice_cmd::GameList {
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    crate::advice_cmd::game_listed_with(
+        &view,
+        &entries,
+        (&store.sessions, &store.episodes),
+        &mut SeriesReads::last_read(),
+    )
+    .expect("game list")
+    .expect("the series")
+}
+
+/// Item 529: the game list counts the seconds of a quarantined `session.game_listed` chunk as not read.
+#[test]
+fn the_game_list_counts_the_seconds_of_a_quarantined_chunk_as_not_read() {
+    let store = Seeded::build_with("advice-reads-529-game-list", &mut Rng::new(5296), &[]);
+    let metrics = ["session.game_listed"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, game_list),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the VRAM history leaves out and counts the seconds of a quarantined `gpu.vram.dedicated` chunk.
+#[test]
+fn the_vram_history_leaves_out_the_seconds_of_a_quarantined_chunk() {
+    let store = Seeded::build_with("advice-reads-529-vram", &mut Rng::new(5297), &[]);
+    let metrics = ["gpu.vram.dedicated"];
+    let read = |s: &Seeded| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::vram_peaks_with(
+            &view,
+            &entries,
+            (Some(&s.inventory), &s.sessions, &[]),
+            &mut SeriesReads::last_read(),
+        )
+        .expect("VRAM history")
+    };
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, read),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the cool-start clock leaves out the runs of a quarantined chunk of its series.
+#[test]
+fn the_cool_start_clock_leaves_out_the_runs_of_a_quarantined_chunk() {
+    let store = Seeded::build_with("advice-reads-529-cool", &mut Rng::new(5298), &[]);
+    // All-core runs a minute into the hours whose first 20 minutes run CPU_ALL, on each day.
+    let episodes: Vec<EpisodeSummary> = (0..3)
+        .flat_map(|d| [13, 14, 19, 20, 21, 22].map(|h| T0 + d * DAY + h * H + 60))
+        .filter(|t| *t + 600 < END)
+        .map(|t| EpisodeSummary {
+            resource: ResourceRef::new(ResourceKind::CpuAll, "CPU"),
+            start: ts(t),
+            end: ts(t + 600),
+            sustained: true,
+            tags: Tags::EMPTY,
+            workload: None,
+            top: Vec::new(),
+        })
+        .collect();
+    let metrics = ["cpu.tctl", "label.clock.reference"];
+    let read = |s: &Seeded| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::workload_cmd::cool_start_clock(&view, &entries, &episodes, ts(WINDOW.0), ts(END))
+            .expect("cool-start clock")
+    };
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, read),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: `query timeline` per second leaves out the labels of a quarantined chunk of a series it shows, with a note
+/// that names the block.
+#[test]
+fn query_timeline_leaves_out_the_labels_of_a_quarantined_chunk() {
+    let store = Seeded::build_with("advice-reads-529-timeline", &mut Rng::new(5299), &[]);
+    let metrics = ["label.tags"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, |s| timeline_text(s, TIMELINE_RANGE)),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: the pipe's per-second `Timeline` leaves out the runs of a quarantined chunk of a series they show.
+#[test]
+fn the_pipe_timeline_leaves_out_the_runs_of_a_quarantined_chunk() {
+    let store = Seeded::build_with("advice-reads-529-pipe", &mut Rng::new(5300), &[]);
+    let metrics = ["label.state"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, |s| timeline_reply(s, TIMELINE_RANGE)),
+        as_spoiled(&metrics)
+    );
+}
+
+/// Item 529: Explain's stored record is "not read" for a quarantined chunk of a series it prints.
+#[test]
+fn explain_names_a_stored_record_of_a_quarantined_chunk_as_not_read() {
+    let store = Seeded::build_with("advice-reads-529-explain", &mut Rng::new(5301), &[]);
+    let metrics = ["label.tags"];
+    assert_eq!(
+        read_as_spoiled(&store, &metrics, stored_record),
+        as_spoiled(&metrics)
+    );
+}
+
+/// The seconds and the thermal-limit seconds of the stored L1 label rollups of `store` in `[from, to)` (s).
+fn rollup_seconds(store: &Seeded, (from, to): (i64, i64)) -> (u64, u64) {
+    let read = store
+        .view()
+        .label_rollups(Level::L1, ts(from), ts(to))
+        .expect("label rollups");
+    let thermal = Tag::ThermalLimit as u8;
+    read.days
+        .iter()
+        .flat_map(|r| r.buckets.iter().map(move |b| (r.bucket_start(b), b)))
+        .filter(|(t, _)| *t >= ts(from) && *t < ts(to))
+        .fold((0, 0), |(s, th), (_, b)| {
+            let tagged: u32 = b
+                .tags
+                .iter()
+                .filter(|(bit, _)| *bit == thermal)
+                .map(|(_, n)| *n)
+                .sum();
+            (s + u64::from(b.seconds), th + u64::from(tagged))
+        })
+}
+
+/// The thermal-limit seconds the cross scan read on the second day (every workload).
+fn day2_thermal(days: &[perfy_analyze::advice::workload_rules::CrossDay]) -> u64 {
+    second_day(days).iter().map(|d| d.thermal_read).sum()
+}
+
+/// Item 529, through a real daily job: with the second day's 00:00 `label.tags` chunk spoiled before the job, the job
+/// moves it to quarantine with its series and block end (the label group's next block starts at 12:00), and writes
+/// that day's label rollups without the block's seconds, as unknown, where it wrote them as seconds without a tag; the
+/// cross scan counts the block's two hours with data (00 and 01) as unreadable and names the moved block, and reads the
+/// rest of the day and the other days as on the store intact. Before, the moved chunk read as seconds without a tag:
+/// no hour unreadable, no error, and those hours' GAME seconds without a thermal-limit second.
+#[test]
+fn a_label_chunk_the_daily_job_moved_to_quarantine_is_unread_and_left_out_of_the_rollups() {
+    let intact = Seeded::build_with("advice-reads-529-daily-intact", &mut Rng::new(5302), &[]);
+    let moved = Seeded::build_full(
+        "advice-reads-529-daily",
+        &mut Rng::new(5302),
+        &[],
+        Some("label.tags"),
+    );
+    let tags = moved
+        .view()
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "label.tags")
+        .expect("series");
+    // Per quarantine row: its origin, its start, and its group, series and block end.
+    type Place = (Option<i64>, Option<i64>, Option<i64>);
+    let quarantined: Vec<(String, i64, Place)> = open(&moved.db, Access::ReadOnly)
+        .expect("open")
+        .prepare("SELECT origin, ts, sample_group, series, block_end FROM quarantine ORDER BY id")
+        .expect("prepare")
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?, r.get(4)?)))
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let (intact_days, intact_read) = scan_parts(&intact, &StressHours::default());
+    let (days, read) = scan_parts(&moved, &StressHours::default());
+    let block = (DAY2, DAY2 + 12 * H);
+    let rest = (DAY2 + 12 * H, DAY2 + DAY);
+    assert_eq!(
+        (
+            quarantined,
+            (read.unreadable, intact_read.unreadable),
+            read.error.as_deref().is_some_and(|e| e.starts_with(
+                "labels: label.tags: the block of 2026-10-04T00:00:00Z does not decode and was moved to \
+                 quarantine ("
+            )),
+            other_days(&days) == other_days(&intact_days),
+            rollup_seconds(&moved, block),
+            rollup_seconds(&moved, rest) == rollup_seconds(&intact, rest),
+        ),
+        (
+            vec![(
+                "raw_chunk".to_owned(),
+                DAY2 * 1_000_000,
+                (
+                    Some(i64::from(LABEL_GROUP.id.0)),
+                    Some(i64::from(tags.id.0)),
+                    Some((DAY2 + 12 * H) * 1_000_000)
+                )
+            )],
+            (2, 0),
+            true,
+            true,
+            (0, 0),
+            true,
+        ),
+        "intact: {:?} s and {:?} thermal-limit s in the block, day 2 thermal-limit s read {} (intact {})",
+        rollup_seconds(&intact, block),
+        rollup_seconds(&intact, block).1,
+        day2_thermal(&days),
+        day2_thermal(&intact_days),
     );
 }

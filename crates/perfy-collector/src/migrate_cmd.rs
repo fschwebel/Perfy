@@ -305,7 +305,7 @@ mod tests {
         open(&legacy, Access::ReadWrite)
             .expect("create")
             .execute_batch(
-                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); DROP TABLE system_event; PRAGMA user_version = 0;",
+                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group; DROP TABLE system_event; PRAGMA user_version = 0;",
             )
             .expect("v0 store");
         legacy

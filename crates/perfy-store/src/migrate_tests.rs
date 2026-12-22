@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::labels::tests::{golden_session, session};
-use crate::testutil::{BASE, HOUR, SECOND, fixture, frame, make_older};
+use crate::testutil::{BASE, HOUR, SECOND, V3_COLUMNS_DROPPED, fixture, frame, make_older};
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_testkit::TestDir;
@@ -112,7 +112,8 @@ fn the_schema_version_check_refuses_newer_files_and_missing_steps() {
     assert!(matches!(schema_steps(0, 1), Ok(steps) if steps.len() == 1 && steps[0].from == 0));
     assert!(matches!(schema_steps(1, 2), Ok(steps) if steps.len() == 1 && steps[0].from == 1));
     assert!(matches!(schema_steps(0, 2), Ok(steps) if steps.iter().map(|s| s.from).eq([0, 1])));
-    assert!(matches!(schema_steps(2, 3), Err(MigrateError::NoStep(2))));
+    assert!(matches!(schema_steps(2, 3), Ok(steps) if steps.len() == 1 && steps[0].from == 2));
+    assert!(matches!(schema_steps(3, 4), Err(MigrateError::NoStep(3))));
 }
 
 /// The version of the file and the rows of the tables, read without the store's checks.
@@ -166,10 +167,10 @@ fn a_v0_database_moves_to_the_current_schema_once_with_the_same_values() {
         Err(DbError::UnsupportedVersion(0))
     ));
     let planned = plan(&path).expect("plan");
-    assert_eq!(planned.steps.len(), 2, "{planned:?}");
+    assert_eq!(planned.steps.len(), 3, "{planned:?}");
     assert_eq!(planned.to_rewrite(), 1, "{planned:?}");
     let report = migrate(&path).expect("migrate");
-    assert_eq!(report.steps.len(), 2);
+    assert_eq!(report.steps.len(), 3);
     assert_eq!(report.rewritten, BTreeMap::from([(Blob::Processes, 1)]));
     let conn = db::open(&path, Access::ReadOnly).expect("a current file opens");
     let blob: Vec<u8> = conn
@@ -208,13 +209,13 @@ fn a_crash_in_the_schema_step_leaves_version_0() {
     }
     assert_eq!(crash_migration(&path), Some(crate::failpoint::EXIT_CODE));
     assert_eq!(db::probe(&path).expect("probe").1, 0, "still version 0");
-    assert_eq!(migrate(&path).expect("migrate").steps.len(), 2);
+    assert_eq!(migrate(&path).expect("migrate").steps.len(), 3);
     assert_eq!(db::probe(&path).expect("probe").1, db::SCHEMA_VERSION);
 }
 
 /// G-01 (item 409): a store of schema v1 with data in every kind of table opens after the step to v2 with the same
 /// rows, an empty `system_event` table that takes the reader's batches, and the writer resumes on it; a crash inside
-/// the step leaves version 1 without the table, and the next run adds it.
+/// the step leaves version 1 without the table, and the next run adds it (and the columns of v3, item 529).
 #[test]
 fn a_v1_store_moves_to_v2_and_keeps_its_data() {
     let dir = TestDir::new("migrate-v1");
@@ -255,11 +256,14 @@ fn a_v1_store_moves_to_v2_and_keeps_its_data() {
     assert_eq!(db::probe(&path).expect("probe").1, 1, "still version 1");
     assert_eq!(raw(&path).1, before, "the crash changed nothing");
     assert_eq!(
-        migrate_schema(&path).expect("the schema step"),
-        ["schema v1 to v2 (G-01: the system_event table of the System-log events)"]
+        migrate_schema(&path).expect("the schema steps"),
+        [
+            "schema v1 to v2 (G-01: the system_event table of the System-log events)",
+            "schema v2 to v3 (item 529: the group, series and block end of a quarantined raw row)"
+        ]
     );
     let (version, after) = raw(&path);
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     assert_eq!(after, before, "the same rows and samples");
     assert_eq!(
         history(&path),
@@ -284,6 +288,129 @@ fn a_v1_store_moves_to_v2_and_keeps_its_data() {
         1
     );
     crate::writer::Writer::resume(conn, StagePolicy::default()).expect("the writer resumes");
+}
+
+/// Item 529: a store of schema v2 with a raw chunk moved to quarantine (a row of v2, without group, series or block
+/// end) moves to v3 with the same rows: a crash inside the step (failpoint `migrate.before_commit`) leaves version 2
+/// unchanged, and the next run adds the columns. The row moved before keeps no series, so it is not among the
+/// quarantined blocks of its series and stays listed by its start alone (item 513's rule, `quarantine::rows_in`); a
+/// chunk moved by the writer on the migrated store keeps its group, series and block end.
+#[test]
+fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
+    use crate::quarantine::{self, CorruptRow, Origin, QuarantinedBlock};
+    let dir = TestDir::new("migrate-v2");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&GroupId(1)][0];
+    // One tick in each of three 4 h blocks, and one in a fourth that seals the third.
+    for block in 0..4 {
+        let f = frame(
+            GroupId(1),
+            BASE + block * 4 * HOUR,
+            &[(s, Some(1.0), SampleFlags::NONE)],
+        );
+        w.accept(&f).expect("accept");
+    }
+    w.stage().expect("stage");
+    let chunk = |w: &crate::writer::Writer, block: i64| -> i64 {
+        w.connection()
+            .query_row(
+                "SELECT id FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+                (i64::from(s.0), BASE + block * 4 * HOUR),
+                |r| r.get(0),
+            )
+            .expect("chunk")
+    };
+    let (first, second) = (chunk(&w, 0), chunk(&w, 1));
+    let conn = w.connection();
+    make_older(conn, 2);
+    // The first block's chunk moved to quarantine as a v2 build moved it.
+    conn.execute(
+        "INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES (?1, 'raw_chunk', ?2, 'a v2 move', x'00')",
+        (BASE, first),
+    )
+    .expect("a v2 quarantine row");
+    conn.execute("DELETE FROM raw_chunk WHERE id = ?1", [first])
+        .expect("moved");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let (version, before) = raw(&path);
+    assert_eq!(version, 2);
+    let quarantine_rows = |path: &Path| -> Vec<String> {
+        let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("raw");
+        let mut st = c
+            .prepare("SELECT * FROM quarantine ORDER BY id")
+            .expect("prepare");
+        let n = st.column_count();
+        st.query_map([], |r| {
+            (0..n)
+                .map(|i| {
+                    r.get::<_, rusqlite::types::Value>(i)
+                        .map(|v| format!("{v:?}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|v| v.join("|"))
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+    };
+    let quarantine_before = quarantine_rows(&path);
+    assert_eq!(crash_migration(&path), Some(crate::failpoint::EXIT_CODE));
+    assert_eq!(db::probe(&path).expect("probe").1, 2, "still version 2");
+    assert_eq!(
+        (raw(&path).1, quarantine_rows(&path)),
+        (before.clone(), quarantine_before.clone()),
+        "the crash changed nothing"
+    );
+    assert_eq!(
+        migrate_schema(&path).expect("the schema step"),
+        ["schema v2 to v3 (item 529: the group, series and block end of a quarantined raw row)"]
+    );
+    let (version, after) = raw(&path);
+    let older: Vec<String> = quarantine_before
+        .iter()
+        .map(|row| format!("{row}|Null|Null|Null"))
+        .collect();
+    assert_eq!(
+        (version, after, quarantine_rows(&path)),
+        (3, before, older),
+        "the same rows, the older one without group, series or block end"
+    );
+    let mut w = crate::writer::Writer::resume(
+        db::open(&path, Access::ReadWrite).expect("a v3 file opens"),
+        StagePolicy::default(),
+    )
+    .expect("the writer resumes");
+    let moved = w
+        .quarantine(&[CorruptRow {
+            origin: Origin::RawChunk,
+            id: second,
+            ts: Timestamp::from_micros(BASE + 4 * HOUR),
+            reason: "a v3 move".to_owned(),
+        }])
+        .expect("quarantine");
+    let day = (
+        Timestamp::from_micros(BASE),
+        Timestamp::from_micros(BASE + 24 * HOUR),
+    );
+    let blocks =
+        quarantine::raw_blocks_of(w.connection(), GroupId(1), s, day.0, day.1).expect("blocks");
+    let listed = quarantine::rows_in(w.connection(), Origin::RawChunk, day.0, day.1)
+        .expect("rows")
+        .len();
+    assert_eq!(
+        (moved, blocks, listed),
+        (
+            1,
+            vec![QuarantinedBlock {
+                ts: Timestamp::from_micros(BASE + 4 * HOUR),
+                end: Timestamp::from_micros(BASE + 8 * HOUR),
+                reason: "a v3 move".to_owned(),
+            }],
+            2
+        )
+    );
 }
 
 #[test]
@@ -588,7 +715,7 @@ fn an_older_file_with_changed_objects_is_refused_unchanged() {
             // A v0 file (without the table v2 added) with one object changed.
             let raw = Connection::open(&path).expect("raw");
             raw.execute_batch(&format!(
-                "DROP TABLE system_event; {change} PRAGMA user_version = 0;"
+                "{V3_COLUMNS_DROPPED} DROP TABLE system_event; {change} PRAGMA user_version = 0;"
             ))
             .expect("change");
         }

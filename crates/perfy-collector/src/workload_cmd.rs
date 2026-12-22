@@ -364,6 +364,48 @@ fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
     (hours, all)
 }
 
+/// Item 529 (BC-977): the hours (start, µs) of the days of `rollups` that hold ticks of a block of a label series the
+/// scan reads (every label series with `every`) that was moved to quarantine. The daily job leaves the seconds of such a
+/// block out of the label rollups (`label_rollup::write_day`), so [`scan_hours`] does not find them; the scan adds them,
+/// and names them unreadable as it names the hours of a block that does not decode. A quarantined chunk keeps its
+/// block's ticks (the reader gives them without a value); a quarantined ticks row keeps none, and neither do the
+/// rollups (no hour to name). BOUND: the hours of the quarantined blocks of the window, each read once.
+fn quarantined_label_hours(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    rollups: &[LabelRollup],
+    every: bool,
+) -> Result<BTreeSet<i64>, String> {
+    let mut out = BTreeSet::new();
+    let days = rollups.iter().map(|r| r.day.micros());
+    let (Some(from), Some(last)) = (days.clone().min(), days.max()) else {
+        return Ok(out);
+    };
+    let (from, to) = (
+        Timestamp::from_micros(from),
+        Timestamp::from_micros(last.saturating_add(DAY_US)),
+    );
+    let labels = entries.iter().filter(|e| {
+        e.group == perfy_collect::groups::LABEL_GROUP.id && (every || scan_metric(&e.metric))
+    });
+    for e in labels {
+        for q in view
+            .quarantined_blocks(e.group, e.id, from, to)
+            .map_err(ctx("labels"))?
+        {
+            let read = view
+                .read_series(e.id, q.ts.max(from), q.end.min(to))
+                .map_err(ctx("labels"))?;
+            out.extend(
+                read.points
+                    .iter()
+                    .map(|p| p.ts.micros().div_euclid(HOUR_US).saturating_mul(HOUR_US)),
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// What H1-04's scan covered, for the Inputs paragraph.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct ScanRead {
@@ -496,7 +538,13 @@ pub(crate) fn cross_scan_with(
     };
     let clock_ids = ClockSeries::of(entries);
     let since = reference_since(entries);
-    let (hours, all) = scan_hours(rollups);
+    let (mut hours, mut all) = scan_hours(rollups);
+    for hour in quarantined_label_hours(view, entries, rollups, every)? {
+        if !hours.contains(&hour) {
+            hours.push(hour);
+            all = all.saturating_add(1);
+        }
+    }
     let mut read = ScanRead {
         hours: all,
         ..ScanRead::default()
@@ -1782,11 +1830,9 @@ impl DaySeries {
         self.corrupt.clear();
     }
 
-    /// The spans of the read whose samples of `e` (the series read) are unknown ([`crate::advice_reads::unread_spans`]).
+    /// The spans of the read whose samples of `e` (the series read) are unknown ([`crate::advice_reads::unread_spans`]:
+    /// also those of its raw rows moved to quarantine, which the read does not report, item 529).
     fn unread(&self, view: &StoreView, e: &SeriesEntry) -> Result<Vec<UnreadSpan>, String> {
-        if self.corrupt.is_empty() {
-            return Ok(Vec::new());
-        }
         let (from, to) = self.range;
         crate::advice_reads::unread_spans(
             view,

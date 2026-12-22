@@ -645,6 +645,18 @@ impl Records {
         }
     }
 
+    /// Leaves the seconds of `spans` (µs, `[start, end)`) out of the rollups (item 529): their slots get no state, and a
+    /// slot without a state counts in no bucket ([`rollup_of`]). The slots are in time order.
+    fn leave_out(&mut self, spans: &[(i64, i64)]) {
+        for (from, to) in spans {
+            let first = self.ticks.partition_point(|t| t.micros() < *from);
+            let end = self.ticks.partition_point(|t| t.micros() < *to).max(first);
+            if let Some(states) = self.state.get_mut(first..end) {
+                states.fill(None);
+            }
+        }
+    }
+
     /// The roles at `slot` in the order the per-second map gave them (role series in catalogue order, each one's
     /// values in the order read), for a slot with further roles: `extra` is the run of [`Records::extra_roles`] at
     /// `slot`.
@@ -1366,11 +1378,45 @@ pub struct LabelJobReport {
 
 /// Writes (or writes again) both levels of the label rollups of `day` from its sealed per-second records, in the
 /// caller's transaction (the daily job). Returns the corrupt sealed rows met.
+///
+/// Item 529 (BC-977): the seconds of a block whose samples of an input are unknown are left out of the rollups
+/// ([`unread_blocks`], [`Records::leave_out`]): a block that does not decode, which the job moves to quarantine after
+/// its steps, and an input's raw row moved to quarantine before (an upgrade's blob rewrite, or an earlier pass). Before,
+/// its seconds were written as seconds without that input (a chunk of `label.tags`: seconds without a tag), and the
+/// cross scan fills the hours it could not read from these rollups (`workload_cmd::unread_buckets`). The rollups are
+/// written once per day and kept forever, so its seconds stay left out; the relabel never writes such a day again
+/// ([`write_day_if_whole`]).
 pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, JobError> {
     let inputs = read_inputs(conn)?;
-    let (records, corrupt) = day_records(conn, None, &inputs, day)?;
+    let (mut records, corrupt) = day_records(conn, None, &inputs, day)?;
+    let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
+    records.leave_out(&unread_blocks(conn, &inputs, &corrupt, (day, end))?);
     store_day(conn, day, &records, &inputs.resources)?;
     Ok(corrupt)
+}
+
+/// The spans (µs, `[start, end)`) of the blocks of `[from, to)` whose samples of an input of the rollups are unknown
+/// (item 529): those of `corrupt`, the rows a read of the range could not decode (each block from its start to its end,
+/// `relabel::block_end`), and those of the inputs' raw rows moved to quarantine ([`crate::quarantine::raw_blocks_of`];
+/// a row moved before schema v3 keeps no series and is not among them).
+fn unread_blocks(
+    conn: &Connection,
+    inputs: &Inputs,
+    corrupt: &[CorruptRow],
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<(i64, i64)>, JobError> {
+    let mut out = Vec::new();
+    for c in corrupt {
+        if let (_, _, Some(end)) = crate::quarantine::raw_place(conn, c.origin, c.id)? {
+            out.push((c.ts.micros(), end));
+        }
+    }
+    for input in &inputs.series {
+        for q in crate::quarantine::raw_blocks_of(conn, input.group, input.id, from, to)? {
+            out.push((q.ts.micros(), q.end.micros()));
+        }
+    }
+    Ok(out)
 }
 
 /// [`write_day`] only when every sealed row the rollups read of the day decodes and none of the day's sealed rows is

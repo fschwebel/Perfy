@@ -306,12 +306,21 @@ pub fn random_frame(
     frame(group, tick, &samples)
 }
 
-/// Makes the store of `conn`, created by this build, a file of the older schema `version` (0 or 1): the objects that
-/// schema v2 added are dropped (the `system_event` table, G-01) and `user_version` is set, so that the file has
-/// exactly the objects of its version.
+/// Item 529: what makes a store of this build a file of schema v2: the `quarantine` columns v3 added, dropped. SQLite
+/// then holds the table text of v2 again (`db::tests::open_older_checks_the_objects_of_the_files_own_version`).
+pub const V3_COLUMNS_DROPPED: &str = "ALTER TABLE quarantine DROP COLUMN block_end; \
+     ALTER TABLE quarantine DROP COLUMN series; ALTER TABLE quarantine DROP COLUMN sample_group;";
+
+/// Makes the store of `conn`, created by this build, a file of the older schema `version` (0, 1 or 2): the objects that
+/// the later schemas added are dropped (the `quarantine` columns of v3, item 529; the `system_event` table of v2,
+/// G-01) and `user_version` is set, so that the file has exactly the objects of its version.
 pub fn make_older(conn: &Connection, version: i64) {
-    conn.execute_batch("DROP TABLE system_event;")
-        .expect("the objects of v1");
+    conn.execute_batch(V3_COLUMNS_DROPPED)
+        .expect("the objects of v2");
+    if version < 2 {
+        conn.execute_batch("DROP TABLE system_event;")
+            .expect("the objects of v1");
+    }
     conn.pragma_update(None, "user_version", version)
         .expect("an older version");
 }

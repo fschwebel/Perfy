@@ -924,13 +924,15 @@ before it runs as a service (AGENTS.md §6).
     slower group's series that does not decode still reads as that series missing for the seconds that would use its
     samples; every group above 1.4 s seals daily blocks, so leaving those seconds out would leave out about a day for
     one block (a decision).
-  - A sample chunk moved to quarantine is not such a block (open, BC-977, next step 529): the quarantine keeps no
-    group or series, so its series reads as missing over the chunk's block, and the relabel rewrites those seconds
-    from the other inputs. The daily job's rollup and compaction steps move such a chunk to quarantine, and its
-    compaction makes the kept label block pending again, so the seconds the first pass kept are rewritten at the
-    next one (measured on 2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first
-    pass kept the 1397 s; after the daily job, the second pass rewrote them, the state of all 1397 s differing from
-    the live labels).
+  - A sample chunk moved to quarantine is not such a block (open, BC-977, item 528's second part): the recompute
+    does not read the quarantine, so its series reads as missing over the chunk's block, and the relabel rewrites
+    those seconds from the other inputs. Since schema v3 (item 529) the quarantine row keeps the chunk's group, series
+    and block end (`StoreView::quarantined_blocks`), which the Advice readers already use
+    ([advisor.md](advisor.md) §12.5a) and the recompute can read the same way. The daily job's rollup and
+    compaction steps move such a chunk to quarantine, and its compaction makes the kept label block pending again, so
+    the seconds the first pass kept are rewritten at the next one (measured on 2026-12-21 on F10d's 04:00 block with
+    its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s; after the daily job, the second pass
+    rewrote them, the state of all 1397 s differing from the live labels).
   - An inventory snapshot that the replay's read refuses (a blob over its size cap, one that does not decode, a value
     that is no blob) is not applied, and neither are those past the 1 000 rows of the range that one read returns: the
     facts in effect before them stay, so the labels of the seconds after them can differ from the online ones (item

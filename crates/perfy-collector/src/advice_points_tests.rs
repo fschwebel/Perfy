@@ -551,6 +551,55 @@ impl Store {
         out
     }
 
+    /// Item 529: `read` of the store intact, with the chunk of `metric` of `entity` in `block` spoiled in place, and with
+    /// that chunk moved to quarantine (`quarantine::move_row`, as the daily job moves the rows its steps report), each
+    /// as text; the third without the words the quarantine adds to the causes. The chunk is put back after.
+    fn quarantined_reads<T: std::fmt::Debug>(
+        &self,
+        (metric, entity, block): (&str, &EntityKey, i64),
+        read: impl Fn(&Store) -> T,
+    ) -> (String, String, String) {
+        let intact = format!("{:?}", read(self));
+        let (id, data) = self.spoil(metric, entity, block);
+        let spoiled = format!("{:?}", read(self));
+        let e = self.entry(metric, entity);
+        let row = self
+            .view()
+            .read_series(e.id, ts(block), ts(block + DAY))
+            .expect("read")
+            .corrupt
+            .into_iter()
+            .find(|c| c.ts == ts(block))
+            .expect("the spoiled chunk");
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let columns: (i64, i64, i64, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT series, block_start, valid_count, min_value, max_value FROM raw_chunk WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("chunk row");
+        let moved = perfy_store::quarantine::move_row(&conn, &row)
+            .expect("move")
+            .expect("moved");
+        let quarantined = format!("{:?}", read(self)).replace(" and was moved to quarantine", "");
+        let (series, start, valid, min, max) = columns;
+        conn.execute("DELETE FROM quarantine WHERE id = ?1", [moved])
+            .expect("quarantine row");
+        conn.execute(
+            "DELETE FROM event WHERE id = (SELECT max(id) FROM event WHERE kind = 3)",
+            [],
+        )
+        .expect("quarantine event");
+        conn.execute(
+            "INSERT INTO raw_chunk (id, series, block_start, valid_count, min_value, max_value, data) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (id, series, start, valid, min, max, data),
+        )
+        .expect("chunk row back");
+        (intact, spoiled, quarantined)
+    }
+
     /// The starts (s) of the stored blocks of the series `metric` of `entity`.
     fn blocks(&self, metric: &str, entity: &EntityKey) -> Vec<i64> {
         let e = self.entry(metric, entity);
@@ -1808,4 +1857,230 @@ fn d6_dates_no_rise_that_a_block_which_does_not_decode_may_hold() {
         "{}",
         d6.summary
     );
+}
+
+// Item 529 (QUARANTINE-CHUNKS, BC-977): a chunk the daily job moved to quarantine reads as one that does not decode.
+// Each reader of item 530 reads the store with the chunk of one of its series spoiled in place, then the same chunk
+// moved to quarantine (`Store::quarantined_reads`), against the store intact: the two reads give the same result but
+// for the causes, which say "does not decode and was moved to quarantine". Before, a moved chunk read as samples
+// without a value: its seconds read as seconds without the series.
+
+/// Whether the spoiled read of `reads` ([`Store::quarantined_reads`]) differs from the intact one, and whether the
+/// quarantined read is the spoiled one.
+fn read_as_spoiled((intact, spoiled, quarantined): &(String, String, String)) -> (bool, bool) {
+    (spoiled != intact, quarantined == spoiled)
+}
+
+/// Item 529: D4 (the memory reads) reads a quarantined `mem.commit` chunk as one that does not decode.
+#[test]
+fn d4_reads_a_quarantined_commit_chunk_as_not_read() {
+    let store = Store::build("points-529-d4");
+    let reads =
+        store.quarantined_reads(("mem.commit", &EntityKey::memory(), DAY1), Store::evaluate);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: the SoC voltage read (D2) names a quarantined newest chunk and knows no recent peak over it.
+#[test]
+fn the_soc_voltage_reads_a_quarantined_chunk_as_not_read() {
+    let store = Store::build("points-529-soc");
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::soc_voltage(&view, &entries, ts(END)).expect("read")
+    };
+    let reads =
+        store.quarantined_reads(("cpu.voltage.soc", &EntityKey::cpu_package(0), LAST), read);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: D6 judges no link error count with a quarantined chunk of its readings.
+#[test]
+fn d6_reads_a_quarantined_count_chunk_as_not_read() {
+    let store = Store::build("points-529-d6");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let reads = store.quarantined_reads(("disk.crc_errors", &hdd, DAY1), Store::evaluate);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: the drive health read (D16) takes no older warning for the newest when the newest block was moved to
+/// quarantine: `view.latest` reads such a block as holding no sample.
+#[test]
+fn d16_reads_a_quarantined_newest_warning_chunk_as_not_read() {
+    let store = Store::build("points-529-d16");
+    let nvme = EntityKey::disk(NVME.0, NVME.1).expect("disk");
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::drive_health(&view, &entries, ts(END)).expect("read")
+    };
+    let reads = store.quarantined_reads(("disk.critical_warning", &nvme, LAST), read);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: the power state read (D18) takes no older power mode for the newest over a quarantined chunk.
+#[test]
+fn d18_reads_a_quarantined_power_mode_chunk_as_not_read() {
+    let store = Store::build("points-529-d18");
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        crate::advice_cmd::power_state(&view, &entries, ts(END)).expect("read")
+    };
+    let reads = store.quarantined_reads(
+        ("power.effective_mode", &EntityKey::system(), T0 + 2 * DAY),
+        read,
+    );
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: D19 says nothing of a link whose newest speed chunk was moved to quarantine.
+#[test]
+fn d19_reads_a_quarantined_link_speed_chunk_as_not_read() {
+    let store = Store::build("points-529-d19");
+    let wired = EntityKey::net(WIRED).expect("net");
+    let reads = store.quarantined_reads(("net.link.rx", &wired, LAST), Store::evaluate);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: D7 names no primary link when a traffic chunk was moved to quarantine.
+#[test]
+fn d7_reads_a_quarantined_traffic_chunk_as_not_read() {
+    let store = Store::build("points-529-d7");
+    let wired = EntityKey::net(WIRED).expect("net");
+    let reads = store.quarantined_reads(("net.rx", &wired, LAST), Store::evaluate);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: the CPU telemetry (D12) leaves out and names the integrated GPU's use of a quarantined chunk.
+#[test]
+fn the_cpu_telemetry_reads_a_quarantined_chunk_as_not_read() {
+    let store = Store::build("points-529-cpu");
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        let inventory = view.latest_inventory().expect("inventory");
+        crate::advice_cpu::cpu_telemetry(&view, &entries, inventory.as_ref(), ts(END))
+            .expect("read")
+    };
+    let igpu = EntityKey::gpu(IGPU).expect("gpu");
+    let reads = store.quarantined_reads(("gpu.util.3d", &igpu, DAY1), read);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: D14 checks no limit whose newest reading lies in a quarantined chunk.
+#[test]
+fn d14_reads_a_quarantined_limit_chunk_as_not_read() {
+    let store = Store::build_as("points-529-d14", Profile::Intel);
+    let pkg = EntityKey::cpu_package(0);
+    let reads = store.quarantined_reads(("cpu.pl1.limit", &pkg, LAST), Store::evaluate);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: D13 takes no power source for battery from a quarantined `power.ac` chunk.
+#[test]
+fn d13_reads_a_quarantined_power_source_chunk_as_not_read() {
+    let store = Store::build_as("points-529-d13", Profile::Laptop);
+    let reads = store.quarantined_reads(("power.ac", &EntityKey::system(), DAY1), Store::evaluate);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: the AI sessions' VRAM (H1-03) names the seconds of a quarantined chunk as not read.
+#[test]
+fn the_ai_sessions_vram_reads_a_quarantined_chunk_as_not_read() {
+    let store = Store::build("points-529-ai-vram");
+    let read = |s: &Store| {
+        crate::workload_cmd::telemetry_read(
+            &s.view(),
+            ts(END),
+            &crate::advice_cmd::StressHours::default(),
+        )
+        .expect("telemetry")
+    };
+    let dgpu = EntityKey::gpu(DGPU).expect("gpu");
+    let reads = store.quarantined_reads(("gpu.vram.dedicated", &dgpu, DAY1), read);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: an NVMe thermal episode whose throttle counter chunk was moved to quarantine is not listed, and its
+/// temperature peaks leave out a quarantined temperature chunk.
+#[test]
+fn an_nvme_episode_reads_quarantined_counter_chunks_as_not_read() {
+    let store = Store::build("points-529-nvme");
+    let nvme = EntityKey::disk(NVME.0, NVME.1).expect("disk");
+    let mut tags = Tags::EMPTY;
+    tags.insert(Tag::NvmeThermal);
+    let episodes = [EpisodeSummary {
+        resource: ResourceRef::disk(NVME.0, Some(Media::Nvme)),
+        start: ts(DAY1 + 14 * H),
+        end: ts(DAY1 + 15 * H),
+        sustained: true,
+        tags,
+        workload: None,
+        top: Vec::new(),
+    }];
+    let read = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        (
+            crate::workload_cmd::nvme_throttle(&view, &entries, &episodes).expect("read"),
+            crate::workload_cmd::nvme_temp_peaks(&view, &entries, &episodes).expect("read"),
+        )
+    };
+    let got: Vec<(bool, bool)> = ["disk.throttle.time", "disk.temp"]
+        .iter()
+        .map(|m| read_as_spoiled(&store.quarantined_reads((m, &nvme, DAY1), read)))
+        .collect();
+    assert_eq!(got, [(true, true), (true, true)]);
+}
+
+/// Item 529: Compare leaves the seconds of a quarantined chunk out of a unit's means and names them.
+#[test]
+fn compare_reads_a_quarantined_chunk_as_not_read() {
+    let store = Store::build("points-529-compare");
+    let compare = |s: &Store| {
+        crate::compare_cmd::compare(
+            &s.view(),
+            (ts(T0 + DAY), ts(T0 + 2 * DAY)),
+            (ts(T0 + 2 * DAY), ts(END)),
+            &crate::compare_cmd::Filter {
+                workload: Some(Workload::Ai),
+                label: None,
+            },
+            ("before", "after"),
+            &crate::logging::null(),
+        )
+        .expect("compare")
+    };
+    let reads = store.quarantined_reads(("cpu.tctl", &EntityKey::cpu_package(0), DAY1), compare);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: the doctor takes no older self-cost value for the latest when the newest chunk was moved to quarantine.
+#[test]
+fn the_doctor_reads_a_quarantined_self_cost_chunk_as_not_read() {
+    let store = Store::build("points-529-doctor");
+    let at = ts(LAST + 1800);
+    let read = |s: &Store| crate::doctor::gather(&s.db, Vec::new(), at).self_cost;
+    let reads = store.quarantined_reads(("self.mem.private", &EntityKey::system(), LAST), read);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
+}
+
+/// Item 529: `query now` names a series whose newest chunk was moved to quarantine as not read, never "no data" (the
+/// note of the sealed rows that failed to decode counts only the rows still stored).
+#[test]
+fn query_now_names_a_series_whose_newest_chunk_was_moved_to_quarantine() {
+    let store = Store::build("points-529-query-now");
+    // The cells of the `mem.total` row (the table's widths follow its longest cell).
+    let now = |s: &Store| {
+        let view = s.view();
+        let entries = view.series().expect("catalogue");
+        let text = crate::query::render_now(&entries, &view).expect("now");
+        text.lines()
+            .find(|l| l.contains(" mem.total "))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    };
+    let reads = store.quarantined_reads(("mem.total", &EntityKey::memory(), LAST), now);
+    assert_eq!(read_as_spoiled(&reads), (true, true), "{reads:#?}");
 }

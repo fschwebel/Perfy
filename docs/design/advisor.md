@@ -3131,13 +3131,28 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
 - Blocks that do not decode (item 514, 2026-12-20, BC-977): a stored sealed block of a series that does not decode
   gives none of its ticks to a read (`RawRead::corrupt` names it), and each reader takes its seconds as unknown
   through its own path for data it could not read (`advice_reads::UnreadSpan`; each reader's above, Compare's in
-  §12.4, the timeline's and Explain's in [analytics.md](analytics.md) §12). Limit: the spans come from
-  the rows a read reports as not decoding. The daily job moves to quarantine the undecodable rows its steps meet
-  (`Writer::quarantine`; its rollup, compaction and label-rollup steps read each series' chunks of each completed
-  day), and a moved chunk reads as samples without a value: a block that does not decode when the job processes its
-  day is thus read as before item 514 from the next night on, its seconds as seconds without the series, and no line
-  names it. The quarantine table keeps no series to tell the readers which series such a row held; a follow-up
-  decides how to attribute it (item 513 reads a quarantined process block as unknown, the process series being one).
+  §12.4, the timeline's and Explain's in [analytics.md](analytics.md) §12).
+- Blocks moved to quarantine (item 529, 2026-12-22, BC-977): the daily job moves to quarantine the undecodable rows
+  its steps meet (`Writer::quarantine`; its rollup, compaction and label-rollup steps read each series' chunks of
+  each completed day), and so does an upgrade's blob rewrite; a moved chunk reads as samples without a value and no
+  read reports it, so that from the next night on its seconds read as seconds without the series again. Since schema
+  v3 ([storage.md](storage.md) §13) the quarantine row of a raw chunk or ticks row keeps its sample group, its series
+  (a chunk) and its block's end at the move, and `advice_reads::unread_spans` adds the span of each such row of the
+  series a reader reads (its chunks and its group's ticks rows, `StoreView::quarantined_blocks`): every reader of
+  item 514 and item 530 takes it as a block that does not decode, and its cause says "does not decode and was moved
+  to quarantine (...)". A reader of a series' newest sample (`view.latest`: D16, D18, D19, the doctor's self-cost,
+  `query now`) takes a quarantined block at the series' last tick as such a block too
+  (`advice_reads::quarantined_at`). The label rollups the daily job writes leave out the seconds of a label block
+  that does not decode or was moved to quarantine (`label_rollup::write_day`), where they wrote them as seconds
+  without its series (a `label.tags` block: seconds without a tag), and the cross scan, which finds its hours in those
+  rollups, also scans the hours that hold ticks of a quarantined block of a label series it reads
+  (`workload_cmd::quarantined_label_hours`), so that it still counts them as unreadable and names the block. Measured
+  on the seeded store of `advice_reads_tests` with the second day's 00:00 `label.tags` chunk spoiled before a real
+  daily job: before, no hour unreadable, no error, and that block's 7,130 rolled-up seconds held 0 thermal-limit
+  seconds (1,467 intact); after, its 2 hours unreadable with the block named, and its seconds left out of the
+  rollups (the day's thermal-limit seconds read 4,974 against 6,441 intact: the block's 1,467 are unknown). A row
+  moved before schema v3 keeps no series: it still reads as samples without a value. The recompute (the relabel's
+  replay, Explain) does not read the quarantined chunks yet (item 528's second part).
   A block damaged after its day was processed stays stored and is read as unknown.
 - The other readers of a raw series (item 530, 2026-12-21, BC-977, BC-3404): each takes the seconds of a block that
   does not decode as unknown, leaves out what they would decide and names them, in the Inputs line of its input
@@ -3197,7 +3212,8 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   other than Wi-Fi had a link, D12 advised giving back a reservation whose busy day did not read (tests
   `advice_points_tests`, on a seeded store with the chunk of each series spoiled in turn, of an AM5 desktop, an Intel
   desktop and an Intel hybrid laptop; the rules' own in `rules_tests`, `cpu_rules_tests`, `power_settings_tests`,
-  `health_tests` and `wired_link_tests`). The quarantine limit above applies to these readers too. Not covered: the
+  `health_tests` and `wired_link_tests`). The quarantined blocks above are read the same way by these readers (item
+  529). Not covered: the
   readers of rollups and envelopes (`StoreView::query_series`), whose `QueryResult::corrupt` D11, D17, H1-01's daily
   memory peaks, D16's envelope before its window and the doctor's gap list do not read yet; D16's and D18's read
   errors still read "not stored" or "not recorded" in their summaries (their state is insufficient evidence, and the

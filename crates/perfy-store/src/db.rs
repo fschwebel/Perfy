@@ -1,6 +1,7 @@
-//! The SQLite database: opening with hardened settings, and schema version 2: the objects of version 1 (the format
-//! frozen at M2c; they are those of the development schema v0, which `migrate` moves to v1) and, since G-01, the
-//! `system_event` table ([`V2_OBJECTS`], added by the migration step from v1 to v2).
+//! The SQLite database: opening with hardened settings, and schema version 3: the objects of version 1 (the format
+//! frozen at M2c; they are those of the development schema v0, which `migrate` moves to v1), since G-01 the
+//! `system_event` table ([`V2_OBJECTS`], added by the migration step from v1 to v2), and since item 529 the group,
+//! series and block end of a raw row moved to quarantine ([`V3_COLUMNS`], added by the step from v2 to v3).
 //!
 //! Only the collector opens the database, which lives in its admin-only data folder. Connections use
 //! explicit open flags (no URI filenames, no shared cache, no mutex: one connection per thread) and are then
@@ -21,8 +22,8 @@ use std::time::Duration;
 /// `PRAGMA application_id` of a Perfy database: "PRFY".
 pub const APPLICATION_ID: i64 = 0x5052_4659;
 /// `PRAGMA user_version`: 0 during development, 1 since the format freeze (M2c), 2 since the System-log events
-/// (G-01, item 409).
-pub const SCHEMA_VERSION: i64 = 2;
+/// (G-01, item 409), 3 since the quarantine keeps the group, series and block end of a raw row (item 529).
+pub const SCHEMA_VERSION: i64 = 3;
 /// The writer waits at most this long for a lock held by a reader's checkpoint.
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Page cache of the writer's connection, KiB (SQLite's default, set explicitly; V5, docs/dev/overhead.md).
@@ -227,12 +228,26 @@ CREATE TABLE system_event (
 ) STRICT;
 ";
 
+/// The columns schema version 3 adds to the `quarantine` table (item 529), NULL in the rows moved before and in those of
+/// the other origins: for a row of `raw_chunk` or `raw_ticks`, its sample group, its series (a chunk only) and the end
+/// of its block (µs UTC, exclusive: `relabel::block_end` at the move, before a compaction merges the blocks around it),
+/// so that a reader of the series tells the seconds of a raw row moved to quarantine, whose samples are unknown, from
+/// seconds without a sample (`quarantine::raw_blocks_of`). A new database adds them with the same statements as the
+/// migration step from v2 to v3 (`crate::migrate`), so that both hold the same table text: SQLite writes an added
+/// column into the stored `CREATE TABLE` text its own way. No constraint: the move copies what the row holds.
+pub(crate) const V3_COLUMNS: &str = "
+ALTER TABLE quarantine ADD COLUMN sample_group INTEGER;
+ALTER TABLE quarantine ADD COLUMN series INTEGER;
+ALTER TABLE quarantine ADD COLUMN block_end INTEGER;
+";
+
 /// The SQL that creates the objects of schema `version` (0 to [`SCHEMA_VERSION`]) in an empty database, in order;
 /// `None` for another version.
 fn schema_texts(version: i64) -> Option<&'static [&'static str]> {
     match version {
         0 | 1 => Some(&[SCHEMA_V1]),
         2 => Some(&[SCHEMA_V1, V2_OBJECTS]),
+        3 => Some(&[SCHEMA_V1, V2_OBJECTS, V3_COLUMNS]),
         _ => None,
     }
 }
@@ -351,7 +366,7 @@ pub fn open(path: &Path, access: Access) -> Result<Connection, DbError> {
 /// Opens a Perfy database of an older schema version (at most this build's) for the migration
 /// (`crate::migrate`): the hardened settings of [`open`], the application id checked, and the schema objects
 /// compared with those of the file's own version (versions 0 and 1 have the same objects; version 2 adds
-/// [`V2_OBJECTS`]). Never creates a file.
+/// [`V2_OBJECTS`], version 3 [`V3_COLUMNS`]). Never creates a file.
 pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
     let flags = match access {
         Access::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -598,9 +613,11 @@ fn check(conn: &Connection) -> Result<(), DbError> {
 fn expected_objects(version: i64) -> Result<&'static [(String, String, String)], DbError> {
     static V1: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
     static V2: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
+    static V3: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
     let (kept, texts) = match (version, schema_texts(version)) {
         (0 | 1, Some(texts)) => (&V1, texts),
         (2, Some(texts)) => (&V2, texts),
+        (3, Some(texts)) => (&V3, texts),
         _ => return Err(DbError::UnsupportedVersion(version)),
     };
     if let Some(objects) = kept.get() {
@@ -656,7 +673,7 @@ mod tests {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         for (name, wanted) in [
             ("application_id", APPLICATION_ID.to_string()),
-            ("user_version", "2".to_owned()),
+            ("user_version", "3".to_owned()),
             ("journal_mode", "wal".to_owned()),
             ("synchronous", "2".to_owned()),
             ("auto_vacuum", "2".to_owned()),
@@ -828,46 +845,74 @@ mod tests {
     /// The schema objects of a new database, as `check` compares them: a schema change shows in review. The
     /// v0 golden stays as the reference of the development schema; v1 kept its objects (the migration step
     /// from v0 to v1 relies on it), and the objects `open_older` expects of a v1 file are still v1's; v2 is v1
-    /// with the `system_event` table (G-01).
+    /// with the `system_event` table (G-01), and the objects `open_older` expects of a v2 file are still v2's; v3 is v2
+    /// with three columns added to `quarantine` (item 529).
     #[test]
     fn the_schema_matches_its_golden() {
         let dir = TestDir::new("db-schema");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let text = objects_text(&schema_objects(&conn).expect("schema"));
         let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-        perfy_testkit::golden::assert_text(&golden.join("schema-v2.sql"), &text);
-        let v1 = objects_text(expected_objects(1).expect("v1 objects"));
-        assert_eq!(
-            std::fs::read_to_string(golden.join("schema-v1.sql")).expect("v1 golden"),
-            v1,
-            "a v1 file is checked against the objects of the freeze"
-        );
+        perfy_testkit::golden::assert_text(&golden.join("schema-v3.sql"), &text);
+        for (version, file, what) in [
+            (
+                1,
+                "schema-v1.sql",
+                "a v1 file is checked against the objects of the freeze",
+            ),
+            (
+                2,
+                "schema-v2.sql",
+                "a v2 file is checked against the objects of G-01",
+            ),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(golden.join(file)).expect("golden"),
+                objects_text(expected_objects(version).expect("objects")),
+                "{what}"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(golden.join("schema-v0.sql")).expect("v0 golden"),
             std::fs::read_to_string(golden.join("schema-v1.sql")).expect("v1 golden"),
             "schema v1 has the objects of v0"
         );
-        let added: Vec<String> = schema_objects(&conn)
-            .expect("schema")
-            .into_iter()
-            .filter(|o| !expected_objects(1).expect("v1").contains(o))
-            .map(|(_, name, _)| name)
-            .collect();
-        assert_eq!(added, ["system_event"]);
+        let changed = |from: i64| -> Vec<String> {
+            schema_objects(&conn)
+                .expect("schema")
+                .into_iter()
+                .filter(|o| !expected_objects(from).expect("older").contains(o))
+                .map(|(_, name, _)| name)
+                .collect()
+        };
+        assert_eq!(
+            (changed(1), changed(2)),
+            (
+                vec!["quarantine".to_owned(), "system_event".to_owned()],
+                vec!["quarantine".to_owned()]
+            )
+        );
     }
 
-    /// A file of each older version is accepted by `open_older` only with the objects of its own version: a v1 file
-    /// that already holds the v2 table, or a v2 file without it, is refused.
+    /// A file of each older version is accepted by `open_older` only with the objects of its own version: a v2 file
+    /// that already holds the v3 columns, a v1 file that already holds the v2 table, or a v3 file without them, is
+    /// refused.
     #[test]
     fn open_older_checks_the_objects_of_the_files_own_version() {
         let dir = TestDir::new("db-older-objects");
         let path = dir.join("perfy.db");
         drop(open(&path, Access::ReadWrite).expect("create"));
+        let v2 = format!(
+            "{} PRAGMA user_version = 2;",
+            crate::testutil::V3_COLUMNS_DROPPED
+        );
         for (sql, accepted) in [
+            ("PRAGMA user_version = 2;", false),
+            (v2.as_str(), true),
             ("PRAGMA user_version = 1;", false),
             ("DROP TABLE system_event; PRAGMA user_version = 1;", true),
             ("PRAGMA user_version = 0;", true),
-            ("PRAGMA user_version = 2;", false),
+            ("PRAGMA user_version = 3;", false),
         ] {
             Connection::open(&path)
                 .expect("raw")

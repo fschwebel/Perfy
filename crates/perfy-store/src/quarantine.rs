@@ -4,8 +4,10 @@
 //! blob (item 518); startup and queries continue without it.
 
 use crate::event::{self, Event};
+use perfy_model::frame::GroupId;
+use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// The table a quarantined row came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +63,8 @@ pub struct Quarantined {
 
 /// The rows of `origin` moved to quarantine whose data starts in `[from, to)`, in time order (item 513, BC-3401): a
 /// reader tells the span of such a row, whose data is unknown, from a span that never had any. The table keeps no
-/// group or series, so the caller attributes a row by its own stored rows. At most one row per stored row that
-/// started in the range (a row moves once).
+/// group or series for a process block, nor for a raw row moved before schema v3 (item 529), so the caller attributes
+/// a row by its own stored rows. At most one row per stored row that started in the range (a row moves once).
 pub fn rows_in(
     conn: &Connection,
     origin: Origin,
@@ -101,15 +103,99 @@ pub fn holds_sealed_rows(
     )
 }
 
+/// A raw row (`raw_chunk` or `raw_ticks`) moved to quarantine since schema v3 (item 529), as a reader of one series
+/// sees it: the span of its block, whose samples of the series are unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedBlock {
+    /// Where the row's data starts on the timeline (its block start).
+    pub ts: Timestamp,
+    /// The end of its block at the move (exclusive): a later compaction merges the blocks around it into one.
+    pub end: Timestamp,
+    /// Why it was moved.
+    pub reason: String,
+}
+
+/// The raw rows moved to quarantine since schema v3 (item 529) whose block meets `[from, to)` and held samples of
+/// `series`, of the sample group `group`: the series' chunks and the group's ticks rows, in time order. Their samples
+/// are unknown, where a reader of the series would read the chunk's ticks as samples without a value and the ticks
+/// row's seconds as seconds without a tick. A row moved before v3 keeps no group or series and is not listed: its
+/// readers keep item 513's rule ([`rows_in`], BC-3401). BOUND: one row per stored row moved (a row moves once).
+pub fn raw_blocks_of(
+    conn: &Connection,
+    group: GroupId,
+    series: SeriesId,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Vec<QuarantinedBlock>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    crate::interrupt::check()?;
+    let mut st = conn.prepare(
+        "SELECT ts, block_end, reason FROM quarantine \
+         WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
+         AND ts < ?4 AND block_end > ?3 ORDER BY ts, id",
+    )?;
+    let rows = st.query_map(
+        (
+            i64::from(series.0),
+            i64::from(group.0),
+            from.micros(),
+            to.micros(),
+        ),
+        |r| {
+            Ok(QuarantinedBlock {
+                ts: Timestamp::from_micros(r.get(0)?),
+                end: Timestamp::from_micros(r.get(1)?),
+                reason: r.get(2)?,
+            })
+        },
+    )?;
+    rows.collect()
+}
+
+/// Where the data of a raw row of `origin` (`raw_chunk` or `raw_ticks`) lies, for its quarantine row (item 529): its
+/// sample group, its series (a chunk only) and the end of its block (`relabel::block_end`, read while the row is still
+/// stored). Nothing for the other origins, for a row no longer stored, or for a group out of range.
+pub(crate) fn raw_place(
+    conn: &Connection,
+    origin: Origin,
+    id: i64,
+) -> rusqlite::Result<(Option<i64>, Option<i64>, Option<i64>)> {
+    let sql = match origin {
+        Origin::RawChunk => {
+            "SELECT s.sample_group, c.series, c.block_start FROM raw_chunk c \
+             LEFT JOIN series s ON s.id = c.series WHERE c.id = ?1"
+        }
+        Origin::RawTicks => "SELECT sample_group, NULL, block_start FROM raw_ticks WHERE id = ?1",
+        Origin::Stage | Origin::Rollup | Origin::ProcBlock => return Ok((None, None, None)),
+    };
+    let place: Option<(Option<i64>, Option<i64>, i64)> = conn
+        .query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((group, series, start)) = place else {
+        return Ok((None, None, None));
+    };
+    let end = match group.and_then(|g| u16::try_from(g).ok()) {
+        Some(g) => Some(
+            crate::relabel::block_end(conn, GroupId(g), Timestamp::from_micros(start))?.micros(),
+        ),
+        None => None,
+    };
+    Ok((group, series, end))
+}
+
 /// Moves `row` to the quarantine table and records the event; returns the quarantine id, or `None` if the
 /// row no longer exists (already moved). Only a blob is copied, and only up to its origin's cap
 /// ([`Origin::max_blob`]): a longer blob would be read whole by the copy, which every read of it refuses (item 518,
 /// BC-3327, BC-3425), and a value that is no blob (NULL, or another type in a damaged file) cannot be stored in the
 /// quarantine's `data BLOB NOT NULL`, so the move of such a row failed (BC-3426). The quarantine row keeps an empty
 /// blob in their place, and its reason, which the read's refusal gave, names the cap or the value that is no blob.
+/// A raw row's quarantine row keeps its group, series and block end (item 529, [`raw_blocks_of`]).
 pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<i64>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let table = row.origin.table();
+    let (group, series, end) = raw_place(&tx, row.origin, row.id)?;
     // `typeof` and `octet_length` read the type and the length from the record header, without the value
     // (`capped::capped_blob!`).
     let data = match row.origin.max_blob() {
@@ -122,10 +208,18 @@ pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<
     };
     let copied = tx.execute(
         &format!(
-            "INSERT INTO quarantine (ts, origin, origin_id, reason, data) \
-             SELECT ?1, ?2, id, ?3, {data} FROM {table} WHERE id = ?4"
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+             SELECT ?1, ?2, id, ?3, {data}, ?5, ?6, ?7 FROM {table} WHERE id = ?4"
         ),
-        (row.ts.micros(), table, &row.reason, row.id),
+        (
+            row.ts.micros(),
+            table,
+            &row.reason,
+            row.id,
+            group,
+            series,
+            end,
+        ),
     )?;
     if copied == 0 {
         return Ok(None);
@@ -299,6 +393,124 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+            )
+        );
+    }
+
+    /// Item 529: a raw chunk moved to quarantine keeps its group, series and block end, and is listed among the
+    /// quarantined blocks of its series only, while its block meets the range read; its end stays that of its 4 h block
+    /// once a compaction merged the day's blocks around it (the store's next block then starts the next day). A ticks
+    /// row moved to quarantine is listed for every series of its group, never for another group's.
+    #[test]
+    fn a_quarantined_raw_row_keeps_its_group_series_and_block_end() {
+        const G1: GroupId = GroupId(1);
+        const G3: GroupId = GroupId(3);
+        let dir = TestDir::new("quarantine-raw-place");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let (s, sibling, s3) = (series[&G1][0], series[&G1][1], series[&G3][0]);
+        // A tick a minute in the four 4 h blocks of the first 16 h, in both groups, and one the next day, which seals
+        // them.
+        let ticks = (0..16 * 60)
+            .map(|i| BASE + i * 60 * SECOND)
+            .chain([BASE + DAY]);
+        for t in ticks {
+            for (g, ids) in [(G1, &series[&G1]), (G3, &series[&G3])] {
+                let samples: Vec<_> = ids
+                    .iter()
+                    .map(|id| (*id, Some(1.0), SampleFlags::NONE))
+                    .collect();
+                w.accept(&frame(g, t, &samples)).expect("accept");
+            }
+        }
+        w.stage().expect("stage");
+        let row_id = |sql: &str, key: i64, start: i64| -> i64 {
+            w.connection()
+                .query_row(sql, (key, start), |r| r.get(0))
+                .expect("row")
+        };
+        let chunk = row_id(
+            "SELECT id FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+            i64::from(s.0),
+            BASE + 4 * HOUR,
+        );
+        let ticks_row = row_id(
+            "SELECT id FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+            i64::from(G3.0),
+            BASE + 4 * HOUR,
+        );
+        let corrupt = |origin, id| CorruptRow {
+            origin,
+            id,
+            ts: ts(BASE + 4 * HOUR),
+            reason: "spoiled".to_owned(),
+        };
+        let moved = w
+            .quarantine(&[
+                corrupt(Origin::RawChunk, chunk),
+                corrupt(Origin::RawTicks, ticks_row),
+            ])
+            .expect("quarantine");
+        // Per quarantine row: its origin, group, series and block end.
+        type Place = (String, Option<i64>, Option<i64>, Option<i64>);
+        let place: Vec<Place> = w
+            .connection()
+            .prepare("SELECT origin, sample_group, series, block_end FROM quarantine ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let blocks = |w: &crate::writer::Writer, g: GroupId, id: SeriesId, from: i64, to: i64| {
+            raw_blocks_of(w.connection(), g, id, ts(from), ts(to))
+                .expect("blocks")
+                .iter()
+                .map(|b| (b.ts.micros(), b.end.micros()))
+                .collect::<Vec<_>>()
+        };
+        let four_h = vec![(BASE + 4 * HOUR, BASE + 8 * HOUR)];
+        let before = (
+            blocks(&w, G1, s, BASE, BASE + DAY),
+            blocks(&w, G1, sibling, BASE, BASE + DAY),
+            blocks(&w, G1, s, BASE + 8 * HOUR, BASE + DAY),
+            blocks(&w, G1, s, BASE + 8 * HOUR - SECOND, BASE + 8 * HOUR),
+            blocks(&w, G3, s3, BASE, BASE + DAY),
+            blocks(&w, G3, series[&G3][2], BASE, BASE + DAY),
+        );
+        let compacted = crate::compact::compact_days(w.connection(), ts(BASE + DAY), ts(BASE))
+            .expect("compaction")
+            .group_days;
+        let merged_end = crate::relabel::block_end(w.connection(), G1, ts(BASE + 4 * HOUR))
+            .expect("block end")
+            .micros();
+        assert_eq!(
+            (
+                moved,
+                place,
+                before,
+                (compacted, merged_end),
+                blocks(&w, G1, s, BASE, BASE + DAY)
+            ),
+            (
+                2,
+                vec![
+                    (
+                        "raw_chunk".to_owned(),
+                        Some(1),
+                        Some(i64::from(s.0)),
+                        Some(BASE + 8 * HOUR)
+                    ),
+                    ("raw_ticks".to_owned(), Some(3), None, Some(BASE + 8 * HOUR)),
+                ],
+                (
+                    four_h.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    four_h.clone(),
+                    four_h.clone(),
+                    four_h.clone()
+                ),
+                (1, BASE + DAY),
+                four_h
             )
         );
     }

@@ -113,7 +113,7 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
 | `event` | timestamp, kind, entity, data: status transitions, TimeStep, gaps, change events, quarantine, disk full |
 | `inventory_snapshot` | id, timestamp, snapshot blob: inventory snapshots ([sensors.md](sensors.md) §12), stored only when their facts change (M2b.10) |
 | `job_state` | job name, done-until timestamp (also each group's sealed-until mark, `seal/<group id>`) |
-| `quarantine` | rows moved aside because they failed to decode: timestamp, origin table and row id, reason, blob (M1a.20) |
+| `quarantine` | rows moved aside because they failed to decode: timestamp, origin table and row id, reason, blob (M1a.20); since schema v3 (item 529), for a row of `raw_chunk` or `raw_ticks`, its sample group, its series (a chunk) and its block's end at the move, NULL in the rows of the other origins and in those moved before v3 |
 | analytics tables | per-second records, episodes, sessions, label rollups ([analytics.md](analytics.md) §11, M6b); annotations and marks with the caller SID (M7b) |
 | `episode` | M6b: resource kind, entity key (text), start, end, sustained, tags, confidence, workload, classifier version, top images blob; committed with the next stage row |
 | `workload_session` | M6b: workload, start, end, seconds, classifier version, summary blob; committed with the next stage row |
@@ -128,9 +128,21 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   compaction and the relabel touch chunk, rollup and label rows only), so the collector keeps its `Catalog` reply
   while the revision does not advance ([ipc.md](ipc.md) §6.5). Code that ever changes or deletes those rows
   advances the revision after its commit.
-- `user_version` is 0 for v0, 1 after the freeze and 2 since the `system_event` table (G-01, item 409): the first
+- `user_version` is 0 for v0, 1 after the freeze, 2 since the `system_event` table (G-01, item 409): the first
   schema step after the freeze, which a host runs at its start ([../dev/storage-format.md](../dev/storage-format.md)
-  §11); a store of v1 keeps every row.
+  §11); a store of v1 keeps every row. It is 3 since the quarantine keeps a raw row's place (item 529): the step from
+  v2 to v3 adds the `quarantine` columns `sample_group`, `series` and `block_end` (`db::V3_COLUMNS`, the same
+  statements as in a new database, so that SQLite writes the same table text), in one transaction with
+  `user_version` 3; ALTER TABLE ADD COLUMN writes no row, and the rows moved before keep NULL there. The move
+  (`quarantine::move_row`) fills them from the row it moves, in the transaction of the move: the group of the ticks
+  row or of the chunk's series, the chunk's series, and `relabel::block_end` of the row's block (the next block's
+  start, the end of its UTC day or the group's sealed-until mark), read while the row is still stored, since a later
+  compaction merges the blocks around it into one day block. `quarantine::raw_blocks_of` lists the quarantined raw
+  rows of a series (its chunks and its group's ticks rows) whose block meets a range, for the readers that take them
+  as blocks that do not decode ([advisor.md](advisor.md) §12.5a); a row moved before v3 is not among them, and
+  `quarantine::rows_in` still lists every row by its start (item 513's rule). Tests: `migrate_tests.rs`
+  `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
+  `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`.
 - Golden: `crates/perfy-store/tests/golden/schema-v0.sql` holds the schema objects `check` compares (test
   `the_schema_matches_its_golden`). M1b.20 added the `proc_*` tables, their indexes and the `proc_block` origin
   of `quarantine`; a database created before refuses to open with `SchemaMismatch` (schema v0 is not frozen; no
@@ -713,7 +725,13 @@ Resolution = max(sensor LSB, analysis step):
   `StoreView::label_rollups`), and the readers keep the part of it that comes from sealed rows (§11, item 507). A
   rollup reads only the label series it counts (state, workload, confidence, tags, version and the roles; not the
   scores, the reason, the headroom or the reference clock), so a row of another label series that does not decode
-  no longer keeps a day's rollups from being written again by the relabel. Tested: L2 buckets are the sums of their
+  no longer keeps a day's rollups from being written again by the relabel. The daily job's rollups of a day leave out
+  the seconds of a block whose samples of an input are unknown (item 529, BC-977, `label_rollup::write_day`): a block
+  of an input that does not decode (the job moves it to quarantine after its steps) and an input's raw row already
+  in quarantine (an upgrade's blob rewrite); before, those seconds were written as seconds without that input (a
+  `label.tags` block: seconds without a tag). Such a day's rollups are written once and kept; the relabel never
+  writes them again (`write_day_if_whole`). The rollups computed on the fly for the current day still count such
+  seconds without the input and report the row (`LabelRead::corrupt`). Tested: L2 buckets are the sums of their
   L1 buckets, the blob round-trips and survives 10^5 arbitrary inputs, the stored rollup equals the live one, the
   overlaps equal a per-second count, the version 1 golden decodes without overlaps, and the rollups equal those of
   the implementation before item 507 on random records and random stores (`label_rollup_reference.rs`).
@@ -1449,7 +1467,8 @@ Resolution = max(sensor LSB, analysis step):
 - Corrupt rows (M1a.20): at startup, a stage row that fails to decode, or names a series or group the catalogue
   does not have, or does not follow the open block, is moved to the `quarantine` table (one transaction with a
   `Quarantine` event, kind 3) and replay continues. The raw reader skips a sealed ticks or chunk row that fails to
-  decode (that block reads as a gap for the series) and reports it; `Writer::quarantine` moves such rows aside. A
+  decode (that block reads as a gap for the series) and reports it; `Writer::quarantine` moves such rows aside, a raw
+  row with its group, series and block end (schema v3, §4), so that its readers still take its block as unknown. A
   row whose blob is longer than its kind's cap (§7, "Blob size caps") goes the same way without being read, and its
   quarantine row keeps an empty blob; so does a row whose value is no blob (NULL, or a value of another type in a
   damaged file), which the quarantine's `data BLOB NOT NULL` would refuse.

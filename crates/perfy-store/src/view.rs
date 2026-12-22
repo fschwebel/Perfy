@@ -604,6 +604,20 @@ impl StoreView {
         Ok(crate::quarantine::rows_in(&self.conn, origin, from, to)?)
     }
 
+    /// The raw rows moved to quarantine whose block meets `[from, to)` and held samples of `series` of `group`
+    /// ([`crate::quarantine::raw_blocks_of`], item 529).
+    pub fn quarantined_blocks(
+        &self,
+        group: perfy_model::frame::GroupId,
+        series: SeriesId,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<crate::quarantine::QuarantinedBlock>, ViewError> {
+        Ok(crate::quarantine::raw_blocks_of(
+            &self.conn, group, series, from, to,
+        )?)
+    }
+
     /// The stored process rows over `[from, to)` ([`proc_query::read_procs`]).
     pub fn read_procs(&self, from: Timestamp, to: Timestamp) -> Result<ProcRead, ViewError> {
         let block = self.block()?;
