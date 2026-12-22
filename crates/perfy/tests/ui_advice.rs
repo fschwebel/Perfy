@@ -1395,12 +1395,11 @@ fn the_fixture_telemetry_items_are_in_plain_language() {
 /// as a total and the list says how many are not listed; without a note it reads as before. In both themes.
 #[test]
 fn a_capped_change_list_says_how_many_events_it_leaves_out_in_both_themes() {
-    // The note as the collector writes it (`advice_wire::capped_events_note`).
-    let note = "1234 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
-                and device changes first, then the newest runs, notes and other changes)";
+    // The note as the collector writes it (item 577, BC-3526).
+    let note = perfy_wire::advice::capped_events_note(1234);
     for look in [DARK, LIGHT] {
         let mut advice = docs::advice();
-        advice.inputs.push(Line(note.to_owned()));
+        advice.inputs.push(Line(note.clone()));
         let rows = advice.events.len();
         let mut h = reply_harness(advice, look);
         let n = profile(look).number(1234.0, 0);
@@ -1854,17 +1853,16 @@ fn the_page_says_the_advice_is_being_prepared_then_shows_it_with_its_age() {
 #[test]
 fn a_running_relabel_is_said_at_the_top_of_advice_in_both_themes() {
     use perfy::ui::pages::advice::RELABEL_NOTICE;
-    // A copy of the words `perfy-collector` `relabel_tests` pins (BC-1091).
-    let running = "labels: 70 % of the labelled seconds of the last 30 days follow the current rules (version 6); \
-                   Perfy relabels the others from the stored measurements, newest first";
-    let finished = "labels: 100 % of the labelled seconds of the last 30 days follow the current rules (version 6)";
+    // The line as the collector writes it (BC-1091; item 577, BC-3526).
+    let running = perfy_wire::advice::relabel_share_line(70.0, 30, 6, true);
+    let finished = perfy_wire::advice::relabel_share_line(100.0, 30, 6, false);
     for look in [DARK, LIGHT] {
         let with_line = |line: &str| {
             let mut advice = docs::advice();
             advice.inputs.push(Line(line.to_owned()));
             reply_harness(advice, look)
         };
-        let h = with_line(running);
+        let h = with_line(&running);
         assert_eq!(
             value_of(&h, RELABEL_NOTICE),
             "Perfy is updating older data to the current rules: 70\u{a0}% done; advice may change when it ends"
@@ -1873,7 +1871,7 @@ fn a_running_relabel_is_said_at_the_top_of_advice_in_both_themes() {
             h.get_by_label(RELABEL_NOTICE).rect().bottom() < top(&h, "D1 state"),
             "above the list"
         );
-        assert!(!has_value(&with_line(finished), RELABEL_NOTICE));
+        assert!(!has_value(&with_line(&finished), RELABEL_NOTICE));
         assert!(!has_value(&advice_harness(look), RELABEL_NOTICE));
     }
 }

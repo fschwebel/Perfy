@@ -125,15 +125,81 @@ pub fn refused_events_note(rows: u64, newest: Option<&str>) -> String {
 /// a number that does not fit. Only the start of the line is read, so a note cut with the line's ellipsis still
 /// counts.
 pub fn refused_events_in_note(line: &str) -> u64 {
+    count_before(line, REFUSED_EVENTS_AFTER_COUNT)
+}
+
+/// The number that starts `line` when `words` follow it; 0 when they do not, without a number, and for a number
+/// that does not fit.
+fn count_before(line: &str, words: &str) -> u64 {
     let digits = line
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(line.len());
     let (count, rest) = line.split_at(digits);
-    if rest.starts_with(REFUSED_EVENTS_AFTER_COUNT) {
+    if rest.starts_with(words) {
         count.parse::<u64>().unwrap_or(0)
     } else {
         0
     }
+}
+
+/// What follows the number in the note of the events that the cap of a change list left out (H3-07, BC-1055): "12
+/// more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: ...)". The collector writes
+/// the note with [`capped_events_note`] (among the Advice reply's inputs and the Timeline reply's notes) and the
+/// window reads the count back with [`capped_events_in_note`]; one definition keeps the two from drifting apart
+/// (item 577, BC-3526).
+const CAPPED_EVENTS_AFTER_COUNT: &str =
+    " more change(s), note(s) and run mark(s) of the range are not listed";
+
+/// The note of `left_out` events that the cap of [`MAX_EVENTS`] left out of a change list (H3-07).
+pub fn capped_events_note(left_out: u64) -> String {
+    format!(
+        "{left_out}{CAPPED_EVENTS_AFTER_COUNT} (at most {MAX_EVENTS} are: setting and device changes first, then \
+         the newest runs, notes and other changes)"
+    )
+}
+
+/// The number of events that `line` says the cap left out ([`capped_events_note`]); 0 for any other line, and for a
+/// number that does not fit. Only the start of the line is read, so a note cut with the line's ellipsis still counts.
+pub fn capped_events_in_note(line: &str) -> u64 {
+    count_before(line, CAPPED_EVENTS_AFTER_COUNT)
+}
+
+/// The start of the Advice reply's Inputs line on the labels (LD-05, analytics.md section 11.3), before its share.
+const RELABEL_SHARE_START: &str = "labels: ";
+
+/// What follows the share in that line: "labels: 70 % of the labelled seconds of the last 30 days follow the current
+/// rules (version 6)".
+const RELABEL_SHARE_WORDS: &str = " % of the labelled seconds of the last ";
+
+/// The clause of that line while the relabel runs (seconds of an older version remain).
+const RELABEL_RUNNING: &str =
+    "; Perfy relabels the others from the stored measurements, newest first";
+
+/// The start of the labels line: `share` percent (already rounded down by the caller) of the labelled seconds of
+/// the last `days` days follow the rules of `version`, and, when `running`, the relabel's clause. The collector
+/// writes it (`relabel::inputs_text`, which adds the line's indent and its other clauses) and the window reads the
+/// share back with [`relabel_share_in_line`]; one definition keeps the two from drifting apart (item 577,
+/// BC-3526).
+pub fn relabel_share_line(share: f64, days: i64, version: u32, running: bool) -> String {
+    let mut line = format!(
+        "{RELABEL_SHARE_START}{share:.0}{RELABEL_SHARE_WORDS}{days} days follow the current rules (version \
+         {version})"
+    );
+    if running {
+        line.push_str(RELABEL_RUNNING);
+    }
+    line
+}
+
+/// The share in percent that a labels line ([`relabel_share_line`], leading blanks allowed) gives while it says the
+/// relabel runs; `None` for any other line, a finished relabel and a share over 100 or that does not fit.
+pub fn relabel_share_in_line(line: &str) -> Option<u8> {
+    let rest = line.trim_start().strip_prefix(RELABEL_SHARE_START)?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    let (share, words) = rest.split_at(digits);
+    (words.starts_with(RELABEL_SHARE_WORDS) && words.contains(RELABEL_RUNNING))
+        .then(|| share.parse::<u8>().ok().filter(|p| *p <= 100))
+        .flatten()
 }
 
 wire_enum! {
@@ -633,6 +699,72 @@ mod tests {
             "99999999999999999999999 event row(s) of the range could not be read: they are not listed",
         ] {
             assert_eq!(read(other), 0, "{other:?}");
+        }
+    }
+
+    /// Item 577 (BC-3526): the cap's note of a change list is read back to its count, whole or cut with the line's
+    /// ellipsis; the other notes of the events, a line without a number and a count that does not fit count none.
+    #[test]
+    fn the_capped_events_note_is_read_back_to_its_count() {
+        assert_eq!(
+            capped_events_note(44),
+            "44 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting and \
+             device changes first, then the newest runs, notes and other changes)"
+        );
+        let read = |line: &str| capped_events_in_note(line);
+        assert_eq!(read(&capped_events_note(1234)), 1234);
+        assert_eq!(read(&capped_events_note(u64::MAX)), u64::MAX);
+        assert_eq!(
+            read(&Line::cut(&format!("{}{}", capped_events_note(3), "é".repeat(600))).0),
+            3
+        );
+        for other in [
+            "",
+            "more change(s), note(s) and run mark(s) of the range are not listed",
+            " 5 more change(s), note(s) and run mark(s) of the range are not listed",
+            "5 more events are not listed",
+            "99999999999999999999999 more change(s), note(s) and run mark(s) of the range are not listed",
+            refused_events_note(2, None).as_str(),
+        ] {
+            assert_eq!(read(other), 0, "{other:?}");
+        }
+        assert_eq!(refused_events_in_note(&capped_events_note(7)), 0);
+    }
+
+    /// Item 577 (BC-3526): the labels line gives its share back while it says the relabel runs, with the indent and
+    /// the later clauses the collector adds; a finished relabel, another line and an absurd share give none.
+    #[test]
+    fn the_relabel_share_is_read_back_while_the_relabel_runs() {
+        assert_eq!(
+            relabel_share_line(70.0, 30, 6, true),
+            "labels: 70 % of the labelled seconds of the last 30 days follow the current rules (version 6); Perfy \
+             relabels the others from the stored measurements, newest first"
+        );
+        assert_eq!(
+            relabel_share_line(100.0, 30, 6, false),
+            "labels: 100 % of the labelled seconds of the last 30 days follow the current rules (version 6)"
+        );
+        let read = |line: &str| relabel_share_in_line(line);
+        assert_eq!(read(&relabel_share_line(70.0, 30, 6, true)), Some(70));
+        assert_eq!(read(&relabel_share_line(0.0, 7, 1, true)), Some(0));
+        assert_eq!(
+            read(&format!(
+                "  {}; 2 block(s) of them are skipped until the service restarts\n",
+                relabel_share_line(100.0, 30, 6, true)
+            )),
+            Some(100)
+        );
+        assert_eq!(read(&relabel_share_line(98.0, 30, 6, false)), None);
+        for absurd in [170.0, 99_999_999_999.0] {
+            assert_eq!(read(&relabel_share_line(absurd, 30, 6, true)), None);
+        }
+        for other in [
+            "",
+            "labels over the last 30 days: 75600 labelled active seconds on 6 days, 20 sessions, 9 episodes",
+            "labels: % of the labelled seconds of the last 30 days; Perfy relabels the others from the stored \
+             measurements, newest first",
+        ] {
+            assert_eq!(read(other), None, "{other:?}");
         }
     }
 

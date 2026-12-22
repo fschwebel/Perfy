@@ -217,7 +217,13 @@ fn tag_names(
     let Ok(Reply::Timeline(reply)) = ask(Request::Timeline(request)) else {
         return None;
     };
-    if reply.runs_left_out > 0 || reply.notes.iter().any(|n| n.as_str().contains("merged")) {
+    // The note of merged runs in the words the collector writes (item 577, BC-3526).
+    if reply.runs_left_out > 0
+        || reply
+            .notes
+            .iter()
+            .any(|n| perfy_wire::timeline::is_merged_runs_note(n.as_str()))
+    {
         return None;
     }
     let mut out = BTreeMap::new();
@@ -1069,6 +1075,32 @@ mod tests {
         let small = Tags::from_bits(1 << 16 | 1 << 8).bits();
         let rows = export_rows(&mut tags_service(small, &[], false));
         assert!(rows[0].ends_with(",bg_spinner+power"), "{rows:?}");
+    }
+
+    /// Item 577 (BC-3526): a per-second Timeline whose runs the service merged over its cap (its note, as the
+    /// collector writes it) does not give exact names: the export keeps the `f32` decoding and its "?".
+    #[test]
+    fn the_tags_of_merged_runs_are_not_taken_as_exact() {
+        use perfy_analyze::label::{Tag, Tags};
+        let mut tags = Tags::EMPTY;
+        for t in [Tag::BgSpinner, Tag::Offload, Tag::VramTaken] {
+            tags.insert(t);
+        }
+        let mut service = tags_service(tags.bits(), &["bg_spinner", "offload", "vram_taken"], true);
+        let mut merged = move |r: Request| match service(r) {
+            Ok(Reply::Timeline(mut t)) => {
+                t.notes.push(perfy_wire::advice::Line::cut(
+                    &perfy_wire::timeline::merged_runs_note(6000, "2 s", 3050),
+                ));
+                Ok(Reply::Timeline(t))
+            }
+            other => other,
+        };
+        let rows = export_rows(&mut merged);
+        assert!(
+            rows.len() == 1 && rows[0].ends_with(",offload+vram_taken+?"),
+            "{rows:?}"
+        );
     }
 
     /// One stored series of a [`store_service`]: its metric, entity, source and unit, and its samples by second since

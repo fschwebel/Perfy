@@ -224,18 +224,13 @@ pub(crate) fn events(
     notes.extend(super::sessions_wire::refused_events_notes(&read));
     let (lines, left_out) = select_events(&read.events);
     if left_out > 0 {
-        notes.push(capped_events_note(left_out));
+        // H3-07: the note of the changes, notes and runs the cap left out, in the words the window reads back
+        // (item 577, BC-3526).
+        notes.push(wa::capped_events_note(
+            u64::try_from(left_out).unwrap_or(u64::MAX),
+        ));
     }
     Ok((lines, notes))
-}
-
-/// H3-07: the note of the changes, notes and runs the cap left out.
-pub(crate) fn capped_events_note(left_out: usize) -> String {
-    format!(
-        "{left_out} more change(s), note(s) and run mark(s) of the range are not listed (at most {} are: setting \
-         and device changes first, then the newest runs, notes and other changes)",
-        wa::MAX_EVENTS
-    )
 }
 
 /// The `perfy run` results (stop marks with their result, the run lines) kept ahead of the annotations under the
@@ -696,6 +691,15 @@ mod tests {
                      setting and device changes first, then the newest runs, notes and other changes)",
                     wa::MAX_EVENTS
                 ))),
+            "{notes:?}"
+        );
+        // Item 577 (BC-3526): the window reads the number back from the note's words.
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| wa::capped_events_in_note(n))
+                .sum::<u64>(),
+            46,
             "{notes:?}"
         );
         assert_eq!(

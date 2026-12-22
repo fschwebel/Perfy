@@ -1608,6 +1608,30 @@ fn the_inputs_line_takes_counts_at_the_limit() {
     );
 }
 
+/// Item 577 (BC-3526): the window reads the relabel's share back from the Inputs line this writes, with the clauses
+/// of skipped blocks and kept seconds after it; a line without seconds of an older version to relabel gives none.
+#[test]
+fn the_window_reads_the_share_of_the_inputs_line_while_the_relabel_runs() {
+    let counts = |current, older, kept| perfy_store::relabel::VersionCounts {
+        current,
+        older,
+        kept,
+    };
+    let share = |c, skipped| {
+        let line = inputs_text(&c, 30, NOW, skipped).unwrap_or_default();
+        perfy_wire::advice::relabel_share_in_line(&line)
+    };
+    assert_eq!(
+        [
+            share(counts(7, 2, 1), 0),
+            share(counts(7, 2, 1), 3),
+            share(counts(0, 5, 0), 0),
+            share(counts(9, 0, 1), 0),
+        ],
+        [Some(70), Some(70), Some(0), None]
+    );
+}
+
 /// N3R-F17 (the reviewer's probe): two runs of the F10d trace in the 00:00 block, one hour apart, and an episode and a
 /// session of version 4 that start in the gap between them. The runs of relabelled seconds end at the gap, so
 /// relabelling the block keeps the rows of the gap.

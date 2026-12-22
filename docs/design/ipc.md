@@ -309,7 +309,7 @@ requests. Layouts in §6.4.
 host's `query timeline` and `query explain` (`crate::timeline`): at most 4096 runs in time order without overlap,
 each within the reply's range (`seconds` from 1 to the run's length; state, limiter, other resources on, workload,
 mean confidence 0-1, reason and tags; over 4096, neighbouring runs are merged under the main label of each bin of
-2^k seconds or minutes so that the whole range stays covered, with a note, H3-01), the newest 256 episodes and 256
+2^k seconds or minutes so that the whole range stays covered, with a note, `perfy_wire::timeline::merged_runs_note`, H3-01), the newest 256 episodes and 256
 sessions with the counts of those left out, 256 events (as `AdviceReply`) and 8 notes (with a workload filter, one
 names the time of the other workloads and idle time left out, H3-02; per second, one names the first span of labels
 left out because their stored block of a series of the runs' fields does not decode, item 514, and per minute one

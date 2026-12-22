@@ -37,6 +37,27 @@ pub const MAX_EXPLAIN_LINES: usize = 512;
 /// The highest workload code (analytics.md §4: 1 VR, 2 GAME, 3 BUILD, 4 AI, 5 VM, 6 MEDIA, 7 OTHER, 8 RENDER).
 pub const MAX_WORKLOAD: u8 = 8;
 
+/// The words of the note of a Timeline reply whose runs were merged over [`MAX_RUNS`] (H3-01, BC-1056): "6000 runs in
+/// the range, more than 4096: neighbouring runs are shown merged under the main label of each 2 s (3050 shown);
+/// choose a shorter range to see every change". The collector writes the note with [`merged_runs_note`] and
+/// `perfy export` finds it with [`is_merged_runs_note`] (a merged run's tags are not those of each of its seconds);
+/// one definition keeps the two from drifting apart (item 577, BC-3526).
+const MERGED_RUNS_WORDS: &str =
+    ": neighbouring runs are shown merged under the main label of each ";
+
+/// The note of `total` runs merged into `shown` runs of `width` each (a span in words, such as "2 s").
+pub fn merged_runs_note(total: usize, width: &str, shown: usize) -> String {
+    format!(
+        "{total} runs in the range, more than {MAX_RUNS}{MERGED_RUNS_WORDS}{width} ({shown} shown); choose a \
+         shorter range to see every change"
+    )
+}
+
+/// Whether `line` is the note of merged runs ([`merged_runs_note`]), whole or cut with the line's ellipsis.
+pub fn is_merged_runs_note(line: &str) -> bool {
+    line.contains(MERGED_RUNS_WORDS)
+}
+
 /// A name of 1 to [`MAX_NAME`] bytes (a resource such as `GPU 1002:7550`, a reason, a tag).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Name(String);
@@ -535,6 +556,30 @@ impl Wire for ExplainReply {
 mod tests {
     use super::*;
     use crate::codec::{from_bytes, to_bytes};
+
+    /// Item 577 (BC-3526): the note of merged runs is found whole or cut with the line's ellipsis; the other notes of
+    /// the reply are not.
+    #[test]
+    fn the_merged_runs_note_is_found_among_the_notes() {
+        let note = merged_runs_note(6000, "2 s", 3050);
+        assert_eq!(
+            note,
+            "6000 runs in the range, more than 4096: neighbouring runs are shown merged under the main label of each \
+             2 s (3050 shown); choose a shorter range to see every change"
+        );
+        assert!(is_merged_runs_note(&note));
+        assert!(is_merged_runs_note(
+            &Line::cut(&merged_runs_note(6000, &"é".repeat(600), 3050)).0
+        ));
+        for other in [
+            "",
+            "3 episode row(s) could not be read",
+            "the runs of the range are merged",
+            crate::advice::capped_events_note(12).as_str(),
+        ] {
+            assert!(!is_merged_runs_note(other), "{other:?}");
+        }
+    }
 
     fn t(s: i64) -> Timestamp {
         Timestamp::from_secs(1_790_000_000 + s)

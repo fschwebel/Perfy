@@ -823,13 +823,11 @@ pub(crate) fn inputs_text(
     }
     let total = counts.current as f64 + counts.older as f64 + counts.kept as f64;
     let pct = (counts.current as f64 / total * 100.0).floor();
+    // The share's words and the relabel's clause are the ones the window reads back (item 577, BC-3526).
     let mut line = format!(
-        "  labels: {pct:.0} % of the labelled seconds of the last {days} days follow the current rules (version \
-         {version})"
+        "  {}",
+        perfy_wire::advice::relabel_share_line(pct, days, version, counts.older > 0)
     );
-    if counts.older > 0 {
-        line.push_str("; Perfy relabels the others from the stored measurements, newest first");
-    }
     if skipped > 0 {
         line.push_str(&format!(
             "; {skipped} block(s) of them are skipped until the service restarts (their relabel kept failing; the \

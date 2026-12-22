@@ -206,27 +206,15 @@ pub fn split_minor<T>(
     })
 }
 
-/// What follows the number in the note the service sends when its cap leaves events out of the change list
-/// (H3-07, BC-1055): among the inputs of the Advice reply and the notes of the Timeline reply, "12 more change(s),
-/// note(s) and run mark(s) of the range are not listed (at most 256 are: ...)".
-const EVENTS_LEFT_OUT_NOTE: &str =
-    " more change(s), note(s) and run mark(s) of the range are not listed";
-
 /// The number of events the service's cap left out of a change list, read from its note among `lines` (the Advice
-/// reply's inputs, the Timeline reply's notes); 0 without such a note. The wire carries no count field before its
-/// next version (BC-1091), so the number comes from the note's text; the collector's test pins that text.
+/// reply's inputs, the Timeline reply's notes: "12 more change(s), note(s) and run mark(s) of the range are not
+/// listed (at most 256 are: ...)"); 0 without such a note (H3-07, BC-1055). The wire carries no count field before
+/// its next version (BC-1091), so the number comes from the note's text: `perfy_wire::advice::capped_events_note`,
+/// which the collector writes and this reads back (item 577, BC-3526).
 pub fn events_left_out<'a>(lines: impl IntoIterator<Item = &'a str>) -> u64 {
     lines
         .into_iter()
-        .filter_map(|line| {
-            let digits = line.find(|c: char| !c.is_ascii_digit())?;
-            let (count, rest) = line.split_at(digits);
-            if rest.starts_with(EVENTS_LEFT_OUT_NOTE) {
-                count.parse::<u64>().ok()
-            } else {
-                None
-            }
-        })
+        .map(perfy_wire::advice::capped_events_in_note)
         .fold(0, u64::saturating_add)
 }
 
@@ -281,27 +269,16 @@ pub fn events_not_read_text(
     })
 }
 
-/// The words of the Advice reply's Inputs line on the labels after its share (`perfy-collector`
-/// `relabel::inputs_text`): "  labels: 70 % of the labelled seconds of the last 30 days follow the current rules
-/// (version 6); Perfy relabels the others from the stored measurements, newest first".
-const RELABEL_SHARE_WORDS: &str = " % of the labelled seconds of the last ";
-
-/// The words of that line while the relabel runs (seconds of an older version remain).
-const RELABEL_RUNNING_WORDS: &str = "; Perfy relabels the others from the stored measurements";
-
 /// The share in percent of the labelled seconds that follow the current rules while the service relabels the others
-/// (LD-05), read from the labels line among `lines` (the Advice reply's inputs); `None` when no line says the relabel
-/// runs. The wire carries no field for it (BC-1091): the number comes from the line's text, which the collector's
-/// tests pin (`relabel_tests`) and the window's tests copy; a reworded line turns the notice off, never on.
+/// (LD-05), read from the labels line among `lines` (the Advice reply's inputs: "  labels: 70 % of the labelled
+/// seconds of the last 30 days follow the current rules (version 6); Perfy relabels the others from the stored
+/// measurements, newest first"); `None` when no line says the relabel runs. The wire carries no field for it
+/// (BC-1091): the number comes from the line's text, `perfy_wire::advice::relabel_share_line`, which the collector
+/// writes and this reads back (item 577, BC-3526).
 pub fn relabel_progress<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<u8> {
-    lines.into_iter().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("labels: ")?;
-        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-        let (share, words) = rest.split_at(digits);
-        (words.starts_with(RELABEL_SHARE_WORDS) && words.contains(RELABEL_RUNNING_WORDS))
-            .then(|| share.parse::<u8>().ok().filter(|p| *p <= 100))
-            .flatten()
-    })
+    lines
+        .into_iter()
+        .find_map(perfy_wire::advice::relabel_share_in_line)
 }
 
 /// The notice at the top of Advice while the relabel runs (LD-05): "Perfy is updating older data to the current
@@ -1716,32 +1693,34 @@ mod tests {
     /// other lines say; a number that does not start a line, a note without a number and a hostile count are not
     /// read as one.
     /// LD-05 (BC-1091): the relabel's progress comes from the service's labels line only while it says the relabel
-    /// runs (a copy of the words `relabel_tests` pins); a finished relabel, a line of kept older labels, another
-    /// line or an absurd share give none.
+    /// runs (the line as the collector writes it, `perfy_wire::advice::relabel_share_line`; item 577, BC-3526); a
+    /// finished relabel, a line of kept older labels, another line or an absurd share give none.
     #[test]
     fn the_relabel_progress_comes_from_the_labels_line_while_it_runs() {
-        let running = "labels: 70 % of the labelled seconds of the last 30 days follow the current rules (version \
-                       6); Perfy relabels the others from the stored measurements, newest first";
+        let running = perfy_wire::advice::relabel_share_line(70.0, 30, 6, true);
+        let running = running.as_str();
         let other = "labels over the last 30 days: 75600 labelled active seconds on 6 days, 20 sessions, 9 episodes";
         assert_eq!(relabel_progress([other, running]), Some(70));
         assert_eq!(
             relabel_progress([format!("  {running}\n").as_str()]),
             Some(70)
         );
-        let kept = "labels: 98 % of the labelled seconds of the last 30 days follow the current rules (version 6); \
-                    1800 s keep the labels of an older version (their measurements are gone or unreadable)";
+        let kept = format!(
+            "{}; 1800 s keep the labels of an older version (their measurements are gone or unreadable)",
+            perfy_wire::advice::relabel_share_line(98.0, 30, 6, false)
+        );
+        let kept = kept.as_str();
         assert_eq!(relabel_progress([other, kept]), None);
         assert_eq!(relabel_progress([other]), None);
         assert_eq!(relabel_progress(std::iter::empty()), None);
         for hostile in [
-            "labels: 170 % of the labelled seconds of the last 30 days follow the current rules (version 6); Perfy \
-             relabels the others from the stored measurements, newest first",
+            perfy_wire::advice::relabel_share_line(170.0, 30, 6, true),
+            perfy_wire::advice::relabel_share_line(99_999_999_999.0, 30, 6, true),
             "labels: % of the labelled seconds of the last 30 days; Perfy relabels the others from the stored \
-             measurements",
-            "labels: 99999999999 % of the labelled seconds of the last 30 days; Perfy relabels the others from the \
-             stored measurements",
+             measurements, newest first"
+                .to_owned(),
         ] {
-            assert_eq!(relabel_progress([hostile]), None, "{hostile}");
+            assert_eq!(relabel_progress([hostile.as_str()]), None, "{hostile}");
         }
         assert_eq!(
             relabel_notice(70),
@@ -1785,9 +1764,9 @@ mod tests {
 
     #[test]
     fn the_events_left_out_come_from_the_services_note() {
-        // The note as `advice_wire::capped_events_note` writes it (its test pins this text).
-        let note = "44 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: \
-                    setting and device changes first, then the newest runs, notes and other changes)";
+        // The note as the collector writes it (item 577, BC-3526).
+        let note = perfy_wire::advice::capped_events_note(44);
+        let note = note.as_str();
         let other = "212 inventory change events since 2026-09-14T12:00:00Z";
         assert_eq!(events_left_out([other, note]), 44);
         assert_eq!(events_left_out([other]), 0);

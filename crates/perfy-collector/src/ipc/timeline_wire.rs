@@ -539,11 +539,11 @@ fn reply(
     let runs_total = runs.len();
     let (mut runs, width) = coalesce(runs, (from, to), unit, MAX_RUNS);
     if let Some(width) = width {
-        notes.push(format!(
-            "{runs_total} runs in the range, more than {MAX_RUNS}: neighbouring runs are shown merged under the \
-             main label of each {} ({} shown); choose a shorter range to see every change",
-            super::sessions_wire::span(u64::try_from(width).unwrap_or(0)),
-            runs.len()
+        // In the words `perfy export` finds (item 577, BC-3526).
+        notes.push(perfy_wire::timeline::merged_runs_note(
+            runs_total,
+            &super::sessions_wire::span(u64::try_from(width).unwrap_or(0)),
+            runs.len(),
         ));
     }
     // More separate stretches of data than the cap: the newest are kept (the range's live end).

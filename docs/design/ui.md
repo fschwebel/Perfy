@@ -1977,7 +1977,8 @@ over per-section summary cards.
   the reply's inputs, the title reads "(12 listed, 44 more not listed)" and a line "44 more are not listed: setting
   and device changes come first, then the newest runs, annotations and other changes" closes the list (the Bottlenecks'
   "Events" list reads the same from its notes). The wire has no count field before its next version, so the window
-  reads the number from the note (BC-1091). Compare's "No perfy run in the last 30 days" is said only without such a
+  reads the number from the note (BC-1091): `perfy_wire::advice::capped_events_note`, which the collector
+  writes and the window reads back with `capped_events_in_note` (item 577, BC-3526). Compare's "No perfy run in the last 30 days" is said only without such a
   note; with one the page says a run may be missing and to type its label.
 - The same lists say when the service's read refused stored event rows (item 554, BC-3329): the Advice reply's inputs
   hold "N event row(s) of the range could not be read ...: they are not listed"
@@ -3145,7 +3146,8 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   time-out keeps the busy handling (BUSY-1). While the service relabels the stored seconds after a classifier
   upgrade (DEC-153), a line under it reads "Perfy is updating older data to the current rules: 70 % done; advice may
   change when it ends" (LD-05, node `Advice relabel`), from the labels line of the inputs (`glossary::relabel_progress`,
-  BC-1091: the wire has no field; the collector's `relabel_tests` pin the words); it is gone with the next result once
+  BC-1091: the wire has no field; the line starts with `perfy_wire::advice::relabel_share_line`, which the
+  collector writes and the window reads back with `relabel_share_in_line`, item 577, BC-3526); it is gone with the next result once
   the relabel ended.
   ADVICE-BADGE (side-bar count, §3): the shell asks for the advice on every page, not only on Advice: when none is
   known, while the service is preparing (every 3 s), when the known answer came over an earlier connection (it is

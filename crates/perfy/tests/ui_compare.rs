@@ -255,8 +255,7 @@ fn an_invalid_run_label_disables_compare() {
 #[test]
 fn no_perfy_run_is_said_only_when_the_event_list_was_complete_in_both_themes() {
     use perfy_wire::advice::{EventKind, Line};
-    let note = "300 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
-                and device changes first, then the newest runs, notes and other changes)";
+    let note = perfy_wire::advice::capped_events_note(300);
     for look in [DARK, LIGHT] {
         let mut advice = docs::advice();
         advice.events.retain(|e| e.kind != EventKind::Run);
@@ -281,7 +280,7 @@ fn no_perfy_run_is_said_only_when_the_event_list_was_complete_in_both_themes() {
             runs_hint(advice.clone()),
             format!("No perfy run in the last 30 days. {hint}")
         );
-        advice.inputs.push(Line(note.to_owned()));
+        advice.inputs.push(Line(note.clone()));
         assert_eq!(
             runs_hint(advice),
             format!(
@@ -298,8 +297,7 @@ fn no_perfy_run_is_said_only_when_the_event_list_was_complete_in_both_themes() {
 #[test]
 fn refused_event_rows_leave_no_perfy_run_unknown_in_both_themes() {
     use perfy_wire::advice::{EventKind, Line, refused_events_note};
-    let cap = "300 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
-               and device changes first, then the newest runs, notes and other changes)";
+    let cap = perfy_wire::advice::capped_events_note(300);
     for look in [DARK, LIGHT] {
         let mut advice = docs::advice();
         advice.events.retain(|e| e.kind != EventKind::Run);
@@ -327,7 +325,7 @@ fn refused_event_rows_leave_no_perfy_run_unknown_in_both_themes() {
         );
         let mut both = advice.clone();
         both.inputs.push(refused(2));
-        both.inputs.push(Line(cap.to_owned()));
+        both.inputs.push(Line(cap.clone()));
         assert_eq!(
             runs_hint(both),
             format!(

@@ -61,9 +61,7 @@ fn answer() -> TimelineReply {
             kind: EventKind::Annotation,
             text: Line::cut("mark"),
         }],
-        notes: vec![Line::cut(
-            "1234 more change(s), note(s) and run mark(s) of the range are not listed",
-        )],
+        notes: vec![Line::cut(&perfy_wire::advice::capped_events_note(1234))],
     }
 }
 

@@ -1276,11 +1276,7 @@ fn a_capped_event_list_says_how_many_events_it_leaves_out_in_both_themes() {
             kind: perfy_wire::advice::EventKind::Annotation,
             text: Line("Driver updated".to_owned()),
         }];
-        reply.notes = vec![Line(
-            "1234 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
-             and device changes first, then the newest runs, notes and other changes)"
-                .to_owned(),
-        )];
+        reply.notes = vec![Line(perfy_wire::advice::capped_events_note(1234))];
         let n = profile(look).number(1234.0, 0);
         let (source, _) = Labelled::new(reply);
         let h = timeline_harness(source, look);
