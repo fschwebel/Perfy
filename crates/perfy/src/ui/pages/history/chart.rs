@@ -29,7 +29,7 @@ use egui_plot::{
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Unit;
-use perfy_wire::ui::SeriesEnvelope;
+use perfy_wire::ui::{Gap, SeriesEnvelope};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -216,6 +216,39 @@ pub(super) fn column_x(data: &HistoryData, c: u16) -> f64 {
     x_of(data.from) + (f64::from(c) + 0.5) * span_us / f64::from(data.px.max(1)) / 1e6
 }
 
+/// The column of an answer that holds time `t`, as the store places a sample in its envelope (`m4::M4Builder`,
+/// `floor((t - from) * px / span)`); -1 before the range, `px` at or after its end.
+fn time_column(data: &HistoryData, t: Timestamp) -> i64 {
+    let span = i128::from(data.to.micros()) - i128::from(data.from.micros());
+    let offset = i128::from(t.micros()) - i128::from(data.from.micros());
+    if offset < 0 {
+        -1
+    } else if offset >= span || span <= 0 {
+        i64::from(data.px)
+    } else {
+        i64::try_from(offset * i128::from(data.px) / span).unwrap_or(i64::from(data.px))
+    }
+}
+
+/// Whether one of `gaps` lies between the columns `previous` and `here` of an answer, so that the line and the band
+/// break between them: the gap starts in `previous` or after it, ends in `here` or before it, and its two ends lie in
+/// different columns (a gap inside one column lies between that column's own samples). A gap holds no sample, so the
+/// samples of `previous` lie before it and those of `here` after it. BC-3500: the test compared the middle of
+/// `previous` with the gap's exact start, so a column whose sample lay in the left half of it (a lone tick between two
+/// raw gaps, BC-3499) kept its line to the next column across the gap after it.
+pub(super) fn gap_between<'a>(
+    data: &HistoryData,
+    gaps: impl IntoIterator<Item = &'a Gap>,
+    previous: u16,
+    here: u16,
+) -> bool {
+    let (p, h) = (i64::from(previous), i64::from(here));
+    gaps.into_iter().any(|g| {
+        let (a, b) = (time_column(data, g.from), time_column(data, g.to));
+        p <= a && a < b && b <= h
+    })
+}
+
 /// How a series' stored values become plot y: times its display factor, then, for a chart's second unit, mapped
 /// linearly from the right axis onto the left one (UIR-30).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -374,15 +407,12 @@ pub(super) fn envelope_lines(
     let mut segments: Segments = vec![Vec::new()];
     let mut bands: Vec<Band> = vec![(Vec::new(), Vec::new(), Vec::new())];
     let mut aggregated = false;
-    // The previous column's x: a gap lies between it and this column (a NaN value leaves no point to measure from).
-    let mut previous: Option<f64> = None;
+    // The previous column: a gap lies between it and this column (also when its value is NaN).
+    let mut previous: Option<u16> = None;
     for c in &env.columns {
         let x = column_x(data, c.index);
-        let in_gap = env.gaps.iter().any(|g| {
-            let (a, b) = (x_of(g.from), x_of(g.to));
-            previous.is_some_and(|p| p < a) && x >= b
-        });
-        previous = Some(x);
+        let in_gap = previous.is_some_and(|p| gap_between(data, &env.gaps, p, c.index));
+        previous = Some(c.index);
         if in_gap {
             segments.push(Vec::new());
             bands.push((Vec::new(), Vec::new(), Vec::new()));
@@ -2143,6 +2173,93 @@ mod tests {
         part.0.first().is_some_and(|x| *x < a) && part.0.last().is_some_and(|x| *x >= b)
     }
 
+    /// Item 548 (BC-3499, BC-3500): a lone tick between two raw gaps that touch at it (the store keeps them apart)
+    /// stands alone: the line breaks on both sides of its column, wherever the tick lies in that column. 20 columns
+    /// of 1 s with ticks at 0.2 s, 1.2 s, the lone tick, and 15 s to 19 s. Before, the break test compared the middle of
+    /// the previous column with the gap's start: a tick in the left half of its column (4.3 s) kept its line to 15 s,
+    /// one in the right half (4.7 s) its line from 1 s.
+    #[test]
+    fn a_lone_column_between_two_touching_gaps_breaks_the_line_on_both_sides() {
+        let us = |s: f64| Timestamp::from_micros((s * 1e6).round() as i64);
+        for lone in [4.3, 4.7] {
+            let gap = |from: f64, to: f64| Gap {
+                from: us(from),
+                to: us(to),
+                reason: GapReason::Unknown,
+            };
+            let column = |index: u16| Column {
+                index,
+                first: 0.4,
+                min: 0.4,
+                max: 0.4,
+                last: 0.4,
+            };
+            let env = SeriesEnvelope {
+                id: SeriesId(1),
+                columns: [0, 1, 4].into_iter().chain(15..20).map(column).collect(),
+                gaps: vec![gap(1.2, lone), gap(lone, 15.0)],
+            };
+            let data = HistoryData {
+                request: 1,
+                from: us(0.0),
+                to: us(20.0),
+                px: 20,
+                tier: Tier::Raw,
+                envelopes: BTreeMap::new(),
+            };
+            let (segments, _) = envelope_lines(&env, &data, Map::factor(1.0));
+            let xs: Vec<Vec<f64>> = segments
+                .iter()
+                .map(|s| s.iter().map(|p| p.x).collect())
+                .collect();
+            let x = |c: u16| column_x(&data, c);
+            assert_eq!(
+                xs,
+                [
+                    vec![x(0), x(1)],
+                    vec![x(4)],
+                    (15..20).map(x).collect::<Vec<_>>()
+                ],
+                "lone tick at {lone} s"
+            );
+        }
+    }
+
+    /// BC-3500: a gap inside one column (shorter than a column, between that column's own samples) does not break the
+    /// line: the line from that column to the next crosses no time without data. 10 columns of 1 s, a gap from 4.6 s
+    /// to 4.9 s; before, a gap in the right half of a column broke the line after it.
+    #[test]
+    fn a_gap_inside_one_column_does_not_break_the_line() {
+        let us = |s: f64| Timestamp::from_micros((s * 1e6).round() as i64);
+        let env = SeriesEnvelope {
+            id: SeriesId(1),
+            columns: (0..10u16)
+                .map(|index| Column {
+                    index,
+                    first: 0.2,
+                    min: 0.2,
+                    max: 0.6,
+                    last: 0.4,
+                })
+                .collect(),
+            gaps: vec![Gap {
+                from: us(4.6),
+                to: us(4.9),
+                reason: GapReason::Unknown,
+            }],
+        };
+        let data = HistoryData {
+            request: 1,
+            from: us(0.0),
+            to: us(10.0),
+            px: 10,
+            tier: Tier::Raw,
+            envelopes: BTreeMap::new(),
+        };
+        let (segments, _) = envelope_lines(&env, &data, Map::factor(1.0));
+        assert_eq!(segments.len(), 1, "{segments:?}");
+    }
+
     /// D2 (BC-2960): a series' min-max band splits at the gaps where its line splits, one part per line segment over
     /// the same columns, so that no part spans the time without data. Before, `envelope_lines` built one band over
     /// every column, drawn as one filled area across the gap (Frame rate at 7 days: across 6 d 11 h without data).
@@ -2341,9 +2458,17 @@ mod tests {
                 if part.0 != xs || part.1.len() != xs.len() || part.2.len() != xs.len() {
                     return Err(format!("part {part:?} for segment {xs:?}"));
                 }
+                // A gap lies between two neighbouring columns of a part when it starts in the first or after it,
+                // and ends in the second or before it, in another column than its start (1 s per column here).
                 for g in &gaps {
-                    let (a, b) = (x_of(g.from), x_of(g.to));
-                    if part.0.windows(2).any(|w| w[0] < a && w[1] >= b) {
+                    let column = |t: Timestamp| (t.micros() / 1_000_000).min(i64::from(px));
+                    let (a, b) = (column(g.from), column(g.to));
+                    let of_x = |x: f64| (x - 0.5).round() as i64;
+                    if part
+                        .0
+                        .windows(2)
+                        .any(|w| of_x(w[0]) <= a && a < b && b <= of_x(w[1]))
+                    {
                         return Err(format!("part {:?} across {g:?}", part.0));
                     }
                 }

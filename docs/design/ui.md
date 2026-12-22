@@ -1045,7 +1045,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Min-max bands (`chart::envelope_lines`): where a column holds several samples, a series draws its columns' range as
   a band in its colour at 25 % opacity, in parts that end and start where its line does, at the gaps of the series
   (D2, BC-2960: one band over every column was filled across the time without data, 6 d 11 h on Frame rate at
-  7 days); the CPU chart's band across logical processors splits at the gaps of the chart's series.
+  7 days); the CPU chart's band across logical processors splits at the gaps of the chart's series. A line and its
+  band break between two columns when a gap starts in the first column or after it and ends in the second or
+  before it, in another column than its start (`chart::gap_between`, the columns as the store places samples); a
+  gap inside one column does not break them. So a lone column between two raw gaps that touch at its tick stands
+  alone, wherever the tick lies in its column (item 548, BC-3500: the test compared the middle of the column before
+  with the gap's start, so such a column kept its line to one side).
 - Colours (UIR-29, `ui/palette.rs`): six categorical colours per theme derived from Okabe-Ito, tested to stay at
   least ΔE76 20 apart under simulated protanopia, deuteranopia and tritanopia (Machado 2009) and in normal vision,
   at 3:1 or more against the plot background and away from the ok and error hues. Beyond six series a colour

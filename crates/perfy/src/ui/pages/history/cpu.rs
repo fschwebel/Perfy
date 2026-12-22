@@ -20,7 +20,7 @@ use super::HistoryData;
 use super::axis::x_of;
 use super::chart::{
     self, AnswerLines, Band, ChartOutput, ChartSeries, ChartView, Segments, Style, answer_lines,
-    column_x, timestamp_of,
+    column_x, gap_between, timestamp_of,
 };
 use super::column::ChartMarks;
 use super::legend::LegendRow;
@@ -577,10 +577,10 @@ pub(super) fn spread_band(
     factor: f64,
 ) -> Vec<Band> {
     let mut bands: Vec<Band> = Vec::new();
-    let mut last_x: Option<f64> = None;
+    let mut last: Option<u16> = None;
     for c in cpu_view::spread(envelopes) {
         let x = column_x(data, c.index);
-        let split = last_x.is_none_or(|p| gaps.iter().any(|g| p < x_of(g.from) && x >= x_of(g.to)));
+        let split = last.is_none_or(|p| gap_between(data, gaps.iter().copied(), p, c.index));
         if split {
             bands.push((Vec::new(), Vec::new(), Vec::new()));
         }
@@ -589,7 +589,7 @@ pub(super) fn spread_band(
             b.1.push(f64::from(c.min) * factor);
             b.2.push(f64::from(c.max) * factor);
         }
-        last_x = Some(x);
+        last = Some(c.index);
     }
     bands
 }
@@ -1081,10 +1081,15 @@ mod tests {
                 }
                 envelopes.push(columns);
             }
-            let cut = rng.below(48) as i64;
+            // A gap from column `cut` to column `cut + 2` (BC-3500: before, the gap lay inside one column and never
+            // split the band, so the split was never checked); the column between holds no sample.
+            let cut = rng.below(46) as u16;
+            for columns in &mut envelopes {
+                columns.retain(|c| c.index != cut + 1);
+            }
             let gap = Gap {
-                from: Timestamp::from_micros(cut * 1_000_000 + 100_000),
-                to: Timestamp::from_micros(cut * 1_000_000 + 900_000),
+                from: Timestamp::from_micros(i64::from(cut) * 1_000_000 + 100_000),
+                to: Timestamp::from_micros(i64::from(cut + 2) * 1_000_000 + 900_000),
                 reason: GapReason::Suspend,
             };
             let gaps = [&gap];
@@ -1119,13 +1124,20 @@ mod tests {
             if flat != expected {
                 return Err(format!("{flat:?} != {expected:?}"));
             }
-            // A part ends before the gap and the next starts after it.
-            for pair in bands.windows(2) {
-                let (end, start) = (pair[0].0.last(), pair[1].0.first());
-                let crosses = end
-                    .zip(start)
-                    .is_some_and(|(a, b)| *a < x_of(gap.from) && *b >= x_of(gap.to));
-                if !crosses {
+            // One split when columns lie on both sides of the gap: the first part ends at or before the gap's first
+            // column, the second starts at or after its last.
+            let before = envelopes.iter().flatten().any(|c| c.index <= cut);
+            let after = envelopes.iter().flatten().any(|c| c.index >= cut + 2);
+            let parts = usize::from(before) + usize::from(after);
+            if bands.len() != parts {
+                return Err(format!("{} parts, {parts} expected", bands.len()));
+            }
+            if let [before, after] = bands.as_slice() {
+                let (end, start) = (before.0.last(), after.0.first());
+                let at_gap = end.zip(start).is_some_and(|(a, b)| {
+                    *a <= column_x(&data, cut) && *b >= column_x(&data, cut + 2)
+                });
+                if !at_gap {
                     return Err(format!("split not at the gap: {end:?} {start:?}"));
                 }
             }
