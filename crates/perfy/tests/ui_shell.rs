@@ -1864,6 +1864,54 @@ fn bug_class_ids_are_unique() {
     assert_eq!(duplicate_bug_class_ids(&text), Vec::<String>::new());
 }
 
+/// The `### BC-nn` headings that `text` holds inside a line rather than at its start, outside a code span, in file
+/// order (a code span may run over a line break, not over a blank line).
+fn bug_class_headings_inside_a_line(text: &str) -> Vec<String> {
+    let mut inside = Vec::new();
+    let mut in_code = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            in_code = false;
+            continue;
+        }
+        let mut from = 0;
+        for (at, _) in line.match_indices("### BC-") {
+            in_code ^= line[from..at].matches('`').count() % 2 == 1;
+            from = at;
+            let digits: String = line[at + "### BC-".len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if at > 0 && !in_code && !digits.is_empty() {
+                inside.push(format!("BC-{digits}"));
+            }
+        }
+        in_code ^= line[from..].matches('`').count() % 2 == 1;
+    }
+    inside
+}
+
+/// Item 528's record joined three new entries, BC-3453 to BC-3455, into the lines of BC-977's last instance, where
+/// neither `bug_class_ids_are_unique` nor `every_bug_class_named_has_its_heading` saw them (they read headings at the
+/// start of a line). A heading inside a line, outside a code span, is an entry copied into another one (BC-2989).
+#[test]
+fn no_bug_class_heading_is_inside_a_line() {
+    assert_eq!(
+        bug_class_headings_inside_a_line(
+            "### BC-7 A class\n\n- **Instances**: one.  ### BC-8 Copied ; **Class**: x\n- the line `### BC-9 A` \
+             and `a span\n  that runs on ### BC-10 here`; ### BC-nn.\n\n### BC-11 Next\n"
+        ),
+        ["BC-8"],
+        "the check itself"
+    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
+    let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
+    assert_eq!(
+        bug_class_headings_inside_a_line(&text),
+        Vec::<String>::new()
+    );
+}
+
 /// Item 292 security review F4: an edit of one class deleted the heading of the next one, BC-2912, so its body read
 /// as part of BC-2909 and three references named a heading that no longer existed. Every ID the catalogue names has
 /// its `### BC-nn` heading, except the former numbers a class's "Numbering" line records (a number another track

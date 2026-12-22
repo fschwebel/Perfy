@@ -7157,59 +7157,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `explain_rebuilds_a_reference_whose_stored_block_does_not_decode`,
     `explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. Open: a chunk moved to quarantine
     (next step 529); a slower group's undecodable block and the day-wide span of a compacted day (BC-3454), both
-    decisions.  ### BC-3453 A per-member unknown path for a span whose members only the unreadable row lists ;
-    **Class**: a reader leaves out, member by member, the members of a block whose data it could not read, and takes the
-    members from rows that decode (the group's ticks, read through the other series). When the row that lists the
-    members is the one that does not decode, no member is known. The unknown path is then never taken, and the span
-    reads as a span without data; **Seen in**: item 528's class search and review (528-tests-3), 2026-12-21. With the
-    analysed group's ticks row of F10d's 00:00 block undecodable, `timeline::render_explain` answered "no stored data"
-    for a second of that block, which the window shows as expired raw data. Explain of 04:00:10 was recomputed from 10 s
-    of warm-up with no note; **Search**: readers that decide "unknown" per member from a member list read elsewhere: `rg
-    -n "left_out|not_read_at|fast\.entry|UnreadSlots" crates/perfy-collector/src`. For each, check what happens when the
-    unreadable row is the group's ticks row (`CorruptRow::origin == Origin::RawTicks`); **Prevention**: keep the span of
-    an unreadable block (its start and `StoreView::block_end`) beside its members, and answer "not read" for any time in
-    the span that the store cannot place, as `advice_reads::UnreadSpan` and `recompute::UnplacedBlock` do; **Regression
-    test**: perfy-collector
-    `timeline::tests::explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read`. It fails when the
-    stream does not record the block: "no stored data" inside the block, and no line after it; **Instances**:; item 528
-    (20ab652d), 2026-12-22: `recompute::InputStream` and `timeline::render_explain`. Fixed: `UnplacedBlock`,
-    `Stored::unplaced_at`, the "not read: <start> to <end>" header line, and the block's series noted as unread for the
-    source tracking. Checked, not instances: item 514's `UnreadSpan` readers, which mark by time; the relabel, which
-    keeps such seconds because they have no tick and so no input.  ### BC-3454 An unknown span sized by the stored
-    block, which the daily compaction widens to a day ; **Class**: a reader leaves out the whole stored block of a row
-    it cannot decode, from the block's start to `StoreView::block_end`. A block is 4 h while its day is open and the
-    whole UTC day once the daily job has compacted it. A rule stated, measured or tested on 4 h blocks therefore leaves
-    out six times as much on a compacted day, and its documents do not say so; **Seen in**: review of item 528
-    (528-robustness-1), 2026-12-21. One undecodable `frame.time.p50` chunk of F10d's compacted 00:00 day block made
-    Explain answer "measurements not read" for every second of the day, where the 4 h layout explains 03:50; the relabel
-    keeps the day for the version. analytics.md stated the day-scale cost only for the slower groups; **Search**: the
-    spans built from `block_end` or a group's block span (`rg -n "block_end\(|block_span_us\("
-    crates/perfy-collector/src`). For each, check whether the rule's documents and tests cover a compacted day
-    (`f10d_live(_, true)`, `live(_, _, true)`). Process blocks stay 4 h, since compaction leaves `proc_block` alone;
-    **Prevention**: a rule that leaves out a block states its unit for both layouts, and a test on the compacted layout
-    pins it; **Regression test**: perfy-collector
-    `timeline::tests::a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day`. It pins today's
-    day-wide span, which a decision may change; **Instances**:; item 528 (20ab652d), 2026-12-22:
-    `recompute::InputStream::sample_blocks`. Stated in analytics.md §11.3, open as a decision: whether such a second is
-    explained from the series that decode, with the unread series named. Not checked: `advice_reads::unread_spans` (item
-    514, also `block_end`); advisor.md §12.5a states a damaged processed day as read unknown.  ### BC-3455 A rule of
-    several conditions tested only on cases that meet them all ; **Class**: a rule applies only when several conditions
-    hold (off the grid, no stored rows, an IDLE state), but its tests use a fixture in which every case meets all of
-    them. A version of the rule without one of the conditions passes the tests, so a later change that drops it goes
-    unseen; **Seen in**: review of item 528 (528-tests-2), 2026-12-21. The thinning cause's test used an idle store,
-    where every off-grid second is IDLE and has no stored rows. Without `no_rows`, or without the IDLE condition, all
-    204 related tests passed. Under the first mutation, an F10d game second with stored rows was refused; **Search**:
-    the rules of the item under review whose condition is a conjunction (`&&`, chained `filter` or `then`), and the
-    tests that name them. For each condition, look for a case that meets the others and fails that one; a mutation that
-    drops the condition and runs the module's tests finds the gap; **Prevention**: each condition has a test case that
-    meets every other condition and fails that one, and the change's verification removes each condition once;
-    **Regression test**: perfy-collector
-    `timeline::tests::explain_reads_the_seconds_with_stored_processes_of_an_undecodable_state_block` (fails without
-    `no_rows`) and
-    `recompute::tests::a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_without_rows` (fails
-    without the IDLE condition); **Instances**:; item 528 (20ab652d), 2026-12-22: `recompute::Thinned::unknown` and the
-    thinning cause of `InputStream::next` (tests added). Checked the same way with mutations: `Layout::feeds_labels` and
-    `CorruptBlock::ticks`.
+    decisions.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -14161,19 +14109,28 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: an edit at the end of one entry of a document catalogue (the bug classes, the decision log) removes the
   heading line of the entry after it, so that entry's body reads as part of the one before, and the references to it
-  name a heading that no longer exists. The check of duplicate IDs does not see a heading that is missing.
+  name a heading that no longer exists. The check of duplicate IDs does not see a heading that is missing. An edit can
+  also copy whole entries into another one, joined into its lines: their headings then sit inside a line, which neither
+  check reads.
 - **Seen in**: item 292 security review F4 (2026-11-16): c74e5fa4, which added an instance to BC-2909, deleted the
   line `### BC-2912 A layout whose shape depends on what an earlier pass measured`; BC-2912's body read as part of
   BC-2909, and its three references named nothing.
 - **Search**: every `BC-nn` that bug-classes.md names against its `### BC-nn` headings (the test below), and every
   `DEC-nn` that decisions.md names against the IDs of its rows (`rg -o "DEC-[0-9]+" docs/decisions.md` against
-  `rg -o "^\| DEC-[0-9]+" docs/decisions.md`).
+  `rg -o "^\| DEC-[0-9]+" docs/decisions.md`); and every `### BC-` heading inside a line, outside a code span (the
+  second test below; `rg -n ".### BC-[0-9]" docs/dev/bug-classes.md` lists the candidates).
 - **Prevention**: `ui_shell` `every_bug_class_named_has_its_heading` fails on an ID that the catalogue names without
-  its heading; the former numbers that a "Numbering" line records are not references (another track may hold one).
-- **Regression test**: `perfy` `ui_shell` `every_bug_class_named_has_its_heading` (failed before the fix: BC-2912).
+  its heading; the former numbers that a "Numbering" line records are not references (another track may hold one);
+  `ui_shell` `no_bug_class_heading_is_inside_a_line` fails on a `### BC-nn` heading inside a line, outside a code span.
+- **Regression test**: `perfy` `ui_shell` `every_bug_class_named_has_its_heading` (failed before the fix: BC-2912);
+  `perfy` `ui_shell` `no_bug_class_heading_is_inside_a_line` (failed before the fix: BC-3453, BC-3454, BC-3455).
 - **Instances**:
   - 2026-11-17 (item 292 integration): BC-2912's heading (restored). Checked, not affected: every other ID that
     bug-classes.md names has its heading, and every DEC-nn that decisions.md names has its row.
+  - 2026-12-22 (item 528's record, be4e35e2): the last instance of BC-977 ended with a copy of BC-3453, BC-3454 and
+    BC-3455 joined into its lines (53 lines): the record's draft gave that instance the three new entries, and the
+    script that applies the drafts joins an instance's lines into one; the copy is cut, and the three entries below were
+    intact. The script now refuses an instance that holds a line break or a heading.
 
 ### BC-2990 A step added to a periodic pass with a time budget of its own
 
