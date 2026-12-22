@@ -1092,10 +1092,15 @@ Resolution = max(sensor LSB, analysis step):
   (today, and yesterday before the daily job ran) from raw samples and the open block with the same function; a
   bucket enters the envelope at its start, or at `from` for a partial first bucket, with its min, max and mean.
   Gaps: on the raw tier, intervals between consecutive ticks of the group (and the range ends) longer than 1.5
-  periods; on rollup tiers, runs of empty buckets and days without a rollup; clipped to the range and merged.
+  periods; on rollup tiers, runs of empty buckets and days without a rollup; clipped to the range. Rollup gaps that
+  touch are merged; raw-tier gaps that touch stay apart (item 548): they touch only at a tick, which holds a sample,
+  and one gap over both put that sample inside it. After a resume whose first tick of a 30 s series came 19.4 s
+  after the Resume and the next one 109.4 s after it, the merged gap's parts (§5) were the sleep up to the Resume
+  and 109.4 s of no data over the sample; the two gaps give the sleep up to the first tick and 90 s of no data
+  after it.
   Tested: raw envelopes and gaps equal a naive M4 and gap oracle over random frames across seals, a restart and
-  the open block; with bucket-aligned columns, L1 and L2 give the same columns, minima and maxima as raw; the
-  on-the-fly rollups of the current day equal the stored ones after the daily job.
+  the open block, with lone ticks between two holes; with bucket-aligned columns, L1 and L2 give the same columns,
+  minima and maxima as raw; the on-the-fly rollups of the current day equal the stored ones after the daily job.
   Days computed from raw samples (P-F14 of the 0.2.4 audit, `query::live_day`): a query reads of a bucket its
   count, minimum, maximum and mean, so such a day is computed with `rollup::envelope` (the values of
   `rollup::compute` without the percentile, the hot count and the histogram; property-tested equal). The day is

@@ -1016,6 +1016,52 @@ mod tests {
         );
     }
 
+    /// Item 548: a series whose first tick after a resume comes 19.4 s after the Resume and whose next one comes
+    /// 109.4 s after it gives, on the raw tier, a sleep up to that tick (the 19.4 s join it) and no data from it to the
+    /// next one: the tick's sample lies in no part. Before, the two raw gaps were merged into one, whose parts were the
+    /// sleep up to the Resume and 109.4 s of no data over the sample.
+    #[test]
+    fn a_lone_tick_after_a_resume_ends_the_sleep_and_starts_the_next_gap() {
+        let dir = TestDir::new("view-lone-tick");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
+        for i in 0..10 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        let (suspend, resume) = (BASE + 9_400_000, BASE + 300_200_000);
+        w.record(Event::Suspend { ts: ts(suspend) });
+        w.stage().expect("flush before the sleep");
+        w.record(Event::Resume {
+            ts: ts(resume),
+            suspended_at: Some(ts(suspend)),
+            assumed: false,
+        });
+        let (lone, next) = (resume + 19_400_000, resume + 109_400_000);
+        w.accept(&one(lone)).expect("accept");
+        for i in 0..10 {
+            w.accept(&one(next + i * SECOND)).expect("accept");
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let result = view
+            .query_series(s, ts(BASE), ts(next + 10 * SECOND), 42)
+            .expect("query");
+        let parts: Vec<(Timestamp, Timestamp, GapCause)> = view
+            .gap_parts(&result.gaps, result.gap_slack())
+            .expect("parts")
+            .into_iter()
+            .map(|p| (p.from, p.to, p.cause))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (ts(BASE + 9 * SECOND), ts(lone), GapCause::Suspend),
+                (ts(lone), ts(next), GapCause::Unknown),
+            ]
+        );
+    }
+
     /// Item 311: a hole of 20 minutes in one series around a sleep of a minute is, on the minute tier, no data, the
     /// sleep and no data; the other series' gap there, whose Suspend and Resume lie in the partly filled minutes
     /// beside it, is the sleep (it was no data); on the raw tier, where a gap is the group's missing ticks, the sleep

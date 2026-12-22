@@ -19,7 +19,10 @@
 //!
 //! Gaps: on the raw tier, every interval between consecutive ticks of the series' group longer than 1.5
 //! sampling periods (and before the first or after the last tick of the range); on rollup tiers, every
-//! run of buckets without a valid sample. Gaps are clipped to `[from, to)` and merged when adjacent.
+//! run of buckets without a valid sample. Gaps are clipped to `[from, to)`. Rollup gaps that touch are merged (a run
+//! of empty buckets, days without a rollup); raw-tier gaps that touch are kept apart (item 548): they touch only at a
+//! tick, which holds a sample, and a gap runs from the last tick before it to the first tick after it, so one gap
+//! over both would hide that sample and its time from the gap parts ([`crate::event::GapCauses::parts`]).
 //!
 //! IMPLAUSIBLE samples (DEC-125) enter no tier: the raw envelope and the rollups skip them like invalid samples
 //! (they are not gaps on the raw tier, whose gaps follow the ticks).
@@ -350,14 +353,33 @@ pub(crate) fn query_series_kept_in(
     tier_in(conn, open, memo, &meta, series, (from, to), px, tier, kept)
 }
 
-/// Adds `[a, b)` clipped to `[from, to)` to `gaps`, merging it with the last gap when they touch.
+/// Adds `[a, b)` clipped to `[from, to)` to `gaps`, merging it with the last gap when they touch (rollup tiers).
 fn push_gap(gaps: &mut Vec<Gap>, a: i64, b: i64, from: Timestamp, to: Timestamp) {
+    add_gap(gaps, (a, b), (from, to), true);
+}
+
+/// Adds the raw-tier gap `[a, b)` clipped to `[from, to)` to `gaps`, apart from the last gap even when they touch:
+/// two raw gaps touch only at a tick, whose sample lies between them (item 548).
+fn push_raw_gap(gaps: &mut Vec<Gap>, a: i64, b: i64, from: Timestamp, to: Timestamp) {
+    add_gap(gaps, (a, b), (from, to), false);
+}
+
+/// Adds `[a, b)` clipped to `[from, to)` to `gaps`, merged with the last gap when they overlap, or when they touch
+/// and `touching` is set. Raw ticks come in time order, so a raw gap never starts before the last one ends.
+fn add_gap(
+    gaps: &mut Vec<Gap>,
+    (a, b): (i64, i64),
+    (from, to): (Timestamp, Timestamp),
+    touching: bool,
+) {
     let (a, b) = (a.max(from.micros()), b.min(to.micros()));
     if a >= b {
         return;
     }
     match gaps.last_mut() {
-        Some(g) if g.to.micros() >= a => g.to = Timestamp::from_micros(b.max(g.to.micros())),
+        Some(g) if g.to.micros() > a || (touching && g.to.micros() == a) => {
+            g.to = Timestamp::from_micros(b.max(g.to.micros()));
+        }
         _ => gaps.push(Gap {
             from: Timestamp::from_micros(a),
             to: Timestamp::from_micros(b),
@@ -544,7 +566,7 @@ pub(crate) fn tier_in(
             let mut previous = from.micros();
             for (t, sample) in &read.points {
                 if t.micros().saturating_sub(previous) > limit {
-                    push_gap(&mut gaps, previous, t.micros(), from, to);
+                    push_raw_gap(&mut gaps, previous, t.micros(), from, to);
                 }
                 previous = t.micros();
                 if let Some(q) = sample.usable() {
@@ -552,7 +574,7 @@ pub(crate) fn tier_in(
                 }
             }
             if to.micros().saturating_sub(previous) > limit || read.points.is_empty() {
-                push_gap(&mut gaps, previous, to.micros(), from, to);
+                push_raw_gap(&mut gaps, previous, to.micros(), from, to);
             }
         }
         Some(level) => {

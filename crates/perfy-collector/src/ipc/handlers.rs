@@ -1187,9 +1187,9 @@ pub(crate) fn gap_parts(view: &StoreView, r: &perfy_store::query::QueryResult) -
 /// H3-06 (BC-1054): `gaps` (in time order, not overlapping) as at most `max` gaps. Over the cap, the gaps around
 /// the shortest stretches of data are joined (ties: the earlier stretch first), so every missing second stays
 /// inside a gap: a chart over a year of daily sleeps shows the short stretches of data between close gaps as
-/// missing, never a missing stretch as data. The parts of one gap touch (no data between them, item 311), so they
-/// are joined first. A joined gap takes the highest-priority cause of the gaps it joins
-/// ([`GapCause::priority`]). `max` of 0 gives no gap.
+/// missing, never a missing stretch as data. The parts of one gap touch (no data between them, item 311), and so do
+/// two raw-tier gaps on each side of a lone tick (item 548), so they are joined first. A joined gap takes the
+/// highest-priority cause of the gaps it joins ([`GapCause::priority`]). `max` of 0 gives no gap.
 pub(crate) fn merge_gaps(gaps: &[GapPart], max: usize) -> Vec<GapPart> {
     if gaps.len() <= max {
         return gaps.to_vec();

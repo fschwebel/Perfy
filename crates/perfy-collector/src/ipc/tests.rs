@@ -940,6 +940,93 @@ fn a_hole_around_a_sleep_is_sent_in_parts_with_their_causes() {
     );
 }
 
+/// Item 548: on the raw tier, a 30 s series whose first tick after a resume comes 19.4 s after the Resume and the
+/// next one 109.4 s after it is sent as the sleep up to that first tick and 90 s of no data after it, so the window
+/// draws the first value after the sleep as data. Before, the two raw gaps were merged and sent as the sleep up to
+/// the Resume and 109.4 s of no data over that value.
+#[test]
+fn a_lone_tick_after_a_resume_is_sent_between_its_gaps() {
+    use perfy_wire::ui::GapReason::{Suspend, Unknown};
+    let dir = TestDir::new("ipc-gap-lone-tick");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    w.register_group(GroupId(1), "30s", 30_000_000)
+        .expect("group");
+    let desc = SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new("test.slow").expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::Count,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    };
+    let id = w
+        .register_series(&desc, GroupId(1), Timestamp::from_secs(0))
+        .expect("series");
+    // Times in milliseconds after t0: ticks up to 300 s, asleep from 305 s to 900 s, a lone tick at 919.4 s and
+    // ticks again from 1009.4 s.
+    let t0 = 1_791_100_800i64;
+    let at = |ms: i64| Timestamp::from_micros((t0 * 1_000 + ms) * 1_000);
+    let ticks = (0..=10)
+        .map(|i| i * 30_000)
+        .chain([919_400])
+        .chain((0..10).map(|i| 1_009_400 + i * 30_000));
+    for ms in ticks {
+        w.accept(&GroupFrame {
+            group: GroupId(1),
+            tick: at(ms),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(1.0),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.record(perfy_store::event::Event::Suspend { ts: at(305_000) });
+    w.record(perfy_store::event::Event::Resume {
+        ts: at(900_000),
+        suspended_at: Some(at(305_000)),
+        assumed: false,
+    });
+    w.stage().expect("stage");
+    let q = perfy_wire::ui::SeriesQuery {
+        ids: vec![id],
+        from: at(0),
+        to: at(1_279_400),
+        px: 600,
+    };
+    let shared = Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+    let coverage = handlers::query_coverage(&db, &shared, &q).expect("query");
+    let gaps: Vec<(i64, i64, perfy_wire::ui::GapReason)> = coverage.series[0]
+        .gaps
+        .iter()
+        .map(|g| {
+            (
+                g.from.micros_since(at(0)) / 1_000,
+                g.to.micros_since(at(0)) / 1_000,
+                g.reason,
+            )
+        })
+        .collect();
+    assert_eq!(
+        (coverage.tier, gaps),
+        (
+            perfy_wire::ui::Tier::Raw,
+            vec![(300_000, 919_400, Suspend), (919_400, 1_009_400, Unknown)]
+        )
+    );
+}
+
 /// Records an inventory snapshot taken at `secs` with `items` in the store at `db`.
 fn record_inventory(db: &std::path::Path, secs: i64, items: &[(&str, &str)]) {
     let mut conn = open(db, Access::ReadWrite).expect("open");

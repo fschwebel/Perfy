@@ -79,7 +79,7 @@ fn policy() -> StagePolicy {
 }
 
 /// Naive gaps of the raw tier: consecutive ticks of the group in `[from, to)` (and the range ends) further
-/// apart than 1.5 periods.
+/// apart than 1.5 periods, one gap per pair: two gaps that touch at a tick stay apart (item 548).
 fn naive_gaps(ticks: &[i64], from: i64, to: i64, period: i64) -> Vec<Gap> {
     let inside: Vec<i64> = ticks
         .iter()
@@ -95,15 +95,11 @@ fn naive_gaps(ticks: &[i64], from: i64, to: i64, period: i64) -> Vec<Gap> {
         let long = w[1] - w[0] > period * 3 / 2;
         if long || (inside.is_empty() && last) {
             let (a, b) = (w[0], w[1]);
-            if a >= b {
-                continue;
-            }
-            match gaps.last_mut() {
-                Some(g) if g.to.micros() >= a => g.to = ts(b),
-                _ => gaps.push(Gap {
+            if a < b {
+                gaps.push(Gap {
                     from: ts(a),
                     to: ts(b),
-                }),
+                });
             }
         }
     }
@@ -118,13 +114,15 @@ fn raw_queries_equal_the_m4_oracle() {
         let dir = TestDir::new("query-raw");
         let (mut w, series) = fixture(dir.path(), policy());
         let mut oracle = Oracle::default();
-        let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
+        let mut clock: BTreeMap<GroupId, (i64, bool)> = BTreeMap::new();
         let start = BASE + 4 * HOUR - rng.range_i64(0, 600) * SECOND;
         for i in 0..3000 {
             let (g, period) = crate::testutil::GROUPS[rng.below(3) as usize];
             let group = GroupId(g);
-            let t = clock.entry(group).or_insert(start);
-            *t += if rng.chance(0.01) {
+            let (t, jumped) = clock.entry(group).or_insert((start, false));
+            // A jump after a jump leaves a lone tick between two holes (item 548).
+            *jumped = rng.chance(0.01) || (*jumped && rng.chance(0.5));
+            *t += if *jumped {
                 rng.range_i64(1, 5 * 3600) * SECOND
             } else {
                 period
@@ -138,7 +136,7 @@ fn raw_queries_equal_the_m4_oracle() {
                 w = fixture(dir.path(), policy()).0;
             }
         }
-        let end = clock.values().copied().max().unwrap_or(start);
+        let end = clock.values().map(|c| c.0).max().unwrap_or(start);
         for _ in 0..30 {
             let (g, period) = crate::testutil::GROUPS[rng.below(3) as usize];
             let group = GroupId(g);
@@ -333,6 +331,51 @@ fn rollup_tiers_report_empty_buckets_as_gaps() {
     let full = columns(&w, s, BASE, BASE + HOUR, 1, Tier::L2);
     assert_eq!(partial.columns, full.columns);
     assert_eq!(partial.columns.len(), 1);
+}
+
+/// A 1 s series of group 1 with samples from 0 s to 59 s, one lone sample at 200 s and samples from 400 s to 459 s
+/// after `BASE`: a hole on each side of the lone tick, each longer than 1.5 periods and than two minute buckets.
+fn lone_tick(dir: &TestDir) -> (Writer, SeriesId) {
+    let (mut w, series) = fixture(dir.path(), policy());
+    let s = series[&GroupId(1)][0];
+    let seconds = (0..60).chain([200]).chain(400..460);
+    for t in seconds {
+        w.accept(&frame(
+            GroupId(1),
+            BASE + t * SECOND,
+            &[(s, Some(1.0), SampleFlags::NONE)],
+        ))
+        .expect("accept");
+    }
+    (w, s)
+}
+
+/// Item 548: on the raw tier, the holes on each side of a lone tick are two gaps that touch at it, so the tick's
+/// sample lies outside both; before, they were merged into one gap over the sample.
+#[test]
+fn a_lone_tick_between_two_raw_holes_keeps_two_gaps() {
+    let dir = TestDir::new("query-lone-raw");
+    let (w, s) = lone_tick(&dir);
+    let raw = columns(&w, s, BASE, BASE + 460 * SECOND, 46, Tier::Raw);
+    let gap = |a: i64, b: i64| Gap {
+        from: ts(BASE + a * SECOND),
+        to: ts(BASE + b * SECOND),
+    };
+    assert_eq!(raw.gaps, [gap(59, 200), gap(200, 400)]);
+}
+
+/// Item 548: the rollup tiers still merge the empty buckets that touch: around the lone tick, the minute tier gives
+/// one gap per run of empty minutes, not one per minute.
+#[test]
+fn rollup_runs_of_empty_buckets_stay_merged_around_a_lone_tick() {
+    let dir = TestDir::new("query-lone-l1");
+    let (w, s) = lone_tick(&dir);
+    let l1 = columns(&w, s, BASE, BASE + 7 * MINUTE, 7, Tier::L1);
+    let gap = |a: i64, b: i64| Gap {
+        from: ts(BASE + a * MINUTE),
+        to: ts(BASE + b * MINUTE),
+    };
+    assert_eq!(l1.gaps, [gap(1, 3), gap(4, 6)]);
 }
 
 /// POWER-COVERAGE: an hour bucket with ten minutes of samples is no gap on the rollup tiers, but its column counts
