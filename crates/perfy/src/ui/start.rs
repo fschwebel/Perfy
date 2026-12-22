@@ -6,17 +6,23 @@
 //! Windows message box ([`report`], [`show`]) that says that the window could not start or stopped, what the user
 //! can do, whether Perfy's service keeps recording, and the error as a technical detail. [`run_window`] runs eframe
 //! and records how far the window got ([`Stage`]); [`outcome`] makes the line and the box from the stage, the part
-//! that failed ([`Part`]) and the service's state ([`Service`]). The tests run them with stand-ins for eframe's run,
-//! for the service query and for the box.
+//! that failed ([`Part`]), where a panic happened ([`Origin`], from the source file that the panic hook of
+//! [`record_panics`] recorded) and the state of the PC ([`Situation`]: the service, a Remote Desktop session). The
+//! tests run them with stand-ins for eframe's run, for the queries and for the box.
+//!
+//! The refusal of the OpenGL library override ([`override_refusal`]) comes before eframe: it gets a box only when the
+//! process has no standard error ([`has_std_error`]), as a Start-menu start has none.
 //!
 //! The window has one renderer, eframe's glow (OpenGL) backend: the `wgpu` feature is off (ui.md section 8), so no
 //! second renderer is tried.
 
+use crate::ui::GL_LIBRARY_OVERRIDE;
 use crate::ui::source_names::TECHNICAL_DETAIL;
 use perfy_model::sanitize::{self, Redaction};
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Once;
 
 /// The name of the Start-menu shortcut (`installer/perfy.wxs`), which the texts tell the user to open.
 pub const SHORTCUT: &str = "Perfy";
@@ -72,10 +78,39 @@ pub enum Kind {
     OpenGl,
 }
 
-/// What failed, in short words: the part and the error's text.
+/// Where a panic happened: the crate of the source file of its location ([`origin`]). It decides the advice of a box
+/// for a window that stopped while it ran ([`Again`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Perfy's own crates (`crates\perfy`, `crates\perfy-*`).
+    Perfy,
+    /// The window's OpenGL code ([`GRAPHICS_CRATES`]).
+    Graphics,
+    /// The window and its events ([`WINDOW_CRATES`]).
+    Window,
+    /// Another crate (egui, egui_plot, the standard library), or no location recorded.
+    Other,
+}
+
+/// The crates of [`Origin::Graphics`], by the name of their source folder in Cargo's registry (`<name>-<version>`):
+/// eframe and its OpenGL integration (egui_glow, glow, glutin, glutin-winit, glutin_wgl_sys).
+pub const GRAPHICS_CRATES: [&str; 6] = [
+    "eframe",
+    "egui_glow",
+    "glow",
+    "glutin",
+    "glutin-winit",
+    "glutin_wgl_sys",
+];
+
+/// The crates of [`Origin::Window`]: the window and its events.
+pub const WINDOW_CRATES: [&str; 2] = ["winit", "egui-winit"];
+
+/// What failed, in short words: the part, where a panic happened (none for an error), and the error's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub part: Part,
+    pub origin: Option<Origin>,
     pub text: String,
 }
 
@@ -86,8 +121,97 @@ pub enum End {
     Closed,
     /// eframe returned an error ([`reason`]).
     Error(Failure),
-    /// A panic unwound out of eframe: its message.
-    Panic(String),
+    /// A panic unwound out of eframe: its message and where it happened.
+    Panic { message: String, origin: Origin },
+}
+
+/// What the box of a window that stopped while it ran advises if it stops again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// Install the latest graphics driver: the graphics failed (a failed buffer swap, a panic in the window's OpenGL
+    /// code).
+    Driver,
+    /// Report the problem: a panic in Perfy's own code or in another crate than the window's, which no driver fixes.
+    Report,
+    /// Nothing more than opening the window again: the window or its events failed (winit).
+    Nothing,
+}
+
+/// The advice of a box for a window that stopped while it ran, if it stops again: from where a panic happened, or
+/// for an error, from the part that failed.
+pub fn again(part: Part, origin: Option<Origin>) -> Again {
+    match (part, origin) {
+        (_, Some(Origin::Graphics)) | (Part::Graphics, None) => Again::Driver,
+        (_, Some(Origin::Perfy | Origin::Other)) => Again::Report,
+        (_, Some(Origin::Window)) | (Part::Window | Part::Application | Part::Unknown, None) => {
+            Again::Nothing
+        }
+    }
+}
+
+/// Where a panic located in the source file `file` happened. A dependency's file lies in its registry folder
+/// `<name>-<version>` (`%CARGO_HOME%\registry\src\<index>\eframe-0.37.0\src\...`, the profile's `.cargo` folder in a
+/// debug build); a file of Perfy's crates lies in `crates\perfy` or `crates\perfy-*` (relative to the workspace, as
+/// Cargo compiles its members). No file is [`Origin::Other`].
+pub fn origin(file: Option<&str>) -> Origin {
+    let Some(file) = file else {
+        return Origin::Other;
+    };
+    let folders: Vec<&str> = file.split(['\\', '/']).collect();
+    let in_one_of = |crates: &[&str]| {
+        folders
+            .iter()
+            .any(|folder| crates.iter().any(|name| is_crate_folder(folder, name)))
+    };
+    let in_perfy = folders.windows(2).any(
+        |pair| matches!(pair, ["crates", name] if *name == "perfy" || name.starts_with("perfy-")),
+    );
+    if in_one_of(&GRAPHICS_CRATES) {
+        Origin::Graphics
+    } else if in_one_of(&WINDOW_CRATES) {
+        Origin::Window
+    } else if in_perfy {
+        Origin::Perfy
+    } else {
+        Origin::Other
+    }
+}
+
+/// Whether `folder` is the registry folder of the crate `name`: `<name>-<version>`, the version starting with a digit
+/// (so `glutin-winit-0.5.0` is not `glutin`'s).
+fn is_crate_folder(folder: &str, name: &str) -> bool {
+    folder
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+thread_local! {
+    /// The source file of the last panic on this thread, recorded by the hook of [`record_panics`]: one path at most.
+    static PANIC_FILE: Cell<Option<String>> = const { Cell::new(None) };
+}
+
+/// Installs, once per process, a panic hook that records the source file of each panic on the thread that panics
+/// and then calls the hook it replaced (the default one writes the panic on standard error). The file is read where
+/// the panic ends the window's run ([`run_guarded`]): winit catches a panic of a window message's handler and raises
+/// it again after the message with `resume_unwind`, which calls no hook and keeps the payload alone, so the hook is
+/// the one place that sees where the panic happened.
+pub fn record_panics() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // `try_with`: a panic while the thread's locals are destroyed records nothing.
+            let file = info.location().map(|at| at.file().to_owned());
+            let _ = PANIC_FILE.try_with(|last| last.set(file));
+            previous(info);
+        }));
+    });
+}
+
+/// The source file of the last panic on this thread that the hook of [`record_panics`] recorded, which it forgets.
+pub fn last_panic_file() -> Option<String> {
+    PANIC_FILE.try_with(Cell::take).ok().flatten()
 }
 
 /// Perfy's service (the collector) when the box is made: whether the box may say that it keeps recording.
@@ -120,6 +244,33 @@ impl Service {
     }
 }
 
+/// The state of the PC that the box speaks of, read only once the window failed ([`outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Situation {
+    /// Perfy's service.
+    pub service: Service,
+    /// Whether this process runs in a Remote Desktop session, where Windows can give the window its OpenGL 1.1 alone.
+    pub remote: bool,
+}
+
+impl Situation {
+    /// The service's state ([`Service::query`]) and the session's (`perfy_win::session::is_remote_session`).
+    pub fn query() -> Situation {
+        Situation {
+            service: Service::query(),
+            remote: perfy_win::session::is_remote_session(),
+        }
+    }
+
+    /// On the PC's own screen, with the service in `service`'s state.
+    pub fn local(service: Service) -> Situation {
+        Situation {
+            service,
+            remote: false,
+        }
+    }
+}
+
 /// The message box of a window that could not start or stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -137,12 +288,56 @@ pub struct RunError {
 }
 
 impl From<String> for RunError {
-    /// A refusal before eframe starts (the OpenGL library override, a release build's `--pipe`): standard error alone.
+    /// A refusal before eframe starts (a release build's `--pipe`, the single-instance stand-in): standard error alone.
     fn from(message: String) -> Self {
         RunError {
             message,
             notice: None,
         }
+    }
+}
+
+/// Whether this process has a standard-error handle. A start from a terminal or a script has one (a console or a
+/// redirection); a Start-menu start has none: `perfy.exe` is detached from any console (DEC-98), and the shell passes
+/// no handles, so `GetStdHandle` gives none (std's `AsRawHandle` for `Stderr` returns a null handle then).
+pub fn has_std_error() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    !std::io::stderr().as_raw_handle().is_null()
+}
+
+/// The refusal `message` of the OpenGL library override ([`GL_LIBRARY_OVERRIDE`], `ui::check_environment`): with a
+/// box only when the process has no standard error (`std_error` false: a Start-menu start, where the line is read by
+/// nobody); a start from a terminal or a script, which reads the line, gets none.
+pub fn override_refusal(message: String, std_error: bool) -> RunError {
+    RunError {
+        message,
+        notice: (!std_error).then(override_notice),
+    }
+}
+
+/// The box of the OpenGL library override's refusal: what is refused and why, and how the user removes the variable
+/// in Windows' Environment Variables dialog (user variables, or the system's with an administrator account).
+pub fn override_notice() -> Notice {
+    let text = [
+        format!(
+            "The Perfy window cannot open, because the environment variable {GL_LIBRARY_OVERRIDE} is set. It would \
+             choose the graphics (OpenGL) library that the window loads, so Perfy does not open the window while it \
+             is set."
+        ),
+        format!(
+            "To remove it, search the Start menu for \"Edit environment variables for your account\" and open it, \
+             select {GL_LIBRARY_OVERRIDE} under \"User variables\", click Delete, then OK. Then open {SHORTCUT} again \
+             from the Start menu."
+        ),
+        format!(
+            "If {GL_LIBRARY_OVERRIDE} is listed under \"System variables\" instead, delete it there with an \
+             administrator account: search the Start menu for \"Edit the system environment variables\", click \
+             \"Environment Variables\", select it under \"System variables\", click Delete, then OK."
+        ),
+    ];
+    Notice {
+        caption: CAPTION,
+        text: text.join("\n\n"),
     }
 }
 
@@ -191,6 +386,7 @@ pub fn label(kind: Kind, inner: &str) -> Failure {
     };
     Failure {
         part,
+        origin: None,
         text: text.trim().to_owned(),
     }
 }
@@ -216,12 +412,17 @@ pub fn creating<T, E>(stage: &Cell<Stage>, create: impl FnOnce() -> Result<T, E>
 }
 
 /// Runs `run` (eframe's run) and says how it ended: a panic that unwinds out of it is caught here, so that the
-/// window's failure gets its box instead of ending the process with the panic message on standard error alone.
+/// window's failure gets its box instead of ending the process with the panic message on standard error alone. A
+/// panic's origin comes from the file that the hook of [`record_panics`] recorded on this thread ([`Origin::Other`]
+/// without the hook).
 pub fn run_guarded(run: impl FnOnce() -> Result<(), eframe::Error>) -> End {
     match catch_unwind(AssertUnwindSafe(run)) {
         Ok(Ok(())) => End::Closed,
         Ok(Err(e)) => End::Error(reason(&e)),
-        Err(payload) => End::Panic(panic_message(payload.as_ref())),
+        Err(payload) => End::Panic {
+            message: panic_message(payload.as_ref()),
+            origin: origin(last_panic_file().as_deref()),
+        },
     }
 }
 
@@ -236,12 +437,12 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 /// Runs the window and says how it ended. `run` stands for eframe's run (`eframe::run_native` in `ui::run`): it is
 /// given the application creator made of `create`, which records how far the window got ([`creating`]: eframe
 /// calls the creator once the window, its OpenGL context and its painter have started). A closed window is
-/// `Ok(())`; any other end is the line for standard error and the box ([`outcome`]), and only then is `service`
-/// asked for the service's state.
+/// `Ok(())`; any other end is the line for standard error and the box ([`outcome`]), and only then is `situation`
+/// asked for the state of the service and the session.
 pub fn run_window(
     run: impl for<'a> FnOnce(eframe::AppCreator<'a>) -> eframe::Result,
     create: impl FnOnce(&eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, String>,
-    service: impl FnOnce() -> Service,
+    situation: impl FnOnce() -> Situation,
     redaction: &Redaction,
 ) -> Result<(), RunError> {
     let stage = Cell::new(Stage::Renderer);
@@ -251,67 +452,72 @@ pub fn run_window(
             creating(reached, || create(cc)).map_err(Into::into)
         }))
     });
-    outcome(stage.get(), end, service, redaction)
+    outcome(stage.get(), end, situation, redaction)
 }
 
 /// What `ui::run` returns once eframe's run ended at `stage` the way `end` says: success for a closed window, else
-/// the line for standard error and the box ([`notice`]); `service` is asked only then.
+/// the line for standard error and the box ([`notice`]); `situation` is asked only then.
 pub fn outcome(
     stage: Stage,
     end: End,
-    service: impl FnOnce() -> Service,
+    situation: impl FnOnce() -> Situation,
     redaction: &Redaction,
 ) -> Result<(), RunError> {
     let failure = match end {
         End::Closed => return Ok(()),
         End::Error(failure) => failure,
-        End::Panic(message) => Failure {
+        End::Panic { message, origin } => Failure {
             part: panic_part(&message),
+            origin: Some(origin),
             text: format!("panic: {message}"),
         },
     };
     Err(RunError {
-        notice: Some(notice(
-            stage,
-            failure.part,
-            service(),
-            &failure.text,
-            redaction,
-        )),
+        notice: Some(notice(stage, &failure, situation(), redaction)),
         message: failure.text,
     })
 }
 
-/// The box for a run that ended at `stage` on the failure `raw` of `part`: what happened, what the user can do,
-/// what Perfy's service does meanwhile, and `raw` as a technical detail ([`detail`]). Only a failure of the graphics
-/// while the renderer starts is put down to the graphics; the service is said to keep recording only while it has a
-/// process.
+/// The box for a run that ended at `stage` on `failure`: what happened, what the user can do, what Perfy's service
+/// does meanwhile, and the failure's text as a technical detail ([`detail`]). Only a failure of the graphics while the
+/// renderer starts is put down to the graphics, and in a Remote Desktop session to the session; a window that stopped
+/// while it ran gets the advice of [`again`]; the service is said to keep recording only while it has a process.
 pub fn notice(
     stage: Stage,
-    part: Part,
-    service: Service,
-    raw: &str,
+    failure: &Failure,
+    situation: Situation,
     redaction: &Redaction,
 ) -> Notice {
     let driver = "the latest driver for your graphics card, from Windows Update or from the website of your PC's \
                   or graphics card's maker";
-    let (what, todo) = match (stage, part) {
+    let open = format!("Open {SHORTCUT} again from the Start menu.");
+    let (what, todo) = match (stage, failure.part) {
+        (Stage::Renderer, Part::Graphics) if situation.remote => (
+            "The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 \
+             graphics here.",
+            format!("Open {SHORTCUT} on the PC's own screen."),
+        ),
         (Stage::Renderer, Part::Graphics) => (
             "The Perfy window could not start, because its graphics (OpenGL) did not start.",
-            format!("Install {driver}. Then open {SHORTCUT} again from the Start menu."),
-        ),
-        (Stage::Renderer | Stage::Application, _) => (
-            "The Perfy window could not start.",
-            format!("Open {SHORTCUT} again from the Start menu."),
-        ),
-        (Stage::Running, _) => (
-            "The Perfy window stopped.",
             format!(
-                "Open {SHORTCUT} again from the Start menu. If the window stops again, install {driver}."
+                "Install {driver}. In a virtual machine, turn on its 3D graphics acceleration, if it has that \
+                 setting. Then open {SHORTCUT} again from the Start menu."
             ),
         ),
+        (Stage::Renderer | Stage::Application, _) => ("The Perfy window could not start.", open),
+        (Stage::Running, part) => (
+            "The Perfy window stopped.",
+            match again(part, failure.origin) {
+                Again::Driver => format!("{open} If the window stops again, install {driver}."),
+                Again::Report => format!(
+                    "{open} If the window stops again, report the problem on Perfy's issue page on GitHub, with \
+                     the technical detail below (Ctrl+C copies the text of this box)."
+                ),
+                Again::Nothing => open,
+            },
+        ),
     };
-    let service = match service {
+    let service = match situation.service {
         Service::Running => Some(
             "Perfy's service does not need the window: it will keep recording in the background.",
         ),
@@ -321,7 +527,7 @@ pub fn notice(
         ),
         Service::Unknown => None,
     };
-    let detail = format!("{TECHNICAL_DETAIL}: {}", detail(raw, redaction));
+    let detail = format!("{TECHNICAL_DETAIL}: {}", detail(&failure.text, redaction));
     let paragraphs: Vec<&str> = [
         Some(what),
         Some(todo.as_str()),
@@ -398,8 +604,13 @@ mod tests {
         Redaction::new(None, &[])
     }
 
+    /// On the PC's own screen, with the service running.
+    fn local() -> Situation {
+        Situation::local(Service::Running)
+    }
+
     fn text(stage: Stage, end: End) -> String {
-        outcome(stage, end, || Service::Running, &redaction())
+        outcome(stage, end, local, &redaction())
             .unwrap_err()
             .notice
             .expect("a box")
@@ -409,6 +620,7 @@ mod tests {
     fn failed(part: Part, text: &str) -> Failure {
         Failure {
             part,
+            origin: None,
             text: text.to_owned(),
         }
     }
@@ -425,15 +637,13 @@ mod tests {
     #[test]
     fn a_closed_window_ends_without_a_line_or_a_box() {
         for stage in [Stage::Renderer, Stage::Application, Stage::Running] {
-            assert_eq!(
-                outcome(stage, End::Closed, || Service::Running, &redaction()),
-                Ok(())
-            );
+            assert_eq!(outcome(stage, End::Closed, local, &redaction()), Ok(()));
         }
     }
 
-    /// The graphics did not start (S-F13: a driver without OpenGL 2, Remote Desktop, a virtual machine): the box says
-    /// so, names the graphics driver and the Start-menu shortcut, and that the service records on.
+    /// The graphics did not start on the PC's own screen (S-F13: a driver without OpenGL 2, a virtual machine without
+    /// 3D acceleration): the box says so, names the graphics driver, a virtual machine's 3D acceleration and the
+    /// Start-menu shortcut, and that the service records on.
     #[test]
     fn a_renderer_whose_graphics_did_not_start_names_the_graphics_driver() {
         assert_eq!(
@@ -443,10 +653,62 @@ mod tests {
             ),
             "The Perfy window could not start, because its graphics (OpenGL) did not start.\n\n\
              Install the latest driver for your graphics card, from Windows Update or from the website of your PC's \
-             or graphics card's maker. Then open Perfy again from the Start menu.\n\n\
+             or graphics card's maker. In a virtual machine, turn on its 3D graphics acceleration, if it has that \
+             setting. Then open Perfy again from the Start menu.\n\n\
              Perfy's service does not need the window: it will keep recording in the background.\n\n\
              Technical detail: OpenGL: egui_glow requires opengl 2.0+."
         );
+    }
+
+    /// In a Remote Desktop session Windows gives the window its OpenGL 1.1 alone, so a driver cannot help: the box
+    /// says so and sends the user to the PC's own screen, without the driver advice.
+    #[test]
+    fn a_renderer_whose_graphics_did_not_start_in_remote_desktop_names_the_session() {
+        let remote = Situation {
+            service: Service::Running,
+            remote: true,
+        };
+        let shown = notice(
+            Stage::Renderer,
+            &failed(Part::Graphics, "OpenGL: egui_glow requires opengl 2.0+."),
+            remote,
+            &redaction(),
+        );
+        assert_eq!(
+            shown.text,
+            "The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 \
+             graphics here.\n\n\
+             Open Perfy on the PC's own screen.\n\n\
+             Perfy's service does not need the window: it will keep recording in the background.\n\n\
+             Technical detail: OpenGL: egui_glow requires opengl 2.0+."
+        );
+    }
+
+    /// A Remote Desktop session changes only the box of graphics that did not start: a window that did not start
+    /// for another reason, or that stopped, gets the same box as on the PC's own screen.
+    #[test]
+    fn a_remote_session_changes_only_the_box_of_graphics_that_did_not_start() {
+        let cases = [
+            (Stage::Renderer, Part::Window),
+            (Stage::Application, Part::Application),
+            (Stage::Running, Part::Graphics),
+            (Stage::Running, Part::Window),
+        ];
+        let differs = cases.map(|(stage, part)| {
+            let at = |remote| {
+                notice(
+                    stage,
+                    &failed(part, "x"),
+                    Situation {
+                        service: Service::Running,
+                        remote,
+                    },
+                    &redaction(),
+                )
+            };
+            at(true) != at(false)
+        });
+        assert_eq!(differs, [false; 4]);
     }
 
     /// A window that Windows did not create (glutin-winit creates it before OpenGL, `Kind::NoGlutinConfigsWindow`)
@@ -474,16 +736,21 @@ mod tests {
     fn a_panic_while_the_renderer_starts_blames_the_graphics_only_for_the_pixel_format() {
         let pixel_format = outcome(
             Stage::Renderer,
-            End::Panic(
-                "failed to find a matching configuration for creating glutin config".to_owned(),
-            ),
-            || Service::Running,
+            End::Panic {
+                message: "failed to find a matching configuration for creating glutin config"
+                    .to_owned(),
+                origin: Origin::Graphics,
+            },
+            local,
             &redaction(),
         )
         .unwrap_err();
         let other = text(
             Stage::Renderer,
-            End::Panic("Failed to get window handle".to_owned()),
+            End::Panic {
+                message: "Failed to get window handle".to_owned(),
+                origin: Origin::Graphics,
+            },
         );
         let shown = pixel_format.notice.expect("a box").text;
         assert_eq!(
@@ -522,8 +789,8 @@ mod tests {
         );
     }
 
-    /// A failure while the window runs (a buffer swap that fails after a driver reset, a panic): open it again, and
-    /// the driver if it stops again.
+    /// A failure of the graphics while the window runs (a buffer swap that fails after a driver reset): open it
+    /// again, and the driver if it stops again.
     #[test]
     fn a_window_that_stopped_asks_to_open_it_again() {
         assert_eq!(
@@ -539,6 +806,158 @@ mod tests {
         );
     }
 
+    /// The second paragraph of the box of a window that stopped while it ran: its advice.
+    fn stopped_advice(end: End) -> String {
+        let text = text(Stage::Running, end);
+        text.split("\n\n").nth(1).unwrap_or_default().to_owned()
+    }
+
+    fn panicked(origin: Origin) -> End {
+        End::Panic {
+            message: "attempt to subtract with overflow".to_owned(),
+            origin,
+        }
+    }
+
+    /// A panic in Perfy's own code, or in another crate than the window's (egui, the standard library, no location),
+    /// is no driver's fault: the box asks the user to report it with the technical detail.
+    #[test]
+    fn a_window_stopped_by_a_panic_in_perfys_code_asks_for_a_report() {
+        let report = "Open Perfy again from the Start menu. If the window stops again, report the problem on \
+                      Perfy's issue page on GitHub, with the technical detail below (Ctrl+C copies the text of this \
+                      box).";
+        assert_eq!(
+            [
+                stopped_advice(panicked(Origin::Perfy)),
+                stopped_advice(panicked(Origin::Other))
+            ],
+            [report, report]
+        );
+    }
+
+    /// A panic in the window's OpenGL code (eframe, egui_glow, glutin) keeps the driver advice; one in winit, and a
+    /// window error, get none.
+    #[test]
+    fn a_window_stopped_in_its_graphics_keeps_the_driver_advice_and_its_window_gets_none() {
+        let driver = "Open Perfy again from the Start menu. If the window stops again, install the latest driver \
+                      for your graphics card, from Windows Update or from the website of your PC's or graphics \
+                      card's maker.";
+        let open = "Open Perfy again from the Start menu.";
+        assert_eq!(
+            [
+                stopped_advice(panicked(Origin::Graphics)),
+                stopped_advice(panicked(Origin::Window)),
+                stopped_advice(failure(Part::Window, "window events: x")),
+            ],
+            [driver, open, open]
+        );
+    }
+
+    /// The advice of a window that stopped, for each part and origin: a panic's origin decides (the window's OpenGL
+    /// code the driver, winit nothing, any other crate a report); an error's part decides otherwise (the graphics the
+    /// driver, any other part nothing).
+    #[test]
+    fn the_advice_after_a_stop_follows_the_origin_then_the_part() {
+        let parts = [
+            Part::Graphics,
+            Part::Window,
+            Part::Application,
+            Part::Unknown,
+        ];
+        let by = |origin| parts.map(|part| again(part, origin));
+        assert_eq!(
+            [
+                by(None),
+                by(Some(Origin::Graphics)),
+                by(Some(Origin::Window)),
+                by(Some(Origin::Perfy)),
+                by(Some(Origin::Other)),
+            ],
+            [
+                [
+                    Again::Driver,
+                    Again::Nothing,
+                    Again::Nothing,
+                    Again::Nothing
+                ],
+                [Again::Driver; 4],
+                [Again::Nothing; 4],
+                [Again::Report; 4],
+                [Again::Report; 4],
+            ]
+        );
+    }
+
+    /// A panic's source file gives its origin: Perfy's crates (relative to the workspace, as Cargo compiles them, or
+    /// under the remapped checkout of a release build) against the window's crates in Cargo's registry (a debug
+    /// build's profile folder, a release build's remapped `%CARGO_HOME%`), and anything else.
+    #[test]
+    fn a_panics_file_gives_its_origin() {
+        let registry = r"C:\Users\Ann\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f";
+        let files = [
+            r"crates\perfy\src\ui\app.rs".to_owned(),
+            r"crates\perfy-model\src\units.rs".to_owned(),
+            r"%PERFY%\crates\perfy-ipc\src\client.rs".to_owned(),
+            format!(r"{registry}\eframe-0.37.0\src\native\glow_integration.rs"),
+            format!(r"{registry}\egui_glow-0.37.0\src\painter.rs"),
+            "%CARGO_HOME%/registry/src/index.crates.io-1949cf8c6b5b557f/glutin-0.32.3/src/api/wgl/context.rs"
+                .to_owned(),
+            format!(r"{registry}\glutin-winit-0.5.0\src\lib.rs"),
+            format!(r"{registry}\winit-0.30.13\src\platform_impl\windows\event_loop.rs"),
+            format!(r"{registry}\egui-winit-0.37.0\src\lib.rs"),
+            format!(r"{registry}\egui-0.37.0\src\context.rs"),
+            format!(r"{registry}\perfy-0.1.0\src\lib.rs"),
+            "/rustc/0123456789abcdef/library/core/src/option.rs".to_owned(),
+            r"crates\perfyx\src\lib.rs".to_owned(),
+        ];
+        let origins: Vec<Origin> = files.iter().map(|f| origin(Some(f))).collect();
+        assert_eq!(
+            (origins, origin(None)),
+            (
+                vec![
+                    Origin::Perfy,
+                    Origin::Perfy,
+                    Origin::Perfy,
+                    Origin::Graphics,
+                    Origin::Graphics,
+                    Origin::Graphics,
+                    Origin::Graphics,
+                    Origin::Window,
+                    Origin::Window,
+                    Origin::Other,
+                    Origin::Other,
+                    Origin::Other,
+                    Origin::Other,
+                ],
+                Origin::Other
+            )
+        );
+    }
+
+    /// The hook records where a panic happened on the panicking thread, and the guarded run reads it: a panic in this
+    /// file is Perfy's own; a panic of another thread leaves this thread's record alone; the record is read once.
+    #[test]
+    fn the_panic_hook_locates_the_panic_that_ended_the_run() {
+        record_panics();
+        let end = run_guarded(|| panic!("in App::ui"));
+        let other_thread = std::thread::spawn(|| {
+            catch_unwind(|| panic!("in the data thread")).is_err() && last_panic_file().is_some()
+        })
+        .join();
+        let here = last_panic_file();
+        assert_eq!(
+            (end, other_thread.ok(), here),
+            (
+                End::Panic {
+                    message: "in App::ui".to_owned(),
+                    origin: Origin::Perfy
+                },
+                Some(true),
+                None
+            )
+        );
+    }
+
     /// The box says that the service keeps recording only while it has a process; stopped (or not installed), the box
     /// says that nothing is recorded and how to start it, in the words of the window's connection notice; without an
     /// answer it says nothing about the service (global rule: every promise of a text true in the code).
@@ -547,9 +966,8 @@ mod tests {
         let paragraphs = |service: Service| {
             let text = notice(
                 Stage::Application,
-                Part::Application,
-                service,
-                "x",
+                &failed(Part::Application, "x"),
+                Situation::local(service),
                 &redaction(),
             )
             .text;
@@ -744,13 +1162,17 @@ mod tests {
             creating(&failed, || Err("cannot start the data thread".to_owned())),
             creating(&created, || Ok(())),
         ];
+        record_panics();
         let end = run_guarded(|| creating(&panicked, || panic!("in App::new")));
         assert_eq!(
             ([failed.get(), panicked.get(), created.get()], results, end),
             (
                 [Stage::Application, Stage::Application, Stage::Running],
                 [Err("cannot start the data thread".to_owned()), Ok(())],
-                End::Panic("in App::new".to_owned())
+                End::Panic {
+                    message: "in App::new".to_owned(),
+                    origin: Origin::Perfy
+                }
             )
         );
     }
@@ -758,6 +1180,7 @@ mod tests {
     /// The run's three ends: a closed window, an error and a panic, which is caught.
     #[test]
     fn the_guarded_run_reports_a_closed_window_an_error_and_a_panic() {
+        record_panics();
         let ends = [
             run_guarded(|| Ok(())),
             run_guarded(|| {
@@ -773,8 +1196,14 @@ mod tests {
             [
                 End::Closed,
                 failure(Part::Application, "cannot start the data thread: denied"),
-                End::Panic("swap failed".to_owned()),
-                End::Panic("no message".to_owned()),
+                End::Panic {
+                    message: "swap failed".to_owned(),
+                    origin: Origin::Perfy
+                },
+                End::Panic {
+                    message: "no message".to_owned(),
+                    origin: Origin::Perfy
+                },
             ]
         );
     }
@@ -815,13 +1244,13 @@ mod tests {
             first(run_window(
                 |_| Err(graphics_error()),
                 blank,
-                || Service::Running,
+                local,
                 &redaction(),
             )),
             first(run_window(
                 |creator| call(creator).map(drop),
                 |_| Err("cannot start the data thread: denied".to_owned()),
-                || Service::Running,
+                local,
                 &redaction(),
             )),
             first(run_window(
@@ -830,7 +1259,7 @@ mod tests {
                     Err(graphics_error())
                 },
                 blank,
-                || Service::Running,
+                local,
                 &redaction(),
             )),
             first(run_window(
@@ -839,7 +1268,7 @@ mod tests {
                     panic!("in App::ui")
                 },
                 blank,
-                || Service::Running,
+                local,
                 &redaction(),
             )),
         ];
@@ -863,7 +1292,7 @@ mod tests {
             blank,
             || {
                 asked.set(true);
-                Service::Running
+                local()
             },
             &redaction(),
         );
@@ -898,26 +1327,73 @@ mod tests {
         );
     }
 
-    /// A refusal before eframe starts is a line on standard error without a box: `tests/cli.rs` runs the binary into
-    /// the OpenGL library override's refusal, which a box would keep waiting.
-    #[test]
-    fn a_refusal_before_eframe_writes_its_line_and_shows_no_box() {
-        let refusal =
-            RunError::from("GLUTIN_WGL_OPENGL_DLL is set; remove it to open the window".to_owned());
+    const OVERRIDE_REFUSAL: &str = "GLUTIN_WGL_OPENGL_DLL is set; remove it to open the window";
+
+    /// What `report` writes and shows for `error`: the lines on standard error and the boxes passed to `show`.
+    fn reported(error: &RunError) -> (String, Vec<Notice>) {
         let mut err = Vec::new();
-        let mut asked = false;
-        report(&refusal, &mut err, |_| {
-            asked = true;
+        let mut shown = Vec::new();
+        report(error, &mut err, |notice| {
+            shown.push(notice.clone());
             Ok(true)
         });
+        (String::from_utf8(err).unwrap(), shown)
+    }
+
+    /// The OpenGL library override's refusal in a process with standard error (a terminal, a script, `tests/cli.rs`):
+    /// its line alone, no box. A release build's `--pipe` refusal has none either.
+    #[test]
+    fn a_refusal_before_eframe_with_standard_error_writes_its_line_and_shows_no_box() {
+        let line = format!("perfy: the window failed: {OVERRIDE_REFUSAL}\n");
         assert_eq!(
-            (String::from_utf8(err).unwrap(), asked),
+            [
+                reported(&override_refusal(OVERRIDE_REFUSAL.to_owned(), true)),
+                reported(&RunError::from(OVERRIDE_REFUSAL.to_owned())),
+            ],
+            [(line.clone(), vec![]), (line, vec![])]
+        );
+    }
+
+    /// Without standard error (a Start-menu start), the refusal writes its line and shows the box that names the
+    /// variable and how to remove it.
+    #[test]
+    fn a_refusal_of_the_opengl_override_without_standard_error_shows_its_box() {
+        assert_eq!(
+            reported(&override_refusal(OVERRIDE_REFUSAL.to_owned(), false)),
             (
-                "perfy: the window failed: GLUTIN_WGL_OPENGL_DLL is set; remove it to open the window\n"
-                    .to_owned(),
-                false
+                format!("perfy: the window failed: {OVERRIDE_REFUSAL}\n"),
+                vec![override_notice()]
             )
         );
+    }
+
+    /// The box of the refusal: what is refused and why, the steps in Windows' Environment Variables dialog for a
+    /// user variable and for a system variable, and the Start menu's Perfy.
+    #[test]
+    fn the_opengl_override_box_says_how_to_remove_the_variable() {
+        assert_eq!(
+            override_notice(),
+            Notice {
+                caption: "Perfy",
+                text: "The Perfy window cannot open, because the environment variable GLUTIN_WGL_OPENGL_DLL is \
+                       set. It would choose the graphics (OpenGL) library that the window loads, so Perfy does not \
+                       open the window while it is set.\n\n\
+                       To remove it, search the Start menu for \"Edit environment variables for your account\" and \
+                       open it, select GLUTIN_WGL_OPENGL_DLL under \"User variables\", click Delete, then OK. Then \
+                       open Perfy again from the Start menu.\n\n\
+                       If GLUTIN_WGL_OPENGL_DLL is listed under \"System variables\" instead, delete it there with an \
+                       administrator account: search the Start menu for \"Edit the system environment variables\", \
+                       click \"Environment Variables\", select it under \"System variables\", click Delete, then OK."
+                    .to_owned()
+            }
+        );
+    }
+
+    /// The test process has standard error (nextest captures it through a pipe): the refusal of a test run, like
+    /// `tests/cli.rs`'s, carries no box.
+    #[test]
+    fn os_a_test_process_has_standard_error() {
+        assert!(has_std_error());
     }
 
     /// A box that fails adds its own line after the failure's.
@@ -951,7 +1427,7 @@ mod tests {
                 Part::Application,
                 Part::Unknown,
             ] {
-                let text = notice(stage, part, Service::Running, "x", &redaction()).text;
+                let text = notice(stage, &failed(part, "x"), local(), &redaction()).text;
                 assert!(
                     text.to_lowercase().contains(&format!(
                         "open {} again from the start menu",
@@ -961,5 +1437,10 @@ mod tests {
                 );
             }
         }
+        let refused = override_notice().text;
+        assert!(
+            refused.contains(&format!("Then open {SHORTCUT} again from the Start menu.")),
+            "{refused}"
+        );
     }
 }

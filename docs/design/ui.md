@@ -183,14 +183,30 @@ its error on standard error, which nobody read, and ended (S-F13 of the
 - `ui::run` runs eframe through `ui::start::run_window`, which catches a panic that unwinds out of eframe (eframe
   0.37 panics when the pixel-format search finds no format) and records how far the window got through the
   application creator (eframe calls it once the window, its OpenGL context and its painter have started). An error
-  and a panic end the run the same way. The stage and the part that failed choose the box (`ui::start::notice`):
+  and a panic end the run the same way. The stage, the part that failed, where a panic happened and the session choose
+  the box (`ui::start::notice`):
 
   | Stage and part | First line | Advice |
   |---|---|---|
-  | The renderer, and the graphics failed: glutin's display, pixel-format search, context or surface, egui_glow's painter, or eframe's panic of a failed pixel-format search | The Perfy window could not start, because its graphics (OpenGL) did not start. | Install the latest driver for the graphics card (Windows Update or the maker's website), then open Perfy again from the Start menu |
+  | The renderer, and the graphics failed: glutin's display, pixel-format search, context or surface, egui_glow's painter, or eframe's panic of a failed pixel-format search; in a Remote Desktop session | The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 graphics here. | Open Perfy on the PC's own screen |
+  | The same on the PC's own screen | The Perfy window could not start, because its graphics (OpenGL) did not start. | Install the latest driver for the graphics card (Windows Update or the maker's website); in a virtual machine, turn on its 3D graphics acceleration, if it has that setting; then open Perfy again from the Start menu |
   | The renderer, and another part failed: the window or its event loop (winit; on WGL, glutin-winit creates the window before OpenGL, and eframe reports its failure as `NoGlutinConfigs`, told apart by its winit source), or a panic that names no part | The Perfy window could not start. | Open Perfy again from the Start menu |
   | The application creator (it starts the data thread) | The Perfy window could not start. | Open Perfy again from the Start menu |
-  | After it: the window ran | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, install the latest driver |
+  | After it: the window ran, and the graphics failed (an OpenGL error such as a failed buffer swap, or a panic in eframe, egui_glow, glow or glutin) | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, install the latest driver |
+  | The window ran, and a panic happened in Perfy's own crates or in another crate (egui, egui_plot, the standard library) | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, report the problem on Perfy's issue page on GitHub with the technical detail (Ctrl+C copies the box's text) |
+  | The window ran, and the window failed (a winit error, or a panic in winit or egui-winit) | The Perfy window stopped. | Open Perfy again from the Start menu |
+
+  Remote Desktop (`perfy_win::session::is_remote_session`, `GetSystemMetrics(SM_REMOTESESSION)`, asked only once the
+  window failed): without a policy that lets a Remote Desktop session use the graphics card, Windows can give it its
+  OpenGL 1.1 alone, and eframe then fails with "OpenGL: egui_glow requires opengl 2.0+.", which no driver changes.
+  Where a panic happened (`ui::start::Origin`): `perfy.exe` installs a panic hook (`ui::start::record_panics`, in
+  `main`) that records the source file of each panic on the panicking thread, then calls the default hook (the line
+  on standard error stays). winit catches a panic of a window message's handler and raises it again with
+  `resume_unwind`, which calls no hook and carries no location, so the hook is the one place that sees it.
+  `ui::start::origin` reads the crate from the file: a registry folder `<name>-<version>` for eframe, egui_glow,
+  glow, glutin, glutin-winit and glutin_wgl_sys (the graphics) or winit and egui-winit (the window), `crates\perfy`
+  or `crates\perfy-*` for Perfy's own crates, anything else (or no file) another crate. The record holds one path per
+  thread and is read once.
 
   The box then says what Perfy's service does meanwhile, from the Service Control Manager's answer for the service
   `Perfy` (`ui::start::Service::query`, `SERVICE_QUERY_STATUS` only): with a process, "Perfy's service does not need
@@ -217,9 +233,14 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   program creates on `WinSta0` is seen only if that program switches to it. A box in any of these places would
   keep the process waiting for ever. A locked session keeps `Default` as the thread's desktop, so its box is seen
   at sign-in. The line on standard error stays.
-- A refusal before eframe starts (the OpenGL library override `GLUTIN_WGL_OPENGL_DLL`, a release build's `--pipe`)
-  shows no box: standard error alone, as before. `tests/cli.rs` runs the binary into the override's refusal, which a
-  box would keep waiting.
+- The refusal of the OpenGL library override `GLUTIN_WGL_OPENGL_DLL` (before eframe starts) shows a box only when the
+  process has no standard-error handle (`ui::start::override_refusal`, `ui::start::has_std_error`): a Start-menu
+  start has none (no console, DEC-98, and no handles from the shell), so its box says that the window cannot open
+  while the variable is set and how to remove it ("Edit environment variables for your account" in the Start menu,
+  the variable under "User variables", Delete, OK; under "System variables", "Edit the system environment
+  variables" with an administrator account), then to open Perfy again from the Start menu. A start from a terminal
+  or a script has a handle and keeps standard error alone; `tests/cli.rs` runs the binary into the refusal with a
+  pipe, which a box would keep waiting. A release build's `--pipe` refusal (a command line) shows no box.
 - One renderer: eframe's glow backend. The `wgpu` feature is off (§8), so no second renderer is tried.
 - Lost context: eframe reports none. eframe 0.37 creates its OpenGL context without robustness attributes (glutin's
   default `Robustness::NotRobust`; `context_attributes_to_try` in its glow integration sets none). "The default value
@@ -234,11 +255,15 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   run, so the window is not started again by itself. Open: detecting such a reset needs a robust context, which
   eframe's `NativeOptions` cannot ask for
   ([pending note](review-notes/performance-stability-pending-2026-11-17.md), item 266).
-- Tests: `ui::start::tests`: the texts by stage, part and service state, the run with stand-ins for eframe's run
+- Tests: `ui::start::tests`: the texts by stage, part, origin, session and service state, the advice after a stop
+  for each part and origin, the origin of a panic's file, the hook's record (a panic in Perfy's code, another
+  thread's panic), the override's refusal with and without standard error and its box, the run with stand-ins for
+  eframe's run
   (where it failed, and a closed window that asks nothing), every kind of eframe's error, the detail's source
   locations, profile folders and bound, the line and the box of `report`, the shortcut's name. `perfy-win`
   `dialog::tests`: the decision of `can_show`, a window station of the process's own, `error_box` on a hidden
-  desktop (it returns without a box), the removal of the raw input. No test shows a box that someone could see
+  desktop (it returns without a box), the removal of the raw input; `session::tests`: the console session is not a
+  Remote Desktop session. No test shows a box that someone could see
   ([testing.md](../dev/testing.md) section 1).
 
 ## 2. DataSource

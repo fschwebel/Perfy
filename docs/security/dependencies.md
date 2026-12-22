@@ -212,7 +212,9 @@ Added on 2026-12-21 for item 266 (S-F13; no new crate or version; `user32.dll`, 
 `RegisterRawInputDevices` (in the tests also `GetRegisteredRawInputDevices`) from `Win32_UI_Input`, compiled before
 as a part of `Win32_UI_Input_KeyboardAndMouse`, for `perfy_win::dialog::stop_raw_input`: the box `perfy.exe` shows
 when its window cannot start or stops ([../design/ui.md](../design/ui.md) §1.3). Only `perfy.exe` calls them; no
-import list changes.
+import list changes. Added on 2026-12-22 for the same box (no new crate, version or feature): `GetSystemMetrics`
+with `SM_REMOTESESSION` from `Win32_UI_WindowsAndMessaging` (`user32.dll`, already imported by `perfy.exe`) for
+`perfy_win::session::is_remote_session`.
 
 Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
 `Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,

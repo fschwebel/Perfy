@@ -26,6 +26,9 @@ fn main() -> ExitCode {
         if args.peek().is_some() {
             args.next();
         }
+        // Item 266: the box of a window that stopped advises by where a panic happened, which only a panic hook
+        // sees (`ui::start::record_panics`).
+        ui::start::record_panics();
         let options = match parse_ui_args(args) {
             Ok(o) => o,
             Err(e) => {

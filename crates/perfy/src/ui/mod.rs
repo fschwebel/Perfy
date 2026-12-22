@@ -278,9 +278,10 @@ fn pipe_feed(
 /// Opens the window and blocks until it is closed; or, when a Perfy window of this user is already open in this
 /// session, brings that window forward and returns at once ([`single`]). When eframe cannot start the window or
 /// stops it (an error, or a panic that unwinds out of it), the error carries the message box that `perfy.exe` shows
-/// ([`start`], S-F13); a refusal before eframe starts carries none.
+/// ([`start`], S-F13). The refusal of the OpenGL library override carries a box only when the process has no standard
+/// error ([`start::override_refusal`]); the other refusals before eframe starts carry none.
 pub fn run(options: UiOptions) -> Result<(), start::RunError> {
-    check_environment()?;
+    check_environment().map_err(|m| start::override_refusal(m, start::has_std_error()))?;
     let endpoint = endpoint(&options)?;
     let instance = match &options.test_instance {
         Some(name) => Ok(single::Instance::test(&single::test_instance_name(name)?)),
@@ -344,7 +345,7 @@ pub fn run(options: UiOptions) -> Result<(), start::RunError> {
                 .with_window_placement(placement),
             ))
         },
-        start::Service::query,
+        start::Situation::query,
         &perfy_model::sanitize::Redaction::from_env(None),
     )
 }
