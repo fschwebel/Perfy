@@ -1852,10 +1852,17 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - M6b.7 2026-10-06: the analytics harness fed the live-mode classifier faster than real time and its 64-second
     queue dropped seconds; the harness uses the lossless mode.
   - item 522's first gate run (216e8ffd), 2026-12-21: perfy-collector
-    `system_log::tests::a_batch_the_store_refused_is_sent_again_first` gives the provider a store wait of 50 ms
+    `system_log::tests::a_batch_the_store_refused_is_sent_again_first` gave the provider a store wait of 50 ms
     (`with_store_wait`) for all three of its samples, the last of which must reach a real store's writer thread; under
-    the gate's load it failed after 5.4 s (the writer thread did not answer in time) and passed alone in 0.15 s. Open
-    (next step 566).
+    the gate's load it failed after 5.4 s (the writer thread did not answer in time) and passed alone in 0.15 s. Fixed
+    by item 566 (58656d8d), 2026-12-22: the 50 ms wait serves only the sample that meets the full queue, and the sample
+    that must reach the writer waits `system_log::STORE_WAIT` (10 s); 9 of 20 runs failed under load before, 0 of 20
+    after (BC-3540).
+  - item 539's first gate run (0898c461), 2026-12-22: perfy-collector
+    `analytics::tests::a_hold_with_nothing_waiting_is_harmless` (item 544) failed once under the gate's load with
+    "flush: SinkError(the writer thread did not answer in time)" and passed alone three times; its helper `hold` flushes
+    the collector's sink as the supervisor does at a hold, and that flush waits at most `SUSPEND_FLUSH_TIMEOUT` (1.2 s)
+    for the store's writer thread (read in the code, not run). Open (next step 588).
 
 ### BC-91 Retry without backoff on a condition that can persist
 
@@ -2397,15 +2404,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `query_timeline_leaves_out_only_the_labels_of_a_block_of_a_series_it_shows`,
     `query_timeline_counts_the_other_blocks_not_read`,
     `the_cross_scan_names_a_clock_block_that_does_not_decode_as_a_read_error`;
-    `workload_cmd_tests::the_inputs_lines_name_the_read_errors_of_the_optional_reads`. Open (next step 531): the window
-    shows the seconds the per-second `Timeline` leaves out as "Not recorded: no data from the Perfy service (...)"
-    (514-tests-3); the wire carries no cause.
+    `workload_cmd_tests::the_inputs_lines_name_the_read_errors_of_the_optional_reads`. The window showed the seconds the
+    per-second `Timeline` leaves out as "Not recorded: no data from the Perfy service (...)" (514-tests-3); fixed by
+    item 531 (below).
   - item 528 (20ab652d), 2026-12-22 (528-correctness-3, 528-robustness-3, 528-tests-1): Explain's answer for a second
     whose thinning label did not decode started with "process rows not read". The window therefore said that the
     second's stored processes could not be read and that it was explained from its label; in fact none are stored, and
     the label is what did not decode. Fixed: "labels not read at ..." (`timeline::LABELS_NOT_READ`) and the window's
     `Unreadable::Labels` with its own sentence. Tests: collector timeline, wire, window unit and ui_timeline (named in
     the commit).
+  - item 531 (8e760450), 2026-12-22 (514-tests-3): Bottlenecks' hover, cursor and Explain verdict, and Measurements'
+    lanes item's hover and cursor, gave the gap line "Not recorded: no data from the Perfy service (...)" for seconds
+    whose stored labels do not decode, in place or moved to quarantine. Fixed: protocol 10 carries the spans
+    (`TimelineNotRead`) and the window says "Not read: the stored labels of this block do not decode". Tests:
+    `ui_timeline` `a_second_not_read_is_worded_not_read_in_both_themes`,
+    `an_older_service_keeps_the_gap_words_without_an_error_in_both_themes`; `ui_history_lanes`
+    `a_second_not_read_is_worded_not_read_on_the_lanes_in_both_themes`.
+  - item 531's review (ba230189), 2026-12-22 (531-tests-1, 531-window-1): a second beside a not-read span in the same
+    gap was worded with the whole gap's extent and length, not-read seconds included, while the lane and the visible
+    period count them apart. Fixed: `recorded_gap` cuts the gap at the spans around the second. Test: `ui_timeline`
+    `a_second_beside_a_not_read_span_names_only_the_gap_part_in_both_themes`.
 
 ### BC-133 Action button not disabled while its request is in flight
 
@@ -7043,6 +7061,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     quarantined label blocks (`workload_cmd::quarantined_label_hours`) were read past `MAX_SCAN_HOURS`, up to the 720
     hours of the 30-day window; `left_out_hours` now counts those of a series the scan reads as unreadable without a
     read and reads the others within the 48 hours in all, newest first (BC-3492).
+  - review of item 557 (557-robustness-1), fixed in 90ddc5db, 2026-12-22: `advice_cmd::health_span` made two queries
+    over the kept history for every stored row that does not decode before D16's 30-day window, with no bound; it now
+    reads the envelope before the window in one query of one column per UTC day (at most `MAX_PX`), plus at most one
+    one-column query for a span that starts or ends inside the first or last column read (test
+    `advice_points_tests::d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time`: no query beyond
+    the envelope with 8 damaged days, 16 before).
 
 ### BC-976 A per-second fact counted over a workload's seconds without checking which process it describes
 
@@ -7081,7 +7105,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   unknown path (`SeriesReads::read_known`, `advice_reads::unread_spans`), for the series the reader uses only (BC-3321),
   leaving out what each series feeds (BC-3404).
   Since item 530: `rg -n "query_series\(" crates/perfy-collector/src`, for each reader of rollups or envelopes that
-  drops `QueryResult::corrupt` (D11, D17, H1-01's daily peaks, D16's envelope, the doctor's gap list; next step 557).
+  drops `QueryResult::corrupt` (D11, D17, H1-01's daily peaks, D16's envelope, the doctor's gap list; fixed by item 557,
+  BC-3546).
   Since item 528: the replay's label reads (the step rule's versions, the thinning labels, the stored references) and
   the analysed group's ticks rows. An undecodable block takes each read's own unknown path, never the absence of the
   label or of the second.
@@ -7146,8 +7171,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `advice_cpu::read` (D12, D13, D14), `workload_cmd::values` (H1-03), `nvme_temp_peaks`, `nvme_throttle`, Compare's
     `mean_of`, `doctor::collector_values` and, after its review (530-correctness-5), `query::render_now`; tests
     `advice_points_tests` (26). Checked: `x3d_placement_with`. Left: the recompute's reads, fixed by item 528 (below).
-    Open (next step 557): the readers of rollups and envelopes (`query_series`) drop `QueryResult::corrupt`: D11, D17,
-    H1-01's daily peaks, D16's envelope, the doctor's gap list.
+    Fixed by item 557 (below): the readers of rollups and envelopes (`query_series`) dropped `QueryResult::corrupt`:
+    D11, D17, H1-01's daily peaks, D16's envelope, the doctor's gap list.
   - item 528 (20ab652d), 2026-12-22: `recompute::InputStream::next` kept `RawRead::points` and dropped
     `RawRead::corrupt`. An analysed-group block in which the samples of a series the classifier reads did not decode
     therefore read as that series missing, and the relabel rewrote those seconds from the other inputs. On F10d's 04:00
@@ -7211,6 +7236,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound`. Class search: the other `read_series`
     callers in perfy-collector (`advice_reads`, `workload_cmd::day_values` and the label-hour read, the relabel's
     version read, the recompute's label and reference reads) already handle `corrupt` or quarantine.
+  - item 557 (bf03d5de, review fixes 90ddc5db), 2026-12-22: the readers of envelopes and rollups
+    (`StoreView::query_series`) read the stored rows that do not decode as time without data: D11 (`advice_drive`
+    `day_fills`, `latest_fill`, `day_rates`), D17 (`advice_cmd::drive_free`), D16 (`health_span`'s envelope before its
+    window), H1-01 (`workload_cmd::memory_need`) and the doctor's gap list. Fixed: they read through
+    `advice_reads::query_known`, whose spans reach `Telemetry::not_read`, the Inputs lines and the doctor's "not read in
+    the 1 s timeline" section (BC-3546). Open: the window's charts and the Records page's highest minute (BC-3546's
+    instances).
+  - item 558 (57e5f662, review fixes 930ca074), 2026-12-22: an optional read that failed whole passed the rules its
+    default input (an empty list, `None`), which D11, D12, D14, D15, D16, D17 and D18 took for a store without data.
+    Fixed: `advice_cmd::read_errors` passes a `NotRead::read_error` entry for each failed read (BC-3549).
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -7790,6 +7825,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   hatched as Not recorded; H3-02 (Medium): with a workload filter, other workloads' time was Not recorded.
 - **Search**: `rg -n "truncate|partition" crates/perfy-collector/src/ipc/timeline_wire.rs` and the Sessions reply (every
   reply list the window turns into coverage). The Sessions reply's sessions are not turned into coverage.
+  Since item 531, also `keep_newest` there, which keeps the newest episodes, sessions and not-read spans, and the
+  window's `cache::Answered::not_read_left_out`: check that each count left out that a reply carries is kept and worded.
 - **Prevention**: a reply never leaves recorded time uncovered without saying so: merge rather than cut
   (`coalesce`, never across a gap), and a filter's left-out time is named; the window draws only gaps the service
   reports, or uncovered time under a filter as neutral.
@@ -7799,6 +7836,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes`.
 - **Instances**:
   - 2026-10-14: Timeline runs and workload filter (N4 track svc); window: neutral "Filtered out" lane (N5 track uif).
+  - item 531's review (ba230189), 2026-12-22 (531-window-2, 531-wording-2): the window dropped the count of not-read
+    spans the service left out past its cap of 256 (`not_read_left_out`), so the seconds of the older spans were drawn
+    and worded as gaps with no notice. Fixed: `cache::Answered::not_read_left_out` (the service's count plus the
+    window's own drops, saturating), a "Not-read spans left out" row under Bottlenecks' lanes and a note under
+    Measurements' lanes item. Tests: `ui_timeline` `not_read_spans_left_out_are_named_in_both_themes`,
+    `ui_history_lanes` `not_read_spans_left_out_are_named_under_the_lanes_in_both_themes`.
 
 ### BC-1057 A refusal shown under the protocol's code name, or a service failure sent as the caller's error
 
@@ -9674,7 +9717,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `an_evaluation_running_across_a_sleep_ends_normally` (fails with the deadline on the clock, 8 of 8 runs),
   `the_times_of_an_evaluation_across_a_sleep_leave_the_sleep_out` (fails without `leave_out`: total 36 000.24 s),
   `an_evaluation_keeps_at_most_eight_steps_left_out`,
-  `advice_timing::tests::a_step_left_out_comes_off_the_part_that_holds_it`.
+  `advice_timing::tests::a_step_left_out_comes_off_the_part_that_holds_it`; `perfy-agent`
+  `contain::tests::a_call_frozen_across_a_sleep_is_not_reported_hung`, `a_sleep_counts_one_step_toward_the_limit`,
+  `the_next_look_for_a_hang_follows_the_awake_count` (the three fail on the watchdog before item 549),
+  `a_call_that_hangs_while_awake_is_reported_past_the_limit`,
+  `a_call_that_hangs_while_disconnected_is_reported_and_told_to_the_next_connection`,
+  `link::tests::os_a_call_that_hangs_between_two_connections_is_found_during_the_wait` (fails when the wait between two
+  connections does not look), `cooler::tests::a_sleep_is_not_taken_for_a_silent_cooler` and
+  `a_silence_across_a_sleep_counts_the_sleep_as_one_step`.
 - **Instances**:
   - 2026-11-01: the self-cost and frame-capture TSC calibrations and the relabel pacer's step (LE-01); the health
     card's CPU share since the start (open, LE-21).
@@ -9733,10 +9783,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     fallbacks, the 10 s answer time of the slots for a given time (`Timed::current`: an answer that old is dropped, as
     intended), and the console host's `--duration`.
   - item 524's investigation, 2026-12-21: the agent's call watchdog (`contain::hang`), checked and left by item 292's
-    review, logs a `poll()` frozen across a sleep as hung at every wake (9 of 9 in the agent's logs; open, next step
-    549). Possible, not confirmed: `perfy-collect` `gpu_settle::Gate::run` times a D3DKMT read on `Instant`, so a read
-    across a suspend would start the 10 s settle that the D3DKMT temperature shows at 14 of 19 wakes (open, next step
-    550).
+    review, logged a `poll()` frozen across a sleep as hung at every wake (9 of 9 in the agent's logs; fixed by
+    item 549, below). Possible, not confirmed: `perfy-collect` `gpu_settle::Gate::run` times a D3DKMT read on `Instant`,
+    so a read across a suspend would start the 10 s settle that the D3DKMT temperature shows at 14 of 19 wakes (open,
+    next step 550).
+  - item 549 (7e836cda, 4094d93c), 2026-12-22: the agent's call watchdog (`perfy-agent` `contain::Runner::hang`) judged
+    a call's length on `Instant`, so a `poll()` frozen across a sleep was reported `Unavailable{Hung}` and logged at
+    every wake (8 warnings in the agent's kept logs, each call returning 1.2-1.7 s later). Fixed: each look adds the
+    step since its previous look at that call, at most `contain::AWAKE_STEP_MAX` (6 s, the heartbeat plus 1 s), and
+    `hang_check_at` sets the next look at most that long after the last one. The looks also run between two connections
+    (`link::wait_between`, at the start of each wait and at least every 5 s; review of 7e836cda: before that, an awake
+    disconnection counted one step and delayed a hang's report by up to about 24 s after the reconnection). Searched
+    (`Instant`, `elapsed()`, `saturating_duration_since` in `perfy-agent`): found the cooler's 10 s silence limit
+    (`cooler::SILENCE`, measured since the last report on `Instant`, so a first read after a wake before the next report
+    closed the interface as silent; not seen in the stored data), fixed the same way, read by read with each step at
+    most 1 s (`cooler::QUIET_STEP_MAX`). Checked, not changed: the supervisor's stable run that resets the restart
+    backoff, the restart backoffs and `FORGET`, the sources' due times, the NVIDIA PCIe slow-call measure (at most one 5
+    s pause), the Hello reply deadline, `Stop::sleep` and the heartbeat.
 
 ### BC-2681 State bound once at start to series that register later
 
@@ -20216,6 +20279,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     still be in the runtime's sink).
   - The end runs the stop's own code (`Worker::end_input`), after which a later end writes nothing. It then queues a
     writer flush behind the end's records (`Worker::commit_end`).
+  - A pause of the input (a hold) settles only the labels (`LabelEngine::flush`), not the stop's full end
+    (`LabelEngine::finish`), so a pause shorter than the merge gaps keeps the open episodes and session.
+  - A request to the analytics thread that must not be lost while the sink never waits is kept in shared state that the
+    thread checks after every message (`FlushSlot`, as `EndTap` keeps its end), not only in a message that a full queue
+    refuses.
 - **Regression test**, default tier:
   - perfy-collector `analytics::tests::the_end_of_the_input_labels_the_last_seconds_while_the_classifier_runs`:
     without the end, labels of 0 to 117 s of 120 and no session or episode ended.
@@ -20230,14 +20298,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - `replay_e2e::os_the_store_has_the_last_labels_while_the_host_serves_the_replay`: without the flush, the stored
     labels end at offset 88 of 89.
   - perfy-collect `providers::replay::tests::the_last_frame_played_of_a_group_is_the_last_one_handed_to_its_provider`.
+  - perfy-collector `analytics::tests::the_labels_of_the_seconds_before_a_hold_are_stored_at_the_hold`: without the fix,
+    seconds 0 to 26 of 30 stored.
+  - `analytics::tests::a_live_hold_that_finds_the_queue_full_stores_the_labels_once_the_classifier_catches_up`: without
+    the slot, seconds 0 to 27 of 30.
+  - `analytics::tests::a_short_hold_continues_the_episode_and_the_session`,
+    `a_release_after_a_long_hold_stores_what_the_same_gap_stores` and `a_hold_with_nothing_waiting_is_harmless`.
+  - perfy-analyze `engine::tests::a_flush_settles_the_waiting_seconds_and_keeps_the_runs_open` and
+    `a_flushed_second_keeps_its_label_when_the_next_second_follows_at_once`.
 - **Instances**:
   - item 332 (abbd5afd), 2026-12-21: the console host serving its pipe after a replay (fixed: `host::run_with` names
     the trace's last second of the 1 s group to the online classifier).
   - review of item 332 (332-tests-1), 2026-12-21: the writer's uncommitted rows after that end (fixed in abbd5afd:
     `Worker::commit_end`).
-  - Open (next step 544): a hold of recording (#88). No frame reaches the sink until the release, so the
-    labels of the last 2 s before the hold wait for the first second after the release (a gap settles them) or the
-    stop.
+  - item 544 (cd017fb4, e02b4daf), 2026-12-22: a hold of recording (#88). No frame reaches the sink until the release,
+    so the labels of the last 2 s before the hold waited for the first second after the release, or for the stop. The
+    writer also kept the last seconds' labels uncommitted. Fixed: `Sink::hold` calls `Online::flush_labels` at `Held`.
+    It stores the tick of the last second queued in a slot shared with the analytics thread (`analytics::FlushSlot`),
+    then queues a wake-up. Once the thread has taken that second (`Worker::flush_due`), it settles the waiting seconds
+    through `LabelEngine::flush`, which ends no episode or session, writes them and queues a writer flush
+    (`Worker::commit_end`). A live queue that is full at the hold refuses the wake-up, and the labels are still written
+    once the thread catches up (review of cd017fb4: the first version dropped them until the release).
   - Checked and left:
     - a suspend: the first second after the resume is a gap that settles them, and nothing reads them during the
       sleep;
@@ -21062,10 +21143,16 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 530 (7ebf2d8a), 2026-12-21: D2's note, D4, D6, D7, D12, D16, D19 and D19's read error (fixed).
   - Its review: the SoC voltage item and D2's speed step, D14, D18, D12's paths before its check, the entries' entity
     (fixed).
+  - item 557 (bf03d5de, review fixes 90ddc5db), 2026-12-22: D11 ("no day at most 65 % full was recorded", "kept their
+    speed", "had no long write", "no fill level stored") and D17 ("not recorded in the last 24 hours") stated absences
+    from stored rollup rows and blocks that do not decode; both rules now read `Telemetry::not_read` (fixed, BC-3546).
+  - item 558 (57e5f662, review fixes 930ca074), 2026-12-22: the read errors of D16 and D18 said "not stored" or "not
+    recorded" in their summaries, while their state was insufficient evidence and the Inputs paragraph named the error;
+    D17, D11, D12, D14 and D15 did the same ("not recorded in the last 24 hours", "no fill level stored", "not recorded
+    yet", "recorded none", "has not been read yet"). Fixed: a `NotRead::read_error` entry for each read that failed
+    whole (BC-3549, BC-3550).
   - Checked and left: H1-03's and X.nvme's peaks (they only show presence); X.nvme's throttle (an unlisted episode
     counts as not read); X.power (a limit not read is `IntelGain::Unread`).
-  - Open (next step 558): the read errors of D16 and D18 still say "not stored" or "not recorded" in
-    their summaries. Their state is insufficient evidence, and the Inputs paragraph names the error.
 
 ### BC-3444 A recorded search that selects test code by file name
 
@@ -21354,13 +21441,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - found by the search, 2026-12-21: the decoded blocks a relabel plan keeps from one slice to the next since item 260
     (2026-11-17; at most 32 MiB, `relabel::KEPT_BLOCKS`, 25.3 MiB measured over a compacted day of 200 series), which
     the N3R-F20 residual (2026-10-16) did not list; with the 7-day evaluation's 67.4 MiB, about 93 MiB (estimated),
-    2 MiB below the budget before the per-slice state (documented in TM-93 and §14 by item 517; the sum is not measured:
-    open, next step 563).
+    2 MiB below the budget before the per-slice state (documented in TM-93 and §14 by item 517; measured by item 563,
+    which frees the blocks when an evaluation takes the read turn, below).
   - review of item 562 (562-tests-1), 2026-12-22: TM-91 and analytics.md §12 compared Explain's facts increment (53.7 to
     54.1 MB, slow test over a 20 s range) with DEC-81's budget for the whole process ("under DEC-81's 100 MB"). Explain
     takes no read turn and one may run per caller, so beside the 7-day evaluation it reaches about 119 MiB (estimated by
     adding measured figures). Fixed in 7038f44e: the figure is stated as an increment, and the residual is kept open in
     TM-91 (item 562, open).
+  - item 563 (9fda4a73), 2026-12-22: the kept blocks are now freed when an evaluation takes the read turn and at the
+    replay's end, and the facts of the snapshots the plan will never apply are dropped at the replay's end. The facts of
+    the replay's range stay allocated until the replay's end, and the per-slice state stays too; both are documented in
+    TM-93 and §14. Measured by the kernel's peak: one evaluation during a plan 98.1 and 98.5 MiB before, 74.1 and 67.5
+    MiB after; with an evaluation every 30 s, 97.2 and 108.8 MiB after, still above DEC-81's 95.4 MiB from a cause not
+    found (open, next step 589).
+  - review of item 563 (d3e47f9a), 2026-12-22: the replay's end hands the kept blocks to `Host::replay_ended` before the
+    patching, tested by `relabel::tests::the_kept_blocks_and_the_facts_past_the_replay_are_dropped_before_the_patching`.
+    The blocks the relabel frees at a step's end for a waiting evaluation are now counted for it (`ReadTurns::park`,
+    `AdviceTurn::freed`), tested by
+    `relabel_worker::tests::an_evaluation_during_a_plan_of_the_worker_frees_its_kept_blocks_and_says_so`.
 
 ### BC-3459 A text that sends its reader to a page names the thing from its own list, not as that page shows it
 
@@ -21506,12 +21604,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 545 (794f3db0), 2026-12-21: `a_second_hang_waits_twice_as_long_before_the_next_restart`, found by reading, not
     seen in 960 runs. A's report of 5 s can be taken after a pass that read the clock moved past the hang limit; i is
     judged hung first, so the frame closes without its STALE sample. Fixed: `wait_reported` before the step.
+  - item 568 (e8f881a7), 2026-12-22, in perfy-collector:
+    `service::tests::scm_controls_drive_the_host_like_its_standard_input_commands` asserted that the provider saw the
+    Suspend when the SCM handler returned. The lane delivers it at its own wake, and the acknowledgement does not wait
+    for that delivery (0 of 480 runs under the same load). Fixed: the test waits for the provider's Suspend with a bound
+    (`wait_for`, 20 s; BC-3543).
   - Checked and left: the hang tests whose frame is the same in either order; the tests whose calls share one lane; the
     tests that read a frame before the event.
-  - Open (next step 568), in perfy-collector:
-    `service::tests::scm_controls_drive_the_host_like_its_standard_input_commands` asserts that the provider saw the
-    Suspend when the SCM handler returned. The lane delivers it at its own wake, and the acknowledgement does not wait
-    for that delivery (0 of 480 runs under the same load; not changed).
 
 ### BC-3463 A test that reads its baseline after the step that makes what it waits for
 
@@ -21784,8 +21883,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 529 (059e92e7), 2026-12-22: `scan_hours` (fixed). Review fix 6c4403ce: the three repair slips above (fixed).
   - Checked and left: `unread_buckets`, telemetry_read's DayAggregates, timeline.rs and timeline_wire.rs per-minute
     views. These show totals or buckets and choose no raw read.
-  - Open (next step 531): the per-minute timeline (CLI and pipe) shows a stored day's left-out seconds as a gap with no
-    note.
+  - item 531 (8e760450, ba230189), 2026-12-22: the per-minute timeline (CLI and pipe) showed the minutes the rollups
+    left out as a gap with no note. Fixed: `timeline::minute_unread` gives them a note and the protocol 10 spans, cut to
+    the block's ticks read over the whole block. It follows the class's rules: the blocks of every series that
+    `label_rollup::leaves_seconds_out` names, only the minutes with no second in the rollups, and a read of a label
+    series over each block (at most one UTC day; not measured, next step 591).
+  - Open (next step 592): once the raw retention (30 days by default) has deleted the day of a moved
+    block, `minute_unread` no longer knows the block's ticks and gives no span and no note, so those minutes read as a
+    gap with no note again (documented in ipc.md and storage.md).
 
 ### BC-3493 A read that collects every row of a table with uncapped blobs before it processes them
 
@@ -22243,6 +22348,239 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Instances**: item 553 (ad0e3547), 2026-12-22: `ui_faults` `press_widgets`, `common::open` and `ui_shell`'s
   every-page loop (fixed). Pressing the range bar's Now on hostile data found no window defect.
 
+### BC-3540 A test gives a real writer thread the wait meant for a stalled one
+
+- **Class**: a test sets one short store wait (50 ms) for every step, including a step that must reach a real writer
+  thread. A loaded PC delays that thread past the wait and the step fails with a Transient timeout. A narrower form of
+  BC-87.
+- **Seen in**: item 522's first gate run (216e8ffd), 2026-12-21: perfy-collector
+  `system_log::tests::a_batch_the_store_refused_is_sent_again_first` failed once in a 12-thread run of 8,472 tests.
+  Reproduced by item 566 (58656d8d), 2026-12-22: 9 of 20 runs failed with 64 busy processes on 32 logical processors.
+- **Search**: `with_store_wait(` and every `try_system_events` or other `try_*` call that takes a `Duration` in
+  perfy-collector's tests; for each, whether the step it covers meets a real writer thread. The short waits left in
+  `ipc/tests.rs` (`get_waiting`, `profile`) bound a deliberately blocked scan, not a writer.
+- **Prevention**: a short wait serves only the step that meets the stalled or full queue. Set the service's own wait
+  (`system_log::STORE_WAIT`) before any step that must reach a real writer.
+- **Regression test**: default tier. The fixed test itself, checked under load: 0 of 20 runs failed with the fix, 9 of
+  20 without it.
+- **Instances**:
+  - item 566 (58656d8d), 2026-12-22: `system_log::tests::a_batch_the_store_refused_is_sent_again_first` (fixed).
+
+### BC-3543 A test asserts a provider's receipt of a lane-delivered event when a control's acknowledgement returns
+
+- **Class**: a test sends a lifecycle control (a Suspend, a Resume) and asserts that the provider received the event as
+  soon as the control's acknowledgement returns. The acknowledgement waits for the supervisor's flush and the store's
+  commit, not for the lane's delivery of the event, which comes at the lane's own wake, so under load the assertion can
+  run first. A form of BC-3462 in perfy-collector's service tests.
+- **Seen in**: item 545's class hunt (BC-3462's open instance; 480 of 480 runs passed under load): perfy-collector
+  `service::tests::scm_controls_drive_the_host_like_its_standard_input_commands`. Shown by item 568 (e8f881a7),
+  2026-12-22: with a 300 ms delay injected in the probe's Suspend handling (a scratch edit, not committed), the former
+  assertion failed ("the handler returned before the flush").
+- **Search**: `rg -n "Seen::Event" crates/perfy-collector/src`: for each read of the probe's events, whether it waits
+  with a bound (`wait_for`) or reads after the host stopped (`join`), not at once after a control's acknowledgement.
+- **Prevention**: wait for the event with a bound (`wait_for`, 20 s, in `service_tests.rs`; `wait_reported` or
+  `ManualTicker::wait_for_idle` in perfy-collect's runtime tests, BC-3462).
+- **Regression test**: default tier. The fixed test (it passed with the injected delay that failed the former
+  assertion); 200 of 200 runs passed after the fix (`cargo nextest run --stress-count 200`).
+- **Instances**:
+  - item 568 (e8f881a7), 2026-12-22: `service::tests::scm_controls_drive_the_host_like_its_standard_input_commands`
+    (fixed: it waits for the provider's Suspend).
+  - Checked and left: the test file's other reads of the probe's events (the Resume and PARAMCHANGE steps wait with
+    `wait_for`; the final count of resumes is read after `join`).
+
+### BC-3546 An envelope reader drops QueryResult::corrupt
+
+- **Class**: `StoreView::query_series` (and `query::tier_in`) returns the data of a stored row it cannot decode as a gap
+  and lists the row separately in `QueryResult::corrupt`. A rollup row covers its whole UTC day; a sealed block read for
+  a day without a rollup covers its block. A reader that uses only `columns` and `gaps` reads that time as time without
+  data: a day without a fill level, minutes without long writes, no free-space reading, a day without a memory peak, an
+  oldest reading that is not the oldest, or a gap marked "no data". Two narrower forms: a reader that withholds a
+  verdict for a span that cannot change it (D16's oldest kept day, review 557-correctness-1), and a gap cut around a
+  span that leaves a piece shorter than one period (the doctor, 557-correctness-3).
+- **Seen in**: item 557 (bf03d5de), 2026-12-22, from item 530's review: D11 (`advice_drive` `day_fills`, `latest_fill`,
+  `day_rates`), D17 (`advice_cmd::drive_free`), D16 (`health_span`'s envelope before its window), H1-01
+  (`workload_cmd::memory_need`) and the doctor's gap list. Review of item 557 (90ddc5db): D16 kept a drive "not judged"
+  for as long as its first kept day did not decode; the doctor listed a one-period gap piece before a damaged raw block.
+- **Search**: `rg -n "query_series|query_series_kept|tier_in\(" crates --glob '!*tests*'`. For each hit, check that
+  `.corrupt` is read or that the read goes through `advice_reads::query_known`. For each consumer, check what the span
+  can change (before or after the readings read) before withholding a verdict.
+- **Prevention**: read envelopes through `advice_reads::query_known` and handle the spans as item 530's readers do
+  (`NotReadSeries`, `Telemetry::not_read`, a not-read part on an existing Inputs line). Use `NotRead::oldest` for a span
+  that precedes every reading read but has readings read after it. Drop cut gap pieces no longer than the gap limit.
+- **Regression test**: default tier. perfy-collector `advice_drive_tests::d11_takes_*` (including
+  `d11_takes_no_latest_level_*`) and `d17_takes_*`; `advice_points_tests::h1_01_sizes_no_ram_need_*`,
+  `the_doctor_names_a_rollup_*` and `d16_says_nothing_unchanged_*`; `doctor_tests::gap_parts_leave_out_*`; perfy-analyze
+  `health_tests::oldest_readings_not_read_leave_the_drive_judged_over_its_window`. Each collector test fails with
+  `query_known` returning no spans.
+- **Instances**:
+  - item 557 (bf03d5de), 2026-12-22: D11, D17, D16's envelope before its window, H1-01 and the doctor's gap list
+    (fixed).
+  - review of item 557 (90ddc5db), 2026-12-22: D16's oldest kept day (now `NotRead::oldest`) and the doctor's one-period
+    gap piece (fixed).
+  - Open (next step 584): on integration with item 529, `advice_reads::query_known` takes only `QueryResult::corrupt`,
+    so a row moved to quarantine gives an envelope no span. A rolled-up day reads its stored rollup, which a raw row
+    moved after the rollup was written left whole, as a row undecodable in place leaves it; where the query reads raw
+    data, a moved raw row reads as a gap.
+  - Open (next step 585): `ipc::handlers::query_envelopes` (the `QuerySeries`, `QuerySeriesMeans` and
+    `QuerySeriesCoverage` replies): the window's charts draw such rows as gaps; the fix is a wire change, next to
+    item 531.
+  - Open (next step 586): `perfy_store::record::minute_record`: the Records page's highest minute leaves
+    such days out without saying so.
+
+### BC-3547 Not-read entries keyed by a disk's model apply to every drive of that model
+
+- **Class**: a reader that keeps one input per disk entity, where two disks of one model are two drives, passes the
+  drive's not-read or read-error entries keyed by model only (`NotReadSeries::add(metric, model)`,
+  `NotRead::read_error(metric, model)`), and the rule matches them with `n.entity == model`. A damaged row or failed
+  read on one drive then makes its twin "could not be read" as well; with volume letters in the text, that names the
+  wrong drive.
+- **Seen in**: review of item 557 (557-correctness-2), 90ddc5db, 2026-12-22: D11 (`advice_drive` `read.unread` and
+  item 558's `error_entries`, matched in `ssd.rs`).
+- **Search**: `rg -n "\.add\(\"disk\.|read_error\(.*model|n\.entity == .*model" crates --glob '!*tests*'`. For each
+  per-entity rule input, check whether the rule can tell two disks of one model apart.
+- **Prevention**: carry the entries in the per-drive input (`DriveWrites::not_read`). Keep the model-keyed
+  `Telemetry::not_read` only for rules that cannot tell twins apart and say so (D17).
+- **Regression test**: default tier. perfy-analyze
+  `ssd_tests::the_readings_one_drive_could_not_read_leave_its_twin_judged`; perfy-collector
+  `advice_drive_tests::a_store_error_on_one_of_two_drives_of_one_model_is_that_drives_own`.
+- **Instances**:
+  - review of item 557 (90ddc5db), 2026-12-22: D11 (fixed).
+  - Open (next step 319): D16's `DriveHealth` and D6 also match the entries by model and have the same twin limit (not
+    changed); D17 cannot tell two disks of one model apart, as its text states.
+
+### BC-3549 An optional read that fails whole passes the rules the same input as no data
+
+- **Class**: an optional reader returns `Err`, the collector keeps the error for the Inputs paragraph and passes the
+  rules the default input (an empty list, `None`). The rule takes it for a store without data and says "not stored",
+  "not recorded", "no recent reading", "recorded none", "not recorded yet" or "has not been read yet". This is BC-3443's
+  read-error instance. A composite read that fails whole on its first sub-error, and then names every sub-read's series
+  as failed, is the same class (review 558-correctness-1).
+- **Seen in**: item 558 (57e5f662), 2026-12-22: D16 (`drive_health`), D18 (`power_state`), D17 (`drive_free`), D11
+  (`advice_drive::drive_writes`), D12 and D14 (`cpu_telemetry`); D19's links had been handled in item 530. Review of
+  item 558 (930ca074): D15 (`system_log`, review 558-tests-2), and `cpu_telemetry` passing D14's entries on an
+  integrated GPU error (558-correctness-1).
+- **Search**: `rg -n "optional\(" crates/perfy-collector/src/advice_cmd.rs crates/perfy-collector/src/advice_cpu.rs`.
+  Every `Err` branch must either end the evaluation or add an entry to `Telemetry::not_read` through `read_errors` or
+  `links_read_error`, and a composite read must keep each sub-read's error apart. The rules' empty-input summaries must
+  come after a check of `Telemetry::not_read` on every path.
+- **Prevention**: `advice_cmd::read_errors` (`ReadErrors`: health, power, free, drives, igpu, limits, log) names each
+  failed read as a `NotRead::read_error` entry. `cpu_telemetry` makes each reader optional (`CpuRead::errors`). Wrap
+  each optional read in `advice_cmd::injected("<name>", ...)` so the fault battery can fail it.
+- **Regression test**: default tier. perfy-analyze `health::tests::a_read_error_of_the_drive_health_*`,
+  `power_settings::tests::a_read_error_of_the_power_state_*`, `system_volume::tests::a_read_error_of_the_free_space_*`,
+  `ssd::tests::a_read_error_of_the_fill_levels_*`, `cpu_rules::tests::d12_and_d14_say_a_failed_read_*`,
+  `crashes::tests::a_read_error_of_the_system_log_is_no_log_that_was_not_read_yet`. perfy-collector
+  `advice_points_tests::a_read_that_failed_whole_is_named_to_the_rules`, `the_rules_say_that_*`,
+  `each_optional_read_that_fails_reaches_its_rule_through_the_evaluation`;
+  `advice_drive_tests::d11_and_d17_read_errors_reach_their_rules_through_the_evaluation`;
+  `advice_cpu_tests::one_cpu_reader_that_fails_leaves_the_others_what_they_read`.
+- **Instances**:
+  - item 558 (57e5f662), 2026-12-22: D16, D18, D17, D11, D12 and D14 (fixed).
+  - review of item 558 (930ca074), 2026-12-22: D15, and `cpu_telemetry`'s three readers, each now optional on its own
+    (fixed).
+  - Checked and left: D13's power source (its text says the source is not known); the stability watch and D2 (they state
+    nothing without the log); the workload rules' optional inputs (they only omit evidence).
+
+### BC-3550 A store error on one drive's history leaves the drive without days and no entry that says so
+
+- **Class**: `advice_drive` clears a drive's days when its read fails and names the error only in the Inputs line; D11
+  then reads the drive as one with "no fill level stored".
+- **Seen in**: item 558 (57e5f662), 2026-12-22: `DriveRead::errors`.
+- **Search**: `rg -n "days.clear\(\)|errors.push" crates/perfy-collector/src`: other per-entity readers that clear an
+  entity's data on an error.
+- **Prevention**: the drive's `disk.fill` and `disk.write.bytes` read-error entries go into the drive's own
+  `DriveWrites::not_read` (since 90ddc5db, see BC-3547), and by model into `DriveRead::error_entries` for D17.
+- **Regression test**: default tier. perfy-collector
+  `advice_drive::tests::a_store_error_on_one_drive_leaves_the_other_drives_their_days`,
+  `a_store_error_on_one_of_two_drives_of_one_model_is_that_drives_own`; rule side, perfy-analyze
+  `ssd::tests::a_read_error_of_the_fill_levels_is_no_fill_level_that_is_not_stored`.
+- **Instances**: item 558 (57e5f662), 2026-12-22: `advice_drive` (fixed).
+
+### BC-3551 One shared not-read entry is pushed once per input it covers
+
+- **Class**: a rule falls back to the same `NotRead` entry for several inputs (a read that failed whole covers each of
+  them) and pushes `n.missing()` in each branch, so the item's Missing inputs repeat the same line. `Gather::finish`
+  does not remove duplicates.
+- **Seen in**: review of item 558 (558-correctness-2), 930ca074, 2026-12-22: D18's `state_failed`, shared by the power
+  mode, Energy saver and the power source (up to three identical lines).
+- **Search**: `rg -n "\.or\(.*failed\)|missing\.push\(n\.missing\(\)\)" crates/perfy-analyze/src/advice`.
+- **Prevention**: push through a once-only helper (`power_settings::push_once`), or check `missing.contains` as D11
+  does.
+- **Regression test**: default tier. perfy-analyze
+  `power_settings::tests::a_read_error_of_the_power_state_is_no_reading_that_is_not_recorded` (exactly one `telemetry
+  power.state` entry in each path).
+- **Instances**: review of item 558 (930ca074), 2026-12-22: D18 (fixed).
+
+### BC-3558 A process's memory peak read from periodic samples taken outside the process
+
+- **Class**: a peak of private bytes is taken as the highest of periodic samples (`PrivateMemorySize64` every 250 ms or
+  more) and compared with DEC-81's budget. A short allocation peak, such as an Advice evaluation's 0.4 s, falls between
+  two samples, so the figure understates the peak.
+- **Seen in**: item 563 (9fda4a73), 2026-12-22. Advice evaluations alone on the 7-day store peaked at 54.3 MiB by the
+  kernel's counter (`PeakPagedMemorySize64`, the process's `PeakPagefileUsage`), but the highest 250 ms sample was
+  19.7 MiB. Relabel runs that showed at most 76.4 MiB in samples reached 109.5 MiB by the kernel's peak.
+- **Search**: `rg -n "sampled every|PrivateMemorySize64|peak" docs/design docs/dev/overhead.md docs/security`; for each
+  peak figure, check that it comes from `PeakPagefileUsage` or `PeakPagedMemorySize64`, or from the test seam's peak,
+  not from samples.
+- **Prevention**: memory measurements read the kernel's peak before the process stops, and keep the samples only for the
+  shape over time.
+- **Regression test**: none (measurement method; documents).
+- **Instances**:
+  - item 563 (9fda4a73), 2026-12-22: analytics.md §14's N3R-F08 table (2026-10-16, peaks from 250 ms samples), now
+    qualified, with the kernel's-peak runs of 2026-12-22 below it.
+  - review of item 563 (d3e47f9a), 2026-12-22: the before and after differences of §14 subtracted a baseline from runs
+    of another length; now stated as indications, not measurements.
+  - Checked and left: `docs/dev/overhead.md` already uses `PeakPagefileUsage`.
+
+### BC-3561 A large message held several times over on its way to the pipe
+
+- **Class**: a reply of several MB lives in several copies at once between the store read and the pipe write. Its lists
+  grow by doubling (`collect` on a `filter_map`), and the in-place conversions that follow keep the larger allocation.
+  The encoder's buffer grows by doubling, so the old and new buffers exist together while it grows. A frame is copied
+  from the payload, and the pipe's write slot takes another copy. The structured reply and its payload stay alive until
+  the write ends.
+- **Seen in**: item 539 (0898c461), 2026-12-22, measured with probes on a release console host. A `perfy export` request
+  of 64 series × 7,200 columns held a median of 38.5 MiB at the write: coverage lists of 12.3-14.0 MiB, an 8 MiB encoder
+  buffer, a 7.9 MiB frame and a 7.9 MiB slot copy. The host's peak was 99.9-102.9 MiB on a store with 18.5 h in the open
+  block.
+- **Search**:
+  - `rg -n "to_payload\(\)|write_payload\(|write_all\(" crates --glob '!*tests*'`: each large-message path must frame in
+    one buffer and hand it to the pipe.
+  - `rg -n "filter_map\(.*\)\s*\.collect\(\)" crates/perfy-collector/src/ipc`: each list built for a reply of many
+    columns or rows.
+  - `rg -n "fn frame_len_hint" -A20 crates/perfy-wire/src/ui.rs`: every reply of series columns must be sized.
+- **Prevention**: `ServerMessage::to_frame` encodes after the prefix, with `encoded_len` as the capacity for
+  `SeriesData`, `SeriesMeans` and `SeriesCoverage`. `Pipe::write_owned` (through `Op::replace_buf`, which cancels a
+  pending write before it frees the old buffer, SG1A-F10) and `FrameConn::write_frame` take the buffer without copying
+  it. `Out::reply` encodes the reply as a temporary, so it is dropped before the write. `handlers::exact` sizes the
+  column lists.
+- **Regression test**: default tier. perfy-wire `a_series_data_frame_is_built_at_its_size`,
+  `means_and_coverage_frames_are_built_at_their_size`, `the_largest_export_reply_is_framed_at_its_size` and
+  `a_server_frame_is_the_framed_payload`. perfy-collector
+  `ipc::tests::the_series_reply_is_the_coverage_reply_less_its_means_and_counts`, which fails without the exact sizing,
+  and `ipc::tests::an_answer_that_does_not_encode_is_sent_as_an_internal_error_of_its_request`. perfy-win
+  `pipe::tests::os_a_handed_over_buffer_is_written_whole_and_not_kept`,
+  `os_replacing_the_write_buffer_ends_a_pending_write_first` and
+  `os_write_owned_cancels_a_pending_write_before_replacing_its_buffer`.
+- **Instances**:
+  - item 539 (0898c461), 2026-12-22: `query_series` (coverage lists then conversions), `ServerMessage::to_frame`
+    (payload copied into a frame), `Out::send` (payload grown by doubling, held until the write ended),
+    `Pipe::write_all` (slot copy). Fixed: envelopes built at their size, one framed buffer, the reply dropped before the
+    write, the buffer handed to the slot.
+  - The same doubling in `query_coverage` (the window's QuerySeriesCoverage), fixed by the same `exact` helper.
+  - review of item 539 (911beb30), 2026-12-22: the `SeriesMeans` and `SeriesCoverage` replies still grew their encoder
+    buffer by doubling, and the window asks up to 7,200 columns per request. Fixed: they are sized like `SeriesData`.
+  - Checked and left:
+    - The agent and collector pipes (MAX_AGENT_PAYLOAD 16 KiB, MAX_COLLECTOR_PAYLOAD 4 KiB) and client requests (64 KiB)
+      still frame with one copy; `write_payload` now hands that frame over.
+    - The broker's records (`perfy-broker` `server.rs` `send`, `pipe.write_all(&record.encode())`) are small sensor
+      records.
+    - `perfy_wire::frame::write_frame` (a std `Write`, tests and tools).
+    - Other UI replies (Timeline, Processes, Advice) still grow the encoder buffer by doubling, without a size hint, but
+      no longer pay the frame or slot copy.
+  - Left as is: in the collector, the Means reply is `coverage.into_means()`, an in-place conversion that keeps the
+    coverage list's allocation (28 bytes per column, used 24).
+
 ### BC-3570 A read bounded by a LIMIT of max + 1 whose skipped rows are not counted against max
 
 - **Class**: a read asks SQLite for `max + 1` rows, so that the extra row tells that more rows meet the range, but its
@@ -22302,6 +22640,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Seen in**: item 571's review (571-tests-1), 2026-12-22: `recompute::grid_ticks` (the tick grid of a slower group's
   block whose ticks are unknown) gave a tick before its range for a start within a period of `i64::MAX`.
 - **Search**: `rg -n -U "saturating_add\([^)]*saturating_sub\(1\)\)\s*\.div_euclid" crates`.
+  A round-up written with the divisor less one, `x.saturating_add(w - 1).div_euclid(w)`, is the same pattern: `rg -n -U
+  "saturating_add\([^)]*- ?1\)\s*\n?\s*\.div_euclid" crates`.
 - **Prevention**: round up with `rem_euclid` and a checked add: with `offset = x.rem_euclid(n)`, the result is `x` when
   `offset` is 0, else `x.checked_add(n - offset)`, where `None` means that no multiple remains in range.
 - **Regression test**: default tier. perfy-collector `recompute::tests::the_tick_grid_of_a_block_lies_within_its_range`
@@ -22313,6 +22653,84 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the same way, so for a `to` within one column width of `i64::MAX` the end lies before `to`.
   - Checked and left: the round-downs of the class search (`div_euclid(n).saturating_mul(n)`), which stay at or below
     their input.
+  - Open (next step 582), found by batch 17's search on 2026-12-22, read in the code, not run: `perfy` `ui/power.rs`
+    rounds a column's end up with `saturating_add(width_us - 1).div_euclid(width_us)`; item 557's `perfy-collector`
+    `advice_drive.rs` with `MINUTE_US` and `advice_cmd::health_span` with `DAY_US`, whose `first_at` lies before the
+    30-day window's start, far from the top of the range.
+
+### BC-3577 An unknown block's extent taken as unknown seconds where it holds no tick
+
+- **Class**: a reader names as "not read" the span of a stored block whose samples are unknown, over the block's extent
+  (`StoreView::block_end`) or over that extent cut to the range asked. The extent includes time with no tick: after the
+  service stopped, until the next block. A reader that looks for the block's ticks only inside the range asked takes
+  "no tick here" for "ticks unknown". Those seconds were not recorded, yet they are reported as recorded but
+  unreadable.
+- **Seen in**: item 531 (8e760450), 2026-12-22, while writing the per-minute test: the seeded store's 00:00 `label.tags`
+  block ends at 12:00 but holds ticks only until 02:00. Item 531's review (531-correctness-1, 531-correctness-2,
+  531-robustness-2, 531-wording-1; fixed in ba230189): a per-second or per-minute range of 03:00-06:00 still came out
+  whole as Not read (the ticks were looked for only in the range), and so did a moved block's whole 12 h once raw
+  retention had deleted its day.
+- **Search**: `rg -n "unread_spans\(|UnreadSpan \{|block_end\(|block_ticks\(" crates/perfy-collector/src`. For each
+  span shown to a user or used to leave seconds out, check that it is cut to the block's ticks read over the whole
+  block, not over the range asked.
+- **Prevention**: `UnreadSpan::block` keeps the block's whole extent. `timeline::block_ticks` reads the label group's
+  ticks over it, label.state first. `StoredRead::left_out` keeps the skipped ticks, or else the stretches of the
+  block's ticks inside the span. `minute_unread` keeps only the minutes with a tick of the block. A span stays whole
+  only when the label ticks row does not decode or was moved to quarantine (`ticks_row_moved`); with no known tick and
+  neither of those, the block gives no span.
+- **Regression test**: default tier. perfy-collector
+  `advice_reads_tests::a_per_second_range_in_a_block_tail_without_a_tick_has_no_not_read_span`,
+  `a_per_minute_range_in_a_block_tail_without_a_tick_has_no_not_read_span`,
+  `a_moved_label_block_whose_raw_day_was_deleted_has_no_not_read_span`,
+  `the_per_second_note_names_the_seconds_left_out`, `a_label_block_whose_ticks_row_is_unread_is_not_read_whole`,
+  `the_per_minute_view_names_the_minutes_the_rollups_left_out_as_not_read`,
+  `the_not_read_spans_of_a_label_block_that_does_not_decode_are_its_seconds_with_a_tick`,
+  `ipc::timeline_wire::tests::the_seconds_left_out_are_the_stretches_of_the_block_ticks`.
+- **Instances**:
+  - item 531 (8e760450), 2026-12-22: the not-read spans of `TimelineNotRead`, per second and per minute (fixed before
+    release).
+  - item 531's review (ba230189), 2026-12-22: a range in a block's tail without a tick, per second and per minute; a
+    moved block whose raw day was deleted by retention; the per-second note naming the block's extent cut to the range
+    (fixed).
+  - Checked and left: the cross scan's `quarantined_label_hours` already reads the block's ticks.
+
+### BC-3578 A per-bin share recomputed from the whole answer for each bin
+
+- **Class**: a view that draws an answer in bins works out each bin's share by recomputing a derived list over the
+  whole answer (here, every gap split by every span) once per bin. The cost becomes bins x gaps x spans and freezes the
+  window on large answers. A form of BC-175 (work derived from data redone too often).
+- **Seen in**: item 531's review of 8e760450 (531-robustness-1), 2026-12-22: Bottlenecks' Not recorded lane at 5 min,
+  with 31 days, 4096 runs and 256 not-read spans, took 9.5 s on a release build (the reviewer's replica) and 15.4 s in
+  the test profile.
+- **Search**: `rg -n "fn .*_share\(|strips\.iter\(\)" crates/perfy/src/ui/pages`. For each per-strip or per-bin loop,
+  check that what it reads from the answer is built once and looked up by bisection.
+- **Prevention**: `not_recorded_lane` builds `not_read_parts` once, and `share_in` finds a strip's parts by
+  `partition_point`. `gap_parts` finds each gap's spans by bisection.
+- **Regression test**: default tier. perfy
+  `ui::pages::timeline::tests::the_lane_of_a_month_with_many_not_read_spans_is_built_within_its_bound` (under 250 ms;
+  0.05 s measured, 15.4 s with the fix reverted).
+- **Instances**:
+  - item 531's review (ba230189), 2026-12-22: `not_recorded_lane` and `gap_parts` (fixed).
+  - Checked and left: the bin hover calls `not_read_share` once per hover, which now costs one split of the gaps with
+    bisection.
+
+### BC-3579 The pieces of one item counted as several items
+
+- **Class**: a reader cuts one item into pieces (a block into the stretches or minutes of its ticks) and then hands the
+  pieces to a text written for whole items. The text counts each piece as an item ("1 more stored label block not
+  read") and names only the first piece's extent.
+- **Seen in**: item 531's review of 8e760450 (531-tests-2, 531-wording-3), 2026-12-22: the per-minute note of the pipe
+  and `query timeline` passed `minute_unread`'s pieces to `unread_text`, which counted distinct (from, to) pairs as
+  blocks.
+- **Search**: `rg -n "unread_text\(" crates/perfy-collector/src`. For each caller passing cut spans, check that blocks
+  are counted by `UnreadSpan::block`.
+- **Prevention**: `unread_text` counts blocks by their whole extent (`UnreadSpan::block`) and names the first block from
+  its first piece's start to its last piece's end.
+- **Regression test**: default tier. perfy-collector
+  `ipc::timeline_wire::tests::the_note_counts_the_pieces_of_one_block_as_one_block`.
+- **Instances**:
+  - item 531's review (ba230189), 2026-12-22: the per-minute note of the pipe and `query timeline`, and the per-second
+    note now built from `left_out` (fixed).
 
 ### BC-3594 A command's renderer that reuses a window sentence without the state the window keys it on
 
