@@ -58,15 +58,22 @@ fn the_host_runs_for_the_given_duration_and_stops_cleanly() {
     );
     assert!(stdout.contains("console host: data directory"), "{stdout}");
     // BC-2891: a status line within the run, whatever its uptime: under load the host loop's first status came at
-    // 2 s, and with a 2 s run the line of 00:00:01 was missing.
+    // 2 s, and with a 2 s run the line of 00:00:01 was missing. BC-3654: the status line waits for the writer thread
+    // at most the service's 2 s, and a loaded PC can delay the thread past it; the line then says so, and the counts
+    // are checked on the stop line, which waits for them.
+    assert!(
+        stdout.lines().any(|l| (l.contains(" up 00:00:0")
+            && l.contains(" | series 0 | frames 0 ok, 0 rejected"))
+            || l.contains(" the writer thread is busy")),
+        "{stdout}"
+    );
     assert!(
         stdout
             .lines()
-            .any(|l| l.contains(" up 00:00:0")
-                && l.contains(" | series 0 | frames 0 ok, 0 rejected")),
+            .any(|l| l.starts_with("stopped (duration reached) after ")
+                && l.contains(": 0 frame(s) accepted, 0 rejected;")),
         "{stdout}"
     );
-    assert!(stdout.contains("stopped (duration reached)"), "{stdout}");
     assert!(data.join("perfy.db").is_file());
     let series = query(&data, "series");
     assert!(series.status.success());
@@ -100,6 +107,7 @@ fn os_the_native_source_records_this_machine() {
         .lines()
         .find(|l| l.starts_with("stopped (duration reached)"))
         .unwrap_or_else(|| panic!("no stop line: {stdout}"));
+    // The stop line waits up to 60 s for the writer's counters (BC-3654), longer than a loaded PC delays it.
     assert!(
         stopped.contains(", 0 rejected") && !stopped.contains(": 0 frame(s) accepted"),
         "{stdout}"

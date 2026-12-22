@@ -1359,19 +1359,21 @@ fn hold(h: &mut Harness, at: i64) {
     h.sink.hold(&HoldRecord::Held {
         at: Timestamp::from_secs(T0 + at),
     });
-    flush_until_answered(|| h.sink.flush()).expect("flush");
+    flush_until_answered(FLUSH_DEADLINE, || h.sink.flush()).expect("flush");
 }
 
 /// How long a test keeps asking a real writer thread to commit before it gives up.
-const FLUSH_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const FLUSH_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Calls `flush` (the sink's, which waits at most the service's own bound for the writer) again each time the writer
-/// thread did not answer within that bound, up to [`FLUSH_DEADLINE`]; any other error ends it. A loaded PC can
-/// delay the real writer past the service's 1.2 s, as it delays any thread (item 588).
-fn flush_until_answered(
+/// thread did not answer within that bound, until `within` has passed since the call began; any other error ends it.
+/// A loaded PC can delay the real writer past the service's 1.2 s, as it delays any thread (item 588). The tests of
+/// perfy-collector that flush a sink on a real writer thread call it with [`FLUSH_DEADLINE`].
+pub(crate) fn flush_until_answered(
+    within: Duration,
     mut flush: impl FnMut() -> Result<(), perfy_collect::register::SinkError>,
 ) -> Result<(), perfy_collect::register::SinkError> {
-    let deadline = std::time::Instant::now() + FLUSH_DEADLINE;
+    let deadline = std::time::Instant::now() + within;
     loop {
         match flush() {
             Err(e)
@@ -1389,12 +1391,12 @@ fn a_flush_the_writer_did_not_answer_in_time_is_asked_again_and_another_error_is
     use perfy_collect::register::SinkError;
     let late = || SinkError("the writer thread did not answer in time".to_owned());
     let mut calls = 0;
-    let slow = flush_until_answered(|| {
+    let slow = flush_until_answered(FLUSH_DEADLINE, || {
         calls += 1;
         if calls < 3 { Err(late()) } else { Ok(()) }
     });
     let mut refused_calls = 0;
-    let refused = flush_until_answered(|| {
+    let refused = flush_until_answered(FLUSH_DEADLINE, || {
         refused_calls += 1;
         Err(SinkError("the writer thread has stopped".to_owned()))
     });
@@ -1402,6 +1404,30 @@ fn a_flush_the_writer_did_not_answer_in_time_is_asked_again_and_another_error_is
         (slow, calls, refused.is_err(), refused_calls),
         (Ok(()), 3, true, 1),
         "asked again until answered, and a refusal is returned at the first call"
+    );
+}
+
+/// Item 588 review (BC-3653): a writer that still has not answered once `within` has passed ends the wait with its
+/// error. Each call takes 10 ms and the wait is 50 ms, so a few calls end it; a deadline that is not kept (dropped,
+/// or taken again at each call) keeps asking until the writer answers at the 1,000th call.
+#[test]
+fn a_flush_still_unanswered_at_the_deadline_returns_the_late_error() {
+    use perfy_collect::register::SinkError;
+    const LATE: &str = "the writer thread did not answer in time";
+    let mut calls = 0u32;
+    let read = flush_until_answered(Duration::from_millis(50), || {
+        calls += 1;
+        std::thread::sleep(Duration::from_millis(10));
+        if calls < 1000 {
+            Err(SinkError(LATE.to_owned()))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        (read.map_err(|e| e.0), calls < 1000),
+        (Err(LATE.to_owned()), true),
+        "{calls} call(s)"
     );
 }
 

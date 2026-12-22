@@ -132,6 +132,33 @@ fn say(out: &mut dyn Write, text: &str) {
     let _ = out.flush();
 }
 
+/// How long the stop path waits for the writer thread's last counters. The request is queued just before the
+/// shutdown, which waits for the writer without a bound and is applied after it, so a wait longer than the status
+/// line's [`STATUS_TIMEOUT`] does not make the stop longer: it keeps the counts of a writer that a loaded PC or a
+/// last commit delays on the stop line (item 588's review, BC-3654).
+const STOP_STATUS_WAIT: Duration = Duration::from_secs(60);
+
+/// The stop line: the frames the writer thread accepted and rejected, or, when it did not give its counters, that
+/// they are unknown and why (never 0 frames for counts that were not read).
+fn stop_line(
+    reason: &str,
+    uptime_s: u64,
+    last: Result<&perfy_store::writer_thread::WriterStatus, &str>,
+    written: usize,
+) -> String {
+    let frames = match last {
+        Ok(st) => format!(
+            "{} frame(s) accepted, {} rejected",
+            st.frames_accepted, st.frames_rejected
+        ),
+        Err(e) => format!("frame counts unknown ({e})"),
+    };
+    format!(
+        "stopped ({reason}) after {}: {frames}; the final stage row holds {written} sample(s)",
+        format::clock(uptime_s)
+    )
+}
+
 /// Runs the console host until `should_stop` returns true, a stop command arrives on `commands` or the
 /// duration ends (tests; `main` runs [`run_with`] on the console layout with its agent hub).
 #[cfg(test)]
@@ -1101,7 +1128,7 @@ pub fn run_with(
             "the relabel thread did not end in time; the writer's stop ends it",
         );
     }
-    let last = store.status(STATUS_TIMEOUT).ok();
+    let last = store.status(STOP_STATUS_WAIT);
     // A writer that has stopped already does not keep the rest of the stop path from running.
     let written = match store.shutdown() {
         Ok(report) => report.written,
@@ -1113,14 +1140,14 @@ pub fn run_with(
     };
     say(
         out,
-        &format!(
-            "stopped ({reason}) after {}: {} frame(s) accepted, {} rejected; the final stage row holds {written} sample(s)",
-            format::clock(started.elapsed().as_secs()),
-            last.as_ref().map_or(0, |s| s.frames_accepted),
-            last.as_ref().map_or(0, |s| s.frames_rejected),
+        &stop_line(
+            reason,
+            started.elapsed().as_secs(),
+            last.as_ref().map_err(String::as_str),
+            written,
         ),
     );
-    if let Some(st) = &last {
+    if let Ok(st) = &last {
         let _ = store_watch.check(st, log);
     }
     if let Some(ipc) = ipc {
@@ -2010,6 +2037,39 @@ mod store_watch_tests {
 }
 
 #[cfg(test)]
+mod stop_line_tests {
+    use super::stop_line;
+    use perfy_store::writer_thread::WriterStatus;
+
+    /// Item 588's review (BC-3654): a writer thread that did not give its counters at the stop is said to have unknown
+    /// counts, with the reason, and not 0 frames accepted and 0 rejected.
+    #[test]
+    fn a_stop_without_the_writers_counters_says_they_are_unknown() {
+        let line = stop_line("duration reached", 3, Err("the writer thread is busy"), 5);
+        assert_eq!(
+            line,
+            "stopped (duration reached) after 00:00:03: frame counts unknown (the writer thread is busy); \
+             the final stage row holds 5 sample(s)"
+        );
+    }
+
+    /// The writer's counters, when it gave them, are on the stop line.
+    #[test]
+    fn a_stop_with_the_writers_counters_gives_them() {
+        let st = WriterStatus {
+            frames_accepted: 7,
+            frames_rejected: 1,
+            ..WriterStatus::default()
+        };
+        assert_eq!(
+            stop_line("stop requested", 3, Ok(&st), 0),
+            "stopped (stop requested) after 00:00:03: 7 frame(s) accepted, 1 rejected; \
+             the final stage row holds 0 sample(s)"
+        );
+    }
+}
+
+#[cfg(test)]
 #[path = "host_stop_tests.rs"]
 mod stop_tests;
 
@@ -2750,7 +2810,16 @@ pub(crate) mod tests {
             Duration::from_millis(2500),
         );
         assert!(out.contains("1 provider(s), 2 series"), "{out}");
-        assert!(out.contains(" up 00:00:01 | series 2 | frames "), "{out}");
+        // BC-2891, BC-3654: a status line within the run, whatever its uptime; the line waits for the writer thread
+        // at most the service's 2 s, and says so when a loaded PC delays the thread past it (the series are counted
+        // by the query below).
+        assert!(
+            out.lines().any(
+                |l| (l.contains(" up 00:00:0") && l.contains(" | series 2 | frames "))
+                    || l.contains(" the writer thread is busy")
+            ),
+            "{out}"
+        );
         assert!(out.contains("stopped (stop requested)"), "{out}");
         let now = query(&dir, Query::Now);
         let rows: Vec<&str> = now.lines().skip(1).collect();

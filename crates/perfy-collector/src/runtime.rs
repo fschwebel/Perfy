@@ -717,7 +717,13 @@ mod tests {
             at: Timestamp::from_micros(T0 * 1_000_000 + 1_500_000),
         };
         sink.lifecycle(&suspended);
-        sink.flush().expect("flush");
+        // The flush that follows a suspend; the sink bounds it by `SUSPEND_FLUSH_TIMEOUT` (1.2 s) and this test
+        // checks what is stored, not that bound, so it waits out a late real writer thread (BC-3653).
+        crate::analytics::tests::flush_until_answered(
+            crate::analytics::tests::FLUSH_DEADLINE,
+            || sink.flush(),
+        )
+        .expect("flush");
         let resumed = LifecycleRecord::Resumed {
             at: Timestamp::from_secs(T0 + 600),
             suspended_at: Some(Timestamp::from_micros(T0 * 1_000_000 + 1_500_000)),
