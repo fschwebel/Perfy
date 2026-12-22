@@ -574,26 +574,30 @@ fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
     stress_hours(view, hour, 1, None).map(|mut r| r.hours.pop().unwrap_or_default())
 }
 
-/// L3 (BC-977): an error naming the first block of the analysed group in `[from, to)` whose rows are unknown: a
+/// L3 (BC-977): the cause naming the first block of the analysed group in `[from, to)` whose rows are unknown: a
 /// stored block that `procs` (a read of that range) could not decode, or one moved to quarantine (item 513,
 /// BC-3401); another group's block does not count, as only the analysed group's rows are used
 /// ([`crate::recompute::undecodable_blocks`], which the recompute shares). Its seconds are unknown, never seconds
-/// with process rows and no stress tool or no foreground: the readers that call it fail their read, so that their
-/// existing path for rows that did not read applies and names the block.
+/// with process rows and no stress tool or no foreground: [`stress_hours`] fails its read, so that the path for hours
+/// whose rows did not read applies and names the block, and [`foreground_is`] leaves its slice out (item 575). `Err`
+/// only when the quarantine or the catalogue did not read.
 fn undecodable_block(
     view: &StoreView,
     procs: &perfy_store::proc_query::ProcRead,
     from: Timestamp,
     to: Timestamp,
-) -> Result<(), String> {
-    match crate::recompute::undecodable_blocks(view, &procs.corrupt, from, to)?.first() {
-        Some(bad) => Err(format!(
-            "process rows: the block of {} {}",
-            crate::format::utc(bad.start),
-            bad.cause
-        )),
-        None => Ok(()),
-    }
+) -> Result<Option<String>, String> {
+    Ok(
+        crate::recompute::undecodable_blocks(view, &procs.corrupt, from, to)?
+            .first()
+            .map(|bad| {
+                format!(
+                    "process rows: the block of {} {}",
+                    crate::format::utc(bad.start),
+                    bad.cause
+                )
+            }),
+    )
 }
 
 /// One read of process rows by [`stress_hours`].
@@ -635,7 +639,9 @@ fn stress_hours(
     let to = Timestamp::from_micros(first.saturating_add(n).saturating_mul(HOUR_US));
     let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
     let whole = procs.corrupt.is_empty();
-    undecodable_block(view, &procs, from, to)?;
+    if let Some(cause) = undecodable_block(view, &procs, from, to)? {
+        return Err(cause);
+    }
     let ids = procs
         .ticks
         .iter()
@@ -1167,6 +1173,11 @@ pub(crate) struct MemoryRead {
     read_error: Option<String>,
     /// I3: the read error of `label.workload` (an optional input of D4's cause).
     labels_error: Option<String>,
+    /// Item 575 (BC-3494): the UTC days whose high seconds' labels were left out, because a block of `label.workload`
+    /// that holds one of them is unknown (it does not decode, or was moved to quarantine), and the cause of the first.
+    /// The other days' labels count; the Inputs paragraph names the days and the block.
+    labels_days_left_out: usize,
+    labels_left_out_cause: Option<String>,
     /// Item 530 (BC-977): the memory series whose samples of the window did not all read (a stored block that does not
     /// decode): `mem.commit`, `mem.commit.limit`, `mem.available` and `mem.pagefile.usage` for any such block, and
     /// `mem.total` for one after the newest reading of the RAM read. Their samples are left out; the Inputs line names
@@ -1452,18 +1463,22 @@ fn misplaced_games<'a>(
 }
 
 /// The seconds of the slice `[from, to)` (µs) whose stored foreground process is `image` (case-insensitive), one
-/// slot per second. L3 (BC-977): a block of the analysed group in the slice that does not decode, stored or moved to
-/// quarantine (item 513), fails the read ([`undecodable_block`]), so that the game list is left out and the Inputs
-/// paragraph names the block; its seconds read as "not the foreground" before.
+/// slot per second; the inner `Err` names a block of the analysed group in the slice that does not decode, stored or
+/// moved to quarantine (item 513, [`undecodable_block`]): the slice's foreground is unknown (L3, BC-977: its seconds
+/// read as "not the foreground" before). Item 575 (BC-3494): [`game_listed`] leaves that slice out and names the block;
+/// before, the block failed the read and the whole list was left out, for every misplaced game, until the block was
+/// older than the slices read.
 fn foreground_is(
     view: &StoreView,
     from: i64,
     to: i64,
     image: &str,
-) -> Result<[bool; SLICE_SECONDS], String> {
+) -> Result<Result<[bool; SLICE_SECONDS], String>, String> {
     let (start, end) = (Timestamp::from_micros(from), Timestamp::from_micros(to));
     let procs = view.read_procs(start, end).map_err(ctx("process rows"))?;
-    undecodable_block(view, &procs, start, end)?;
+    if let Some(cause) = undecodable_block(view, &procs, start, end)? {
+        return Ok(Err(cause));
+    }
     let analysed = || {
         procs
             .ticks
@@ -1483,19 +1498,20 @@ fn foreground_is(
             *slot = true;
         }
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// X3D-PLACEMENT (M2, BC-976): per misplaced game (the game of the GAME sessions with `x3d_misplaced` seconds,
 /// [`SessionSummary::game_image`]), the seconds at which Windows listed it as a game (`session.game_listed` 1) and
 /// did not (0), counting only the seconds in which that game was the stored foreground process, over the most recent
 /// [`X3D_GAME_SECONDS_MAX`] seconds of those sessions; `None` without the series. Seconds without a value (the
-/// agent did not know) are not counted, and a game without a counted second is left out. A slice whose process block
-/// does not decode, stored or moved to quarantine (item 513), fails the read, as any read error does (L3, BC-977;
-/// [`foreground_is`]): one such block in the slices read leaves the whole list out, for every misplaced game, until
-/// it is older than those slices. Item 514 (BC-977): the seconds of the game in the foreground in a block of
-/// `session.game_listed` that does not decode are not counted either, and are counted apart ([`GameList::not_read`],
-/// named in the Inputs paragraph); before, nothing said that they had a value nobody could read.
+/// agent did not know) are not counted, and a game without a counted second is left out. Item 514 (BC-977): the
+/// seconds of the game in the foreground in a block of `session.game_listed` that does not decode are not counted
+/// either, and are counted apart ([`GameList::not_read`], named in the Inputs paragraph); before, nothing said that
+/// they had a value nobody could read. Item 575 (BC-3494): so are the seconds of a slice whose process block does not
+/// decode, stored or moved to quarantine (item 513, [`foreground_is`]: whether the game had the foreground is
+/// unknown); the other slices count. Before, such a block failed the read and left the whole list out, for every
+/// misplaced game, until it was older than the slices read.
 fn game_listed(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -1511,7 +1527,7 @@ fn game_listed(
 }
 
 /// What [`game_listed`] found: per misplaced game its listed and not-listed seconds, and the seconds of the games in
-/// the foreground whose list flag did not read (item 514).
+/// the foreground whose list flag did not read (item 514) or whose foreground did not read (item 575).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct GameList {
     pub games: Vec<GameListedSeconds>,
@@ -1551,7 +1567,16 @@ pub(crate) fn game_listed_with(
         };
         for (from, to) in slices {
             checkpoint()?;
-            let main = foreground_is(view, from, to, image)?;
+            let main = match foreground_is(view, from, to, image)? {
+                Ok(main) => main,
+                // Item 575 (BC-3494): the slice's foreground is unknown: its seconds are left out and counted apart
+                // with the block's cause, and the other slices count.
+                Err(cause) => {
+                    let seconds = to.saturating_sub(from).div_euclid(1_000_000);
+                    not_read.add(u64::try_from(seconds).unwrap_or(0), Some(&cause));
+                    continue;
+                }
+            };
             let range = (Timestamp::from_micros(from), Timestamp::from_micros(to));
             let (values, unread) = values_with(reads, view, e, range)?;
             // Item 514: the game's seconds whose flag is unknown (they have no value below).
@@ -1834,23 +1859,29 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     // known to have a sample in the window (`labelled`: a high second without one then counts as not labelled).
     let (mut labels, mut labelled, mut labels_error): (Vec<(i64, f64)>, bool, Option<String>) =
         (Vec::new(), false, None);
+    // Item 575 (BC-3494): the UTC days (index of `t.div_euclid(DAY_US)`) whose high seconds' labels are left out, and
+    // the cause of the first. BOUND: one entry per UTC day of the window ([`MEMORY_DAYS`] + 1).
+    let mut labels_left_out: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut labels_left_out_cause: Option<String> = None;
     if let Some(e) = find(entries, "label.workload", "sys") {
         for &(a, b) in &days {
-            if labelled && !high_days.contains(&a.micros().div_euclid(DAY_US)) {
+            let day = a.micros().div_euclid(DAY_US);
+            if labelled && !high_days.contains(&day) {
                 continue;
             }
-            // Item 530 (BC-977): a block of labels that does not decode and holds a high second is a read error of the
-            // labels, as I3 names one; before, its high seconds counted as seconds without a label. One without a high
-            // second leaves out nothing D4 reads.
-            let read = values(view, e, a, b).and_then(|(v, unread)| {
-                match unread.iter().find(|u| holds_second_of(u, &wanted)) {
-                    Some(u) => Err(u.cause.clone()),
-                    None => Ok(v),
-                }
-            });
-            match optional(read)? {
-                Ok(v) => {
+            match optional(values(view, e, a, b))? {
+                Ok((v, unread)) => {
                     labelled |= !v.is_empty();
+                    // Item 530 (BC-977): the high seconds of a block of labels that does not decode have a label
+                    // nobody can read; before, they counted as seconds without a label. Item 575 (BC-3494): such a
+                    // block, in place or moved to quarantine, leaves out the labels of its day's high seconds only;
+                    // before, it was a read error of the labels of the whole window, for as long as a quarantined
+                    // block stayed in it (7 days). One without a high second leaves out nothing D4 reads.
+                    if let Some(u) = unread.iter().find(|u| holds_second_of(u, &wanted)) {
+                        labels_left_out.insert(day);
+                        labels_left_out_cause.get_or_insert_with(|| u.cause.clone());
+                        continue;
+                    }
                     labels.extend(
                         v.into_iter()
                             .filter(|p| wanted.contains(p.0.div_euclid(1_000_000))),
@@ -1935,8 +1966,9 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
             continue;
         }
         high += 1;
-        // The label of the second, when the label series was read (both in time order).
-        let label = labelled.then(|| {
+        // The label of the second, when the label series was read (both in time order) and its day was not left out
+        // (item 575).
+        let label = (labelled && !labels_left_out.contains(&t.div_euclid(DAY_US))).then(|| {
             while labels.get(label_at).is_some_and(|p| p.0 < t) {
                 label_at = label_at.saturating_add(1);
             }
@@ -1955,13 +1987,17 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
             held.add(&x);
         }
     }
+    // Item 575: with no label read for the high seconds because their days were left out, the labels are unread for
+    // D4 as after a read error (D4 names the missing input); with some read, the cause gives theirs.
+    let labels_unread =
+        labels_error.is_some() || (!labels_left_out.is_empty() && fold.labels.is_empty());
     let detail = CommitDetail {
         high_days: fold.days.into_iter().collect(),
         episodes: fold.runs.map(Runs::finish).unwrap_or_default(),
         holders: held.images.into_values().collect(),
         holder_seconds: held.seconds,
         labels: fold.labels.into_iter().collect(),
-        labels_unread: labels_error.is_some(),
+        labels_unread,
         fallback: Vec::new(),
         limit_growths: limit_growths(&seconds_in),
         limit_high_max_bytes: fold.limit_max as u64,
@@ -2007,6 +2043,8 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         unreadable,
         read_error: stress.error().map(str::to_owned),
         labels_error,
+        labels_days_left_out: labels_left_out.len(),
+        labels_left_out_cause,
         not_read,
     })
 }
@@ -3339,9 +3377,16 @@ pub(crate) fn evaluate_bounded(
             memory_read.unreadable
         ));
     }
+    // Item 575 (BC-3494, BC-820): the days left out share the line of the read error, which leaves them out with the
+    // rest, so that the reply's 16 Inputs lines hold no new one.
     if let Some(e) = &memory_read.labels_error {
         out.push_str(&format!(
             "  workload labels of the high-commit seconds: read error ({e})\n"
+        ));
+    } else if let Some(e) = &memory_read.labels_left_out_cause {
+        out.push_str(&format!(
+            "  workload labels of the high-commit seconds: {} left out, a block of the labels did not read ({e})\n",
+            perfy_analyze::advice::words::count(memory_read.labels_days_left_out, "day", "days")
         ));
     }
     if memory_read.not_checked > 0 {
@@ -3543,7 +3588,8 @@ pub(crate) fn evaluate_bounded(
             "  Windows game list for the misplaced games, while each had the foreground: {}\n",
             match &listed {
                 Err(e) => format!("read error ({e})"),
-                // Item 514 (BC-977): the seconds whose list flag did not read, left out.
+                // Item 514 (BC-977): the seconds whose list flag did not read, left out; item 575: also those whose
+                // foreground did not read.
                 Ok(Some(l)) => format!(
                     "{}{}",
                     if l.games.is_empty() {
@@ -4270,10 +4316,12 @@ mod tests {
     }
 
     /// L3 (BC-977, follow-up of review 503B-robustness-1): a misplaced game's slice whose sealed process block does
-    /// not decode is unknown, never seconds in which the game did not have the foreground: the game list does not
-    /// read, and its error names the block (the Inputs paragraph shows it as the list's read error).
+    /// not decode is unknown, never seconds in which the game did not have the foreground. Item 575 (BC-3494): its
+    /// seconds are left out and counted apart with the block's cause, in place or moved to quarantine, and the slice
+    /// of the game's other session, in the next block, counts. Before, the block failed the read, and the whole list
+    /// was left out for as long as the block stayed among the slices read.
     #[test]
-    fn an_undecodable_process_block_leaves_the_game_list_unread() {
+    fn an_undecodable_process_block_leaves_out_its_slice_of_the_game_list() {
         use perfy_analyze::advice::workload_rules::ResourceRef;
         use perfy_analyze::label::Tags;
         use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
@@ -4295,8 +4343,11 @@ mod tests {
         let id = w
             .register_series(&d, g, Timestamp::from_secs(T0))
             .expect("register");
-        // game.exe has the foreground and is listed for 100 s; a tick 4 h later seals their block.
-        for i in (0..100i64).chain([4 * 3600]) {
+        // game.exe has the foreground and is listed for 100 s in each of two blocks; a tick 4 h later seals the second.
+        for i in (0..100i64)
+            .chain(4 * 3600..4 * 3600 + 100)
+            .chain([8 * 3600])
+        {
             let tick = Timestamp::from_secs(T0 + i);
             let section = ProcessSection {
                 group: g,
@@ -4349,14 +4400,14 @@ mod tests {
             .expect("corrupt");
         let view = StoreView::open(&dir.join("perfy.db")).expect("view");
         let entries = view.series().expect("catalogue");
-        let sessions = [SessionSummary {
+        let sessions = [(0, 100), (4 * 3600, 4 * 3600 + 100)].map(|(a, b)| SessionSummary {
             top: vec![("game.exe".to_owned(), 0.8)],
-            ..game(T0, 0, 100)
-        }];
+            ..game(T0, a, b)
+        });
         let episodes = [EpisodeSummary {
             resource: ResourceRef::new(ResourceKind::Cpu1T, "CPU"),
             start: Timestamp::from_secs(T0 + 10),
-            end: Timestamp::from_secs(T0 + 50),
+            end: Timestamp::from_secs(T0 + 4 * 3600 + 50),
             sustained: true,
             tags: {
                 let mut t = Tags::EMPTY;
@@ -4380,19 +4431,35 @@ mod tests {
         assert_eq!(w.quarantine(&corrupt).expect("quarantine"), 1);
         let view = StoreView::open(&dir.join("perfy.db")).expect("view");
         let quarantined = game_listed(&view, &entries, &sessions, &episodes);
-        let names = |r: &Result<Option<GameList>, String>, what: &str| {
-            r.as_ref().is_err_and(|e| {
-                e.starts_with(&format!(
-                    "process rows: the block of 2026-10-03T08:00:00Z does not decode{what}"
-                ))
+        // The games counted, the seconds left out, and whether their cause names the block.
+        let read = |r: &Result<Option<GameList>, String>, what: &str| {
+            r.as_ref().ok().and_then(Option::as_ref).map(|l| {
+                (
+                    l.games.clone(),
+                    l.not_read.seconds,
+                    l.not_read.cause.as_ref().is_some_and(|c| {
+                        c.starts_with(&format!(
+                            "process rows: the block of 2026-10-03T08:00:00Z does not decode{what}"
+                        ))
+                    }),
+                )
             })
         };
+        let expected = Some((
+            vec![GameListedSeconds {
+                image: "game.exe".to_owned(),
+                listed: 100,
+                not_listed: 0,
+            }],
+            100,
+            true,
+        ));
         assert_eq!(
             (
-                names(&listed, " ("),
-                names(&quarantined, " and was moved to quarantine (")
+                read(&listed, " ("),
+                read(&quarantined, " and was moved to quarantine (")
             ),
-            (true, true),
+            (expected.clone(), expected),
             "{listed:?} {quarantined:?}"
         );
     }
@@ -5100,6 +5167,7 @@ mod tests {
             read_error: stress.error().map(str::to_owned),
             labels_error,
             not_read: NotReadSeries::default(),
+            ..MemoryRead::default()
         })
     }
 

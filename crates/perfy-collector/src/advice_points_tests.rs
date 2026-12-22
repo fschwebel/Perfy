@@ -780,25 +780,135 @@ fn d4_sizes_nothing_when_the_newest_ram_reading_does_not_decode() {
     );
 }
 
-/// D4's cause (I3): with the first day's `label.workload` chunk spoiled, the labels of that day's high-commit seconds
-/// are not known: a read error of the labels, named in the Inputs paragraph. Before, those seconds read as seconds
-/// without a label. A spoiled label block without a high-commit second is no such error: the third day's first block
-/// (00:00 to 04:00), which the cause reads since that day holds high-commit seconds from 04:00 (review 530-tests-9: a
-/// block of a day the cause does not read showed nothing).
+/// D4's cause (I3, item 575): with the first day's `label.workload` chunk spoiled, the labels of that day's high-commit
+/// seconds are not known: they are left out, the other two days' labels count, and the Inputs paragraph names the day
+/// and the block. Before item 530, those seconds read as seconds without a label; from item 530 to item 575, the block
+/// was a read error of the labels of the whole window. A spoiled label block without a high-commit second leaves out
+/// nothing: the third day's first block (00:00 to 04:00), which the cause reads since that day holds high-commit
+/// seconds from 04:00 (review 530-tests-9: a block of a day the cause does not read showed nothing).
 #[test]
-fn d4_takes_a_label_block_that_does_not_decode_over_high_seconds_as_a_read_error() {
+fn d4_leaves_out_the_labels_of_the_day_of_a_label_block_that_does_not_decode() {
     let store = Store::build("points-d4-labels");
     let sys = EntityKey::system();
-    const LINE: &str = "workload labels of the high-commit seconds";
-    assert!(!store.evaluate().inputs.contains(LINE));
-    let spoiled = store.spoiled(("label.workload", &sys, T0), Store::evaluate);
-    let line = inputs_line(&spoiled, LINE);
-    assert!(
-        line.contains(&format!("read error ({}", cause("label.workload", T0))),
-        "{line}"
+    assert_eq!(
+        (
+            d4_labels(&store),
+            store.spoiled(("label.workload", &sys, T0), d4_labels),
+            store.spoiled(("label.workload", &sys, T0 + 2 * DAY), d4_labels),
+        ),
+        (
+            D4Labels::intact(),
+            D4Labels::first_day_left_out(),
+            D4Labels::intact()
+        )
     );
-    let elsewhere = store.spoiled(("label.workload", &sys, T0 + 2 * DAY), Store::evaluate);
-    assert!(!elsewhere.inputs.contains(LINE), "{}", elsewhere.inputs);
+}
+
+/// Item 575 (BC-3494, AGENTS.md section 15): the first day's `label.workload` block moved to quarantine leaves out the
+/// labels of that day's high-commit seconds only, as the block in place does, and the Inputs paragraph names it.
+/// Before, the labels of the whole window were a read error for as long as the quarantine row stayed in D4's window
+/// (7 days), where a block that does not decode in place is moved by the next daily job.
+#[test]
+fn d4_leaves_out_the_labels_of_the_day_of_a_quarantined_label_block() {
+    let store = Store::build("points-d4-labels-quarantine");
+    let (_, spoiled, quarantined) =
+        store.quarantined_reads(("label.workload", &EntityKey::system(), T0), d4_labels);
+    let expected = format!("{:?}", D4Labels::first_day_left_out());
+    assert_eq!((spoiled, quarantined), (expected.clone(), expected));
+}
+
+/// Item 575: with the labels of every day that holds high-commit seconds left out, no label is read for them, and D4
+/// names the missing input as after a read error of the labels (I3).
+#[test]
+fn d4_names_the_labels_missing_when_every_day_of_high_seconds_is_left_out() {
+    let store = Store::build("points-d4-labels-all");
+    let sys = EntityKey::system();
+    let spoils = [
+        ("label.workload", &sys, T0),
+        ("label.workload", &sys, DAY1),
+        ("label.workload", &sys, LAST),
+    ];
+    let read = store.spoiled_all(&spoils, |s| {
+        let missing = day0(&s.evaluate(), RuleId::D4)
+            .missing
+            .iter()
+            .any(|m| m.starts_with("telemetry label.workload of the high-commit seconds"));
+        (d4_labels(s), missing)
+    });
+    assert_eq!(
+        read,
+        (
+            D4Labels {
+                labels: Vec::new(),
+                unread: true,
+                line: Some(format!(
+                    "{D4_LABELS_LINE}: 3 days left out, a block of the labels did not read ({}",
+                    cause("label.workload", T0)
+                )),
+            },
+            true
+        )
+    );
+}
+
+const D4_LABELS_LINE: &str = "workload labels of the high-commit seconds";
+
+/// D4's workload labels of the high-commit seconds (`CommitDetail::labels`, `labels_unread`) and their Inputs line,
+/// up to the reason of its cause, if any.
+#[derive(Debug, PartialEq)]
+struct D4Labels {
+    labels: Vec<(Option<Workload>, u64)>,
+    unread: bool,
+    line: Option<String>,
+}
+
+impl D4Labels {
+    /// The store intact: 240 high-commit seconds a day (two hours at one tick every 30 s), labelled Other, but for the
+    /// third day's 05:00 to 06:00 (120 s), labelled AI.
+    fn intact() -> D4Labels {
+        D4Labels {
+            labels: vec![(Some(Workload::Ai), 120), (Some(Workload::Other), 600)],
+            unread: false,
+            line: None,
+        }
+    }
+
+    /// The first day's labels left out, named by the cause of its block.
+    fn first_day_left_out() -> D4Labels {
+        D4Labels {
+            labels: vec![(Some(Workload::Ai), 120), (Some(Workload::Other), 360)],
+            unread: false,
+            line: Some(format!(
+                "{D4_LABELS_LINE}: 1 day left out, a block of the labels did not read ({}",
+                cause("label.workload", T0)
+            )),
+        }
+    }
+}
+
+/// [`D4Labels`] of `s`: from D4's memory read and from the evaluation's Inputs paragraph.
+fn d4_labels(s: &Store) -> D4Labels {
+    let view = s.view();
+    let summary =
+        crate::advice_cmd::memory_read(&view, ts(END), &crate::advice_cmd::StressHours::default())
+            .expect("memory")
+            .expect("summary");
+    const CUT: &str = " does not decode";
+    let line = s
+        .evaluate()
+        .inputs
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(D4_LABELS_LINE))
+        .map(|l| match l.find(CUT) {
+            Some(i) => l.get(..i + CUT.len()).unwrap_or(l).to_owned(),
+            None => l.to_owned(),
+        });
+    D4Labels {
+        labels: summary.detail.labels,
+        unread: summary.detail.labels_unread,
+        line,
+    }
 }
 
 /// D2: the SoC voltage leaves out a block that does not decode and names it. In the last 24 h it makes the recent peak

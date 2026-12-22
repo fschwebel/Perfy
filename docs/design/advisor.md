@@ -451,8 +451,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   Windows enlarged the page file; an item that would size the page file is insufficient evidence ("... or more for
   4.0 h, often enough for advice, but the newest reading of the RAM Windows sees could not be read, so Perfy cannot
   compare the peak with the RAM to size the page file."). A block of `mem.available` leaves the RAM's shortage not
-  known (no "the commit limit ran short, not the RAM"), and one of `label.workload` over a high-commit second is a
-  read error of the labels (I3); one without a high-commit second is none.
+  known (no "the commit limit ran short, not the RAM"). A block of `label.workload` that holds a high-commit second,
+  in place or moved to quarantine, leaves out the labels of that UTC day's high seconds; the other days' labels make
+  the cause's labels, and the Inputs paragraph names the days and the first block ("workload labels of the
+  high-commit seconds: 1 day left out, a block of the labels did not read (label.workload: the block of ... does not
+  decode (...))", in the line a read error of the labels takes, BC-820). When every day of high seconds is left out,
+  the labels are a missing input of D4, as after a read error (I3). One without a high-commit second leaves out
+  nothing. Item 575 (BC-3494): from item 530 to item 575 such a block was a read error of the labels of the whole
+  window, for as long as a quarantined block stayed in it.
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
   programs reserved) reached 249.5 GiB while occt.exe held 190.0 GiB: most likely a stress test or a memory leak, so
@@ -2711,9 +2717,11 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
   game and did not (`session.game_listed`, from the agent's read of `HKCU\System\GameConfigStore\Children`,
   undocumented), counted only while that game is the stored foreground process; an unknown second is not counted. A
   slice whose process block of the analysed group does not decode, stored or moved to quarantine by the daily job's
-  process step (item 513), makes the whole list a read error, for every misplaced game, named in the Inputs
-  paragraph, until that block is older than the 20 h read; the step is then the check (L3, BC-977; before, that
-  block's seconds counted as seconds in which the game did not have the foreground, and the other seconds decided).
+  process step (item 513), is left out: whether the game had the foreground then is not known (L3, BC-977; before,
+  that block's seconds counted as seconds in which the game did not have the foreground), so the slice's seconds are
+  not counted, the Inputs line counts them with the block ("; N s not read, left out (process rows: the block of ...
+  does not decode (...))"), and the other slices count (item 575, BC-3494; from item 513 to item 575 such a block made
+  the whole list a read error, for every misplaced game, until it was older than the 20 h read).
   A stored block of `session.game_listed` that does not decode leaves the game's seconds in it uncounted, as seconds
   without a value, and the Inputs line counts them ("; N s not read, left out (...)", item 514).
   A game is "not listed" when its not-listed
@@ -3224,6 +3232,11 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     Inputs paragraph names the days and the first block ("GAME seconds (...): N days left out, a block of their labels
     or readings did not read (...)"). From item 514 to item 529 such a block made the GAME seconds of the whole window
     a read error, which lasted for as long as a quarantined block stayed in the 30-day window.
+  - D4's labels and the game list (item 575, BC-3494): a `label.workload` block over a high-commit second leaves out
+    the labels of its UTC day's high seconds only (§3 D4), and a process block of a misplaced game's slice leaves out
+    that slice only (§12.1 GAME.cpu1t); each is named in the Inputs paragraph. Before, each was a read error of the
+    whole input (D4's labels over 7 days, the game list over its 20 h), for as long as a quarantined block stayed in
+    it.
   - Measured on the seeded store of `advice_reads_tests`, the second day's 00:00 chunk of one label series spoiled
     before a real daily job (test profile): `label.tags`: before item 529, no hour unreadable, no error, and that
     block's 7,130 rolled-up seconds held 0 thermal-limit seconds (1,467 intact); after, the scan's 22 hours with its 2
@@ -3249,8 +3262,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     90 %" or "not often enough"). A block of `mem.total` after the newest reading of the RAM read leaves the RAM not
     known: D4 judges nothing against the RAM and sizes nothing, and keeps what the RAM does not decide (§3 D4). A
     block of `mem.available` leaves the RAM's shortage not known ("whether the RAM was short too is not known"), and
-    one of `label.workload` over a high-commit second is a read error of the labels (I3). `mem.pagefile.usage` is
-    named only.
+    one of `label.workload` over a high-commit second, in place or moved to quarantine, leaves out the labels of that
+    UTC day's high seconds, named in the Inputs paragraph (item 575, BC-3494; until then a read error of the labels of
+    the whole window, I3). `mem.pagefile.usage` is named only.
   - D2 (`soc_voltage`): the samples are left out; a block in the last 24 h leaves the recent peak not known, so a
     peak above the limit is never "back within" it. The SoC voltage item and D2's note and speed step read the entry
     (review 530-correctness-1, §3 D2): a sustained excess read stays the Warning, and otherwise the item concludes
