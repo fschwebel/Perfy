@@ -144,8 +144,7 @@ fn without_an_agent_the_page_offers_to_start_the_installed_one() {
 #[test]
 fn a_window_in_another_session_says_which_agent_counts_and_offers_no_start() {
     for look in [DARK, LIGHT] {
-        let mut local = FixedLocal::new(facts(AgentOffer::Available));
-        local.session = AgentSession::Other;
+        let local = FixedLocal::new(facts(AgentOffer::Available)).in_session(AgentSession::Other);
         let starts = local.starts();
         let mut h = sensors(trace_source().with_status(status(true)), look, local);
         tall(&mut h);
@@ -170,10 +169,21 @@ fn a_window_in_another_session_says_which_agent_counts_and_offers_no_start() {
 /// Item 565: the Agent card's line while an agent is listed names the session whose agent it is.
 #[test]
 fn a_window_in_another_session_says_whose_agent_serves() {
-    let mut local = FixedLocal::new(facts(AgentOffer::Available));
-    local.session = AgentSession::Other;
+    let local = FixedLocal::new(facts(AgentOffer::Available)).in_session(AgentSession::Other);
     let h = sensors(trace_source().with_status(status(false)), DARK, local);
     assert_eq!(value_of(&h, "Agent"), AgentSession::Other.agent_serves());
+}
+
+/// Review of item 565: a missing perfy-agent.exe cannot start in any session, so its Repair advice stays first in
+/// another session too, instead of the advice to start the agent at the computer's own screen.
+#[test]
+fn a_missing_agent_program_keeps_its_repair_advice_in_another_session() {
+    let local = FixedLocal::new(facts(AgentOffer::NotInstalled)).in_session(AgentSession::Other);
+    let h = sensors(trace_source().with_status(status(true)), DARK, local);
+    assert_eq!(
+        value_of(&h, "Agent start"),
+        AgentOffer::NotInstalled.refusal().expect("a refusal")
+    );
 }
 
 /// Item 565: the console session keeps the words and the Start button of the Sources table.

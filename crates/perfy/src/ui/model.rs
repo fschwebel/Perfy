@@ -816,8 +816,9 @@ pub struct Model {
     /// The numbers of the drives whose names carry one ([`Model::drive_numbers`]), with their own revision, which
     /// [`Model::device_names_key`] folds in.
     drive_numbers: Tracked<BTreeMap<String, usize>>,
-    /// Whether this window's session is the one whose agent the collector counts (item 565): set by the app when
-    /// it connects and when About or Components opens, and read by the sentences that say no agent runs.
+    /// Whether this window's session is the one whose agent the collector counts (item 565): set by the app at
+    /// start, at each connection, at each status reply and before each start of the agent, and read by the sentences
+    /// that say no agent runs.
     pub agent_session: crate::ui::agent_session::AgentSession,
 }
 

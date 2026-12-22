@@ -5,8 +5,14 @@
 //! from that window would not be counted.
 //!
 //! [`AgentSession::of`] decides from the session pair (this window's, the console's), which the caller reads; the
-//! window reads them once per connection and once per page open of About and Components
-//! ([`crate::ui::local::Local::agent_session`]), never per frame. The texts of the second case are here, once.
+//! window reads them at start, at each connection, at each status reply (every 5 s while connected) and just before
+//! each start of the agent ([`crate::ui::local::Local::agent_session`]), never per frame, so that a session switch
+//! that keeps the pipe connected (a Remote Desktop connection that takes the console session over) is seen within a
+//! status. The texts of the second case are here, once.
+//!
+//! Their step: the installer's Run value (HKLM) starts the agent at each sign-in, so signing in at the computer's own
+//! screen starts the counted agent; someone already signed in there, or an agent turned off in Windows' Startup
+//! apps, needs the Start button of About in that session.
 
 /// Which session this window runs in, as far as the agent is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,21 +87,27 @@ impl AgentSession {
     }
 }
 
-/// Explain's words for the cause (`perfy_analyze::explain`, item 546), then what this session adds.
+/// Explain's words for the cause (`perfy_analyze::explain`, item 546), then what this session adds and the step.
 pub const OTHER_NO_AGENT_SENTENCE: &str = "No Perfy agent is running in the session shown on the computer's own \
-     screen, and an agent started from this session is not counted. To start one, open Perfy in that session.";
+     screen, and an agent started from this session is not counted. To have it read, sign in at the computer's own \
+     screen: the agent will start with the sign-in. If someone is already signed in there, or the agent is turned \
+     off in Windows' Startup apps, open Perfy in that session and click Start Perfy agent on About.";
 /// After "<source>: ".
 pub const OTHER_NO_AGENT_SHORT: &str =
     "no Perfy agent is running in the session shown on the computer's own screen";
 /// The banner of Now.
 pub const OTHER_NO_AGENT_BANNER: &str = "No Perfy agent in the session shown on the computer's own screen: the GPU \
-     sensors, the cooler, the foreground application, Game Mode and BitLocker are not read.";
+     sensors, the cooler, the foreground application, Game Mode and BitLocker are not read. Sign in at the \
+     computer's own screen to have them read: the agent will start with the sign-in, unless it is turned off in \
+     Windows' Startup apps.";
 /// The Agent card while an agent is listed.
 pub const OTHER_AGENT_SERVES: &str = "An agent serves the session shown on the computer's own screen (GPU sensors, \
      cooler, Game Mode and the foreground application)";
 /// The value of "Agent start".
 pub const OTHER_START_REFUSAL: &str = "Perfy counts only the agent of the session shown on the computer's own \
-     screen, so an agent started from this session would not be counted: open Perfy in that session to start it";
+     screen, so an agent started from this session would not be counted: sign in at the computer's own screen, \
+     where the agent will start with the sign-in, or open Perfy in that session and click Start Perfy agent on \
+     About";
 
 #[cfg(test)]
 mod tests {
@@ -140,6 +152,29 @@ mod tests {
             AgentSession::of(Err("denied".to_owned()), None),
             AgentSession::Console
         );
+    }
+
+    /// Review of item 565: the step of the other session is the sign-in at the computer's own screen, where the
+    /// installer's Run value starts the agent, with the Start button there when that does not start it.
+    #[test]
+    fn the_texts_of_the_other_session_give_the_sign_in_at_the_computer_s_screen() {
+        let s = AgentSession::Other;
+        let refusal = s.start_refusal().unwrap_or_default();
+        for text in [s.no_agent_sentence(), s.no_agent_banner(), refusal] {
+            assert!(
+                text.to_lowercase()
+                    .contains("sign in at the computer's own screen")
+                    && text.contains("the agent will start with the sign-in"),
+                "{text}"
+            );
+            assert!(!text.contains("To start one, open Perfy in that session"));
+        }
+        for text in [s.no_agent_sentence(), refusal] {
+            assert!(
+                text.contains("open Perfy in that session and click Start Perfy agent"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -728,8 +728,6 @@ fn check_id() -> egui::Id {
 
 /// Starts the local checks: on a worker thread when they take time (`Local::facts_job`), else here.
 fn start_check(ctx: &egui::Context, app: &mut App) {
-    // Item 565: the session is asked again with each check (a page open of About or Components, "Check again").
-    app.refresh_agent_session();
     let Some(job) = app.local.facts_job() else {
         app.local_facts = Some(app.local.facts());
         return;
@@ -900,20 +898,25 @@ fn agent(ui: &mut egui::Ui, app: &mut App) {
             Some(true) => {
                 // DEC-134 (Y-05): neutral here; the warning is the banner of Now, where the Start button is.
                 widgets::named_value(ui, "Agent", session.no_agent_banner(), false);
-                // Item 565: an agent started from another session than the console's is not counted.
-                if let Some(why) = session.start_refusal() {
-                    widgets::named_value(ui, "Agent start", why, false);
-                } else {
-                    // Why the agent cannot be started from this window: `AgentOffer::refusal`, the one wording.
-                    match offer {
-                        Some(AgentOffer::Available) => start_button(ui, app),
-                        Some(other) => {
-                            if let Some(why) = other.refusal() {
-                                widgets::named_value(ui, "Agent start", &why, false);
-                            }
+                // Why the agent cannot be started from this window: `AgentOffer::refusal`, the one wording. A missing
+                // perfy-agent.exe comes first, as no session can start it until Perfy is repaired; then, item 565,
+                // a session other than the console's, whose agent would not be counted.
+                match (session.start_refusal(), offer) {
+                    (_, Some(missing @ AgentOffer::NotInstalled)) => {
+                        if let Some(why) = missing.refusal() {
+                            widgets::named_value(ui, "Agent start", &why, false);
                         }
-                        None => {}
                     }
+                    (Some(why), _) => {
+                        widgets::named_value(ui, "Agent start", why, false);
+                    }
+                    (None, Some(AgentOffer::Available)) => start_button(ui, app),
+                    (None, Some(other)) => {
+                        if let Some(why) = other.refusal() {
+                            widgets::named_value(ui, "Agent start", &why, false);
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }

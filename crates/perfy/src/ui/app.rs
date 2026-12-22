@@ -762,7 +762,11 @@ impl App {
                 self.span_asked = None;
                 self.now_records = pages::now::tops::Asked::default();
                 self.recording.reset();
-                // Item 565: the session of this window, asked once per connection.
+            }
+            // Item 565: the session of this window, asked again with each connection and each status reply (every
+            // 5 s while connected), so that a session switch that keeps the pipe (a Remote Desktop connection that
+            // takes the console session over, a reconnection at the computer's own screen) is seen.
+            if matches!(event, Event::Connected { .. } | Event::Status(_)) {
                 self.refresh_agent_session();
             }
             // BC-761: no page sees a time that its arithmetic could overflow on.
@@ -896,6 +900,7 @@ impl App {
             .as_ref()
             .is_some_and(|e| e.name == perfy_ipc::name::UI_PIPE);
         // Item 565 (BC-3515): an agent started from another session than the console's is not counted.
+        self.refresh_agent_session();
         if service && self.model.agent_session.counts_agent_started_here() {
             self.start_agent();
         }
@@ -905,9 +910,9 @@ impl App {
     /// in this session, starts the agent once by itself, as the Start buttons do, while the agent starts at sign-in
     /// (`Local::agent_starts_at_sign_in`: an agent turned off in Windows' Startup apps stays off). An upgrade ends the
     /// agent and Restart Manager does not start it again under Administrator protection (DEC-111); the window, which
-    /// the upgrade closes too, is the first thing the user opens. Only at the first status: an agent that ends while
-    /// the window is open (the user quit it) is not started again; a console host's window starts nothing (its
-    /// agent would be the installed service's).
+    /// the upgrade closes too, is the first thing the user opens. Only at the first status (in the console session,
+    /// item 565): an agent that ends while the window is open (the user quit it) is not started again; a console
+    /// host's window starts nothing (its agent would be the installed service's).
     fn autostart_agent(&mut self) {
         if self.agent_autostart_done {
             return;
@@ -915,17 +920,18 @@ impl App {
         let Some(missing) = self.model.status.as_ref().map(|s| s.no_agent_in_session) else {
             return;
         };
+        // Item 565: an agent started from another session than the console's is not counted, so the start waits for
+        // the first status this window gets in the console session (its session can become the console's later; a
+        // session switch can also leave no console session for a moment).
+        if !self.model.agent_session.counts_agent_started_here() {
+            return;
+        }
         self.agent_autostart_done = true;
         let service = self
             .endpoint
             .as_ref()
             .is_some_and(|e| e.name == perfy_ipc::name::UI_PIPE);
-        // Item 565: an agent started from another session than the console's is not counted.
-        if missing
-            && service
-            && self.model.agent_session.counts_agent_started_here()
-            && self.local.agent_starts_at_sign_in()
-        {
+        if missing && service && self.local.agent_starts_at_sign_in() {
             self.start_agent();
             let started = self.pending_agent_start.is_some();
             self.agent_note = self.agent_note.take().map(|note| {
@@ -1857,16 +1863,23 @@ impl App {
     }
 
     /// Asks the session of this window again ([`crate::ui::agent_session::AgentSession`], item 565): two cheap
-    /// session queries, made once per connection and once per page open of About and Components.
-    pub(crate) fn refresh_agent_session(&mut self) {
+    /// session queries, made at each connection, at each status reply (every 5 s while connected) and just before
+    /// each start of the agent, never per frame.
+    fn refresh_agent_session(&mut self) {
         self.model.agent_session = self.local.agent_session();
     }
 
     /// Starts the agent for the Start buttons of About and Now (UIR-17, UIR-18), unless a start is
     /// pending: the buttons stay disabled ([`App::can_start_agent`]) until the collector lists an agent or
-    /// [`AGENT_START_WAIT_US`] passes.
+    /// [`AGENT_START_WAIT_US`] passes. Every start path comes here, so the session is asked again first: an agent
+    /// started from a session other than the console's would not be counted (item 565, BC-3515).
     pub fn start_agent(&mut self) {
         if !self.can_start_agent() {
+            return;
+        }
+        self.refresh_agent_session();
+        if let Some(why) = self.model.agent_session.start_refusal() {
+            self.agent_note = Some(format!("The agent did not start: {why}"));
             return;
         }
         match self.local.start_agent() {

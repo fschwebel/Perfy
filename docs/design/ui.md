@@ -2997,12 +2997,21 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   button and starts nothing by itself or after recording is turned on, and its sentences say so (item 565,
   `ui::agent_session::AgentSession`: the Agent card, the banner of Now, About's Sources rows, Components, the
   Hardware support lines): "No Perfy agent is running in the session shown on the computer's own screen, and an
-  agent started from this session is not counted. To start one, open Perfy in that session." (Explain's words since
-  item 546, with what the window adds).
-  The session pair (`perfy_win::session::current_session`, `active_console_session`) is read once per connection
-  and once per About or Components open or "Check again" (`Local::agent_session`), never per frame; a failed
-  query of the window's own session keeps the console words and the button. The check in a real Remote Desktop
-  session has not been made.
+  agent started from this session is not counted. To have it read, sign in at the computer's own screen: the agent
+  will start with the sign-in. If someone is already signed in there, or the agent is turned off in Windows' Startup
+  apps, open Perfy in that session and click Start Perfy agent on About." (Explain's words since item 546, with what
+  the window adds; the installer's HKLM Run value starts the agent at each sign-in). The banner of Now gives the
+  sign-in step too, and the "Agent start" line of the Agent card both steps; a missing `perfy-agent.exe` keeps its
+  Repair advice there first, as no session can start it.
+  The session pair (`perfy_win::session::current_session`, `active_console_session`, `Local::agent_session`) is
+  read at start, at each connection, at each status reply (every 5 to 6 s while connected) and in `App::start_agent`
+  just before each start of the agent (buttons, start after recording is on), never per frame: a Remote Desktop
+  connection that takes the console session over keeps the window and its pipe, and the window sees the switch at
+  the next status (both ways). A click on Start made before that status starts nothing and says why in "Agent start
+  result". The automatic start waits for the first status the window gets in the console session, so a window
+  opened in another session, or a session switch that leaves no console session for a moment, does not cancel it
+  for good. A failed query of the window's own session keeps the console words and the button. The check in a real
+  Remote Desktop session has not been made.
   The window keeps the started process's handle: if it ends before the service lists it, the note says how instead
   of "not listed" after 30 s (`app::agent_exit_note`, item 207): a refusal at the start check, or the exit code.
   ALREADY_RUNNING (review L3: the other agent is younger than 30 s and starting, or did not close) keeps the start

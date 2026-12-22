@@ -10,8 +10,11 @@ mod common;
 
 use common::*;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use perfy::ui::agent_session::AgentSession;
 use perfy::ui::app::{AUTOSTART_FAILED, AUTOSTARTED, App, AppConfig};
 use perfy::ui::local::FixedLocal;
+use perfy::ui::pages::sensors::START_AGENT as START;
 use perfy::ui::source::DataSource;
 use perfy::ui::source::pipe::Endpoint;
 use perfy::ui::source::session::InlineFeed;
@@ -176,8 +179,7 @@ fn an_agent_turned_off_at_sign_in_is_not_started() {
 /// (Remote Desktop) starts none by itself.
 #[test]
 fn a_window_in_another_session_starts_no_agent_by_itself() {
-    let mut local = FixedLocal::default();
-    local.session = perfy::ui::agent_session::AgentSession::Other;
+    let local = FixedLocal::default().in_session(perfy::ui::agent_session::AgentSession::Other);
     let w = window(DARK, true, Some(Endpoint::service()), local);
     assert_eq!(w.starts.load(Ordering::SeqCst), 0);
     assert_eq!(w.h.state().agent_note(), None);
@@ -274,4 +276,70 @@ fn the_built_in_administrator_is_told_to_sign_in_with_a_standard_account() {
             )
         );
     }
+}
+
+/// Review of item 565 (BC-3513): a Remote Desktop connection can take the console session over while the window and
+/// its pipe stay as they are, and a reconnection at the computer's own screen moves it back. The window asks its
+/// session again with each status reply, so the banner of Now changes its words and its Start button at the next
+/// status, both ways (the trace window, which starts nothing by itself).
+#[test]
+fn a_session_switch_that_keeps_the_pipe_changes_the_banner_at_the_next_status() {
+    let local = FixedLocal::default();
+    let session = local.session();
+    let mut w = window(DARK, true, None, local);
+    assert_eq!(value_of(&w.h, "No agent"), perfy::ui::pages::now::NO_AGENT);
+    assert!(w.h.query_by_label(START).is_some());
+    *session.lock().expect("session") = AgentSession::Other;
+    w.clock.advance_micros(6_000_000);
+    w.h.run();
+    assert_eq!(
+        value_of(&w.h, "No agent"),
+        AgentSession::Other.no_agent_banner()
+    );
+    assert!(w.h.query_by_label(START).is_none());
+    *session.lock().expect("session") = AgentSession::Console;
+    w.clock.advance_micros(6_000_000);
+    w.h.run();
+    assert_eq!(value_of(&w.h, "No agent"), perfy::ui::pages::now::NO_AGENT);
+    assert!(w.h.query_by_label(START).is_some());
+}
+
+/// Review of item 565 (BC-3515): a click on Start after the session switched, before the next status shows it, asks
+/// the session again and starts nothing; the note says why.
+#[test]
+fn a_start_after_a_session_switch_not_yet_shown_starts_nothing() {
+    let local = FixedLocal::default();
+    let session = local.session();
+    let mut w = window(DARK, true, None, local);
+    *session.lock().expect("session") = AgentSession::Other;
+    w.h.get_by_label(START).click();
+    w.h.run();
+    assert_eq!(w.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        w.h.state().agent_note(),
+        Some(
+            format!(
+                "The agent did not start: {}",
+                AgentSession::Other.start_refusal().expect("a refusal")
+            )
+            .as_str()
+        )
+    );
+}
+
+/// Review of item 565: a window opened in another session starts no agent, and starts it once by itself at the
+/// first status it gets in the console session (the user came back to the computer's own screen; a session switch
+/// can also leave no console session for a moment, which must not cancel the start for good).
+#[test]
+fn a_window_that_reaches_the_console_session_starts_the_agent_once() {
+    let local = FixedLocal::default().in_session(AgentSession::Other);
+    let session = local.session();
+    let mut w = window(DARK, true, Some(Endpoint::service()), local);
+    assert_eq!(w.starts.load(Ordering::SeqCst), 0);
+    *session.lock().expect("session") = AgentSession::Console;
+    for _ in 0..3 {
+        w.clock.advance_micros(5_000_000);
+        w.h.run();
+    }
+    assert_eq!(w.starts.load(Ordering::SeqCst), 1);
 }

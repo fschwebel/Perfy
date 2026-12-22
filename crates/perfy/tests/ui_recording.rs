@@ -461,8 +461,7 @@ fn a_window_in_another_session_starts_no_agent_after_recording_is_on() {
             since: an_hour_ago(),
         },
     ));
-    let mut local = FixedLocal::default();
-    local.session = perfy::ui::agent_session::AgentSession::Other;
+    let local = FixedLocal::default().in_session(perfy::ui::agent_session::AgentSession::Other);
     let starts = local.starts();
     let mut h = harness(app_with(
         Box::new(InlineFeed::new(source)),

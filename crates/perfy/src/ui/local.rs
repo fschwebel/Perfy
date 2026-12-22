@@ -262,7 +262,8 @@ pub trait Local {
     /// Whether the agent starts at sign-in ([`starts_at_sign_in`]); the window starts it by itself only then.
     fn agent_starts_at_sign_in(&self) -> bool;
     /// Whether this window's session is the one whose agent the collector counts (item 565): two session queries,
-    /// asked once per connection and once per page open of About and Components, never per frame.
+    /// asked at start, at each connection, at each status reply (every 5 s while connected) and just before each
+    /// start of the agent, never per frame.
     fn agent_session(&self) -> AgentSession {
         AgentSession::Console
     }
@@ -658,8 +659,9 @@ pub struct FixedLocal {
     changes: Arc<AtomicUsize>,
     /// Whether the agent starts at sign-in (on, as after an installation).
     pub sign_in: bool,
-    /// The session this window runs in, as the agent is concerned (item 565): the console session.
-    pub session: AgentSession,
+    /// The session this window runs in, as the agent is concerned (item 565): the console session, shared with the
+    /// clones of this value (a test switches it while the window runs).
+    session: Arc<Mutex<AgentSession>>,
     task_managers: Arc<AtomicUsize>,
     /// When set, the facts come from a worker job that waits for this lock (a test holds it to see the page
     /// while the check runs).
@@ -688,7 +690,7 @@ impl FixedLocal {
             change_outcome: Some(Ok(())),
             changes: Arc::new(AtomicUsize::new(0)),
             sign_in: true,
-            session: AgentSession::Console,
+            session: Arc::new(Mutex::new(AgentSession::Console)),
             task_managers: Arc::new(AtomicUsize::new(0)),
             gate: None,
             accent: Arc::new(Mutex::new(None)),
@@ -738,6 +740,21 @@ impl FixedLocal {
     /// A counter of the starts asked for, shared with the clones of this value.
     pub fn starts(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.starts)
+    }
+
+    /// The session the window is told it runs in, shared with the clones of this value: setting it changes what
+    /// the window reads at its next query (item 565).
+    pub fn session(&self) -> Arc<Mutex<AgentSession>> {
+        Arc::clone(&self.session)
+    }
+
+    /// This value, telling the window it runs in `session`.
+    pub fn in_session(self, session: AgentSession) -> FixedLocal {
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+        self
     }
 
     /// The started agent's exit code, shared with the clones of this value: setting it ends the agent.
@@ -814,7 +831,10 @@ impl Local for FixedLocal {
     }
 
     fn agent_session(&self) -> AgentSession {
-        self.session
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn save_report(

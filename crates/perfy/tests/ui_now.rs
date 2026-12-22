@@ -3772,8 +3772,8 @@ fn a_missing_agent_is_said_once_with_the_start_button() {
 #[test]
 fn a_missing_agent_is_said_without_a_start_button_in_another_session() {
     for look in [DARK, LIGHT] {
-        let mut local = perfy::ui::local::FixedLocal::default();
-        local.session = perfy::ui::agent_session::AgentSession::Other;
+        let local = perfy::ui::local::FixedLocal::default()
+            .in_session(perfy::ui::agent_session::AgentSession::Other);
         let mut h = harness(app_with_local(
             Box::new(perfy::ui::source::session::InlineFeed::new(
                 trace_source().with_status(no_agent_status()),
