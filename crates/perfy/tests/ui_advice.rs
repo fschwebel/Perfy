@@ -647,6 +647,52 @@ fn the_recorded_history_is_said_only_while_short_and_the_list_empty_in_both_them
     }
 }
 
+/// An advice reply that lists no event, over the fixture's 30 days.
+fn without_events() -> AdviceReply {
+    let mut advice = docs::advice();
+    advice.events.clear();
+    advice
+}
+
+/// Item 570 (BC-3528): the sentence under an empty list of changes starts where the store does while the store holds
+/// less than the period: a store of a few minutes and one of three days. In both themes.
+#[test]
+fn an_empty_event_list_starts_at_the_stores_first_data_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let advice = without_events();
+        // A store that began at the evaluation (a few minutes old) and one of three days.
+        for hours in [0, 3 * 24] {
+            let span = recorded_for(hours);
+            let start = span.raw.expect("a raw start");
+            let h = span_harness(advice.clone(), span, None, look);
+            assert_eq!(
+                value_of(&h, "Events"),
+                format!("None from {} to {}", p.date(start), p.date(advice.to))
+            );
+        }
+    }
+}
+
+/// Item 570: with no span (an older service, settings not yet answered) the sentence keeps the period's start, and so
+/// does a store older than the period. In both themes.
+#[test]
+fn an_empty_event_list_keeps_the_periods_start_without_a_shorter_store_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let advice = without_events();
+        let whole = format!("None from {} to {}", p.date(advice.from), p.date(advice.to));
+        let h = reply_harness(advice.clone(), look);
+        assert_eq!(value_of(&h, "Events"), whole, "no span");
+        let h = span_harness(advice.clone(), recorded_for(40 * 24), None, look);
+        assert_eq!(
+            value_of(&h, "Events"),
+            whole,
+            "a span older than the period"
+        );
+    }
+}
+
 /// UIF-43: state and resource codes become names; a GPU's PCI id is left out of the shown text.
 #[test]
 fn shares_use_display_names() {

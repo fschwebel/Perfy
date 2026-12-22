@@ -1970,6 +1970,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// Item 570 (BC-3528): where an empty list's sentence "None from ... to ..." starts: the store's first data (`start`,
+/// from the history span) when it lies after the period's start and not after its end, since nothing earlier was
+/// recorded; else the period's start (`from`: the span is not known, or the store is older than the period).
+pub fn events_period_start(from: Timestamp, to: Timestamp, start: Option<Timestamp>) -> Timestamp {
+    match start {
+        Some(start) if start > from && start <= to => start,
+        _ => from,
+    }
+}
+
 /// The event kinds of the change list's filter, in its order.
 pub const EVENT_KINDS: [(EventKind, &str); 3] = [
     (EventKind::Change, "Changes"),
@@ -1994,10 +2004,19 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
         let p = &app.profile;
         // With rows not read, "None" would say that nothing happened.
         let none = if not_read > 0 { "None listed" } else { "None" };
+        // Item 570 (BC-3528): the sentence starts where the store does, so that a new store does not read as read
+        // over the whole period.
+        let start = app
+            .model
+            .history_span
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(recording_start);
+        let from = events_period_start(reply.from, reply.to, start);
         widgets::named_value(
             ui,
             "Events",
-            &format!("{none} from {} to {}", p.date(reply.from), p.date(reply.to)),
+            &format!("{none} from {} to {}", p.date(from), p.date(reply.to)),
             false,
         );
         if let Some(text) = glossary::events_left_out_text(&app.profile, left_out) {
@@ -2006,6 +2025,7 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
         if let Some(text) = glossary::events_not_read_text(&app.profile, not_read) {
             widgets::named_value(ui, "Events not read", &text, false);
         }
+        ask_span(app);
         return;
     }
     let texts: Vec<(Timestamp, EventKind, String)> = reply
