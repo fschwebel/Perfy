@@ -85,9 +85,12 @@
 //! store holds none of its series ([`Layout::note_stored_outside`]: its provider writes nothing while it has no frame
 //! target). From their samples' flags (item 116, BC-3419), each source of a bound series ([`Source`]) is listed when
 //! the samples of it that the classifier used over the [`SOURCE_WINDOW_US`] up to the second had no usable value and at
-//! least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those flags ([`Missing::NoReading`]): a 1 s sample counts
-//! at its second, a slower group's at each second it is used. Such a source was counted present because its series
-//! exist: PawnIO turned off wrote SOURCE_ERROR every second, and Explain said "missing sources: none". The online path
+//! least one flagged SOURCE_ERROR, STALE or IMPLAUSIBLE, with those flags ([`Missing::NoReading`]), except the agent
+//! whose samples there carried SOURCE_ERROR alone, the flag its provider writes for no agent in the session, which is
+//! listed as [`Missing::Unavailable`] with [`ReasonCode::NoAgentInSession`], in the AMD GPU library's words for the same
+//! cause (item 569, BC-3482, `no_reading`): a 1 s sample counts at its second, a slower group's at each second it is
+//! used. Such a source was counted present because its series exist: PawnIO turned off wrote SOURCE_ERROR every
+//! second, and Explain said "missing sources: none". The online path
 //! and the recompute give the flags with the values ([`Mapper::map_flagged`], [`Mapper::slow_flagged`];
 //! [`Mapper::note_flagged`] for a second the recompute does not map); a source whose series have no sample at all (left
 //! out of the frames: PresentMon without a target, a reading carried) is not named from flags; the sources listed

@@ -1099,7 +1099,8 @@ before it runs as a service (AGENTS.md §6).
     whose samples used over the 300 s up to the second had no usable value and at least one flagged SOURCE_ERROR,
     STALE or IMPLAUSIBLE, with those flags ("missing source: Board sensors (PawnIO), CPU temperature (Tctl) (no
     usable reading in the last 300 s: it was not available or reported errors; About, Sources says its current
-    state)"; `mapper::SOURCE_WINDOW_US`, `SecondInput::unavailable`). Before, a source was counted present once it
+    state)"; `mapper::SOURCE_WINDOW_US`, `SecondInput::unavailable`), except the agent whose session series carried
+    SOURCE_ERROR alone, which takes the no-agent words (below, item 569). Before, a source was counted present once it
     had series, so PawnIO switched off, which wrote SOURCE_ERROR every second, left "missing sources: none".
     - Each source is named as the window's About, Sources table names its row, where the line sends the reader: the
       display name of its catalogue source, from the one table of source names that the window reads too
