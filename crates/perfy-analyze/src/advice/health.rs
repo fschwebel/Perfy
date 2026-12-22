@@ -294,13 +294,20 @@ const SERIES: [&str; 7] = [
 
 /// D16 on one drive named `name`. Item 530 (BC-977): `unread` holds its series with readings that could not be read;
 /// a count among them gives what its readings read show (a rise, a warning) but no "has not risen" or "unchanged".
+/// Review 557-correctness-1: a count whose only readings not read are its oldest kept ones ([`NotRead::oldest`]) is
+/// judged over its window; it is "unchanged since the oldest reading Perfy could read", never since the oldest it keeps.
 fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>, unread: &[&NotRead]) -> Found {
     let mut f = Found::default();
     for (count, span) in d.counts() {
         let Some(c) = span.filter(|c| usable_count(c.first) && usable_count(c.last)) else {
             continue;
         };
-        let partial = unread.iter().any(|n| n.metric == count.series());
+        let partial = unread
+            .iter()
+            .any(|n| !n.oldest && n.metric == count.series());
+        let oldest_unread = unread
+            .iter()
+            .any(|n| n.oldest && n.metric == count.series());
         f.read = true;
         let over = read_seconds(c);
         f.counted_over = Some(f.counted_over.map_or(over, |o| o.min(over)));
@@ -338,7 +345,15 @@ fn judge(d: &DriveHealth, name: &str, evidence: &mut Vec<Evidence>, unread: &[&N
         } else if partial {
             // Item 530: not judged (named by `d16`).
         } else if c.last > 0 {
-            f.watched.push(if c.first == c.last {
+            f.watched.push(if c.first == c.last && oldest_unread {
+                format!(
+                    "On {name}, {} is {}, unchanged since the oldest reading Perfy could read, on {} (the older \
+                     readings Perfy keeps could not be read).",
+                    count.name(),
+                    c.last,
+                    Date::of(c.first_at)
+                )
+            } else if c.first == c.last {
                 format!(
                     "On {name}, {} is {}, unchanged since the oldest reading Perfy keeps, on {}.",
                     count.name(),
@@ -476,14 +491,13 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             .collect();
         let f = judge(d, &name, &mut evidence, &unread);
         item.evidence.extend(evidence);
-        if !unread.is_empty() {
-            if !not_judged.contains(&name) {
-                not_judged.push(name.clone());
-            }
-            for n in unread {
-                if !unread_series.contains(&n) {
-                    unread_series.push(n);
-                }
+        // Review 557-correctness-1: oldest kept readings not read leave the drive judged, and are named.
+        if unread.iter().any(|n| !n.oldest) && !not_judged.contains(&name) {
+            not_judged.push(name.clone());
+        }
+        for n in unread {
+            if !unread_series.contains(&n) {
+                unread_series.push(n);
             }
         }
         if !f.read {

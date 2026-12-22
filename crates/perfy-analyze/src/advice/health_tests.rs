@@ -565,3 +565,40 @@ fn a_read_error_of_the_drive_health_is_no_reading_that_is_not_stored() {
     );
     plain(&item);
 }
+
+/// Review 557-correctness-1: a count whose oldest kept readings could not be read, with readings read after them before
+/// the window ([`NotRead::oldest`]), is judged over its window: it is watched as unchanged since the oldest reading
+/// Perfy could read, and the drive is not left out as not judged. Before, every such entry withheld the drive's verdict
+/// for as long as the oldest kept day stayed in the store.
+#[test]
+fn oldest_readings_not_read_leave_the_drive_judged_over_its_window() {
+    let oldest = NotRead {
+        oldest: true,
+        ..not_read("disk.reallocated", "Fixture HDD 6TB")
+    };
+    let item = eval_not_read(vec![sata(span(8, 8, 0))], vec![oldest]);
+    assert_eq!(
+        item.state,
+        State::Watching { until: None },
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.summary.starts_with(
+            "On the Fixture HDD 6TB drive (D:), the count of reallocated sectors (sectors the drive replaced with \
+             spare ones after errors) is 8, unchanged since the oldest reading Perfy could read, on 2026-09-27 (the \
+             older readings Perfy keeps could not be read)."
+        ),
+        "{}",
+        item.summary
+    );
+    assert!(!item.summary.contains("not judged"), "{}", item.summary);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry disk.reallocated of Fixture HDD 6TB: 4.0 h")),
+        "{:?}",
+        item.missing
+    );
+    plain(&item);
+}

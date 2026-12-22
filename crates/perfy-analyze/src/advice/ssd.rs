@@ -506,14 +506,18 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         };
         // Item 557 (BC-977, BC-3443): the drive's fill level or write readings that could not be read (a stored rollup
         // row or block that does not decode): what they may hold is not known, so no absence is stated from them.
-        let unread: Vec<&NotRead> = telemetry
+        // Review 557-correctness-2: the drive's own entries ([`DriveWrites::not_read`]), never those of another drive
+        // of the same model, and a read of every drive's history that failed whole.
+        let unread: Vec<&NotRead> = w
             .not_read
             .iter()
-            .filter(|n| {
-                !n.oldest
-                    && (n.entity == w.model || n.is_read_error_of_all())
-                    && matches!(n.metric.as_str(), "disk.fill" | "disk.write.bytes")
-            })
+            .chain(
+                telemetry
+                    .not_read
+                    .iter()
+                    .filter(|n| n.is_read_error_of_all()),
+            )
+            .filter(|n| !n.oldest && matches!(n.metric.as_str(), "disk.fill" | "disk.write.bytes"))
             .collect();
         for n in &unread {
             let missing = n.missing();

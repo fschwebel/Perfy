@@ -43,6 +43,7 @@ fn telemetry(fill: Option<f64>) -> Telemetry {
                     at: Timestamp::from_secs(NOW - 120),
                     fill: f,
                 }),
+                not_read: Vec::new(),
             },
             DriveWrites {
                 model: "Fixture HDD 6TB".to_owned(),
@@ -51,6 +52,7 @@ fn telemetry(fill: Option<f64>) -> Telemetry {
                     at: Timestamp::from_secs(NOW - 120),
                     fill: 0.99,
                 }),
+                not_read: Vec::new(),
             },
         ],
         ..Telemetry::default()

@@ -853,8 +853,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   line did.
 - Readings that could not be read (item 557, BC-977, BC-3443; §12.5a): the days' highest fill levels, the latest level
   and each day's long writes are envelopes (`advice_drive`); a stored rollup row or block of `disk.fill` or
-  `disk.write.bytes` that does not decode is data not read, passed in `Telemetry::not_read` with the drive's model and
-  named in the Inputs line, and a latest level that a newer reading in such data may change is not passed. D11 then
+  `disk.write.bytes` that does not decode is data not read, passed with the drive (`DriveWrites::not_read`; review
+  557-correctness-2: two drives of one model each carry their own, so one drive's damaged data never withholds its
+  twin's verdict; `Telemetry::not_read` holds them by model for D17) and named in the Inputs line, and a latest level
+  that a newer reading in such data may change is not passed (`d11_takes_no_latest_level_*`). D11 then
   states no absence from the drive's data: a slowdown the readings read show stays advised, with the note "Some of the
   fill level or write readings of <drive> could not be read (the stored data is damaged): the speeds compared come from
   the readings read."; a drive below the threshold at its latest reading read stays fine; any other verdict (full with
@@ -1082,7 +1084,17 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   before it, so it may hold the oldest kept reading that "unchanged since the oldest reading Perfy keeps" names), and is
   only named in the Inputs line when readings read lie on both sides of it. Before, a count whose oldest day did not
   decode was "unchanged since the oldest reading Perfy keeps" while that reading was lower
-  (`advice_points_tests::d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_decode`).
+  (`advice_points_tests::d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_decode`). Review
+  557-correctness-1: a span with no reading read before it but readings read after it, before the 30 days, may hold
+  only the oldest kept reading (a lifetime count does not fall), so it does not withhold the verdict: it is passed as
+  `NotRead::oldest`, the count is judged over its window, and a count unchanged in the readings read is "unchanged since
+  the oldest reading Perfy could read, on <date> (the older readings Perfy keeps could not be read)", the date being
+  that of the first day read; the series is a missing input. Before, the drive was not judged for as long as its
+  oldest kept day stayed in the store. Review 557-robustness-1 (BOUND, BC-975): the envelope before the 30 days is one
+  query in one column per UTC day, and the side of each such span is decided from those columns, with one more
+  one-column query only for a span that starts or ends inside the first or last column read (at most two days); before,
+  each span made two queries over the kept history
+  (`d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time`).
 
 - Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):
   the drive health series of [sensors.md](sensors.md) §6.2, read by no rule before. Module `advice::health`. Inputs
@@ -3314,11 +3326,14 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   listed a gap ("no data") (tests `advice_drive_tests::d11_takes_*`, `d17_takes_*`, `advice_points_tests::h1_01_*`,
   `d16_says_nothing_unchanged_*`, `the_doctor_names_a_rollup_*`; the rules' own in `ssd_tests` and
   `system_volume_tests`). The H1-01 part joins the line of samples not read, and the others the lines of their
-  inputs, so the reply keeps its 16 Inputs lines (BC-820). A row moved to quarantine gives these readers no span: a
-  rolled-up day reads its stored rollup, which a raw row moved after the rollup was written left whole, as a raw row
-  left undecodable in place leaves it; where the query reads raw data (the raw tier, and the days not rolled up yet
-  on a rollup tier), a raw row moved to quarantine reads as a gap (next step 584), as a rollup row moved to
-  quarantine does on every tier, since it keeps no series ([storage.md](storage.md) §4).
+  inputs, so the reply keeps its 16 Inputs lines (BC-820). Review of item 557: D16 judges a count whose only spans not
+  read precede its first reading read (`NotRead::oldest`) and reads its envelope before the window in a fixed number
+  of queries (§3 D16); D11 takes each drive's own spans, so that two drives of one model are told apart (§3 D11); the
+  doctor lists no sub-period piece of a gap beside a span ([sensors.md](sensors.md) §16). A row moved to quarantine
+  gives these readers no span: a rolled-up day reads its stored rollup, which a raw row moved after the rollup was
+  written left whole, as a raw row left undecodable in place leaves it; where the query reads raw data (the raw tier,
+  and the days not rolled up yet on a rollup tier), a raw row moved to quarantine reads as a gap (next step 584), as
+  a rollup row moved to quarantine does on every tier, since it keeps no series ([storage.md](storage.md) §4).
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000

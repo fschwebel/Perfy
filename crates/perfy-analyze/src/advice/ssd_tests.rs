@@ -69,6 +69,7 @@ fn telemetry(days: Vec<DriveDay>) -> Telemetry {
             model: MODEL.to_owned(),
             days,
             latest_fill: None,
+            not_read: Vec::new(),
         }],
         ..Telemetry::default()
     }
@@ -537,11 +538,13 @@ fn a_measured_slowdown_keeps_its_confidence_and_names_an_uncompared_drive_in_a_n
                 model: MODEL.to_owned(),
                 days: filling(480.0, 120.0),
                 latest_fill: None,
+                not_read: Vec::new(),
             },
             DriveWrites {
                 model: OTHER.to_owned(),
                 days: (0..14).map(|n| d(n, 0.90, 4, 300.0)).collect(),
                 latest_fill: None,
+                not_read: Vec::new(),
             },
         ],
         ..Telemetry::default()
@@ -619,11 +622,13 @@ fn a_drive_judged_fine_is_not_named_as_one_that_cannot_be_judged() {
                 model: MODEL.to_owned(),
                 days: full_days,
                 latest_fill: None,
+                not_read: Vec::new(),
             },
             DriveWrites {
                 model: "Fixture TLC SSD 1TB".to_owned(),
                 days: vec![d(0, 0.40, 0, 0.0)],
                 latest_fill: None,
+                not_read: Vec::new(),
             },
         ],
         ..Telemetry::default()
@@ -737,7 +742,7 @@ fn not_read(metric: &str) -> crate::advice::inputs::NotRead {
 fn readings_that_could_not_be_read_are_never_an_absence() {
     let always_full: Vec<DriveDay> = (0..14).map(|n| d(n, 0.85, 4, 120.0)).collect();
     let mut t = telemetry(always_full);
-    t.not_read.push(not_read("disk.fill"));
+    t.drive_writes[0].not_read.push(not_read("disk.fill"));
     let item = run(&ssd(), &t);
     assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
     assert_eq!(
@@ -749,12 +754,14 @@ fn readings_that_could_not_be_read_are_never_an_absence() {
     assert_plain(&item);
     // Long writes that kept their speed: the writes not read may hold slower ones.
     let mut t = telemetry(filling(480.0, 450.0));
-    t.not_read.push(not_read("disk.write.bytes"));
+    t.drive_writes[0]
+        .not_read
+        .push(not_read("disk.write.bytes"));
     let item = run(&ssd(), &t);
     assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
     // No fill level read at all.
     let mut t = telemetry(Vec::new());
-    t.not_read.push(not_read("disk.fill"));
+    t.drive_writes[0].not_read.push(not_read("disk.fill"));
     let item = run(&ssd(), &t);
     assert!(
         item.summary
@@ -769,7 +776,9 @@ fn readings_that_could_not_be_read_are_never_an_absence() {
 #[test]
 fn readings_that_could_not_be_read_keep_what_the_readings_read_show() {
     let mut t = telemetry(filling(480.0, 120.0));
-    t.not_read.push(not_read("disk.write.bytes"));
+    t.drive_writes[0]
+        .not_read
+        .push(not_read("disk.write.bytes"));
     let item = run(&ssd(), &t);
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert_eq!(
@@ -782,13 +791,37 @@ fn readings_that_could_not_be_read_keep_what_the_readings_read_show() {
     assert_eq!(item.missing, [not_read("disk.write.bytes").missing()]);
     let mut t = telemetry((0..14).map(|n| d(n, 0.95, 4, 120.0)).collect());
     t.drive_writes[0].latest_fill = latest(0.5);
-    t.not_read.push(not_read("disk.fill"));
+    t.drive_writes[0].not_read.push(not_read("disk.fill"));
     assert_eq!(run(&ssd(), &t).state, State::Ok);
     let mut t = telemetry(filling(480.0, 450.0));
     t.not_read.push(crate::advice::inputs::NotRead {
         entity: "Another SSD".to_owned(),
         ..not_read("disk.fill")
     });
+    assert_eq!(run(&ssd(), &t).state, State::Ok);
+}
+
+/// Review 557-correctness-2: two drives of one model are two drives; the readings one of them could not read (its own
+/// entries, [`DriveWrites::not_read`]) leave the other judged, and a `Telemetry::not_read` entry of the model (D17's
+/// input, which cannot tell them apart) changes neither. Before, D11 matched the entries by model, so the twin whose
+/// readings all read was not judged either.
+#[test]
+fn the_readings_one_drive_could_not_read_leave_its_twin_judged() {
+    let mut t = telemetry(filling(480.0, 450.0));
+    let twin = t.drive_writes[0].clone();
+    t.drive_writes[0].not_read.push(not_read("disk.fill"));
+    t.drive_writes.push(twin);
+    t.not_read.push(not_read("disk.write.bytes"));
+    let item = run(&ssd(), &t);
+    assert_eq!(item.missing, [not_read("disk.fill").missing()]);
+    assert!(
+        item.summary.contains("could not be read"),
+        "the drive with readings not read: {}",
+        item.summary
+    );
+    // Only the twin, alone: judged as without the entries.
+    let mut t = telemetry(filling(480.0, 450.0));
+    t.not_read.push(not_read("disk.fill"));
     assert_eq!(run(&ssd(), &t).state, State::Ok);
 }
 
@@ -813,7 +846,12 @@ fn a_read_error_of_the_fill_levels_is_no_fill_level_that_is_not_stored() {
         NotRead::read_error("disk.write.bytes", MODEL, "read: disk I/O error"),
     ] {
         let mut t = telemetry(Vec::new());
-        t.not_read.push(entry.clone());
+        // A read of every drive's history names no drive; one of this drive's history is the drive's own.
+        if entry.entity.is_empty() {
+            t.not_read.push(entry.clone());
+        } else {
+            t.drive_writes[0].not_read.push(entry.clone());
+        }
         let item = run(&ssd(), &t);
         assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
         assert_eq!(item.summary, expected);

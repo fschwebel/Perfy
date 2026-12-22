@@ -1213,7 +1213,7 @@ fn gap_parts_leave_out_only_the_unexplained_time_of_rows_that_do_not_decode() {
         part(150, 180, GapCause::Unknown),
     ];
     assert_eq!(
-        without_unread(parts, std::slice::from_ref(&unread)),
+        without_unread(parts, std::slice::from_ref(&unread), 1_500_000),
         [
             part(50, 100, GapCause::Unknown),
             part(200, 250, GapCause::Unknown),
@@ -1222,7 +1222,20 @@ fn gap_parts_leave_out_only_the_unexplained_time_of_rows_that_do_not_decode() {
         ]
     );
     assert_eq!(
-        without_unread(vec![part(1, 2, GapCause::Unknown)], &[]),
+        without_unread(vec![part(1, 2, GapCause::Unknown)], &[], 1_500_000),
         [part(1, 2, GapCause::Unknown)]
+    );
+    // Review 557-correctness-3: on the 1 s tier the gap starts at the last tick read, one period before the block; that
+    // second is no time without data. A longer piece stays.
+    assert_eq!(
+        without_unread(
+            vec![
+                part(99, 200, GapCause::Unknown),
+                part(90, 100, GapCause::Unknown)
+            ],
+            std::slice::from_ref(&unread),
+            1_500_000
+        ),
+        [part(90, 100, GapCause::Unknown)]
     );
 }

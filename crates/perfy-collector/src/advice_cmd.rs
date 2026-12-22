@@ -67,6 +67,7 @@ use perfy_model::identity::{EntityKey, unescape_part};
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
 use perfy_store::event::Event;
+use perfy_store::m4::MAX_PX;
 use perfy_store::view::StoreView;
 use std::collections::{BTreeMap, HashMap};
 
@@ -1997,13 +1998,14 @@ pub fn disk_model(entity: &str) -> Option<String> {
     unescape_part(parts.next()?)
 }
 
-/// The `disk.crc_errors` samples [`disks`] could not read (item 530, BC-977), sorted by what they can change in D6
-/// (review 530-correctness-3).
+/// The samples of a lifetime count that [`disks`] (D6's `disk.crc_errors`, item 530, BC-977) or [`drive_health`]
+/// (D16's error counts, item 557) could not read, sorted by what they can change in the rule (review
+/// 530-correctness-3, 557-correctness-1).
 #[derive(Debug, Default)]
 pub(crate) struct DisksNotRead {
-    /// The spans that may change the rises D6 counts over its window: those that meet the window, and those before it
-    /// with no reading read between them and the window (they may hold the rise that the first reading of the window
-    /// would otherwise make). D6 judges no such count.
+    /// The spans that may change the rises the rule counts over its window: those that meet the window, and those
+    /// before it with no reading read between them and the window (they may hold the rise that the first reading of
+    /// the window would otherwise make). The rule judges no such count.
     pub counted: NotReadSeries,
     /// The spans of the oldest kept readings, before the first reading read, with readings read after them before the
     /// window: only the oldest kept reading is not known (`NotRead::oldest`).
@@ -2014,7 +2016,7 @@ pub(crate) struct DisksNotRead {
 
 impl DisksNotRead {
     /// The rules' entries: the counted spans, and the oldest ones flagged so.
-    fn entries(&self) -> Vec<perfy_analyze::advice::inputs::NotRead> {
+    pub(crate) fn entries(&self) -> Vec<perfy_analyze::advice::inputs::NotRead> {
         let mut out = self.counted.entries();
         out.extend(
             self.oldest
@@ -2224,20 +2226,44 @@ const HEALTH_COUNTS: [&str; 4] = [
 /// D16: the state readings of the drive health providers.
 const HEALTH_STATES: [&str; 3] = ["disk.critical_warning", "disk.spare", "disk.wear"];
 
-/// What [`health_span`] read: the count, the spans that can change it, and those only named.
-type HealthSpan = (Option<CounterSpan>, Vec<UnreadSpan>, Vec<UnreadSpan>);
+/// What [`health_span`] read of one count: its span, and the spans of readings it could not read, by what they can
+/// change in D16.
+#[derive(Debug, Default)]
+struct HealthSpan {
+    span: Option<CounterSpan>,
+    /// The spans that can change what D16 counts: those of the window, and those before it with no reading read after
+    /// them before the window (they may hold a value above the highest read, so a rise of the window may be none).
+    /// D16 judges no such count.
+    counted: Vec<UnreadSpan>,
+    /// Review 557-correctness-1: the spans before the first reading read, with readings read after them before the
+    /// window: they may hold only the oldest kept reading (a lifetime count that does not fall stays at or below the
+    /// first reading read), so the count is judged over its window and only "unchanged since the oldest reading Perfy
+    /// keeps" is not said (`NotRead::oldest`).
+    oldest: Vec<UnreadSpan>,
+    /// The spans before the window with readings read on both sides: they change nothing D16 reads, named only.
+    named: Vec<UnreadSpan>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test of [`health_span`]'s bound: the one-column queries it made beyond its envelopes, on this thread.
+    pub(crate) static HEALTH_SPAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// D16: a lifetime count over every kept reading, as D6 reads its link errors: the raw samples of the last
-/// [`D16_RISE_DAYS`] days, and before them one envelope column for the oldest kept reading and the highest value, so
-/// that a reading of years of "Keep everything" is never held at once (a rise counts only above that highest value,
+/// [`D16_RISE_DAYS`] days, and before them one envelope for the oldest kept reading and the highest value, so that a
+/// reading of years of "Keep everything" is never held at once (a rise counts only above that highest value,
 /// [`counter_rises`]). `None` without a reading in the window. Item 530 (BC-977): with the spans of the window whose
 /// samples did not read (a stored block that does not decode), which may hold rises; before, they read as readings
-/// that never were. Item 557 (BC-977): the envelope before the window too: a stored rollup row or block of it that does
-/// not decode is counted with the window's spans when it can change what D16 reads (no reading read after it before the
-/// window, so it may hold a higher value than the highest read, and a rise of the window may be none; or no reading
-/// read before it, so it may hold the oldest kept reading, which "unchanged since" names), and is only named (the third
-/// list) when readings read lie on both sides of it, as a lifetime count that does not fall then stays between them.
-/// Before, such a span read as time without readings.
+/// that never were. Item 557 (BC-977): the envelope before the window too, whose stored rollup rows or blocks that do
+/// not decode are sorted by what they can change ([`HealthSpan`]). Before, such a span read as time without readings.
+///
+/// BOUND (BC-975, review 557-robustness-1): the envelope before the window is one query in one column per UTC day (at
+/// most [`MAX_PX`] columns), and whether a span has a reading read before or after it is decided from those columns;
+/// only a span that ends or starts inside the first or the last column with a reading read is checked with one more
+/// query, over that column only (at most two days). The cost is that of one envelope per count plus a fixed number of
+/// one-column reads, whatever the number of rows that do not decode. Before, each such span made two queries over the
+/// kept history (test `advice_points_tests::d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time`).
 fn health_span(
     view: &StoreView,
     e: &SeriesEntry,
@@ -2245,45 +2271,98 @@ fn health_span(
     to: Timestamp,
 ) -> Result<HealthSpan, String> {
     checkpoint()?;
-    let (window, mut unread) = values(view, e, since, to)?;
-    let mut named = Vec::new();
+    let (window, counted) = values(view, e, since, to)?;
+    let mut out = HealthSpan {
+        counted,
+        ..HealthSpan::default()
+    };
+    // The first reading read before the window (its time, its value) and the highest value read there.
     let mut before_window: Option<(Timestamp, f64, f64)> = None;
     if let Some(first) = e.first_ts.filter(|f| *f < since) {
         checkpoint()?;
+        let (a, b) = (first.micros(), since.micros());
+        let px = u32::try_from((b.saturating_sub(a)).div_euclid(DAY_US))
+            .unwrap_or(MAX_PX)
+            .clamp(1, MAX_PX);
         let (q, spans) =
-            crate::advice_reads::query_known(view, e, (first, since), 1).map_err(ctx("query"))?;
-        before_window = q
+            crate::advice_reads::query_known(view, e, (first, since), px).map_err(ctx("query"))?;
+        let read: Vec<&perfy_store::m4::Column> = q
             .columns
-            .first()
+            .iter()
             .filter(|c| c.first.is_finite() && c.max.is_finite())
-            .map(|c| (first, c.first, c.max));
-        // Whether `[a, b)` holds a reading read (one envelope column).
-        let read_in = |a: i64, b: i64| -> Result<bool, String> {
-            if a >= b {
+            .collect();
+        // The start of column `i` (µs): its first tick, as `M4Builder::column_of` assigns them; `px` is its end.
+        let start = |i: u32| -> i64 {
+            let span = i128::from(b) - i128::from(a);
+            let px = i128::from(px);
+            let offset = (i128::from(i) * span + px - 1) / px;
+            i64::try_from(i128::from(a) + offset).unwrap_or(b)
+        };
+        // Whether `[from, to)` holds a reading read (one envelope column; `from` and `to` lie in one column).
+        let read_in = |from: i64, to: i64| -> Result<bool, String> {
+            if from >= to {
                 return Ok(false);
             }
             checkpoint()?;
+            #[cfg(test)]
+            HEALTH_SPAN_CHECKS.set(HEALTH_SPAN_CHECKS.get().saturating_add(1));
             let q = view
                 .query_series(
                     e.id,
-                    Timestamp::from_micros(a),
-                    Timestamp::from_micros(b),
+                    Timestamp::from_micros(from),
+                    Timestamp::from_micros(to),
                     1,
                 )
                 .map_err(ctx("query"))?;
             Ok(q.columns.iter().any(|c| c.max.is_finite()))
         };
-        for span in spans {
-            let between = read_in(first.micros(), span.from)? && read_in(span.to, since.micros())?;
-            if between {
-                named.push(span);
-            } else {
-                unread.push(span);
+        if let (Some(head), Some(tail)) = (read.first(), read.last()) {
+            let highest = read.iter().map(|c| c.max).fold(f64::NEG_INFINITY, f64::max);
+            let (first_from, first_to) = (start(head.index), start(head.index.saturating_add(1)));
+            let (last_from, last_to) = (start(tail.index), start(tail.index.saturating_add(1)));
+            for span in spans {
+                // A reading read before the span: in the first column read, wholly before it, or checked in that
+                // column when the span starts inside it.
+                let before = if first_to <= span.from {
+                    true
+                } else if first_from >= span.from {
+                    false
+                } else {
+                    read_in(first_from, span.from)?
+                };
+                let after = if last_from >= span.to {
+                    true
+                } else if last_to <= span.to {
+                    false
+                } else {
+                    read_in(span.to, last_to)?
+                };
+                match (before, after) {
+                    (true, true) => out.named.push(span),
+                    (false, true) => out.oldest.push(span),
+                    _ => out.counted.push(span),
+                }
             }
+            // The first reading read is in the first column read and after every span before it; on the day tier
+            // the buckets start at UTC midnight, so it is on the first such day from there.
+            let mut first_at = out.oldest.iter().map(|s| s.to).fold(first_from, i64::max);
+            if !out.oldest.is_empty() {
+                if q.tier == perfy_store::query::Tier::L2 {
+                    first_at = first_at
+                        .saturating_add(DAY_US - 1)
+                        .div_euclid(DAY_US)
+                        .saturating_mul(DAY_US);
+                }
+            } else {
+                first_at = a;
+            }
+            before_window = Some((Timestamp::from_micros(first_at), head.first, highest));
+        } else {
+            out.counted.extend(spans);
         }
     }
     let (Some(last), Some(head)) = (window.last(), window.first()) else {
-        return Ok((None, unread, named));
+        return Ok(out);
     };
     let mut v: Vec<(i64, f64)> = Vec::with_capacity(window.len().saturating_add(1));
     if let Some((_, _, highest)) = before_window {
@@ -2295,18 +2374,15 @@ fn health_span(
         Some((at, value, _)) => (value, at),
         None => (head.1, Timestamp::from_micros(head.0)),
     };
-    Ok((
-        Some(CounterSpan {
-            first: first.max(0.0) as u64,
-            first_at,
-            last: last.1.max(0.0) as u64,
-            last_at: Timestamp::from_micros(last.0),
-            rises,
-            last_rise_at,
-        }),
-        unread,
-        named,
-    ))
+    out.span = Some(CounterSpan {
+        first: first.max(0.0) as u64,
+        first_at,
+        last: last.1.max(0.0) as u64,
+        last_at: Timestamp::from_micros(last.0),
+        rises,
+        last_rise_at,
+    });
+    Ok(out)
 }
 
 /// What [`newest_where`] found.
@@ -2421,18 +2497,18 @@ fn newest_where(
 /// stored block that does not decode), by the drive's model: a count's unread samples are left out of its span (they
 /// may hold rises), and a state whose newest reading may be in such a block is not passed (`None`). Before, a count
 /// read them as readings that never were, and a state took an older reading for the newest or had none. D16 judges no
-/// such drive as one that reports nothing. Item 557: the third list holds every span, those of the envelope before the
-/// window that change nothing D16 reads included, for the Inputs line ([`health_span`]).
+/// such drive as one that reports nothing. Item 557: the spans of the envelope before the window are sorted by what
+/// they can change ([`health_span`]); [`DisksNotRead::all`] holds every span, those that change nothing D16 reads
+/// included, for the Inputs line.
 pub(crate) fn drive_health(
     view: &StoreView,
     entries: &[SeriesEntry],
     now: Timestamp,
-) -> Result<(Vec<DriveHealth>, NotReadSeries, NotReadSeries), String> {
+) -> Result<(Vec<DriveHealth>, DisksNotRead), String> {
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
     let since = before(now, D16_RISE_DAYS * DAY_US);
     let mut drives: BTreeMap<&str, DriveHealth> = BTreeMap::new();
-    let mut not_read = NotReadSeries::default();
-    let mut all = NotReadSeries::default();
+    let mut not_read = DisksNotRead::default();
     for e in entries.iter().filter(|e| {
         matches!(e.source.as_str(), "ata" | "nvme")
             && (HEALTH_COUNTS.contains(&e.metric.as_str())
@@ -2461,10 +2537,12 @@ pub(crate) fn drive_health(
         };
         let unread = match (count, state) {
             (Some(slot), _) => {
-                let (span, unread, named) = health_span(view, e, since, to)?;
-                *slot = span;
-                all.add(&e.metric, &model, &named);
-                unread
+                let read = health_span(view, e, since, to)?;
+                *slot = read.span;
+                not_read.all.add(&e.metric, &model, &read.named);
+                not_read.oldest.add(&e.metric, &model, &read.oldest);
+                not_read.all.add(&e.metric, &model, &read.oldest);
+                read.counted
             }
             (None, Some(slot)) => {
                 let (reading, unread) = newest_where(view, e, since, to, |_| true)?.split();
@@ -2473,10 +2551,10 @@ pub(crate) fn drive_health(
             }
             (None, None) => Vec::new(),
         };
-        not_read.add(&e.metric, &model, &unread);
-        all.add(&e.metric, &model, &unread);
+        not_read.counted.add(&e.metric, &model, &unread);
+        not_read.all.add(&e.metric, &model, &unread);
     }
-    Ok((drives.into_values().collect(), not_read, all))
+    Ok((drives.into_values().collect(), not_read))
 }
 
 /// D18 (item 410): the newest `power.saver`, `power.effective_mode` with a power mode (codes 0 to 4: a game in Game
@@ -3032,6 +3110,7 @@ pub(crate) fn evaluate_bounded(
                 model,
                 days: Vec::new(),
                 latest_fill: None,
+                not_read: Vec::new(),
             })
             .collect(),
     };
@@ -3045,7 +3124,7 @@ pub(crate) fn evaluate_bounded(
     // Item 530 (BC-977): each line names the samples its read could not read (a stored block that does not decode).
     let health_line = match &health_read {
         // Item 557: every span, those that change nothing D16 reads included.
-        Ok((d, _, unread)) => {
+        Ok((d, not_read)) => {
             // The drives with a reading in the window (a series whose readings are all older counts as none).
             let read = d
                 .iter()
@@ -3066,7 +3145,7 @@ pub(crate) fn evaluate_bounded(
             format!(
                 "{read} {} with readings{}",
                 if read == 1 { "drive" } else { "drives" },
-                unread.seconds().suffix()
+                not_read.all.seconds().suffix()
             )
         }
         Err(e) => format!("read error ({e})"),
@@ -3110,9 +3189,12 @@ pub(crate) fn evaluate_bounded(
     let mut not_read = memory_read.not_read.entries();
     not_read.extend(soc_read.not_read.entries());
     not_read.extend(disks_not_read.entries());
+    // Review 557-correctness-1: D16's counts whose oldest kept readings did not read are flagged so.
+    if let Ok((_, unread)) = &health_read {
+        not_read.extend(unread.entries());
+    }
     not_read.extend(network_read.entries());
     for unread in [
-        health_read.as_ref().ok().map(|r| &r.1),
         power_read.as_ref().ok().map(|r| &r.1),
         links_read.as_ref().ok().map(|r| &r.1),
         free_read.as_ref().ok().map(|r| &r.1),

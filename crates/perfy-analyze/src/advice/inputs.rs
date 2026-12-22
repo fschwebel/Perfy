@@ -712,6 +712,11 @@ pub struct DriveWrites {
     /// was recorded in the 24 h before the evaluation time; the rule then takes the newest day's highest, dated
     /// (item 370).
     pub latest_fill: Option<LatestFill>,
+    /// Items 557 and 558 (BC-977, BC-3443): this drive's `disk.fill` and `disk.write.bytes` readings that could not be
+    /// read (a stored row that does not decode, or a read of its history that failed), for D11. Carried by the drive
+    /// rather than matched by model in [`Telemetry::not_read`] (review 557-correctness-2): two drives of one model
+    /// are two entries, and the readings one of them could not read say nothing of the other.
+    pub not_read: Vec<NotRead>,
 }
 
 /// Summary telemetry; `None` (or empty) where the store has no data or the source does not exist yet.

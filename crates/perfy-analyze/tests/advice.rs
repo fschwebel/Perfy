@@ -436,6 +436,7 @@ fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_
                 model: "WDC WD60EZAZ-00SF3B0".to_owned(),
                 days: hdd,
                 latest_fill: None,
+                not_read: Vec::new(),
             },
             DriveWrites {
                 model: "WD_BLACK SN850X 2000GB".to_owned(),
@@ -444,6 +445,7 @@ fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_
                     at: Timestamp::from_secs(NOW - 3600),
                     fill: 0.85,
                 }),
+                not_read: Vec::new(),
             },
         ],
         ..Telemetry::default()
@@ -508,6 +510,7 @@ fn a_failing_drive_energy_saver_and_a_slow_wired_link_get_the_new_setup_checks()
                 at: Timestamp::from_secs(NOW - 600),
                 fill: 0.93,
             }),
+            not_read: Vec::new(),
         }],
         network: Some(network(LinkKind::Other, 0, 0)),
         drive_health: vec![hdd, ssd],
@@ -1901,6 +1904,7 @@ fn random_case(rng: &mut Rng) -> Case {
                 at: Timestamp::from_secs(NOW - rng.range_i64(0, DAY)),
                 fill: fills[usize::try_from(rng.below(10)).unwrap_or(0)],
             }),
+            not_read: Vec::new(),
         }]
     } else {
         Vec::new()
@@ -2375,6 +2379,7 @@ fn a_pc_observed_for_seconds_gets_no_verdict_over_a_window_it_did_not_observe() 
                 long_write_rates: Vec::new(),
             }],
             latest_fill: None,
+            not_read: Vec::new(),
         }],
         network: Some(network(LinkKind::WiFi, 0, 0)),
         workload_use: Some(WorkloadUse {

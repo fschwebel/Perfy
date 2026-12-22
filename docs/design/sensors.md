@@ -2394,7 +2394,9 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   series that does not decode (a rollup row, or a sealed block of a day without one), whose data the query returns as
   a gap, is not listed as a gap ("no data"): its time leaves the gaps no record explains, and a line "not read in the 1
   s timeline (stored data that does not decode): N" lists the spans, each with the row and its reason; the gaps a
-  record explains (a sleep, a stop of recording) keep their time. Rows that the store's reads refuse (a blob over its
+  record explains (a sleep, a stop of recording) keep their time, and a piece of a gap left beside such a span that is
+  no longer than the gap limit (1.5 sampling periods: on the 1 s tier, the last tick read before the block) is no gap
+  either. Rows that the store's reads refuse (a blob over its
   kind's cap, one that does not decode; items 330 and 519, [storage.md](storage.md) §4): under the inventory, the newer
   rows the latest read refused and the rows of the whole table refused; under the events, those of the last 24 h (left
   out of the counts), apart from them the disk-full rows before the 24 h that the read looks up for an episode reaching

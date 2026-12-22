@@ -542,7 +542,11 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
     {
         // Item 311: each gap in parts, each named by what happened in it, as the window gets them. Item 557 (BC-977):
         // the spans of stored rows that do not decode are named as not read, not as time without data.
-        let parts = without_unread(crate::ipc::handlers::gap_parts(&view, &result), &unread);
+        let parts = without_unread(
+            crate::ipc::handlers::gap_parts(&view, &result),
+            &unread,
+            result.period_us.saturating_mul(3) / 2,
+        );
         let total = parts.len();
         let listed = parts.into_iter().rev().take(MAX_LISTED).rev().collect();
         report.gaps = (listed, total);
@@ -566,8 +570,15 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
 /// Item 557 (BC-977): `parts` without the time of `unread`, the spans of stored rows that do not decode: a part that
 /// no record explains ([`perfy_store::event::GapCause::Unknown`], "no data") loses what such a span covers, split
 /// around it, and one that a record explains (a sleep, a stop of recording, a full disk, a clock step) keeps it, as
-/// that time held no data either way. BOUND: at most one part more per span.
-fn without_unread(parts: Vec<GapPart>, unread: &[crate::advice_reads::UnreadSpan]) -> Vec<GapPart> {
+/// that time held no data either way. Review 557-correctness-3: a piece cut beside a span that is no longer than
+/// `limit` (the gap limit, 1.5 sampling periods) is left out: on the 1 s tier a gap starts at the last tick read, one
+/// period before the block that does not decode, and that tick's own period is no time without data. BOUND: at most
+/// one part more per span.
+fn without_unread(
+    parts: Vec<GapPart>,
+    unread: &[crate::advice_reads::UnreadSpan],
+    limit: i64,
+) -> Vec<GapPart> {
     if unread.is_empty() {
         return parts;
     }
@@ -587,7 +598,7 @@ fn without_unread(parts: Vec<GapPart>, unread: &[crate::advice_reads::UnreadSpan
                     } else {
                         [(a, u.from.min(b)), (u.to.max(a), b)]
                             .into_iter()
-                            .filter(|(x, y)| x < y)
+                            .filter(|(x, y)| x < y && y.saturating_sub(*x) > limit)
                             .collect()
                     }
                 })

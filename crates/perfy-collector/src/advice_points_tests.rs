@@ -873,7 +873,7 @@ fn d16_judges_no_drive_whose_newest_warning_does_not_decode() {
         let entries = view.series().expect("catalogue");
         crate::advice_cmd::drive_health(&view, &entries, ts(END)).expect("read")
     };
-    let (drives, not_read, _) = store.spoiled(("disk.critical_warning", &nvme, LAST), read);
+    let (drives, not_read) = store.spoiled(("disk.critical_warning", &nvme, LAST), read);
     let d = drives
         .iter()
         .find(|d| d.model == NVME.0)
@@ -2305,11 +2305,15 @@ fn reallocated_history(name: &str) -> Store {
     Store { db, _dir: dir }
 }
 
-/// D16 (item 557): the count's readings before its 30 days are one envelope column. With the first day's rollups
-/// spoiled, the oldest kept reading (5) is not read, and the first reading read (8) equals the newest: D16 does not
-/// say that the count is unchanged since the oldest reading Perfy keeps, names the series as not read and the drive as
-/// not judged. Before, it said "is 8, unchanged since the oldest reading Perfy keeps", while the oldest was 5. A day
-/// between readings read changes nothing D16 reads: it is named in the Inputs line only.
+/// D16 (item 557): the count's readings before its 30 days are one envelope. With the first day's rollups spoiled, the
+/// oldest kept reading (5) is not read, and the first reading read (8) equals the newest: D16 does not say that the
+/// count is unchanged since the oldest reading Perfy keeps, and names the series as not read. Item 557 said so before
+/// (it said "is 8, unchanged since the oldest reading Perfy keeps", while the oldest was 5). Review 557-correctness-1:
+/// as readings read lie between that day and the window, the count is judged over its window, unchanged since the
+/// oldest reading Perfy could read (the second day); before, the drive was not judged for as long as its first kept
+/// day stayed in the store. A day between readings read changes nothing D16 reads: it is named in the Inputs line
+/// only. The last day before the window may hold a higher value than those read, so a count with it not read is not
+/// judged.
 #[test]
 fn d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_decode() {
     let store = reallocated_history("rollups-d16");
@@ -2326,8 +2330,23 @@ fn d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_deco
     );
     let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
     let (line, item) = store.rollups_spoiled(("disk.reallocated", &hdd, HISTORY_T0), d16);
-    assert!(!item.summary.contains("unchanged"), "{}", item.summary);
-    assert!(!item.summary.contains("has not risen"), "{}", item.summary);
+    assert!(
+        !item
+            .summary
+            .contains("unchanged since the oldest reading Perfy keeps"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.summary.contains(&format!(
+            "is 8, unchanged since the oldest reading Perfy could read, on {} (the older readings Perfy keeps could \
+             not be read).",
+            perfy_analyze::advice::date::Date::of(ts(HISTORY_T0 + DAY))
+        )),
+        "{}",
+        item.summary
+    );
+    assert!(!item.summary.contains("not judged"), "{}", item.summary);
     assert!(
         item.missing
             .iter()
@@ -2348,6 +2367,43 @@ fn d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_deco
         line.contains(&rollup_cause("disk.reallocated", HISTORY_T0 + 5 * DAY)),
         "{line}"
     );
+    // The last day before the window: no reading read after it before the window, so it may hold a higher value.
+    let last = HISTORY_NOW - perfy_analyze::advice::health::D16_RISE_DAYS * DAY - DAY;
+    let (_, item) = store.rollups_spoiled(("disk.reallocated", &hdd, last), d16);
+    assert!(!item.summary.contains("has not risen"), "{}", item.summary);
+    assert!(
+        item.summary
+            .contains("could not all be read, so it is not judged"),
+        "{}",
+        item.summary
+    );
+}
+
+/// BOUND (BC-975, review 557-robustness-1): D16's envelope before its window is one query, and whether a stored row
+/// that does not decode has readings read on each side of it is decided from that envelope's day columns: with every
+/// day's rollups but the first and the last before the window spoiled, no further query is made. Before, each such day
+/// made two queries over the kept history (16 here).
+#[test]
+fn d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time() {
+    let store = reallocated_history("rollups-d16-many");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let e = store.entry("disk.reallocated", &hdd);
+    let intact = evaluate(&store.view(), ts(HISTORY_NOW)).expect("evaluate");
+    let saved: Vec<_> = (1..9)
+        .map(|n| spoil_rollups(&store.db, &e, HISTORY_T0 + n * DAY))
+        .collect();
+    crate::advice_cmd::HEALTH_SPAN_CHECKS.set(0);
+    let spoiled = evaluate(&store.view(), ts(HISTORY_NOW)).expect("evaluate");
+    let checks = crate::advice_cmd::HEALTH_SPAN_CHECKS.get();
+    for s in saved {
+        restore_rollups(&store.db, s);
+    }
+    // Every spoiled day lies between readings read: D16 reads what it read intact.
+    assert_eq!(
+        day0(&spoiled, RuleId::D16).summary,
+        day0(&intact, RuleId::D16).summary
+    );
+    assert_eq!(checks, 0, "queries beyond the envelope");
 }
 
 /// Item 558 (BC-3443): each optional read that fails whole passes the rules an entry of readings that could not be read

@@ -636,6 +636,56 @@ fn a_store_error_on_one_drive_leaves_the_other_drives_their_days() {
     );
 }
 
+/// Review 557-correctness-2: of two drives of one model, the one whose history read failed carries the entries of the
+/// readings it could not read ([`DriveWrites::not_read`], what D11 reads); its twin, read whole, carries none. Before,
+/// the entries were matched by model only, so D11 took the twin's readings as not read too.
+#[test]
+fn a_store_error_on_one_of_two_drives_of_one_model_is_that_drives_own() {
+    let dir = TestDir::new("advice-drive-twin-error");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    for n in 0..5 {
+        f.day(n, Some(0.5), 2, 300.0);
+    }
+    f.w.stage().expect("stage");
+    drop(f.w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let mut entries = view.series().expect("catalogue");
+    let twin = EntityKey::disk(MODEL, "SN-TWIN").expect("key").to_string();
+    let copies: Vec<SeriesEntry> = entries
+        .iter()
+        .filter(|e| matches!(e.metric.as_str(), "disk.write.bytes" | "disk.fill"))
+        .map(|e| SeriesEntry {
+            id: if e.metric == "disk.fill" {
+                SeriesId(u32::MAX - 1)
+            } else {
+                e.id
+            },
+            entity: twin.clone(),
+            ..e.clone()
+        })
+        .collect();
+    entries.extend(copies);
+    let now = Timestamp::from_secs(DAY0 + 4 * DAY_S + 20 * 3600);
+    let read = drive_writes(&view, &entries, None, now).expect("read");
+    let own: Vec<(usize, Vec<&str>)> = read
+        .drives
+        .iter()
+        .map(|d| {
+            (
+                d.days.len(),
+                d.not_read.iter().map(|n| n.metric.as_str()).collect(),
+            )
+        })
+        .collect();
+    let mut own_sorted = own.clone();
+    own_sorted.sort();
+    assert_eq!(
+        own_sorted,
+        [(0, vec!["disk.fill", "disk.write.bytes"]), (5, Vec::new())],
+        "{own:?}"
+    );
+}
+
 /// FILL-HARDEN (I2): the history of at most [`DRIVES_MAX`] drives is read, in (model, entity) order; the others are
 /// passed without days and counted.
 #[test]
@@ -829,6 +879,62 @@ fn d17_takes_a_free_space_block_that_does_not_decode_as_not_read() {
         ),
         "{inputs}"
     );
+}
+
+/// Review 557-tests-1 (BC-977): the drive's latest level is the median of its newest readings of the 24 h before the
+/// evaluation time. With the block of its newest reading (95 % on day 13 at 03:00) not decoding, an older reading
+/// read (50 % on day 12 at noon) is not taken for the level: none is passed, the block is named, and D11 does not
+/// judge the drive fine below the threshold at that older level. Without the check, D11 said Ok at 50 %.
+#[test]
+fn d11_takes_no_latest_level_from_before_a_newer_fill_block_that_does_not_decode() {
+    let dir = TestDir::new("advice-drive-latest-block");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    for n in 0..13 {
+        f.day(n, Some(0.5), 2, 300.0);
+    }
+    f.fill_at(DAY0 + 13 * DAY_S + 3 * 3600, 0.95);
+    let sealed = Timestamp::from_secs(DAY0 + 14 * DAY_S + 12 * 3600);
+    f.w.stage().expect("stage");
+    f.w.run_daily(sealed, &perfy_store::jobs::JobPolicy::default())
+        .expect("daily job");
+    f.w.seal_due(sealed).expect("seal");
+    f.w.stage().expect("stage");
+    drop(f.w);
+    let db = dir.join("perfy.db");
+    let at = Timestamp::from_secs(DAY0 + 13 * DAY_S + 6 * 3600);
+    let read = |db: &std::path::Path| {
+        let view = StoreView::open(db).expect("view");
+        let entries = view.series().expect("catalogue");
+        drive_writes(&view, &entries, None, at).expect("read")
+    };
+    let intact = read(&db).drives[0].latest_fill.expect("a level");
+    assert!((intact.fill - 0.95).abs() < 1e-3, "{intact:?}");
+    let fill = StoreView::open(&db)
+        .expect("view")
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == "disk.fill")
+        .expect("fill");
+    spoil_rows(
+        &db,
+        "raw_chunk",
+        "SELECT id, data FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+        (i64::from(fill.id.0), (DAY0 + 13 * DAY_S) * 1_000_000),
+    );
+    let spoiled = read(&db);
+    assert_eq!(spoiled.drives[0].latest_fill, None);
+    assert!(
+        spoiled.unread.spans().any(|u| u
+            .cause
+            .starts_with("disk.fill: the block of 2026-10-14T00:00:00Z does not decode")),
+        "{:?}",
+        spoiled.unread
+    );
+    let view = StoreView::open(&db).expect("view");
+    let e = crate::advice_cmd::evaluate(&view, at).expect("evaluate");
+    let d11 = e.day0.item(RuleId::D11, Check::DayZero).expect("D11");
+    assert_ne!(d11.state, State::Ok, "{}", d11.summary);
 }
 
 /// Item 557 (BC-977): D11 reads each day's long writes as a per-minute envelope, from the minute rollups. With the four

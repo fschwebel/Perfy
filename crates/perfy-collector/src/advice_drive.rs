@@ -14,10 +14,11 @@
 //!   write data of a drive the inventory names a hard disk is not read (D11 leaves hard disks out). The job's
 //!   interrupt is checked before every read.
 //! - Item 557 (BC-977): a stored rollup row or block of these reads that does not decode is data not read, never time
-//!   without data: its spans go to [`DriveRead::unread`], which the evaluation passes to the rules
-//!   (`Telemetry::not_read`: D11 then states no absence of a fill level or of long writes for the drive, and D17 no
-//!   absence of a fill reading) and names in the Inputs line; a latest level whose newer readings may lie in such a
-//!   span is not passed.
+//!   without data: its spans go to the drive's own entries (`DriveWrites::not_read`: D11 then states no absence of a
+//!   fill level or of long writes for that drive, and only for it, review 557-correctness-2) and to
+//!   [`DriveRead::unread`], by model, which the evaluation names in the Inputs line and passes in `Telemetry::not_read`
+//!   (D17 then states no absence of a fill reading); a latest level whose newer readings may lie in such a span is not
+//!   passed.
 
 use crate::advice_cmd::{checkpoint, disk_model};
 use crate::advice_reads::{NotReadSeries, UnreadSpan, query_known, unread_after};
@@ -424,6 +425,7 @@ fn read_drives_with(
                 })
                 .collect(),
             latest_fill: latest_level,
+            not_read: Vec::new(),
         });
     }
     // BOUND: the newest drive-days with a usable fill level first, as (day start µs, drive, day).
@@ -466,12 +468,14 @@ fn read_drives_with(
                 w.latest_fill = None;
                 read.errors.push(format!("{}: {e}", w.model));
                 for metric in ["disk.fill", "disk.write.bytes"] {
-                    read.error_entries
-                        .push(perfy_analyze::advice::inputs::NotRead::read_error(
-                            metric,
-                            &w.model,
-                            &perfy_model::sanitize::text(e, 240),
-                        ));
+                    let entry = perfy_analyze::advice::inputs::NotRead::read_error(
+                        metric,
+                        &w.model,
+                        &perfy_model::sanitize::text(e, 240),
+                    );
+                    // Review 557-correctness-2: D11 reads the drive's own entries; D17 the model's.
+                    w.not_read.push(entry.clone());
+                    read.error_entries.push(entry);
                 }
             }
             None => {
@@ -480,7 +484,13 @@ fn read_drives_with(
                 if let Some(e) = &d.latest_error {
                     read.latest_errors.push(format!("{}: {e}", w.model));
                 }
-                // Item 557: only a drive kept with its days passes what it could not read.
+                // Item 557: only a drive kept with its days passes what it could not read. Review 557-correctness-2:
+                // D11 takes the drive's own spans (a drive of the same model has its own); `read.unread` merges them
+                // by model for the Inputs line and D17, which cannot tell two disks of one model apart.
+                let mut own = NotReadSeries::default();
+                own.add("disk.fill", &w.model, &d.fill_unread);
+                own.add("disk.write.bytes", &w.model, &d.writes_unread);
+                w.not_read = own.entries();
                 read.unread.add("disk.fill", &w.model, &d.fill_unread);
                 read.unread
                     .add("disk.write.bytes", &w.model, &d.writes_unread);
