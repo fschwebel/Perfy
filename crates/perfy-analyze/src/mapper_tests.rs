@@ -2226,12 +2226,14 @@ fn a_limit_source_without_series_gets_no_reason_the_stored_data_cannot_tell() {
 /// Item 547: the Ryzen Master SDK without series is worded from the series of the broker's sources. Beside PawnIO's
 /// Tctl, which the broker writes while it is installed, the stored data does not tell why the SDK has none; without any
 /// series of the broker's sources, the service was not installed or the collector could not reach it. Only
-/// [`absent_limit_source`] was tested, not which series count as the broker's.
+/// [`absent_limit_source`] was tested, not which series count as the broker's. Each series has a sample at the second,
+/// as the broker writes PawnIO's Tctl every second (item 567: a series without a sample over the window counts for no
+/// source).
 #[test]
 fn a_limit_source_without_series_is_worded_from_the_broker_sources_series() {
     let sdk = |keys: &[SeriesKey]| {
         Mapper::new(layout(keys))
-            .map(Timestamp::from_secs(1), &[])
+            .map(Timestamp::from_secs(1), &[(SeriesId(0), Some(50.0))])
             .with(None)
             .unavailable
             .into_iter()
@@ -3448,4 +3450,163 @@ fn nvidias_clock_event_reasons_are_the_drivers_throttle_status() {
         None,
     );
     assert!(i.gpus.is_empty(), "{:?}", i.gpus);
+}
+
+/// The agent's entry of Explain's missing sources in `i`.
+fn agent_entry(i: &SecondInput) -> Option<(Source, Missing)> {
+    i.unavailable
+        .iter()
+        .copied()
+        .find(|(s, _)| *s == Source::Agent)
+}
+
+/// Item 567 (BC-3470): the agent's session series have no sample from second 11 to 400 and one again from 401. Explain
+/// asked after the return binds them (their stored span meets the range), and the agent counted present at every
+/// second of the gap, while the same second explained during the gap named it. A second more than 300 s after its last
+/// sample names it.
+#[test]
+fn a_source_back_after_a_gap_is_named_for_a_second_inside_the_gap() {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    let reading = [(SeriesId(0), Some(60.0), SampleFlags::NONE)];
+    seconds(&mut m, 1, 10, &reading);
+    let in_gap = agent_entry(&seconds(&mut m, 11, 400, &[]));
+    let back = agent_entry(&seconds(&mut m, 401, 401, &reading));
+    assert_eq!(
+        (in_gap, back),
+        (
+            Some((
+                Source::Agent,
+                Missing::Unavailable(ReasonCode::NoAgentInSession)
+            )),
+            None
+        )
+    );
+}
+
+/// Item 567 (BC-3470): ADLX refused from second 11 on while the agent reads, then allowed again: its series, bound for
+/// the range, counted AMD's GPU library present over the gap. At a second more than 300 s after its last sample the
+/// library is named as without series (the stored data does not tell why while the agent reads).
+#[test]
+fn amd_gpu_library_back_after_a_gap_is_named_for_a_second_inside_the_gap() {
+    let keys = vec![
+        key("session.display.refresh", EntityKey::system()),
+        key_from("gpu.util", gpu(AMD_GPU), "adlx"),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(&mut m, 1, 10, &usable(&keys));
+    let agent = [(SeriesId(0), Some(60.0), SampleFlags::NONE)];
+    let in_gap = adlx_entry(&seconds(&mut m, 11, 400, &agent));
+    assert_eq!(in_gap, Some((Source::Adlx, Missing::NotStored)));
+}
+
+/// Item 567 (BC-3470): a source whose samples over the window carry only flags has series there: the agent's session
+/// series written SOURCE_ERROR (no agent in the session, as the collector writes them) name it from its flags, not as a
+/// source without series. Guards the rule against counting usable values only.
+#[test]
+fn a_source_with_only_flagged_samples_in_the_window_has_series() {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    let i = seconds(
+        &mut m,
+        1,
+        400,
+        &[(SeriesId(0), None, SampleFlags::SOURCE_ERROR)],
+    );
+    assert_eq!(
+        agent_entry(&i),
+        Some((Source::Agent, Missing::NoReading(SampleFlags::SOURCE_ERROR)))
+    );
+}
+
+/// Item 567 (BC-3470): the window is `[t - 300 s, t]`: a sample at exactly 300 s before the second gives the source
+/// series there, one 301 s before does not, and one after the second does not either (a first sample after the
+/// explained second, whose series the recompute binds as its span meets the range).
+#[test]
+fn a_sample_counts_for_presence_from_300_s_before_the_second_up_to_it() {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let reading = [(SeriesId(0), Some(60.0), SampleFlags::NONE)];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(&mut m, 0, 0, &reading);
+    let at_300 = agent_entry(&seconds(&mut m, 1, 300, &[]));
+    let at_301 = agent_entry(&seconds(&mut m, 301, 301, &[]));
+    let mut later = Mapper::new(layout(&keys));
+    let before_first = agent_entry(&seconds(&mut later, 1, 1, &[]));
+    seconds(&mut later, 2, 2, &reading);
+    let absent = Some((
+        Source::Agent,
+        Missing::Unavailable(ReasonCode::NoAgentInSession),
+    ));
+    assert_eq!((at_300, at_301, before_first), (None, absent, absent));
+}
+
+/// Item 567: PresentMon keeps its store-wide rule. Its provider writes nothing while its capture has no frame target,
+/// so its series bound for the range with no sample over the window still count, and PresentMon is not named.
+#[test]
+fn presentmon_without_a_sample_in_the_window_is_not_named() {
+    let keys = vec![
+        key("frame.fps", EntityKey::system()),
+        key("cpu.queue.ready", EntityKey::system()),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        1,
+        1,
+        &[(SeriesId(0), Some(144.0), SampleFlags::NONE)],
+    );
+    let i = seconds(
+        &mut m,
+        2,
+        1000,
+        &[(SeriesId(1), Some(1.0), SampleFlags::NONE)],
+    );
+    assert_eq!(
+        i.unavailable
+            .into_iter()
+            .find(|(s, _)| *s == Source::PresentMon),
+        None
+    );
+}
+
+/// Item 567 (BC-3470, with item 528's BC-3421): a source whose samples over the window could not be read may have had
+/// one there, so it is not named as without series. The agent's last value is 399 s before the second, and its stored
+/// samples of second 200 do not decode.
+#[test]
+fn a_source_whose_samples_in_the_window_were_not_read_is_not_named_as_without_series() {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    seconds(
+        &mut m,
+        1,
+        1,
+        &[(SeriesId(0), Some(60.0), SampleFlags::NONE)],
+    );
+    m.note_unread(Timestamp::from_secs(200), &[SeriesId(0)]);
+    assert_eq!(agent_entry(&seconds(&mut m, 2, 400, &[])), None);
+}
+
+/// Item 567 (BC-3470): a slower group's period without a sample of a series (stored as an invalid sample without a
+/// flag) gives its source no series at the seconds it is in use, while one with a value does.
+#[test]
+fn a_slow_period_without_a_sample_gives_its_source_no_series() {
+    let keys = vec![key("session.display.refresh", EntityKey::system())];
+    let agent_at_20 = |sample: (SeriesId, Option<f64>, SampleFlags)| {
+        let mut m = Mapper::new(layout(&keys));
+        m.slow_flagged(Timestamp::from_secs(0), 10 * SECOND_US, &[sample]);
+        agent_entry(&seconds(&mut m, 10, 20, &[]))
+    };
+    assert_eq!(
+        (
+            agent_at_20((SeriesId(0), None, SampleFlags::NONE)),
+            agent_at_20((SeriesId(0), Some(60.0), SampleFlags::NONE))
+        ),
+        (
+            Some((
+                Source::Agent,
+                Missing::Unavailable(ReasonCode::NoAgentInSession)
+            )),
+            None
+        )
+    );
 }

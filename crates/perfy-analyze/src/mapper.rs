@@ -76,8 +76,10 @@
 //! Missing inputs follow §3: a signal without a series is `None` (never zero load). [`SecondInput::unavailable`]
 //! lists the sources the second lacks (Explain's missing sources). The agent, the CPU's limit sources (the Ryzen Master
 //! SDK and the IntelMSR reads; Explain keeps the CPU vendor's, N3C-F10) and AMD's GPU library (ADLX or its ADL) on a PC
-//! with an AMD GPU are listed when none of their own series is bound (item 547, BC-3465: a series counts for its own
-//! source only, never for another source of its metric), with a reason ([`Missing::Unavailable`]), or as
+//! with an AMD GPU are listed when none of their own series had a sample, with a value or a flag, over the
+//! [`SOURCE_WINDOW_US`] up to the second (item 567, BC-3470: a series bound for the recomputed range counted for every
+//! second of it; item 547, BC-3465: a series counts for its own source only, never for another source of its metric),
+//! with a reason ([`Missing::Unavailable`]), or as
 //! [`Missing::NotStored`] when the stored series do not tell why (a limit source beside series of the broker's other
 //! sources, AMD's GPU library while the agent reads). PresentMon is listed as [`Missing::NotStored`] only when the
 //! store holds none of its series ([`Layout::note_stored_outside`]: its provider writes nothing while it has no frame
@@ -1559,10 +1561,14 @@ pub struct Mapper {
     seen: Vec<Seen>,
 }
 
-/// What the samples of one source gave (item 116, BC-3419): the second of its last sample with a usable value, and per
-/// fault flag of [`SOURCE_FAULTS`] the second of its last sample without a usable value that carried it.
+/// What the samples of one source gave (item 116, BC-3419): the second of its last sample, valid or flagged (item 567),
+/// the second of its last sample with a usable value, and per fault flag of [`SOURCE_FAULTS`] the second of its last
+/// sample without a usable value that carried it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Seen {
+    /// Item 567 (BC-3470): the last second with a sample of the source, with a value or a flag: the source has series
+    /// at a second only with one over the [`SOURCE_WINDOW_US`] up to it ([`Seen::present`]).
+    sample: Option<Timestamp>,
     value: Option<Timestamp>,
     faults: [Option<Timestamp>; SOURCE_FAULTS.len()],
     /// Item 528 (BC-3421): the last second whose stored samples of the source could not be read ([`Mapper::note_unread`]):
@@ -1570,9 +1576,20 @@ struct Seen {
     unread: Option<Timestamp>,
 }
 
+/// Whether second `at` is in the [`SOURCE_WINDOW_US`] up to `t`, `[t - 300 s, t]`.
+fn in_window(at: Option<Timestamp>, t: Timestamp) -> bool {
+    at.is_some_and(|at| at <= t && t.micros_since(at) <= SOURCE_WINDOW_US)
+}
+
 impl Seen {
-    /// A sample of second `t`: its usable value, or the fault flags of a sample without one.
-    fn note(&mut self, t: Timestamp, value: Option<f64>, flags: SampleFlags) {
+    /// A sample of second `t`: its usable value, or the fault flags of a sample without one. `sampled`: the caller
+    /// passed the sample as one the series has at `t` (a 1 s sample: the callers leave the seconds without one out,
+    /// [`Mapper::map`]); a slower group's sample in use at `t` counts as one only with a value or a flag, as the store
+    /// keeps a period without a sample of the series as an invalid sample without a flag.
+    fn note(&mut self, t: Timestamp, value: Option<f64>, flags: SampleFlags, sampled: bool) {
+        if sampled || value.is_some() || !flags.is_empty() {
+            self.sample = Some(self.sample.map_or(t, |s| s.max(t)));
+        }
         if value.is_some_and(f64::is_finite) {
             self.value = Some(t);
             return;
@@ -1586,17 +1603,21 @@ impl Seen {
 
     /// Whether one of the source's samples over the [`SOURCE_WINDOW_US`] up to `t` had a usable value.
     fn reads(&self, t: Timestamp) -> bool {
-        self.value
-            .is_some_and(|at| at <= t && t.micros_since(at) <= SOURCE_WINDOW_US)
+        in_window(self.value, t)
+    }
+
+    /// Whether the source has series at `t` (item 567, BC-3470): one of its samples over the [`SOURCE_WINDOW_US`] up
+    /// to `t` had a value or a flag, or some of its stored samples there could not be read (item 528: one of them may
+    /// have been a sample).
+    fn present(&self, t: Timestamp) -> bool {
+        in_window(self.sample, t) || in_window(self.unread, t)
     }
 
     /// The fault flags of the source's samples over the [`SOURCE_WINDOW_US`] up to `t` when none of them there had a
     /// usable value; `None` when one had, when none carried a fault (a series left out of every frame there), or when
     /// some of its stored samples there could not be read (item 528: one of them may have had a value).
     fn missing(&self, t: Timestamp) -> Option<SampleFlags> {
-        let within = |at: Option<Timestamp>| {
-            at.is_some_and(|at| at <= t && t.micros_since(at) <= SOURCE_WINDOW_US)
-        };
+        let within = |at: Option<Timestamp>| in_window(at, t);
         if self.reads(t) || within(self.unread) {
             return None;
         }
@@ -1724,16 +1745,16 @@ impl Mapper {
         let l = &self.layout;
         let readings = samples
             .iter()
-            .map(|&(id, value, flags)| (id, flags.usable(value), flags))
-            .chain(due.iter().map(|(id, s)| (*id, s.value, s.flags)));
-        for (id, value, flags) in readings {
+            .map(|&(id, value, flags)| (id, flags.usable(value), flags, true))
+            .chain(due.iter().map(|(id, s)| (*id, s.value, s.flags, false)));
+        for (id, value, flags, sampled) in readings {
             if let Some(seen) = l
                 .slots
                 .get(&id)
                 .and_then(|slot| slot.source)
                 .and_then(|k| self.seen.get_mut(k))
             {
-                seen.note(t, value, flags);
+                seen.note(t, value, flags, sampled);
             }
         }
     }
@@ -1801,7 +1822,7 @@ impl Mapper {
             let value = flags.usable(value);
             v.put(*slot, value);
             if let Some(seen) = slot.source.and_then(|k| self.seen.get_mut(k)) {
-                seen.note(t, value, flags);
+                seen.note(t, value, flags, true);
             }
             if slot.carried {
                 match value.filter(|x| x.is_finite()) {
@@ -1843,7 +1864,7 @@ impl Mapper {
                 }
                 v.put(*slot, s.value);
                 if let Some(seen) = slot.source.and_then(|k| self.seen.get_mut(k)) {
-                    seen.note(t, s.value, s.flags);
+                    seen.note(t, s.value, s.flags, false);
                 }
             }
         }
@@ -2161,10 +2182,24 @@ impl Mapper {
 
     /// The sources second `t` lacks ([`SecondInput::unavailable`]): those without series, then those whose bound series
     /// gave no usable value over the [`SOURCE_WINDOW_US`] up to `t` ([`Seen::missing`]), in [`Source`] order. A source
-    /// has series when one of the bound series is its own ([`Layout::sources`]), or for PresentMon one stored outside
-    /// the range; never from a metric that other sources write too (item 547, BC-3465).
+    /// has series at `t` when one of the bound series is its own ([`Layout::sources`]), never from a metric that other
+    /// sources write too (item 547, BC-3465), and one of its own series had a sample, with a value or a flag, over the
+    /// [`SOURCE_WINDOW_US`] up to `t` ([`Seen::present`], item 567, BC-3470). PresentMon has series when one of its
+    /// series is bound or stored outside the range, samples or not ([`Layout::note_stored_outside`]).
     fn unavailable(&self, t: Timestamp) -> Vec<(Source, Missing)> {
-        let bound = |source: &Source| self.layout.sources.contains(source);
+        // Item 567 (BC-3470): a source counted present for every second of the recomputed range when the stored span
+        // of one of its series met it (`perfy-collector` `recompute::InputStream::open` binds those series), whether
+        // or not it had a sample up to the second. ADLX refused for hours and then allowed again (the agent declares
+        // none of its series meanwhile) left the seconds of the gap without the library's line once it was back, while
+        // the same second explained during the gap named it: the answer depended on when Explain was asked.
+        let bound = |source: &Source| {
+            self.layout
+                .sources
+                .binary_search(source)
+                .ok()
+                .and_then(|k| self.seen.get(k))
+                .is_some_and(|seen| seen.present(t))
+        };
         let mut out = Vec::new();
         if !bound(&Source::Agent) {
             out.push((
@@ -2236,8 +2271,10 @@ impl Mapper {
         // the launcher's refusal, a start that failed, a console host without a frame target), which the stored data
         // does not tell apart, so no reason is guessed (item 546, BC-3419: it read "not present"). A capture that runs
         // without a target since a game played more than 300 s before has its series outside the recomputed range,
-        // which the recompute notes ([`Layout::note_stored_outside`], 546-correctness-1): it is not named.
-        if !bound(&Source::PresentMon) && !self.layout.stored_outside.contains(&Source::PresentMon)
+        // which the recompute notes ([`Layout::note_stored_outside`], 546-correctness-1): it is not named. PresentMon
+        // keeps this store-wide rule (item 567): a capture without a target writes no sample for hours while it works.
+        if !self.layout.sources.contains(&Source::PresentMon)
+            && !self.layout.stored_outside.contains(&Source::PresentMon)
         {
             out.push((Source::PresentMon, Missing::NotStored));
         }

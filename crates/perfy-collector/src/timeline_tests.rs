@@ -31,6 +31,31 @@ fn at(s: i64) -> Timestamp {
     Timestamp::from_secs(T0 + s)
 }
 
+// The missing-source lines of the sources whose series the harness stores without any sample, valid or flagged (the
+// synthetic seconds give them no value, and `Harness::feed` writes such a sample without a flag), so that they have no
+// series at the explained second (item 567, BC-3470: a source has series there only with a sample over the 300 s up to
+// it). The providers write a value or a flag every second instead, which these lines do not stand for: the agent's
+// session series SOURCE_ERROR without an agent in the session (`agent_source`), the Ryzen Master SDK's SOURCE_ERROR
+// while the broker runs without it, and AMD's GPU library a value while ADLX reads (the agent declares none of its
+// series otherwise, `Harness::without`); tests that need those mute the source (`Harness::mute`).
+
+/// The agent, whose session series hold no sample.
+const NO_AGENT: &str = "missing source: Perfy agent (no Perfy agent was running in the session shown on the \
+                        computer's own screen; About, Sources says its current state)";
+/// The Ryzen Master SDK, with no sample of any of the broker's sources (the SDK's and PawnIO's series) either.
+const NO_SDK: &str = "missing source: Ryzen Master SDK (Perfy's hardware sensors service was not installed, or Perfy \
+                      could not reach it; Components says its current state)";
+/// AMD's GPU library, whose series hold no sample, named for the agent of [`NO_AGENT`].
+const NO_ADLX: &str = "missing source: AMD GPU (ADLX) (no Perfy agent was running in the session shown on the \
+                       computer's own screen; About, Sources says its current state)";
+
+/// The missing-source lines of an Explain trace.
+fn missing_in(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.starts_with("missing source"))
+        .collect()
+}
+
 #[test]
 fn the_timeline_prints_runs_of_seconds_episodes_and_sessions() {
     let h = scenario("timeline-seconds");
@@ -458,7 +483,7 @@ fn explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read() {
     )
     .expect("explain");
     assert!(
-        text.contains("\nnot read: 250 s from ") && text.contains("missing sources: none"),
+        text.contains("\nnot read: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
         "{text}"
     );
 }
@@ -669,7 +694,7 @@ fn explain_names_no_source_whose_readings_it_could_not_read() {
     )
     .expect("explain");
     assert!(
-        text.contains("\nnot read: 250 s from ") && text.contains("missing sources: none"),
+        text.contains("\nnot read: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
         "{text}"
     );
 }
@@ -979,13 +1004,11 @@ fn explain_words_an_absent_source_as_not_available() {
     let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
     let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
         .expect("explain");
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("missing source"))
-        .collect();
     assert_eq!(
-        lines,
+        missing_in(&text),
         [
+            NO_AGENT,
+            NO_ADLX,
             "missing source: Ryzen Master SDK (no usable reading in the last 300 s: it was not available or reported \
              errors; About, Sources says its current state)"
         ],
@@ -1012,7 +1035,7 @@ fn explain_counts_the_readings_of_the_seconds_it_did_not_read() {
     )
     .expect("explain");
     assert!(
-        text.contains("\nnot read: 250 s from ") && text.contains("missing sources: none"),
+        text.contains("\nnot read: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
         "{text}"
     );
 }
@@ -1027,7 +1050,7 @@ fn explain_names_no_source_that_gave_a_reading() {
         Some((140, SampleFlags::SOURCE_ERROR)),
     );
     assert!(
-        healthy.contains("missing sources: none") && recent.contains("missing sources: none"),
+        missing_in(&healthy) == [NO_AGENT, NO_ADLX] && missing_in(&recent) == [NO_AGENT, NO_ADLX],
         "{healthy}\n{recent}"
     );
 }
@@ -1069,6 +1092,7 @@ fn explain_guesses_no_reason_for_amd_gpu_library_without_series_while_the_agent_
     assert_eq!(
         explain_without_adlx_series("timeline-explain-adlx-agent", true),
         [
+            NO_SDK,
             "missing source: AMD GPU (ADLX) (no reading of it is stored for this range; About, Sources says its \
              current state)"
         ]
@@ -1084,12 +1108,50 @@ fn explain_names_amd_gpu_library_for_the_agent_that_was_not_running() {
     assert_eq!(
         explain_without_adlx_series("timeline-explain-adlx-no-agent", false),
         [
-            "missing source: AMD GPU (ADLX) (no Perfy agent was running in the session shown on the computer's own \
-             screen; About, Sources says its current state)",
+            NO_SDK,
+            NO_ADLX,
             "missing source: Perfy agent (no usable reading in the last 300 s: it was not available or reported \
              errors; About, Sources says its current state)",
         ]
     );
+}
+
+/// The missing-source lines of second 500 of an idle run on the reference machine whose agent reads (a usable session
+/// value every second) and whose ADLX gives GPU 0's overall load at the seconds outside `refused` and no sample inside
+/// it, as when ADLX is refused or turned off (the agent then declares none of its series), stored up to second `to`.
+fn explain_adlx_gap(name: &str, refused: std::ops::Range<i64>, to: i64) -> Vec<String> {
+    let mut h = Harness::new(name, true);
+    for t in 0..to {
+        let mut s = second(t, i64::MAX);
+        s.session.interactive = Some(true);
+        if !refused.contains(&t) {
+            s.gpus = vec![perfy_analyze::signals::GpuSignals {
+                adapter: 0,
+                util_vendor: Some(0.1),
+                ..Default::default()
+            }];
+        }
+        h.feed(&s);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    missing_lines(&view, 500)
+}
+
+/// Item 567 (BC-3470): ADLX refused from second 100 to 699, then allowed again. Second 500, 400 s into the gap, names
+/// AMD's GPU library when Explain is asked after its return as when it is asked during the gap. After the return the
+/// recompute bound its series (their stored span meets the range), which counted the library present for every second
+/// of the range: the line was missing, and the answer depended on when Explain was asked.
+#[test]
+fn explain_names_amd_gpu_library_for_a_second_of_a_gap_after_its_return() {
+    let after = explain_adlx_gap("timeline-explain-adlx-back", 100..700, 800);
+    let during = explain_adlx_gap("timeline-explain-adlx-gap", 100..700, 600);
+    let named = [
+        NO_SDK,
+        "missing source: AMD GPU (ADLX) (no reading of it is stored for this range; About, Sources says its current \
+         state)",
+    ];
+    assert_eq!([after, during], [named, named]);
 }
 
 /// What PresentMon's provider writes for a second of a captured game: every frame series the classifier reads.
@@ -1148,7 +1210,7 @@ fn frame_timing_lines(
 fn explain_names_no_frame_timing_once_the_last_game_left_the_recomputed_range() {
     assert_eq!(
         frame_timing_lines("timeline-explain-pm-game", 0..60, 0..0, &[400]),
-        [["missing sources: none"]]
+        [[NO_AGENT, NO_SDK, NO_ADLX]]
     );
 }
 
@@ -1161,10 +1223,13 @@ fn explain_names_frame_timing_errors_only_within_the_window() {
         frame_timing_lines("timeline-explain-pm-errors", 0..0, 0..2, &[301, 302]),
         [
             vec![
+                NO_AGENT,
+                NO_SDK,
+                NO_ADLX,
                 "missing source: Frame timing (PresentMon) (no usable reading in the last 300 s: it was not \
                  available or reported errors; About, Sources says its current state)"
             ],
-            vec!["missing sources: none"],
+            vec![NO_AGENT, NO_SDK, NO_ADLX],
         ]
     );
 }
@@ -1182,6 +1247,9 @@ fn explain_names_frame_timing_without_any_series_in_the_store() {
     assert_eq!(
         missing_lines(&view, 150),
         [
+            NO_AGENT,
+            NO_SDK,
+            NO_ADLX,
             "missing source: Frame timing (PresentMon) (no reading of it is stored for this range; About, Sources \
              says its current state)"
         ]

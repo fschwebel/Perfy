@@ -49,9 +49,10 @@ pub struct SecondInput {
     /// when the stored label of such a second is IDLE with a confidence above 0. A stall (no process section was
     /// collected) never sets it.
     pub processes_thinned: bool,
-    /// The sources the second lacks, each once, with why: a source without series, with its reason, and a source whose
-    /// samples the classifier used over the [`crate::mapper::SOURCE_WINDOW_US`] up to the second gave no usable value,
-    /// with what they carried (item 116, BC-3419). Explain lists them, of the CPU's two limit sources only the vendor's
+    /// The sources the second lacks, each once, with why: a source without series (none of its series had a sample over
+    /// the [`crate::mapper::SOURCE_WINDOW_US`] up to the second, item 567; PresentMon none in the store), with its
+    /// reason, and a source whose samples the classifier used over that window gave no usable value, with what they
+    /// carried (item 116, BC-3419). Explain lists them, of the CPU's two limit sources only the vendor's
     /// ([`crate::explain::missing_sources`]).
     pub unavailable: Vec<(Source, Missing)>,
 }

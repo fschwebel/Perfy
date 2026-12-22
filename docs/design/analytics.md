@@ -1109,8 +1109,8 @@ before it runs as a service (AGENTS.md §6).
       - No agent: "no Perfy agent was running in the session shown on the computer's own screen; About, Sources
         says its current state". The collector counts the agent of the active console session alone, so an agent
         running in a Remote Desktop session counts as not running.
-      - No series of any of the broker's sources: "Perfy's hardware sensors service was not installed, or Perfy could
-        not reach it; Components says its current state". The collector writes their series whenever the service is
+      - No series of any of the broker's sources (none with a sample over the 300 s, as below): "Perfy's hardware
+        sensors service was not installed, or Perfy could not reach it; Components says its current state". The collector writes their series whenever the service is
         installed, running or not, so the cause is a service not installed (or, rarely, a connection thread that did
         not start or a service query that failed), never a stopped one. About, Sources lists the broker's sources
         only while the service is installed; Components says that it is not and what installing it adds.
@@ -1123,7 +1123,17 @@ before it runs as a service (AGENTS.md §6).
       after them (`Mapper::note_unread`; item 528, 528-robustness-4, BC-3421), where "no usable reading in the last
       300 s" rested on the samples read only (test `explain_names_no_source_whose_readings_it_could_not_read`). A
       source whose series have no sample at all in the window (left out of the frames: PresentMon without a target, a
-      reading carried) is not named.
+      reading carried) is not named from flags; the sources listed without series (below) are then without series.
+    - A source listed without series (the agent, the CPU's limit sources, AMD's GPU library) has series at the second
+      explained only when one of its own series had a sample, with a value or a flag, over the 300 s up to it
+      (`[t - 300 s, t]`, `Seen::present`; item 567, BC-3470); stored samples there that do not decode count as one
+      (item 528). The recompute binds every series whose stored span meets its range, `[t - 300 s, t + 80 s)`
+      (`recompute::InputStream::open`), and that binding counted the source present at every second of the range,
+      samples or not: ADLX refused for hours and then allowed again (the agent declares none of its series meanwhile)
+      left the seconds of the gap without the library's line once it was back, while the same second explained during
+      the gap named it, so the answer depended on when Explain was asked. A slower group's period without a sample of
+      the series (stored as an invalid sample without a flag) is no sample. PresentMon keeps its store-wide rule
+      (below).
     - A source name that two providers write is one source per provider (PDH's GPU counters and its disk counters),
       so the values of one never hide the other's failure.
     - The CPU's limit source is the vendor's (N3C-F10): an Intel CPU misses the IntelMSR reads, never the Ryzen
@@ -1132,8 +1142,8 @@ before it runs as a service (AGENTS.md §6).
       does not include it" (their module has no pin, `intel_msr::MODULE_PINNED`), whatever the broker's state; once
       pinned, the broker service's words above without any series of the broker, and "no reading of it is stored"
       with them, as a stopped broker and one that runs without the reads store the same samples.
-    - AMD's GPU library, on a PC with an AMD GPU (item 467), is listed when none of its own series is bound, ADLX's or
-      its ADL's, whatever metrics they hold (item 547, BC-3465; the agent reads ADL only for the GPUs that ADLX
+    - AMD's GPU library, on a PC with an AMD GPU (item 467), is listed when none of its own series has a sample over
+      the 300 s, ADLX's or its ADL's, whatever metrics they hold (item 547, BC-3465; the agent reads ADL only for the GPUs that ADLX
       declared). Its presence was read from the hotspot temperature, board power, VRAM use and memory controller load
       of any provider: an NVIDIA GPU's NVML series of the last three hid the library's absence, and an AMD GPU whose
       ADLX declared none of the four had it listed while it read. It is "no reading of it is stored for this range"
@@ -1142,7 +1152,8 @@ before it runs as a service (AGENTS.md §6).
       stopped); otherwise the no-agent words above. The collector describes the agent's session series from its start,
       an agent in the session or not, so their existence does not tell that the agent runs. Each source listed without
       series counts its own series only, never a series of the same metric from another source.
-    - PresentMon is listed only when the store holds none of its series: its capture never started (the FrameTiming
+    - PresentMon is listed only when the store holds none of its series, samples over the 300 s or not (item 567: its
+      provider writes nothing for hours while its capture runs without a target): its capture never started (the FrameTiming
       feature not installed, the launcher's refusal, a start that failed, a console host without a frame target),
       which the stored data does not tell apart, so "no reading of it is stored for this range" (item 546; it read
       "not present"). Its provider writes its series only while it has a frame target, and the recompute binds only
