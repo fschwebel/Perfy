@@ -429,3 +429,48 @@ fn slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb() {
         "+{gained} bytes"
     );
 }
+
+/// Item 562 (BC-3476): Explain over the facts of `MAX_HISTORY` + 1 snapshots at the caps holds one copy of them, so
+/// that building them and explaining a second takes less than 75 MB of private bytes (`peak_private_bytes`). The
+/// facts are built inside the measurement as the read builds them, 54 MB; the engine took a clone of them before the
+/// item, which made 108 MB, above DEC-81's 100 MB. Snapshots taken after the range's last second stay pending in the
+/// engine for the whole replay, the largest hold. Prints the figure.
+#[test]
+fn slow_explain_over_the_facts_of_1001_snapshots_at_the_caps_holds_one_copy() {
+    use crate::analytics::tests::{Harness, T0 as DAY, second};
+    let mut h = Harness::new("recompute-explain-facts-one-copy", true);
+    for t in 0..20 {
+        h.feed(&second(t, 9));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let mut data = read(
+        &view,
+        Timestamp::from_secs(DAY),
+        Timestamp::from_secs(DAY + 20),
+    )
+    .expect("read");
+    let items = largest_facts_items();
+    let (explained, gained) = peak_private_bytes(|| {
+        data.facts = MachineFacts::from_items(&items);
+        data.snapshots = (0..=MAX_HISTORY)
+            .map(|n| {
+                (
+                    Timestamp::from_secs(DAY + 100 + i64::try_from(n).unwrap_or(0)),
+                    MachineFacts::from_items(&items),
+                )
+            })
+            .collect();
+        data.explain(Timestamp::from_secs(DAY + 10)).is_some()
+    });
+    eprintln!(
+        "Explain over the facts of {} snapshots at the caps: +{:.1} MB of private bytes",
+        MAX_HISTORY + 1,
+        gained as f64 / 1e6
+    );
+    assert_eq!(
+        (explained, gained < 75_000_000),
+        (true, true),
+        "+{gained} bytes"
+    );
+}

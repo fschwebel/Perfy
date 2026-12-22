@@ -90,6 +90,7 @@ fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> 
         series_unread: stream.series_unread,
         unplaced: stream.unplaced,
         read_without: Vec::new(),
+        facts_moved: false,
     }
 }
 
@@ -571,7 +572,7 @@ fn explain_treats_a_dropped_second_as_a_gap() {
         .iter()
         .filter(|s| (7..13).contains(&(s.t.micros_since(from) / 1_000_000)))
     {
-        let e = data.explain(s.t).expect("explained");
+        let e = data.explain_kept(s.t).expect("explained");
         assert_eq!(
             (Some(e.label.state), e.label.dominant.map(|d| d.kind)),
             (s.state, s.dominant().map(|d| d.kind)),
@@ -614,7 +615,7 @@ fn explain_treats_a_dropped_second_in_an_undecodable_version_block_as_a_gap() {
     let explained: Vec<_> = stored
         .iter()
         .map(|s| {
-            data.explain(s.t)
+            data.explain_kept(s.t)
                 .map(|e| (Some(e.label.state), e.label.dominant.map(|d| d.kind)))
         })
         .collect();
@@ -675,6 +676,56 @@ fn a_confidence_block_that_does_not_decode_leaves_out_only_the_idle_seconds_with
     );
 }
 
+/// A recomputed range of 20 stored seconds whose facts are those of the reference machine, with a snapshot of
+/// different facts taken in it: what [`Stored::explain`] moves into its engine (item 562).
+fn data_with_facts(name: &str) -> Stored {
+    let mut h = Harness::new(name, true);
+    for t in 0..20 {
+        h.feed(&crate::analytics::tests::second(t, 9));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let from = Timestamp::from_secs(T0);
+    let mut data = read(&view, from, Timestamp::from_secs(T0 + 20)).expect("read");
+    data.facts = MachineFacts::from_items(&perfy_analyze::synth::reference_facts());
+    data.snapshots = vec![(
+        Timestamp::from_secs(T0 + 5),
+        MachineFacts {
+            gpus: Vec::new(),
+            ..data.facts.clone()
+        },
+    )];
+    data
+}
+
+/// Item 562 (BC-3476): Explain moves the machine facts into its engine instead of cloning them, and explains as it did
+/// with the copy: the same trace for a second before the snapshot's facts apply and for one after.
+#[test]
+fn explain_gives_the_same_trace_with_the_facts_moved_as_with_a_copy() {
+    let seconds = [Timestamp::from_secs(T0 + 3), Timestamp::from_secs(T0 + 12)];
+    let kept = data_with_facts("recompute-explain-moves-facts-same");
+    let kept: Vec<_> = seconds.iter().map(|t| kept.explain_kept(*t)).collect();
+    let moved: Vec<_> = seconds
+        .iter()
+        .map(|t| data_with_facts("recompute-explain-moves-facts-same").explain(*t))
+        .collect();
+    assert_eq!((moved.iter().all(Option::is_some), moved), (true, kept));
+}
+
+/// Item 562 (BC-3476): the facts of an explained `Stored` are moved out, so a second explanation is refused instead of
+/// replayed from no facts, and the lookups that the caller reads afterwards still answer.
+#[test]
+fn a_stored_range_explains_once_and_keeps_its_other_fields() {
+    let mut data = data_with_facts("recompute-explain-moves-facts-once");
+    let at = Timestamp::from_secs(T0 + 12);
+    let first = data.explain(at).is_some();
+    let (facts, snapshots) = (data.facts.clone(), data.snapshots.len());
+    assert_eq!(
+        (first, facts, snapshots, data.explain(at), data.inputs.len()),
+        (true, MachineFacts::default(), 0, None, 20)
+    );
+}
+
 /// 322 (review M1, BC-3024): a short LV-03 stall has inputs and no stored label; Explain steps it as the online
 /// classifier did (its state carried across, LV-SR-03) instead of reading a gap.
 #[test]
@@ -692,7 +743,7 @@ fn explain_carries_the_state_across_a_short_stall() {
         .iter()
         .filter(|s| (12..30).contains(&(s.t.micros_since(from) / 1_000_000)))
     {
-        let e = data.explain(s.t).expect("explained");
+        let e = data.explain_kept(s.t).expect("explained");
         assert_eq!(
             (Some(e.label.state), e.label.dominant.map(|d| d.kind)),
             (s.state, s.dominant().map(|d| d.kind)),

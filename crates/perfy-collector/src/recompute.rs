@@ -89,6 +89,9 @@ pub struct Stored {
     /// one entry per run of them with one block, in time order; the relabel leaves such seconds out instead
     /// ([`Stored::not_read`]). Empty but for [`read`] ([`InputStream::read_from_what_decodes`]).
     pub read_without: Vec<NotRead>,
+    /// Item 562 (BC-3476): whether [`Stored::explain`] moved `facts` and `snapshots` into its engine. Explain holds one
+    /// copy of the facts, so they are empty afterwards and a second explanation is refused.
+    facts_moved: bool,
 }
 
 /// Why the process rows of a block of the analysed group are unknown (L3, BC-977).
@@ -1269,6 +1272,7 @@ pub fn read(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Stored, 
         series_unread: stream.series_unread,
         unplaced: stream.unplaced,
         read_without: stream.read_without.unwrap_or_default(),
+        facts_moved: false,
     })
 }
 
@@ -1308,11 +1312,29 @@ impl Stored {
             .find(|n| n.first <= at && at <= n.last)
     }
 
+    /// The label engine over a copy of the facts, so that the data can be replayed again (tests).
+    #[cfg(test)]
     fn engine(&self) -> LabelEngine {
         let mut engine =
             LabelEngine::new(self.layout.clone(), self.facts.clone(), self.cfg.clone());
         for (at, f) in &self.snapshots {
             engine.snapshot(*at, f.clone());
+        }
+        engine
+    }
+
+    /// The label engine over the facts themselves (item 562, BC-3476): `facts` and `snapshots` move into it and stay
+    /// empty here, so that a recompute holds one copy (up to about 54 MB at the caps of `MachineFacts::from_items`,
+    /// 108 MB with a clone). The layout is cloned: the caller reads it afterwards.
+    fn engine_taking_facts(&mut self) -> LabelEngine {
+        self.facts_moved = true;
+        let mut engine = LabelEngine::new(
+            self.layout.clone(),
+            std::mem::take(&mut self.facts),
+            self.cfg.clone(),
+        );
+        for (at, f) in std::mem::take(&mut self.snapshots) {
+            engine.snapshot(at, f);
         }
         engine
     }
@@ -1348,11 +1370,28 @@ impl Stored {
     /// (`label_feed`, analytics.md §11.3): a second the online queue dropped is a gap, a crash's tail is
     /// look-ahead; `at` itself is stepped whether or not it has a stored label, and so is a second whose stored label
     /// version does not decode (item 528, [`Labelled::steps`]).
-    pub fn explain(&self, at: Timestamp) -> Option<Explanation> {
+    ///
+    /// It moves the machine facts into the engine (item 562): it explains once, and the facts of a `Stored` that was
+    /// explained are empty, so a second call returns `None` instead of explaining from no facts. The seconds' lookups
+    /// ([`Stored::not_read_at`], [`Stored::unplaced_at`], [`Stored::read_without_at`]) and the other fields stay.
+    pub fn explain(&mut self, at: Timestamp) -> Option<Explanation> {
+        if self.facts_moved || !self.inputs.iter().any(|i| i.t == at) {
+            return None;
+        }
+        let engine = self.engine_taking_facts();
+        self.explain_with(engine, at)
+    }
+
+    /// [`Stored::explain`] over a copy of the facts, which any number of seconds can use (tests).
+    #[cfg(test)]
+    pub fn explain_kept(&self, at: Timestamp) -> Option<Explanation> {
         if !self.inputs.iter().any(|i| i.t == at) {
             return None;
         }
-        let mut engine = self.engine();
+        self.explain_with(self.engine(), at)
+    }
+
+    fn explain_with(&self, mut engine: LabelEngine, at: Timestamp) -> Option<Explanation> {
         let mut feed = crate::label_feed::LabelFeed::new();
         let mut fed = Vec::new();
         let mut warm = Vec::new();

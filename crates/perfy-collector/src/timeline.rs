@@ -719,7 +719,7 @@ pub fn render_explain(
         .saturating_add(crate::label_feed::RUN_END_SECONDS)
         .saturating_add(1);
     let to = Timestamp::from_micros(at.micros().saturating_add(after.saturating_mul(1_000_000)));
-    let data = recompute::read(view, from, to)?.with_config(cfg.clone());
+    let mut data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {
         // L3 (BC-977, items 513 and 528): the second's input could not be read (its process block or the label that
         // tells whether its process rows were thinned does not decode; since item 571 Explain reads a second of a
