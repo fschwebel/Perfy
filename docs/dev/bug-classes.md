@@ -58,9 +58,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   decimal separator explicitly.
 - **Regression test**: formatting tests for three profiles (custom, day-first, en-US); CSV export invariant test;
   parser tests with comma decimals (default tier).
-- 2026-12-06 (item 474, R474-F3): 29 date stamps of the admin module, the entry scripts and the bootstrap formatted
-  in the session's culture (another calendar under ar-SA or th-TH) (fixed: the invariant culture, and a scan of
-  `scripts\` in PerfyAdmin.Tests.ps1).
+- **Instances**:
+  - 2026-12-06 (item 474, R474-F3): 29 date stamps of the admin module, the entry scripts and the bootstrap formatted in
+    the session's culture (another calendar under ar-SA or th-TH) (fixed: the invariant culture, and a scan of
+    `scripts\` in PerfyAdmin.Tests.ps1).
 
 ### BC-02 PDH first collect returns invalid data
 
@@ -381,9 +382,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - SG1-F04 2026-10-04: vendor DLL imports resolved from the SDK folder; now System32 only, plus module audit.
   - SG1-F10 2026-10-04: raw-dylib static imports resolved before main(); all binaries use `/DEPENDENTLOADFLAG:0x800`,
     checked by `cargo xtask hardening`.
-- 2026-12-06 (item 477, R477-F10): xtask started git, pwsh and rustc by bare name, found in its own folder first
-  (cargo puts the target folders first on PATH) (fixed: `xtask/src/progpath.rs`; `stage.rs` through
-  `powershell::shell_command`).
+  - 2026-12-06 (item 477, R477-F10): xtask started git, pwsh and rustc by bare name, found in its own folder first
+    (cargo puts the target folders first on PATH) (fixed: `xtask/src/progpath.rs`; `stage.rs` through
+    `powershell::shell_command`).
 
 ### BC-14 Pre-created folders, junctions and hard links
 
@@ -444,9 +445,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   folders, child processes or windows; `READER_SID` passed explicitly, never derived from the elevated session.
 - **Regression test**: staged-flow tests (payload swapped after audit, planted DLL, results junction); MSI lint and
   MSI-T6, T7 and T15.
-- 2026-12-06 (item 474, R474-F2, F4): a staging-named folder a standard user created failed every later uninstall's
-  machine-state check (fixed: judged by the cleanup's owner rule); rmsdk-diag redacted only the elevated account's
-  profile path, another account's under Administrator protection (fixed: every profile path).
+- **Instances**:
+  - 2026-12-06 (item 474, R474-F2, F4): a staging-named folder a standard user created failed every later uninstall's
+    machine-state check (fixed: judged by the cleanup's owner rule); rmsdk-diag redacted only the elevated account's
+    profile path, another account's under Administrator protection (fixed: every profile path).
 
 ### BC-16 Output injection
 
@@ -504,8 +506,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - SG4-F24 2026-10-05: PresentMon `frame.fps` unbounded for near-0 intervals and stored `frame.time.p99` unfiltered;
     clamped to `perfy_model::metrics::MAX_FRAME_FPS` (10 000).
   - R3-F02 2026-10-06: the mapper's fallback rate `1 / frame.time.p50` had no bound; bounded by `MAX_FRAME_FPS`.
-- 2026-12-06 (item 474, R474-F6): the collector's log files read whole by the elevated steps (fixed: 16 MiB per
-  file).
+  - 2026-12-06 (item 474, R474-F6): the collector's log files read whole by the elevated steps (fixed: 16 MiB per file).
 
 ### BC-18 Panics crossing an FFI boundary
 
@@ -633,9 +634,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     dates each copy now. Regression test: `xtask` `a_change_copied_into_the_gate_worktree_is_dated_now` (fails
     with the source's time kept). Searched: the other `fs::copy` calls of xtask copy built outputs or results
     into new folders (`msi.rs`, `benchformat.rs`), not build inputs; no other instance.
-- 2026-12-06 (item 477, R477-F1, F11): `check --tree` refilled `<checkout>-gate` without a lock and wrote the record
-  without comparing the worktree again; the plain gate took its record before the PC lock wait (fixed: the tree
-  lock, `gatestamp::still`, the record taken after both locks).
+  - 2026-12-06 (item 477, R477-F1, F11): `check --tree` refilled `<checkout>-gate` without a lock and wrote the record
+    without comparing the worktree again; the plain gate took its record before the PC lock wait (fixed: the tree lock,
+    `gatestamp::still`, the record taken after both locks).
 
 ### BC-21 Checks that pass without checking
 
@@ -746,9 +747,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     besides their owner, each a real reader). Not covered: a test that reads another package's folder at run time
     without naming a file (`lessons_tests.rs` lists `perfy-analyze/tests/golden`), and `env!("CARGO_MANIFEST_DIR")`
     joins that build a name.
-- 2026-12-06 (item 477): the PowerShell step skipped for a file its tests read (R477-F2), folder-walking tests not
-  selected (F4), hex-dump goldens not decoded by leakcheck (F6), "every page" sweeps without an assertion (F8),
-  `os_` tests that passed when their provider did not start (F12) (fixed).
+  - 2026-12-06 (item 477): the PowerShell step skipped for a file its tests read (R477-F2), folder-walking tests not
+    selected (F4), hex-dump goldens not decoded by leakcheck (F6), "every page" sweeps without an assertion (F8), `os_`
+    tests that passed when their provider did not start (F12) (fixed).
 
 ### BC-22 Counter semantics assumed across device classes
 
@@ -1341,9 +1342,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the overflow. They saturate now. Searched: `rg -nE "micros\(\) [-+]|div_euclid\(1_000_000\) \*"
     crates/perfy-collector/src`. Test: `timeline::tests::explain_of_a_second_at_the_ends_of_the_time_scale_is_an_error`
     (failed before).
-- 2026-12-06 (R476-B1): a stop `Mark`'s `wall_us` (any u64) set a Compare unit's start, so one request read every
-  raw label sample (fixed: runs over 31 days refused, the start bounded to a day before the window;
-  `a_stop_mark_of_a_run_longer_than_31_days_is_refused`).
+  - 2026-12-06 (R476-B1): a stop `Mark`'s `wall_us` (any u64) set a Compare unit's start, so one request read every raw
+    label sample (fixed: runs over 31 days refused, the start bounded to a day before the window;
+    `a_stop_mark_of_a_run_longer_than_31_days_is_refused`).
   - item 507, 2026-12-20: `label_rollup::compute` added a bucket's confidences (0.001 units) with `+=` on `u64`; four
     stored confidences at the largest value the writer stores (2^62 LSB) in one minute overflowed, so every read of the
     day answered Internal, and the daily job's label step would have panicked on the writer thread (`writer_thread.rs`
@@ -1658,8 +1659,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     match; `Test-PerfyCollectorStartRecord` matches the text after the 24-character time with the staged version.
   - R25-F02 search 2026-10-10: `Get-PerfyAgentProblem` and `Get-PerfyFrameTimingProblem` matched anywhere in a line;
     `Get-PerfyLogRecordBody` matches from ` INFO  agent: ` or ` INFO  presentmon: `.
-- 2026-12-06 (item 474, R474-F1): one forged "Running after a passed side-effect check" event passed a re-enable
-  step and its `readings.proven` (fixed: the verdict needs the listed helper process).
+  - 2026-12-06 (item 474, R474-F1): one forged "Running after a passed side-effect check" event passed a re-enable step
+    and its `readings.proven` (fixed: the verdict needs the listed helper process).
 
 ### BC-76 Static import that loads Win32k client DLLs into a process that disables Win32k system calls
 
@@ -1776,8 +1777,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     burst, kept forever (about 41 000 a day); at most one per 10 minutes now.
   - N3L-F02 2026-10-15: the LC-06 Advice refresh stored a snapshot per evaluation with changed facts, so a flapping
     power plan stored 200 rows in 200 requests; same `FACTS_INTERVAL` pacing.
-- 2026-12-06 (R476-B2): a fact that flips all day stored up to 288 inventory snapshots a day, kept forever
-  (fixed by decision 491: a flapping fact is stored at most once every few hours).
+  - 2026-12-06 (R476-B2): a fact that flips all day stored up to 288 inventory snapshots a day, kept forever (fixed by
+    decision 491: a flapping fact is stored at most once every few hours).
 
 ### BC-86 Debounce without a maximum wait, fed by untrusted events
 
@@ -2639,8 +2640,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     steps only; the install step points at msi-upgrade).
   - N4-W2P-05 2026-11-01: `Invoke-PerfyElevatedTestStep` lacked the batch-stop trap (fixed: same trap; the four
     other batch parts had it).
-- 2026-12-06 (item 474, R474-F1): the re-enable steps judged the helper from Application-log events alone, while
-  msi-upgrade also required a listed helper process (fixed: both list and judge the helpers of the running broker).
+  - 2026-12-06 (item 474, R474-F1): the re-enable steps judged the helper from Application-log events alone, while
+    msi-upgrade also required a listed helper process (fixed: both list and judge the helpers of the running broker).
 
 ### BC-147 Full system listing written to a result file
 
@@ -2776,8 +2777,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - V5.1 2026-10-05: open-block columns and ticks.
   - V5.2 2026-10-05: open-block process ticks.
-- 2026-12-06 (R476-B6, B7): a pipe's write buffer kept its largest reply, and the write-ahead log its peak
-  (`journal_size_limit` documented, never set) (fixed).
+  - 2026-12-06 (R476-B6, B7): a pipe's write buffer kept its largest reply, and the write-ahead log its peak
+    (`journal_size_limit` documented, never set) (fixed).
 
 ### BC-152 A decode error read as empty data on a path that re-encodes and deletes the source
 
@@ -3159,7 +3160,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - BC-191 2026-10-06: `perfy-agent` `main` (fixed: `logging::after_check`). The collector, its console host, the
     broker and `perfy.exe` were checked and are not instances.
-- 2026-12-06 (R476-B9): `handlers::mark` opened a run's process tree before the mark was queued (fixed).
+  - 2026-12-06 (R476-B9): `handlers::mark` opened a run's process tree before the mark was queued (fixed).
 
 ### BC-192 Process identified by fields its owner can rewrite
 
@@ -3340,11 +3341,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `supervisor::tests::os_a_pci_mutex_held_for_5_s_is_contended_not_hung` (real helper process; default tier).
 - **Instances**:
   - CR-R11-F01 2026-10-06: the rmsdk helper's contended branch (fixed).
-- 2026-12-06 (R476-A1): the PawnIO helper's start with every device absent sent Running then nothing, and the DIMMs
-  alone (5 s period) or a value that kept reading 0 outlived the heartbeat (fixed: the start and the loop end
-  Unavailable (NotSupported); `LIVENESS` re-sends the state in force; tests
-  `pawnio_helper::tests::the_dimms_alone_send_a_record_within_the_heartbeat`,
-  `supervisor::pawnio_tests::a_helper_whose_only_reading_is_the_dimms_is_not_judged_hung`).
+  - 2026-12-06 (R476-A1): the PawnIO helper's start with every device absent sent Running then nothing, and the DIMMs
+    alone (5 s period) or a value that kept reading 0 outlived the heartbeat (fixed: the start and the loop end
+    Unavailable (NotSupported); `LIVENESS` re-sends the state in force; tests
+    `pawnio_helper::tests::the_dimms_alone_send_a_record_within_the_heartbeat`,
+    `supervisor::pawnio_tests::a_helper_whose_only_reading_is_the_dimms_is_not_judged_hung`).
 
 ### BC-246 Diagnostics written to the standard streams of a detached helper
 
@@ -6179,9 +6180,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-collector` `ipc::tests::a_reconnect_does_not_refill_the_callers_request_budget`.
 - **Instances**:
   - 2026-10-13: R2-F01, the UI pipe's request budget (fixed).
-- 2026-12-06 (R476-B4, B5): a `Subscribe` replay ran above normal priority for one budget token; pipe slots were
-  taken before the per-caller cap (fixed: pushed frames charged; connections counted per session from their
-  start).
+  - 2026-12-06 (R476-B4, B5): a `Subscribe` replay ran above normal priority for one budget token; pipe slots were taken
+    before the per-caller cap (fixed: pushed frames charged; connections counted per session from their start).
 
 ### BC-791 A tolerance applied on one receive path of a connection but not on the others
 
@@ -7030,8 +7030,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-01: three `StressHours` readers each had a 48 h bound (fixed by BOUND-FOLLOW: shared `STRESS_BLOCKS_MAX`
     48).
   - 2026-11-01 N4-COL-01: the shared bound starved D4 and H1-01 (fixed: D4, H1-01, then the scan; BC-2686).
-- 2026-12-06 (R476-B1, B2): `compare_cmd::complete` read a unit in one read with no interrupt in `stored_in`'s
-  conversion (fixed: 4 h pieces); inventory history reads carried every blob through scan and sort (fixed).
+  - 2026-12-06 (R476-B1, B2): `compare_cmd::complete` read a unit in one read with no interrupt in `stored_in`'s
+    conversion (fixed: 4 h pieces); inventory history reads carried every blob through scan and sort (fixed).
   - review of item 529 (529-robustness-2), fixed in 6c4403ce, 2026-12-22: the hours the cross scan added back for
     quarantined label blocks (`workload_cmd::quarantined_label_hours`) were read past `MAX_SCAN_HOURS`, up to the 720
     hours of the 30-day window; `left_out_hours` now counts those of a series the scan reads as unreadable without a
@@ -7224,18 +7224,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-14: `Diagnostics` stored-sample totals (fixed by N3-CPU-DIAG: `STORED_TOTALS_MAX_AGE` 10 min).
   - 2026-11-03 N4-F01-04: a scan cut short at 3 s stored nothing and reran every request (fixed: own thread,
     `TOTALS_SCAN_MAX` 30 s, `TOTALS_RETRY` backoff).
-- 2026-12-06 (R479-F1, R476-B3): kind filters walked every older event (`last_changes`; the disk-full branch of
-  `RANGE_CAPPED_SQL`, `last_recording_change`, `stats::tier_span`) (fixed: bounded reads through `event_ts`);
-  R476-B2: the Inventory request counted every snapshot row every 5 s (fixed: one row). Search:
-  `rg -n "kind (=|<>|IN)" crates/perfy-store/src`.
-- item 505, 2026-12-20 (F5 of the performance hunt): every store request read the whole stage index of the open block
-  (`shared_open::Snapshot::read`), whose rows of the groups sealed daily stay until 00:00 UTC: a median of 11-57 ms per
-  request at 19:55 UTC (14,340 rows) against 0.4-2.6 ms at 01:00 (`perfy-store`
-  `bench_tests::slow_bench_shared_open_block_late_in_the_day`, three runs each) (fixed: the epoch, the marks and the
-  largest stage row id decide "same" and "extend"; 0.06-0.99 ms measured at every hour). Variant: a table emptied once
-  a day makes the cost depend on the UTC hour, so a bench of a few hours of one group misses it. Search:
-  `rg -n "FROM stage" crates --glob '!**/*tests*'`; left: the writer's start (once) and the totals scan (kept 10
-  minutes).
+  - 2026-12-06 (R479-F1, R476-B3): kind filters walked every older event (`last_changes`; the disk-full branch of
+    `RANGE_CAPPED_SQL`, `last_recording_change`, `stats::tier_span`) (fixed: bounded reads through `event_ts`); R476-B2:
+    the Inventory request counted every snapshot row every 5 s (fixed: one row). Search:
+    `rg -n "kind (=|<>|IN)" crates/perfy-store/src`.
+  - item 505, 2026-12-20 (F5 of the performance hunt): every store request read the whole stage index of the open block
+    (`shared_open::Snapshot::read`), whose rows of the groups sealed daily stay until 00:00 UTC: a median of 11-57 ms
+    per request at 19:55 UTC (14,340 rows) against 0.4-2.6 ms at 01:00 (`perfy-store`
+    `bench_tests::slow_bench_shared_open_block_late_in_the_day`, three runs each) (fixed: the epoch, the marks and the
+    largest stage row id decide "same" and "extend"; 0.06-0.99 ms measured at every hour). Variant: a table emptied once
+    a day makes the cost depend on the UTC hour, so a bench of a few hours of one group misses it. Search:
+    `rg -n "FROM stage" crates --glob '!**/*tests*'`; left: the writer's start (once) and the totals scan (kept 10
+    minutes).
   - item 507, 2026-12-20 (F7 of the performance hunt): each per-minute Timeline (Timeline, Bottlenecks, Measurements'
     lanes, the Sessions detail over more than 6 h) and the Advice's telemetry computed today's label rollup from the
     day's raw rows, a cost that grows through the UTC day: 117-138 ms per request at 23:30 UTC on the bench store
@@ -10206,9 +10206,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-01: SmbusPIIX4 and the PCI and SMBus waits on Intel and Hygon CPUs (fixed, N3B-F03).
   - 2026-11-01: AMDFamily17 under `Global\Access_PCI` on AMD families outside 17h-1Ah (fixed, N4-BRK-02).
-- 2026-12-06 (R476-A2): an absent Super I/O, CPU or hub-less DIMM bus waited for its mutex every period and sent
-  contended samples (fixed: no mutex wait and no sample for an absent device;
-  `an_absent_device_waits_for_no_mutex_and_sends_nothing`).
+  - 2026-12-06 (R476-A2): an absent Super I/O, CPU or hub-less DIMM bus waited for its mutex every period and sent
+    contended samples (fixed: no mutex wait and no sample for an absent device;
+    `an_absent_device_waits_for_no_mutex_and_sends_nothing`).
 
 ### BC-2660 An adapter-type bit left unchecked: a device that is not a GPU passes the GPU filter
 
@@ -10583,9 +10583,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - W2PR-F01 2026-11-02: eight writes and three case-folder root listings (fixed).
   - W2S-F04 2026-11-03: `Get-PerfyStandardFolderCandidate` read an unreadable root as missing in PowerShell 7 (fixed:
     `Get-Item -ErrorAction Stop`, only `ItemNotFoundException` is missing).
-- 2026-12-06 (item 474, R474-F8): `Remove-PerfyOldStaging`, `Get-PerfyMachineState` and `Get-PerfyStandardResultFile`
-  listed with `SilentlyContinue`, so a failed listing read as empty (fixed: the listings stop on an error, and the
-  machine state's `readErrors` fails both state checks).
+  - 2026-12-06 (item 474, R474-F8): `Remove-PerfyOldStaging`, `Get-PerfyMachineState` and `Get-PerfyStandardResultFile`
+    listed with `SilentlyContinue`, so a failed listing read as empty (fixed: the listings stop on an error, and the
+    machine state's `readErrors` fails both state checks).
 
 ### BC-2700 A count of running workers decremented after the worker's call
 
@@ -12603,8 +12603,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `cargo xtask leakcheck` with an untracked file holding the monitor code reported `leak-probe.txt (working tree)`.
 - **Instances**:
   - 2026-11-12 (223, 228): `leak::leakcheck`, `licence::problems` (fixed).
-- 2026-12-06 (item 477, R477-F3): the PowerShell step and its pass key listed the index's scripts only (fixed:
-  `pscache::working_files`; `powershell::tests::an_unstaged_new_script_is_checked`).
+  - 2026-12-06 (item 477, R477-F3): the PowerShell step and its pass key listed the index's scripts only (fixed:
+    `pscache::working_files`; `powershell::tests::an_unstaged_new_script_is_checked`).
 
 ### BC-2942 A staged check encodes a layout the product changed
 
@@ -14130,7 +14130,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   heading line of the entry after it, so that entry's body reads as part of the one before, and the references to it
   name a heading that no longer exists. The check of duplicate IDs does not see a heading that is missing. An edit can
   also copy whole entries into another one, joined into its lines: their headings then sit inside a line, which neither
-  check reads.
+  check reads. An instance written at the margin, outside its entry's Instances list, ends that list, so an instance
+  appended later lands under it.
 - **Seen in**: item 292 security review F4 (2026-11-16): c74e5fa4, which added an instance to BC-2909, deleted the
   line `### BC-2912 A layout whose shape depends on what an earlier pass measured`; BC-2912's body read as part of
   BC-2909, and its three references named nothing.
@@ -14140,9 +14141,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   second test below; `rg -n ".### BC-[0-9]" docs/dev/bug-classes.md` lists the candidates).
 - **Prevention**: `ui_shell` `every_bug_class_named_has_its_heading` fails on an ID that the catalogue names without
   its heading; the former numbers that a "Numbering" line records are not references (another track may hold one);
-  `ui_shell` `no_bug_class_heading_is_inside_a_line` fails on a `### BC-nn` heading inside a line, outside a code span.
+  `ui_shell` `no_bug_class_heading_is_inside_a_line` fails on a `### BC-nn` heading inside a line, outside a code span;
+  `ui_shell` `every_catalogue_bullet_at_the_margin_is_a_field` fails on a bullet at the margin of the catalogue that is
+  not a field.
 - **Regression test**: `perfy` `ui_shell` `every_bug_class_named_has_its_heading` (failed before the fix: BC-2912);
-  `perfy` `ui_shell` `no_bug_class_heading_is_inside_a_line` (failed before the fix: BC-3453, BC-3454, BC-3455).
+  `perfy` `ui_shell` `no_bug_class_heading_is_inside_a_line` (failed before the fix: BC-3453, BC-3454, BC-3455); `perfy`
+  `ui_shell` `every_catalogue_bullet_at_the_margin_is_a_field` (failed before the fix: 20 instances).
 - **Instances**:
   - 2026-11-17 (item 292 integration): BC-2912's heading (restored). Checked, not affected: every other ID that
     bug-classes.md names has its heading, and every DEC-nn that decisions.md names has its row.
@@ -14150,6 +14154,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     BC-3455 joined into its lines (53 lines): the record's draft gave that instance the three new entries, and the
     script that applies the drafts joins an instance's lines into one; the copy is cut, and the three entries below were
     intact. The script now refuses an instance that holds a line break or a heading.
+  - 2026-12-22 (the record of items 529 to 571, cd5fcb1d): 20 instances written at the margin since 2026-12-06 (two of
+    their entries had no Instances field) ended their entry's list, so the record's instance of BC-975 landed under one
+    of them; each is indented under its entry's Instances list, the two missing field lines added.
 
 ### BC-2990 A step added to a periodic pass with a time budget of its own
 

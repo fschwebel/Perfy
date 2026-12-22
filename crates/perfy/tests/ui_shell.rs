@@ -1912,6 +1912,36 @@ fn no_bug_class_heading_is_inside_a_line() {
     );
 }
 
+/// The lines of the catalogue (section 3 of `text`) that start a bullet at the margin other than a field (`- **Class**:`
+/// and the others), each cut to 60 characters: an instance written there ends its entry's Instances list.
+fn catalogue_bullets_outside_their_field(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|line| *line != "## 3. Catalogue")
+        .filter(|line| line.starts_with("- ") && !line.starts_with("- **"))
+        .map(|line| line.chars().take(60).collect())
+        .collect()
+}
+
+/// 2026-12-22: twenty instances sat at the margin of the catalogue, outside their entry's Instances list (two entries
+/// had none), so an instance of BC-975 appended later landed under one of them (BC-2989). Every bullet at the margin
+/// of the catalogue is a field; an instance is indented under `- **Instances**:`.
+#[test]
+fn every_catalogue_bullet_at_the_margin_is_a_field() {
+    assert_eq!(
+        catalogue_bullets_outside_their_field(
+            "## 2. Template\n\n- an example\n\n## 3. Catalogue\n\n### BC-7 A\n\n- **Instances**:\n  - one.\n- two.\n"
+        ),
+        ["- two."],
+        "the check itself"
+    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
+    let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
+    assert_eq!(
+        catalogue_bullets_outside_their_field(&text),
+        Vec::<String>::new()
+    );
+}
+
 /// Item 292 security review F4: an edit of one class deleted the heading of the next one, BC-2912, so its body read
 /// as part of BC-2909 and three references named a heading that no longer existed. Every ID the catalogue names has
 /// its `### BC-nn` heading, except the former numbers a class's "Numbering" line records (a number another track
