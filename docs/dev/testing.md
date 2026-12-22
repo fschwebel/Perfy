@@ -230,10 +230,10 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
     builds).
   - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
     `compare-builds`.
-  - `live-f10d` (item 522): the 35 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, seven of
-    `timeline::tests`, one of `recompute::tests` and one of `ipc::timeline_wire::tests`) that copy `live-f10d`, the
+  - `live-f10d` (item 522): the 37 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, seven of
+    `timeline::tests`, one of `recompute::tests` and two of `ipc::timeline_wire::tests`) that copy `live-f10d`, the
     live store of F10d across the 04:00 block boundary (`relabel_tests.rs`: `f10d_live`); one of them also copies
-    `live-f10d-daily`, the same store after the next day's daily job, and one copies that one alone.
+    `live-f10d-daily`, the same store after the next day's daily job, and two copy that one alone.
   - `live-f10d-gap` and `live-f10d-open` (item 522): the two tests that copy each of these templates, the live store
     of F10d with a 20 s gap (`f10d_gap_live`) and that of F10d across the 08:00 block boundary with the 08:00 block
     left open (`f10d_open_live`).

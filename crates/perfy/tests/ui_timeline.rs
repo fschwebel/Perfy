@@ -375,6 +375,8 @@ struct Labelled {
     timeline_error: Option<SourceError>,
     /// Trace lines answered after the fixture lines.
     extra_lines: usize,
+    /// Trace lines answered after the fixture's header line (item 571: the note's line).
+    noted_lines: Vec<String>,
     asked: Arc<Mutex<Asked>>,
     /// Once set, the service is gone: pushes and connections fail with "not running".
     gone: Arc<std::sync::atomic::AtomicBool>,
@@ -428,6 +430,7 @@ impl Labelled {
                 explain_error: None,
                 timeline_error: None,
                 extra_lines: 0,
+                noted_lines: Vec::new(),
                 asked: Arc::clone(&asked),
                 gone: Arc::default(),
                 records: std::collections::BTreeMap::new(),
@@ -687,6 +690,9 @@ impl DataSource for Labelled {
                 from: Timestamp::from_micros(at.micros() - 300_000_000),
                 lines: explain_lines()
                     .into_iter()
+                    .take(1)
+                    .chain(self.noted_lines.iter().map(|l| Line(l.clone())))
+                    .chain(explain_lines().into_iter().skip(1))
                     .chain((0..self.extra_lines).map(|i| {
                         Line(format!(
                             "  GPU[0]: raw 0.{i:03}, S~ 0.940, ON (up 89, down 0), coverage 0.92, onsets 1"
@@ -1934,6 +1940,52 @@ fn a_second_whose_measurements_were_not_read_shows_the_episode_summary_in_both_t
             )
         );
     }
+}
+
+/// The line of the service's answer for 00:02:30 recomputed without its undecodable `frame.time.p50` samples and two
+/// more series (item 571, `perfy-collector`'s `timeline::EXPLAINED_WITHOUT`).
+const EXPLAINED_WITHOUT_LINE: &str = "explained without frame.time.p50 and 2 more series: the samples of \
+                                      frame.time.p50 and of 2 more series in the block of 2026-10-04T00:00:00Z do \
+                                      not decode (frame.time.p50: checksum mismatch); this second is recomputed from \
+                                      the series that decode, so the explanation can differ from the label stored for \
+                                      it, which the online classifier gave with them";
+
+/// Item 571 (BC-3454): the service explained the second without the samples of some series, whose stored block does
+/// not decode. The panel shows the trace, as for any second, and a note that names the series in the window's words
+/// and says that the trace can differ from the label above it; item 528's sentence ("this second is explained from its
+/// label, episode and session") is not shown.
+#[test]
+fn a_second_explained_without_some_measurements_shows_the_trace_and_a_note_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.noted_lines = vec![EXPLAINED_WITHOUT_LINE.to_owned()];
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            (
+                value_of(&h, "Explain note"),
+                has_value(&h, "Explain status"),
+                h.query_by_label(perfy::ui::pages::timeline::TRACE_FOLD).is_some()
+            ),
+            (
+                "Some of the measurements stored for this second cannot be read (the stored data is damaged): Frame \
+                 time p50 and 2 more series. \"How Perfy decided\" is recomputed without them, so it can differ from \
+                 the label above, which Perfy gave with them at the time."
+                    .to_owned(),
+                false,
+                true
+            )
+        );
+    }
+}
+
+/// Item 571: a second the service explained from all its stored measurements has no note.
+#[test]
+fn a_second_explained_from_all_its_measurements_has_no_note() {
+    let (source, _) = Labelled::new(seconds());
+    let mut h = timeline_harness(source, DARK);
+    click_lanes(&mut h);
+    assert!(!has_value(&h, "Explain note"));
 }
 
 /// `seconds()` moved so that it starts `days` days and one hour before the trace's last tick (the window's clock).

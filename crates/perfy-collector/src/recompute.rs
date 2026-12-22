@@ -6,7 +6,8 @@
 //! (an IDLE second thinned away has none), and the seconds whose input the store cannot give are left out, as unknown
 //! ([`NotRead`], L3, BC-977): those of a process block of the analysed group that does not decode, stored or moved
 //! to quarantine, those of a stored block of the analysed group in which a series whose values can change the labels
-//! does not decode (a series no label depends on is read as missing there, BC-3404), and the seconds off the IDLE
+//! does not decode (a series no label depends on is read as missing there, BC-3404; Explain reads them from the series
+//! that decode and names them, [`InputStream::read_from_what_decodes`], item 571), and the seconds off the IDLE
 //! grid without stored process rows whose stored label, which tells whether the store thinned their rows, does not
 //! decode (item 528); a block of the analysed group whose ticks do not decode has no second to read
 //! ([`UnplacedBlock`]); slow-group samples enter the mapper's slow window in tick order;
@@ -83,6 +84,11 @@ pub struct Stored {
     /// Item 528 (BC-3453): the blocks of the analysed group whose ticks row does not decode, none of whose seconds the
     /// range holds ([`Stored::unplaced_at`]); one per block of the range.
     pub unplaced: Vec<UnplacedBlock>,
+    /// Item 571 (BC-3454): the stored seconds that Explain's recompute read from the series that decode, without those
+    /// of their block of the analysed group whose samples do not decode and can change the labels ([`Cause::Samples`]),
+    /// one entry per run of them with one block, in time order; the relabel leaves such seconds out instead
+    /// ([`Stored::not_read`]). Empty but for [`read`] ([`InputStream::read_from_what_decodes`]).
+    pub read_without: Vec<NotRead>,
 }
 
 /// Why the process rows of a block of the analysed group are unknown (L3, BC-977).
@@ -724,6 +730,29 @@ pub struct InputStream {
     /// one per block start, in the order found, for Explain's notes (528-tests-5: [`read`] read the series a second
     /// time for them): at most one per block the stream reads.
     references_unread: Vec<CorruptBlock>,
+    /// Item 571 (BC-3454): `Some` when the seconds of a block whose samples of a series that can change the labels do
+    /// not decode are read from the series that decode ([`InputStream::read_from_what_decodes`], Explain), with the
+    /// runs of them read so far, in time order, as [`InputStream::not_read`]: at most a few per block the stream
+    /// reads. `None` (the relabel): they are left out.
+    read_without: Option<Vec<NotRead>>,
+}
+
+/// Records the second `t` of the block that starts at `block`, of `cause`, in `runs` (in time order): a second of the
+/// same block and cause as the last run extends it.
+fn add_to_runs(runs: &mut Vec<NotRead>, block: Timestamp, cause: &Cause, t: Timestamp) {
+    match runs.last_mut() {
+        Some(n) if n.block == block && n.cause == *cause => {
+            n.last = t;
+            n.seconds = n.seconds.saturating_add(1);
+        }
+        _ => runs.push(NotRead {
+            block,
+            cause: cause.clone(),
+            first: t,
+            last: t,
+            seconds: 1,
+        }),
+    }
 }
 
 impl InputStream {
@@ -832,9 +861,21 @@ impl InputStream {
                 unplaced: Vec::new(),
                 unplaced_noted: 0,
                 references_unread: Vec::new(),
+                read_without: None,
             },
             facts,
         ))
+    }
+
+    /// Item 571 (BC-3454): reads the seconds of a stored block of the analysed group in which the samples of a series
+    /// that can change the labels do not decode ([`Cause::Samples`]) from the series that decode, where the stream
+    /// leaves them out, and records them ([`Stored::read_without`]). Such a series has no sample over those seconds and
+    /// no value held from before them (`Mapper::drop_held`): nothing is made up for it, and its source is not named
+    /// missing there (`Mapper::note_unread`). For Explain only: the unit is the stored block, a whole UTC day once the
+    /// day is compacted, and one chunk that does not decode left each second of that day without an explanation; the
+    /// relabel keeps leaving them out, so that their labels, given with the series, stay.
+    pub fn read_from_what_decodes(&mut self) {
+        self.read_without = Some(Vec::new());
     }
 
     /// Keeps the ticks of the seconds left out ([`NotRead`]), so that a stored second that was not read can be told
@@ -899,14 +940,16 @@ impl InputStream {
     /// without the rest. These are the seconds of a process block of the analysed group that does not decode, stored
     /// or moved to quarantine (item 513, [`undecodable_blocks`]: their process rows are unknown); those of a stored
     /// block of the analysed group in which the samples of a series whose values can change the labels do not decode
-    /// (item 528, [`InputStream::sample_blocks`]: that series would read as missing); and a second off the IDLE grid
-    /// without stored process rows whose stored `label.state`, or `label.confidence` while its state is IDLE, does not
-    /// decode (item 528: whether its rows were thinned is unknown, [`InputStream::thinned_seconds`]). The replay steps
-    /// over such a second as over a gap, and the stream records it ([`NotRead`]; [`read`] passes them on to Explain).
-    /// Its stored samples that decode still count for the sources Explain names missing (`Mapper::note_flagged`, item
-    /// 116), and those that do not leave their sources unknown there (`Mapper::note_unread`, item 528, BC-3421). A block
-    /// whose undecodable series feed no label is read without them (BC-3404), and one whose ticks row does not decode
-    /// has no second to read ([`UnplacedBlock`], BC-3453); the stream records both for Explain.
+    /// (item 528, [`InputStream::sample_blocks`]: that series would read as missing), unless the stream reads them from
+    /// the series that decode (item 571, [`InputStream::read_from_what_decodes`], Explain); and a second off the IDLE
+    /// grid without stored process rows whose stored `label.state`, or `label.confidence` while its state is IDLE, does
+    /// not decode (item 528: whether its rows were thinned is unknown, [`InputStream::thinned_seconds`]). The replay
+    /// steps over such a second as over a gap, and the stream records it ([`NotRead`]; [`read`] passes them on to
+    /// Explain). Its stored samples that decode still count for the sources Explain names missing
+    /// (`Mapper::note_flagged`, item 116), and those that do not leave their sources unknown there
+    /// (`Mapper::note_unread`, item 528, BC-3421). A block whose undecodable series feed no label is read without them
+    /// (BC-3404), and one whose ticks row does not decode has no second to read ([`UnplacedBlock`], BC-3453); the
+    /// stream records both for Explain.
     pub fn next(&mut self, view: &StoreView, to: Timestamp) -> Result<Vec<SecondInput>, String> {
         let from = self.next;
         if to <= from {
@@ -1012,11 +1055,14 @@ impl InputStream {
                 self.mapper.note_unread(at, &b.series);
             }
             let no_rows = !rows.contains_key(&t);
+            // Item 571: the block's cause, which leaves the second out, or which Explain reads it without.
+            let samples_cause = block.and_then(|b| Some((b.start, b.cause.as_ref()?)));
+            let without = samples_cause.filter(|_| self.read_without.is_some());
             let left_out = procs_unread
                 .iter()
                 .find(|b| b.holds(t))
                 .map(|b| (b.start, &b.cause))
-                .or_else(|| block.and_then(|b| Some((b.start, b.cause.as_ref()?))))
+                .or_else(|| samples_cause.filter(|_| without.is_none()))
                 // Item 528: whether the rows of a second the store may have thinned were thinned.
                 .or_else(|| {
                     (no_rows && off_grid(t))
@@ -1030,6 +1076,13 @@ impl InputStream {
                 self.mapper.note_flagged(at, &samples);
                 self.leave_out(start, cause, at);
                 continue;
+            }
+            if let (Some((start, cause)), Some(b), Some(runs)) =
+                (without, block, self.read_without.as_mut())
+            {
+                // Item 571: the undecodable series get no value here, not even one held from the seconds before.
+                self.mapper.drop_held(&b.series);
+                add_to_runs(runs, start, cause, at);
             }
             let mut input = self.mapper.map_flagged(at, &samples).with(rows.get(&t));
             input.processes_thinned = no_rows && thinned.ticks.contains(&t);
@@ -1135,19 +1188,7 @@ impl InputStream {
         if let Some(ticks) = &mut self.left_out {
             ticks.insert(t.micros());
         }
-        match self.not_read.last_mut() {
-            Some(n) if n.block == block && n.cause == *cause => {
-                n.last = t;
-                n.seconds = n.seconds.saturating_add(1);
-            }
-            _ => self.not_read.push(NotRead {
-                block,
-                cause: cause.clone(),
-                first: t,
-                last: t,
-                seconds: 1,
-            }),
-        }
+        add_to_runs(&mut self.not_read, block, cause, t);
     }
 
     /// The ticks (µs) of `[from, to)` off the IDLE process grid whose stored label is IDLE with a confidence above 0:
@@ -1211,6 +1252,7 @@ impl InputStream {
 pub fn read(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Stored, String> {
     let (mut stream, facts) = InputStream::open(view, from, to, to, References::Read)?;
     stream.keep_left_out();
+    stream.read_from_what_decodes();
     let inputs = stream.next(view, to)?;
     let labelled = stream.labelled(view, from, to)?;
     Ok(Stored {
@@ -1226,6 +1268,7 @@ pub fn read(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Stored, 
         references_unread: stream.references_unread,
         series_unread: stream.series_unread,
         unplaced: stream.unplaced,
+        read_without: stream.read_without.unwrap_or_default(),
     })
 }
 
@@ -1250,6 +1293,19 @@ impl Stored {
     /// whether the store holds the second is unknown, so it is not read, never without stored data.
     pub fn unplaced_at(&self, at: Timestamp) -> Option<&UnplacedBlock> {
         self.unplaced.iter().find(|u| u.holds(at))
+    }
+
+    /// The run of seconds read without the undecodable samples of their block ([`Stored::read_without`], item 571)
+    /// that holds the second `at` read; `None` for a second read whole. Every second of the inputs between the first
+    /// and the last of a run lies in its block, which holds the samples that do not decode, so a second read there was
+    /// read without them.
+    pub fn read_without_at(&self, at: Timestamp) -> Option<&NotRead> {
+        if !self.inputs.iter().any(|i| i.t == at) {
+            return None;
+        }
+        self.read_without
+            .iter()
+            .find(|n| n.first <= at && at <= n.last)
     }
 
     fn engine(&self) -> LabelEngine {

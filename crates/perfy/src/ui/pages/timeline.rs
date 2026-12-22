@@ -174,10 +174,11 @@ pub const NOT_READ_TEXT: &str = "The processes stored for this second cannot be 
 /// tests pin; the service sends the answer as a refused request).
 const NOT_READ_ANSWER: &str = "process rows not read";
 
-/// The sentence of a stored second some of whose other measurements the service could not read (item 528): the stored
-/// block of the samples of a series that can change its label does not decode, and the second's other measurements
-/// decode, which Measurements shows (528-tests-4: the sentence said that its measurements could not be read); or the
-/// ticks of the second's block of the 1 s group do not decode, and the slower groups' measurements decode.
+/// The sentence of a stored second some of whose other measurements the service could not read (item 528): the ticks
+/// of the second's block of the 1 s group do not decode, and the slower groups' measurements decode; or, from a service
+/// before item 571 (which explains such a second without them, [`explained_without_text`]), the stored block of the
+/// samples of a series that can change its label does not decode, and the second's other measurements decode, which
+/// Measurements shows (528-tests-4: the sentence said that its measurements could not be read).
 pub const MEASUREMENTS_NOT_READ_TEXT: &str = "Some of the measurements stored for this second cannot be read (the \
                                               stored data is damaged): this second is explained from its label, \
                                               episode and session.";
@@ -196,6 +197,42 @@ pub const LABELS_NOT_READ_TEXT: &str = "The label stored for this second cannot 
 
 /// The words that start the service's answer for such a second (`perfy-collector`'s `timeline::LABELS_NOT_READ`).
 const LABELS_NOT_READ_ANSWER: &str = "labels not read";
+
+/// The words that start the line of the service's answer for a second it recomputed without the samples of a series
+/// that can change its label, whose stored block does not decode (item 571, BC-3454; `perfy-collector`'s
+/// `timeline::EXPLAINED_WITHOUT`): "explained without <series>[ and N more series]: <why>; ...".
+const EXPLAINED_WITHOUT_ANSWER: &str = "explained without ";
+
+/// The series the answer `r` says its second was recomputed without (item 571), in the window's words: the first one's
+/// display name ("Frame time p50"), and "and 2 more series" for the others; `None` for a second recomputed from all
+/// its stored measurements, and from a service before item 571.
+pub fn explained_without(r: &ExplainReply) -> Option<String> {
+    let line = r
+        .lines
+        .iter()
+        .find_map(|l| l.0.strip_prefix(EXPLAINED_WITHOUT_ANSWER))?;
+    let series = line.split_once(": ").map_or(line, |(s, _)| s);
+    let (first, more) = match series.split_once(" and ") {
+        Some((first, more)) => (first, Some(more)),
+        None => (series, None),
+    };
+    let name = crate::ui::model::metric_label(first.trim(), "");
+    Some(safe(&match more {
+        Some(more) => format!("{name} and {more}"),
+        None => name,
+    }))
+}
+
+/// The Explain panel's note for a second recomputed without the stored measurements `series` (item 571,
+/// [`explained_without`]): what was not read, and that the explanation can differ from the label above it, which the
+/// lanes and the verdict show as stored.
+pub fn explained_without_text(series: &str) -> String {
+    format!(
+        "Some of the measurements stored for this second cannot be read (the stored data is damaged): {series}. \
+         \"{TRACE_FOLD}\" is recomputed without them, so it can differ from the label above, which Perfy gave with \
+         them at the time."
+    )
+}
 
 /// What of a stored second the service could not read ([`ExplainView::NotRead`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3670,7 +3707,18 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes:
             ExplainView::NotRead(_, what) => {
                 widgets::named_value(ui, "Explain status", what.text(), false);
             }
-            ExplainView::Answer(r) => trace_fold(ui, app, &r, (&p, dated), lanes),
+            ExplainView::Answer(r) => {
+                // Item 571: a second recomputed without some of its stored measurements.
+                if let Some(series) = explained_without(&r) {
+                    widgets::named_value(
+                        ui,
+                        "Explain note",
+                        &explained_without_text(&series),
+                        false,
+                    );
+                }
+                trace_fold(ui, app, &r, (&p, dated), lanes)
+            }
         }
     });
 }

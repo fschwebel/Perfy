@@ -89,6 +89,7 @@ fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> 
         references_unread: stream.references_unread,
         series_unread: stream.series_unread,
         unplaced: stream.unplaced,
+        read_without: Vec::new(),
     }
 }
 

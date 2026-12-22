@@ -3193,6 +3193,23 @@ fn a_written_once_series_left_out_of_a_second_is_held_for_its_carry() {
     assert_eq!(clock(&mut m, 2, &[]), None, "written each second: not held");
 }
 
+/// Item 571 (BC-3454): a written-once series whose stored samples of the next second do not decode is not held there
+/// once the recompute drops its hold ([`Mapper::drop_held`]): the value of the second before would be one the store
+/// does not hold for it. The series written each second keep their values.
+#[test]
+fn a_dropped_hold_gives_the_next_second_no_value_of_the_series() {
+    let mut m = Mapper::new(layout(&sdk_keys()));
+    let at = Timestamp::from_secs;
+    m.second(at(1), &sdk_second(true), None);
+    m.drop_held(&[SeriesId(2), SeriesId(3)]);
+    let next = m.second(at(2), &sdk_second(false), None);
+    let sdk = next.cpu.sdk.unwrap_or_default();
+    assert_eq!(
+        (sdk.ppt_w, sdk.ppt_limit_w, sdk.tctl_c, next.cpu.freq_mhz),
+        (None, None, Some(94.0), Some(4000.0))
+    );
+}
+
 /// The tags of each of `seconds`, with the CPU_ALL gate open.
 fn tags_per_second(
     keys: &[SeriesKey],

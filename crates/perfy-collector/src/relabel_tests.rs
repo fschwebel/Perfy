@@ -1678,6 +1678,33 @@ fn an_undecodable_sample_chunk_keeps_the_labels_of_its_block() {
     );
 }
 
+/// Item 571 (BC-3454): Explain reads the seconds of a block with an undecodable sample chunk from the series that
+/// decode, and the relabel keeps leaving them out. F10d across 04:00 after the next day's daily job (one 00:00 block of
+/// each group for the day), in an aged copy, its day's `frame.time.p50` chunk undecodable: relabelled alone, the day
+/// keeps the labels of version 4 of its 2897 s and is recorded as kept.
+#[test]
+fn an_undecodable_sample_chunk_of_a_compacted_day_keeps_the_labels_of_the_day() {
+    let inputs = f10d(ACROSS_04);
+    let dir = TestDir::new("relabel-undecodable-chunk-day");
+    let db = f10d_live(&dir, true);
+    age(&db);
+    let day = at(0);
+    assert_eq!(spoil_chunks(&db, "frame.time.p50", day), 1);
+    let (from, to) = span(&inputs);
+    let aged = labels(&db, from, to);
+    let stats = relabel_one(&db, day);
+    assert_eq!(
+        (
+            stats.kept,
+            stats.relabelled,
+            labels(&db, from, to) == aged,
+            pending_starts(&db)
+        ),
+        (2897, 0, true, Vec::new()),
+        "the day keeps its labels of version 4 and is no longer pending"
+    );
+}
+
 /// 240 s of the timeline tests' scenario (idle, an all-core compile from 60 s, idle from 180 s) with `% DPC Time` at
 /// 20 % and `% Interrupt Time` at 1 %, which only Explain's error lines read (`Layout::feeds_labels`).
 pub(crate) fn compile_with_dpc() -> Vec<SecondInput> {

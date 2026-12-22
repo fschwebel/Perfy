@@ -402,72 +402,80 @@ fn explain_rebuilds_a_reference_whose_stored_block_does_not_decode() {
     );
 }
 
-/// Item 528 (BC-977): F10d across 04:00 with the stored `frame.time.p50` chunk of the 00:00 block undecodable. A second
-/// of that block was not read: Explain says its measurements were not read and names the series and the block, instead
-/// of explaining the second without the series (before the fix). The explanation of a second after the block names the
-/// seconds of its warm-up that were not read and is recomputed from the others.
+/// The start of the line of Explain's answer for a second of F10d's 00:00 block recomputed without its undecodable
+/// `frame.time.p50` chunk ([`EXPLAINED_WITHOUT`], item 571).
+const WITHOUT_P50: &str = "explained without frame.time.p50: the samples of frame.time.p50 in the block of \
+                           2026-10-04T00:00:00Z do not decode (";
+
+/// Item 571 (BC-3454): F10d across 04:00 with the stored `frame.time.p50` chunk of the 00:00 block undecodable. A
+/// second of that block is explained from the series that decode, with a line naming the series it was explained
+/// without and saying that the explanation can differ from the stored label (item 528 answered "measurements not read"
+/// there). A
+/// second after the block names the seconds of its warm-up read without the series, and has no such line: the note
+/// is for a second of the chunk's span only.
 #[test]
-fn explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read() {
+fn explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode() {
     use crate::relabel::tests::{f10d_live, spoil_chunks};
     let dir = perfy_testkit::TestDir::new("timeline-explain-chunk-undecodable");
     let db = f10d_live(&dir, false);
     assert_eq!(spoil_chunks(&db, "frame.time.p50", at(0)), 1);
     let view = StoreView::open(&db).expect("view");
     let cfg = perfy_analyze::ClassifierConfig::default();
-    let inside = render_explain(&view, at(4 * 3600 - 100), &cfg).map_err(|e| {
-        e.starts_with(
-            "measurements not read at 2026-10-04T03:58:20Z: the samples of frame.time.p50 in the block of \
-             2026-10-04T00:00:00Z do not decode (",
-        )
-    });
+    let inside = render_explain(&view, at(4 * 3600 - 100), &cfg).expect("explained");
     let after = render_explain(&view, at(4 * 3600 + 10), &cfg).expect("explained");
-    let note = after.lines().nth(1).map(|l| {
+    let noted = |text: &str| text.lines().any(|l| l.starts_with(WITHOUT_P50));
+    let warm_up = after.lines().nth(1).map(|l| {
         l.starts_with(
-            "not read: 290 s from 2026-10-04T03:55:10Z to 2026-10-04T03:59:59Z, which the recompute skips as a gap: \
-             the samples of frame.time.p50 in the block of 2026-10-04T00:00:00Z do not decode (",
+            "read without: 290 s from 2026-10-04T03:55:10Z to 2026-10-04T03:59:59Z, which the recompute reads from the \
+             series that decode: the samples of frame.time.p50 in the block of 2026-10-04T00:00:00Z do not decode (",
         )
     });
     assert_eq!(
-        (inside.map(|_| "an explanation"), note),
-        (Err(true), Some(true)),
-        "{after}"
+        (
+            noted(&inside),
+            inside.contains("\nstate "),
+            noted(&after),
+            warm_up
+        ),
+        (true, true, false, Some(true)),
+        "{inside}\n{after}"
     );
 }
 
-/// Item 528 (528-robustness-1, BC-977): the seconds a sample chunk that does not decode leaves out are those of its
-/// stored block, the whole UTC day once the daily job has compacted the day (analytics.md §11.3, open decision). F10d
-/// across 04:00 after the next day's daily job, which makes one 00:00 block of each group's day, with that block's
-/// `frame.time.p50` chunk undecodable: Explain answers "measurements not read" for 03:50 and for 04:10, which the 4 h
-/// layout explains ([`explain_names_the_seconds_of_an_undecodable_sample_chunk_as_not_read`]).
+/// Item 571 (BC-3454, 528-robustness-1): the seconds a sample chunk that does not decode leaves out of the relabel are
+/// those of its stored block, the whole UTC day once the daily job has compacted the day. F10d across 04:00 after the
+/// next day's daily job, which makes one 00:00 block of each group's day, with that block's `frame.time.p50` chunk
+/// undecodable: Explain of 03:50 and of 04:10 each give the trace of the second and the line that names the series it
+/// was explained without; item 528 answered "measurements not read" for every second of the day (86 400 s for a full
+/// day).
 #[test]
-fn a_sample_chunk_of_a_compacted_day_that_does_not_decode_leaves_out_its_whole_day() {
+fn a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_series_that_decode()
+{
     use crate::relabel::tests::{f10d_live, spoil_chunks};
     let dir = perfy_testkit::TestDir::new("timeline-explain-chunk-undecodable-day");
     let db = f10d_live(&dir, true);
     assert_eq!(spoil_chunks(&db, "frame.time.p50", at(0)), 1);
     let view = StoreView::open(&db).expect("view");
     let cfg = perfy_analyze::ClassifierConfig::default();
-    let not_read = |s: i64, utc: &str| {
-        render_explain(&view, at(s), &cfg).map_err(|e| {
-            e.starts_with(&format!(
-                "measurements not read at {utc}: the samples of frame.time.p50 in the block of 2026-10-04T00:00:00Z do \
-                 not decode ("
-            ))
+    let explained = |s: i64| {
+        render_explain(&view, at(s), &cfg).map(|text| {
+            (
+                text.lines().any(|l| l.starts_with(WITHOUT_P50)),
+                text.contains("\nstate ") && text.contains("\nstored record: "),
+            )
         })
     };
     assert_eq!(
-        (
-            not_read(4 * 3600 - 600, "2026-10-04T03:50:00Z").map(|_| "an explanation"),
-            not_read(4 * 3600 + 600, "2026-10-04T04:10:00Z").map(|_| "an explanation")
-        ),
-        (Err(true), Err(true))
+        (explained(4 * 3600 - 600), explained(4 * 3600 + 600)),
+        (Ok((true, true)), Ok((true, true)))
     );
 }
 
-/// Item 528 (BC-977, BC-3421): the seconds whose samples of a series do not decode are not mapped, yet their other
-/// readings are stored. As in [`explain_counts_the_readings_of_the_seconds_it_did_not_read`], the IntelMSR reads gave
-/// values up to 200 s before the 00:00 block's end and errors after, here with the block's `cpu.busy` chunks
-/// undecodable: Explain counts the values of the seconds it did not read, so the source is not named.
+/// Item 528 (BC-977, BC-3421): the seconds whose samples of a series do not decode keep their other readings. As in
+/// [`explain_counts_the_readings_of_the_seconds_it_did_not_read`], the IntelMSR reads gave values up to 200 s before
+/// the 00:00 block's end and errors after, here with the block's `cpu.busy` chunks undecodable: Explain counts the
+/// values of the seconds it read without them (item 571; item 528 left them out and counted them as well), so the
+/// source is not named.
 #[test]
 fn explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read() {
     use crate::relabel::tests::spoil_chunks;
@@ -483,7 +491,7 @@ fn explain_counts_the_readings_of_the_seconds_whose_samples_it_did_not_read() {
     )
     .expect("explain");
     assert!(
-        text.contains("\nnot read: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
+        text.contains("\nread without: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
         "{text}"
     );
 }
@@ -614,7 +622,7 @@ fn explain_names_the_seconds_of_a_block_whose_ticks_do_not_decode_as_not_read() 
         .map(|l| {
             l.ends_with(
                 " (differs: the stored record had more history; the online classifier started earlier, and it read \
-                 the stored seconds that the recompute could not read, named above)",
+                 the stored data that the recompute could not read, named above)",
             )
         });
     assert_eq!(
@@ -694,7 +702,7 @@ fn explain_names_no_source_whose_readings_it_could_not_read() {
     )
     .expect("explain");
     assert!(
-        text.contains("\nnot read: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
+        text.contains("\nread without: 250 s from ") && missing_in(&text) == [NO_AGENT, NO_ADLX],
         "{text}"
     );
 }

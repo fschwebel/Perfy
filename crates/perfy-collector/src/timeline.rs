@@ -721,9 +721,10 @@ pub fn render_explain(
     let to = Timestamp::from_micros(at.micros().saturating_add(after.saturating_mul(1_000_000)));
     let data = recompute::read(view, from, to)?.with_config(cfg.clone());
     let Some(explanation) = data.explain(at) else {
-        // L3 (BC-977, items 513 and 528): the second's input could not be read (its process block, a block of its
-        // samples or the label that tells whether its process rows were thinned does not decode). Its data is stored:
-        // "no stored data", which the window shows as raw data expired, would be wrong. A second that is not stored
+        // L3 (BC-977, items 513 and 528): the second's input could not be read (its process block or the label that
+        // tells whether its process rows were thinned does not decode; since item 571 Explain reads a second of a
+        // block of its samples that does not decode from the series that decode). Its data is stored: "no stored
+        // data", which the window shows as raw data expired, would be wrong. A second that is not stored
         // stays "no stored data", also between two seconds that were not read. Each cause has its own words, which the
         // window says in its own sentence (BC-132: the thinning label's answer read as the process block's).
         if let Some(n) = data.not_read_at(at) {
@@ -764,6 +765,26 @@ pub fn render_explain(
             n.seconds,
             format::utc(n.first),
             format::utc(n.last),
+            not_read_cause(n)
+        ));
+    }
+    // Item 571 (BC-3454): the seconds read without the undecodable samples of their block (the relabel leaves them
+    // out).
+    for n in &data.read_without {
+        out.push_str(&format!(
+            "read without: {} s from {} to {}, which the recompute reads from the series that decode: {}\n",
+            n.seconds,
+            format::utc(n.first),
+            format::utc(n.last),
+            not_read_cause(n)
+        ));
+    }
+    // Item 571: the second itself, which the window says in a note beside the trace.
+    if let Some(n) = data.read_without_at(at) {
+        out.push_str(&format!(
+            "{EXPLAINED_WITHOUT} {}: {}; this second is recomputed from the series that decode, so the explanation \
+             can differ from the label stored for it, which the online classifier gave with them\n",
+            unread_series(&n.cause),
             not_read_cause(n)
         ));
     }
@@ -852,9 +873,10 @@ pub fn render_explain(
     }
     out.push_str(&explanation.render());
     // Item 528 (BC-3421): the stored seconds of the range the recompute could not read, which the online classifier
-    // read, are a cause of a difference too.
-    let unread =
-        !data.not_read.is_empty() || data.unplaced.iter().any(|u| u.start < to && u.end > from);
+    // read, are a cause of a difference too, and so are the samples it read them without (item 571).
+    let unread = !data.not_read.is_empty()
+        || !data.read_without.is_empty()
+        || data.unplaced.iter().any(|u| u.start < to && u.end > from);
     out.push_str(&stored_record_line(
         view,
         &explanation,
@@ -874,13 +896,38 @@ pub fn render_explain(
 /// it in its own sentence.
 pub const NOT_READ: &str = "process rows not read";
 
-/// The start of Explain's error for a stored second whose samples of a series that can change its label could not be
-/// read, or for a time of a block whose ticks do not decode (item 528), sent and matched as [`NOT_READ`].
+/// The start of Explain's error for a time of a block of the analysed group whose ticks do not decode (item 528), sent
+/// and matched as [`NOT_READ`]. A stored second whose samples of a series that can change its label do not decode got
+/// it too, until item 571 explained such a second from the series that decode ([`EXPLAINED_WITHOUT`]); the window
+/// still matches it from an older service.
 pub const MEASUREMENTS_NOT_READ: &str = "measurements not read";
 
 /// The start of Explain's error for a stored second without stored process rows whose stored label, which tells
 /// whether the store thinned them, could not be read (item 528), sent and matched as [`NOT_READ`].
 pub const LABELS_NOT_READ: &str = "labels not read";
+
+/// The start of the line of Explain's answer for a second recomputed without the samples of a series that can change
+/// its label, whose stored block does not decode (item 571, BC-3454): "explained without <series>[ and N more series]:
+/// <why>; ...". The window matches these words and says it in a note of its own beside the trace, naming the series
+/// between them and the first ": ".
+pub const EXPLAINED_WITHOUT: &str = "explained without";
+
+/// The series a [`recompute::Cause::Samples`] names, as the line [`EXPLAINED_WITHOUT`] starts with them: the first
+/// one's metric, and the count of the others.
+fn unread_series(cause: &recompute::Cause) -> String {
+    match cause {
+        recompute::Cause::Samples {
+            metric, more: 0, ..
+        } => metric.clone(),
+        recompute::Cause::Samples { metric, more, .. } => {
+            format!("{metric} and {more} more series")
+        }
+        // Only samples are read without; another cause names no series.
+        recompute::Cause::Processes(_) | recompute::Cause::Thinning { .. } => {
+            "some stored data".to_owned()
+        }
+    }
+}
 
 /// Why the seconds of the block `u` were not read (item 528, BC-3453).
 fn unplaced_cause(u: &recompute::UnplacedBlock) -> String {
@@ -1029,7 +1076,7 @@ pub(crate) fn difference_cause(
                 .join(", ")
         ),
         _ if unread => " (differs: the stored record had more history; the online classifier started earlier, and it \
-                         read the stored seconds that the recompute could not read, named above)"
+                         read the stored data that the recompute could not read, named above)"
             .to_owned(),
         _ => {
             " (differs: the stored record had more history; the online classifier started earlier)"

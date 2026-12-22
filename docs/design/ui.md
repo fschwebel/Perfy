@@ -1456,13 +1456,20 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     low").
   - "Explain status" while the answer is pending, failed or expired, or when the service could not read the second's
     stored process list (item 513: "The processes stored for this second cannot be read (the stored data is
-    damaged): this second is explained from its label, episode and session."), some of its other measurements (item
-    528: "Some of the measurements stored for this second cannot be read (the stored data is damaged): this second is
-    explained from its label, episode and session."; the others decode, and Measurements shows them), or the label
+    damaged): this second is explained from its label, episode and session."), some of its other measurements when
+    the ticks of its 1 s block do not decode, or from a service before item 571 (item 528: "Some of the measurements
+    stored for this second cannot be read (the stored data is damaged): this second is explained from its label,
+    episode and session."; the others decode, and Measurements shows them), or the label
     that tells whether its process list was thinned away, when none is stored (item 528: "The label stored for this
     second cannot be read (the stored data is damaged), so Perfy cannot tell whether its processes were recorded:
     this second is explained from its episode and session."; the Timeline leaves an unreadable label out of its runs,
-    item 514), and the fold "How Perfy decided" (its
+    item 514). "Explain note" for a second the service explained without the samples of some series, whose stored
+    block does not decode (item 571, BC-3454; the answer's line "explained without <series>..."): "Some of the
+    measurements stored for this second cannot be read (the stored data is damaged): Frame time p50 and 2 more series.
+    "How Perfy decided" is recomputed without them, so it can differ from the label above, which Perfy gave with them
+    at the time." (the first series by its Measurements name, `timeline::explained_without`), then the fold as for any
+    second (tests `a_second_explained_without_some_measurements_shows_the_trace_and_a_note_in_both_themes`,
+    `a_second_explained_from_all_its_measurements_has_no_note`). Then the fold "How Perfy decided" (its
     line count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: up to 5 min
     00 s of stored data before this second": the trace's first line counts the seconds read), then the classifier's
     trace in local time (beside the lanes it scrolls in the

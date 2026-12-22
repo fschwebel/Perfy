@@ -1777,6 +1777,16 @@ impl Mapper {
         }
     }
 
+    /// Ends the hold of the written-once values of `series` (item 309, [`WRITTEN_ONCE`]) without mapping a second
+    /// (item 571, BC-3454): Explain's recompute maps a second whose stored samples of `series` do not decode from the
+    /// series that decode, and a value held from a second before it would be a value the store does not hold for that
+    /// second. Nothing else of the mapper changes.
+    pub fn drop_held(&mut self, series: &[SeriesId]) {
+        for id in series {
+            self.carried.remove(id);
+        }
+    }
+
     /// One second: the samples of the 1 s group at `t` (stored values) and the stored process data of `t`
     /// (`None` when the store keeps none for this second).
     pub fn second(
