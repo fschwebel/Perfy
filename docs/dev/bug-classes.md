@@ -12076,7 +12076,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     load, "a frame: Timeout" after 20 s each: in the second gate runs of items 522 (216e8ffd; 12 test threads, at
     position 5245 of 8472, raised inside the test's `Harness::frame` helper, so the message does not say which of the
     test's two `h.frame()` calls timed out) and 517 (be61161e), and in the first of item 546 (acc7b54e); each passed
-    alone (0.02 s) and in the next gate run. Open (next step 545): a stress run under load.
+    alone (0.02 s) and in the next gate run. Item 545 (794f3db0) reproduced it under load, 39 of 480 runs with eight
+    stress runs at once beside the perfy suite, and fixed the test: its wait was on another lane's call (BC-3462); none
+    of 2,880 runs failed after.
+  - item 545 (794f3db0), 2026-12-21: the runtime fault tests' `published_status` returned after 2 s even while the
+    status was still Ok; its bound is now `WAIT` (20 s), like the harness's other waits (never seen failing).
 
 ### BC-2908 A staged step that moves aside a folder an installed component owns
 
@@ -20189,8 +20193,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     series; from 300 s after the last game, Explain named it on every second while the capture ran without a target,
     against the documented rule (fixed: `InputStream::open` notes the series stored outside its range,
     `Layout::note_stored_outside`).
-  - Open (next step 547; the same review): `Layout::new` marks AMD's GPU library present by field whatever the
-    provider, so the NVML series of an NVIDIA GPU hide an AMD GPU's library without series (shown by a scratch test).
+  - item 547 (35a67270), 2026-12-21: `Layout::new` marked AMD's GPU library present by field whatever the provider, so
+    the NVML series of an NVIDIA GPU hid an AMD GPU's library without series, and an AMD GPU whose ADLX declared none of
+    those fields had it listed while it read (fixed: each source counts present from its own series, BC-3465;
+    `Layout::has` is gone).
+  - Open (next step 567; found by item 547's class search): a source's series count present for the
+    whole recomputed range when their stored span meets it, [t - 300 s, t + 80 s), even with no sample up to the
+    explained second: ADLX refused for hours and then allowed again, or the agent signed out and back in, leaves the
+    seconds of the gap without the source's line once the source is back.
   - Checked and left:
     - D14's power limits: `advice_cpu::power_limits`; `PowerLimitSummary::has_data` needs a value.
     - The SoC voltage fold: `advice_cmd::soc_voltage` folds usable values.
@@ -21162,3 +21172,110 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     readings written once (`CARRY_US`); a slower group's use window (the SATA tests, exact second ranges); the
     compressed-memory growth (an adjacent second / a gap).
   - Not searched: windows outside the mapper's missing-source list (tag rules, advice).
+
+### BC-3462 A runtime test that takes another thread's progress for a lane's or the supervisor's
+
+- **Class**: a `perfy-collect` runtime test on a manual clock waits for one thread (another lane's provider call that
+  signals its start, the supervisor's count of held frames, the call that follows a report on the same lane), then sends
+  a lifecycle event or moves the clock. It acts as if a lane had reached a point of its tick or the supervisor had taken
+  a report. The lanes and the supervisor run on threads of their own. Under load, a lane reads the event before it
+  samples (it skips the tick) or together with the next event at a later wake, and a report sent before the step reaches
+  the supervisor after it. The frame the test expects is then not flushed, comes for another tick, or closes without a
+  member.
+- **Seen in**: item 545, 2026-12-21: `perfy-collect`
+  `runtime::tests::a_suspend_flushes_the_pending_frames_and_the_sink_and_no_tick_runs_until_resume` sent the Suspend
+  once b's slow lane was in its call, while the fast lane could still be before or in its tick of 1 s. It failed with "a
+  frame: Timeout" after 20.0 s at the first frame read after the Suspend (BC-2910's open instance: 2026-11-05, item
+  332's run and item 530's first gate on 2026-12-21). Reproduced under load: 39 of 480 runs, and 24 of 240 with
+  backtraces, all at that read.
+- **Search**: in `crates/perfy-collect/src/runtime*.rs`, each `send_and_wait`, `send` or `broadcast` of a lifecycle
+  event and each `advance_micros` or `step_utc_micros`, with the wait before it. Does the outcome depend on where a lane
+  is in its tick, or on the supervisor having taken a report? Is the wait on that lane (`wait_for_idle` counting it) or
+  on that report (`wait_reported`), and not on another lane's call (`entered`, `wait_hanging`) or on a count the
+  supervisor raises by the clock (`held_frames`, a log line)? Siblings: BC-1003, BC-2506.
+- **Prevention**: before such a step, wait until every lane it depends on waits for its next tick
+  (`ManualTicker::wait_for_idle`; the Suspend and the Hold take the queued reports before they flush), or until the
+  supervisor has published the report's tick (`wait_reported`).
+- **Regression test**: the three tests below. Side-by-side runs in one test binary under load (8 stress runs of 60
+  iterations at once, beside the `perfy` suite looping on 32 test threads): suspend test 54 of 480 failed before and 0
+  of 480 after (0 of 2,880 more runs); hold test 1 of 480 before, 0 of 480 after.
+- **Instances**:
+  - item 545 (794f3db0), 2026-12-21: the suspend test (fixed: waits for the fast lane before the Suspend).
+  - item 545 (794f3db0), 2026-12-21: `hold::a_hold_during_a_tick_stops_the_rest_of_the_tick` sent the Release once tick
+    1's frame was closed by the clock, before the lane had woken for tick 2, which then read the Hold and the Release
+    together and sampled tick 2 (2 of 240 runs of the runtime tests under load). Fixed: waits for the lane before the
+    Release.
+  - item 545 (794f3db0), 2026-12-21: `a_second_hang_waits_twice_as_long_before_the_next_restart`, found by reading, not
+    seen in 960 runs. A's report of 5 s can be taken after a pass that read the clock moved past the hang limit; i is
+    judged hung first, so the frame closes without its STALE sample. Fixed: `wait_reported` before the step.
+  - Checked and left: the hang tests whose frame is the same in either order; the tests whose calls share one lane; the
+    tests that read a frame before the event.
+  - Open (next step 568), in perfy-collector:
+    `service::tests::scm_controls_drive_the_host_like_its_standard_input_commands` asserts that the provider saw the
+    Suspend when the SCM handler returned. The lane delivers it at its own wake, and the acknowledgement does not wait
+    for that delivery (0 of 480 runs under the same load; not changed).
+
+### BC-3463 A test that reads its baseline after the step that makes what it waits for
+
+- **Class**: a test reads a count (frames taken, lines, calls) after the step that starts the work it waits for, then
+  waits for the count to pass that baseline. When the work ends before the read (a loaded PC delays the test's thread,
+  not the worker's), the baseline already holds the item, and the wait ends at its limit.
+- **Seen in**: item 545's hunt, 2026-12-21: `perfy-collect` `runtime::tests::faults::stalled_sink`, the helper of
+  `a_sink_that_takes_no_frame_stops_the_sampling_at_the_queue_bound` and
+  `after_a_stalled_sink_the_sampling_goes_on_and_the_missed_ticks_are_counted`. It moved the clock to the tick after the
+  stall, read the number of frames taken and waited for one more; the frame of that tick was already counted ("[1, 2, 3,
+  4, 5, 6, 7, 31, 32]" after 20 s). Under load: 3 of 480 runs in the runtime test set, 5 of 960 alone.
+- **Search**: a count read into a baseline (`rg -n "let (after|before|seen|count|n)\w* = .*(len\(\)|count\(\)|load\()"
+  crates --glob "*test*"`) followed by a wait for more than it (`after + 1`, `> before`): is the baseline read before
+  the step that starts the work?
+- **Prevention**: wait for the item by what names it (the frame's tick, the line's text, an absolute count), or read the
+  baseline before the step.
+- **Regression test**: the two stall tests. Side by side in one binary under load, as for BC-3462: the former helper
+  failed 5 of 480 runs, the fixed tests 0 of 480 each.
+- **Instances**:
+  - item 545 (794f3db0), 2026-12-21: `stalled_sink` (fixed: waits for the frame of tick 32). Searched: the counted waits
+    of the perfy-collect runtime tests and the counted `while` waits of all crates' tests; all wait for absolute counts.
+
+### BC-3465 A source's presence read from a metric that other sources also write
+
+- **Class**: whether a source is present or missing is decided from the series of a metric or field, whatever source
+  wrote them, instead of from that source's own series. Another source that writes the same metric then counts the
+  source present while it has no series, so its absence is not named. And the source's own series of other metrics count
+  for nothing, so it is named while it reads.
+- **Seen in**: integration review of item 116's late part (116adlx-2, 116adlx-7), 2026-12-21.
+  `perfy_analyze::mapper::Layout::new` counted AMD's GPU library present from the hotspot temperature, board power and
+  VRAM use (`has.insert("adlx")`), and its ADL from the memory controller load (`has.insert("adl")`), whatever their
+  provider.
+  - NVML writes board power, VRAM use and memory controller load for NVIDIA GPUs. So on a PC with an AMD GPU beside an
+    NVIDIA GPU, Explain never named AMD's GPU library.
+  - An AMD GPU whose ADLX declared none of the four metrics was named "no reading of it is stored for this range" while
+    ADLX read.
+- **Search**:
+  - `rg -n "has\.(contains|insert)|sources\.contains|stored_outside" crates/perfy-analyze/src --glob '!*tests*'`: each
+    presence decision must read `Layout::sources`, which `source_of(key.source, field)` fills.
+  - Decisions keyed on metric names outside tests: `rg -n 'metric (==|!=) "|\.metric\.as_str\(\) (==|!=)
+    "|starts_with\("(frame|session|gpu|cpu)\.' crates --glob '!*tests*' --glob '!**/tests/**'`. For each hit, check
+    whether it states that a source is present, missing or running; if it does, check that it filters by the series'
+    source first.
+- **Prevention**: a source counts present from its own series only: `Layout::sources`, plus `Layout::stored_outside` for
+  PresentMon's series stored outside the range. `Layout` keeps no presence set by field. Two guard tests run every
+  source the list names without series against every metric of `READS` it writes, once from the source itself and once
+  from every other source in the catalogue.
+- **Regression test**: default tier. perfy-analyze
+  `mapper::tests::amd_gpu_library_without_series_is_named_beside_nvidia_gpu_series`,
+  `amd_gpu_library_reading_other_metrics_is_not_named`,
+  `a_source_listed_without_series_is_present_from_any_series_of_its_own`,
+  `no_series_of_another_source_counts_a_source_present`. All four fail on the base. Mutants (each restored after) that
+  read ADLX's presence from NVML's series, drop ADL from the condition, or never list the library are killed.
+- **Instances**:
+  - item 547 (35a67270), 2026-12-21: `Layout::new`'s inserts for AMD's GPU library and its ADL (fixed: `Source::Adlx`,
+    `Source::Adl` in `Layout::sources`).
+  - The same function's inserts for the agent (session fields) and PresentMon (frame fields), and
+    `note_stored_outside`'s frame check, gave the same result as a source check (only the agent writes `session.*`, only
+    PresentMon writes `frame.*`). They were replaced by source too, so `Layout::has` is gone.
+  - Checked and left:
+    - The window's presence checks (`ui::support` `need`, `has` and `probe`; `ui::off::lost`) filter by source first.
+    - `workload_cmd::gpu_power_limit_read` and `cpu_temperature_read` read by metric on purpose: they ask whether a
+      value was read for a GPU or the CPU, whatever its source, not whether a source is present.
+    - The mapper's NVMe disk set is keyed by source. Its Wi-Fi interface set is keyed by metric, which is a fact about
+      the device, not a source's presence.
