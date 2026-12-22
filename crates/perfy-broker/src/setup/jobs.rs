@@ -2337,8 +2337,9 @@ mod tests {
         broker_off_rollback(&c, "").unwrap();
         assert_eq!(pawnio_of(&c), Some(vec![PAWNIO.to_owned()]));
         assert_eq!(rmsdk_of(&c), Some(vec![SDK.to_owned()]));
-        assert!(
-            broker_on(&c, &format!("v=1;rmsdk={SDK}")).is_err(),
+        assert_eq!(
+            broker_on(&c, &format!("v=1;rmsdk={SDK}")),
+            Err("CustomActionData lacks pawnio".to_owned()),
             "the setter always passes the pawnio key"
         );
     }
@@ -2443,9 +2444,14 @@ mod tests {
         let log = |_: &str| {};
         let c = installed_ctx(&s, &sys, &names, &log);
         assert!(broker_on(&c, &broker_data(r"C:\Users\Public\bin")).is_err());
-        assert!(broker_on(&c, "").is_err(), "the setter's key is required");
-        assert!(
-            broker_on(&c, &format!("v=1;rmsdk={SDK};pawnio=;reader={READER}")).is_err(),
+        assert_eq!(
+            broker_on(&c, "v=1;pawnio="),
+            Err("CustomActionData lacks rmsdk".to_owned()),
+            "the setter's key is required"
+        );
+        assert_eq!(
+            broker_on(&c, &format!("v=1;rmsdk={SDK};pawnio=;reader={READER}")),
+            Err("CustomActionData key \"reader\" is not expected".to_owned()),
             "no other key"
         );
         type Edit = fn(&mut ServiceSettings);
