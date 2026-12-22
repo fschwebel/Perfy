@@ -791,3 +791,33 @@ fn readings_that_could_not_be_read_keep_what_the_readings_read_show() {
     });
     assert_eq!(run(&ssd(), &t).state, State::Ok);
 }
+
+/// Item 558 (BC-3443): a read of the drives' fill levels and long writes that failed whole (or failed for this drive)
+/// passes the drive without days; D11 says that the readings could not be read because the read failed, never that no
+/// fill level is stored. Before, such a drive read as one with no fill level stored.
+#[test]
+fn a_read_error_of_the_fill_levels_is_no_fill_level_that_is_not_stored() {
+    use crate::advice::inputs::NotRead;
+    let stored = run(&ssd(), &telemetry(Vec::new()));
+    assert!(
+        stored
+            .summary
+            .starts_with("No fill level of the SSDs is stored"),
+        "{}",
+        stored.summary
+    );
+    let expected = "Some of the fill level or write readings of the Fixture QLC SSD 2TB drive (D:) could not be read \
+                    (the read of the stored data failed): the slowdown of a nearly full SSD cannot be judged yet.";
+    for entry in [
+        NotRead::read_error("disk.fill", "", "read: disk I/O error"),
+        NotRead::read_error("disk.write.bytes", MODEL, "read: disk I/O error"),
+    ] {
+        let mut t = telemetry(Vec::new());
+        t.not_read.push(entry.clone());
+        let item = run(&ssd(), &t);
+        assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+        assert_eq!(item.summary, expected);
+        assert_eq!(item.missing, [entry.missing()]);
+        assert_plain(&item);
+    }
+}

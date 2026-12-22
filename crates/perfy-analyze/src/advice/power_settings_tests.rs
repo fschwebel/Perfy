@@ -321,3 +321,56 @@ fn a_newest_reading_that_could_not_be_read_is_never_one_not_recorded() {
     );
     plain(&item);
 }
+
+/// Item 558 (BC-3443): a read of the power state that failed whole passes no reading; D18 says that the readings could
+/// not be read, never that they are not recorded or that there is no recent reading, in each of its paths.
+#[test]
+fn a_read_error_of_the_power_state_is_no_reading_that_is_not_recorded() {
+    let failed = |t: Telemetry| Telemetry {
+        not_read: vec![crate::advice::inputs::NotRead::read_error(
+            POWER_READ,
+            "",
+            "read: disk I/O error",
+        )],
+        ..t
+    };
+    // Nothing read, the plan not recorded.
+    let item = eval(&snap(&[]), &failed(Telemetry::default()));
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.summary,
+        "The power plan is not recorded, and the newest readings of the power mode and Energy saver could not be read, \
+         so the power settings are not checked."
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m == "telemetry power.state: could not be read (read: disk I/O error)"),
+        "{:?}",
+        item.missing
+    );
+    plain(&item);
+    // The plan read, no power reading.
+    let item = eval(&desktop("Balanced"), &failed(Telemetry::default()));
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary.ends_with(
+            "The newest readings of the power mode and Energy saver could not be read, so they are not checked."
+        ) && !item.summary.contains("no recent reading"),
+        "{}",
+        item.summary
+    );
+    plain(&item);
+    // A laptop whose power source could not be read.
+    let laptop = snap(&[("power.plan", "Power saver"), ("system.chassis", "laptop")]);
+    let item = eval(&laptop, &failed(power(1.0, 0.0, None)));
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(
+        item.summary
+            .contains("is not known (the newest reading of the power source could not be read)")
+            && !item.summary.contains("not recorded"),
+        "{}",
+        item.summary
+    );
+    plain(&item);
+}

@@ -499,3 +499,36 @@ fn a_free_space_reading_that_could_not_be_read_is_never_one_not_recorded() {
         ]
     );
 }
+
+/// Item 558 (BC-3443): a read of the disks' free space that failed whole passes no disk; D17 says that the reading
+/// could not be read because the read failed, never that the free space was not recorded in the last 24 hours.
+#[test]
+fn a_read_error_of_the_free_space_is_no_reading_that_is_not_recorded() {
+    let failed =
+        crate::advice::inputs::NotRead::read_error("disk.free", "", "read: disk I/O error");
+    let mut t = Telemetry::default();
+    t.not_read.push(failed.clone());
+    let item = eval(&inventory("C:"), &t);
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.summary,
+        "The newest reading of the free space on the disk that holds Windows could not be read (the read of the \
+         stored data failed), so whether updates have room is not known."
+    );
+    assert_eq!(item.missing, [failed.missing()]);
+    plain(&item);
+    // With the fill level read, the information names the free space reading as not read.
+    let mut t = telemetry(Some(0.87));
+    t.not_read.push(failed);
+    let item = eval(&inventory("C:"), &t);
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.summary.ends_with(
+            "Perfy could not read the newest reading of the drive's free space (the read of the stored data failed), \
+             so it cannot tell whether that much is free."
+        ),
+        "{}",
+        item.summary
+    );
+    plain(&item);
+}

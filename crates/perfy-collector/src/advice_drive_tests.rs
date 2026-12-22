@@ -613,6 +613,27 @@ fn a_store_error_on_one_drive_leaves_the_other_drives_their_days() {
         "{:?}",
         read.errors
     );
+    // Item 558 (BC-3443): the drive's fill level and write readings are named as readings that could not be read, for
+    // the rules, never left as a drive with no fill level stored.
+    let entries: Vec<(&str, &str, u64)> = read
+        .error_entries
+        .iter()
+        .map(|n| (n.metric.as_str(), n.entity.as_str(), n.seconds))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("disk.fill", "Fixture QLC SSD 1TB", 0),
+            ("disk.write.bytes", "Fixture QLC SSD 1TB", 0)
+        ]
+    );
+    assert!(
+        read.error_entries
+            .iter()
+            .all(|n| n.cause.starts_with("disk.fill: ") && n.is_read_error()),
+        "{:?}",
+        read.error_entries
+    );
 }
 
 /// FILL-HARDEN (I2): the history of at most [`DRIVES_MAX`] drives is read, in (model, entity) order; the others are

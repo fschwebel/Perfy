@@ -773,6 +773,41 @@ pub struct NotRead {
 }
 
 impl NotRead {
+    /// Item 558 (BC-3443): the entry of an optional read that failed whole (`cause` is the read's error): `metric` is
+    /// not known for any entity, never absent from the store. `entity` is empty for a read that names none, or a
+    /// disk's model for a read that failed for that drive only.
+    pub fn read_error(metric: &str, entity: &str, cause: &str) -> NotRead {
+        NotRead {
+            metric: metric.to_owned(),
+            entity: entity.to_owned(),
+            seconds: 0,
+            cause: cause.to_owned(),
+            oldest: false,
+        }
+    }
+
+    /// Whether the read failed whole ([`NotRead::read_error`], 0 seconds) rather than lost the blocks of a stored
+    /// series that do not decode: a text says "the read failed", not "the stored data is damaged".
+    pub fn is_read_error(&self) -> bool {
+        self.seconds == 0 && !self.oldest
+    }
+
+    /// The reason a text gives in brackets for the readings not read: the failed read, or the stored data that does not
+    /// decode.
+    pub fn why_unread(&self) -> &'static str {
+        if self.is_read_error() {
+            "the read of the stored data failed"
+        } else {
+            "the stored data is damaged"
+        }
+    }
+
+    /// Whether the entry holds for every entity of its metric: a read that failed whole for a series that has no
+    /// entity of its own to name (the whole read of D16's drives, D17's disks, D12's graphics).
+    pub fn is_read_error_of_all(&self) -> bool {
+        self.is_read_error() && self.entity.is_empty()
+    }
+
     /// The missing input a rule names for it: "telemetry mem.commit: 4.0 h of readings could not be read (mem.commit:
     /// the block of ... does not decode (...))"; with a disk's model, "telemetry disk.crc_errors of <model>: ...".
     pub fn missing(&self) -> String {

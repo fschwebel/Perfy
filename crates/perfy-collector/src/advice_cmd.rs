@@ -2602,13 +2602,57 @@ fn not_read_part(what: &str, unread: &UnreadSeconds) -> Option<String> {
 pub(crate) fn links_read_error(
     error: Option<&String>,
 ) -> Option<perfy_analyze::advice::inputs::NotRead> {
-    error.map(|e| perfy_analyze::advice::inputs::NotRead {
-        metric: "net.link.rx".to_owned(),
-        entity: String::new(),
-        seconds: 0,
-        cause: perfy_model::sanitize::text(e, 240),
-        oldest: false,
+    error.map(|e| {
+        perfy_analyze::advice::inputs::NotRead::read_error(
+            "net.link.rx",
+            "",
+            &perfy_model::sanitize::text(e, 240),
+        )
     })
+}
+
+/// The errors of the optional reads that fail whole and then pass the rules nothing (an empty list or `None`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ReadErrors<'a> {
+    /// D16's drive health ([`drive_health`]).
+    pub health: Option<&'a String>,
+    /// D18's power state ([`power_state`]).
+    pub power: Option<&'a String>,
+    /// D17's free space ([`drive_free`]).
+    pub free: Option<&'a String>,
+    /// D11's fill levels and long writes ([`crate::advice_drive::drive_writes`]).
+    pub drives: Option<&'a String>,
+    /// D12's and D14's CPU telemetry ([`crate::advice_cpu::cpu_telemetry`]).
+    pub cpu: Option<&'a String>,
+}
+
+/// Item 558 (BC-3443): the entries of `Telemetry::not_read` for the reads that failed whole (`errors`), so that a rule
+/// says that their readings could not be read, never that they are not stored or not recorded, which the empty input
+/// a read error passes would say. D19's links are [`links_read_error`].
+pub(crate) fn read_errors(errors: ReadErrors<'_>) -> Vec<perfy_analyze::advice::inputs::NotRead> {
+    use perfy_analyze::advice::cpu_rules::D14_SERIES;
+    use perfy_analyze::advice::health::HEALTH_READ;
+    use perfy_analyze::advice::inputs::NotRead;
+    use perfy_analyze::advice::power_settings::POWER_READ;
+    let mut out = Vec::new();
+    let mut add = |error: Option<&String>, metrics: &[&str]| {
+        if let Some(e) = error {
+            let cause = perfy_model::sanitize::text(e, 240);
+            out.extend(
+                metrics
+                    .iter()
+                    .map(|metric| NotRead::read_error(metric, "", &cause)),
+            );
+        }
+    };
+    add(errors.health, &[HEALTH_READ]);
+    add(errors.power, &[POWER_READ]);
+    add(errors.free, &["disk.free"]);
+    add(errors.drives, &["disk.fill", "disk.write.bytes"]);
+    // D12's graphics use and D14's limits. D13's power source keeps the rule's own text for a source not known.
+    add(errors.cpu, &["gpu.util.3d"]);
+    add(errors.cpu, &D14_SERIES);
+    out
 }
 
 /// D17 (item 419): per disk entity with a `disk.free` series (sensors.md §6.3), its model (never the serial) and its
@@ -3080,6 +3124,17 @@ pub(crate) fn evaluate_bounded(
         not_read.extend(unread.entries());
     }
     not_read.extend(links_read_error(links_read.as_ref().err()));
+    // Item 558 (BC-3443): the reads that failed whole are readings that could not be read, not readings never stored.
+    not_read.extend(read_errors(ReadErrors {
+        health: health_read.as_ref().err(),
+        power: power_read.as_ref().err(),
+        free: free_read.as_ref().err(),
+        drives: drive_read.as_ref().err(),
+        cpu: None,
+    }));
+    if let Ok(r) = &drive_read {
+        not_read.extend(r.error_entries.iter().cloned());
+    }
     let mut telemetry = Telemetry {
         memory: memory_read.summary,
         soc_voltage: soc_read.summary,
@@ -3104,10 +3159,17 @@ pub(crate) fn evaluate_bounded(
     ))?;
     // Item 530: D12, D13 and D14 read the CPU telemetry's samples that could not read from the day-0 telemetry's list
     // (review 530-correctness-2, 530-robustness-2: D13's power source and D14's limits too).
-    if let Ok(c) = &cpu_read {
-        telemetry.not_read.extend(c.igpu_not_read.entries());
-        telemetry.not_read.extend(c.limits_not_read.entries());
-        telemetry.not_read.extend(c.ac_not_read.entries());
+    match &cpu_read {
+        Ok(c) => {
+            telemetry.not_read.extend(c.igpu_not_read.entries());
+            telemetry.not_read.extend(c.limits_not_read.entries());
+            telemetry.not_read.extend(c.ac_not_read.entries());
+        }
+        // Item 558 (BC-3443): a read that failed whole is no graphics use or power limit that was not stored.
+        Err(e) => telemetry.not_read.extend(read_errors(ReadErrors {
+            cpu: Some(e),
+            ..ReadErrors::default()
+        })),
     }
     mark("CPU telemetry (D12, D14)");
     let facts = PlatformFacts::builtin();

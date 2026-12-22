@@ -216,9 +216,12 @@ pub fn d17(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
     );
     // Item 557 (BC-977, BC-3443): the newest free space or fill level readings of the disk that may lie in stored data
     // that does not decode: the reading is not known, never "not recorded".
+    // Item 558 (BC-3443): a read of the metric that failed whole (no entity named) holds for this disk too.
     let unread = |metric: &str| {
         telemetry.not_read.iter().find(|n| {
-            !n.oldest && n.metric == metric && crate::mapper::same_disk_model(&n.entity, model)
+            !n.oldest
+                && n.metric == metric
+                && (n.is_read_error_of_all() || crate::mapper::same_disk_model(&n.entity, model))
         })
     };
     let Some((at, bytes, _)) = free else {
@@ -231,19 +234,25 @@ pub fn d17(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
             item.missing.push(n.missing());
         }
         let Some((fill_at, f)) = fill else {
-            item.summary = if free_unread.is_some() {
-                "The newest reading of the free space on the disk that holds Windows could not be read (the stored \
-                 data is damaged), so whether updates have room is not known."
-            } else {
-                "How much space is free on the disk that holds Windows was not recorded in the last 24 hours."
-            }
-            .to_owned();
+            item.summary = match free_unread {
+                Some(n) => format!(
+                    "The newest reading of the free space on the disk that holds Windows could not be read ({}), so \
+                     whether updates have room is not known.",
+                    n.why_unread()
+                ),
+                None => "How much space is free on the disk that holds Windows was not recorded in the last 24 hours."
+                    .to_owned(),
+            };
             return item;
         };
-        let no_free = if free_unread.is_some() {
-            "Perfy could not read the newest reading of the drive's free space (the stored data is damaged)"
-        } else {
-            "Perfy has no reading of the drive's free space in the last 24 hours"
+        let no_free = match free_unread {
+            Some(n) => format!(
+                "Perfy could not read the newest reading of the drive's free space ({})",
+                n.why_unread()
+            ),
+            None => {
+                "Perfy has no reading of the drive's free space in the last 24 hours".to_owned()
+            }
         };
         // Item 410's information, from the fill level alone (a store from before item 419).
         let (subject, across) = subject(&letters);

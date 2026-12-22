@@ -861,7 +861,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   nothing to compare, "no day at most 65 % full was recorded", "kept their speed", "had no long write", a one-off, no
   fill level stored) becomes "Some of the fill level or write readings of <drive> could not be read (the stored data
   is damaged): the slowdown of a nearly full SSD cannot be judged yet.", the series among the missing inputs. Before,
-  such a day read as a day without a fill level or long writes (`advice_drive_tests::d11_takes_*`).
+  such a day read as a day without a fill level or long writes (`advice_drive_tests::d11_takes_*`). Item 558
+  (BC-3443): a read of the drives' history that failed whole, or for one drive (an entry of `disk.fill` and of
+  `disk.write.bytes` with no seconds, for every drive or for that drive's model), gives the same sentence with "(the
+  read of the stored data failed)" in place of "(the stored data is damaged)", never "no fill level stored" (§12.5a).
 
 ### D12 Integrated graphics memory
 
@@ -1007,7 +1010,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   they are not checked." instead of "its power-limit register gave no value", and with no reading read in the window
   at all "Readings of the processor's power-limit registers could not be read, so the power limits are not checked."
   instead of "PawnIO ... recorded none" (not applicable). Before, a PL1 of 4095 W in the block not read read as a
-  limit not given, and PL2 within the figure gave "nothing to change".
+  limit not given, and PL2 within the figure gave "nothing to change". Item 558 (BC-3443): a CPU telemetry read that
+  failed whole is passed as an entry of each of the four series, with no seconds, and gives the same last text
+  (§12.5a); D12 reads such an entry of `gpu.util.3d` as readings of its use that could not be read.
 - The collector does not pass `power_limits` yet (the broker series are planned, track B).
 
 ### D15 Crashes and restarts
@@ -1067,7 +1072,10 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   judged: what its readings read show (a rise, a warning, a worn-out drive) is still advised, but no "has not risen" or
   "unchanged" is said of a count not fully read, the drive is never among those that report nothing, and the item
   says "The health readings of <drive> could not all be read, so it is not judged." (insufficient evidence when
-  nothing else is advised or watched, a note otherwise; the series in the missing inputs). Item 557 (BC-977): the
+  nothing else is advised or watched, a note otherwise; the series in the missing inputs). Item 558 (BC-3443): a read
+  of the drives' health that failed whole (an entry with the metric `disk.health`, no seconds, no drive) gives "The
+  drive health readings of the last 30 days could not be read, so the drives are not judged." with the error as the
+  missing input, never "No drive health readings of the last 30 days are stored." (§12.5a). Item 557 (BC-977): the
   envelope of a count before the 30 days (its oldest kept reading and highest value, `advice_cmd::health_span`) reads
   a stored rollup row or block that does not decode as not read too: such a span is passed when it can change what D16
   reads (no reading read after it before the 30 days, so it may hold a higher value than the highest read; or none
@@ -1180,7 +1188,9 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   free space on the disk that holds Windows could not be read (the stored data is damaged), so whether updates have
   room is not known." (with the fill level read: "... Perfy could not read the newest reading of the drive's free
   space (the stored data is damaged), so it cannot tell whether that much is free."), never "was not recorded in the
-  last 24 hours"; the missing input names the block, and a fill level not read the same way is named too.
+  last 24 hours"; the missing input names the block, and a fill level not read the same way is named too. Item 558
+  (BC-3443): a free space read that failed whole (an entry with the metric `disk.free`, no seconds, no disk) is named
+  the same way, with "(the read of the stored data failed)" in place of "(the stored data is damaged)" (§12.5a).
 - Insufficient evidence without `disk.<i>.system`, with several disks marked, without the disk's model, with two
   stored disks of its model, or without a usable free space or fill level in the last 24 h (a free space that is
   NaN, infinite, negative or above 2^60 bytes, a fill level that is NaN, infinite, below 0 or above 1.05, is no
@@ -1233,7 +1243,9 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   Energy saver could not be read, so the power settings are not checked." when nothing was read; "... whether the
   laptop was plugged in at the latest reading is not known (the newest reading of the power source could not be
   read)" on a laptop; the block is the missing input. Before, such a reading read as no recent reading, or an older
-  one was taken for the newest.
+  one was taken for the newest. Item 558 (BC-3443): a read of the power state that failed whole is named the same way
+  (`Telemetry::not_read`, metric `power.state`, no seconds), in each of the three paths, with the error as the missing
+  input; §12.5a.
 
 ### D19 Wired network speed
 
@@ -3264,8 +3276,31 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   `advice_points_tests`, on a seeded store with the chunk of each series spoiled in turn, of an AM5 desktop, an Intel
   desktop and an Intel hybrid laptop; the rules' own in `rules_tests`, `cpu_rules_tests`, `power_settings_tests`,
   `health_tests` and `wired_link_tests`). The quarantined blocks above are read the same way by these readers (item
-  529). Not covered: D16's and D18's read errors still read "not stored" or "not recorded" in their summaries (their
-  state is insufficient evidence, and the Inputs paragraph names the error).
+  529).
+- Reads that fail whole (item 558, BC-3443): an optional read of D11's fill levels and long writes (`advice_drive`),
+  D12's and D14's CPU telemetry (`advice_cpu`), D16's drive health, D17's free space and D18's power state that ends
+  in a read error passes the rules an empty input and names the error in the Inputs paragraph ("read error (...)").
+  The collector now passes the rules an entry of `Telemetry::not_read` for it as well
+  (`advice_cmd::read_errors`, `NotRead::read_error`: no seconds, no entity, the error as its cause; D19's links did
+  from item 530 on, `links_read_error`; a drive whose own history read failed gets an entry with its model,
+  `DriveRead::error_entries`), with the metric `disk.health` (D16), `power.state` (D18), `disk.free` (D17),
+  `disk.fill` and `disk.write.bytes` (D11), `gpu.util.3d` (D12) and D14's four series. The rules then say that the
+  readings could not be read, never that they are not stored, not recorded or that no recent reading exists: D16 "The
+  drive health readings of the last 30 days could not be read, so the drives are not judged."; D18 as for a newest
+  reading that could not be read (below); D11 and D17 as for readings that could not be read, with "(the read of the
+  stored data failed)" in place of "(the stored data is damaged)"; D12 "some readings of their use could not be read";
+  D14 "Readings of the processor's power-limit registers could not be read". D13's text for a power source not known
+  stays as it was. Before, D16 said "No drive health readings of the last 30 days are stored.", D18 "The power plan,
+  the power mode and Energy saver are not recorded.", D17 "was not recorded in the last 24 hours", D12 "their use is
+  not recorded yet" and D14 "PawnIO ... recorded none, so this check is skipped" (not applicable). Tests:
+  `a_read_error_of_the_drive_health_is_no_reading_that_is_not_stored` (`health_tests`),
+  `a_read_error_of_the_power_state_is_no_reading_that_is_not_recorded` (`power_settings_tests`),
+  `a_read_error_of_the_free_space_is_no_reading_that_is_not_recorded` (`system_volume_tests`),
+  `a_read_error_of_the_fill_levels_is_no_fill_level_that_is_not_stored` (`ssd_tests`),
+  `d12_and_d14_say_a_failed_read_could_not_be_read_not_that_nothing_is_recorded` (`cpu_rules_tests`),
+  `a_read_that_failed_whole_is_named_to_the_rules` and
+  `the_rules_say_that_the_readings_of_a_failed_read_could_not_be_read` (`advice_points_tests`),
+  `a_store_error_on_one_drive_leaves_the_other_drives_their_days` (`advice_drive_tests`).
 - The readers of envelopes (item 557, 2026-12-22, BC-977, BC-3443): `StoreView::query_series` returns the data of a
   stored row it could not decode as a gap and names the row in `QueryResult::corrupt` (a rollup row, whose span is its
   UTC day, or a sealed block read for a day without a rollup). Each reader takes those spans as not read

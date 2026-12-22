@@ -2349,3 +2349,98 @@ fn d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_deco
         "{line}"
     );
 }
+
+/// Item 558 (BC-3443): each optional read that fails whole passes the rules an entry of readings that could not be read
+/// (no seconds, no entity), so that D11, D12, D14, D16, D17 and D18 do not read the empty input the error leaves as
+/// "not stored" or "not recorded"; a read that did not fail passes none.
+#[test]
+fn a_read_that_failed_whole_is_named_to_the_rules() {
+    use crate::advice_cmd::{ReadErrors, read_errors};
+    assert_eq!(read_errors(ReadErrors::default()), Vec::new());
+    let e = "read: disk I/O error".to_owned();
+    fn one(errors: ReadErrors<'_>) -> Vec<String> {
+        read_errors(errors)
+            .into_iter()
+            .map(|n| {
+                assert_eq!((n.seconds, n.entity.as_str(), n.oldest), (0, "", false));
+                assert_eq!(n.cause, "read: disk I/O error");
+                n.metric
+            })
+            .collect()
+    }
+    let with = Some(&e);
+    assert_eq!(
+        one(ReadErrors {
+            health: with,
+            ..ReadErrors::default()
+        }),
+        ["disk.health"]
+    );
+    assert_eq!(
+        one(ReadErrors {
+            power: with,
+            ..ReadErrors::default()
+        }),
+        ["power.state"]
+    );
+    assert_eq!(
+        one(ReadErrors {
+            free: with,
+            ..ReadErrors::default()
+        }),
+        ["disk.free"]
+    );
+    assert_eq!(
+        one(ReadErrors {
+            drives: with,
+            ..ReadErrors::default()
+        }),
+        ["disk.fill", "disk.write.bytes"]
+    );
+    assert_eq!(
+        one(ReadErrors {
+            cpu: with,
+            ..ReadErrors::default()
+        }),
+        [
+            "gpu.util.3d",
+            "cpu.pl1.limit",
+            "cpu.pl2.limit",
+            "cpu.pl1.time",
+            "cpu.throttle"
+        ]
+    );
+}
+
+/// Item 558: the reads that failed whole and the rules' texts together: with D16's, D18's and D17's entries from the
+/// collector, the day-0 items say that the readings could not be read.
+#[test]
+fn the_rules_say_that_the_readings_of_a_failed_read_could_not_be_read() {
+    use crate::advice_cmd::{ReadErrors, read_errors};
+    use perfy_analyze::advice::inputs::Telemetry;
+    let e = "read: disk I/O error".to_owned();
+    let t = Telemetry {
+        not_read: read_errors(ReadErrors {
+            health: Some(&e),
+            power: Some(&e),
+            free: Some(&e),
+            drives: Some(&e),
+            cpu: Some(&e),
+        }),
+        ..Telemetry::default()
+    };
+    let d16 = perfy_analyze::advice::health::d16(perfy_analyze::advice::rules::Inv(None), &t);
+    assert!(d16.summary.contains("could not be read"), "{}", d16.summary);
+    assert!(!d16.summary.contains("stored"), "{}", d16.summary);
+    let d18 = perfy_analyze::advice::power_settings::d18(
+        perfy_analyze::advice::rules::Inv(None),
+        &t,
+        &[],
+    );
+    assert!(d18.summary.contains("could not be read"), "{}", d18.summary);
+    assert!(
+        !d18.summary.contains("no recent reading"),
+        "{}",
+        d18.summary
+    );
+}

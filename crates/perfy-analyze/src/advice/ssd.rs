@@ -511,7 +511,7 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             .iter()
             .filter(|n| {
                 !n.oldest
-                    && n.entity == w.model
+                    && (n.entity == w.model || n.is_read_error_of_all())
                     && matches!(n.metric.as_str(), "disk.fill" | "disk.write.bytes")
             })
             .collect();
@@ -521,9 +521,14 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
                 item.missing.push(missing);
             }
         }
-        let not_read = format!(
-            "some of the fill level or write readings of {name} could not be read (the stored data is damaged)"
-        );
+        // Item 558 (BC-3443): a read that failed whole says so, not that the stored data is damaged.
+        let why = unread
+            .iter()
+            .find(|n| !n.is_read_error())
+            .or(unread.first())
+            .map_or("the stored data is damaged", |n| n.why_unread());
+        let not_read =
+            format!("some of the fill level or write readings of {name} could not be read ({why})");
         if filled_days(&w.days).is_empty() {
             if unread.is_empty() {
                 no_fill = no_fill.saturating_add(1);

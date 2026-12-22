@@ -1765,3 +1765,45 @@ fn d14_checks_no_limit_whose_newest_reading_was_not_read() {
         item.missing
     );
 }
+
+/// Item 558 (BC-3443): a read of the CPU telemetry that failed whole passes no graphics use and no power limit; D12
+/// says that their use could not be read, never that it is not recorded yet, and D14 says that the power limits could
+/// not be read, never that PawnIO recorded none.
+#[test]
+fn d12_and_d14_say_a_failed_read_could_not_be_read_not_that_nothing_is_recorded() {
+    use crate::advice::inputs::NotRead;
+    let failed = |metrics: &[&str]| Telemetry {
+        not_read: metrics
+            .iter()
+            .map(|m| NotRead::read_error(m, "", "read: disk I/O error"))
+            .collect(),
+        ..ram(31_999_000_000)
+    };
+    let s = snap(APU_AND_CARD);
+    let item = d12(Inv(Some(&s)), &failed(&["gpu.util.3d"]), &[]);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.summary
+            .contains("some readings of their use could not be read")
+            && !item.summary.contains("not recorded yet"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m == "telemetry gpu.util.3d: could not be read (read: disk I/O error)"),
+        "{:?}",
+        item.missing
+    );
+    no_problems(&item);
+    let s = snap(RAPTOR);
+    let item = d14(Inv(Some(&s)), &failed(&D14_SERIES), None);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert_eq!(
+        item.summary,
+        "Readings of the processor's power-limit registers could not be read, so the power limits are not checked."
+    );
+    assert_eq!(item.missing.len(), 4, "{:?}", item.missing);
+    no_problems(&item);
+}

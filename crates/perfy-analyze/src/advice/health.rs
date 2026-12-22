@@ -277,6 +277,10 @@ fn read_span_text(seconds: u64) -> String {
     }
 }
 
+/// Item 558 (BC-3443): the metric of the [`NotRead`] entry of a read of the drives' health that failed whole (it names
+/// no series of its own: the read gives none of [`SERIES`]).
+pub const HEALTH_READ: &str = "disk.health";
+
 /// The series D16 reads, counts and states.
 const SERIES: [&str; 7] = [
     "disk.reallocated",
@@ -528,6 +532,14 @@ pub fn d16(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         )
     });
     if read == 0 && unjudged.is_none() {
+        // Item 558 (BC-3443): a read of the drives' health that failed whole is no health reading that was not stored.
+        if let Some(n) = telemetry.not_read_of(&[HEALTH_READ], None) {
+            item.missing.push(n.missing());
+            item.summary = "The drive health readings of the last 30 days could not be read, so the drives are not \
+                            judged."
+                .to_owned();
+            return item;
+        }
         item.missing.push(MISSING.to_owned());
         item.summary = "No drive health readings of the last 30 days are stored.".to_owned();
         return item;

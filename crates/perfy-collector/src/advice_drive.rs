@@ -71,6 +71,9 @@ pub struct DriveRead {
     /// passed when a reading after the newest one read may be in such a span. For the rules (`Telemetry::not_read`)
     /// and the Inputs line.
     pub unread: NotReadSeries,
+    /// Item 558 (BC-3443): one entry per drive of [`DriveRead::errors`] for its fill level and write readings, for the
+    /// rules (`Telemetry::not_read`): D11 then says that the readings could not be read, not that none is stored.
+    pub error_entries: Vec<perfy_analyze::advice::inputs::NotRead>,
 }
 
 /// The drives with a `disk.write.bytes` series, one per entity, in (model, entity) order, without days: what D11
@@ -462,6 +465,14 @@ fn read_drives_with(
                 w.days.clear();
                 w.latest_fill = None;
                 read.errors.push(format!("{}: {e}", w.model));
+                for metric in ["disk.fill", "disk.write.bytes"] {
+                    read.error_entries
+                        .push(perfy_analyze::advice::inputs::NotRead::read_error(
+                            metric,
+                            &w.model,
+                            &perfy_model::sanitize::text(e, 240),
+                        ));
+                }
             }
             None => {
                 read.fill_days = read.fill_days.saturating_add(w.days.len());

@@ -38,6 +38,10 @@ use perfy_model::time::Timestamp;
 /// D18: hours of power readings before the evaluation in which the newest ones are taken.
 pub const POWER_HOURS: i64 = 24;
 
+/// Item 558 (BC-3443): the metric of the [`NotRead`](super::inputs::NotRead) entry of a read of the power state that
+/// failed whole (it names no series of its own: the read gives none of the power readings).
+pub const POWER_READ: &str = "power.state";
+
 /// One power reading: when it was taken and its value as stored.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PowerReading {
@@ -171,14 +175,19 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
     }
     // Review 530-tests-6 (BC-977, BC-3443): a newest reading that may be in a stored block that does not decode is not
     // passed, and `Telemetry::not_read` names it: D18 says that it could not be read, never that it is not recorded.
+    // Item 558 (BC-3443): a read of the power state that failed whole is the same for each of them.
+    let state_failed = telemetry.not_read_of(&[POWER_READ], None);
     let saver_unread = telemetry
         .not_read_of(&["power.saver"], None)
+        .or(state_failed)
         .filter(|_| saver.is_none());
     let mode_unread = telemetry
         .not_read_of(&["power.effective_mode"], None)
+        .or(state_failed)
         .filter(|_| mode.is_none());
     let ac_unread = telemetry
         .not_read_of(&["power.ac"], None)
+        .or(state_failed)
         .filter(|_| ac.is_none());
     if plan.is_none() && saver.is_none() && mode.is_none() {
         g.missing.push("inventory power.plan".to_owned());

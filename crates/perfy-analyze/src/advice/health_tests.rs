@@ -539,3 +539,29 @@ fn a_drive_not_judged_leaves_the_others_findings() {
     );
     assert_eq!(item.state, State::Advised, "{}", item.summary);
 }
+
+/// Item 558 (BC-3443): a read of the drives' health that failed whole passes no drive; D16 says that the readings could
+/// not be read, never that none is stored (its missing input names the error). Before, the empty list read "No drive
+/// health readings of the last 30 days are stored."
+#[test]
+fn a_read_error_of_the_drive_health_is_no_reading_that_is_not_stored() {
+    let stored = eval_not_read(Vec::new(), Vec::new());
+    assert_eq!(
+        stored.summary,
+        "No drive health readings of the last 30 days are stored."
+    );
+    let item = eval_not_read(
+        Vec::new(),
+        vec![NotRead::read_error(HEALTH_READ, "", "read: disk I/O error")],
+    );
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert_eq!(
+        item.summary,
+        "The drive health readings of the last 30 days could not be read, so the drives are not judged."
+    );
+    assert_eq!(
+        item.missing,
+        ["telemetry disk.health: could not be read (read: disk I/O error)"]
+    );
+    plain(&item);
+}

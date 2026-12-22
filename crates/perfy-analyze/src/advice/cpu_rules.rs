@@ -155,7 +155,8 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         .filter(|n| {
             !n.oldest
                 && (n.metric == "label.state"
-                    || (n.metric.starts_with("gpu.util.") && n.entity == format!("gpu.{igpu}")))
+                    || (n.metric.starts_with("gpu.util.")
+                        && (n.entity == format!("gpu.{igpu}") || n.is_read_error_of_all())))
         })
         .collect();
     let not_read = |mut g: Gather<'_>, mut item: Item| {
@@ -724,7 +725,7 @@ fn watts(v: f64) -> String {
 }
 
 /// D14's series, read through the broker (`advice_cpu::power_limits`).
-const D14_SERIES: [&str; 4] = [
+pub const D14_SERIES: [&str; 4] = [
     "cpu.pl1.limit",
     "cpu.pl2.limit",
     "cpu.pl1.time",
