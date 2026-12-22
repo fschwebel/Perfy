@@ -94,7 +94,7 @@ use perfy_store::writer_thread::FrameSender as StoreSink;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -378,8 +378,8 @@ enum Msg {
     Layout(Box<Layout>),
     /// The input ends with the second at this tick ([`EndTap`], item 332).
     EndAfter(Timestamp),
-    /// Recording is held (#88): the seconds waiting for their look-ahead are labelled now ([`Online::flush_labels`],
-    /// item 544).
+    /// Recording is held (#88, item 544): wakes the analytics thread, which labels the seconds waiting for their
+    /// look-ahead once it has taken the last second queued before the hold ([`Online::flush_labels`], [`FlushSlot`]).
     FlushLabels,
     Stop,
     /// The fault battery: the worker panics while handling it.
@@ -388,7 +388,27 @@ enum Msg {
     /// The fault battery: the worker takes the second, then panics before it writes what it settled.
     #[cfg(test)]
     PanicAfterPush(Box<SecondInput>),
+    /// Tests: the worker says it has taken this message, then waits until `until` is answered or dropped, so that
+    /// the test fills its queue.
+    #[cfg(test)]
+    Wait {
+        taken: SyncSender<()>,
+        until: Receiver<()>,
+    },
+    /// Tests: a message that does nothing (fills the queue).
+    #[cfg(test)]
+    Nothing,
 }
+
+/// The tick of the last second queued for the analytics thread before a hold of recording (item 544), shared by the
+/// sink side and the thread: once the thread has taken that second, it labels the seconds waiting for their
+/// look-ahead ([`Worker::flush_due`]). It is set before the wake-up message is queued, so that a live hold whose
+/// queue is full (the message refused) still has those labels written once the thread has caught up, while
+/// recording is held, instead of after the release. [`NO_FLUSH`] when none waits; a later hold replaces an earlier
+/// one not reached yet (the seconds after the release settle the earlier one's labels).
+type FlushSlot = AtomicI64;
+/// [`FlushSlot`]: no flush waits.
+const NO_FLUSH: i64 = i64::MIN;
 
 /// Hands inventory snapshots to the analytics thread (from the inventory thread).
 #[derive(Clone)]
@@ -468,6 +488,10 @@ pub struct Online {
     log: Arc<Logger>,
     /// Wait for room in the queue instead of dropping the second (replays: deterministic, not real time).
     lossless: bool,
+    /// The tick of the last second queued for the analytics thread, for a hold's flush ([`FlushSlot`]).
+    last_queued: Option<Timestamp>,
+    /// Shared with the analytics thread ([`FlushSlot`]).
+    flush_after: Arc<FlushSlot>,
     /// The PresentMon capture and the debounce of its target (M8).
     frames: Option<(Arc<FrameTiming>, Targeting)>,
     /// Why the rule did not name the current target in the seconds since it last did (BC-295).
@@ -687,6 +711,7 @@ impl Online {
         let (config_version, cfg) = p.config.get();
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let counters = Arc::clone(&p.counters);
+        let flush_after = Arc::new(FlushSlot::new(NO_FLUSH));
         let worker = Worker::new(
             &p,
             cfg.clone(),
@@ -694,6 +719,7 @@ impl Online {
             ring,
             Arc::clone(&counters),
             Arc::clone(&log),
+            Arc::clone(&flush_after),
         );
         let thread = std::thread::Builder::new()
             .name("perfy-analytics".to_owned())
@@ -724,6 +750,8 @@ impl Online {
             counters,
             log,
             lossless,
+            last_queued: None,
+            flush_after,
         })
     }
 
@@ -1176,6 +1204,7 @@ impl Online {
         match sent {
             Ok(()) => {
                 self.counters.queued.fetch_add(1, Ordering::Relaxed);
+                self.last_queued = Some(frame.tick);
             }
             Err(TrySendError::Full(_)) => {
                 let n = self.counters.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1219,13 +1248,19 @@ impl Online {
     }
 
     /// Recording is held (#88, item 544): no second follows until the release, so the analytics thread labels the
-    /// seconds waiting for their look-ahead (the last 2 s), after the seconds queued before, writes those labels and
-    /// has the writer commit them; without it they would wait for the first second after the release or for the
-    /// stop. The open episodes and session go on. Live sampling never waits for the worker: when its queue is full
-    /// (the classifier more than [`QUEUE`] seconds behind) those labels wait for the release, as before; a replay
-    /// waits for room. A suspend does not call it: the first second after the resume settles them, and nothing
-    /// reads the store during the sleep (BC-3416, checked and left).
+    /// seconds waiting for their look-ahead (the last 2 s) once it has taken the last second queued before the hold,
+    /// writes those labels and has the writer commit them; without it they would wait for the first second after the
+    /// release or for the stop. The open episodes and session go on. Live sampling never waits for the worker: the
+    /// tick is left in the [`FlushSlot`] first, so that a queue full at the hold (the classifier more than [`QUEUE`]
+    /// seconds behind), which refuses the wake-up message, still has those labels written once the thread has
+    /// caught up; a replay waits for room. With nothing queued since the start, nothing waits. A suspend does not
+    /// call it: the first second after the resume settles them, and nothing reads the store during the sleep
+    /// (BC-3416, checked and left).
     pub fn flush_labels(&mut self) {
+        let Some(last) = self.last_queued else {
+            return;
+        };
+        self.flush_after.store(last.micros(), Ordering::Release);
         let sent = if self.lossless {
             self.tx
                 .send(Msg::FlushLabels)
@@ -1234,10 +1269,10 @@ impl Online {
             self.tx.try_send(Msg::FlushLabels)
         };
         if let Err(TrySendError::Full(_)) = sent {
-            self.log.warn(
+            self.log.info(
                 "analytics",
-                "the analytics queue is full at the hold: the labels of the last seconds before it are written \
-                 after the release",
+                "the analytics queue is full at the hold of recording: the classifier writes the labels of the last \
+                 seconds before the hold once it has caught up",
             );
         }
     }
@@ -1374,6 +1409,8 @@ struct Worker {
     last_second: Option<Timestamp>,
     /// The second that ends the input, as the host told it ([`EndTap`]), until the input has ended there.
     end_after: Option<Timestamp>,
+    /// The last second queued before a hold of recording ([`FlushSlot`]).
+    flush_after: Arc<FlushSlot>,
 }
 
 /// Snapshots kept for an engine restart, at most (they wait for the next second; a few in practice).
@@ -1387,6 +1424,7 @@ impl Worker {
         ring: Option<LiveRing>,
         counters: Arc<Counters>,
         log: Arc<Logger>,
+        flush_after: Arc<FlushSlot>,
     ) -> Worker {
         Worker {
             engine: LabelEngine::new(p.layout.clone(), p.facts.clone(), cfg),
@@ -1403,6 +1441,7 @@ impl Worker {
             settled: Vec::with_capacity(perfy_analyze::pipeline::LOOKAHEAD.saturating_add(1)),
             last_second: None,
             end_after: None,
+            flush_after,
         }
     }
 
@@ -1476,10 +1515,8 @@ impl Worker {
                 }
                 Msg::Layout(layout) => self.rebind(*layout),
                 Msg::EndAfter(last) => self.end_after = Some(last),
-                Msg::FlushLabels => {
-                    self.flush_labels();
-                    self.commit_end();
-                }
+                // A wake-up: the flush itself follows the message (`Worker::flush_due`).
+                Msg::FlushLabels => {}
                 Msg::Stop => {}
                 #[cfg(test)]
                 Msg::Panic => std::panic::panic_any("injected fault: analytics"),
@@ -1488,6 +1525,13 @@ impl Worker {
                     self.push_second(*input);
                     std::panic::panic_any("injected fault: analytics after a push");
                 }
+                #[cfg(test)]
+                Msg::Wait { taken, until } => {
+                    let _ = taken.send(());
+                    let _ = until.recv();
+                }
+                #[cfg(test)]
+                Msg::Nothing => {}
             }));
             if let Err(payload) = handled {
                 self.panicked("a second", &*payload, &mut panics);
@@ -1497,6 +1541,19 @@ impl Worker {
                 if let Err(payload) = restarted {
                     self.panicked("a restart", &*payload, &mut panics);
                 }
+            }
+            // Item 544: once the last second queued before a hold of recording is taken, its waiting labels are
+            // written and committed, before any later message (the seconds after the release).
+            if self.flush_due() {
+                let flushed = catch_unwind(AssertUnwindSafe(|| self.flush_labels()));
+                if let Err(payload) = flushed {
+                    self.panicked("the labels of a hold", &*payload, &mut panics);
+                    let restarted = catch_unwind(AssertUnwindSafe(|| self.restart()));
+                    if let Err(payload) = restarted {
+                        self.panicked("a restart", &*payload, &mut panics);
+                    }
+                }
+                self.commit_end();
             }
             // Item 332: once the second the host named as the last one is taken (also by a call that panicked),
             // the input ends there, before any later message, and the writer commits what the end wrote.
@@ -1524,6 +1581,18 @@ impl Worker {
             self.end_after = None;
         }
         due
+    }
+
+    /// Whether the last second queued before a hold of recording ([`FlushSlot`]) has been taken; the flush is then
+    /// no longer awaited. A later hold that replaced the tick meanwhile keeps its own.
+    fn flush_due(&mut self) -> bool {
+        let at = self.flush_after.load(Ordering::Acquire);
+        at != NO_FLUSH
+            && self.last_second.is_some_and(|last| last.micros() >= at)
+            && self
+                .flush_after
+                .compare_exchange(at, NO_FLUSH, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 
     /// After the end that the host named (item 332) and after the labels of a hold (item 544): the writer commits what

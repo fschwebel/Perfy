@@ -151,7 +151,8 @@ impl LabelEngine {
     /// Settles the seconds waiting for their look-ahead into `out`, with the samples that exist
     /// ([`Classifier::flush`]), and nothing else: the open episode runs, the smoothing and the hysteresis go on, so
     /// a next second that follows the last one continues them and one after a gap closes the runs as usual (item
-    /// 544: a hold of recording). Their binding is [`LabelEngine::bound`].
+    /// 544: a hold of recording). The flushed seconds keep the labels settled without their look-ahead, also when
+    /// the next second follows at once. Their binding is [`LabelEngine::bound`].
     pub fn flush(&mut self, out: &mut Vec<Settled>) {
         self.settled_bound = None;
         self.classifier.flush(out);
@@ -281,9 +282,11 @@ mod tests {
         assert!(out[0].label.is_on(ResourceId::CPU_ALL));
     }
 
-    /// Item 544: a flush settles the seconds waiting for their look-ahead and nothing else, so that the input after it
-    /// gives the labels and episodes the engine gives without the flush: the next second continues the run, a gap
-    /// shorter than the merge gap (15 s) continues the episode, a longer one ends it.
+    /// Item 544: a flush settles the seconds waiting for their look-ahead and nothing else, so that the input after a
+    /// gap gives the labels and episodes the engine gives without the flush (the gap settles the same seconds with the
+    /// same samples): a gap shorter than the merge gap (15 s) continues the episode, a longer one ends it. A next
+    /// second that follows at once is the case of
+    /// `a_flushed_second_keeps_its_label_when_the_next_second_follows_at_once`.
     #[test]
     fn a_flush_settles_the_waiting_seconds_and_keeps_the_runs_open() {
         let run = |gap: i64, flush: bool| {
@@ -308,7 +311,7 @@ mod tests {
                 .collect();
             (flushed, open, out, episodes)
         };
-        for gap in [0, 5, 70] {
+        for gap in [5, 70] {
             let (flushed, open, labels, episodes) = run(gap, true);
             let (_, _, today_labels, today_episodes) = run(gap, false);
             assert_eq!(
@@ -317,6 +320,47 @@ mod tests {
                 "a gap of {gap} s"
             );
         }
+    }
+
+    /// Item 544: a flush settles the waiting seconds on the samples that exist, without their look-ahead; a next second
+    /// that follows at once (a hold of recording released within the same second) labels each later second once and
+    /// leaves the flushed labels as they are, so on input that changes they can differ from a run without the flush.
+    /// Here the load drops at second 29: the flush labels it CPU_ALL on its own sample and the one before, where the
+    /// look-ahead would have seen the drop.
+    #[test]
+    fn a_flushed_second_keeps_its_label_when_the_next_second_follows_at_once() {
+        let load = |t: i64| {
+            let mut i = busy(t);
+            if t >= 29 {
+                i.cpu.busy = Some(0.3);
+                i.cpu.busy_core = Some(0.3);
+            }
+            i
+        };
+        let mut e = engine(MachineFacts::from_items(&synth::reference_facts()));
+        let mut out = Vec::new();
+        for t in 0..30 {
+            e.push(load(t), &mut out);
+        }
+        let mut flushed = Vec::new();
+        e.flush(&mut flushed);
+        out.extend(flushed.iter().cloned());
+        for t in 30..60 {
+            e.push(load(t), &mut out);
+        }
+        let _ = e.finish(&mut out);
+        let seconds: Vec<i64> = out.iter().map(|s| s.label.t.micros() / 1_000_000).collect();
+        let at_29 = |labels: &[Settled]| {
+            labels
+                .iter()
+                .find(|s| s.label.t == Timestamp::from_secs(29))
+                .map(|s| s.label.is_on(ResourceId::CPU_ALL))
+        };
+        assert_eq!(
+            (seconds, at_29(&out), at_29(&flushed)),
+            ((0..60).collect::<Vec<i64>>(), Some(true), Some(true)),
+            "one label per second; second 29 keeps the CPU_ALL the flush gave it"
+        );
     }
 
     #[test]

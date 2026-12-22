@@ -552,6 +552,22 @@ impl Harness {
             |d| sources.contains(&d.key.source.as_str()),
             |_| false,
             None,
+            true,
+        )
+    }
+
+    /// [`Harness::new`] with the online classifier in its live mode, as on the service: a full queue drops a
+    /// second, and the sink never waits for the analytics thread.
+    pub fn live(name: &str) -> Harness {
+        let machine = synth::Machine::reference();
+        Harness::build_from(
+            name,
+            Some(machine.facts()),
+            machine,
+            |_| false,
+            |_| false,
+            None,
+            false,
         )
     }
 
@@ -597,10 +613,11 @@ impl Harness {
         is_late: impl Fn(&SeriesDesc) -> bool,
         ended: Option<EndedListener>,
     ) -> Harness {
-        Harness::build_from(name, facts, machine, |_| false, is_late, ended)
+        Harness::build_from(name, facts, machine, |_| false, is_late, ended, true)
     }
 
-    /// [`Harness::build`] without the machine's series that `left_out` selects ([`Harness::without`]).
+    /// [`Harness::build`] without the machine's series that `left_out` selects ([`Harness::without`]), with the
+    /// online classifier `lossless` or live ([`Harness::live`]).
     fn build_from(
         name: &str,
         facts: Option<Vec<perfy_model::inventory::Item>>,
@@ -608,6 +625,7 @@ impl Harness {
         left_out: impl Fn(&SeriesDesc) -> bool,
         is_late: impl Fn(&SeriesDesc) -> bool,
         ended: Option<EndedListener>,
+        lossless: bool,
     ) -> Harness {
         let dir = TestDir::new(name);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
@@ -646,16 +664,16 @@ impl Harness {
             },
         )
         .expect("writer thread");
-        // Lossless, as a replay: the harness feeds seconds as fast as it can, not one per second, and a live
-        // sink drops a second when the classifier is 64 seconds behind, which parallel load makes happen
-        // (BC-87; 98 of 120 records stored for F5 in a gate).
+        // Lossless, as a replay, unless a test asks for the live mode: the harness feeds seconds as fast as it
+        // can, not one per second, and a live sink drops a second when the classifier is 64 seconds behind, which
+        // parallel load makes happen (BC-87; 98 of 120 records stored for F5 in a gate).
         let ring = crate::ipc::ring::LiveRing::default();
         let online = Online::start(
             prepared,
             handle.sender(),
             Some(ring.clone()),
             crate::logging::null(),
-            true,
+            lossless,
         )
         .expect("online");
         let sink = crate::runtime::Sink::with_online(handle.sender(), online);
@@ -1439,6 +1457,44 @@ fn a_release_after_a_long_hold_stores_what_the_same_gap_stores() {
         (held.1.len(), held.2.len(), held == gap),
         (2, 2, true),
         "two episodes, two sessions, the stored records of the same gap"
+    );
+}
+
+/// Item 544 (BC-3416): on the service, a hold of recording never waits for the analytics thread, and a queue that is
+/// full at the hold (the classifier more than 64 seconds behind) refuses the hold's message; the labels of the seconds
+/// before the hold are still stored while recording is held, once the classifier has caught up. Before the fix, the
+/// refused message was dropped and seconds 28 and 29 waited for the release (or the stop).
+#[test]
+fn a_live_hold_that_finds_the_queue_full_stores_the_labels_once_the_classifier_catches_up() {
+    let mut h = Harness::live("analytics-hold-full-queue");
+    let n = 30;
+    for t in 0..n {
+        h.feed(&second(t, 10));
+    }
+    // The analytics thread waits on a message, and its queue fills behind it.
+    let tx = h.online().tx.clone();
+    let (taken_tx, taken) = mpsc::sync_channel(1);
+    let (go, until) = mpsc::sync_channel::<()>(1);
+    tx.send(Msg::Wait {
+        taken: taken_tx,
+        until,
+    })
+    .expect("queued");
+    taken.recv().expect("the thread waits");
+    let mut filled = 0;
+    while tx.try_send(Msg::Nothing).is_ok() {
+        filled += 1;
+    }
+    // Returns while the thread waits: the hold does not wait for it.
+    hold(&mut h, n);
+    drop(go);
+    let expected: Vec<i64> = (0..n).collect();
+    let stored = committed_label_seconds(&h, n, &expected);
+    h.stop();
+    assert_eq!(
+        (filled, stored),
+        (QUEUE, expected),
+        "a full queue at the hold, then every second before it labelled while held"
     );
 }
 

@@ -610,15 +610,20 @@ c) **Smoothing and hysteresis** (DEC-224, item 322). S̃(t) = median of the raw 
    median of t − 2 … the last second): a gap, an unjudged second that is not a short stall, a restart of the
    classifier (new facts, a new configuration or layout), the collector's stop and, when the console host serves its
    pipe after a replay, the trace's last second of the 1 s group (`Classifier::flush`, `LabelEngine::finish`;
-   item 332, `analytics::EndTap`). A hold of recording (#88, Settings' Stop recording) settles them too, once
-   the frames before it are in the sink, and the writer commits those labels (item 544, `LabelEngine::flush`,
-   `Online::flush_labels`): no second follows until the release, so they would otherwise wait for it. That flush
-   settles the labels only: the open episode runs and the open session go on, and the first second after the release
-   continues them or ends them by the merge gaps (§8 d, a session's 60 s), as the same gap without the hold does. A
-   live collector whose analytics queue is full at the hold leaves them to the release, as before. A suspend leaves
-   them to the first second after the resume (nothing reads the store during the sleep). The online classifier therefore writes each label about 2 s after its second,
-   which shows the same moment as the trailing median did; the window's live label is stale only after 5 s
-   (`LABEL_STALE_US`).
+   item 332, `analytics::EndTap`). A hold of recording (#88, Settings' Stop recording) settles them too: at the
+   hold, the analytics thread is asked to label them once it has classified the last second queued before the hold,
+   and it has the writer commit those labels (item 544, `LabelEngine::flush`, `Online::flush_labels`); no second
+   follows until the release, so they would otherwise wait for it. The request never makes the runtime wait: on the
+   service, an analytics queue that is full at the hold (the classifier more than 64 s behind) refuses its message,
+   and the thread still labels them once it has caught up, while recording is held. That flush settles the labels
+   only: the open episode runs and the open session go on, and the first second after the release continues them or
+   ends them by the merge gaps (§8 d, a session's 60 s), as the same gap without the hold does. The flushed seconds
+   keep the labels settled without their look-ahead: after a gap they equal what the gap alone settles, and a release
+   with no missed second (Stop then Start recording within the same second) does not settle them again, so on input
+   that changes at the hold they can differ from a run without the hold. A suspend leaves them to the first second
+   after the resume (nothing reads the store during the sleep). The online classifier therefore writes each label
+   about 2 s after its second, which shows the same moment as the trailing median did; the window's live label is
+   stale only after 5 s (`LABEL_STALE_US`).
 
 d) **Episodes.** Bounds = the surrounding run of raw S ≥ .4. Shorter than 10 s → counted as a transient, not an
    episode. Same resource with a gap ≤ 15 s → merged. ≥ 60 s → sustained [MS]. Only runs during which the resource
