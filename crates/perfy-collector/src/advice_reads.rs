@@ -531,8 +531,9 @@ const DAY_US: i64 = 86_400_000_000;
 /// quarantine reads as a gap on every tier: it keeps no series (advisor.md §12.5a).
 ///
 /// What a span costs depends on the reader. Item 610: H1-01's memory need (`workload_cmd::memory_need`) gives no
-/// result for its whole 30-day window as soon as one span exists, so one moved `mem.*` block that reads as not read
-/// withholds the need while it lies in the window, not only on its own day.
+/// result for its whole 30-day window as soon as one span exists, so one moved block of a series it reads (a
+/// `mem.commit` block, or a `mem.total` or `mem.available` block of a day with `mem.commit` minutes) that reads as not
+/// read withholds the need while it lies in the window, not only on its own day.
 pub(crate) fn query_known(
     view: &StoreView,
     e: &SeriesEntry,

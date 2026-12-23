@@ -1767,9 +1767,11 @@ impl StressMinutes<'_> {
 /// minute whose data could not be read ([`MinutesRead::not_read`]); before, such a day read as a day without memory data
 /// (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it. Item 610: one
 /// span not read on any day of the window gives no peaks for the whole window, the days without a span included; so
-/// one `mem.*` block moved to quarantine that reads as not read (item 584, [`crate::advice_reads::query_known`])
-/// withholds the need for as long as it lies in the window, its quarantine row staying until the history retention
-/// deletes it (advisor.md §12.2b).
+/// one block moved to quarantine that reads as not read (item 584, [`crate::advice_reads::query_known`]) withholds the
+/// need for as long as it lies in the window, its quarantine row staying until the history retention deletes it
+/// (advisor.md §12.2b). Only the series this function reads count: a `mem.commit` block, or a `mem.total` or
+/// `mem.available` block of a day that holds `mem.commit` minutes (the other two are read only on such days); a
+/// moved block of another `mem.*` series (`mem.commit.limit`, `mem.pagefile.usage`) withholds nothing.
 fn memory_need(
     view: &StoreView,
     entries: &[SeriesEntry],
