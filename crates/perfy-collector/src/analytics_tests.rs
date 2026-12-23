@@ -1159,7 +1159,7 @@ fn the_ended_listener_hears_each_stored_session_and_episode() {
 
 /// Names `last` as the second that ends the classifier's input, as the console host does, and hands it over until
 /// the classifier's queue takes it (the harness feeds seconds faster than the classifier takes them).
-fn end_input_after(h: &mut Harness, last: i64) {
+pub(crate) fn end_input_after(h: &mut Harness, last: i64) {
     let mut tap = h.online().end_tap();
     tap.name(Timestamp::from_secs(T0 + last));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);

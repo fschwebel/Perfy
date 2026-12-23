@@ -5,7 +5,8 @@
 //! computes the new labels from the stored measurements, builds the block's new chunks ([`patch_chunk`]) and hands
 //! a [`Rewrite`] to the writer thread, which applies it in one transaction ([`apply`], through
 //! `Writer::relabel_block`): the block's `label.*` chunks, the spans of their series, the episodes and workload
-//! sessions that start at its relabelled seconds, the day's label rollups and the numeric rollups of the
+//! sessions that start at its relabelled seconds (those of an older version, and those of the current version that
+//! a row of the rewrite replaces: [`delete_replaced_rows`]), the day's label rollups and the numeric rollups of the
 //! day's label series when the daily job already wrote them, and the `relabel/kept/*` row of a block that keeps
 //! older seconds. The block's ticks row is never rewritten: it must still be the one the worker read, so a block
 //! compacted or deleted meanwhile is left as it is ([`Applied::Stale`]) and planned again.
@@ -516,10 +517,12 @@ pub struct Rewrite {
     pub ticks_blob: Vec<u8>,
     /// The new chunk of each changed series.
     pub chunks: Vec<NewChunk>,
-    /// The episodes and sessions that start in the block at a relabelled second. They replace every stored episode and
-    /// session that starts in `replace_rows_in`, whatever its version ([`delete_rows_of_runs`], item 607).
+    /// The episodes and sessions that start in the block at a relabelled second ([`delete_replaced_rows`]).
     pub episodes: Vec<EpisodeRow>,
     pub sessions: Vec<SessionRow>,
+    /// The episodes and sessions of a version below this that start in `replace_rows_in` are deleted first; those of
+    /// this version or a later one only where a row of the rewrite replaces them ([`delete_replaced_rows`], item 607).
+    pub replace_below: u32,
     /// The block keeps seconds of an older version (their inputs are gone): it is recorded as kept for this
     /// version.
     pub kept_for: Option<u32>,
@@ -561,8 +564,8 @@ pub fn runs_of(ticks: &[Timestamp], mask: &[bool], period_us: i64) -> Vec<(Times
 }
 
 impl Rewrite {
-    /// A rewrite of the block at `start` (its ticks row `ticks_blob`) that changes nothing yet.
-    pub fn new(group: GroupId, start: Timestamp, ticks_blob: Vec<u8>) -> Rewrite {
+    /// A rewrite of the block at `start` (its ticks row `ticks_blob`) to `version` that changes nothing yet.
+    pub fn new(group: GroupId, start: Timestamp, ticks_blob: Vec<u8>, version: u32) -> Rewrite {
         Rewrite {
             group,
             start,
@@ -570,6 +573,7 @@ impl Rewrite {
             chunks: Vec::new(),
             episodes: Vec::new(),
             sessions: Vec::new(),
+            replace_below: version,
             kept_for: None,
             replace_rows_in: Vec::new(),
             labels_read: None,
@@ -620,33 +624,82 @@ pub fn block_end(
     ))
 }
 
-/// Deletes the episodes or sessions (`table`, one of a fixed list) that start in `[from, to)`, a run of relabelled
-/// seconds, whatever their version; returns how many.
+/// Deletes the stored episodes and sessions that start in `[from, to)`, a run of relabelled seconds, and that the
+/// rows of `rewrite` replace; returns how many. A row of a version below `rewrite.replace_below` is always replaced. A
+/// row of that version or a later one is replaced only by a row of the rewrite of the same key (sessions: the workload;
+/// episodes: the resource and the entity) that overlaps it in time: the same episode or session, derived again.
 ///
-/// Item 607 (BC-3700): a row that starts at a relabelled second was derived from that second's label, which the
-/// rewrite replaces, and the rewrite inserts the replay's rows of every such second, so the stored rows are replaced
-/// whatever their version. Deleting only the rows of a version below the current one left the rows the live classifier
-/// wrote at the current version beside the replay's whenever a block's seconds were relabelled although they were of
-/// the current version, their `label.version` chunk moved to quarantine (unknown versions are relabelled): the
-/// episode and the session of such a block were then stored twice. A second of the current version is never in a run
-/// (it is not relabelled), so its rows stay; the runs end at the block's last tick and at a gap, so the rows of kept
-/// seconds, of a gap and of later blocks stay (N3R-F03, N3R-F17).
-fn delete_rows_of_runs(
+/// Item 607 (BC-3700, BC-3720): the seconds of the current version are relabelled when their versions are unknown
+/// (their block's `label.version` chunk moved to quarantine), although the live classifier wrote their rows at the
+/// current version. Deleting only the older rows left such a live row beside the replay's row of the same episode or
+/// session: stored twice. Deleting every row of the run whatever its version deleted a live row that the rewrite
+/// does not write again: the replay continues the episode or session from a second before the run (in the previous
+/// block, or a current second of the block) when the live classifier began a new one at the run's first second after
+/// a restart (the stop ended the first one), so the replay's row starts at a second it does not own and is not
+/// inserted, and the live row was lost (sessions are kept forever). A live row that no row of the rewrite overlaps
+/// is kept: its seconds are of the current version, and the replay's rows were derived at that version.
+fn delete_replaced_rows(
     conn: &Connection,
-    table: &str,
+    rewrite: &Rewrite,
     (from, to): (Timestamp, Timestamp),
 ) -> rusqlite::Result<usize> {
-    conn.execute(
-        &delete_rows_of_runs_sql(table),
-        (from.micros(), to.micros()),
+    let below = i64::from(rewrite.replace_below);
+    let (from_us, to_us) = (from.micros(), to.micros());
+    let mut deleted = 0;
+    for table in ["episode", "workload_session"] {
+        deleted += conn.execute(&delete_older_rows_sql(table), (from_us, to_us, below))?;
+    }
+    // A stored row overlaps a row of the rewrite when it ends after the row's start and starts before its end; it
+    // starts in the run, so it also ends after `from`.
+    let after = |start: Timestamp| start.micros().max(from_us);
+    let mut episode = conn.prepare(&delete_replaced_sql(
+        "episode",
+        "resource = ?6 AND entity = ?7",
+    ))?;
+    for e in &rewrite.episodes {
+        deleted += episode.execute(rusqlite::params![
+            after(e.start),
+            from_us,
+            to_us,
+            e.end.micros(),
+            below,
+            i64::from(e.resource),
+            e.entity,
+        ])?;
+    }
+    let mut session = conn.prepare(&delete_replaced_sql("workload_session", "workload = ?6"))?;
+    for s in &rewrite.sessions {
+        deleted += session.execute(rusqlite::params![
+            after(s.start),
+            from_us,
+            to_us,
+            s.end.micros(),
+            below,
+            i64::from(s.workload),
+        ])?;
+    }
+    Ok(deleted)
+}
+
+/// The delete of the older rows of [`delete_replaced_rows`] (`table`, one of a fixed list): those of a version below
+/// `?3` that start in `[?1, ?2)`. A row that starts there ends after `?1` (CHECK `end_ts > start_ts`), so
+/// `end_ts > ?1` changes nothing but lets SQLite search the end index (`episode_end`, `workload_session_end`) instead
+/// of scanning the whole table, which is kept forever (N3R-F06; `the_row_delete_searches_the_end_index`).
+fn delete_older_rows_sql(table: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?1 AND start_ts < ?2 AND version < ?3"
     )
 }
 
-/// The delete of [`delete_rows_of_runs`]. A row that starts in `[?1, ?2)` ends after `?1` (CHECK `end_ts > start_ts`),
-/// so `end_ts > ?1` changes nothing but lets SQLite search the end index (`episode_end`, `workload_session_end`)
-/// instead of scanning the whole table, which is kept forever (N3R-F06; `the_row_delete_searches_the_end_index`).
-fn delete_rows_of_runs_sql(table: &str) -> String {
-    format!("DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?1 AND start_ts < ?2")
+/// The delete of the current rows of [`delete_replaced_rows`] (`table`, one of a fixed list; `key`, its key columns
+/// against `?6` and on): those of version `?5` or later that start in `[?2, ?3)` and overlap a row of the rewrite that
+/// starts at or before `?1` and ends at `?4`. `?1` is the later of that row's start and `?2`, so the end index is
+/// searched as for the older rows (`the_row_delete_searches_the_end_index`).
+fn delete_replaced_sql(table: &str, key: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?2 AND start_ts < ?3 AND start_ts < ?4 \
+         AND version >= ?5 AND {key}"
+    )
 }
 
 /// Applies `rewrite` in one transaction (the writer thread's `Writer::relabel_block`); `spans` are the grown spans
@@ -774,10 +827,8 @@ pub(crate) fn apply(
     let mut rows_deleted = 0;
     let mut rows_inserted = 0;
     if rewrite.relabels() {
-        for table in ["episode", "workload_session"] {
-            for run in &rewrite.replace_rows_in {
-                rows_deleted += delete_rows_of_runs(&tx, table, *run)?;
-            }
+        for run in &rewrite.replace_rows_in {
+            rows_deleted += delete_replaced_rows(&tx, rewrite, *run)?;
         }
         for e in &rewrite.episodes {
             labels::insert_episode(&tx, e)?;

@@ -195,7 +195,7 @@ fn rewrite(w: &Writer, labels: &LabelSeries, series: &[(String, SeriesId)], star
         .expect("read")
         .expect("block");
     let mask = block.older(NEW);
-    let mut out = Rewrite::new(labels.group, ts(start), block.ticks_blob.clone());
+    let mut out = Rewrite::new(labels.group, ts(start), block.ticks_blob.clone(), NEW);
     out.replace_rows_in = runs_of(&block.ticks, &mask, STEP);
     out.labels_read = Some((
         labels.version,
@@ -403,10 +403,11 @@ fn session(start: i64, version: u32) -> SessionRow {
     }
 }
 
-/// The rows that start at a relabelled second are replaced, whatever their version: those of an older version, and one
-/// of the current version at a second relabelled because its version is unknown (its `label.version` chunk moved to
-/// quarantine: item 607, BC-3700; before the fix it stayed beside the rewrite's row). The rows of a second of the
-/// current version (not relabelled), of a kept second and of an earlier block stay.
+/// The rows that start at a relabelled second and that the rewrite derives again are replaced: those of an older
+/// version, and one of the current version at a second relabelled because its version is unknown (its `label.version`
+/// chunk moved to quarantine: item 607, BC-3700; before the fix it stayed beside the rewrite's row of the same
+/// episode or session). The rows of a second of the current version (not relabelled), of a kept second and of an
+/// earlier block stay.
 #[test]
 fn the_episodes_and_sessions_of_the_relabelled_seconds_are_replaced() {
     let dir = TestDir::new("relabel-rows");
@@ -414,7 +415,7 @@ fn the_episodes_and_sessions_of_the_relabelled_seconds_are_replaced() {
     let start = BASE + DAY + 4 * HOUR;
     for (t, v) in [
         (start + HOUR, OLD),
-        (start + HOUR / 2, NEW),
+        (start + HOUR + 60 * SECOND, NEW),
         (start + 2 * HOUR, NEW),
         (start - HOUR, OLD),
     ] {
@@ -466,6 +467,69 @@ fn the_episodes_and_sessions_of_the_relabelled_seconds_are_replaced() {
         .map(|s| ((s.start.micros() - start) / SECOND, s.version))
         .collect();
     assert_eq!(ses, [(-3600, OLD), (3660, NEW), (7200, NEW)]);
+}
+
+/// Item 607's review (BC-3720): a row of the current version that starts at a relabelled second stays unless a row of
+/// the rewrite of the same key overlaps it. A live row that the replay continued from a second before the run (the
+/// live classifier began it again after a restart) is not written again by the rewrite, so deleting it lost it; a row
+/// of another resource, entity or workload is another episode or session. A current row of the same key that the
+/// rewrite's row overlaps is the same one, derived again, and is replaced.
+#[test]
+fn a_current_row_that_no_row_of_the_rewrite_replaces_stays() {
+    let dir = TestDir::new("relabel-rows-current");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    let other_episode = EpisodeRow {
+        entity: "gpu:0".to_owned(),
+        ..episode(start + HOUR + 120 * SECOND, NEW)
+    };
+    let other_session = SessionRow {
+        workload: 2,
+        ..session(start + HOUR + 120 * SECOND, NEW)
+    };
+    for t in [start + HOUR / 2, start + HOUR + 300 * SECOND] {
+        assert!(w.record_episode(episode(t, NEW)));
+        assert!(w.record_session(session(t, NEW)));
+    }
+    assert!(w.record_episode(other_episode));
+    assert!(w.record_session(other_session));
+    w.stage().expect("stage");
+    let mut r = rewrite(&w, &labels, &series, start);
+    r.episodes = vec![episode(start + HOUR + 60 * SECOND, NEW)];
+    r.sessions = vec![session(start + HOUR + 60 * SECOND, NEW)];
+    r.replace_rows_in = vec![(ts(start), ts(start + 4 * HOUR - STEP + 1))];
+    let done = w.relabel_block(&r).expect("relabel");
+    let conn = w.connection();
+    let eps: Vec<(i64, String)> = labels::episodes(conn, ts(BASE), ts(BASE + 2 * DAY))
+        .expect("episodes")
+        .rows
+        .iter()
+        .map(|e| ((e.start.micros() - start) / SECOND, e.entity.clone()))
+        .collect();
+    let ses: Vec<(i64, u8)> = labels::sessions(conn, ts(BASE), ts(BASE + 2 * DAY))
+        .expect("sessions")
+        .rows
+        .iter()
+        .map(|s| ((s.start.micros() - start) / SECOND, s.workload))
+        .collect();
+    let cpu = || "cpu:0".to_owned();
+    let counts = match done {
+        Applied::Done {
+            rows_deleted,
+            rows_inserted,
+            ..
+        } => Some((rows_deleted, rows_inserted)),
+        Applied::Stale => None,
+    };
+    assert_eq!(
+        (counts, eps, ses),
+        (
+            Some((2, 2)),
+            vec![(1800, cpu()), (3660, cpu()), (3720, "gpu:0".to_owned())],
+            vec![(1800, 1), (3660, 1), (3720, 2)],
+        ),
+        "the overlapped row of the same key replaced; the others stay"
+    );
 }
 
 #[test]
@@ -585,7 +649,7 @@ fn a_kept_block_is_not_pending_until_it_changes() {
         .expect("row");
     let kept = Rewrite {
         kept_for: Some(NEW),
-        ..Rewrite::new(labels.group, ts(start), ticks_blob)
+        ..Rewrite::new(labels.group, ts(start), ticks_blob, NEW)
     };
     w.relabel_block(&kept).expect("kept");
     assert_eq!(pending(&w, &labels, NEW), [32, 24, 0]);
@@ -683,7 +747,7 @@ fn a_new_series_gets_its_span_from_the_rewrite() {
     };
     let r = Rewrite {
         chunks: vec![(id, chunk, Some((block.ticks[a], block.ticks[b])))],
-        ..Rewrite::new(labels.group, ts(start), block.ticks_blob.clone())
+        ..Rewrite::new(labels.group, ts(start), block.ticks_blob.clone(), NEW)
     };
     w.relabel_block(&r).expect("relabel");
     let span = w.series_span(id);
@@ -1072,30 +1136,41 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
     assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
 }
 
-/// N3R-F06: the delete of the episodes and sessions of the relabelled seconds searches the end index; it never scans
-/// the whole table (both are kept forever, so a scan would grow every commit with the store's age).
+/// N3R-F06: the deletes of the episodes and sessions of the relabelled seconds (the older rows, and the current rows a
+/// row of the rewrite replaces, item 607) search the end index; they never scan the whole table (both are kept
+/// forever, so a scan would grow every commit with the store's age).
 #[test]
 fn the_row_delete_searches_the_end_index() {
     let dir = TestDir::new("relabel-delete-plan");
     let (w, _, _) = store(&dir);
-    for (table, index) in [
-        ("episode", "episode_end"),
-        ("workload_session", "workload_session_end"),
+    for (table, index, key) in [
+        ("episode", "episode_end", "resource = ?6 AND entity = ?7"),
+        ("workload_session", "workload_session_end", "workload = ?6"),
     ] {
-        let sql = format!("EXPLAIN QUERY PLAN {}", delete_rows_of_runs_sql(table));
-        let mut stmt = w.connection().prepare(&sql).expect("plan");
-        let plan: Vec<String> = stmt
-            .query_map((ts(BASE).micros(), ts(BASE + HOUR).micros()), |r| {
-                r.get::<_, String>(3)
-            })
-            .expect("rows")
-            .collect::<Result<_, _>>()
-            .expect("detail");
-        assert_eq!(
-            plan,
-            [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
-            "{table}"
-        );
+        for (sql, params) in [
+            (delete_older_rows_sql(table), 3),
+            (
+                delete_replaced_sql(table, key),
+                5 + key.matches('?').count(),
+            ),
+        ] {
+            let sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = w.connection().prepare(&sql).expect("plan");
+            let values = [ts(BASE).micros(), ts(BASE + HOUR).micros(), 6, 1, 2, 3, 4];
+            let plan: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params_from_iter(values.iter().take(params)),
+                    |r| r.get::<_, String>(3),
+                )
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("detail");
+            assert_eq!(
+                plan,
+                [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+                "{sql}"
+            );
+        }
     }
 }
 

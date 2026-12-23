@@ -1033,16 +1033,13 @@ before it runs as a service (AGENTS.md §6).
   `label.version` chunk, read in the view in which the plan found the block's older seconds, so a rewrite applied a
   second time, or after another rewrite of the block applied during its plan (a commit the worker stopped waiting
   for), is skipped instead of inserting its rows again, N3R-F04, item 604); the spans of
-  these series (they only grow); the episodes and workload sessions that start at a relabelled second of the block,
-  whatever their version (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap
-  of more than the label group's period between two stored labels, so the rows of kept seconds, of seconds of the
-  current version, of a gap and of a later block gone from the day stay, N3R-F03, N3R-F17), and the replay's ones
-  that start at a relabelled second (inserted with the current version). Item 607 (BC-3700): a second whose
-  `label.version` is unknown (its chunk moved to quarantine, or missing while `label.state` is present) is
-  relabelled although the live classifier may have written its rows at the current version; the delete took only
-  the rows of a version below the current one, so the episode and the session of F10d's 00:00 block, its version
-  chunk moved, were stored twice after the relabel, for every reader of the stored rows (test
-  `a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_sessions`); the day's label rollups
+  these series (they only grow); the episodes and workload sessions that start at a relabelled second of the block:
+  those of an older version, and those of the current version (or a later one) that a replay row of the same key
+  overlaps in time (sessions: the workload; episodes: the resource and the entity), the same episode or session
+  derived again (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap of more
+  than the label group's period between two stored labels, so the rows of kept seconds, of seconds of the current
+  version, of a gap and of a later block gone from the day stay, N3R-F03, N3R-F17), and the replay's ones that start
+  at a relabelled second (inserted with the current version; item 607, next point); the day's label rollups
   (L1 and L2) when the day is before the `label_rollup` mark, and the numeric rollups of the rewritten `label.*`
   series when it is before the `rollup` mark, each only when every sealed row it reads decodes and no sealed row of
   the day is in quarantine (a row moved there after the daily job rolled the day up, N3R-F18): otherwise the stored
@@ -1051,6 +1048,26 @@ before it runs as a service (AGENTS.md §6).
   and the day's labels and rollups then differ for the relabelled seconds; the worker logs such a day once per pass
   and counts it in the pass totals. Inputs, process rows, events, inventory snapshots and annotations are untouched.
   A crash before the commit leaves the old block, after it the new one (failpoint `relabel.before_commit`).
+- **Rows of the current version** (item 607, BC-3700, BC-3720). A second whose `label.version` is unknown (its chunk
+  moved to quarantine, or missing while `label.state` is present) is relabelled although the live classifier may
+  have written its rows at the current version. The delete took only the rows of a version below the current one,
+  so the episode and the session of F10d's 00:00 block, its version chunk moved, were stored twice after the relabel,
+  for every reader of the stored rows (test
+  `a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_sessions`). The first fix deleted
+  every row that starts at a relabelled second, whatever its version, and so lost a live row of the current version
+  that the rewrite does not write again (item 607's review): after a restart at a block boundary (the stop ended the
+  live episode and session in the previous block, the restarted classifier began new ones at its first second), the
+  replay of the next block continues the previous block's episode and session across the gap (no stored version
+  changes there, and a gap below the merge gaps continues them), so its row starts at a second it does not own and
+  is not inserted. On F10d's store stopped at 03:59:55 and started again at 04:00:05, its 04:00 `label.version` chunk
+  moved, the live episode and session of the restart (about 23 min each) were deleted and nothing replaced them
+  (test `a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`, also with an upgrade at the restart).
+  A current row that no replay row of its key overlaps is now kept: its seconds are of the current version, and the
+  replay's rows were derived at that version. The alternative, ending the replay's episodes and session at the first
+  relabelled second after a gap as at a restart, was not taken: a gap is also a run of seconds the online queue
+  dropped (the online classifier continued through it), and a restart of the analytics thread after a caught panic
+  (`Online::restart`) ends the live episodes without a gap, so the plan cannot tell from the gap what the live
+  classifier did; the stored rows say it.
 - **Cursor, no schema change.** The stored data is the cursor: a block is pending while the minimum of its
   `label.version` chunk (`raw_chunk.min_value`) is below the version, or its version chunk counts fewer valid
   samples than its state chunk; plus the `relabel/kept/*` rows. A restart lists the pending blocks again and goes on;

@@ -782,9 +782,10 @@ Resolution = max(sensor LSB, analysis step):
 - Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, one of
   the rewrites of sealed raw rows besides compaction and the blob migration (the other is the repair below). Per
   sealed block of the `labels` group, one transaction replaces its `label.*` chunks (same keys; the ticks row is
-  checked, not rewritten), the episodes and sessions that start at its relabelled seconds, whatever their version
-  (item 607), and that day's label rollups and the numeric rollups of its rewritten `label.*` series when the daily
-  job already wrote them and every row they read decodes (otherwise the stored rollups stay). No schema change: the
+  checked, not rewritten), the episodes and sessions that start at its relabelled seconds (those of an older version,
+  and those of the current version that a replayed row of the same key overlaps, item 607), and that day's label
+  rollups and the numeric rollups of its rewritten `label.*` series when the daily job already wrote them and every
+  row they read decodes (otherwise the stored rollups stay). No schema change: the
   pending blocks are those whose `label.version` chunk has a minimum below the version; `job_state` rows
   `relabel/kept/<block start µs>/<tick count>` record blocks that keep older seconds because their inputs are gone
   or do not decode.

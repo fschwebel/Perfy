@@ -264,7 +264,7 @@ pub(crate) fn stamp(path: &Path, until: Timestamp, version: u32, v4: bool) {
             .map(|s| v4 && s.value == Some(i64::from(State::Capped.code())))
             .collect();
         let mask: Vec<bool> = block.ticks.iter().map(|t| *t < until).collect();
-        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone());
+        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
         for (id, res) in &labels.series {
             let value = |v: f64| store::stored_sample(*res, Some(v));
             let m = metric(*id);
@@ -1852,7 +1852,7 @@ fn age_with_idle0(path: &Path, idle0: &[Timestamp]) {
             }
         };
         let mask: Vec<bool> = vec![true; n];
-        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone());
+        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
         for (id, res) in &labels.series {
             let value = |v: f64| store::stored_sample(*res, Some(v));
             let m = metric(*id);
@@ -2720,6 +2720,91 @@ fn rows_starting_at_0(rows: &RowSpans) -> (usize, usize) {
             .count()
     };
     (in_block(&rows.0), in_block(&rows.1))
+}
+
+/// The live store of `inputs` with the collector stopped after the second `stop` (seconds after T0) and started again
+/// at the next input: the stop ends the open episodes and the open session (`Online::end_input`, as the console host's
+/// stop does), and the classifier begins new ones after the restart. Every block sealed.
+fn restarted_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
+    let mut h = Harness::new(name, true);
+    let (before, after): (Vec<SecondInput>, Vec<SecondInput>) =
+        inputs.iter().cloned().partition(|i| i.t <= at(stop));
+    for i in &before {
+        h.feed(i);
+    }
+    crate::analytics::tests::end_input_after(&mut h, stop);
+    sealed_live(h, &after, false, |_, _| {})
+}
+
+/// Item 607's review (finding relabel607-1, BC-3720): F10d across the 04:00 block boundary, the collector stopped at
+/// 03:59:55 and started again at 04:00:05 (an upgrade that keeps the classifier version, a restart of the service), so
+/// the live store holds the GAME episode and session of 00:00 ended at the stop and those the restarted classifier
+/// began at 04:00:05, all of the current version. The 04:00 block's `label.version` chunk is moved to quarantine: its
+/// seconds' versions are unknown and it is relabelled. The replay continues the 00:00 block's episode and session
+/// across the 10 s gap (no stored version changes there, and the gap is below both merge gaps), so it writes no row
+/// that starts in the 04:00 block. Before the fix the rewrite deleted every row that starts there and inserted none:
+/// the live episode and session of the restart were lost. Second case: the same with an upgrade at the restart (the
+/// 00:00 block of version 4), the 04:00 block planned first. After the relabel the store holds the live rows, each
+/// once.
+#[test]
+fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
+    let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
+    let inputs: Vec<SecondInput> = f10d(ACROSS_04)
+        .into_iter()
+        .map(|mut i| {
+            if i.t > at(stop) {
+                i.t = Timestamp::from_micros(i.t.micros() + (resumed - stop - 1) * SECOND_US);
+            }
+            i
+        })
+        .collect();
+    let live = restarted_live("relabel-restart-boundary-live", &inputs, stop);
+    let live_db = live.dir.join("perfy.db");
+    let live_rows = row_spans(&live_db);
+    let starting = |spans: &[(Timestamp, Timestamp, u32)], from: i64| {
+        spans
+            .iter()
+            .filter(|(start, _, _)| *start >= at(from) && *start < at(from + 4 * 3600))
+            .count()
+    };
+    let mut found = vec![(
+        "live rows starting at 00:00 and 04:00",
+        starting(&live_rows.0, 0) > 0
+            && starting(&live_rows.1, 0) > 0
+            && starting(&live_rows.0, 4 * 3600) > 0
+            && starting(&live_rows.1, 4 * 3600) > 0,
+    )];
+    for (case, upgrade) in [("same version", false), ("upgrade at the restart", true)] {
+        let dir = TestDir::new(&format!("relabel-restart-boundary-{upgrade}"));
+        let db = copy(&live_db, &dir);
+        if upgrade {
+            age_until(&db, at(resumed));
+        }
+        assert_eq!(
+            spoil_chunks(&db, "label.version", at(4 * 3600)),
+            1,
+            "{case}"
+        );
+        assert_eq!(move_spoiled(&db, at(4 * 3600)), 1, "{case}");
+        let pending = pending_starts(&db);
+        relabel_all(&db);
+        let after = row_spans(&db);
+        found.push((
+            case,
+            pending.first() == Some(&at(4 * 3600)) && after == live_rows,
+        ));
+        if after != live_rows {
+            eprintln!("{case}: live {live_rows:?}\nafter {after:?}");
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            ("live rows starting at 00:00 and 04:00", true),
+            ("same version", true),
+            ("upgrade at the restart", true)
+        ]
+    );
 }
 
 /// L3 (BC-977, item 513): F10d across the 04:00 block boundary, the analysed group's stored process block of 04:00
