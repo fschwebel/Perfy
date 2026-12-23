@@ -607,7 +607,9 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   its encoded length, the others grown as they are encoded) and hands that buffer to the slot (`Pipe::write_owned`,
   which ends a write still pending on the slot before it frees the slot's old buffer, SG1A-F10) instead of copying
   it, and drops a reply once encoded, before its frame is written; every other framed write
-  (`FrameConn::write_payload`) hands its frame over too.
+  (`FrameConn::write_payload`) hands its frame over too. Item 595: a handed-over buffer above 64 KiB is freed whole
+  once written, not shrunk to 64 KiB as after `Pipe::write_all`: the next handed-over write replaces the slot's buffer,
+  so a shrunk one cost a reallocation and was then freed unused.
 - Kept blocks (item 506, `perfy-collector` `ipc::kept_reads`): a connection's `QuerySeries` requests read the raw tier
   through the decoded sealed blocks of each series' last read of sealed blocks (`StoreView::query_series_kept`), so
   `perfy export`'s 2 h windows decode a compacted day once per series instead of once per window while the day's

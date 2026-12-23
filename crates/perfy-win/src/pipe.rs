@@ -67,7 +67,9 @@ pub const MAX_NAME: usize = 200;
 /// Largest single read.
 pub const READ_CHUNK: usize = 64 * 1024;
 /// The write buffer a pipe keeps between two writes, bytes at most (R476-B7): the pipe buffer's size, so that the
-/// usual small messages reuse it and a large reply's copy is freed once written.
+/// small messages of [`Pipe::write_all`] reuse it and a large message's copy is freed once written. A buffer handed
+/// over to [`Pipe::write_owned`] above this size is freed whole once written (item 595): the next `write_owned`
+/// replaces the slot's buffer, so a buffer shrunk to this size would be freed unused.
 pub const WRITE_KEPT: usize = 64 * 1024;
 /// How long one wait step lasts while a connect or a client open polls for a stop request or a free
 /// instance.
@@ -722,14 +724,14 @@ impl Pipe {
 
     /// [`Pipe::write_all`] of a buffer the pipe takes over instead of copying it (item 539): `data` becomes the write
     /// slot's buffer, so a reply of several MB is held once while it is written, not twice. Afterwards the slot
-    /// keeps at most [`WRITE_KEPT`] bytes of buffer, as after `write_all`.
+    /// keeps the buffer only when it holds at most [`WRITE_KEPT`] bytes; a larger one is freed whole (item 595).
     pub fn write_owned(&mut self, data: Vec<u8>, timeout: Duration) -> Result<()> {
         let h = self.raw();
         // A write left pending (none should be) is cancelled and waited for before its buffer is replaced
         // (SG1A-F10).
         drop(self.write.replace_buf(h, data));
         let written = self.write_slot(deadline_after(timeout));
-        self.trim_write_slot();
+        self.free_large_write_slot();
         written
     }
 
@@ -739,6 +741,16 @@ impl Pipe {
         if !self.write.pending && self.write.buf.capacity() > WRITE_KEPT {
             self.write.buf.clear();
             self.write.buf.shrink_to(WRITE_KEPT);
+        }
+    }
+
+    /// Frees the write slot's buffer whole when it holds more than [`WRITE_KEPT`] bytes (item 595): after
+    /// [`Pipe::write_owned`], whose next call replaces the buffer, a buffer shrunk as [`Pipe::trim_write_slot`] does
+    /// would cost a reallocation and then be freed unused.
+    fn free_large_write_slot(&mut self) {
+        // No operation is pending here (completed, or cancelled and waited for), so the buffer may be freed.
+        if !self.write.pending && self.write.buf.capacity() > WRITE_KEPT {
+            self.write.buf = Vec::new();
         }
     }
 
@@ -1186,8 +1198,9 @@ mod tests {
         );
     }
 
-    /// Item 539: a buffer handed over is written whole, in order with a copied write after it, and the slot keeps at
-    /// most `WRITE_KEPT` bytes of it afterwards, also after a handed-over write that timed out.
+    /// Item 539: a buffer handed over is written whole, in order with a copied write after it, and the slot keeps none
+    /// of it afterwards, also after a handed-over write that timed out (item 595: the next handed-over write would
+    /// free a kept buffer unused, so one above `WRITE_KEPT` is freed whole rather than shrunk).
     #[test]
     fn os_a_handed_over_buffer_is_written_whole_and_not_kept() {
         let name = test_name();
@@ -1210,12 +1223,12 @@ mod tests {
             .is_err();
         assert_eq!(
             (
-                after_large <= WRITE_KEPT,
+                after_large,
                 got == expected,
                 timed_out,
-                srv.write_capacity() <= WRITE_KEPT
+                srv.write_capacity()
             ),
-            (true, true, true, true)
+            (0, true, true, 0)
         );
     }
 
