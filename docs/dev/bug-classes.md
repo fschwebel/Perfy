@@ -21961,13 +21961,17 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   that keeps them counts (BC-3497). Measure with `capped::Held` and `capped::held::peak` in tests. These count only the
   bytes the read declares, not allocations; a counting allocator would need `unsafe`, which perfy-store forbids
   (testing.md section 6). The review therefore checks that every row or copy a read keeps is declared.
-- **Regression test**: default tier, perfy-store `sealed_read_memory_tests`:
+- **Regression test**: default tier, perfy-store `sealed_read_memory_tests` and perfy-collector `relabel::tests`:
   - `the_raw_read_holds_one_block_of_rows_at_a_time`
   - `the_label_rollup_read_holds_one_row_at_a_time`
   - `the_kept_label_rollup_read_holds_at_most_the_kept_bound_and_one_row`
   - `the_compaction_holds_one_ticks_row_at_a_time`
   - `the_kept_label_rollup_hit_holds_one_row_at_a_time` (4f8dccbb: the hit path `rows_unchanged`)
   - The first four fail on the base with the earlier reads' holdings counted.
+  - `the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound` (perfy-collector, item 574): capped chunks
+    are read while the capped version chunk is kept; peak 21 414 904 bytes, above `OLD_CHUNKS_READ` plus one cap and at
+    most `OLD_CHUNKS_HELD`. It failed with the batch limit removed (42 830 043 bytes held, on 9c363d30's layout) and
+    fails with the kept version chunk left out of the count (peak 10 708 990).
 - **Instances**:
   - item 543 (0b44f3a8), 2026-12-22, fixed: `reader::read_sealed`; `label_rollup::sealed_rows` (replaced by the reads
     inside `records` and `rows_unchanged`, the kept copy bounded at 8 MiB); the ticks rows of
@@ -21975,10 +21979,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: `relabel::read_label_block` and `rmsdk_repair::read_block` read one block by design.
     `rollup::load`, `format_stats`, the migration's `count_blobs` and `rewrite_pass`, `labels::episodes`, `sessions` and
     `longest_sessions` decode each row as they read it. The compaction already read its chunks one at a time. Stage rows
-    and process blocks are TM-91's separate uncapped residual.
-  - Open (next step 574), at one block's scale: the relabel's plan (perfy-collector
-    `relabel::plan_block_with`) reads every old label chunk of a block at once so that the read view is dropped before
-    pacing (N3R-F02): up to about 278 MB at the chunk cap for the 26 label series, above DEC-81's 100 MB.
+    and process blocks are TM-91's separate uncapped residual. perfy-collector `relabel_worker` reads only the
+    `label.version` chunk of a block (`chunk_read`).
+  - item 574 (9c363d30, 2c8d6134), 2026-12-23, fixed: perfy-collector `relabel::plan_block_with` reads the block's old
+    label chunks in batches of about `relabel::OLD_CHUNKS_READ` (4 MiB), each in its own view
+    (`relabel::each_old_chunk`). It holds at most `relabel::OLD_CHUNKS_HELD` (25 608 248 bytes) at once, where it used
+    to read every chunk in one view (about 278 MB with 26 label series at their caps, computed).
 
 ### BC-3497 A byte bound that counts the blobs but not the containers that hold them
 
@@ -22818,3 +22824,75 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the same form (`winit-0.30.13\src\platform_impl\windows\window.rs:1234`).
   - Checked and left: a git-checkout dependency (`git\checkouts\...`) shows its file name alone; none links into
     perfy.exe.
+
+### BC-3625 A costly per-request read bounded per caller but not per process, read outside the process's read turns
+
+- **Class**: a pool request with a large memory peak (tens of MB) is limited per caller (a slot per SID, job slots), but
+  it reads outside the process's read turns (`read_turns`). Two callers, or the request plus an Advice evaluation or a
+  relabel step, then hold their peaks at the same time. The process goes over DEC-81's budget while each part alone is
+  under it. Variants: a job that drops its turn before it reads, and a job that reads after its caller already got the
+  timeout.
+- **Seen in**: item 572 (7276bc89, then 4cffb9ca after its review), 2026-12-23. On a store written to the caps of
+  `MachineFacts::from_items`, an Explain adds about 60 MB. On a release console host, two callers' Explains reached
+  136.9-138.4 MB, and an Explain beside a 7-day Advice evaluation reached up to 110.7 MB. The residual was found by item
+  562's review (TM-91).
+- **Search**: `rg -n "on_pool_capped|on_pool\(" crates/perfy-collector/src/ipc/session.rs`. For each request: is its
+  peak documented or measured above a few MB, and does its job take `ctx.turns` and keep the turn bound until the read
+  ends? Also check every evaluation path outside `advice_bg::taking_turns`.
+- **Prevention**:
+  - A large reader takes a read turn: `ReadTurns::explain` until its request's deadline (no read once the deadline has
+    passed), or `ReadTurns::advice` with its bound.
+  - The job is a function that runs the read inside the turn (`session::explain_in_turn`, `session::advice_on_pool`).
+  - Each turn's doc comment says what the turn bounds. TM-93 lists which reads take turns.
+- **Regression test**: default tier, perfy-collector:
+  - `read_turns::tests::explains_of_several_callers_never_read_together`,
+    `an_explain_and_an_evaluation_wait_for_each_other`,
+    `an_explain_waiting_at_its_deadline_does_not_read_and_leaves_the_relabel_its_turn`,
+    `an_explain_asked_past_its_deadline_does_not_read_with_the_turns_free`,
+    `an_evaluation_waits_at_most_its_bound_for_an_explain`, `a_relabel_waits_while_an_explain_reads`.
+  - `ipc::tests::os_an_explain_during_an_evaluation_waits_for_its_turn_and_gives_the_reply_it_gives_alone`,
+    `two_callers_explains_during_an_evaluation_each_give_the_reply_given_alone`,
+    `os_an_explain_still_waiting_at_its_deadline_times_out_and_leaves_the_turns_free`.
+  - `ipc::tests::the_explain_job_holds_its_turn_while_it_reads` (fails with the turn dropped before the read),
+    `the_explain_job_never_reads_when_its_turn_is_not_free_at_its_deadline` (fails when the job reads after a refused
+    turn), `os_an_advice_on_the_pool_waits_while_an_explain_reads` (fails without the pool Advice's turn).
+- **Instances**:
+  - item 572 (7276bc89), 2026-12-23: `Explain` (fixed: the job reads in its turn).
+  - found by the class search (7276bc89), 2026-12-23: an `Advice` evaluated on the query pool when the background worker
+    did not start (fixed: it takes the Advice turn; tested since 4cffb9ca through `session::advice_on_pool`).
+  - review of item 572 (4cffb9ca), 2026-12-23: an Explain job that started after its deadline and found the turns free
+    took the turn and read, although its caller already had `Timeout` (fixed: `ReadTurns::explain` returns `None` once
+    the deadline has passed).
+  - Checked and left: Timeline, Compare, Sessions, QuerySeries, QuerySeriesMeans, QueryRecords and HistorySpan still
+    read beside a relabel step and beside each other (TM-93 lists them). Their peaks were not measured.
+
+### BC-3626 A background worker that yields to requests with no spacing waits without bound
+
+- **Class**: a background worker takes its turn only when no higher-priority request runs or waits, for example a count
+  that must reach zero. The requests come from callers that can ask again as soon as they get their answer: they are
+  limited only by per-caller slots, with no schedule. Two callers then keep one request running or waiting at every
+  moment, and the worker never gets its turn, with no bound and no error.
+- **Seen in**: review of item 572 (4cffb9ca), 2026-12-23. `ReadTurns::take_relabel` took the turn only with
+  `evaluations == 0`, and since item 572 Explains count in `evaluations`. Two reader accounts looping Explain would
+  block the relabel for as long as they looped. The same applies to two callers' Advice evaluated on the query pool when
+  the worker did not start.
+- **Search**: `rg -n "Condvar|wait_timeout" crates --type rust`. For each wait whose condition is "no other request runs
+  or waits": are the requesters spaced (a schedule, a single thread that lets the count drop to zero), or can two
+  callers keep it above zero?
+- **Prevention**: the next turn (`read_turns` `relabel_next`). An evaluation or an Explain that ends while the relabel
+  waits gives the relabel the next turn, ahead of anything else waiting. The others wait for one step, which stops at
+  its next pacing point. An Advice evaluation still waits at most `ADVICE_WAIT`. A stopped relabel gives up the next
+  turn and wakes the waiters. The rule is stated in read_turns.rs's module doc, analytics.md section 11.3 and TM-93.
+- **Regression test**: default tier, perfy-collector
+  `read_turns::tests::a_relabel_takes_its_turn_between_the_explains_of_two_callers_that_ask_again_at_once` and
+  `a_relabel_takes_its_turn_between_the_pool_evaluations_of_two_callers_that_ask_again_at_once`. Two callers loop turns
+  of 20 ms each, and the relabel must take its turn within 1 s. Without the next turn both fail (no turn after 3 s).
+  With the next turn given only after Explains, the pool test fails.
+- **Instances**:
+  - review of item 572 (4cffb9ca), 2026-12-23: Explain requests (fixed: next turn).
+  - found by the class search (4cffb9ca), 2026-12-23: an Advice evaluated on the query pool when the background worker
+    did not start (fixed: the same next turn).
+  - Checked and left: the background worker's Advice evaluations. One thread runs them, so the count drops to zero
+    between two of them, and the as-of-now evaluations are spaced by `Schedule`. One that ends while the relabel waits
+    also gives it the next turn now. The other Condvar waits in the workspace (advice_bg wake, handlers totals scan,
+    layout `SuspendAck`, perfy-collect runtime and schedule, perfy-win power) do not wait for other requests to clear.
