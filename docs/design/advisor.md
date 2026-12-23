@@ -3365,14 +3365,18 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   read precede its first reading read (`NotRead::oldest`) and reads its envelope before the window in a fixed number
   of queries (§3 D16); D11 takes each drive's own spans, so that two drives of one model are told apart (§3 D11); the
   doctor lists no sub-period piece of a gap beside a span ([sensors.md](sensors.md) §16). Item 584 (BC-977): a raw
-  row moved to quarantine (item 529) gives these readers the span the same row left undecodable in place gives. Where
-  the query read raw data (the raw tier, and on a rollup tier the days from the daily job's rollup mark on, which the
-  result names as `QueryResult::raw_from`, [storage.md](storage.md) §11), such a row reads as a gap, so its block is not
-  read. A rolled-up day reads its stored rollup: one written while the row decoded holds the block's samples, as for
-  the row left in place, and the block gives no span; one written once the row no longer decoded (the daily job's
-  rollup step meets such a row, then the job moves it) or after the move holds none of them, and the block is not read
-  where every bucket of the rollup over it holds no sample. Residual: a block whose samples were all unusable, moved
-  after its day's rollup was written, reads as not read there, where the row left in place reads as a gap. Before, a
+  row moved to quarantine (item 529) gives these readers a span. Where the query read raw data (the raw tier, and on a
+  rollup tier the days from the daily job's rollup mark on, which the result names as `QueryResult::raw_from`,
+  [storage.md](storage.md) §11), such a row reads as a gap, so its block is not read, as the same row left
+  undecodable in place. A rolled-up day reads its stored rollup: one written while the row decoded holds the block's
+  samples, as for the row left in place, and the block gives no span; one written once the row no longer decoded (the
+  daily job's rollup step meets such a row, then the job moves it) or after the move holds none of them, and the block
+  is not read where every bucket of the rollup over it holds no sample. There the moved row differs from the row left
+  in place, which reads as a gap because the query reads no raw row of a rolled-up day: the block's seconds are
+  unknown, not time without data, and the row left in place over such a rollup lasts only until the same daily job
+  moves it (review 584-tests-2). A moved block over a day whose rollup does not decode adds no second span to the
+  day's (review 584-tests-1). Residual: a block whose samples were all unusable, moved after its day's rollup was
+  written, reads as not read there, where the row left in place reads as a gap. Before, a
   moved raw row read as time without data where the query read raw data, and H1-01 sized the need without its seconds
   (tests `advice_points_tests::the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read`,
   `h1_01_reads_a_*`). A rollup row moved to quarantine still reads as a gap on every tier, since it keeps no series

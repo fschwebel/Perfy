@@ -2456,6 +2456,42 @@ fn h1_01_reads_a_chunk_moved_after_its_days_rollup_from_the_rollup() {
     assert_eq!(read_as_spoiled(&reads), (false, true), "{reads:#?}");
 }
 
+/// Review 584-tests-1: the third day's 00:00 `mem.commit` chunk spoiled in place, then the next day's daily job, which
+/// rolls the day up without the chunk's 4 h and moves the chunk to quarantine; then the day's rollups spoiled too (one
+/// span of the whole day). The moved chunk lies in a gap of the result, but the day's span already covers it: the
+/// envelope of the day holds one span and H1-01 counts the day's 86400 s once. Without the check that a held span
+/// covers a moved part, the chunk's 4 h were a second span of the envelope (measured: 2 spans; H1-01's seconds stay
+/// 86400, but a reader that lists the spans, such as the doctor's spans not read, listed the 4 h a second time).
+#[test]
+fn h1_01_counts_a_chunk_moved_from_a_day_whose_rollup_does_not_decode_once() {
+    let now = T0 + 3 * DAY + H;
+    let mem = EntityKey::memory();
+    let store = Store::build("points-584-h1-both");
+    store.spoil("mem.commit", &mem, T0 + 2 * DAY);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    w.run_daily(ts(now), &JobPolicy::default())
+        .expect("daily job");
+    drop(w);
+    let e = store.entry("mem.commit", &mem);
+    let moved = store
+        .view()
+        .quarantined_blocks(e.group, e.id, ts(T0 + 2 * DAY), ts(T0 + 3 * DAY))
+        .expect("quarantine")
+        .len();
+    let (spans, seconds) = store.rollups_spoiled(("mem.commit", &mem, T0 + 2 * DAY), |s| {
+        let (_, spans) = crate::advice_reads::query_known(
+            &s.view(),
+            &e,
+            (ts(T0 + 2 * DAY), ts(T0 + 3 * DAY)),
+            24,
+        )
+        .expect("query");
+        (spans.len(), h1_01(s, now).1.seconds)
+    });
+    assert_eq!((moved, spans, seconds), (1, 1, 86_400));
+}
+
 /// Item 584: a `mem.commit` chunk of the third day spoiled in place, then the next day's daily job: its rollup step
 /// meets the chunk, so the day's rollups leave its 4 h out, and the job moves the chunk to quarantine. H1-01 reads the
 /// day from those rollups, whose buckets over the block hold no sample: the block is not read (14400 s, named as moved

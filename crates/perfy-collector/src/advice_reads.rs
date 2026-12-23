@@ -53,11 +53,14 @@
 //! read through [`query_known`], whose spans come from `QueryResult::corrupt`, the stored rows the query could not
 //! decode and returned as a gap (a rollup row's span is its UTC day).
 //!
-//! Item 584 (ENVELOPE-MOVED-ROWS, BC-977): a raw row moved to quarantine gives an envelope the span the same row left
-//! undecodable in place gives: over the part of the range the query read from raw data (`QueryResult::raw_from`), and
-//! over a rolled-up day only where its stored rollup holds no sample of the row's block (the daily job wrote it once
-//! the row no longer decoded); a rollup written while the row decoded holds them, and the block gives no span there
-//! ([`query_known`]).
+//! Item 584 (ENVELOPE-MOVED-ROWS, BC-977): a raw row moved to quarantine gives an envelope a span over the part of the
+//! range the query read from raw data (`QueryResult::raw_from`), as the same row left undecodable in place does. Over a
+//! rolled-up day it gives one only where the day's stored rollup holds no sample of the row's block (the daily job
+//! wrote it once the row no longer decoded); a rollup written while the row decoded holds them, and the block gives
+//! no span there. On such a day the moved row differs from the row left in place, which reads as a gap (the query
+//! reads no raw row of a rolled-up day, so it meets no undecodable one): its seconds are unknown, not time without
+//! data, and the quarantine row names the block, so it is reported as not read (review 584-tests-2). The row left in
+//! place over such a rollup lasts only until the same daily job moves it ([`query_known`]).
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -239,16 +242,19 @@ const DAY_US: i64 = 86_400_000_000;
 /// rollup row, or a sealed block read for a day without one), whose data the query returns as a gap. A reader of an
 /// envelope takes those spans as not read, never as time without data.
 ///
-/// Item 584 (BC-977): the raw rows of `e` moved to quarantine (item 529) read as the same rows left undecodable in
-/// place. Where the query read raw data (`QueryResult::raw_from` on: the raw tier, and the days not rolled up yet on a
-/// rollup tier), such a row reads as a gap, so its block gives a span. A rolled-up day reads its stored rollup: one
-/// written while the row decoded holds the block's samples, as for the row left in place, and the block gives no span;
-/// one written once the row no longer decoded (the daily job's rollup step meets such a row, then the job moves it) or
-/// after the move holds none of them, and the block gives a span where every bucket of the rollup over it holds no
-/// sample (a gap of the result). Residual: a block whose samples were all unusable, moved after its day's rollup was
-/// written (the rollup's buckets over it count none either), also reads as not read, where the row left in place
-/// reads as a gap. A rollup row moved to quarantine reads as a gap on every tier: it keeps no series (advisor.md
-/// §12.5a).
+/// Item 584 (BC-977): the raw rows of `e` moved to quarantine (item 529). Where the query read raw data
+/// (`QueryResult::raw_from` on: the raw tier, and the days not rolled up yet on a rollup tier), such a row reads as a
+/// gap, so its block gives a span, as the same row left undecodable in place does. A rolled-up day reads its stored
+/// rollup: one written while the row decoded holds the block's samples, as for the row left in place, and the block
+/// gives no span; one written once the row no longer decoded (the daily job's rollup step meets such a row, then the
+/// job moves it) or after the move holds none of them, and the block gives a span where every bucket of the rollup
+/// over it holds no sample (a gap of the result). There the moved row is reported as not read, while the same row left
+/// in place reads as a gap, the query reading no raw row of a rolled-up day (review 584-tests-2): the block's seconds
+/// are unknown, not time without data, and the row left in place over such a rollup lasts only until the same daily
+/// job moves it. Residual: a block whose samples were all unusable (the rollup's buckets over it count none either),
+/// moved after its day's rollup was written, also reads as not read. A moved part that a span already held covers (a
+/// rollup row of the day that does not decode) is not added again (review 584-tests-1). A rollup row moved to
+/// quarantine reads as a gap on every tier: it keeps no series (advisor.md §12.5a).
 pub(crate) fn query_known(
     view: &StoreView,
     e: &SeriesEntry,

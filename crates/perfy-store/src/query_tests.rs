@@ -231,8 +231,6 @@ fn columns(w: &Writer, s: SeriesId, from: i64, to: i64, px: u32, tier: Tier) -> 
     .expect("query")
 }
 
-/// With columns aligned on whole buckets, every tier gives the same columns with the same minimum and
-/// maximum; first and last of a coarser tier lie within them.
 /// `r` without the parts it names (`rolled_from`, `raw_from`, item 584): the envelope, for the tests that compare a
 /// day computed from raw samples with its stored rollup.
 fn envelope(mut r: QueryResult) -> QueryResult {
@@ -241,6 +239,8 @@ fn envelope(mut r: QueryResult) -> QueryResult {
     r
 }
 
+/// With columns aligned on whole buckets, every tier gives the same columns with the same minimum and
+/// maximum; first and last of a coarser tier lie within them.
 #[test]
 fn coarser_tiers_contain_finer_ones() {
     let dir = TestDir::new("query-containment");
