@@ -813,6 +813,8 @@ before it runs as a service (AGENTS.md §6).
   slices of 30 min with one short read view per slice (an open read transaction would keep the WAL from being
   checkpointed); no view is open while the relabel paces or pauses: the block's old chunks are read in batches of
   about `relabel::OLD_CHUNKS_READ` (4 MiB), each in its own view that first finds the block's ticks row unchanged,
+  and its `label.version` chunk the one the plan read with the block (item 604: otherwise the block is listed
+  again, so no batch is read from the state after another rewrite of the block),
   and each view is dropped before its chunks are patched (N3R-F02, N3R-F01; item 574: the chunks of an ordinary
   block take one view, and the plan holds at most `relabel::OLD_CHUNKS_HELD`, 25 608 248 bytes, of old chunks at
   once, where reading every chunk in one view held up to about 278 MB with 26 label series at their caps). The plan
@@ -1019,8 +1021,9 @@ before it runs as a service (AGENTS.md §6).
   another group are never read as labels, N3R-F07): the block's `label.*`
   chunks (the relabelled ticks take the new values, the other ticks keep theirs; the ticks row is not rewritten and
   must still be the one read, so a block compacted or deleted since is skipped and planned again, and so must the
-  `label.version` chunk, so a rewrite applied a second time is skipped instead of inserting its rows again,
-  N3R-F04); the spans of
+  `label.version` chunk, read in the view in which the plan found the block's older seconds, so a rewrite applied a
+  second time, or after another rewrite of the block applied during its plan (a commit the worker stopped waiting
+  for), is skipped instead of inserting its rows again, N3R-F04, item 604); the spans of
   these series (they only grow); the episodes and workload sessions of an older version that start at a relabelled
   second of the block (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap
   of more than the label group's period between two stored labels, so the rows of kept seconds, of a gap and of a
@@ -1573,7 +1576,9 @@ Verification:
   rewrite keeps). Counted bytes, test profile (`relabel::tests::the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound`,
   four of a block's 29 chunks at the cap, the `label.version` chunk and three read after it, so that a capped chunk
   is read while the version chunk is kept, the bound's worst case): 21 414 904 bytes held at most, more than
-  `OLD_CHUNKS_READ` and one cap and under the bound, against 42 830 607 for the same block read in one view. The label chunks of the F10d test store's 4 h blocks take 1.5 to 1.8 KB, so an ordinary
+  `OLD_CHUNKS_READ` and one cap and under the bound, against 42 830 607 for the same block read in one view (since
+  item 604, which keeps the version chunk from the plan's first view and compares it in each view: 21 415 962 and
+  53 537 579). The label chunks of the F10d test store's 4 h blocks take 1.5 to 1.8 KB, so an ordinary
   block is still read in one view; the plan is the same with one view per chunk, one view in all, or the default
   (`a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_them_in_one`, 4 h blocks and a
   compacted day), and a chunk over its cap read in a later view is refused as before

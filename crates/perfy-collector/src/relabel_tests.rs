@@ -486,7 +486,10 @@ fn labels(path: &Path, from: Timestamp, to: Timestamp) -> Vec<StoredLabel> {
         .labels
 }
 
-fn rows(path: &Path) -> (Vec<EpisodeRow>, Vec<SessionRow>) {
+/// The episode and session rows of a store.
+type Rows = (Vec<EpisodeRow>, Vec<SessionRow>);
+
+fn rows(path: &Path) -> Rows {
     let view = StoreView::open(path).expect("view");
     let (from, to) = (Timestamp::from_micros(0), Timestamp::from_micros(i64::MAX));
     let mut e = view.episodes(from, to).expect("episodes").rows;
@@ -1198,7 +1201,8 @@ fn set_label_chunks(db: &Path, start: Timestamp, series: &[SeriesId], bytes: usi
 
 /// Item 574 (BC-3496): in a damaged or tampered store whose 00:00 block holds four label chunks at their size cap
 /// (`chunk::MAX_BLOB`), the `label.version` chunk and three read after it, the read of the block's old chunks holds at
-/// most [`OLD_CHUNKS_HELD`] bytes at once, and gives every label series' chunk in order and the version chunk to keep.
+/// most [`OLD_CHUNKS_HELD`] bytes at once, the version chunk the plan keeps from its first view counted (item 604), and
+/// gives every label series' chunk in order.
 /// The capped chunks read after the version chunk make the bound's worst case: a batch's capped chunk beside the
 /// kept version chunk, more than [`OLD_CHUNKS_READ`] and one cap (so the test fails if the kept version chunk is
 /// left out of the count). Read in one view, as before the item, the same store holds more than the bound. Four
@@ -1230,20 +1234,24 @@ fn the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound() {
     capped.extend(before.into_iter().rev().take(more));
     capped.push(labels.version);
     assert_eq!(set_label_chunks(&db, start, &capped, cap), 4);
+    let kept = sealed(&db)
+        .expect("view")
+        .chunk_read(labels.version, start)
+        .expect("version chunk");
     let read = |budget: usize| {
         held::reset();
         let mut given = Vec::new();
-        let read = each_old_chunk(&db, &labels, &block, &ids, budget, |id, old| {
+        let read = each_old_chunk(&db, &labels, &block, &kept, &ids, budget, |id, old| {
             given.push((id, old.map_or(0, <[u8]>::len)));
             Ok(true)
         })
         .expect("read");
-        let OldChunks::Read(version) = read else {
+        let OldChunks::Read = read else {
             panic!("{read:?}");
         };
-        (held::peak(), given, version.map_or(0, |v| v.len()))
+        (held::peak(), given)
     };
-    let (peak, given, version) = read(OLD_CHUNKS_READ);
+    let (peak, given) = read(OLD_CHUNKS_READ);
     let (one_view, ..) = read(usize::MAX);
     let order: Vec<SeriesId> = given.iter().map(|(id, _)| *id).collect();
     assert_eq!(
@@ -1252,9 +1260,9 @@ fn the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound() {
             one_view > OLD_CHUNKS_HELD,
             order == ids,
             given.iter().filter(|(_, len)| *len == cap).count(),
-            version,
+            matches!(&kept, store::ChunkRead::Blob(v) if v.len() == cap),
         ),
-        (true, true, true, 4, cap),
+        (true, true, true, 4, true),
         "peak {peak}, in one view {one_view}, bound {OLD_CHUNKS_HELD}"
     );
 }
@@ -1494,6 +1502,111 @@ fn a_rewrite_applied_twice_is_stale_the_second_time() {
     let once = rows(&db);
     assert_eq!(w.relabel_block(&r).expect("second"), Applied::Stale);
     assert_eq!(rows(&db), once, "no row inserted twice");
+}
+
+/// What a second plan of the aged 00:00 block gave while the store's writer applied the first plan's rewrite R0 at
+/// its pacing call `apply_at(k)` (`k`: the pacing calls of the first plan before its replay ended), with the old chunks
+/// read in views of about `old_read` bytes (item 604, BC-3690): "changed" ([`Planned::Changed`]), or a rewrite as
+/// "stale" or "applied" when the writer applied it after the plan; with the episode and session rows after R0 and at
+/// the end.
+fn plan_while_a_rewrite_applies(
+    name: &str,
+    old_read: usize,
+    apply_at: impl Fn(usize) -> usize,
+) -> (String, Rows, Rows) {
+    let dir = TestDir::new(name);
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let mut w = writer(&db);
+    let (r0, replay_calls) = {
+        let mut host = TestHost::new(&mut w);
+        let planned =
+            plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host).expect("plan");
+        let Planned::Rewrite(r0, _) = planned else {
+            panic!("{planned:?}");
+        };
+        (r0, host.replay_end.map_or(0, |(.., calls)| calls))
+    };
+    let call = apply_at(replay_calls);
+    let after_r0 = std::cell::RefCell::new(None);
+    let planned = {
+        let mut host = TestHost::new(&mut w);
+        host.hook = Some(Box::new(|w: &mut Writer, n: usize| {
+            if n == call {
+                assert!(matches!(
+                    w.relabel_block(&r0).expect("R0"),
+                    Applied::Done { .. }
+                ));
+                *after_r0.borrow_mut() = Some(rows(&db));
+            }
+        }));
+        plan_block_with(
+            &db,
+            at(0),
+            NOW,
+            &ClassifierConfig::default(),
+            &mut host,
+            Some(KEPT_BLOCKS),
+            old_read,
+        )
+        .expect("plan")
+    };
+    let outcome = match planned {
+        Planned::Changed => "changed".to_owned(),
+        Planned::Rewrite(r, _) => match w.relabel_block(&r).expect("second") {
+            Applied::Stale => "stale".to_owned(),
+            Applied::Done { .. } => "applied".to_owned(),
+        },
+        other => format!("{other:?}"),
+    };
+    let after_r0 = after_r0
+        .into_inner()
+        .unwrap_or_else(|| panic!("R0 not applied at pacing call {call}"));
+    (outcome, after_r0, rows(&db))
+}
+
+/// Item 604 (BC-3690): the writer applies a rewrite R0 of the 00:00 block (a commit the worker gave up waiting for)
+/// at the first pacing call of a second plan of the same block, during its replay. The second plan computed the
+/// block's older seconds before R0: it is listed again or refused, and the block's episodes and sessions are R0's,
+/// none inserted twice.
+#[test]
+fn a_plan_whose_block_is_rewritten_during_its_replay_inserts_no_row_twice() {
+    let (outcome, after_r0, end) =
+        plan_while_a_rewrite_applies("relabel-rewritten-replay", OLD_CHUNKS_READ, |_| 1);
+    assert_eq!(
+        (
+            outcome.as_str() == "changed" || outcome == "stale",
+            end == after_r0
+        ),
+        (true, true),
+        "{outcome}"
+    );
+}
+
+/// Item 604 (BC-3690): [`a_plan_whose_block_is_rewritten_during_its_replay_inserts_no_row_twice`] with the old
+/// chunks read in one view per chunk.
+#[test]
+fn a_plan_whose_block_is_rewritten_during_its_replay_inserts_no_row_twice_with_a_view_per_chunk() {
+    let (outcome, after_r0, end) =
+        plan_while_a_rewrite_applies("relabel-rewritten-replay-views", 0, |_| 1);
+    assert_eq!(
+        (
+            outcome.as_str() == "changed" || outcome == "stale",
+            end == after_r0
+        ),
+        (true, true),
+        "{outcome}"
+    );
+}
+
+/// Item 604 (BC-3690): with the old chunks read in one view per chunk, the writer applies R0 after the first view,
+/// at the pacing call before the first chunk is patched: the next view finds the block's `label.version` chunk
+/// changed, and the plan is listed again rather than patching the later chunks from the state after R0.
+#[test]
+fn a_block_rewritten_between_two_views_of_its_old_chunks_is_changed() {
+    let (outcome, ..) =
+        plan_while_a_rewrite_applies("relabel-rewritten-views", 0, |replay| replay + 1);
+    assert_eq!(outcome, "changed");
 }
 
 /// 322 (review L2, BC-3024): a crash leaves the last two seconds the online classifier read without labels (it was
