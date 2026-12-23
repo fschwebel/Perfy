@@ -21,7 +21,7 @@
 //!   passed.
 
 use crate::advice_cmd::{checkpoint, disk_model};
-use crate::advice_reads::{NotReadSeries, UnreadSpan, query_known, unread_after};
+use crate::advice_reads::{NotReadSeries, UnreadSpan, query_known, round_up, unread_after};
 use perfy_analyze::advice::inputs::{
     DriveDay, DriveWrites, FILL_LEVEL_MINUTES, LONG_WRITE_MIN_BPS, LONG_WRITE_RUN_MINUTES,
     LatestFill,
@@ -198,9 +198,9 @@ fn day_fills(
     // stops at `now`; one column read the hour rollups, whose bucket holding `now` runs past it.
     let end = now.micros().min(newest.saturating_add(DAY_US));
     if end > newest {
-        let minutes = end
-            .saturating_sub(newest)
-            .saturating_add(MINUTE_US - 1)
+        // Item 587 (BC-3573): `end - newest` lies in (0, DAY_US], far below the top of the range.
+        let minutes = round_up(end.saturating_sub(newest), MINUTE_US)
+            .unwrap_or(DAY_US)
             .div_euclid(MINUTE_US);
         let px = u32::try_from(minutes)
             .unwrap_or(DAY_MINUTES)

@@ -1105,11 +1105,15 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   only the oldest kept reading (a lifetime count does not fall), so it does not withhold the verdict: it is passed as
   `NotRead::oldest`, the count is judged over its window, and a count unchanged in the readings read is "unchanged since
   the oldest reading Perfy could read, on <date> (the older readings Perfy keeps could not be read)", the date being
-  that of the first day read; the series is a missing input. Before, the drive was not judged for as long as its
-  oldest kept day stayed in the store. Review 557-robustness-1 (BOUND, BC-975): the envelope before the 30 days is one
-  query in one column per UTC day, and the side of each such span is decided from those columns, with one more
-  one-column query only for a span that starts or ends inside the first or last column read (at most two days); before,
-  each span made two queries over the kept history
+  that of the first UTC day after those spans that holds a reading read; the series is a missing input. Before, the
+  drive was not judged for as long as its oldest kept day stayed in the store. Item 587 (BC-3619): an envelope column
+  is one to two days wide, so the first column read can span two day starts; the date comes from one more query over
+  that column, one column per UTC day (at most three days), after one column for the part day before its first
+  midnight. Before, it was the first day start in that column, a day early when that day held no data
+  (`d16_dates_the_oldest_reading_it_could_read_by_the_first_day_holding_one`). Review 557-robustness-1 (BOUND,
+  BC-975): the envelope before the 30 days is one query in one column per UTC day, and the side of each such span is
+  decided from those columns, with one more one-column query only for a span that starts or ends inside the first or
+  last column read (at most two days); before, each span made two queries over the kept history
   (`d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time`).
 
 - Item 410 (2026-11-22, gap G-02 of the coverage catalogue, review-notes/advice-reliability-2026-11-22/W5-coverage.md):

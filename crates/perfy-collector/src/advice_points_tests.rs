@@ -2652,6 +2652,77 @@ fn d16_says_nothing_unchanged_from_a_rollup_before_its_window_that_does_not_deco
     );
 }
 
+/// Item 587 (BC-3619): a store with one SATA disk's `disk.reallocated` read every hour, 5 at the last hour of the day
+/// [`HISTORY_T0`], none on the next day, then 8 every hour from the day after up to [`GAP_NOW`]. D16's envelope before
+/// its window spans 60 h from the first reading, in two columns of 30 h: the first one holds the first reading, the
+/// whole next day and the first 5 h of the third day.
+fn reallocated_gap_history(name: &str) -> Store {
+    let dir = TestDir::new(name);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data directory");
+    let db = data.join(crate::datadir::DB_FILE);
+    let mut w = Writer::new(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    );
+    w.register_group(FAST, "1s", 1_000_000).expect("group");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let mut d = metrics::desc("disk.reallocated", hdd, "ata").expect("series");
+    if d.kind == SeriesKind::Delta {
+        d.counter_bits = Some(64);
+    }
+    let first = HISTORY_T0 + 23 * H;
+    let id = w.register_series(&d, FAST, ts(first)).expect("register");
+    let ticks = std::iter::once(first).chain((HISTORY_T0 + 2 * DAY..GAP_NOW).step_by(H as usize));
+    for t in ticks {
+        w.accept(&GroupFrame {
+            group: FAST,
+            tick: ts(t),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(if t < HISTORY_T0 + DAY { 5.0 } else { 8.0 }),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    w.run_daily(ts(GAP_NOW), &JobPolicy::default())
+        .expect("daily job");
+    w.seal_due(ts(GAP_NOW)).expect("seal");
+    w.stage().expect("stage");
+    drop(w);
+    Store { db, _dir: dir }
+}
+
+/// The evaluation time of [`reallocated_gap_history`]: D16's window starts 60 h after its first reading.
+const GAP_NOW: i64 =
+    HISTORY_T0 + 23 * H + 60 * H + perfy_analyze::advice::health::D16_RISE_DAYS * DAY;
+
+/// Item 587 (BC-3619): with the first day's rollups spoiled, D16 dates "the oldest reading Perfy could read" by the
+/// first day that holds a reading read, the third day, though the first column read of its envelope starts the day
+/// before, which holds no data. Before, the date was the second day, the first day start in that column.
+#[test]
+fn d16_dates_the_oldest_reading_it_could_read_by_the_first_day_holding_one() {
+    let store = reallocated_gap_history("rollups-d16-gap");
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let item = store.rollups_spoiled(("disk.reallocated", &hdd, HISTORY_T0), |s| {
+        let e = evaluate(&s.view(), ts(GAP_NOW)).expect("evaluate");
+        day0(&e, RuleId::D16).clone()
+    });
+    assert!(
+        item.summary.contains(&format!(
+            "is 8, unchanged since the oldest reading Perfy could read, on {} (the older readings Perfy keeps could \
+             not be read).",
+            perfy_analyze::advice::date::Date::of(ts(HISTORY_T0 + 2 * DAY))
+        )),
+        "{}",
+        item.summary
+    );
+}
+
 /// BOUND (BC-975, review 557-robustness-1): D16's envelope before its window is one query, and whether a stored row
 /// that does not decode has readings read on each side of it is decided from that envelope's day columns: with every
 /// day's rollups but the first and the last before the window spoiled, no further query is made. Before, each such day

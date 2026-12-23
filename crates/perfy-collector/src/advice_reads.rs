@@ -388,6 +388,22 @@ pub(crate) fn read_known(
     SeriesReads::plain().read_known(view, e, from, to)
 }
 
+/// Item 587 (BC-3573): the first multiple of `n` at or after `x`, `None` when none lies within `i64` or `n` is not
+/// positive. Before, the readers of Advice rounded up through `x.saturating_add(n - 1).div_euclid(n) * n`, which for an
+/// `x` within `n` of `i64::MAX` gives a multiple below `x`.
+pub(crate) fn round_up(x: i64, n: i64) -> Option<i64> {
+    if n <= 0 {
+        return None;
+    }
+    // `rem_euclid` lies in [0, n), so `n - offset` lies in (0, n].
+    let offset = x.rem_euclid(n);
+    if offset == 0 {
+        Some(x)
+    } else {
+        x.checked_add(n - offset)
+    }
+}
+
 /// Item 530 (BC-977): the spans of `unread` that end after the tick `t` (µs): those that may hold a sample newer than
 /// one at `t`.
 pub(crate) fn unread_after(unread: &[UnreadSpan], t: i64) -> Vec<UnreadSpan> {
@@ -728,7 +744,42 @@ impl SeriesReads {
 
 #[cfg(test)]
 mod tests {
-    use super::moved_chunk_runs;
+    use super::{moved_chunk_runs, round_up};
+
+    /// Item 587 (BC-3573): a round-up gives the first multiple at or after its input, a negative one included, and
+    /// none at the top of the range, where the next multiple lies beyond `i64::MAX`. Before, the saturating sum gave
+    /// `i64::MAX` rounded down, a multiple below the input.
+    #[test]
+    fn a_round_up_never_lies_below_its_input() {
+        const DAY: i64 = 86_400_000_000;
+        let top = i64::MAX - i64::MAX.rem_euclid(DAY);
+        assert_eq!(
+            [
+                round_up(0, DAY),
+                round_up(1, DAY),
+                round_up(DAY, DAY),
+                round_up(-1, DAY),
+                round_up(-DAY - 1, DAY),
+                round_up(top, DAY),
+                round_up(top + 1, DAY),
+                round_up(i64::MAX, DAY),
+                round_up(i64::MIN, DAY),
+                round_up(5, 0),
+            ],
+            [
+                Some(0),
+                Some(DAY),
+                Some(DAY),
+                Some(0),
+                Some(-DAY),
+                Some(top),
+                None,
+                None,
+                Some(i64::MIN + (DAY - i64::MIN.rem_euclid(DAY))),
+                None,
+            ]
+        );
+    }
     use perfy_model::frame::SampleFlags;
     use perfy_model::time::Timestamp;
     use perfy_store::reader::RawPoint;

@@ -2354,9 +2354,11 @@ thread_local! {
 /// BOUND (BC-975, review 557-robustness-1): the envelope before the window is one query in one column per UTC day (at
 /// most [`MAX_PX`] columns), and whether a span has a reading read before or after it is decided from those columns;
 /// only a span that ends or starts inside the first or the last column with a reading read is checked with one more
-/// query, over that column only (at most two days). The cost is that of one envelope per count plus a fixed number of
-/// one-column reads, whatever the number of rows that do not decode. Before, each such span made two queries over the
-/// kept history (test `advice_points_tests::d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time`).
+/// query, over that column only (at most two days). Item 587: with spans before the first reading read, its date takes
+/// one more one-column query and one query over the first column read, one column per UTC day (at most three days).
+/// The cost is that of one envelope per count plus a fixed number of short reads, whatever the number of rows that do
+/// not decode. Before, each such span made two queries over the kept history (test
+/// `advice_points_tests::d16_reads_many_rollups_before_its_window_that_do_not_decode_in_bounded_time`).
 fn health_span(
     view: &StoreView,
     e: &SeriesEntry,
@@ -2409,6 +2411,45 @@ fn health_span(
                 .map_err(ctx("query"))?;
             Ok(q.columns.iter().any(|c| c.max.is_finite()))
         };
+        // Item 587 (BC-3619): the start of the first UTC day of `[midnight, to)` that holds a reading read, `midnight`
+        // being a UTC midnight: one query in one column per day (`to` lies in the first column read, so at most three
+        // days). Past [`MAX_PX`] days (only for an envelope of over 8192² days), a column holds several days, and the
+        // first midnight of the first column read is taken.
+        let first_day_read = |midnight: i64, to: i64| -> Result<Option<i64>, String> {
+            let end = crate::advice_reads::round_up(to, DAY_US).unwrap_or(to);
+            if midnight >= end {
+                return Ok(None);
+            }
+            checkpoint()?;
+            #[cfg(test)]
+            HEALTH_SPAN_CHECKS.set(HEALTH_SPAN_CHECKS.get().saturating_add(1));
+            let span = i128::from(end) - i128::from(midnight);
+            let days = span / i128::from(DAY_US);
+            let px = u32::try_from(days).unwrap_or(MAX_PX).clamp(1, MAX_PX);
+            let q = view
+                .query_series(
+                    e.id,
+                    Timestamp::from_micros(midnight),
+                    Timestamp::from_micros(end),
+                    px,
+                )
+                .map_err(ctx("query"))?;
+            let Some(c) = q
+                .columns
+                .iter()
+                .find(|c| c.first.is_finite() && c.max.is_finite())
+            else {
+                return Ok(None);
+            };
+            // The start of column `c.index`, as `M4Builder::column_of` assigns them: a UTC midnight when each column
+            // is one day.
+            let px = i128::from(px);
+            let start = i128::from(midnight) + (i128::from(c.index) * span + px - 1) / px;
+            let start = i64::try_from(start).unwrap_or(midnight);
+            Ok(Some(
+                crate::advice_reads::round_up(start, DAY_US).unwrap_or(start),
+            ))
+        };
         if let (Some(head), Some(tail)) = (read.first(), read.last()) {
             let highest = read.iter().map(|c| c.max).fold(f64::NEG_INFINITY, f64::max);
             let (first_from, first_to) = (start(head.index), start(head.index.saturating_add(1)));
@@ -2436,19 +2477,23 @@ fn health_span(
                     _ => out.counted.push(span),
                 }
             }
-            // The first reading read is in the first column read and after every span before it; on the day tier
-            // the buckets start at UTC midnight, so it is on the first such day from there.
-            let mut first_at = out.oldest.iter().map(|s| s.to).fold(first_from, i64::max);
-            if !out.oldest.is_empty() {
-                if q.tier == perfy_store::query::Tier::L2 {
-                    first_at = first_at
-                        .saturating_add(DAY_US - 1)
-                        .div_euclid(DAY_US)
-                        .saturating_mul(DAY_US);
-                }
+            // The first reading read is in the first column read and after every span before it. Item 587 (BC-3619):
+            // it is dated by the first UTC day from there that holds a reading read. A column is one to two days wide,
+            // so it can span two day starts, and the first of those days may hold no data; before, the date was the
+            // first day start in the column, a day early then.
+            let first_at = if out.oldest.is_empty() {
+                a
             } else {
-                first_at = a;
-            }
+                let from = out.oldest.iter().map(|s| s.to).fold(first_from, i64::max);
+                // `from` lies before `since`, at least 30 days below `i64::MAX`: the round-up never fails.
+                let midnight = crate::advice_reads::round_up(from, DAY_US).unwrap_or(from);
+                // A reading read before the first midnight dates it by the day `from` lies in.
+                if read_in(from, midnight.min(first_to))? {
+                    from.checked_sub(from.rem_euclid(DAY_US)).unwrap_or(from)
+                } else {
+                    first_day_read(midnight, first_to)?.unwrap_or(midnight)
+                }
+            };
             before_window = Some((Timestamp::from_micros(first_at), head.first, highest));
         } else {
             out.counted.extend(spans);
