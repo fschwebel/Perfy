@@ -1136,42 +1136,292 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
     assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
 }
 
-/// N3R-F06: the deletes of the episodes and sessions of the relabelled seconds (the older rows, and the current rows a
-/// row of the rewrite replaces, item 607) search the end index; they never scan the whole table (both are kept
-/// forever, so a scan would grow every commit with the store's age).
+/// N3R-F06: the search of the episodes and sessions of the relabelled seconds (the older rows, and the current rows a
+/// row of the rewrite replaces, item 607), one per table and rewrite since item 614, searches the end index; it never
+/// scans the whole table (both are kept forever, so a scan would grow every commit with the store's age).
 #[test]
 fn the_row_delete_searches_the_end_index() {
     let dir = TestDir::new("relabel-delete-plan");
-    let (w, _, _) = store(&dir);
-    for (table, index, key) in [
-        ("episode", "episode_end", "resource = ?6 AND entity = ?7"),
-        ("workload_session", "workload_session_end", "workload = ?6"),
-    ] {
-        for (sql, params) in [
-            (delete_older_rows_sql(table), 3),
-            (
-                delete_replaced_sql(table, key),
-                5 + key.matches('?').count(),
-            ),
-        ] {
-            let sql = format!("EXPLAIN QUERY PLAN {sql}");
-            let mut stmt = w.connection().prepare(&sql).expect("plan");
-            let values = [ts(BASE).micros(), ts(BASE + HOUR).micros(), 6, 1, 2, 3, 4];
-            let plan: Vec<String> = stmt
-                .query_map(
-                    rusqlite::params_from_iter(values.iter().take(params)),
-                    |r| r.get::<_, String>(3),
+    let conn = row_store(&dir);
+    for ((table, key), index) in ROW_TABLES
+        .into_iter()
+        .zip(["episode_end", "workload_session_end"])
+    {
+        let sql = format!("EXPLAIN QUERY PLAN {}", row_search_sql(table, key));
+        let mut stmt = conn.prepare(&sql).expect("plan");
+        let plan: Vec<String> = stmt
+            .query_map([ts(BASE).micros()], |r| r.get::<_, String>(3))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("detail");
+        assert_eq!(
+            plan,
+            [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+            "{sql}"
+        );
+    }
+}
+
+/// A new store holding only what [`delete_replaced_rows`] reads: the episodes and sessions (committed without a
+/// flush: no test of durability).
+fn row_store(dir: &TestDir) -> Connection {
+    let conn = db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    conn.pragma_update(None, "synchronous", "OFF")
+        .expect("no flush");
+    conn
+}
+
+/// The rewrite of [`delete_replaced_rows`]: the block's runs, and its rows.
+fn row_rewrite(
+    runs: Vec<(Timestamp, Timestamp)>,
+    episodes: Vec<EpisodeRow>,
+    sessions: Vec<SessionRow>,
+) -> Rewrite {
+    let mut r = Rewrite::new(LABEL_GROUP_ID, ts(BASE), Vec::new(), NEW);
+    r.replace_rows_in = runs;
+    r.episodes = episodes;
+    r.sessions = sessions;
+    r
+}
+
+/// The ids of the rows of both tables, sorted.
+fn row_ids(conn: &Connection) -> Vec<(&'static str, i64)> {
+    let mut out = Vec::new();
+    for (table, _) in ROW_TABLES {
+        let mut stmt = conn
+            .prepare(&format!("SELECT id FROM {table} ORDER BY id"))
+            .expect("ids");
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("id");
+        out.extend(ids.into_iter().map(|id| (table, id)));
+    }
+    out
+}
+
+/// The delete before item 614, kept as the reference of the differential test: per run, the older rows of each table
+/// that start in it, then per row of the rewrite the current rows of its key that start in the run and overlap it.
+fn per_run_delete(conn: &Connection, rewrite: &Rewrite) -> usize {
+    let below = i64::from(rewrite.replace_below);
+    let mut deleted = 0;
+    for (from, to) in &rewrite.replace_rows_in {
+        let (from_us, to_us) = (from.micros(), to.micros());
+        for (table, _) in ROW_TABLES {
+            deleted += conn
+                .execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?1 AND start_ts < ?2 \
+                         AND version < ?3"
+                    ),
+                    (from_us, to_us, below),
                 )
-                .expect("rows")
-                .collect::<Result<_, _>>()
-                .expect("detail");
-            assert_eq!(
-                plan,
-                [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
-                "{sql}"
-            );
+                .expect("older rows");
+        }
+        let current = |table: &str, key: &str| {
+            format!(
+                "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?2 AND start_ts < ?3 AND start_ts < ?4 \
+                 AND version >= ?5 AND {key}"
+            )
+        };
+        for e in &rewrite.episodes {
+            deleted += conn
+                .execute(
+                    &current("episode", "resource = ?6 AND entity = ?7"),
+                    rusqlite::params![
+                        e.start.micros().max(from_us),
+                        from_us,
+                        to_us,
+                        e.end.micros(),
+                        below,
+                        i64::from(e.resource),
+                        e.entity,
+                    ],
+                )
+                .expect("current episodes");
+        }
+        for s in &rewrite.sessions {
+            deleted += conn
+                .execute(
+                    &current("workload_session", "workload = ?6"),
+                    rusqlite::params![
+                        s.start.micros().max(from_us),
+                        from_us,
+                        to_us,
+                        s.end.micros(),
+                        below,
+                        i64::from(s.workload),
+                    ],
+                )
+                .expect("current sessions");
         }
     }
+    deleted
+}
+
+/// Item 614 (BC-3723): a rewrite of 720 runs (every other tick of a 4 h block, the shape of a block whose versions
+/// alternate) over a store holding 3,000 episodes and 3,000 sessions that start before the block and end far in the
+/// future reads each stored row that ends after the first run's start once, and deletes the rows the per-run delete
+/// deleted. The per-run delete searched the end index from each run's start: 720 runs x 6 searches (one per table, and
+/// one per row of the rewrite), each of them reading its table's 3,000 rows or so, about 1.3e7 reads.
+#[test]
+fn a_rewrite_of_many_runs_reads_each_row_once() {
+    let dir = TestDir::new("relabel-delete-once");
+    let mut conn = row_store(&dir);
+    let block = BASE + DAY + 4 * HOUR;
+    let ticks: Vec<Timestamp> = (0..4 * HOUR / STEP).map(|i| ts(block + i * STEP)).collect();
+    let mask: Vec<bool> = (0..ticks.len()).map(|i| i % 2 == 0).collect();
+    let runs = runs_of(&ticks, &mask, STEP);
+    assert_eq!(runs.len(), 720, "one run per relabelled tick");
+    let far = |mut e: EpisodeRow| {
+        e.start = ts(block - HOUR);
+        e.end = ts(block + 400 * DAY);
+        e
+    };
+    let tx = conn.transaction().expect("tx");
+    for i in 0..3_000 {
+        labels::insert_episode(&tx, &far(episode(0, if i % 2 == 0 { OLD } else { NEW })))
+            .expect("episode");
+        let mut s = session(0, NEW);
+        s.start = ts(block - HOUR);
+        s.end = ts(block + 400 * DAY);
+        labels::insert_session(&tx, &s).expect("session");
+    }
+    // Rows that start at relabelled seconds: an older one, and a current one that the rewrite's row overlaps.
+    for (t, v) in [(block, OLD), (block + 20 * SECOND, NEW)] {
+        labels::insert_episode(&tx, &episode(t, v)).expect("episode");
+        labels::insert_session(&tx, &session(t, v)).expect("session");
+    }
+    tx.commit().expect("commit");
+    let r = row_rewrite(
+        runs,
+        vec![
+            episode(block + 40 * SECOND, NEW),
+            episode(block + 80 * SECOND, NEW),
+        ],
+        vec![
+            session(block + 40 * SECOND, NEW),
+            session(block + 80 * SECOND, NEW),
+        ],
+    );
+    let expected = {
+        let tx = conn.transaction().expect("tx");
+        per_run_delete(&tx, &r);
+        let ids = row_ids(&tx);
+        tx.rollback().expect("rollback");
+        ids
+    };
+    let done = delete_replaced_rows(&conn, &r).expect("delete");
+    assert_eq!(
+        (done.read, done.deleted, row_ids(&conn)),
+        (6_004, 4, expected),
+        "each row that ends after the first run's start read once; the per-run delete's rows deleted"
+    );
+}
+
+/// Item 614 (BC-3723): over random runs (in any order, some overlapping or touching) and random stored rows of every
+/// version, key and length, the single search deletes exactly the rows the per-run delete deleted, and as many.
+#[test]
+fn the_single_search_deletes_the_rows_of_the_per_run_delete() {
+    let dir = TestDir::new("relabel-delete-differential");
+    let mut conn = row_store(&dir);
+    let block = BASE + DAY + 4 * HOUR;
+    let block_end = block + 4 * HOUR;
+    let entities = ["cpu:0", "gpu:0"];
+    perfy_testkit::check("relabel-row-delete", 300, |rng, _| {
+        // Every time on the 10 s grid of the ticks, so that rows start and end at runs' bounds and at each other's.
+        let grid = |rng: &mut perfy_testkit::Rng, lo: i64, hi: i64| {
+            lo + STEP * rng.range_i64(0, (hi - lo) / STEP)
+        };
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut runs = Vec::new();
+        for _ in 0..rng.range_i64(0, 12) {
+            let a = grid(rng, block, block_end - STEP);
+            let b = (a + STEP + grid(rng, 0, HOUR)).min(block_end);
+            runs.push((ts(a), ts(b)));
+        }
+        let mut stored = 0;
+        for _ in 0..rng.range_i64(0, 60) {
+            let start = grid(rng, block - 2 * HOUR, block_end + HOUR);
+            let end = start + STEP + grid(rng, 0, 30 * HOUR);
+            let version = [OLD, NEW, NEW + 1][rng.below(3) as usize];
+            let mut e = episode(0, version);
+            (e.start, e.end) = (ts(start), ts(end));
+            e.resource = rng.range_i64(1, 2) as u8;
+            e.entity = entities[rng.below(2) as usize].to_owned();
+            labels::insert_episode(&tx, &e).map_err(|e| e.to_string())?;
+            let mut s = session(0, version);
+            (s.start, s.end) = (ts(start), ts(end));
+            s.workload = rng.range_i64(1, 2) as u8;
+            labels::insert_session(&tx, &s).map_err(|e| e.to_string())?;
+            stored += 2;
+        }
+        // The rewrite's rows start in a run, as `apply` requires.
+        let (mut eps, mut ses) = (Vec::new(), Vec::new());
+        for _ in 0..rng.range_i64(0, 6) {
+            if runs.is_empty() {
+                break;
+            }
+            let Some((a, b)) = runs.get(rng.below(runs.len() as u64) as usize).copied() else {
+                break;
+            };
+            let start = grid(rng, a.micros(), b.micros() - STEP);
+            let end = start + STEP + grid(rng, 0, 26 * HOUR);
+            let mut e = episode(0, NEW);
+            (e.start, e.end) = (ts(start), ts(end));
+            e.resource = rng.range_i64(1, 2) as u8;
+            e.entity = entities[rng.below(2) as usize].to_owned();
+            eps.push(e);
+            let mut s = session(0, NEW);
+            (s.start, s.end) = (ts(start), ts(end));
+            s.workload = rng.range_i64(1, 2) as u8;
+            ses.push(s);
+        }
+        let r = row_rewrite(runs, eps, ses);
+        tx.execute("SAVEPOINT reference", [])
+            .map_err(|e| e.to_string())?;
+        let reference_deleted = per_run_delete(&tx, &r);
+        let reference = row_ids(&tx);
+        tx.execute("ROLLBACK TO reference", [])
+            .map_err(|e| e.to_string())?;
+        let done = delete_replaced_rows(&tx, &r).map_err(|e| e.to_string())?;
+        let found = row_ids(&tx);
+        tx.rollback().map_err(|e| e.to_string())?;
+        if (done.deleted, &found) == (reference_deleted, &reference) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{stored} rows, runs {:?}: deleted {} leaving {found:?}, the per-run delete {reference_deleted} \
+                 leaving {reference:?}",
+                r.replace_rows_in, done.deleted
+            ))
+        }
+    });
+}
+
+/// Item 614 (BC-3723): `apply` checks that each row of the rewrite starts in a run by a binary search over the runs
+/// joined where they overlap: a row in the second of two overlapping runs given out of order is accepted, one in the
+/// gap between two runs is refused.
+#[test]
+fn the_runs_are_searched_in_any_order_and_overlap() {
+    let runs = merged_runs(&[
+        (ts(BASE + 100), ts(BASE + 200)),
+        (ts(BASE + 10), ts(BASE + 50)),
+        (ts(BASE + 40), ts(BASE + 60)),
+        (ts(BASE + 200), ts(BASE + 210)),
+    ]);
+    let found: Vec<bool> = [9, 10, 45, 59, 60, 99, 100, 205, 210]
+        .iter()
+        .map(|t| in_runs(&runs, BASE + t))
+        .collect();
+    assert_eq!(
+        (runs, found),
+        (
+            vec![(BASE + 10, BASE + 60), (BASE + 100, BASE + 210)],
+            vec![false, true, true, true, false, false, true, true, false],
+        )
+    );
 }
 
 /// N3R-F11 (BC-66): the counts of a block are plain columns outside the blobs' CRC. Chunks that claim `i64::MAX`

@@ -624,10 +624,116 @@ pub fn block_end(
     ))
 }
 
-/// Deletes the stored episodes and sessions that start in `[from, to)`, a run of relabelled seconds, and that the
-/// rows of `rewrite` replace; returns how many. A row of a version below `rewrite.replace_below` is always replaced. A
-/// row of that version or a later one is replaced only by a row of the rewrite of the same key (sessions: the workload;
-/// episodes: the resource and the entity) that overlaps it in time: the same episode or session, derived again.
+/// The runs of a rewrite as microsecond ranges, sorted by start, with those that overlap or touch joined, so that a
+/// time is in one of the rewrite's runs exactly when [`in_runs`] finds it in these (`apply` checks only each run's
+/// bounds, so the runs it is given may overlap or come in any order).
+fn merged_runs(runs: &[(Timestamp, Timestamp)]) -> Vec<(i64, i64)> {
+    let mut sorted: Vec<(i64, i64)> = runs
+        .iter()
+        .map(|(a, b)| (a.micros(), b.micros()))
+        .filter(|(a, b)| a < b)
+        .collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(sorted.len());
+    for (a, b) in sorted {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Whether `t` is in one of `runs` ([`merged_runs`]): a binary search.
+fn in_runs(runs: &[(i64, i64)], t: i64) -> bool {
+    let after = runs.partition_point(|(a, _)| *a <= t);
+    after
+        .checked_sub(1)
+        .and_then(|i| runs.get(i))
+        .is_some_and(|(_, b)| t < *b)
+}
+
+/// The time spans of the rewrite's rows of one key, sorted by start, each with the latest end of the spans up to it.
+#[derive(Default)]
+struct KeySpans {
+    starts: Vec<i64>,
+    latest_end: Vec<i64>,
+}
+
+impl KeySpans {
+    fn new(mut spans: Vec<(i64, i64)>) -> KeySpans {
+        spans.sort_unstable();
+        let mut latest = i64::MIN;
+        let latest_end = spans
+            .iter()
+            .map(|(_, end)| {
+                latest = latest.max(*end);
+                latest
+            })
+            .collect();
+        KeySpans {
+            starts: spans.iter().map(|(start, _)| *start).collect(),
+            latest_end,
+        }
+    }
+
+    /// Whether one of the spans overlaps `[start, end)`: it starts before `end` and ends after `start`.
+    fn overlap(&self, start: i64, end: i64) -> bool {
+        let before = self.starts.partition_point(|s| *s < end);
+        before
+            .checked_sub(1)
+            .and_then(|i| self.latest_end.get(i))
+            .is_some_and(|e| *e > start)
+    }
+}
+
+/// The key of a stored or rewritten row as bytes (sessions: the workload; episodes: the resource and the entity), each
+/// value tagged and an entity's text with its length, so that two keys are equal exactly when their values are. The
+/// stored entity is compared as the bytes SQLite holds, never decoded as UTF-8, as the SQL comparison did.
+fn key_bytes(values: &[rusqlite::types::ValueRef<'_>]) -> Vec<u8> {
+    use rusqlite::types::ValueRef;
+    let mut out = Vec::new();
+    for v in values {
+        match v {
+            ValueRef::Integer(i) => {
+                out.push(1);
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+            ValueRef::Text(t) | ValueRef::Blob(t) => {
+                out.push(if matches!(v, ValueRef::Text(_)) { 2 } else { 3 });
+                out.extend_from_slice(&u64::try_from(t.len()).unwrap_or(u64::MAX).to_le_bytes());
+                out.extend_from_slice(t);
+            }
+            ValueRef::Real(r) => {
+                out.push(4);
+                out.extend_from_slice(&r.to_bits().to_le_bytes());
+            }
+            // NULL equals no value in SQL: a key with a NULL matches no row of the rewrite.
+            ValueRef::Null => return Vec::new(),
+        }
+    }
+    out
+}
+
+/// What [`delete_replaced_rows`] did: the rows it deleted, and the rows its searches read (each stored row that ends
+/// after the first run's start, once per table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ReplacedRows {
+    deleted: usize,
+    read: usize,
+}
+
+/// The tables of [`delete_replaced_rows`]: name and key columns (a fixed list, never from the store).
+const ROW_TABLES: [(&str, &str); 2] = [
+    ("episode", "resource, entity"),
+    ("workload_session", "workload"),
+];
+
+/// Deletes the stored episodes and sessions that start in one of the runs of relabelled seconds of `rewrite`
+/// (`replace_rows_in`) and that its rows replace; returns how many, and how many rows its searches read. A row of a
+/// version below `rewrite.replace_below` is always replaced. A row of that version or a later one is replaced only by a
+/// row of the rewrite of the same key (sessions: the workload; episodes: the resource and the entity) that overlaps it
+/// in time: the same episode or session, derived again.
 ///
 /// Item 607 (BC-3700, BC-3720): the seconds of the current version are relabelled when their versions are unknown
 /// (their block's `label.version` chunk moved to quarantine), although the live classifier wrote their rows at the
@@ -638,68 +744,106 @@ pub fn block_end(
 /// a restart (the stop ended the first one), so the replay's row starts at a second it does not own and is not
 /// inserted, and the live row was lost (sessions are kept forever). A live row that no row of the rewrite overlaps
 /// is kept: its seconds are of the current version, and the replay's rows were derived at that version.
-fn delete_replaced_rows(
-    conn: &Connection,
-    rewrite: &Rewrite,
-    (from, to): (Timestamp, Timestamp),
-) -> rusqlite::Result<usize> {
+///
+/// Item 614 (BC-3723): each table is searched once per rewrite, over the rows that end after the first run's start
+/// ([`row_search_sql`], the end index), and the runs and the rewrite's rows are tested in memory by binary searches;
+/// the rows to replace are then deleted by id. Two deletes per run (and one per row of the rewrite) each searched the
+/// end index from the run's start, so a rewrite read (runs) x (rows ending after each run's start): with 43,200 runs
+/// and 1,000,000 rows that end far in the future, about 4.3e10 reads in one transaction on the writer thread, which
+/// commits no frame meanwhile. A row that ends after the run's start and starts in it is read once here, as before
+/// by its run; the ids kept are those of rows that start in the block.
+fn delete_replaced_rows(conn: &Connection, rewrite: &Rewrite) -> rusqlite::Result<ReplacedRows> {
+    let runs = merged_runs(&rewrite.replace_rows_in);
+    let mut done = ReplacedRows::default();
+    let Some(first) = runs.first().map(|(a, _)| *a) else {
+        return Ok(done);
+    };
     let below = i64::from(rewrite.replace_below);
-    let (from_us, to_us) = (from.micros(), to.micros());
-    let mut deleted = 0;
-    for table in ["episode", "workload_session"] {
-        deleted += conn.execute(&delete_older_rows_sql(table), (from_us, to_us, below))?;
+    let spans_by_key = |rows: Vec<(Vec<u8>, i64, i64)>| {
+        let mut by_key: std::collections::HashMap<Vec<u8>, Vec<(i64, i64)>> =
+            std::collections::HashMap::new();
+        for (key, start, end) in rows {
+            by_key.entry(key).or_default().push((start, end));
+        }
+        by_key
+            .into_iter()
+            .map(|(k, v)| (k, KeySpans::new(v)))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let episodes = spans_by_key(
+        rewrite
+            .episodes
+            .iter()
+            .map(|e| {
+                use rusqlite::types::ValueRef;
+                (
+                    key_bytes(&[
+                        ValueRef::Integer(i64::from(e.resource)),
+                        ValueRef::Text(e.entity.as_bytes()),
+                    ]),
+                    e.start.micros(),
+                    e.end.micros(),
+                )
+            })
+            .collect(),
+    );
+    let sessions = spans_by_key(
+        rewrite
+            .sessions
+            .iter()
+            .map(|s| {
+                (
+                    key_bytes(&[rusqlite::types::ValueRef::Integer(i64::from(s.workload))]),
+                    s.start.micros(),
+                    s.end.micros(),
+                )
+            })
+            .collect(),
+    );
+    for ((table, key), spans) in ROW_TABLES.into_iter().zip([&episodes, &sessions]) {
+        let key_count = key.split(',').count();
+        let mut ids = Vec::new();
+        {
+            let mut search = conn.prepare(&row_search_sql(table, key))?;
+            let mut rows = search.query([first])?;
+            while let Some(row) = rows.next()? {
+                done.read = done.read.saturating_add(1);
+                let start: i64 = row.get(1)?;
+                if !in_runs(&runs, start) {
+                    continue;
+                }
+                let replaced = if row.get::<_, i64>(3)? < below {
+                    true
+                } else {
+                    let end: i64 = row.get(2)?;
+                    let mut values = Vec::with_capacity(key_count);
+                    for i in 0..key_count {
+                        values.push(row.get_ref(4 + i)?);
+                    }
+                    let k = key_bytes(&values);
+                    !k.is_empty() && spans.get(&k).is_some_and(|s| s.overlap(start, end))
+                };
+                if replaced {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE id = ?1"))?;
+        for id in ids {
+            done.deleted = done.deleted.saturating_add(delete.execute([id])?);
+        }
     }
-    // A stored row overlaps a row of the rewrite when it ends after the row's start and starts before its end; it
-    // starts in the run, so it also ends after `from`.
-    let after = |start: Timestamp| start.micros().max(from_us);
-    let mut episode = conn.prepare(&delete_replaced_sql(
-        "episode",
-        "resource = ?6 AND entity = ?7",
-    ))?;
-    for e in &rewrite.episodes {
-        deleted += episode.execute(rusqlite::params![
-            after(e.start),
-            from_us,
-            to_us,
-            e.end.micros(),
-            below,
-            i64::from(e.resource),
-            e.entity,
-        ])?;
-    }
-    let mut session = conn.prepare(&delete_replaced_sql("workload_session", "workload = ?6"))?;
-    for s in &rewrite.sessions {
-        deleted += session.execute(rusqlite::params![
-            after(s.start),
-            from_us,
-            to_us,
-            s.end.micros(),
-            below,
-            i64::from(s.workload),
-        ])?;
-    }
-    Ok(deleted)
+    Ok(done)
 }
 
-/// The delete of the older rows of [`delete_replaced_rows`] (`table`, one of a fixed list): those of a version below
-/// `?3` that start in `[?1, ?2)`. A row that starts there ends after `?1` (CHECK `end_ts > start_ts`), so
-/// `end_ts > ?1` changes nothing but lets SQLite search the end index (`episode_end`, `workload_session_end`) instead
-/// of scanning the whole table, which is kept forever (N3R-F06; `the_row_delete_searches_the_end_index`).
-fn delete_older_rows_sql(table: &str) -> String {
-    format!(
-        "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?1 AND start_ts < ?2 AND version < ?3"
-    )
-}
-
-/// The delete of the current rows of [`delete_replaced_rows`] (`table`, one of a fixed list; `key`, its key columns
-/// against `?6` and on): those of version `?5` or later that start in `[?2, ?3)` and overlap a row of the rewrite that
-/// starts at or before `?1` and ends at `?4`. `?1` is the later of that row's start and `?2`, so the end index is
-/// searched as for the older rows (`the_row_delete_searches_the_end_index`).
-fn delete_replaced_sql(table: &str, key: &str) -> String {
-    format!(
-        "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?2 AND start_ts < ?3 AND start_ts < ?4 \
-         AND version >= ?5 AND {key}"
-    )
+/// The search of [`delete_replaced_rows`] (`table` and `key`, from [`ROW_TABLES`]): the id, start, end, version and key
+/// of the rows that end after `?1`, the first run's start. A row that starts in a run ends after it (CHECK
+/// `end_ts > start_ts`), so `end_ts > ?1` keeps every such row and lets SQLite search the end index (`episode_end`,
+/// `workload_session_end`) instead of scanning the whole table, which is kept forever (N3R-F06;
+/// `the_row_delete_searches_the_end_index`). The start is tested in memory, so that each row the search reads is
+/// counted ([`ReplacedRows::read`]); SQLite reads the row for its start either way, which the index does not hold.
+fn row_search_sql(table: &str, key: &str) -> String {
+    format!("SELECT id, start_ts, end_ts, version, {key} FROM {table} WHERE end_ts > ?1")
 }
 
 /// Applies `rewrite` in one transaction (the writer thread's `Writer::relabel_block`); `spans` are the grown spans
@@ -758,20 +902,17 @@ pub(crate) fn apply(
             "a run of relabelled seconds outside the block",
         ));
     }
-    let in_runs = |t: Timestamp| {
-        rewrite
-            .replace_rows_in
-            .iter()
-            .any(|(a, b)| t >= *a && t < *b)
-    };
+    // A binary search over the runs (item 614, BC-3723: a test of every run for each row of the rewrite).
+    let runs = merged_runs(&rewrite.replace_rows_in);
+    let starts_in_a_run = |t: Timestamp| in_runs(&runs, t.micros());
     if rewrite
         .episodes
         .iter()
-        .any(|e| !in_runs(e.start) || !e.valid())
+        .any(|e| !starts_in_a_run(e.start) || !e.valid())
         || rewrite
             .sessions
             .iter()
-            .any(|s| !in_runs(s.start) || !s.valid())
+            .any(|s| !starts_in_a_run(s.start) || !s.valid())
     {
         return Err(RelabelError::Invalid(
             "a row that does not start at a relabelled second or cannot be stored",
@@ -827,9 +968,7 @@ pub(crate) fn apply(
     let mut rows_deleted = 0;
     let mut rows_inserted = 0;
     if rewrite.relabels() {
-        for run in &rewrite.replace_rows_in {
-            rows_deleted += delete_replaced_rows(&tx, rewrite, *run)?;
-        }
+        rows_deleted = delete_replaced_rows(&tx, rewrite)?.deleted;
         for e in &rewrite.episodes {
             labels::insert_episode(&tx, e)?;
             rows_inserted += 1;

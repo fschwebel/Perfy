@@ -1038,8 +1038,11 @@ before it runs as a service (AGENTS.md §6).
   overlaps in time (sessions: the workload; episodes: the resource and the entity), the same episode or session
   derived again (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap of more
   than the label group's period between two stored labels, so the rows of kept seconds, of seconds of the current
-  version, of a gap and of a later block gone from the day stay, N3R-F03, N3R-F17), and the replay's ones that start
-  at a relabelled second (inserted with the current version; item 607, next point); the day's label rollups
+  version, of a gap and of a later block gone from the day stay, N3R-F03, N3R-F17; each table searched once per
+  rewrite over the end index from the first run's start, the runs and the replay's rows tested in memory and the
+  rows deleted by id, so a rewrite reads once each row that ends after its first run's start, whatever its number
+  of runs, where a delete per run searched those rows again for each run, item 614), and the replay's ones that
+  start at a relabelled second (inserted with the current version; item 607, next point); the day's label rollups
   (L1 and L2) when the day is before the `label_rollup` mark, and the numeric rollups of the rewritten `label.*`
   series when it is before the `rollup` mark, each only when every sealed row it reads decodes and no sealed row of
   the day is in quarantine (a row moved there after the daily job rolled the day up, N3R-F18): otherwise the stored
