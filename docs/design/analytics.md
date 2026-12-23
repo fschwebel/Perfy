@@ -1531,10 +1531,14 @@ Verification:
   most those of 1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB) measured at the caps of
   `MachineFacts::from_items` (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`,
   test profile, six runs on 2026-12-21), held until the replay's end, where the facts of the snapshots it never
-  applied are dropped (item 563). The decoded blocks it keeps from one slice to the next (§11.3 Replay, item 260, at
-  most 32 MiB, `relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and 25.3 MiB over a compacted day of 200 series,
-  measured) are freed before an evaluation that takes the read turn during the replay reads, and dropped at the
-  replay's end (item 563).
+  applied are dropped (item 563); the label block the plan decoded in its first view, with the `label.version` chunk
+  read there (item 604): the ticks row, the decoded ticks and the per-tick versions, states, older and relabelled
+  flags (19 bytes a tick), about 0.28 MB for a 4 h block of 14 400 ticks, at most 39 108 660 bytes at the caps of a
+  damaged or tampered store (2^20 ticks, the ticks row and the chunk at their size caps; computed from the caps and
+  asserted in `relabel.rs`, not measured), held until the rewrite is built. The decoded blocks it keeps from one
+  slice to the next (§11.3 Replay, item 260, at most 32 MiB, `relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and
+  25.3 MiB over a compacted day of 200 series, measured) are freed before an evaluation that takes the read turn
+  during the replay reads, and dropped at the replay's end (item 563).
 - RELABEL private bytes with Advice evaluations, before and after item 563 (2026-12-22): release console hosts of the
   commit before the item and of the item, side by side, each on its own copy of the 7-day store of
   `slow_relabel_measure_store` (604 464 s, 7 day blocks; the reference machine's series) with `--pipe` and the idle

@@ -64,6 +64,18 @@ const _: () = assert!(
     OLD_CHUNKS_HELD == 25_608_248
         && OLD_CHUNKS_READ / std::mem::size_of::<(SeriesId, Option<Vec<u8>>)>() == 131_072
 );
+// What a plan holds from its first view to the rewrite, through the replay and while an Advice evaluation reads
+// during it (N3R-F20, TM-93; item 604): the block's ticks row, its decoded ticks and the per-tick versions, states,
+// older and relabelled flags (19 bytes a tick), and the `label.version` chunk read with the block. About 0.28 MB for
+// a 4 h block of 14 400 ticks; at the caps of a damaged or tampered store (2^20 ticks, the ticks row and the chunk
+// at their size caps) 39 108 660 bytes.
+const _: () = assert!(
+    perfy_store::validity::MAX_CHUNK_SAMPLES
+        * (std::mem::size_of::<Timestamp>() + std::mem::size_of::<Option<u32>>() + 3)
+        + perfy_store::ticks::MAX_BLOB
+        + perfy_store::chunk::MAX_BLOB
+        == 39_108_660
+);
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;
 /// The period of the label group: a run of relabelled seconds ends where the next stored label comes later
