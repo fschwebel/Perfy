@@ -861,10 +861,15 @@ before it runs as a service (AGENTS.md §6).
     rows at the boundary.
   - The oldest block within raw retention has no warm-up (the inputs before it are gone), and the older-version
     rows of the day deleted before it that run into it stay next to the new rows.
-  - A block whose seconds are relabelled although they are of the current version (their `label.version` chunk moved
-    to quarantine) can hold an episode or session that the live classifier still runs when the tail reaches its 24 h
-    limit: the rewrite ends it there, and the live classifier stores it again when it ends (item 607; read in the
-    code, not run).
+  - An episode or session that began at a relabelled second and still lasts when the tail reaches its 24 h limit
+    (`relabel::MAX_TAIL`) is ended there by the rewrite, which deletes the stored row that starts at the same second:
+    the store then holds the shorter row, with a summary of the part up to the limit, and nothing writes the rest
+    again (the later blocks hold no relabelled second). Before item 607 this applied to the rows of an older version
+    only. Since item 607 it also applies to the rows of the current version of a block whose seconds are relabelled
+    because their `label.version` chunk was moved to quarantine: a finished live row longer than the limit is
+    replaced by the shorter one (where both were stored before), and a row the live classifier still runs is stored
+    again by it when it ends, next to the shorter one (read in the code, not run; no fixture holds a row that
+    long).
   - A dropped second (queue full) at the boundary with a newer block already relabelled reads as a restart (a
     version change across a gap) and ends the replay's episodes and session there; the online classifier continued
     them.

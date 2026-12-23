@@ -2574,9 +2574,20 @@ fn a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_
     let (after, after_text) = names_labels_not_read(&db);
     // Item 607 (BC-3700): the rewrite's episodes and sessions replace the live ones; they were stored twice.
     let rows_after = row_spans(&db);
+    let (episodes, sessions) = rows_starting_at_0(&rows_before);
     assert_eq!(
-        (before, after, rows_after == rows_before),
-        ((true, true, true, true), (false, false, false, false), true),
+        (
+            before,
+            after,
+            episodes > 0 && sessions > 0,
+            rows_after == rows_before
+        ),
+        (
+            (true, true, true, true),
+            (false, false, false, false),
+            true,
+            true
+        ),
         "before:\n{before_text}\nafter:\n{after_text}\nrows before: {rows_before:?}\nrows after: {rows_after:?}"
     );
 }
@@ -2603,21 +2614,28 @@ fn a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_s
         let before = row_spans(&db);
         relabel_all(&db);
         let after = row_spans(&db);
+        let (episodes, sessions) = rows_starting_at_0(&before);
         found.push((
             moved.len(),
             pending,
+            episodes > 0 && sessions > 0,
             (before.0.len(), before.1.len()),
             (after.0.len(), after.1.len()),
             before == after,
         ));
     }
+    // A row of each kind starts in the block, so the rewrite has rows to delete and write again (607-tests-3).
     assert_eq!(
         found
             .iter()
-            .map(|(n, pending, _, _, same)| (*n, *pending, *same))
+            .map(|(n, pending, in_block, _, _, same)| (*n, *pending, *in_block, *same))
             .collect::<Vec<_>>(),
-        [(0, false, true), (1, true, true), (2, true, true)],
-        "(chunks moved, pending, (episodes, sessions) before, after, same rows): {found:?}"
+        [
+            (0, false, true, true),
+            (1, true, true, true),
+            (2, true, true, true)
+        ],
+        "(chunks moved, pending, rows starting in the block, (episodes, sessions) before, after, same rows): {found:?}"
     );
 }
 
@@ -2690,6 +2708,18 @@ fn row_spans(path: &Path) -> RowSpans {
         e.iter().map(|e| (e.start, e.end, e.version)).collect(),
         s.iter().map(|s| (s.start, s.end, s.version)).collect(),
     )
+}
+
+/// The number of episodes and of sessions that start in F10d's 00:00 block: the rows a relabel of that block deletes
+/// and writes again (607-tests-3: with none, a comparison of the rows before and after it tests no delete).
+fn rows_starting_at_0(rows: &RowSpans) -> (usize, usize) {
+    let in_block = |spans: &[(Timestamp, Timestamp, u32)]| {
+        spans
+            .iter()
+            .filter(|(start, _, _)| *start >= at(0) && *start < at(4 * 3600))
+            .count()
+    };
+    (in_block(&rows.0), in_block(&rows.1))
 }
 
 /// L3 (BC-977, item 513): F10d across the 04:00 block boundary, the analysed group's stored process block of 04:00
