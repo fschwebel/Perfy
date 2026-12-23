@@ -1552,8 +1552,9 @@ Verification:
   batches of about `relabel::OLD_CHUNKS_READ` (4 MiB, the batch's slots counted), each in its own view, and holds
   at most `relabel::OLD_CHUNKS_HELD` (25 608 248 bytes: a batch, its last chunk and the `label.version` chunk the
   rewrite keeps). Counted bytes, test profile (`relabel::tests::the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound`,
-  four of a block's 29 chunks at the cap): 10 708 697 bytes held at most, against 42 830 043 for the same block
-  read in one view. The label chunks of the F10d test store's 4 h blocks take 1.5 to 1.8 KB, so an ordinary
+  four of a block's 29 chunks at the cap, the `label.version` chunk and three read after it, so that a capped chunk
+  is read while the version chunk is kept, the bound's worst case): 21 414 904 bytes held at most, more than
+  `OLD_CHUNKS_READ` and one cap and under the bound, against 42 830 607 for the same block read in one view. The label chunks of the F10d test store's 4 h blocks take 1.5 to 1.8 KB, so an ordinary
   block is still read in one view; the plan is the same with one view per chunk, one view in all, or the default
   (`a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_them_in_one`, 4 h blocks and a
   compacted day), and a chunk over its cap read in a later view is refused as before

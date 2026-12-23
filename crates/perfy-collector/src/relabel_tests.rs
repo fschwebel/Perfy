@@ -1195,10 +1195,13 @@ fn set_label_chunks(db: &Path, start: Timestamp, series: &[SeriesId], bytes: usi
 }
 
 /// Item 574 (BC-3496): in a damaged or tampered store whose 00:00 block holds four label chunks at their size cap
-/// (`chunk::MAX_BLOB`), the `label.version` chunk among them, the read of the block's old chunks holds at most
-/// [`OLD_CHUNKS_HELD`] bytes at once, and gives every label series' chunk in order and the version chunk to keep. Read
-/// in one view, as before the item, the same store holds more than the bound. Four capped chunks are enough to exceed
-/// it; capping all 29 chunks of the block would write about 310 MB to the test's store for the same check.
+/// (`chunk::MAX_BLOB`), the `label.version` chunk and three read after it, the read of the block's old chunks holds at
+/// most [`OLD_CHUNKS_HELD`] bytes at once, and gives every label series' chunk in order and the version chunk to keep.
+/// The capped chunks read after the version chunk make the bound's worst case: a batch's capped chunk beside the
+/// kept version chunk, more than [`OLD_CHUNKS_READ`] and one cap (so the test fails if the kept version chunk is
+/// left out of the count). Read in one view, as before the item, the same store holds more than the bound. Four
+/// capped chunks are enough to exceed it; capping all 29 chunks of the block would write about 310 MB to the test's
+/// store for the same check.
 #[test]
 fn the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound() {
     let cap = perfy_store::chunk::MAX_BLOB;
@@ -1214,12 +1217,15 @@ fn the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound() {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut capped: Vec<SeriesId> = ids
+    // Read in id order: the three chunks after the version chunk, the nearest ones before it when fewer follow.
+    let (after, before): (Vec<SeriesId>, Vec<SeriesId>) = ids
         .iter()
         .copied()
         .filter(|id| *id != labels.version)
-        .take(3)
-        .collect();
+        .partition(|id| *id > labels.version);
+    let mut capped: Vec<SeriesId> = after.into_iter().take(3).collect();
+    let more = 3 - capped.len();
+    capped.extend(before.into_iter().rev().take(more));
     capped.push(labels.version);
     assert_eq!(set_label_chunks(&db, start, &capped, cap), 4);
     let read = |budget: usize| {
@@ -1240,7 +1246,7 @@ fn the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound() {
     let order: Vec<SeriesId> = given.iter().map(|(id, _)| *id).collect();
     assert_eq!(
         (
-            peak <= OLD_CHUNKS_HELD,
+            peak > OLD_CHUNKS_READ + cap && peak <= OLD_CHUNKS_HELD,
             one_view > OLD_CHUNKS_HELD,
             order == ids,
             given.iter().filter(|(_, len)| *len == cap).count(),
