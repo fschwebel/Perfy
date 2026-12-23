@@ -404,9 +404,19 @@ fn hostile_case(
         source = source.with_inventory(hostile::inventory(rng, at));
     }
     if rng.chance(0.7) {
+        let mut timeline = hostile::timeline(rng);
+        // Item 593: spans inside the reply's range too, and more than the window keeps over a range of three days
+        // (the reply's own range is a point once its times are clamped), so that the window's own drops reach the
+        // count left out.
+        let mut spans = hostile::not_read(rng, Some((timeline.from, timeline.to)));
+        if rng.chance(0.3) {
+            timeline.from = perfy_model::time::Timestamp::from_secs(1_700_000_000);
+            timeline.to = perfy_model::time::Timestamp::from_secs(1_700_000_000 + 3 * 86_400);
+            spans = hostile::dense_not_read(rng, (timeline.from, timeline.to));
+        }
         source = source
-            .with_timeline(hostile::timeline(rng))
-            .with_not_read(hostile::not_read(rng, None))
+            .with_timeline(timeline)
+            .with_not_read(spans)
             .with_sessions(hostile::sessions(rng))
             .with_health(hostile::health(rng));
     }
@@ -414,6 +424,11 @@ fn hostile_case(
         source = source
             .with_advice(hostile::advice(rng, docs::advice()))
             .with_comparison(hostile::comparison(rng, docs::comparison()));
+    }
+    // Item 593 (BC-1056, BC-3644): a count of not-read spans left out, with spans and without, with a timeline
+    // answer and without one.
+    if rng.chance(0.5) {
+        source = source.with_not_read_left_out(hostile::not_read_left_out(rng));
     }
     // #87, #88: the history and recording settings, with the banner of a stop on every page.
     if rng.chance(0.6) {

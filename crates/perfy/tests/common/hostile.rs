@@ -446,6 +446,43 @@ pub fn not_read(
         .collect()
 }
 
+/// Item 593: more disjoint not-read spans than the window keeps (`MAX_NOT_READ`), inside `range`, so that the window's
+/// own drops are added to a count left out; none when the range is too short or reversed.
+pub fn dense_not_read(
+    rng: &mut perfy_testkit::Rng,
+    range: (Timestamp, Timestamp),
+) -> Vec<perfy_wire::timeline::NotReadSpan> {
+    use perfy_wire::timeline::{MAX_NOT_READ, NotReadCause, NotReadSpan};
+    let n = MAX_NOT_READ as i64 + 1 + rng.below(100) as i64;
+    let (from, to) = (range.0.micros(), range.1.micros());
+    let step = to.saturating_sub(from) / n.saturating_mul(2);
+    if from >= to || step < 1 {
+        return Vec::new();
+    }
+    (0..n)
+        .map(|i| NotReadSpan {
+            from: Timestamp::from_micros(from + 2 * i * step),
+            to: Timestamp::from_micros(from + (2 * i + 1) * step),
+            cause: NotReadCause::ALL[rng.below(NotReadCause::ALL.len() as u64) as usize],
+        })
+        .collect()
+}
+
+/// Item 593: the count of not-read spans a service left out (`TimelineNotRead::not_read_left_out`), as no service
+/// counts them: none, one, the most a `u32` holds and its neighbours (what the window adds its own drops to,
+/// saturating), and random values of any size.
+pub fn not_read_left_out(rng: &mut perfy_testkit::Rng) -> u32 {
+    match rng.below(7) {
+        0 => 0,
+        1 => 1,
+        2 => u32::MAX,
+        3 => u32::MAX - 1,
+        4 => u32::MAX - rng.below(300) as u32,
+        5 => rng.below(1_000) as u32,
+        _ => rng.next_u64() as u32,
+    }
+}
+
 /// A timeline reply with runs, episodes and sessions of any length, at any time, with absurd numbers and names.
 pub fn timeline(rng: &mut perfy_testkit::Rng) -> TimelineReply {
     let runs = (0..rng.below(30))

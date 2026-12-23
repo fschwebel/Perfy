@@ -6402,6 +6402,37 @@ fn not_read_spans_left_out_are_named_in_both_themes() {
     }
 }
 
+/// Item 593 (BC-1056, BC-3644): a service that counts the most a `u32` holds, over more spans than the window keeps
+/// (its own drops are added, saturating), still gets its sentence under the lanes, with the count as sent; and a count
+/// with no span at all is worded the same. In both themes.
+#[test]
+fn an_absurd_count_of_not_read_spans_left_out_is_worded_in_both_themes() {
+    let sentence = "4294967295 older spans of stored labels that do not decode are not shown: their seconds are drawn \
+                    as gaps. Choose a shorter range to see them.";
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2);
+        let (mut over, _) = Labelled::new(reply.clone());
+        over.not_read = (0..perfy_wire::timeline::MAX_NOT_READ as i64 + 40)
+            .map(|i| perfy_wire::timeline::NotReadSpan {
+                from: Timestamp::from_micros(t(0).micros() + i * 2_000),
+                to: Timestamp::from_micros(t(0).micros() + i * 2_000 + 1_000),
+                cause: perfy_wire::timeline::NotReadCause::Undecodable,
+            })
+            .collect();
+        over.not_read_left_out = u32::MAX;
+        let (mut empty, _) = Labelled::new(reply);
+        empty.not_read_left_out = u32::MAX;
+        assert_eq!(
+            (
+                value_of(&timeline_harness(over, look), "Not-read spans left out"),
+                value_of(&timeline_harness(empty, look), "Not-read spans left out"),
+            ),
+            (sentence.to_owned(), sentence.to_owned())
+        );
+    }
+}
+
 /// Review 531-tests-3 (TL-AGG, item 531): at 5 min, a bin whose seconds without a run are mostly not read (600 to
 /// 900 s: 240 s without a run, 200 s of them not read) and one where they are mostly a gap (300 to 600 s: 120 s
 /// without a run, 20 s of them not read) hover the Not recorded and Not read shares apart. In both themes.

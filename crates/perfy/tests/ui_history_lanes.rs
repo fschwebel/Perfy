@@ -1880,6 +1880,37 @@ fn hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing() {
     });
 }
 
+/// Item 593 (BC-1056, BC-3644): Measurements' lanes item words the most a `u32` holds as sent, with the window's own
+/// drops added (more spans than it keeps), without a panic. In both themes.
+#[test]
+fn an_absurd_count_of_not_read_spans_left_out_is_named_under_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let spans = (0..perfy_wire::timeline::MAX_NOT_READ as i64 + 40)
+            .map(|i| perfy_wire::timeline::NotReadSpan {
+                from: Timestamp::from_micros(at(900).micros() + i * 2_000),
+                to: Timestamp::from_micros(at(900).micros() + i * 2_000 + 1_000),
+                cause: perfy_wire::timeline::NotReadCause::Undecodable,
+            })
+            .collect();
+        let source = fixture_source()
+            .with_timeline(reply())
+            .with_not_read(spans)
+            .with_not_read_left_out(u32::MAX);
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        show_custom(&mut h, 600);
+        tall(&mut h);
+        assert_eq!(
+            h.get_by_label(&lanes_node("not read left out"))
+                .value()
+                .unwrap_or_default(),
+            "4294967295 older spans of stored labels that do not decode are not shown: their seconds are drawn as \
+             gaps. Choose a shorter range to see them."
+        );
+    }
+}
+
 /// Review 531-window-2: Measurements' lanes item says when the service left out older not-read spans (their seconds
 /// read as gaps). In both themes.
 #[test]
