@@ -401,8 +401,9 @@ fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
         Timestamp::from_micros(BASE),
         Timestamp::from_micros(BASE + 24 * HOUR),
     );
-    let blocks =
-        quarantine::raw_blocks_of(w.connection(), GroupId(1), s, day.0, day.1).expect("blocks");
+    let blocks = quarantine::raw_blocks_of(w.connection(), GroupId(1), s, day.0, day.1, 16)
+        .expect("blocks")
+        .blocks;
     let listed = quarantine::rows_in(w.connection(), Origin::RawChunk, day.0, day.1)
         .expect("rows")
         .len();

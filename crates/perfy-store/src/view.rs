@@ -604,17 +604,18 @@ impl StoreView {
         Ok(crate::quarantine::rows_in(&self.conn, origin, from, to)?)
     }
 
-    /// The raw rows moved to quarantine whose block meets `[from, to)` and held samples of `series` of `group`
-    /// ([`crate::quarantine::raw_blocks_of`], item 529).
+    /// The raw rows moved to quarantine whose block meets `[from, to)` and held samples of `series` of `group`, each
+    /// block once and at most `max` blocks ([`crate::quarantine::raw_blocks_of`], items 529 and 609).
     pub fn quarantined_blocks(
         &self,
         group: perfy_model::frame::GroupId,
         series: SeriesId,
         from: Timestamp,
         to: Timestamp,
-    ) -> Result<Vec<crate::quarantine::QuarantinedBlock>, ViewError> {
+        max: usize,
+    ) -> Result<crate::quarantine::QuarantinedBlocks, ViewError> {
         Ok(crate::quarantine::raw_blocks_of(
-            &self.conn, group, series, from, to,
+            &self.conn, group, series, from, to, max,
         )?)
     }
 

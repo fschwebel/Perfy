@@ -3254,6 +3254,22 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       moved row, so that the seconds a relabel wrote again, which no rollup holds, stay named as not read there
       instead of reading as time without data (test
       `advice_reads_tests::a_moved_label_block_written_again_stays_not_read_for_the_rollup_readers`).
+    - Bounds (item 609, 2026-12-23, BC-3710, BC-3711, BC-3712, BC-3570): the stretches of item 581 come from the
+      store's rows, which a damaged or tampered file can make many, so each read is bounded whatever the store holds.
+      A read takes at most 1,024 distinct moved blocks of its series (`advice_reads::MAX_MOVED_BLOCKS`), each block
+      once however many quarantine rows name it (the table has no unique key), and takes a range that meets more as
+      not read whole ("more than 1024 blocks of the range do not decode and were moved to quarantine"). A moved chunk
+      gives at most 1,024 stretches (`MAX_RUNS_PER_BLOCK`) and the moved chunks of one read at most 4,096 together
+      (`MAX_RUNS_PER_READ`); a chunk past either is not read over its whole block, as before item 581. A quarantine
+      row's reason is read cut at 240 characters (`perfy_store::quarantine::REASON_CHARS`, the length the Inputs
+      entries keep). The read sorts its ticks once, finds each chunk's ticks by binary search, adds its spans through
+      a set of those held and checks the job's interrupt at each moved block; `NotReadSeries` and the per-second
+      timeline's labels (`timeline::stored_labels`, through `advice_reads::SpanUnion`) find a span in a set or by
+      binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. Before,
+      a sealed label block of 2^20 ticks a microsecond apart whose chunk alternated a value and none, named by one
+      quarantine row with a reason of 1 MiB, gave about 524,288 spans (about 1.4e11 comparisons, about 512 GiB of
+      causes), and 100,000 copies of one quarantine row computed the block's spans 100,000 times at each request
+      (tests `moved_runs_tests`).
   - Label rollups: the daily job's rollups leave out the seconds of a block of `label.state`, `label.workload`,
     `label.tags` or a `label.role.*` that does not decode or was moved to quarantine (`label_rollup::write_day`,
     `leaves_seconds_out`; BC-3491), where they wrote them as seconds without its series (a `label.tags` block: seconds

@@ -186,12 +186,22 @@ fn ticks_row_moved(
     }
     let mut starts: std::collections::BTreeSet<i64> = moved.iter().map(|q| q.ts.micros()).collect();
     for e in series {
-        let listed: std::collections::BTreeSet<i64> = view
-            .quarantined_blocks(LABEL_GROUP.id, e.id, from, to)
-            .map_err(ctx("quarantine"))?
-            .iter()
-            .map(|q| q.ts.micros())
-            .collect();
+        let listed = view
+            .quarantined_blocks(
+                LABEL_GROUP.id,
+                e.id,
+                from,
+                to,
+                crate::advice_reads::MAX_MOVED_BLOCKS,
+            )
+            .map_err(ctx("quarantine"))?;
+        // Item 609 (BC-3570): a read cut at its bound may leave out the start sought, so it keeps every start, the
+        // block's ticks then taken as unknown rather than as none.
+        if listed.more {
+            continue;
+        }
+        let listed: std::collections::BTreeSet<i64> =
+            listed.blocks.iter().map(|q| q.ts.micros()).collect();
         starts.retain(|s| listed.contains(s));
         if starts.is_empty() {
             return Ok(false);
@@ -335,11 +345,13 @@ pub(crate) fn stored_labels(
     // R476-B1: the conversion of a long range takes as long as its reads, so it stops at the job's interrupt too.
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    // Item 609 (BC-3710): each tick is looked up in the union of the spans, not checked against every span.
+    let unknown = crate::advice_reads::SpanUnion::of(&unread);
     for (n, (t, values)) in by_tick.into_iter().enumerate() {
         if n % CONVERT_CHECK_EVERY == 0 {
             crate::advice_cmd::checkpoint()?;
         }
-        if unread.iter().any(|u| u.holds(t)) {
+        if unknown.holds(t) {
             skipped.push(t);
             continue;
         }

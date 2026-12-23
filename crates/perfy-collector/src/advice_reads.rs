@@ -67,6 +67,19 @@
 //! samples are therefore unknown only at the ticks where the read has neither a value nor a flag ([`unread_spans`],
 //! [`quarantined_at`]), as in the recompute (`recompute::moved_chunk_ticks`); a moved ticks row leaves no tick known and
 //! keeps its whole block. Before, the rewritten seconds read as not read until retention deleted the quarantine row.
+//!
+//! Item 609 (MOVED-RUNS-BOUND, BC-3710, BC-3711, BC-3712, BC-3570): the spans of the rows moved to quarantine are
+//! bounded whatever the store holds. A read takes at most [`MAX_MOVED_BLOCKS`] distinct moved blocks of its series
+//! (each block once, however many quarantine rows name it), and a range that meets more is unknown whole; a moved chunk
+//! gives at most [`MAX_RUNS_PER_BLOCK`] stretches, and the moved chunks of one read at most [`MAX_RUNS_PER_READ`]
+//! together, a chunk past either giving its block's part of the range whole, as before item 581; a quarantine row's
+//! reason is read cut at `perfy_store::quarantine::REASON_CHARS` characters. So one read gives at most its corrupt rows
+//! plus [`MAX_MOVED_BLOCKS`] plus [`MAX_RUNS_PER_READ`] spans (two per moved block for an envelope), each cause at most
+//! about 1 KB, and the spans are added without checking each against every span held (a set of their extents). Before,
+//! a tampered store (a block of 2^20 ticks a microsecond apart whose chunk alternated a value and none, one quarantine
+//! row naming it with a reason of 1 MiB) gave about 524,288 spans, about 1.4e11 comparisons and about 512 GiB of
+//! causes, and 100,000 copies of one quarantine row computed the block's spans 100,000 times; the read checks the job's
+//! interrupt at each moved block.
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -81,7 +94,7 @@ use perfy_store::view::{StoreView, ViewError};
 /// not decode, from the block's start to its end ([`StoreView::block_end`]: the next block's start, the end of its UTC
 /// day or the group's sealed-until mark, whichever comes first), within the read's range. A tick of the span has no
 /// sample in the read; it is never a tick without a sample.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct UnreadSpan {
     /// µs, `[from, to)`, inside the read's range.
     pub from: i64,
@@ -96,7 +109,8 @@ pub(crate) struct UnreadSpan {
 }
 
 impl UnreadSpan {
-    /// Whether the tick `t` (µs) lies in the span.
+    /// Whether the tick `t` (µs) lies in the span (the tests; a reader looks ticks up in a [`SpanUnion`]).
+    #[cfg(test)]
     pub(crate) fn holds(&self, t: i64) -> bool {
         self.from <= t && t < self.to
     }
@@ -170,7 +184,30 @@ enum Moved<'a> {
 /// How [`spans`] words a block moved to quarantine.
 const MOVED: &str = "does not decode and was moved to quarantine";
 
+/// Item 609 (BC-3570, BC-3712): the distinct blocks of a series moved to quarantine that one read takes at most
+/// (`StoreView::quarantined_blocks`); a range that meets more is unknown whole, one span over the range. With both its
+/// chunk and its group's ticks row moved, each block of 4 h counts twice, so 1,024 blocks are about 85 days of moved
+/// blocks: a store holds more of one series in one range only when damaged or tampered.
+pub(crate) const MAX_MOVED_BLOCKS: usize = 1_024;
+
+/// Item 609 (BC-3710): the stretches of ticks without a sample that one moved chunk gives at most
+/// ([`moved_chunk_runs`]); a chunk with more gives its block's part of the range whole, as before item 581. A relabel
+/// writes a block's label series again at each tick it relabels, so an ordinary block gives a few stretches; a block
+/// whose ticks alternate a sample and none gives one per two ticks (43,200 for a compacted day at 1 Hz).
+pub(crate) const MAX_RUNS_PER_BLOCK: usize = 1_024;
+
+/// Item 609 (BC-3710): the stretches that the moved chunks of one read give at most, all chunks together; a chunk whose
+/// stretches do not fit in what is left gives its block's part of the range whole.
+pub(crate) const MAX_RUNS_PER_READ: usize = 4_096;
+
 /// [`unread_spans`], with the spans of the raw rows of `e` moved to quarantine that `moved` selects.
+///
+/// Item 609: BOUND: the spans of `corrupt` (at most one per row), one span per moved block (two for an envelope) for
+/// at most [`MAX_MOVED_BLOCKS`] blocks, and at most [`MAX_RUNS_PER_READ`] stretches of moved chunks; or, for a range
+/// that meets more than [`MAX_MOVED_BLOCKS`] moved blocks, the spans of `corrupt` and one span over the range. Work:
+/// the ticks of `points` sorted once, one binary search per moved chunk, and one set lookup per span (an envelope's
+/// moved part is checked against the spans held, at most `corrupt` plus twice [`MAX_MOVED_BLOCKS`]). The job's
+/// interrupt is checked at each moved block.
 fn spans(
     view: &StoreView,
     e: &SeriesEntry,
@@ -179,30 +216,44 @@ fn spans(
     moved: Moved<'_>,
 ) -> Result<Vec<UnreadSpan>, ViewError> {
     let mut out: Vec<UnreadSpan> = Vec::new();
-    // `[a, b)` (µs) of the block `[start, end)`, cut to the range; a span already held, or (an envelope) a part that
-    // a held span covers, is not added again.
+    // Item 609 (BC-3710): the extents of the spans held, so that a span already held is found without checking every
+    // span (a linear check made a read of S spans cost S^2 comparisons).
+    let mut held: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+    let envelope = matches!(moved, Moved::Envelope(_));
+    // `[a, b)` (µs) of the block `[start, end)`, cut to the range; a span already held, or (an envelope's moved part)
+    // a part that a held span covers, is not added again.
     let add = |out: &mut Vec<UnreadSpan>,
+               held: &mut std::collections::HashSet<(i64, i64)>,
                (a, b): (i64, i64),
                (start, end): (Timestamp, Timestamp),
-               (what, how, reason): (&str, &str, &str)| {
+               cause: &str,
+               quarantined: bool| {
         let (a, b) = (a.max(from.micros()), b.min(to.micros()));
-        let held = out.iter().any(|u| match moved {
-            Moved::Envelope(_) if how != IN_PLACE => u.from <= a && b <= u.to,
-            _ => u.from == a && u.to == b,
-        });
-        if a < b && !held {
+        if a >= b {
+            return;
+        }
+        let covered = if envelope && quarantined {
+            out.iter().any(|u| u.from <= a && b <= u.to)
+        } else {
+            held.contains(&(a, b))
+        };
+        if !covered {
+            held.insert((a, b));
             out.push(UnreadSpan {
                 from: a,
                 to: b,
-                cause: format!(
-                    "{}: {what} of {} {how} ({reason})",
-                    e.metric,
-                    crate::format::utc(start),
-                ),
-                quarantined: how != IN_PLACE,
+                cause: cause.to_owned(),
+                quarantined,
                 block: (start.micros(), end.micros()),
             });
         }
+    };
+    let cause_of = |what: &str, start: Timestamp, how: &str, reason: &str| {
+        format!(
+            "{}: {what} of {} {how} ({reason})",
+            e.metric,
+            crate::format::utc(start)
+        )
     };
     for c in corrupt {
         let (end, what) = match c.origin {
@@ -214,45 +265,85 @@ fn spans(
         };
         add(
             &mut out,
+            &mut held,
             (c.ts.micros(), end.micros()),
             (c.ts, end),
-            (what, IN_PLACE, &c.reason),
+            &cause_of(what, c.ts, IN_PLACE, &c.reason),
+            false,
         );
     }
     // Item 529 (BC-977): a row the daily job or an upgrade's blob rewrite moved to quarantine is no longer read: its
     // chunk's ticks read as samples without a value, its ticks row's seconds as seconds without a tick.
-    for q in view.quarantined_blocks(e.group, e.id, from, to)? {
+    let rows = view.quarantined_blocks(e.group, e.id, from, to, MAX_MOVED_BLOCKS)?;
+    if rows.more {
+        // Item 609 (BC-3570): the blocks past the bound were not read, so the whole range may hold their samples.
+        let cause = format!(
+            "{}: more than {MAX_MOVED_BLOCKS} blocks of the range do not decode and were moved to quarantine",
+            e.metric
+        );
+        add(
+            &mut out,
+            &mut held,
+            (from.micros(), to.micros()),
+            (from, to),
+            &cause,
+            true,
+        );
+        out.sort_by_key(|u| u.from);
+        return Ok(out);
+    }
+    // Item 609 (BC-3710): the ticks of the caller's read, sorted once for every moved chunk.
+    let mut ticks_read: Option<Vec<(i64, bool)>> = None;
+    let mut runs_left = MAX_RUNS_PER_READ;
+    for (n, q) in rows.blocks.iter().enumerate() {
+        #[cfg(test)]
+        seam::on_moved_block(n);
+        #[cfg(not(test))]
+        let _ = n;
+        perfy_store::interrupt::check()?;
         let (start, end) = (q.ts.micros(), q.end.micros());
-        let why = ("the block", MOVED, q.reason.as_str());
+        let block = (q.ts, q.end);
+        let cause = cause_of("the block", q.ts, MOVED, &q.reason);
         match moved {
-            Moved::Block => add(&mut out, (start, end), (q.ts, q.end), why),
-            Moved::Raw(_) if !q.chunk => add(&mut out, (start, end), (q.ts, q.end), why),
+            Moved::Block => add(&mut out, &mut held, (start, end), block, &cause, true),
+            Moved::Raw(_) if !q.chunk => {
+                add(&mut out, &mut held, (start, end), block, &cause, true)
+            }
             Moved::Raw(points) => {
                 // Item 581 (BC-3571): the ticks the store wrote again since the move hold samples and are read.
                 let cut = (start.max(from.micros()), end.min(to.micros()));
                 if cut.0 >= cut.1 {
                     continue;
                 }
-                let runs = match points {
-                    Some(points) => moved_chunk_runs(points, cut),
+                let own: Vec<(i64, bool)>;
+                let ticks: &[(i64, bool)] = match points {
+                    Some(points) => ticks_read.get_or_insert_with(|| tick_samples(points)),
                     None => {
                         let read = view.read_series(
                             e.id,
                             Timestamp::from_micros(cut.0),
                             Timestamp::from_micros(cut.1),
                         )?;
-                        moved_chunk_runs(&read.points, cut)
+                        own = tick_samples(&read.points);
+                        &own
                     }
                 };
-                for run in runs {
-                    add(&mut out, run, (q.ts, q.end), why);
+                match moved_chunk_runs(ticks, cut, MAX_RUNS_PER_BLOCK.min(runs_left)) {
+                    Some(runs) => {
+                        runs_left = runs_left.saturating_sub(runs.len());
+                        for run in runs {
+                            add(&mut out, &mut held, run, block, &cause, true);
+                        }
+                    }
+                    // Item 609 (BC-3710): past the bound, the block's part of the range whole, as before item 581.
+                    None => add(&mut out, &mut held, cut, block, &cause, true),
                 }
             }
             Moved::Envelope(r) => {
                 // Item 584 (BC-977): where the query read raw data, the moved row reads as a gap, as the row left in
                 // place reads as one that does not decode.
                 let raw = (start.max(r.raw_from.micros()), end);
-                add(&mut out, raw, (q.ts, q.end), why);
+                add(&mut out, &mut held, raw, block, &cause, true);
                 // A rolled-up day reads its stored rollup: written while the row decoded, it holds the block's samples
                 // (as for the row left in place); written once the row no longer decoded (the daily job's rollup step
                 // meets such a row, then the job moves it) or after the move, none of them, and its buckets over the
@@ -262,13 +353,39 @@ fn spans(
                     end.min(r.raw_from.micros()).min(to.micros()),
                 );
                 if rolled.0 < rolled.1 && gap_over(r, rolled) {
-                    add(&mut out, rolled, (q.ts, q.end), why);
+                    add(&mut out, &mut held, rolled, block, &cause, true);
                 }
             }
         }
     }
     out.sort_by_key(|u| u.from);
     Ok(out)
+}
+
+/// Test seams of [`spans`] (item 609): the moved blocks it computes, and an interrupt raised at one of them.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+
+    thread_local! {
+        /// The moved blocks [`super::spans`] came to on this thread.
+        pub(crate) static MOVED_BLOCKS: Cell<usize> = const { Cell::new(0) };
+        /// The interrupt raised as [`super::spans`] comes to the moved block of this index.
+        pub(crate) static INTERRUPT_AT: RefCell<Option<(usize, Arc<perfy_store::interrupt::Interrupt>)>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn on_moved_block(n: usize) {
+        MOVED_BLOCKS.with(|c| c.set(c.get().saturating_add(1)));
+        INTERRUPT_AT.with(|i| {
+            if let Some((at, interrupt)) = i.borrow().as_ref()
+                && *at == n
+            {
+                interrupt.interrupt();
+            }
+        });
+    }
 }
 
 /// Item 584 (BC-977): whether one gap of `r` covers `[a, b)` (µs): on a rollup tier, every bucket of `[a, b)` holds no
@@ -279,28 +396,56 @@ fn gap_over(r: &QueryResult, (a, b): (i64, i64)) -> bool {
         .any(|g| g.from.micros() <= a && b <= g.to.micros())
 }
 
-/// Item 581 (BC-3571): the stretches of `[a, b)` (µs), within the block of a chunk moved to quarantine, whose ticks
-/// hold neither a value nor a flag in `points` (a read of the series over at least `[a, b)`): the samples the reader
-/// gives for a chunk that is no longer stored. A tick that holds a sample is one the store wrote again after the move
-/// (the relabel), and is read; one the relabel wrote without a value or a flag reads as one no longer stored, and stays
-/// unknown (review 581-correctness-2). A stretch runs from its first such tick (from `a` when it is the first tick of
-/// `[a, b)`) to the next tick that holds a sample (to `b` after the last tick), so that a block whose ticks all hold
-/// none gives `[a, b)` whole, as before item 581, and one whose ticks all hold one gives nothing. A tick read twice (an
-/// open block over a sealed one) holds a sample when either read does. In time order.
-fn moved_chunk_runs(points: &[RawPoint], (a, b): (i64, i64)) -> Vec<(i64, i64)> {
-    let mut ticks: std::collections::BTreeMap<i64, bool> = std::collections::BTreeMap::new();
-    for p in points
+/// Item 609 (BC-3710): the ticks of `points` (µs) in time order, each once, with whether a read of it holds a value
+/// or a flag: a tick read twice (an open block over a sealed one) holds one when either read does.
+fn tick_samples(points: &[RawPoint]) -> Vec<(i64, bool)> {
+    let mut ticks: Vec<(i64, bool)> = points
         .iter()
-        .filter(|p| a <= p.ts.micros() && p.ts.micros() < b)
-    {
-        *ticks.entry(p.ts.micros()).or_default() |= p.value.is_some() || !p.flags.is_empty();
-    }
+        .map(|p| (p.ts.micros(), p.value.is_some() || !p.flags.is_empty()))
+        .collect();
+    ticks.sort_unstable_by_key(|t| t.0);
+    ticks.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            kept.1 |= later.1;
+        }
+        same
+    });
+    ticks
+}
+
+/// Item 581 (BC-3571): the stretches of `[a, b)` (µs), within the block of a chunk moved to quarantine, whose ticks
+/// hold neither a value nor a flag in `ticks` (those of a read of the series over at least `[a, b)`,
+/// [`tick_samples`]): the samples the reader gives for a chunk that is no longer stored. A tick that holds a sample is
+/// one the store wrote again after the move (the relabel), and is read; one the relabel wrote without a value or a flag
+/// reads as one no longer stored, and stays unknown (review 581-correctness-2). A stretch runs from its first such tick
+/// (from `a` when it is the first tick of `[a, b)`) to the next tick that holds a sample (to `b` after the last tick),
+/// so that a block whose ticks all hold none gives `[a, b)` whole, as before item 581, and one whose ticks all hold one
+/// gives nothing. In time order.
+///
+/// Item 609 (BC-3710): `None` when there are more than `max` stretches, so that the caller takes `[a, b)` whole; the
+/// ticks of `[a, b)` are found by binary search, and no more than `max` stretches are held.
+fn moved_chunk_runs(
+    ticks: &[(i64, bool)],
+    (a, b): (i64, i64),
+    max: usize,
+) -> Option<Vec<(i64, i64)>> {
+    let first = ticks.partition_point(|t| t.0 < a);
+    let last = ticks.partition_point(|t| t.0 < b);
     let mut out = Vec::new();
     let mut run: Option<i64> = None;
-    for (n, (t, held)) in ticks.into_iter().enumerate() {
+    for (n, &(t, held)) in ticks
+        .get(first..last.max(first))
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
         match (held, run) {
             (false, None) => run = Some(if n == 0 { a } else { t }),
             (true, Some(s)) => {
+                if out.len() >= max {
+                    return None;
+                }
                 out.push((s, t));
                 run = None;
             }
@@ -308,22 +453,28 @@ fn moved_chunk_runs(points: &[RawPoint], (a, b): (i64, i64)) -> Vec<(i64, i64)> 
         }
     }
     if let Some(s) = run {
+        if out.len() >= max {
+            return None;
+        }
         out.push((s, b));
     }
-    out
+    Some(out)
 }
 
 /// Item 529 (BC-977): whether the block of the tick `t` of `e` was moved to quarantine (its chunk or its group's ticks
 /// row), for the readers of a series' newest sample (`view.latest`), which read such a block as holding no sample.
 /// Item 581 (BC-3571): a moved chunk counts only when a read of `t` has neither a value nor a flag there, as in
 /// [`moved_chunk_runs`]: a sample at `t` is one the store wrote again after the move. A moved ticks row counts first.
+/// Item 609 (BC-3570): when more than [`MAX_MOVED_BLOCKS`] moved blocks hold `t` (only a damaged or tampered file
+/// holds them), one of those not read may be a ticks row, so the first block counts.
 pub(crate) fn quarantined_at(
     view: &StoreView,
     e: &SeriesEntry,
     t: Timestamp,
 ) -> Result<Option<perfy_store::quarantine::QuarantinedBlock>, ViewError> {
     let next = Timestamp::from_micros(t.micros().saturating_add(1));
-    let mut moved = view.quarantined_blocks(e.group, e.id, t, next)?;
+    let read = view.quarantined_blocks(e.group, e.id, t, next, MAX_MOVED_BLOCKS)?;
+    let (mut moved, more) = (read.blocks, read.more);
     if let Some(i) = moved.iter().position(|q| !q.chunk) {
         return Ok(Some(moved.swap_remove(i)));
     }
@@ -335,7 +486,7 @@ pub(crate) fn quarantined_at(
         .points
         .iter()
         .any(|p| p.ts == t && (p.value.is_some() || !p.flags.is_empty()));
-    Ok(if held {
+    Ok(if held && !more {
         None
     } else {
         Some(moved.swap_remove(0))
@@ -439,20 +590,36 @@ pub(crate) fn unread_after(unread: &[UnreadSpan], t: i64) -> Vec<UnreadSpan> {
 
 /// Item 530 (BC-977): the series of a reader whose samples did not all read, each with the spans of its blocks that do
 /// not decode within the windows it read, for the day-0 rules ([`perfy_analyze::advice::inputs::NotRead`]) and for the
-/// reader's Inputs line. BOUND: one span per block read that did not decode, and a span already held is not added again
-/// (a block read for two ranges).
+/// reader's Inputs line. BOUND: the spans its reads gave (each read at most its corrupt rows, [`MAX_MOVED_BLOCKS`] and
+/// [`MAX_RUNS_PER_READ`], item 609), and a span already held is not added again (a block read for two ranges), found
+/// through a set of the spans held (item 609, BC-3710: a linear check of every span held made S spans cost S^2
+/// comparisons).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct NotReadSeries {
     series: Vec<NotReadOf>,
 }
 
 /// One series of [`NotReadSeries`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct NotReadOf {
     metric: String,
     /// As the rules name it: a disk's model (never its serial), `mem`, `sys`, `cpu/pkg0`, or empty.
     entity: String,
     spans: Vec<UnreadSpan>,
+    /// The spans of `spans`, to find one already held.
+    held: std::collections::HashSet<UnreadSpan>,
+}
+
+/// Without `held`, whose order changes from one process to the next, so that two reads that hold the same spans print
+/// the same text (the tests compare reads by their text).
+impl std::fmt::Debug for NotReadOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotReadOf")
+            .field("metric", &self.metric)
+            .field("entity", &self.entity)
+            .field("spans", &self.spans)
+            .finish()
+    }
 }
 
 impl NotReadSeries {
@@ -472,13 +639,14 @@ impl NotReadSeries {
                     metric: metric.to_owned(),
                     entity: entity.to_owned(),
                     spans: Vec::new(),
+                    held: std::collections::HashSet::new(),
                 });
                 self.series.len().saturating_sub(1)
             }
         };
         if let Some(s) = self.series.get_mut(i) {
             for span in spans {
-                if !s.spans.contains(span) {
+                if s.held.insert(span.clone()) {
                     s.spans.push(span.clone());
                 }
             }
@@ -608,6 +776,44 @@ pub(crate) fn span_seconds(spans: &[UnreadSpan]) -> u64 {
         }
     }
     u64::try_from(total.saturating_add(999_999).div_euclid(1_000_000)).unwrap_or(0)
+}
+
+/// Item 609 (BC-3710): the union of some spans as disjoint stretches in time order, so that a reader that walks many
+/// ticks looks each up by binary search instead of checking it against every span (`timeline::stored_labels`: T ticks
+/// against S spans cost T times S comparisons). BOUND: at most one stretch per span.
+#[derive(Debug, Default)]
+pub(crate) struct SpanUnion {
+    /// `[from, to)` (µs), disjoint, in time order.
+    stretches: Vec<(i64, i64)>,
+}
+
+impl SpanUnion {
+    /// The union of `spans`.
+    pub(crate) fn of(spans: &[UnreadSpan]) -> SpanUnion {
+        let mut sorted: Vec<(i64, i64)> = spans
+            .iter()
+            .filter(|s| s.from < s.to)
+            .map(|s| (s.from, s.to))
+            .collect();
+        sorted.sort_unstable();
+        let mut stretches: Vec<(i64, i64)> = Vec::with_capacity(sorted.len());
+        for (a, b) in sorted {
+            match stretches.last_mut() {
+                Some((_, end)) if a <= *end => *end = (*end).max(b),
+                _ => stretches.push((a, b)),
+            }
+        }
+        SpanUnion { stretches }
+    }
+
+    /// Whether a span holds the tick `t` (µs): `from <= t < to`.
+    pub(crate) fn holds(&self, t: i64) -> bool {
+        let after = self.stretches.partition_point(|(a, _)| *a <= t);
+        after
+            .checked_sub(1)
+            .and_then(|i| self.stretches.get(i))
+            .is_some_and(|(_, b)| t < *b)
+    }
 }
 
 /// Item 514 (BC-977): the seconds a reader left out because a block of a series it reads does not decode, and the
@@ -767,7 +973,7 @@ impl SeriesReads {
 
 #[cfg(test)]
 mod tests {
-    use super::{moved_chunk_runs, round_up};
+    use super::{SpanUnion, UnreadSpan, moved_chunk_runs, round_up, tick_samples};
 
     /// Item 587 (BC-3573): a round-up gives the first multiple at or after its input, a negative one included, and
     /// none at the top of the range, where the next multiple lies beyond `i64::MAX`. Before, the saturating sum gave
@@ -824,6 +1030,11 @@ mod tests {
             .collect()
     }
 
+    /// [`moved_chunk_runs`] of `points` over `cut`, with no bound that matters.
+    fn runs(points: &[RawPoint], cut: (i64, i64)) -> Vec<(i64, i64)> {
+        moved_chunk_runs(&tick_samples(points), cut, usize::MAX).unwrap_or_default()
+    }
+
     /// Item 581 (BC-3571): a moved chunk whose ticks all hold no sample is unknown over its whole block cut to the
     /// range, one whose ticks all hold one (the relabel wrote it again) over nothing, and one with some written again
     /// over the stretches of the others, each up to the next tick that holds a sample (from the range's start when the
@@ -832,11 +1043,11 @@ mod tests {
     fn a_moved_chunk_is_unknown_only_over_its_ticks_without_a_sample() {
         assert_eq!(
             (
-                moved_chunk_runs(&block([false; 5]), (0, 100)),
-                moved_chunk_runs(&block([true; 5]), (0, 100)),
-                moved_chunk_runs(&block([true, false, false, true, false]), (0, 100)),
-                moved_chunk_runs(&block([true, false, true, true, true]), (15, 100)),
-                moved_chunk_runs(&[], (0, 100)),
+                runs(&block([false; 5]), (0, 100)),
+                runs(&block([true; 5]), (0, 100)),
+                runs(&block([true, false, false, true, false]), (0, 100)),
+                runs(&block([true, false, true, true, true]), (15, 100)),
+                runs(&[], (0, 100)),
             ),
             (
                 vec![(0, 100)],
@@ -858,6 +1069,63 @@ mod tests {
             point(20, Some(2.0), SampleFlags::NONE),
             point(30, None, SampleFlags::NONE),
         ];
-        assert_eq!(moved_chunk_runs(&points, (0, 100)), vec![(30, 100)]);
+        assert_eq!(runs(&points, (0, 100)), vec![(30, 100)]);
+    }
+
+    /// Item 609 (BC-3710): a moved chunk with more stretches than the bound gives none (its caller takes the cut
+    /// whole), one with as many as the bound gives them all, and the ticks out of order are taken in time order.
+    #[test]
+    fn a_moved_chunk_with_more_stretches_than_its_bound_gives_none() {
+        // Ticks 0, 10, ... 90 of `[0, 100)`, alternating no sample and a sample: 5 stretches.
+        let mut points: Vec<RawPoint> = (0..10)
+            .map(|k| point(k * 10, (k % 2 == 1).then_some(1.0), SampleFlags::NONE))
+            .collect();
+        points.reverse();
+        let ticks = tick_samples(&points);
+        let five = vec![(0, 10), (20, 30), (40, 50), (60, 70), (80, 90)];
+        assert_eq!(
+            (
+                moved_chunk_runs(&ticks, (0, 100), 4),
+                moved_chunk_runs(&ticks, (0, 100), 5),
+                moved_chunk_runs(&ticks, (0, 100), 0),
+                moved_chunk_runs(&ticks, (10, 20), 0),
+            ),
+            (None, Some(five), None, Some(Vec::new()))
+        );
+    }
+
+    /// A span over `[from, to)` µs.
+    fn span(from: i64, to: i64) -> UnreadSpan {
+        UnreadSpan {
+            from,
+            to,
+            cause: String::new(),
+            quarantined: false,
+            block: (from, to),
+        }
+    }
+
+    /// Item 609 (BC-3710): the union of spans holds a tick exactly when one of the spans holds it: overlapping, nested,
+    /// touching and empty spans, given out of order, at their edges and between them.
+    #[test]
+    fn the_union_of_spans_holds_a_tick_when_a_span_holds_it() {
+        let spans = vec![
+            span(50, 60),
+            span(0, 10),
+            span(5, 20),
+            span(7, 8),
+            span(20, 30),
+            span(40, 40),
+            span(45, 44),
+        ];
+        let union = SpanUnion::of(&spans);
+        let ticks: Vec<i64> = (-5..70).collect();
+        let by_union: Vec<i64> = ticks.iter().copied().filter(|t| union.holds(*t)).collect();
+        let by_spans: Vec<i64> = ticks
+            .iter()
+            .copied()
+            .filter(|t| spans.iter().any(|s| s.holds(*t)))
+            .collect();
+        assert_eq!((by_union.len(), by_union), (40, by_spans));
     }
 }

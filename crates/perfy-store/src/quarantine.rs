@@ -52,6 +52,13 @@ pub struct CorruptRow {
     pub reason: String,
 }
 
+/// Item 609 (BC-3711): the characters of a quarantine row's reason that its readers ([`rows_in`], [`raw_blocks_of`],
+/// [`raw_rows_of_groups`], `raw_rows_in`) read, the length the Advice readers keep of a cause
+/// (`advice_reads::NotReadSeries::entries`). The reason is an uncapped TEXT that only a damaged or tampered file makes
+/// long (the store writes the reason a read's refusal gave, a short text); read whole, a reason of 1 MiB was copied
+/// into every span and cause its row gave.
+pub const REASON_CHARS: usize = 240;
+
 /// A row moved to quarantine, as a reader of its origin's data sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quarantined {
@@ -75,9 +82,10 @@ pub fn rows_in(
         return Ok(Vec::new());
     }
     crate::interrupt::check()?;
-    let mut st = conn.prepare(
-        "SELECT ts, reason FROM quarantine WHERE origin = ?1 AND ts >= ?2 AND ts < ?3 ORDER BY ts, id",
-    )?;
+    let mut st = conn.prepare(&format!(
+        "SELECT ts, substr(reason, 1, {REASON_CHARS}) FROM quarantine WHERE origin = ?1 AND ts >= ?2 AND ts < ?3 \
+         ORDER BY ts, id"
+    ))?;
     let rows = st.query_map((origin.table(), from.micros(), to.micros()), |r| {
         Ok(Quarantined {
             ts: Timestamp::from_micros(r.get(0)?),
@@ -148,25 +156,35 @@ pub struct QuarantinedBlock {
 /// `series`, of the sample group `group`: the series' chunks and the group's ticks rows, in time order. Their samples
 /// are unknown, where a reader of the series would read the chunk's ticks as samples without a value and the ticks
 /// row's seconds as seconds without a tick. A row moved before v3 keeps no group or series and is not listed: its block
-/// still reads as samples without a value, and no reader of a raw series names it. BOUND: one row per stored row moved
-/// (a row moves once).
+/// still reads as samples without a value, and no reader of a raw series names it.
+///
+/// Item 609 (BC-3570, BC-3712): one entry per distinct block, at most `max` of them ([`QuarantinedBlocks::more`] tells
+/// that more meet the range). The table has no unique key, so a damaged or tampered file can hold one block many
+/// times, and each copy made the readers compute the block's spans again (100,000 copies of one row, about 5 MB, cost
+/// a TimelineNotRead request about a minute of CPU). Rows of the same block start, stored end and origin are listed
+/// once, with the reason of the first moved (`GROUP BY` with `min(id)`), and so are those whose ends, cut by
+/// [`span_end`], are the same. BOUND: `max` blocks, whatever the table holds.
 pub fn raw_blocks_of(
     conn: &Connection,
     group: GroupId,
     series: SeriesId,
     from: Timestamp,
     to: Timestamp,
-) -> rusqlite::Result<Vec<QuarantinedBlock>> {
+    max: usize,
+) -> rusqlite::Result<QuarantinedBlocks> {
     if from >= to {
-        return Ok(Vec::new());
+        return Ok(QuarantinedBlocks::default());
     }
     crate::interrupt::check()?;
+    // SQLite takes the bare columns of a group from the row that gives `min(id)`.
     let mut st = conn.prepare(&format!(
-        "SELECT ts, block_end, reason, origin FROM quarantine \
+        "SELECT ts, block_end, substr(reason, 1, {REASON_CHARS}), origin, min(id) FROM quarantine \
          WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
-         AND {} ORDER BY ts, id",
+         AND {} GROUP BY ts, block_end, origin ORDER BY ts, min(id) LIMIT ?6",
         meets_sql("?3", "?4", "?5")
     ))?;
+    // One row past `max` tells that more meet the range.
+    let limit = i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1);
     let rows = st.query_map(
         (
             i64::from(series.0),
@@ -174,10 +192,32 @@ pub fn raw_blocks_of(
             from.micros(),
             to.micros(),
             day_of(from),
+            limit,
         ),
         |r| block_row(r, 0),
     )?;
-    rows.collect()
+    let mut out = QuarantinedBlocks::default();
+    let mut seen: std::collections::HashSet<(i64, i64, bool)> = std::collections::HashSet::new();
+    for (n, row) in rows.enumerate() {
+        let block = row?;
+        if n >= max {
+            out.more = true;
+            break;
+        }
+        if seen.insert((block.ts.micros(), block.end.micros(), block.chunk)) {
+            out.blocks.push(block);
+        }
+    }
+    Ok(out)
+}
+
+/// The blocks of one series moved to quarantine whose block meets a range ([`raw_blocks_of`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarantinedBlocks {
+    /// At most the `max` the read was given, each block once, in time order.
+    pub blocks: Vec<QuarantinedBlock>,
+    /// More distinct blocks than `max` meet the range: those after `blocks` were not read.
+    pub more: bool,
 }
 
 /// The block of a quarantine row read as `ts, block_end, reason, origin` from column `first` on, its end cut by
@@ -245,7 +285,7 @@ pub fn raw_rows_of_groups(
         .collect::<Vec<_>>()
         .join(", ");
     let mut st = conn.prepare(&format!(
-        "SELECT sample_group, series, ts, block_end, reason, origin FROM quarantine \
+        "SELECT sample_group, series, ts, block_end, substr(reason, 1, {REASON_CHARS}), origin FROM quarantine \
          WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IN ({list}) AND {} \
          ORDER BY ts, id LIMIT ?4",
         meets_sql("?1", "?2", "?3")
@@ -292,7 +332,7 @@ pub(crate) fn raw_rows_in(
     }
     crate::interrupt::check()?;
     let mut st = conn.prepare(&format!(
-        "SELECT sample_group, series, ts, block_end, reason, origin FROM quarantine \
+        "SELECT sample_group, series, ts, block_end, substr(reason, 1, {REASON_CHARS}), origin FROM quarantine \
          WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IS NOT NULL AND {} ORDER BY ts, id",
         meets_sql("?1", "?2", "?3")
     ))?;
@@ -683,8 +723,9 @@ mod tests {
                 .iter()
                 .map(|q| (q.block.ts.micros(), q.block.end.micros()))
                 .collect();
-            let of_series: Vec<(i64, i64)> = raw_blocks_of(c, G1, s, ts(from), ts(to))
+            let of_series: Vec<(i64, i64)> = raw_blocks_of(c, G1, s, ts(from), ts(to), 16)
                 .expect("blocks of the series")
+                .blocks
                 .iter()
                 .map(|b| (b.ts.micros(), b.end.micros()))
                 .collect();
@@ -770,8 +811,9 @@ mod tests {
             .collect::<Result<_, _>>()
             .expect("rows");
         let blocks = |w: &crate::writer::Writer, g: GroupId, id: SeriesId, from: i64, to: i64| {
-            raw_blocks_of(w.connection(), g, id, ts(from), ts(to))
+            raw_blocks_of(w.connection(), g, id, ts(from), ts(to), 16)
                 .expect("blocks")
+                .blocks
                 .iter()
                 .map(|b| (b.ts.micros(), b.end.micros()))
                 .collect::<Vec<_>>()
@@ -824,6 +866,97 @@ mod tests {
         );
     }
 
+    /// Item 609 (BC-3712, BC-3570, BC-3711): `raw_blocks_of` lists each block of the series once, however many
+    /// quarantine rows name it (a table without a unique key), with the reason of the first moved cut at
+    /// `REASON_CHARS` characters; two rows whose ends are cut to the same day end are one block; a chunk and the
+    /// group's ticks row of one block are two. At most `max` blocks, saying that more meet the range, every row
+    /// returned counting against the bound (the rows the cut makes alike included). `rows_in` cuts the reason too.
+    #[test]
+    fn the_moved_blocks_of_a_series_are_read_once_each_up_to_their_bound() {
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-raw-blocks-bound");
+        let (w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let s = series[&G1][0];
+        let long = "x".repeat(1 << 20);
+        // (origin, block start, block end, reason, copies), in hours from BASE (`Err(n)`: a damaged end,
+        // `i64::MAX - n`, which the reader cuts at the end of the block's day).
+        type Row<'a> = (&'a str, i64, Result<i64, i64>, &'a str, usize);
+        let rows: [Row<'_>; 6] = [
+            ("raw_chunk", 0, Ok(4), &long, 1),
+            ("raw_chunk", 0, Ok(4), "a copy", 2),
+            ("raw_chunk", 4, Ok(8), "four", 2),
+            ("raw_ticks", 4, Ok(8), "ticks", 1),
+            ("raw_chunk", 8, Err(0), "late", 1),
+            ("raw_chunk", 8, Err(1), "late", 1),
+        ];
+        let mut id = 0i64;
+        for (origin, start, end, reason, copies) in rows {
+            for _ in 0..copies {
+                id += 1;
+                w.connection()
+                    .execute(
+                        "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                         VALUES (?1, ?2, ?3, ?4, x'', 1, ?5, ?6)",
+                        (
+                            BASE + start * HOUR,
+                            origin,
+                            id,
+                            reason,
+                            (origin == "raw_chunk").then_some(i64::from(s.0)),
+                            end.map_or_else(|less| i64::MAX - less, |e| BASE + e * HOUR),
+                        ),
+                    )
+                    .expect("insert");
+            }
+        }
+        let read = |max: usize| {
+            let read =
+                raw_blocks_of(w.connection(), G1, s, ts(BASE), ts(BASE + DAY), max).expect("read");
+            let blocks: Vec<(i64, i64, bool, usize)> = read
+                .blocks
+                .iter()
+                .map(|b| {
+                    (
+                        (b.ts.micros() - BASE) / HOUR,
+                        (b.end.micros() - BASE) / HOUR,
+                        b.chunk,
+                        b.reason.chars().count(),
+                    )
+                })
+                .collect();
+            (blocks, read.more)
+        };
+        let process_reason = {
+            w.connection()
+                .execute(
+                    "INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES (?1, 'proc_block', 99, ?2, x'')",
+                    (BASE, &long),
+                )
+                .expect("insert");
+            rows_in(w.connection(), Origin::ProcBlock, ts(BASE), ts(BASE + DAY))
+                .expect("rows")
+                .iter()
+                .map(|q| q.reason.chars().count())
+                .collect::<Vec<_>>()
+        };
+        let all = vec![
+            (0, 4, true, REASON_CHARS),
+            (4, 8, true, 4),
+            (4, 8, false, 5),
+            (8, 24, true, 4),
+        ];
+        assert_eq!(
+            (read(5), read(4), read(3), process_reason),
+            (
+                (all.clone(), false),
+                (all.clone(), true),
+                (all.into_iter().take(3).collect(), true),
+                vec![REASON_CHARS]
+            )
+        );
+    }
+
     /// Item 581 (BC-3571): a series' quarantined raw blocks tell its chunk, whose ticks the group's ticks row still
     /// gives, from its group's ticks row, which leaves the block without ticks.
     #[test]
@@ -871,8 +1004,9 @@ mod tests {
         ])
         .expect("quarantine");
         let kinds: Vec<(i64, bool)> =
-            raw_blocks_of(w.connection(), G1, s, ts(BASE), ts(BASE + DAY))
+            raw_blocks_of(w.connection(), G1, s, ts(BASE), ts(BASE + DAY), 16)
                 .expect("blocks")
+                .blocks
                 .iter()
                 .map(|b| (b.ts.micros(), b.chunk))
                 .collect();

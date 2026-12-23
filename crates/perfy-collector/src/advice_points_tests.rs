@@ -2479,8 +2479,9 @@ fn h1_01_counts_a_chunk_moved_from_a_day_whose_rollup_does_not_decode_once() {
     let e = store.entry("mem.commit", &mem);
     let moved = store
         .view()
-        .quarantined_blocks(e.group, e.id, ts(T0 + 2 * DAY), ts(T0 + 3 * DAY))
+        .quarantined_blocks(e.group, e.id, ts(T0 + 2 * DAY), ts(T0 + 3 * DAY), 16)
         .expect("quarantine")
+        .blocks
         .len();
     let (spans, seconds) = store.rollups_spoiled(("mem.commit", &mem, T0 + 2 * DAY), |s| {
         let (_, spans) = crate::advice_reads::query_known(
@@ -2519,8 +2520,9 @@ fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
     let e = store.entry("mem.commit", &mem);
     let moved = store
         .view()
-        .quarantined_blocks(e.group, e.id, ts(T0 + 2 * DAY), ts(LAST))
-        .expect("quarantine");
+        .quarantined_blocks(e.group, e.id, ts(T0 + 2 * DAY), ts(LAST), 16)
+        .expect("quarantine")
+        .blocks;
     assert_eq!(
         (
             intact.0.is_some(),

@@ -61,6 +61,8 @@ mod layout;
 mod logging;
 mod migrate_cmd;
 #[cfg(test)]
+mod moved_runs_tests;
+#[cfg(test)]
 mod npu_shift_tests;
 mod programdata;
 mod query;
