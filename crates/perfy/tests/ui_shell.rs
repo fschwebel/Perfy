@@ -1885,67 +1885,143 @@ fn bug_class_search_fields(text: &str) -> Vec<(String, String)> {
     fields
 }
 
-/// Whether `field` passes a glob that keeps files by a name with "test" in it to `rg` (`--glob '*tests*.rs'`,
-/// `-g "*test*"`): a glob that starts with `!` leaves files out, and one without "test" is no scope for test code.
-fn field_keeps_files_by_a_test_name(field: &str) -> bool {
-    ["--glob", " -g "].iter().any(|flag| {
-        field.match_indices(flag).any(|(at, _)| {
-            let rest = field[at + flag.len()..].trim_start();
-            let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
-                return false;
+/// The globs that `field` passes to `rg` with `--glob`, `--iglob` or `-g`, as byte ranges of `field`, in every
+/// spelling `rg` reads: a space (a line break of the field is joined as one), `=` or nothing between the flag and
+/// the glob, the glob quoted or not.
+fn rg_glob_spans(field: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    for flag in ["--iglob", "--glob", "-g"] {
+        for (at, _) in field.match_indices(flag) {
+            let starts_a_word = field[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '`' | '(' | ','));
+            let after = at + flag.len();
+            let ends_the_flag = field[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'));
+            if !starts_a_word || !ends_the_flag {
+                continue;
+            }
+            let rest = &field[after..];
+            let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+            let start = field.len() - rest.len();
+            let span = match rest.chars().next() {
+                Some(quote @ ('\'' | '"')) => {
+                    let len = rest[1..].find(quote).unwrap_or(rest.len() - 1);
+                    start + 1..start + 1 + len
+                }
+                _ => {
+                    let len = rest
+                        .find(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ')'))
+                        .unwrap_or(rest.len());
+                    start..start + len
+                }
             };
-            let glob = rest[1..].split(quote).next().unwrap_or("");
-            !glob.starts_with('!') && glob.contains("test")
-        })
+            spans.push(span);
+        }
+    }
+    spans.sort_by_key(|span| span.start);
+    spans
+}
+
+/// Whether `field` passes `rg` a glob that keeps files by a name with "test" in it (`--glob '*tests*.rs'`,
+/// `-g "*test*"`, `--iglob=*Test*`): a glob that starts with `!` leaves files out, and one without "test" is no
+/// scope for test code.
+fn field_keeps_files_by_a_test_name(field: &str) -> bool {
+    rg_glob_spans(field).into_iter().any(|span| {
+        let glob = field[span].to_ascii_lowercase();
+        !glob.starts_with('!') && glob.contains("test")
     })
 }
 
-/// The classes whose `Search` field keeps test code by a file-name glob alone (BC-3444): such a glob matches no file
-/// under a `tests/` folder (checked on 2026-12-21 for `*tests*.rs`, `*tests*` and `*test*`: none of the 404 files) and
-/// no `#[cfg(test)]` module of a file whose name lacks "test", so a rerun of the search misses those instances. A
-/// field that also names the `tests/` folders or the `#[cfg(test)]` modules covers them and passes.
+/// `field` without the globs it passes to `rg`, so that a glob such as `'!**/tests/**'` does not read as a scope.
+fn outside_rg_globs(field: &str) -> String {
+    let mut outside = String::new();
+    let mut from = 0;
+    for span in rg_glob_spans(field) {
+        if span.start >= from {
+            outside.push_str(&field[from..span.start]);
+            from = span.end;
+        }
+    }
+    outside.push_str(&field[from..]);
+    outside
+}
+
+/// The classes whose `Search` field keeps test code by a file-name glob (BC-3444) without covering both scopes such
+/// a glob misses: it matches no file under a `tests/` folder (checked on 2026-12-21 for `*tests*.rs`, `*tests*` and
+/// `*test*`: none of the 404 files) and no `#[cfg(test)]` module of a file whose name lacks "test", so a rerun of
+/// the search misses those instances. A field passes when, outside its globs, it names both the `tests/` folders
+/// and the `#[cfg(test)]` modules; one of the two leaves the other scope out.
 fn classes_searching_tests_by_file_name(text: &str) -> Vec<String> {
     bug_class_search_fields(text)
         .into_iter()
         .filter(|(_, field)| {
+            let outside = outside_rg_globs(field);
             field_keeps_files_by_a_test_name(field)
-                && !field.contains("tests/")
-                && !field.contains("cfg(test)")
+                && !(outside.contains("tests/") && outside.contains("cfg(test)"))
         })
         .map(|(id, _)| id)
         .collect()
 }
 
 /// The classes whose `Search` line still keeps test code with `--glob "*test*"` when the check below was written
-/// (2026-12-23): found by it, not widened yet. A class leaves this list when its line runs over all of `crates`,
-/// kept to test code; a new line never joins it.
-const SEARCHES_STILL_BY_FILE_NAME: [&str; 5] =
-    ["BC-2503", "BC-2504", "BC-2510", "BC-3413", "BC-3463"];
+/// (2026-12-23): found by it, not widened yet. BC-3064 also names `crates/*/tests/`, but no `#[cfg(test)]` module.
+/// A class leaves this list when its line runs over all of `crates`, kept to test code (the test fails while a
+/// widened class stays listed); a new line never joins it.
+const SEARCHES_STILL_BY_FILE_NAME: [&str; 6] = [
+    "BC-2503", "BC-2504", "BC-2510", "BC-3064", "BC-3413", "BC-3463",
+];
+
+/// One crafted class for each spelling of a test-name glob that `rg` reads and for each scope a field can name, so
+/// that a break of any one of them in the check changes the list.
+const CRAFTED_SEARCH_LINES: &str = "### BC-1 Quoted after a space\n\n- **Search**: `rg -n \"x\" crates --glob \
+     '*tests*.rs'`.\n\n### BC-2 Short flag\n\n- **Search**: `rg -n \"x\" crates -g \
+     \"*test*\"`.\n\n### BC-3 Glob on a continuation line\n\n- **Search**: `rg -n \"y\" crates --glob\n  \
+     '*tests*'`.\n- **Prevention**: z.\n\n### BC-4 Equals sign\n\n- **Search**: `rg -n \"x\" crates \
+     --glob='*tests*.rs'`.\n\n### BC-5 Short flag joined\n\n- **Search**: `rg -n \"x\" crates -g'*test*'`.\n\n### \
+     BC-6 Case-insensitive flag\n\n- **Search**: `rg -n \"x\" crates --iglob '*Tests*'`.\n\n### BC-7 Unquoted\n\n- \
+     **Search**: `rg -n \"x\" crates --glob *tests*.rs`.\n\n### BC-8 Tests folders left out\n\n- **Search**: `rg -n \
+     \"x\" crates --glob '*tests*.rs' --glob '!**/tests/**'`, the `#[cfg(test)]` modules.\n\n### BC-9 Tests folders \
+     only\n\n- **Search**: `rg -n \"x\" crates --glob \"*test*\"`, `crates/*/tests/`.\n\n### BC-20 Negated\n\n- \
+     **Search**: `rg -n \"x\" crates --glob '!*tests*'`, `-g '*.rs'`.\n\n### BC-21 Both scopes\n\n- **Search**: `rg \
+     -n \"x\" crates --glob '*tests*.rs'`, the `tests/` folders and the `#[cfg(test)]` modules.\n\n### BC-22 No \
+     glob\n\n- **Search**: `rg -n \"x\" crates`, kept to test code.\n- **Seen in**: `-g '*tests*'`.\n\n### BC-23 \
+     Flag-like word\n\n- **Search**: `rg -n \"x\" crates`, then Perfy-gate -gtest.\n\n### BC-24 Negated after an \
+     equals sign\n\n- **Search**: `rg -n \"x\" crates --glob='!*tests*'`.\n";
 
 /// BC-3444: BC-3334's search kept test code with `--glob '*tests*.rs'` and missed 15 files with store writers, and
-/// seven other classes' searches had the same scope. A `Search` line that keeps test code by a file-name glob alone
-/// is refused: it runs over all of `crates` and keeps the hits in test code (the `tests/` folders and the
-/// `#[cfg(test)]` modules included), or names those scopes.
+/// seven other classes' searches had the same scope. A `Search` line that keeps test code by a file-name glob is
+/// refused unless it also names the `tests/` folders and the `#[cfg(test)]` modules: it runs over all of `crates`
+/// and keeps the hits in test code.
 #[test]
 fn no_search_line_keeps_test_code_by_a_file_name_glob_alone() {
-    let crafted = "### BC-7 A\n\n- **Search**: `rg -n \"x\" crates --glob '*tests*.rs'`.\n- **Seen in**: `--glob \
-                   '*tests*.rs'`.\n\n### BC-8 B\n\n- **Search**: `rg -n \"x\" crates -g \"*test*\"`,\n  then \
-                   `rg -n \"y\" crates --glob\n  '*tests*'`.\n- **Prevention**: z.\n\n### BC-9 C\n\n- **Search**: \
-                   `rg -n \"x\" crates --glob '!*tests*'`, `--glob '*.rs'`.\n\n### BC-10 D\n\n- **Search**: `rg -n \
-                   \"x\" crates --glob '*tests*.rs'` and the `tests/` folders.\n\n### BC-11 E\n\n- **Search**: `rg \
-                   -n \"x\" crates`, kept to test code.\n";
     assert_eq!(
-        classes_searching_tests_by_file_name(crafted),
-        ["BC-7", "BC-8"],
+        classes_searching_tests_by_file_name(CRAFTED_SEARCH_LINES),
+        [
+            "BC-1", "BC-2", "BC-3", "BC-4", "BC-5", "BC-6", "BC-7", "BC-8", "BC-9"
+        ],
         "the check itself"
     );
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
     let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
-    let new: Vec<String> = classes_searching_tests_by_file_name(&text)
-        .into_iter()
+    let flagged = classes_searching_tests_by_file_name(&text);
+    let new: Vec<&String> = flagged
+        .iter()
         .filter(|id| !SEARCHES_STILL_BY_FILE_NAME.contains(&id.as_str()))
         .collect();
-    assert_eq!(new, Vec::<String>::new());
+    assert_eq!(new, Vec::<&String>::new(), "lines to widen");
+    let widened: Vec<&str> = SEARCHES_STILL_BY_FILE_NAME
+        .into_iter()
+        .filter(|id| !flagged.iter().any(|f| f == id))
+        .collect();
+    assert_eq!(
+        widened,
+        Vec::<&str>::new(),
+        "widened lines to take out of SEARCHES_STILL_BY_FILE_NAME"
+    );
 }
 
 /// The `### BC-nn` headings that `text` holds inside a line rather than at its start, outside a code span, in file

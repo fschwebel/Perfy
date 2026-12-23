@@ -7,13 +7,13 @@
 mod common;
 
 use common::{Host, WAIT, cli, cli_until, code, series_id};
-use perfy_ipc::client::ClientError;
+use perfy_ipc::client::{Client, ClientError};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_store::view::StoreView;
 use perfy_wire::ui::{
-    CatalogReply, ErrorCode, PROTO_VERSION, Push, Reply, Request, SeriesQuery, SeriesSelection,
-    ServiceState,
+    CatalogReply, ErrorCode, PROTO_VERSION, Push, Reply, Request, SeriesData, SeriesQuery,
+    SeriesSelection, ServiceState,
 };
 use std::time::{Duration, Instant};
 
@@ -182,9 +182,23 @@ fn os_query_series_equals_direct_store_reads() {
     let mut host = Host::start("ipc-query");
     let mut c = host.client();
     let id = series_id(&mut c, "test.tick");
-    // Stage rows commit every 5 s of ticks: a range ending 6 s ago is committed. The range is asked again, a
-    // little later each time, until it holds data: a fixed sleep before the first ask did not hold when the
-    // host's ticks ran late (BC-2891).
+    // Stage rows commit in batches of 5 s of ticks, in tick order, so a range is complete once a tick after its
+    // end is committed: the range is taken only when it holds data and a later range does too. A fixed sleep, or
+    // the first reply that held data, could cover only the first seconds of the range when the host's ticks ran
+    // late, and the direct read after the stop's flush then held more columns (BC-2891).
+    let has_data = |data: &SeriesData| data.series.first().is_some_and(|s| !s.columns.is_empty());
+    let query = |c: &mut Client, from: Timestamp, to: Timestamp| {
+        let q = SeriesQuery {
+            ids: vec![id],
+            from,
+            to,
+            px: 4,
+        };
+        match c.request(Request::QuerySeries(q), WAIT).expect("query") {
+            Reply::SeriesData(data) => data,
+            other => panic!("not series data: {other:?}"),
+        }
+    };
     let deadline = Instant::now() + common::LOAD_WAIT;
     let (data, from, to) = loop {
         let now = std::time::SystemTime::now()
@@ -195,20 +209,21 @@ fn os_query_series_equals_direct_store_reads() {
             Timestamp::from_secs(now - 10),
             Timestamp::from_secs(now - 6),
         );
-        let q = SeriesQuery {
-            ids: vec![id],
-            from,
-            to,
-            px: 4,
-        };
-        let Reply::SeriesData(data) = c.request(Request::QuerySeries(q), WAIT).expect("query")
-        else {
-            panic!("not series data");
-        };
-        if data.series.first().is_some_and(|s| !s.columns.is_empty()) {
-            break (data, from, to);
+        let after = query(
+            &mut c,
+            Timestamp::from_secs(now - 5),
+            Timestamp::from_secs(now),
+        );
+        if has_data(&after) {
+            let data = query(&mut c, from, to);
+            if has_data(&data) {
+                break (data, from, to);
+            }
         }
-        assert!(Instant::now() < deadline, "the range never held data");
+        assert!(
+            Instant::now() < deadline,
+            "the range and a later one never both held data"
+        );
         std::thread::sleep(Duration::from_millis(500));
     };
     host.stop();
