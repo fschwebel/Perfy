@@ -23456,6 +23456,41 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     plan: earlier than the data, so safe); `each_old_chunk`'s ticks-row check (per view); `rmsdk_repair` (plans and
     applies inside writer transactions); `sealed_label_days` (an entry is compared with the rows of the same snapshot).
 
+### BC-3700 A replace of derived rows filtered by a property its input does not guarantee
+
+- **Class**: a rewrite deletes the derived rows it replaces with a filter narrower than the rows it re-derives (here, a
+  version below the current one), then inserts plain rows into a table without a UNIQUE key. A stored row that the
+  rewrite derives again but that misses the filter stays next to the new one, so it is stored twice.
+- **Seen in**: item 581's review, 2026-12-23. After `relabel_all` on F10d's live store, with the 00:00 block's
+  `label.version` chunk moved to quarantine (alone or with `label.tags`), the episode and the session that run from
+  that block into the 04:00 block were stored twice. The block's unknown versions are relabelled, but the live rows of
+  the current version were not deleted.
+- **Search**: `rg -n "DELETE FROM" crates/perfy-store/src`. For each delete that comes before an insert of derived
+  rows, check that its WHERE is exactly the key of what the insert re-derives, with no extra column filter (version,
+  kind, flags). Also check `INSERT INTO` on tables without a UNIQUE constraint (`episode`, `workload_session`,
+  `event`). Then check what widening the delete newly removes, for example a row the re-derivation cannot rebuild in
+  full (item 607's review: the 24 h tail).
+- **Prevention**: `relabel::delete_replaced_rows` (older rows by run; current rows only where a re-derived row of the
+  same key overlaps them).
+- **Regression test**: default tier.
+  - perfy-collector
+    `relabel::tests::a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_sessions`: (1, 1)
+    episodes and sessions became (2, 2) before the fix. It also asserts that an episode and a session start in the
+    block.
+  - Item 581's `a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain`, which asserts
+    the same rows before and after, and rows starting in the block.
+  - perfy-store `relabel::tests::the_episodes_and_sessions_of_the_relabelled_seconds_are_replaced`: 2 rows deleted
+    instead of 4 with the old filter.
+- **Instances**:
+  - item 607 (70c8d158, review fixes a394eb4b), 2026-12-23: `relabel::delete_older_rows` (fixed). Checked and left:
+    rollups (series, day), label rollups (upsert on level, day), compaction and process jobs (range), the rmsdk repair
+    (UPDATE), the blob migration (UPDATE by id), retention (deletes only).
+  - item 607's first fix (70c8d158) widened the delete past the rows the rewrite re-derives; replaced by the
+    key-and-overlap delete (7b6a4c2b; see BC-3720). The doubled rows of a block relabelled before a restart at the
+    boundary were fixed by the restart rule (d2cbf427; see BC-3721).
+  - Residual: a row longer than `MAX_TAIL` past the block is replaced by its truncated copy (documented in analytics.md
+    section 11.3 and TM-93, not run).
+
 ### BC-3710 One stored row split into an unbounded number of spans, each checked against every span held
 
 - **Class**: a reader turns one stored row into one result per piece of its content, for example one span per stretch of
@@ -23570,3 +23605,103 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the loop reads each way, the range's end when it reads no such day).
   - Checked and left: `label_rollup::load_in` and `SealedLabelDays::forget_before`, which compare each day's start with
     the label rollup mark and report no boundary; `relabel` (compares only `day < mark`); `jobs` (writes midnights).
+
+### BC-3720 A widened replace deletes derived rows that its re-derivation does not write again
+
+- **Class**: a rewrite widens the delete of the derived rows it replaces to a whole range. It then inserts only the
+  re-derived rows its own ownership rule keeps. A stored row in that range whose re-derived copy is filtered out (here
+  a row the replay continues from a second it does not own) is deleted with nothing in its place, and is lost for
+  good.
+- **Seen in**: item 607's security review, 2026-12-23 (relabel607-1, Low). F10d across 04:00, the collector stopped at
+  03:59:55 and started again at 04:00:05, the 04:00 block's `label.version` chunk moved to quarantine. The replay
+  continues the 00:00 block's episode and session across the 10 s gap, and that row is not owned. The delete of every
+  row of the run removed the restart's live episode (04:00:05 to 04:23:26) and its session.
+- **Search**: for each DELETE that comes before an insert of re-derived rows, check that every deleted row is either
+  re-derived and inserted, or derived from inputs the rewrite changes. Look in particular for a filter on the insert
+  side (ownership, start inside a run, the tail cap) that has no matching filter on the delete side. Use
+  `rg -n "DELETE FROM" crates/perfy-store/src` and `rg -n "owns\(" crates/perfy-collector/src`.
+- **Prevention**: `relabel::delete_replaced_rows` (older rows by run; current rows only where a re-derived row of the
+  same key overlaps them), plus `relabel::Restarts` (BC-3721).
+- **Regression test**: default tier.
+  - perfy-collector `relabel::tests::a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`, its first
+    two cases (the 04:00 block's chunk moved, with the same version and with an upgrade at the restart). Both lost the
+    restart's rows before the fix.
+  - perfy-store `relabel::tests::a_current_row_that_no_row_of_the_rewrite_replaces_stays`: 6 rows deleted instead of 2
+    before the fix.
+- **Instances**:
+  - item 607 (7b6a4c2b), 2026-12-23: `delete_rows_of_runs` from 70c8d158 (fixed). Checked and left alone: the numeric
+    rollups (by series and day, written again only from rows that all decode), the label rollups (upsert), compaction
+    and the process jobs (range rewrites of the same data). The 24 h tail truncation stays the residual documented in
+    analytics.md section 11.3.
+  - Second review of item 607 (d2cbf427), 2026-12-23: the older-version side of `relabel::delete_replaced_rows`. An
+    older live row that the replay continued from a second it does not own was deleted with nothing in its place (a
+    store aged by a later upgrade, a stop of the same build at a block boundary). Fixed at the source by the restart
+    rule (BC-3721): older rows must still be deleted when the new rules write no row of their key.
+
+### BC-3721 A replay that rebuilds live-derived rows misses a live event that the stored rows show only indirectly
+
+- **Class**: an offline replay rebuilds the rows a live process derived (episodes, sessions) from the stored inputs.
+  An event that changed the live derivation, such as a collector stop that ends the open rows, is not stored as such.
+  The replay infers it from a single signal (a stored version change across a gap) and misses it when that signal is
+  absent (same version, or versions unknown). The replay then carries on a row the live process ended. Depending on
+  which block is planned and which rows the rewrite owns, the restart's rows are lost or stored twice.
+- **Seen in**: the second review of item 607 (607-correctness-1, 607-robustness-1, 607-tests-1), 2026-12-23. F10d
+  across 04:00, stopped at 03:59:55 and started again at 04:00:05 with the same version:
+  - aged with nothing moved: the restart's episode [04:00:05, 04:23:26] and its session were lost;
+  - the 00:00 version chunk moved (alone, or with the 04:00 one): they were stored twice.
+- **Search**: for each replay or recompute that rebuilds stateful rows from stored inputs
+  (`rg -n "fn stop\(|\.finish\(" crates/perfy-collector/src`), list the live events that end or reset state
+  (`Online::end_input`, `Online::rebind`, `Online::restart`, a new inventory, a configuration reload). Check how the
+  replay sees each one. An event it sees through one signal only is an instance wherever that signal can be absent.
+- **Prevention**: `relabel::Restarts` reads a stop from the stored rows (two rows of one key split within its merge gap
+  across a gap of the stepped seconds), and `Replay::step` ends the rows there. The rows are read once per plan
+  (`relabel::row_spans`, end index, at most `ROW_SPANS_MAX` per table).
+- **Regression test**: default tier.
+  - perfy-collector `relabel::tests::a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows` (6 cases, 4
+    failed before) and `the_stored_rows_show_a_stop_where_one_key_is_split_within_its_merge_gap`.
+  - perfy-store `relabel::tests::the_row_spans_*` (3 tests).
+- **Instances**:
+  - item 607 (d2cbf427), 2026-12-23, fixed: `Replay::step`'s restart rule only fired on a version change.
+  - Left, documented in analytics.md section 11.3:
+    - a crash restart (no row ends at the stop);
+    - `Online::rebind` and `Online::restart` (no gap);
+    - a stop after which no row of the same key began within the merge gap;
+    - rows past the bound.
+  - Checked and left: Explain's recompute (recompute.rs) labels seconds and writes no rows; a gap already resets its
+    per-second state.
+
+### BC-3723 A store statement run once per item of an unbounded list, each searching a range of a table kept forever
+
+- **Class**: a loop runs one SQL statement per item of a list whose length the store or a plan sets (runs of
+  relabelled seconds, rows of a rewrite). Each statement searches an index over an open range (`end_ts > ?`) and reads
+  every row in that range. The index bounds the rows of one search, not the number of searches. So the cost is
+  items × rows in range, all inside one transaction on the writer thread. The same shape in memory, an `.any()` over
+  every item for each element of another list, is the same class.
+- **Seen in**: the security review of item 607 (relabel607-2, Low), 2026-12-23. perfy-store
+  `relabel::delete_replaced_rows` ran two DELETEs per run plus one per rewrite row and run, each searching
+  `episode_end` or `workload_session_end` from the run's start. Present since 83862b4e (N3R-F03) and b0afa4c9
+  (N3R-F06). A crafted day block of 43,200 runs over 1,000,000 far-future episode rows cost about 4.3e10 reads
+  (estimated, not run), while the writer committed no frame and the samplers blocked.
+- **Search**: `rg -n "^\s*for .* in .*\{" crates/perfy-store/src --glob '!*tests*'`, then look in the next 25 lines for
+  `.execute(|.query(|.query_row(|.query_map(`. For each statement in a loop, check that the list is bounded (series,
+  groups, a fixed list) or that the statement is a primary-key lookup. A range search per item of an unbounded list is
+  an instance. In memory, look for `.iter().any(` over a list tested for each element of another list.
+- **Prevention**: search the table once over the union range, test the items in memory with binary searches over
+  sorted, joined ranges, then act by id. Or bound the list and refuse a longer one. State the cost in the function's
+  comment as rows read per call.
+- **Regression test**: default tier, perfy-store `relabel::tests`:
+  - `a_rewrite_of_many_runs_reads_each_row_once` (720 runs: 6,004 reads, against about 1.3e7 computed for the per-run
+    delete);
+  - `the_single_search_deletes_the_rows_of_the_per_run_delete` (a 300-case differential test against the old SQL);
+  - `the_runs_are_searched_in_any_order_and_overlap`.
+- **Instances**:
+  - item 614 (cd27f0d7), 2026-12-23, fixed: `relabel::delete_replaced_rows`, and `relabel::apply`'s check that each
+    rewrite row starts in a run (every run tested for each row).
+  - Checked and left in perfy-store:
+    - `system_event` counts once per (kind, day);
+    - `relabel::version_counts` does a primary-key lookup per block;
+    - the range queries in `label_rollup` and `rmsdk_repair` are bounded by series and groups;
+    - `migrate`, `proc_jobs`, `retention`, `writer`, `catalogue` and `proc_catalogue` loop over id or primary-key
+      lookups;
+    - `relabel::row_spans` (d2cbf427) runs one search per table per plan.
+  - Checked and left in perfy-collector: `Replay::owns` and `Restarts::between` use binary searches.
