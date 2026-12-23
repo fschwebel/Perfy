@@ -358,18 +358,11 @@ fn on_grid(from: Timestamp, to: Timestamp) -> NavRound {
         .find(|s| s.saturating_mul(1_000_000).saturating_mul(px_max) >= span)
         .unwrap_or(2_592_000);
     let w = step_s.saturating_mul(1_000_000);
-    let start = from.micros().div_euclid(w).saturating_mul(w);
-    // BC-3573: rounded up with a checked add. Where no multiple of `w` at or after `to` fits in an `i64`, the end is
-    // `i64::MAX` itself, in a last column cut short, so that the range still covers `to`.
-    let (end, whole) = match crate::ui::sane::round_up(to.micros(), w) {
-        Some(end) => (end.max(start.saturating_add(w)), true),
-        None => (i64::MAX, false),
-    };
-    let columns = end.saturating_sub(start);
-    let px = columns
-        .div_euclid(w)
-        .saturating_add(i64::from(!whole && columns.rem_euclid(w) != 0))
-        .clamp(1, i64::from(perfy_wire::ui::MAX_QUERY_PX));
+    // BC-3573, BC-1801: whole columns of `w` on the epoch's grid, rounded without a sum that can saturate. Where no
+    // multiple of `w` at or after `to` fits in an `i64` (a time beyond the window's limit), the columns end at the
+    // last one that does, short of `to`, rather than in columns of another width.
+    let (start, px) = crate::ui::sane::columns(from.micros(), to.micros(), w);
+    let px = px.clamp(1, i64::from(perfy_wire::ui::MAX_QUERY_PX));
     NavRound {
         from: Timestamp::from_micros(start),
         to: Timestamp::from_micros(start.saturating_add(px.saturating_mul(w))),
@@ -1186,19 +1179,35 @@ mod tests {
         });
     }
 
-    /// BC-3573: a query whose end lies within one column of `i64::MAX` covers it. Rounded up through a saturating
-    /// sum, its end was the last multiple below it (775 807 us short at 1 s columns).
+    /// BC-3573, BC-1801: a query at the top of the time scale keeps columns of one of the navigator's widths on the
+    /// epoch's grid, and covers its range up to the last whole column that fits in an `i64`. Rounded up through a
+    /// saturating sum, its end was the last multiple below `to` (775 807 us short at 1 s columns); ended at `i64::MAX`
+    /// in a last column cut short, every column was narrower than the width and off the grid after the first.
     #[test]
-    fn the_navigator_query_of_a_range_at_the_top_of_the_time_scale_covers_it() {
+    fn the_navigator_query_of_a_range_at_the_top_of_the_time_scale_stays_on_its_grid() {
+        let top_1s = i64::MAX - i64::MAX % 1_000_000;
         for (from, to) in [
             (i64::MAX - 10_000_000, i64::MAX - 1),
             (i64::MAX - 10_000_000, i64::MAX),
             (i64::MAX - 3_000_000_000, i64::MAX - 500_000),
+            (top_1s - 10_000_000, top_1s),
+            (top_1s, top_1s),
         ] {
             let r = on_grid(Timestamp::from_micros(from), Timestamp::from_micros(to));
-            assert!(r.from.micros() <= from, "{from}..{to}: {r:?}");
-            assert!(r.to.micros() >= to, "{from}..{to}: {r:?}");
-            assert!((1..=NAV_PX + 1).contains(&r.px), "{from}..{to}: {r:?}");
+            let span = i128::from(r.to.micros()) - i128::from(r.from.micros());
+            let w = span / i128::from(r.px.max(1));
+            let on_grid = (1..=NAV_PX + 1).contains(&r.px)
+                && span % i128::from(r.px) == 0
+                && COLUMN_STEPS_S
+                    .iter()
+                    .any(|s| i128::from(*s) * 1_000_000 == w)
+                && i128::from(r.from.micros()) % w == 0;
+            let w = i64::try_from(w).unwrap_or(1);
+            let top = i64::MAX - i64::MAX % w;
+            assert!(
+                on_grid && r.from.micros() <= from && r.to.micros() >= to.min(top),
+                "{from}..{to}: {r:?}"
+            );
         }
     }
 

@@ -830,14 +830,10 @@ impl Grid {
             .find(|(w, max_px)| fits(*w, *max_px))
             .unwrap_or((7200, most));
         let width_us = width_s.saturating_mul(1_000_000);
-        let start = from.micros().div_euclid(width_us).saturating_mul(width_us);
-        let end = to.micros();
-        // BC-3573: the columns that cover `[start, end)`, rounded up without a sum that can saturate.
-        let covered = end.saturating_sub(start);
-        let n = covered
-            .div_euclid(width_us)
-            .saturating_add(i64::from(covered.rem_euclid(width_us) != 0))
-            .clamp(1, max_px);
+        // BC-3573, BC-1801: whole columns on the epoch's grid, counted without a sum that can saturate; past the last
+        // multiple of the width that fits in an `i64`, they end there, short of `to`, with the same width.
+        let (start, n) = crate::ui::sane::columns(from.micros(), to.micros(), width_us);
+        let n = n.clamp(1, max_px);
         Grid {
             from: Timestamp::from_micros(start),
             width_us,
@@ -1493,15 +1489,36 @@ mod tests {
         assert!(g.to() >= t(400 * 86_400), "{g:?}");
     }
 
-    /// BC-3573: a range that ends within one column of `i64::MAX` is covered by its grid, and a range that spans the
-    /// whole `i64` is in the most columns allowed, not in one fewer than its width needs.
+    /// BC-3573, BC-1801: a range that ends within one column of `i64::MAX` gets whole columns of its width, on the
+    /// epoch's grid and within the `i64` range, up to the last whole column that fits. Counted with a column past
+    /// that, its end saturated at `i64::MAX` and the query's columns (`range / px`) were narrower than its width. A
+    /// range over the whole `i64` keeps the most columns allowed (a guard: the count is clamped there, before item 582
+    /// as after).
     #[test]
-    fn a_range_at_the_top_of_the_time_scale_is_covered_by_its_grid() {
-        let top = Timestamp::from_micros(i64::MAX - 1);
-        let g = Grid::of(Timestamp::from_micros(i64::MAX - 90_000_000), top, 1024);
-        assert!(g.from.micros() <= i64::MAX - 90_000_000, "{g:?}");
-        assert!(g.to() >= top, "{g:?}");
-        let all = Grid::of(Timestamp::from_micros(i64::MIN), top, 1024);
+    fn a_range_at_the_top_of_the_time_scale_keeps_whole_columns_on_its_grid() {
+        let (from, to) = (i64::MAX - 90_000_000, i64::MAX - 1);
+        let g = Grid::of(
+            Timestamp::from_micros(from),
+            Timestamp::from_micros(to),
+            1024,
+        );
+        let end = i128::from(g.from.micros()) + i128::from(g.width_us) * i128::from(g.px);
+        let top = i64::MAX - i64::MAX % g.width_us;
+        assert_eq!(
+            (
+                i128::from(g.to().micros()),
+                g.from.micros() % g.width_us,
+                g.from.micros() <= from
+            ),
+            (end, 0, true),
+            "{g:?}"
+        );
+        assert_eq!(end, i128::from(top), "{g:?}");
+        let all = Grid::of(
+            Timestamp::from_micros(i64::MIN),
+            Timestamp::from_micros(to),
+            1024,
+        );
         assert_eq!(i64::from(all.px), i64::from(MAX_MEANS_PX));
     }
 

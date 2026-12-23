@@ -34,6 +34,28 @@ pub fn round_up(x: i64, n: i64) -> Option<i64> {
     }
 }
 
+/// The columns `w` µs wide, counted from the epoch, that cover `[from, to)`: the start of the first one and how many
+/// there are, at least one (`w` below 1 is taken as 1). Every column lies within the `i64` range and starts on a
+/// multiple of `w`, so that a reader who divides the range by the count (the store, `range / px`) gets `w` back. Where
+/// `to` lies past the last multiple of `w` that fits in an `i64` (a time beyond [`LIMIT_US`]), the columns end at that
+/// multiple, short of `to`: a last column cut short would change the width of every column (BC-1801). BC-3573: no
+/// rounding goes through a sum that can saturate.
+pub fn columns(from: i64, to: i64, w: i64) -> (i64, i64) {
+    let w = w.max(1);
+    // The first and the last multiple of `w` in the `i64` range; a whole column fits between them.
+    let bottom = round_up(i64::MIN, w).unwrap_or(0);
+    let top = i64::MAX - i64::MAX.rem_euclid(w);
+    let start = from
+        .div_euclid(w)
+        .checked_mul(w)
+        .unwrap_or(bottom)
+        .min(top - w);
+    // `start + w` lies at or below `top`.
+    let end = round_up(to, w).unwrap_or(top).max(start + w);
+    let count = (i128::from(end) - i128::from(start)) / i128::from(w);
+    (start, i64::try_from(count).unwrap_or(i64::MAX))
+}
+
 fn gap(g: &mut Gap) {
     g.from = time(g.from);
     g.to = time(g.to);
@@ -198,5 +220,61 @@ mod tests {
             assert_eq!(round_up(x, n), None, "{x}");
         }
         assert_eq!(round_up(i64::MIN, n), Some(i64::MIN - i64::MIN % n));
+    }
+
+    /// The columns of `[from, to)` at width `w` in i128: (first start, end, whether every boundary is a multiple of `w`
+    /// within the `i64` range).
+    fn spanned(from: i64, to: i64, w: i64) -> (i128, i128, bool) {
+        let (start, count) = columns(from, to, w);
+        let end = i128::from(start) + i128::from(count) * i128::from(w);
+        let aligned = count >= 1 && start.rem_euclid(w) == 0 && end <= i128::from(i64::MAX);
+        (i128::from(start), end, aligned)
+    }
+
+    /// BC-3573, BC-1801: the columns of a range cover it, start on a multiple of their width and stay within the
+    /// `i64` range, at both ends of the time scale. Where no multiple at or after the end fits, they end at the last
+    /// one that does, short of the end, with the same width.
+    #[test]
+    fn the_columns_of_a_range_cover_it_on_its_grid_at_both_ends_of_the_time_scale() {
+        let w = 1_000_000;
+        let top = i64::MAX - i64::MAX % w;
+        let cases = [
+            (0, 10_500_000, (0, 11_000_000)),
+            (-1, 1, (-1_000_000, 1_000_000)),
+            (5_000_000, 5_000_000, (5_000_000, 6_000_000)),
+            (
+                i64::MAX - 10_000_000,
+                top,
+                (i128::from(top) - 10_000_000, i128::from(top)),
+            ),
+            (
+                i64::MAX - 10_000_000,
+                i64::MAX,
+                (i128::from(top) - 10_000_000, i128::from(top)),
+            ),
+            (top, top, (i128::from(top) - 1_000_000, i128::from(top))),
+            (
+                i64::MAX,
+                i64::MAX,
+                (i128::from(top) - 1_000_000, i128::from(top)),
+            ),
+        ];
+        for (from, to, (start, end)) in cases {
+            assert_eq!(spanned(from, to, w), (start, end, true), "{from}..{to}");
+        }
+    }
+
+    /// BC-3573: a range that spans the whole `i64` is counted in every column it needs. Through a saturating sum (the
+    /// power grid's count before item 582), `end - start` stopped at `i64::MAX` and the count at about half of them.
+    #[test]
+    fn a_range_over_the_whole_time_scale_is_counted_in_every_column_it_needs() {
+        let w = 3_600_000_000;
+        let (start, count) = columns(i64::MIN, i64::MAX, w);
+        let bottom = i128::from(i64::MIN) + i128::from(w) - i128::from(i64::MIN.rem_euclid(w));
+        let top = i128::from(i64::MAX - i64::MAX.rem_euclid(w));
+        assert_eq!(
+            (i128::from(start), i128::from(count)),
+            (bottom, (top - bottom) / i128::from(w))
+        );
     }
 }
